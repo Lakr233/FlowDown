@@ -31,8 +31,9 @@ struct ChatTopEdgeBandTests {
         for (safeTop, buttonTop, buttonBottom) in [(CGFloat(0), CGFloat(8), CGFloat(52)), (62, 70, 114)] {
             let height = FloatingChrome.topEdgeHeight(safeAreaTop: safeTop, buttonTop: buttonTop, buttonBottom: buttonBottom)
             let style = FloatingChrome.topEdgeStyle(height: height, buttonTop: buttonTop)
-            #expect(style.radius == 4)
-            #expect(style.frostOpacity == 0.2)
+            #expect(style.radius == 2)
+            #expect(style.frostRadius == 16)
+            #expect(style.frostOpacity == 0.6)
             #expect(style.curve == .linear)
             #expect(abs(style.hold - buttonTop / height) < 0.0001)
             // Full strength above the buttons, nothing at the band's end.
@@ -48,6 +49,16 @@ struct ChatTopEdgeBandTests {
     @Test
     func topEdgeStyle_zeroHeight_doesNotHold() {
         #expect(FloatingChrome.topEdgeStyle(height: 0, buttonTop: 8).hold == 0)
+    }
+
+    @Test
+    func bottomEdgeStyle_sharesTheEdgeNumbers() {
+        let style = FloatingChrome.fullFadeEdgeStyle
+        #expect(style.radius == 2)
+        #expect(style.frostRadius == 16)
+        #expect(style.frostOpacity == 0.6)
+        #expect(style.curve == .linear)
+        #expect(style.hold == 0)
     }
 
     #if !targetEnvironment(macCatalyst)

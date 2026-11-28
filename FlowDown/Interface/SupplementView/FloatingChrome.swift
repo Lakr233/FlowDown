@@ -102,14 +102,16 @@ enum FloatingChrome {
         )
     }
 
-    /// The edges' numbers (designer Colo + owner, 2026-11-10): full strength
-    /// at the screen edge, falling in a straight line to nothing at the far
-    /// end — a 4 pt blur and a light frost, no hold.
+    /// The edges' numbers (designer Colo + owner, 2026-11-10; blur and frost
+    /// 2026-11-28): full strength at the screen edge, falling in a straight
+    /// line to nothing at the far end, no hold. A 2 pt blur at most, so text
+    /// is not smeared, and the system pocket's frost (16 pt, 0.6), which
+    /// washes the text out as it nears the edge.
     static func edgeStyle(height _: CGFloat) -> ProgressiveBlurStyle {
         var style = ProgressiveBlurStyle.standard
-        style.radius = 4
+        style.radius = 2
         style.frostRadius = 16
-        style.frostOpacity = 0.2
+        style.frostOpacity = 0.6
         style.hold = 0
         style.curve = .linear
         return style
