@@ -31,7 +31,7 @@ final class UserMessageView: MessageListRowView {
     /// preview controller only holds weakly.
     private var previewDataSource: Any?
 
-    /// The tallest an album or a card is drawn, as the row was measured with.
+    /// The tallest an album is drawn, as the row was measured with.
     var attachmentHeightLimit: CGFloat = 0 {
         didSet {
             if attachmentHeightLimit != oldValue {
@@ -117,13 +117,11 @@ final class UserMessageView: MessageListRowView {
         let textSize = hasText ? textView.sizeThatFits(CGSize(width: available, height: 0)) : nil
         let bubbleWidth = Self.bubbleWidth(textSize: textSize, available: available)
         let attachmentWidth = available + Self.textPadding * 2
-        attachmentsView.cardWidthLimit = bubbleWidth
         attachmentsView.previewHeightLimit = attachmentHeightLimit
         attachmentsView.displayScale = displayScale
         let attachmentHeight = MessageAttachmentsView.height(
             for: attachments,
             width: attachmentWidth,
-            cardWidthLimit: bubbleWidth,
             maximumPreviewHeight: attachmentHeightLimit,
             displayScale: displayScale,
         )
@@ -158,7 +156,6 @@ final class UserMessageView: MessageListRowView {
         let attachmentHeight = MessageAttachmentsView.height(
             for: attachments.items,
             width: available + textPadding * 2,
-            cardWidthLimit: bubbleWidth(textSize: textSize, available: available),
             maximumPreviewHeight: attachmentHeightLimit,
             displayScale: displayScale,
         )
