@@ -15,6 +15,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 # Target languages every translatable string must have a non-empty value for
 DEFAULT_KEEP_LANGUAGES = {"ja", "de", "fr", "es", "ko", "zh-Hans"}
 
+# Languages that carry only a few strings (zh-Hant has just the product name 浮望), so they are not checked for completeness
+PARTIAL_LANGUAGES = {"zh-Hant"}
+
 # Xcode writes positional specifiers into the English value of multi-argument keys (%1$@ for %@)
 POSITIONAL_SPECIFIER = re.compile(r"%(\d+)\$")
 
@@ -226,7 +229,7 @@ def find_incomplete_translations(
     strings = data["strings"]
     translatable = {k: v for k, v in strings.items() if should_translate(v)}
 
-    languages = sorted(collect_languages(translatable))
+    languages = sorted(collect_languages(translatable) - PARTIAL_LANGUAGES)
     incomplete: List[Tuple[str, str, str]] = []
 
     for key, value in translatable.items():
