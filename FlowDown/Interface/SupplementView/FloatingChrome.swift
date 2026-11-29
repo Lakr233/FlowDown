@@ -62,10 +62,15 @@ enum FloatingChrome {
         max(0, controlBottom) + pageTail
     }
 
-    /// How far the sidebar's settings row stands above the bottom edge where
-    /// the bottom safe area goes unused, level with the input's model row,
-    /// which keeps the input's own 10 pt below it.
-    static let unusedBottomSafeAreaMargin: CGFloat = 10
+    /// How far a page's bottom row (the input's model row, the sidebar's
+    /// settings row) stands above the bottom edge: just clear of the bottom
+    /// safe area where it is used (the Home indicator), and `margin`, the
+    /// page's side margin, where there is none or it goes unused. Never the
+    /// safe area plus a margin of our own (product lead and designer,
+    /// 2026-11-29).
+    static func bottomRowInset(safeAreaBottom: CGFloat, unused: CGFloat, margin: CGFloat) -> CGFloat {
+        max(safeAreaBottom - unused, margin)
+    }
 
     /// The bottom safe area nothing is drawn in: all of it on an open iPhone
     /// Duo held so its window is wider than tall, nothing everywhere else.
@@ -74,8 +79,8 @@ enum FloatingChrome {
     /// safe area, and there is no Home indicator, yet 34 pt are still kept at
     /// the bottom. Laid out against them, the input's model row and the
     /// sidebar's settings row stood 44 and 54 pt above the edge while the
-    /// header stands 8 pt below the top. Without them they stand
-    /// `unusedBottomSafeAreaMargin` above it (product lead and designer,
+    /// header stands 8 pt below the top. Without them they stand their side
+    /// margin above it (`bottomRowInset`; product lead and designer,
     /// 2026-11-28). A portrait iPhone, an iPad and the Mac keep the safe area.
     static func unusedBottomSafeArea(
         safeArea: UIEdgeInsets,

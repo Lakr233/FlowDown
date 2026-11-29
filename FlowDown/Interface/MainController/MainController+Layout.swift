@@ -89,7 +89,8 @@ extension MainController {
         case true:
             sidebarLayoutView.snp.remakeConstraints { make in
                 make.left.equalToSuperview().inset(-50)
-                make.top.bottom.equalTo(view.safeAreaLayoutGuide).inset(20)
+                make.top.equalTo(view.safeAreaLayoutGuide).inset(20)
+                make.bottom.equalTo(view.safeAreaLayoutGuide).inset(sidebarBottomInset)
                 make.width.equalTo(view.snp.width).offset(-40)
             }
             gestureLayoutGuide.snp.remakeConstraints { make in
@@ -106,7 +107,8 @@ extension MainController {
             removeShadow()
         case false:
             sidebarLayoutView.snp.remakeConstraints { make in
-                make.top.bottom.equalTo(view.safeAreaLayoutGuide).inset(20)
+                make.top.equalTo(view.safeAreaLayoutGuide).inset(20)
+                make.bottom.equalTo(view.safeAreaLayoutGuide).inset(sidebarBottomInset)
                 make.left.equalTo(view.safeAreaLayoutGuide).inset(20)
                 make.right.equalTo(view.safeAreaLayoutGuide).inset(60)
             }
@@ -125,14 +127,17 @@ extension MainController {
         }
     }
 
-    /// How far the relaxed layout's sidebar column ends above the bottom of
-    /// the safe area: 20 pt, or where the bottom safe area goes unused
-    /// (`FloatingChrome.unusedBottomSafeArea`), past it to
-    /// `FloatingChrome.unusedBottomSafeAreaMargin` above the bottom edge.
-    var relaxedSidebarBottomInset: CGFloat {
-        let unused = FloatingChrome.unusedBottomSafeArea(of: view)
-        guard unused > 0 else { return 20 }
-        return FloatingChrome.unusedBottomSafeAreaMargin - unused
+    /// How far the sidebar column ends above the bottom of the safe area,
+    /// so its settings row stands `FloatingChrome.bottomRowInset` above the
+    /// bottom edge, with the column's 20 pt side margin where the bottom
+    /// safe area is empty or goes unused. Below zero it reaches into it.
+    var sidebarBottomInset: CGFloat {
+        let safeBottom = view.safeAreaInsets.bottom
+        return FloatingChrome.bottomRowInset(
+            safeAreaBottom: safeBottom,
+            unused: FloatingChrome.unusedBottomSafeArea(of: view),
+            margin: Self.relaxedLayoutSpacing,
+        ) - safeBottom
     }
 
     func setupLayoutAsRelaxedStyle() {
@@ -149,7 +154,7 @@ extension MainController {
             sidebarLayoutView.snp.remakeConstraints { make in
                 make.left.equalToSuperview().offset(-50)
                 make.top.equalTo(view.safeAreaLayoutGuide).inset(20)
-                make.bottom.equalTo(view.safeAreaLayoutGuide).inset(relaxedSidebarBottomInset)
+                make.bottom.equalTo(view.safeAreaLayoutGuide).inset(sidebarBottomInset)
                 make.width.equalTo(sidebarWidth)
             }
             gestureLayoutGuide.snp.remakeConstraints { make in
@@ -167,7 +172,7 @@ extension MainController {
         case false:
             sidebarLayoutView.snp.remakeConstraints { make in
                 make.top.equalTo(view.safeAreaLayoutGuide).inset(20)
-                make.bottom.equalTo(view.safeAreaLayoutGuide).inset(relaxedSidebarBottomInset)
+                make.bottom.equalTo(view.safeAreaLayoutGuide).inset(sidebarBottomInset)
                 make.left.equalTo(view.safeAreaLayoutGuide).inset(Self.relaxedLayoutSpacing)
                 make.width.equalTo(sidebarWidth)
             }
