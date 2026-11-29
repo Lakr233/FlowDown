@@ -385,14 +385,11 @@ class ChatView: UIView {
         #if !targetEnvironment(macCatalyst)
             // Before the pass, so the input stands at its new place in it.
             // The input keeps `spacing` below its model row; the row itself
-            // stands `bottomRowInset` above the bottom edge (or the keyboard,
-            // which leaves no bottom safe area).
+            // stands `bottomRowInset` above the bottom edge: 8 pt above the
+            // Home indicator, or the side margin above the keyboard, which
+            // leaves no bottom safe area.
             let safeBottom = safeAreaInsets.bottom
-            let rowInset = FloatingChrome.bottomRowInset(
-                safeAreaBottom: safeBottom,
-                unused: FloatingChrome.unusedBottomSafeArea(of: self),
-                margin: editor.spacing,
-            )
+            let rowInset = FloatingChrome.bottomRowInset(of: self, margin: editor.spacing)
             let editorOffset = safeBottom + editor.spacing - rowInset
             if let editorBottomConstraint,
                editorBottomConstraint.layoutConstraints.first?.constant != editorOffset
