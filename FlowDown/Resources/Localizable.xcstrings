@@ -6364,52 +6364,6 @@
         }
       }
     },
-    "Change the branding name display in the app. Leave it empty to use FlowDown." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ändere den angezeigten Markennamen in der App. Leer lassen, um FlowDown zu verwenden."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Change the branding name display in the app. Leave it empty to use FlowDown."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cambia el nombre de marca que se muestra en la app. Déjalo vacío para usar FlowDown."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Modifiez le nom de marque affiché dans l’app. Laissez vide pour utiliser FlowDown."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "アプリ内のブランド表示名を変更します。空のままなら FlowDown を使用します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "앱에서 표시되는 브랜드 이름을 변경합니다. 비워두면 FlowDown을 사용합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "修改 App 里显示的名称。留空则显示“浮望”。"
-          }
-        }
-      }
-    },
     "Chat" : {
       "localizations" : {
         "de" : {
@@ -14193,52 +14147,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "编辑 Authorization（可选）"
-          }
-        }
-      }
-    },
-    "Edit Branding Name" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Markennamen bearbeiten"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Edit Branding Name"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Editar nombre de marca"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Modifier le nom de marque"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ブランド名を編集"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "브랜딩 이름 편집"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "编辑品牌名"
           }
         }
       }
@@ -53104,7 +53012,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "欢迎使用%@"
+            "value" : "欢迎使用\n%@"
           }
         }
       }

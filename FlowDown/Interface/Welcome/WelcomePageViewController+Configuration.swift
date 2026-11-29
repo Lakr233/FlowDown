@@ -31,9 +31,7 @@ extension WelcomePageViewController {
 
 extension WelcomePageViewController.Configuration {
     static var `default`: Self {
-        let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
-            ?? "This App"
+        let displayName = BrandingLabel.brandingName
 
         return .init(
             title: "Welcome to\n\(displayName)",
