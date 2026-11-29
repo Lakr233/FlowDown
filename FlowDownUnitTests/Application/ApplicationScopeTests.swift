@@ -21,14 +21,7 @@ struct ApplicationScopeTests {
     }
 
     @Test
-    func `application settings expose stable titles icons and option ordering`() throws {
-        #expect(StreamAudioEffectSetting.off.icon == "speaker.slash")
-        #expect(StreamAudioEffectSetting.random.icon == "shuffle")
-        #expect(StreamAudioEffectSetting.custom.icon == "music.note")
-        #expect(StreamAudioEffectSetting.off.audioIndex == nil)
-        #expect(StreamAudioEffectSetting.custom.audioIndex == nil)
-        #expect(try (0 ... 9).contains(#require(StreamAudioEffectSetting.random.audioIndex)))
-
+    func `application settings expose stable titles icons and option ordering`() {
         #expect(UIUserInterfaceStyle.cases == [.light, .dark, .unspecified])
         #expect(UIUserInterfaceStyle.light.icon == "sun.max")
         #expect(UIUserInterfaceStyle.dark.icon == "moon")

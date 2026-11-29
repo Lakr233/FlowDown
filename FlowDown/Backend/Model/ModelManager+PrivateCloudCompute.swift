@@ -14,7 +14,7 @@ extension ModelManager {
     static let privateCloudComputeEnabledKey = "Model.Inference.AppleIntelligence.Cloud.Enabled"
 
     /// The retired Reasoning Effort menu for Private Cloud Compute, which now
-    /// always uses deep reasoning. Also listed in `SettingsBackup.retiredKeys`.
+    /// always uses deep reasoning.
     static let retiredCloudReasoningEffortKey = "Model.Inference.AppleIntelligence.Cloud.ReasoningEffort"
 
     /// Deletes the saved values of retired model settings. Runs at launch.

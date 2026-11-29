@@ -44,14 +44,20 @@ import Foundation
             _ state: FlowDownWidgetsAttributes.ContentState,
         ) throws -> any LiveActivityControlling
         typealias ExecutingSessionCountProvider = () -> Int
+        typealias AuthorizationProvider = @MainActor () -> Bool
 
         static let shared = LiveActivityService()
+
+        /// Read on every streamed chunk; one instance keeps that cheap and
+        /// follows the system switch as it changes.
+        private static let authorizationInfo = ActivityAuthorizationInfo()
 
         private var currentActivity: (any LiveActivityControlling)?
         private var autoDismissWhenCompleted: Bool = true
         private let existingActivityProvider: ExistingActivityProvider
         private let activityControllerFactory: ActivityControllerFactory
         private let executingSessionCountProvider: ExecutingSessionCountProvider
+        private let authorizationProvider: AuthorizationProvider
 
         init(
             existingActivityProvider: @escaping ExistingActivityProvider = {
@@ -68,10 +74,14 @@ import Foundation
             executingSessionCountProvider: @escaping ExecutingSessionCountProvider = {
                 ConversationSessionManager.shared.executingSessionsPublisher.value.count
             },
+            authorizationProvider: @escaping AuthorizationProvider = {
+                LiveActivityService.authorizationInfo.areActivitiesEnabled
+            },
         ) {
             self.existingActivityProvider = existingActivityProvider
             self.activityControllerFactory = activityControllerFactory
             self.executingSessionCountProvider = executingSessionCountProvider
+            self.authorizationProvider = authorizationProvider
             currentActivity = existingActivityProvider()
         }
 
@@ -86,8 +96,10 @@ import Foundation
             }
         }
 
-        func update(conversationCount: Int, streamingSessionTextCount: Int, enabled: Bool) {
-            guard enabled else {
+        /// Live Activity is always on; only the system's Live Activities
+        /// switch for the app turns it off.
+        func update(conversationCount: Int, streamingSessionTextCount: Int) {
+            guard authorizationProvider() else {
                 endIfNeeded()
                 return
             }

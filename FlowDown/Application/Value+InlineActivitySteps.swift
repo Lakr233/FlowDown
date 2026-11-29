@@ -13,7 +13,7 @@ import Foundation
 /// The trace opens from the title either way.
 ///
 /// A new key: the retired "Collapse Reasoning Content" toggle's stored value
-/// meant something else and stays skipped (`SettingsBackup.retiredKeys`).
+/// meant something else.
 enum InlineActivityStepsSetting {
     static let storageKey = "app.chat.activity.inline.steps"
     static let defaultValue = false

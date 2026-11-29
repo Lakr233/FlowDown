@@ -187,9 +187,6 @@
 			exceptions = (
 				509EB1422EE5411B00553C8A /* Exceptions for "FlowDown" folder in "FlowDown" target */,
 			);
-			explicitFolders = (
-				Resources/DialTune,
-			);
 			path = FlowDown;
 			sourceTree = "<group>";
 		};

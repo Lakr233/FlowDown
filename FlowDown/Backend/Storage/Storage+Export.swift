@@ -9,7 +9,7 @@ import Foundation
 import Storage
 import ZIPFoundation
 
-/// Timestamp used to name exported archives and settings backups.
+/// Timestamp used to name exported archives.
 let exportTimestampFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"

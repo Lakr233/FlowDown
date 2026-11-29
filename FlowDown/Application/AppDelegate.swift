@@ -34,17 +34,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         UISwitch.appearance().onTintColor = .accent
         UIUserInterfaceStyle.subscribeToConfigurableItem()
 
-        StreamAudioEffectSetting.subscribeToConfigurableItem()
-        #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            LiveActivitySetting.subscribeToConfigurableItem()
-        #endif
-        _ = SoundEffectPlayer.shared
-
         MLX.GPU.startMemoryPressureMonitoring()
         EditorBehavior.subscribeToConfigurableItem()
         MarkdownTheme.subscribeToConfigurableItem()
         ScrubberConfiguration.setup() // build access control rule
         ModelManager.removeRetiredSettings()
+        RetiredAudioSettings.remove()
 
         AlertControllerConfiguration.alertImage = .avatar
         AlertControllerConfiguration.accentColor = .accent

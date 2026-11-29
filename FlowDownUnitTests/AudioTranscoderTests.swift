@@ -90,7 +90,7 @@ private extension AudioTranscoderTests {
 
     var fixtureM4AURL: URL {
         repositoryRoot
-            .appendingPathComponent("FlowDown/Resources/DialTune/dial_tune_0.m4a")
+            .appendingPathComponent("FlowDownUnitTests/Fixtures/sample.m4a")
     }
 
     var repositoryRoot: URL {

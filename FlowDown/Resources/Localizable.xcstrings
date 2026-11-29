@@ -4833,52 +4833,6 @@
         }
       }
     },
-    "Audio Feedback" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio-Feedback"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio Feedback"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Retroalimentación de audio"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Retour audio"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "オーディオフィードバック"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "오디오 피드백"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "音频反馈"
-          }
-        }
-      }
-    },
     "Audio models can listen to sounds in attachments." : {
       "localizations" : {
         "de" : {
@@ -7330,52 +7284,6 @@
         }
       }
     },
-    "Choose an audio file to use for the custom sound effect." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Wählen Sie eine Audiodatei für den benutzerdefinierten Soundeffekt aus."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose an audio file to use for the custom sound effect."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Elige un archivo de audio para usarlo como efecto de sonido personalizado."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choisissez un fichier audio pour l’effet sonore personnalisé."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタム効果音に使用する音声ファイルを選択します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 지정 효과음에 사용할 오디오 파일을 선택합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择一个音频文件用作自定义音效。"
-          }
-        }
-      }
-    },
     "Choose from the models available in FlowDown." : {
       "localizations" : {
         "de" : {
@@ -7878,6 +7786,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "清理图片缓存，未完成的下载项等内容。"
+          }
+        }
+      }
+    },
+    "Clean the cache, delete data, or reset the app." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache leeren, Daten löschen oder die App zurücksetzen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clean the cache, delete data, or reset the app."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Limpia la caché, elimina datos o restablece la app."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Videz le cache, supprimez des données ou réinitialisez l’app."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャッシュのクリア、データの削除、アプリのリセットを行います。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "캐시를 정리하거나 데이터를 삭제하거나 앱을 재설정합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清理缓存、删除数据或重置应用。"
           }
         }
       }
@@ -12162,52 +12116,6 @@
         }
       }
     },
-    "Custom Audio" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Benutzerdefiniertes Audio"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Custom Audio"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio personalizado"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio personnalisé"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタムオーディオ"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 지정 오디오"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自定义音频"
-          }
-        }
-      }
-    },
     "Custom display name for this MCP server." : {
       "localizations" : {
         "de" : {
@@ -12296,52 +12204,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "为此模型自定义显示名称。"
-          }
-        }
-      }
-    },
-    "Custom Sound Effect Updated" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Benutzerdefinierter Soundeffekt aktualisiert"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Custom Sound Effect Updated"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Efecto de sonido personalizado actualizado"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Effet sonore personnalisé mis à jour"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタム効果音を更新しました"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 지정 효과음 업데이트됨"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自定义音效已更新"
           }
         }
       }
@@ -13387,7 +13249,7 @@
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iCloud データを削除中..."
+            "value" : "iCloud データを削除..."
           }
         },
         "ko" : {
@@ -15071,52 +14933,6 @@
         }
       }
     },
-    "Due to system limitations, you must enable audio to use this feature." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aufgrund von Systemeinschränkungen musst du Audio aktivieren, um diese Funktion zu verwenden."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Due to system limitations, you must enable audio to use this feature."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Debido a limitaciones del sistema, debes activar el audio para usar esta función."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "En raison des limitations du système, vous devez activer l’audio pour utiliser cette fonctionnalité."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "システムの制限により、この機能を使用するにはオーディオを有効にする必要があります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "시스템 제한으로 인해 이 기능을 사용하려면 오디오를 활성화해야 합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "由于系统限制，你必须启用音频才能使用此功能。"
-          }
-        }
-      }
-    },
     "due: %@" : {
       "localizations" : {
         "de" : {
@@ -16356,52 +16172,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "启用 iCloud 同步以保持多设备数据一致。关闭不会删除现有数据。"
-          }
-        }
-      }
-    },
-    "Enable Live Activity" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Live-Aktivität aktivieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enable Live Activity"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Activar actividad en vivo"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Activer l’activité en direct"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ライブアクティビティを有効にする"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "라이브 활동 활성화"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "启用实时活动"
           }
         }
       }
@@ -17912,52 +17682,6 @@
         }
       }
     },
-    "Export app preferences and model configurations without conversations." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App-Einstellungen und Modellkonfigurationen ohne Unterhaltungen exportieren."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export app preferences and model configurations without conversations."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportar preferencias de la app y configuraciones de modelos sin conversaciones."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporter les préférences de l’app et les configurations de modèles sans les conversations."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "会話を含めずにアプリの設定とモデル構成をエクスポートします。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "대화를 제외하고 앱 환경설정과 모델 구성을 내보냅니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在不包含会话的情况下导出应用偏好和模型配置。"
-          }
-        }
-      }
-    },
     "Export Database" : {
       "localizations" : {
         "de" : {
@@ -18418,52 +18142,6 @@
         }
       }
     },
-    "Export Settings" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einstellungen exportieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export Settings"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportar ajustes"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporter les réglages"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "設定を書き出す"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "설정 내보내기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导出设置"
-          }
-        }
-      }
-    },
     "Export Template" : {
       "localizations" : {
         "de" : {
@@ -18740,94 +18418,48 @@
         }
       }
     },
-    "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights). Use Settings Backup to export application preferences." : {
+    "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights)." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die exportierte Datenbank enthält alle Gesprächsdaten und Cloud-Modellkonfigurationen, schließt jedoch lokale Modelldaten (Gewichte) aus. Verwende die Einstellungen-Sicherung, um App-Einstellungen zu exportieren."
+            "value" : "Die exportierte Datenbank enthält alle Gesprächsdaten und Cloud-Modellkonfigurationen, schließt jedoch lokale Modelldaten (Gewichte) aus."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights). Use Settings Backup to export application preferences."
+            "value" : "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights)."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La base de datos exportada incluye todas las conversaciones y configuraciones de modelos en la nube, pero no incluye los datos de modelos locales (pesos). Usa la copia de seguridad de ajustes para exportar las preferencias de la aplicación."
+            "value" : "La base de datos exportada incluye todas las conversaciones y configuraciones de modelos en la nube, pero no incluye los datos de modelos locales (pesos)."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La base de données exportée inclut toutes les conversations et les configurations de modèles cloud, mais exclut les données des modèles locaux (poids). Utilisez la sauvegarde des réglages pour exporter les préférences de l’app."
+            "value" : "La base de données exportée inclut toutes les conversations et les configurations de modèles cloud, mais exclut les données des modèles locaux (poids)."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "エクスポートされたデータベースにはすべての会話データとクラウドモデルの設定が含まれますが、ローカルモデルのデータ（重み）は含まれません。アプリの設定を出力するには設定バックアップを使用してください。"
+            "value" : "エクスポートされたデータベースにはすべての会話データとクラウドモデルの設定が含まれますが、ローカルモデルのデータ（重み）は含まれません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "내보낸 데이터베이스에는 모든 대화 데이터와 클라우드 모델 설정이 포함되지만 로컬 모델 데이터(가중치)는 포함되지 않습니다. 앱 환경설정을 내보내려면 설정 백업을 사용하세요."
+            "value" : "내보낸 데이터베이스에는 모든 대화 데이터와 클라우드 모델 설정이 포함되지만 로컬 모델 데이터(가중치)는 포함되지 않습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "导出的数据库包含所有会话数据和云端模型配置，但不包含本地模型数据（权重）。要导出应用偏好，请使用设置备份。"
-          }
-        }
-      }
-    },
-    "Exporting" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportiere"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporting"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportando"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportation"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "書き出し中"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "내보내는 중"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在导出"
+            "value" : "导出的数据库包含所有会话数据和云端模型配置，但不包含本地模型数据（权重）。"
           }
         }
       }
@@ -20899,98 +20531,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "浮望无法在这个服务器上登记。详情：%@"
-          }
-        }
-      }
-    },
-    "FlowDown Settings Backup %@" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown-Einstellungen-Backup %@"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Settings Backup %@"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copia de seguridad de ajustes de FlowDown %@"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sauvegarde des réglages FlowDown %@"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown 設定バックアップ %@"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown 설정 백업 %@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "浮望设置备份 %@"
-          }
-        }
-      }
-    },
-    "FlowDown will close now to apply imported settings." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown wird jetzt beendet, um die importierten Einstellungen anzuwenden."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown will close now to apply imported settings."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown se cerrará ahora para aplicar los ajustes importados."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown va se fermer pour appliquer les réglages importés."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "インポートした設定を適用するため、FlowDown を終了します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "가져온 설정을 적용하기 위해 지금 FlowDown이 종료됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "浮望将关闭以应用导入的设置。"
           }
         }
       }
@@ -23534,52 +23074,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "导入 PDF"
-          }
-        }
-      }
-    },
-    "Import Settings" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einstellungen importieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Import Settings"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Importar ajustes"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Importer les réglages"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "設定を読み込む"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "설정 가져오기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "导入设置"
           }
         }
       }
@@ -27228,6 +26722,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "低"
+          }
+        }
+      }
+    },
+    "Maintenance" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wartung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maintenance"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantenimiento"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maintenance"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メンテナンス"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "유지 관리"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "维护选项"
           }
         }
       }
@@ -31064,52 +30604,6 @@
         }
       }
     },
-    "No configurable settings were found to export." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Keine konfigurierbaren Einstellungen zum Exportieren gefunden."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No configurable settings were found to export."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No se encontraron ajustes configurables para exportar."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aucun réglage configurable trouvé à exporter."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "書き出せる設定が見つかりません。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "내보낼 수 있는 설정을 찾지 못했습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "没有找到可导出的可配置设置。"
-          }
-        }
-      }
-    },
     "No content." : {
       "localizations" : {
         "de" : {
@@ -34518,52 +34012,6 @@
         }
       }
     },
-    "Play audio feedback during inference output. This helps determine if a task is complete when running in the background." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio-Feedback während der Inferenzausgabe abspielen. Dies hilft festzustellen, ob eine Aufgabe im Hintergrund abgeschlossen ist."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Play audio feedback during inference output. This helps determine if a task is complete when running in the background."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Reproduce retroalimentación de audio durante la salida de inferencia. Esto ayuda a determinar si una tarea está completa cuando se ejecuta en segundo plano."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Jouer un retour audio pendant la sortie d'inférence. Cela aide à déterminer si une tâche est terminée lors de l'exécution en arrière-plan."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "推論出力中にオーディオフィードバックを再生します。これにより、バックグラウンドで実行中にタスクが完了したかどうかを判断できます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "추론 출력 중 오디오 피드백을 재생합니다. 이는 백그라운드에서 실행 중일 때 작업이 완료되었는지 확인하는 데 도움이 됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在推理输出时播放音频反馈。这有助于在后台运行时确定任务是否完成。"
-          }
-        }
-      }
-    },
     "Please add more details and expand on the following content to provide additional information and context." : {
       "localizations" : {
         "de" : {
@@ -36519,52 +35967,6 @@
         }
       }
     },
-    "Random Dial Tone" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Zufälliger Wählton"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Random Dial Tone"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tono de marcación aleatorio"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tonalité aléatoire"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ランダムダイヤルトーン"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "무작위 다이얼 톤"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "随机拨号音"
-          }
-        }
-      }
-    },
     "Raw Content" : {
       "localizations" : {
         "de" : {
@@ -38309,52 +37711,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "响应格式"
-          }
-        }
-      }
-    },
-    "Restore a settings backup. The app will exit after import." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eine Einstellungs-Sicherung wiederherstellen. Die App beendet sich nach dem Import."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restore a settings backup. The app will exit after import."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restaurar una copia de seguridad de ajustes. La app se cerrará tras la importación."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Restaurer une sauvegarde des réglages. L’app se fermera après l’import."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "設定バックアップを復元します。インポート後にアプリは終了します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "설정 백업을 복원합니다. 가져오기 후 앱이 종료됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "恢复设置备份。导入完成后应用将退出。"
           }
         }
       }
@@ -41395,144 +40751,6 @@
         }
       }
     },
-    "Settings Backup" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einstellungen-Backup"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Settings Backup"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copia de seguridad de ajustes"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sauvegarde des réglages"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "設定バックアップ"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "설정 백업"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "设置备份"
-          }
-        }
-      }
-    },
-    "Settings backup is only supported when using UserDefaults storage." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einstellungs-Backups werden nur bei Verwendung von UserDefaults unterstützt."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Settings backup is only supported when using UserDefaults storage."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La copia de seguridad de ajustes solo se admite cuando se usa el almacenamiento UserDefaults."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La sauvegarde des réglages est uniquement prise en charge avec le stockage UserDefaults."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "設定バックアップは UserDefaults ストレージを使用している場合にのみサポートされます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "설정 백업은 UserDefaults 저장소를 사용할 때만 지원됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仅在使用 UserDefaults 存储时支持设置备份。"
-          }
-        }
-      }
-    },
-    "Settings backups only include configurable preferences and model selections. Conversations and local model weights remain separate." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Einstellungs-Backups enthalten nur konfigurierbare Präferenzen und Modellauswahlen. Unterhaltungen und lokale Modellgewichte bleiben getrennt."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Settings backups only include configurable preferences and model selections. Conversations and local model weights remain separate."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Las copias de seguridad de ajustes solo incluyen preferencias configurables y selecciones de modelos. Las conversaciones y los pesos de modelos locales permanecen aparte."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Les sauvegardes des réglages incluent uniquement les préférences configurables et les sélections de modèles. Les conversations et les poids des modèles locaux restent séparés."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "設定バックアップには、設定可能なプリファレンスとモデル選択のみが含まれます。会話やローカルモデルの重みは含まれません。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "설정 백업에는 설정 가능한 환경설정과 모델 선택만 포함됩니다. 대화와 로컬 모델 가중치는 별도로 유지됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "设置备份仅包含可配置偏好和模型选择。会话记录和本地模型权重不会包含在内。"
-          }
-        }
-      }
-    },
     "Settings..." : {
       "localizations" : {
         "de" : {
@@ -41944,52 +41162,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "显示 ${conversation} 并发送消息"
-          }
-        }
-      }
-    },
-    "Show a Live Activity while streaming in the background." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Zeige eine Live-Aktivität, während du im Hintergrund streamst."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Show a Live Activity while streaming in the background."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Muestra una actividad en vivo mientras transmites en segundo plano."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Afficher une activité en direct pendant la diffusion en arrière-plan."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "バックグラウンドでストリーミング中にライブアクティビティを表示します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "백그라운드에서 스트리밍하는 동안 라이브 활동을 표시합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在后台流式传输时显示实时活动。"
           }
         }
       }
@@ -46137,52 +45309,6 @@
         }
       }
     },
-    "The above setting will take effect at conversation page." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diese Einstellung wirkt auf der Unterhaltungsseite."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The above setting will take effect at conversation page."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Este ajuste surtirá efecto en la página de conversación."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ce réglage prendra effet sur la page de conversation."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この設定は会話画面で有効になります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "위 설정은 대화 화면에서 적용됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "上面的选项将在对话界面启用。"
-          }
-        }
-      }
-    },
     "The additional prompt will be appended to the default prompt. You can make requests here, such as language preferences, response formats, etc." : {
       "localizations" : {
         "de" : {
@@ -47237,52 +46363,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "所选模型不支持图像输入。"
-          }
-        }
-      }
-    },
-    "The selected settings backup is invalid or from an incompatible version." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Die ausgewählte Einstellungen-Sicherung ist ungültig oder stammt aus einer nicht kompatiblen Version."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The selected settings backup is invalid or from an incompatible version."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La copia de seguridad de ajustes seleccionada no es válida o pertenece a una versión incompatible."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La sauvegarde des réglages sélectionnée est invalide ou provient d’une version incompatible."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "選択した設定バックアップが無効か、互換性のないバージョンのものです。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "선택한 설정 백업이 유효하지 않거나 호환되지 않는 버전에서 생성되었습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "所选的设置备份无效或来自不兼容的版本。"
           }
         }
       }
@@ -52695,52 +51775,6 @@
         }
       }
     },
-    "Updating Custom Sound Effect" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Benutzerdefinierter Soundeffekt wird aktualisiert"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Updating Custom Sound Effect"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Actualizando efecto de sonido personalizado"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mise à jour de l’effet sonore personnalisé"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタム効果音を更新中"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 지정 효과음 업데이트 중"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在更新自定义音效"
-          }
-        }
-      }
-    },
     "Use %@ Key" : {
       "localizations" : {
         "de" : {
@@ -52783,52 +51817,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "使用键 %@"
-          }
-        }
-      }
-    },
-    "Use Custom Sound Effect" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Benutzerdefinierten Soundeffekt verwenden"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Use Custom Sound Effect"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Usar efecto de sonido personalizado"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Utiliser un effet sonore personnalisé"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタム効果音を使用"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 지정 효과음 사용"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "使用自定义音效"
           }
         }
       }
