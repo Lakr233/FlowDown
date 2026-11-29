@@ -6,12 +6,15 @@
 //
 
 import ChatClientKit
-import ConfigurableKit
 import Foundation
 
-final class MTDeleteMemoryTool: ConfigurableModelTool, @unchecked Sendable {
+final class MTDeleteMemoryTool: MemoryModelTool, @unchecked Sendable {
     var interfaceName: String {
         String(localized: "Delete Memory")
+    }
+
+    var interfaceIcon: String {
+        "trash.circle"
     }
 
     var definition: ChatRequestBody.Tool {
@@ -35,21 +38,6 @@ final class MTDeleteMemoryTool: ConfigurableModelTool, @unchecked Sendable {
             ],
             strict: true,
         )
-    }
-
-    static var controlObject: ConfigurableObject {
-        .init(
-            icon: "trash.circle",
-            title: "Delete Memory",
-            explain: "Allows AI to delete specific memories that are no longer needed.",
-            key: "wiki.qaq.ModelTools.DeleteMemoryTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var group: ModelToolGroup? {
-        .memory
     }
 
     /// Declares its own `reason`, so FlowDown leaves it on the arguments; the

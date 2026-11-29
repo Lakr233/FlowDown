@@ -6,14 +6,17 @@
 //
 
 import ChatClientKit
-import ConfigurableKit
 import Foundation
 
-final class MTListMemoriesTool: ConfigurableModelTool, @unchecked Sendable {
+final class MTListMemoriesTool: MemoryModelTool, @unchecked Sendable {
     private static let defaultLimit = 20
 
     var interfaceName: String {
         String(localized: "List Memories")
+    }
+
+    var interfaceIcon: String {
+        "list.bullet.clipboard"
     }
 
     var definition: ChatRequestBody.Tool {
@@ -36,21 +39,6 @@ final class MTListMemoriesTool: ConfigurableModelTool, @unchecked Sendable {
             ],
             strict: true,
         )
-    }
-
-    static var controlObject: ConfigurableObject {
-        .init(
-            icon: "list.bullet.clipboard",
-            title: "List Memories",
-            explain: "Allows AI to list memories with IDs for management operations.",
-            key: "wiki.qaq.ModelTools.ListMemoriesTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var group: ModelToolGroup? {
-        .memory
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {

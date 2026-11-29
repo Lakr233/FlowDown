@@ -6,12 +6,15 @@
 //
 
 import ChatClientKit
-import ConfigurableKit
 import Foundation
 
-final class MTStoreMemoryTool: ConfigurableModelTool, @unchecked Sendable {
+final class MTStoreMemoryTool: MemoryModelTool, @unchecked Sendable {
     var interfaceName: String {
         String(localized: "Store Memory")
+    }
+
+    var interfaceIcon: String {
+        "square.and.arrow.down"
     }
 
     var definition: ChatRequestBody.Tool {
@@ -34,21 +37,6 @@ final class MTStoreMemoryTool: ConfigurableModelTool, @unchecked Sendable {
             ],
             strict: true,
         )
-    }
-
-    static var controlObject: ConfigurableObject {
-        .init(
-            icon: "square.and.arrow.down",
-            title: "Store Memory",
-            explain: "Allows AI to store important information for future conversations.",
-            key: "wiki.qaq.ModelTools.StoreMemoryTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var group: ModelToolGroup? {
-        .memory
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {

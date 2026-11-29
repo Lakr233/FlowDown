@@ -6,12 +6,15 @@
 //
 
 import ChatClientKit
-import ConfigurableKit
 import Foundation
 
-final class MTRecallMemoryTool: ConfigurableModelTool, @unchecked Sendable {
+final class MTRecallMemoryTool: MemoryModelTool, @unchecked Sendable {
     var interfaceName: String {
         String(localized: "Recall Memory")
+    }
+
+    var interfaceIcon: String {
+        "square.and.arrow.up"
     }
 
     var definition: ChatRequestBody.Tool {
@@ -25,21 +28,6 @@ final class MTRecallMemoryTool: ConfigurableModelTool, @unchecked Sendable {
             ],
             strict: true,
         )
-    }
-
-    static var controlObject: ConfigurableObject {
-        .init(
-            icon: "square.and.arrow.up",
-            title: "Recall Memory",
-            explain: "Allows AI to retrieve stored memories for context.",
-            key: "wiki.qaq.ModelTools.RecallMemoryTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var group: ModelToolGroup? {
-        .memory
     }
 
     func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {

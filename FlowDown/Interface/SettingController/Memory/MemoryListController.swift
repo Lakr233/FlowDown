@@ -28,6 +28,7 @@ class MemoryListController: UIViewController {
 
     init() {
         super.init(nibName: nil, bundle: nil)
+        title = String(localized: "Edit Memories")
     }
 
     @available(*, unavailable)

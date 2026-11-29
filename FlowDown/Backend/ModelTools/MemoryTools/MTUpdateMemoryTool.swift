@@ -6,12 +6,15 @@
 //
 
 import ChatClientKit
-import ConfigurableKit
 import Foundation
 
-final class MTUpdateMemoryTool: ConfigurableModelTool, @unchecked Sendable {
+final class MTUpdateMemoryTool: MemoryModelTool, @unchecked Sendable {
     var interfaceName: String {
         String(localized: "Update Memory")
+    }
+
+    var interfaceIcon: String {
+        "pencil.circle"
     }
 
     var definition: ChatRequestBody.Tool {
@@ -38,21 +41,6 @@ final class MTUpdateMemoryTool: ConfigurableModelTool, @unchecked Sendable {
             ],
             strict: true,
         )
-    }
-
-    static var controlObject: ConfigurableObject {
-        .init(
-            icon: "pencil.circle",
-            title: "Update Memory",
-            explain: "Allows AI to update existing memory content.",
-            key: "wiki.qaq.ModelTools.UpdateMemoryTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var group: ModelToolGroup? {
-        .memory
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
