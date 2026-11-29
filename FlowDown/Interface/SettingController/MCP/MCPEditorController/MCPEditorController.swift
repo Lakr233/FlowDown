@@ -25,14 +25,13 @@ class MCPEditorController: StackScrollController {
         cancellables.removeAll()
     }
 
-    let testFooterView = ConfigurableSectionFooterView()
     let doneBarItem = UIBarButtonItem(
         image: UIImage(systemName: "checkmark"),
         style: .done,
         target: nil,
         action: nil,
     )
-    /// Holds the advanced options; built each time it opens.
+    /// Holds the server's actions; built each time it opens.
     let moreActionsBarItem = UIBarButtonItem(
         image: UIImage(systemName: "ellipsis.circle"),
         style: .plain,
@@ -50,7 +49,7 @@ class MCPEditorController: StackScrollController {
         moreActionsBarItem.title = String(localized: "More Actions")
         moreActionsBarItem.accessibilityLabel = String(localized: "More Actions")
         moreActionsBarItem.menu = buildMoreActionsMenu()
-        updateNavigationItems()
+        navigationItem.rightBarButtonItems = [doneBarItem, moreActionsBarItem]
 
         MCPService.shared.servers
             .removeDuplicates()
@@ -108,7 +107,7 @@ class MCPEditorController: StackScrollController {
                 name: fileName,
                 pathExtension: "fdmcp",
                 title: "Export MCP Server",
-            ).run(anchor: view)
+            ).run(anchor: moreActionsBarItem, presenter: self)
         } catch {
             Logger.app.errorFile("failed to export MCP server: \(error)")
         }
@@ -251,91 +250,6 @@ class MCPEditorController: StackScrollController {
 
         setupAuthenticationViews(server)
 
-        // MARK: - Customization
-
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionHeaderView()
-                .with(header: "Customization"),
-        ) { $0.bottom /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
-        let nicknameView = ConfigurableInfoView().setTapBlock { view in
-            guard let client = MCPService.shared.server(with: self.serverId) else { return }
-            let input = AlertInputViewController(
-                title: "Edit Nickname",
-                message: "Custom display name for this MCP server.",
-                placeholder: "Nickname (Optional)",
-                text: client.name,
-            ) { output in
-                MCPService.shared.edit(identifier: self.serverId) {
-                    $0.update(\.name, to: output)
-                }
-                self.refreshUI()
-                view.configure(value: output.isEmpty ? String(localized: "Not Configured") : output)
-            }
-            view.parentViewController?.present(input, animated: true)
-        }
-        nicknameView.configure(icon: .init(systemName: "tag"))
-        nicknameView.configure(title: "Nickname")
-        nicknameView.configure(description: "Custom display name for this MCP server.")
-        nicknameView.configure(
-            value: server.name.isEmpty ? String(localized: "Not Configured") : server.name,
-        )
-        stackView.addArrangedSubviewWithMargin(nicknameView)
-        stackView.addArrangedSubview(SeparatorView())
-
-        // MARK: - Test
-
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionHeaderView()
-                .with(header: "Verification"),
-        ) { $0.bottom /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
-        let testAction = ConfigurableActionView { @MainActor [weak self] _ in
-            guard let self else { return }
-            testConfiguration()
-        }
-        testAction.configure(icon: UIImage(systemName: "testtube.2"))
-        testAction.configure(title: "Verify Configuration")
-        testAction.configure(description: "Verify the configuration of this MCP server and list available tools for your inform.")
-        stackView.addArrangedSubviewWithMargin(testAction)
-        stackView.addArrangedSubview(SeparatorView())
-        stackView.addArrangedSubviewWithMargin(testFooterView) { $0.top /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
-        // MARK: - Management
-
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionHeaderView()
-                .with(header: "Management"),
-        ) { $0.bottom /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
-        let exportOption = ConfigurableActionView { @MainActor [weak self] _ in
-            guard let self else { return }
-            exportTapped()
-        }
-        exportOption.configure(icon: UIImage(systemName: "square.and.arrow.up"))
-        exportOption.configure(title: "Export Server")
-        exportOption.configure(description: "Export this MCP server as a .fdmcp file for sharing or backup.")
-        stackView.addArrangedSubviewWithMargin(exportOption)
-        stackView.addArrangedSubview(SeparatorView())
-
-        let deleteAction = ConfigurableActionView { @MainActor [weak self] _ in
-            guard let self else { return }
-            deleteTapped()
-        }
-        deleteAction.configure(icon: UIImage(systemName: "trash"))
-        deleteAction.configure(title: "Delete Server")
-        deleteAction.configure(description: "Delete this MCP server permanently.")
-        deleteAction.titleLabel.textColor = .systemRed
-        deleteAction.iconView.tintColor = .systemRed
-        deleteAction.descriptionLabel.textColor = .systemRed
-        deleteAction.imageView.tintColor = .systemRed
-        stackView.addArrangedSubviewWithMargin(deleteAction)
-        stackView.addArrangedSubview(SeparatorView())
-
         stackView.addArrangedSubviewWithMargin(UIView())
 
         // MARK: FOOTER
@@ -422,7 +336,6 @@ extension MCPEditorController {
     }
 
     func refreshUI() {
-        updateNavigationItems()
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         setupContentViews()
         applySeparatorConstraints()
@@ -459,11 +372,17 @@ extension MCPEditorController {
             }
             let tools = try result.get()
             await completionHandler {
-                Indicator.present(
+                // Lists the tools the server offers.
+                let alert = AlertViewController(
                     title: "Configuration Verified",
-                    referencingView: self.view,
-                )
-                self.testFooterView.with(footer: "Available tool(s): \(tools)")
+                    message: "Available tool(s): \(tools)",
+                ) { context in
+                    context.allowSimpleDispose()
+                    context.addAction(title: "OK", attribute: .accent) {
+                        context.dispose()
+                    }
+                }
+                self.present(alert, animated: true)
             }
         }
     }

@@ -2115,6 +2115,12 @@
             "state" : "translated",
             "value" : "高级"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "進階"
+          }
         }
       }
     },
@@ -7189,6 +7195,12 @@
             "state" : "translated",
             "value" : "Client ID…"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
         }
       }
     },
@@ -11288,52 +11300,6 @@
         }
       }
     },
-    "Customization" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Anpassung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Customization"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Personalización"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Personnalisation"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタマイズ"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 설정"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "个性化"
-          }
-        }
-      }
-    },
     "Dark" : {
       "localizations" : {
         "de" : {
@@ -12204,52 +12170,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "删除模板"
-          }
-        }
-      }
-    },
-    "Delete this MCP server permanently." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diesen MCP-Server dauerhaft löschen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Delete this MCP server permanently."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eliminar este servidor MCP de forma permanente."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Supprimez définitivement ce serveur MCP."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この MCP サーバーを完全に削除します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 MCP 서버를 영구적으로 삭제합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "永久删除这个 MCP 服务器。"
           }
         }
       }
@@ -14324,7 +14244,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "닉네임 편집"
+            "value" : "별명 편집"
           }
         },
         "zh-Hans" : {
@@ -16666,52 +16586,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "导出对话模板到文件以便共享。"
-          }
-        }
-      }
-    },
-    "Export this MCP server as a .fdmcp file for sharing or backup." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diesen MCP-Server als .fdmcp-Datei zum Teilen oder Backup exportieren."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export this MCP server as a .fdmcp file for sharing or backup."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporta este servidor MCP como archivo .fdmcp para compartirlo o respaldarlo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportez ce serveur MCP en fichier .fdmcp pour le partage ou la sauvegarde."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この MCP サーバーを .fdmcp として共有・バックアップ用にエクスポートします。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 MCP 서버를 공유 또는 백업용 .fdmcp 파일로 내보냅니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "将此 MCP 服务器配置导出为 .fdmcp 文件用于备份或共享。"
           }
         }
       }
@@ -20735,6 +20609,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Client ID 改回自动"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID 改回自動"
           }
         }
       }
@@ -27801,6 +27681,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "昵称"
+          }
+        }
+      }
+    },
+    "Nickname…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spitzname…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nickname…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apodo…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Surnom…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ニックネーム…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "별명…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "昵称…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暱稱…"
           }
         }
       }
@@ -48884,52 +48816,6 @@
         }
       }
     },
-    "Verification" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verifizierung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verification"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verificación"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérification"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "検証"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "검증"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证"
-          }
-        }
-      }
-    },
     "Verified Model Only" : {
       "localizations" : {
         "de" : {
@@ -49156,52 +49042,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "验证模型"
-          }
-        }
-      }
-    },
-    "Verify the configuration of this MCP server and list available tools for your inform." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Konfiguration dieses MCP-Servers prüfen und verfügbare Tools auflisten."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verify the configuration of this MCP server and list available tools for your inform."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verifica la configuración de este servidor MCP y lista las herramientas disponibles para tu referencia."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérifiez la configuration de ce serveur MCP et listez les outils disponibles pour information."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この MCP サーバーの設定を検証し、利用可能なツールを一覧表示します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 MCP 서버 구성을 검증하고 사용 가능한 도구를 나열합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证此 MCP 服务器的配置文件并列出可用的工具列表。"
           }
         }
       }
