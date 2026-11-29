@@ -26,18 +26,31 @@ class MCPEditorController: StackScrollController {
     }
 
     let testFooterView = ConfigurableSectionFooterView()
+    let doneBarItem = UIBarButtonItem(
+        image: UIImage(systemName: "checkmark"),
+        style: .done,
+        target: nil,
+        action: nil,
+    )
+    /// Holds the advanced options; built each time it opens.
+    let moreActionsBarItem = UIBarButtonItem(
+        image: UIImage(systemName: "ellipsis.circle"),
+        style: .plain,
+        target: nil,
+        action: nil,
+    )
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .background
 
-        navigationItem.rightBarButtonItem = .init(
-            image: UIImage(systemName: "checkmark"),
-            style: .done,
-            target: self,
-            action: #selector(checkTapped),
-        )
-        navigationItem.rightBarButtonItem?.title = String(localized: "Done")
+        doneBarItem.target = self
+        doneBarItem.action = #selector(checkTapped)
+        doneBarItem.title = String(localized: "Done")
+        moreActionsBarItem.title = String(localized: "More Actions")
+        moreActionsBarItem.accessibilityLabel = String(localized: "More Actions")
+        moreActionsBarItem.menu = buildMoreActionsMenu()
+        updateNavigationItems()
 
         MCPService.shared.servers
             .removeDuplicates()
@@ -406,23 +419,10 @@ extension MCPEditorController {
         statusView.configure(value: statusText)
         stackView.addArrangedSubviewWithMargin(statusView)
         stackView.addArrangedSubview(SeparatorView())
-
-        let manualClient = oauth.manualClient(for: server)
-        let clientView = ConfigurableInfoView().setTapBlock { [weak self] _ in
-            guard let self else { return }
-            MCPSignInFlow.promptClientID(serverID: serverId, from: self) { [weak self] in
-                self?.refreshUI()
-            }
-        }
-        clientView.configure(icon: .init(systemName: "person.text.rectangle"))
-        clientView.configure(title: "Client ID")
-        clientView.configure(description: "Only needed if this server can't set up sign-in for FlowDown on its own. When you register FlowDown with the server, use flowdown://mcp-oauth/callback as the redirect URI.")
-        clientView.configure(value: manualClient?.clientID ?? String(localized: "Automatic"))
-        stackView.addArrangedSubviewWithMargin(clientView)
-        stackView.addArrangedSubview(SeparatorView())
     }
 
     func refreshUI() {
+        updateNavigationItems()
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         setupContentViews()
         applySeparatorConstraints()

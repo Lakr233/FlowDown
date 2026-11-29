@@ -47,48 +47,48 @@
         }
       }
     },
-    "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID in this server's settings, then sign in." : {
+    "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID from the ⋯ menu in this server's settings, then sign in." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ erfordert eine Anmeldung, die sich aber nicht automatisch einrichten lässt. Gib in den Einstellungen dieses Servers eine Client ID ein und melde dich dann an."
+            "value" : "%@ erfordert eine Anmeldung, die sich aber nicht automatisch einrichten lässt. Gib über das ⋯-Menü in den Einstellungen dieses Servers eine Client ID ein und melde dich dann an."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID in this server's settings, then sign in."
+            "value" : "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID from the ⋯ menu in this server's settings, then sign in."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ requiere que inicies sesión, pero no se puede configurar automáticamente. Introduce un Client ID en los ajustes de este servidor y luego inicia sesión."
+            "value" : "%@ requiere que inicies sesión, pero no se puede configurar automáticamente. Introduce un Client ID desde el menú ⋯ en los ajustes de este servidor y luego inicia sesión."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ nécessite que vous vous connectiez, mais la connexion ne peut pas être configurée automatiquement. Saisissez un Client ID dans les réglages de ce serveur, puis connectez-vous."
+            "value" : "%@ nécessite que vous vous connectiez, mais la connexion ne peut pas être configurée automatiquement. Saisissez un Client ID depuis le menu ⋯ dans les réglages de ce serveur, puis connectez-vous."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ にはサインインが必要ですが、自動では設定できません。このサーバーの設定で Client ID を入力してから、サインインしてください。"
+            "value" : "%@ にはサインインが必要ですが、自動では設定できません。このサーバーの設定の ⋯ メニューで Client ID を入力してから、サインインしてください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@에 로그인해야 하지만 자동으로 설정할 수 없습니다. 이 서버의 설정에서 Client ID를 입력한 다음 로그인하세요."
+            "value" : "%@에 로그인해야 하지만 자동으로 설정할 수 없습니다. 이 서버 설정의 ⋯ 메뉴에서 Client ID를 입력한 다음 로그인하세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ 需要登录，但无法自动设置。请先在这个服务器的设置里填写 Client ID，再登录。"
+            "value" : "%@ 需要登录，但无法自动设置。请先在这个服务器设置页的 ⋯ 菜单里填写 Client ID，再登录。"
           }
         }
       }
@@ -2068,6 +2068,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "调整标记文本的字体大小。"
+          }
+        }
+      }
+    },
+    "Advanced" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erweitert"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avanzado"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avancé"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "詳細"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고급"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级"
           }
         }
       }
@@ -7096,6 +7142,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Client ID"
+          }
+        }
+      }
+    },
+    "Client ID…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
           }
         }
       }
@@ -20597,6 +20689,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "今天的额度已用完，明天再试。"
+          }
+        }
+      }
+    },
+    "Use Automatic Client ID" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatische Client ID verwenden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Automatic Client ID"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usar Client ID automático"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utiliser un Client ID automatique"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID を自動に戻す"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "자동 Client ID 사용"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID 改回自动"
           }
         }
       }

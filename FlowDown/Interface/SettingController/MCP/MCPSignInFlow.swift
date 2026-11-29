@@ -67,18 +67,33 @@ enum MCPSignInFlow {
         controller.present(alert, animated: true)
     }
 
+    /// Where the Client ID prompt was opened from.
+    enum ClientIDPromptContext {
+        /// Signing in found that the server can't register FlowDown itself.
+        case signIn
+        /// Chosen ahead of time from the server's advanced options.
+        case settings
+    }
+
     /// Asks for a Client ID, then an optional client secret. An empty Client
     /// ID removes the stored one.
     static func promptClientID(
         serverID: ModelContextServer.ID,
         from controller: UIViewController,
+        context: ClientIDPromptContext = .signIn,
         then: (@MainActor () -> Void)? = nil,
     ) {
         guard let server = MCPService.shared.server(with: serverID) else { return }
         let existing = MCPService.shared.oauth.manualClient(for: server)
+        let message: String.LocalizationValue = switch context {
+        case .signIn:
+            "Enter the Client ID you got when registering FlowDown with this server. Use flowdown://mcp-oauth/callback as the redirect URI."
+        case .settings:
+            "Only needed if this server can't set up sign-in for FlowDown on its own. When you register FlowDown with the server, use flowdown://mcp-oauth/callback as the redirect URI."
+        }
         let idInput = AlertInputViewController(
             title: "Client ID",
-            message: "Enter the Client ID you got when registering FlowDown with this server. Use flowdown://mcp-oauth/callback as the redirect URI.",
+            message: message,
             placeholder: "Client ID",
             text: existing?.clientID ?? "",
         ) { clientID in
