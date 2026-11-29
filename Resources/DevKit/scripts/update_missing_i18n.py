@@ -331,7 +331,7 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         "fr": "Ce jeton est envoyé comme identifiant Bearer dans l’en-tête Authorization.",
         "ja": "このトークンは Authorization ヘッダーの Bearer 認証情報として送信されます。",
         "ko": "이 토큰은 Authorization 헤더의 Bearer 인증 정보로 전송됩니다.",
-        "zh-Hans": "此令牌会作为 Bearer 凭据通过 Authorization 标头发送。",
+        "zh-Hans": "此令牌会作为 Bearer 凭据通过 Authorization 请求头发送。",
     },
     "This token is sent as a Bearer credential in the Authorization header. Leave it blank if the endpoint does not require authentication.": {
         "de": "Dieses Token wird als Bearer-Zugangsdaten im Authorization-Header gesendet. Lassen Sie es leer, wenn der Endpunkt keine Authentifizierung erfordert.",
@@ -339,7 +339,7 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         "fr": "Ce jeton est envoyé comme identifiant Bearer dans l’en-tête Authorization. Laissez-le vide si le point de terminaison ne nécessite pas d’authentification.",
         "ja": "このトークンは Authorization ヘッダーの Bearer 認証情報として送信されます。エンドポイントで認証が不要な場合は空欄にしてください。",
         "ko": "이 토큰은 Authorization 헤더의 Bearer 인증 정보로 전송됩니다. 엔드포인트에 인증이 필요하지 않으면 비워 두세요.",
-        "zh-Hans": "此令牌会作为 Bearer 凭据通过 Authorization 标头发送。如果端点不需要身份验证，请留空。",
+        "zh-Hans": "此令牌会作为 Bearer 凭据通过 Authorization 请求头发送。如果端点不需要身份验证，请留空。",
     },
     "Would you like to apply the new Authorization token to all models with the same inference endpoint and current token?": {
         "de": "Möchten Sie das neue Autorisierungs-Token auf alle Modelle mit demselben Inferenzendpunkt und dem aktuellen Token anwenden?",
@@ -691,7 +691,7 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         ),
         "zh-Hans": (
             "**欢迎使用浮望 🐦**，一款注重隐私、极速流畅且轻量高效的 LLM 客户端。\n\n"
-            "你可以使用 Apple Intelligence，或在支持的设备上 _运行本地模型_。也可以使用自己的服务提供商 _配置云端模型_。\n\n"
+            "你可以使用 Apple 智能，或在支持的设备上 _运行本地模型_。也可以使用自己的服务提供商 _配置云端模型_。\n\n"
             "💡 更多信息，请查阅[用户手册](https://flowdown.ai/docs/)。\n\n"
             "---\n**接下来可以做些什么？**\n\n"
             "1.  _选择或添加新模型_，然后 **开始一个新对话**。\n"
