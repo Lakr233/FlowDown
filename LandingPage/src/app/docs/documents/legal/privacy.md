@@ -16,7 +16,7 @@ FlowDown respects and protects your privacy. This policy explains our principles
 ### CloudKit Sync
 
 - iCloud storage is provided by Apple; data is stored in your personal iCloud container with Apple encryption.
-- You can disable **Settings → Data Control → iCloud Sync** anytime. Turning it off stops new uploads; run **Delete iCloud Data** to clear existing cloud data.
+- You can disable **Settings → Data Control → iCloud Sync** anytime. Turning it off stops new uploads; to clear existing cloud data, use **Erase All Data** while sync is on, or **Reset and Delete iCloud Data**, under **Settings → Data → Maintenance**.
 - Operations such as “reset sync state” run locally only; we do not operate developer servers for sync.
 
 ## Support & Diagnostics

@@ -5,9 +5,7 @@
 //  Created by 秋星桥 on 1/31/25.
 //
 
-import AlertController
 import Combine
-import ConfigurableKit
 import Foundation
 import Storage
 
@@ -31,32 +29,10 @@ extension ConversationManager {
 
 extension ConversationManager {
     static let removeAllEditorObjectsPublisher: PassthroughSubject<Void, Never> = .init()
-    static let removeAllEditorObjects: ConfigurableObject = .init(
-        icon: "eraser",
-        title: "Clear Editing",
-        explain: "This will delete all edits, including unsent conversation text and attachments.",
-        ephemeralAnnotation: .action { controller in
-            let alert = AlertViewController(
-                title: "Clear Editing",
-                message: "This will delete all edits, including unsent conversation text and attachments.",
-            ) { context in
-                context.allowSimpleDispose()
-                context.addAction(title: "Cancel") {
-                    context.dispose()
-                }
-                context.addAction(title: "Clear", attribute: .accent) {
-                    context.dispose {
-                        ConversationManager.shared.clearRichEditorObject()
-                        removeAllEditorObjectsPublisher.send(())
-                        Indicator.present(
-                            title: "Done",
-                            preset: .done,
-                            referencingView: controller.view,
-                        )
-                    }
-                }
-            }
-            controller.present(alert, animated: true)
-        },
-    )
+
+    /// Deletes the unsent text and attachments of every conversation, including the one on screen.
+    func removeAllEditorObjects() {
+        clearRichEditorObject()
+        Self.removeAllEditorObjectsPublisher.send(())
+    }
 }

@@ -2,13 +2,11 @@
 //  SettingContent+Maintenance.swift
 //  FlowDown
 //
-//  The Conversation, Cache and Reset sections, moved out of Data Control.
+//  Clean Up, Erase All Data and Reset, moved out of Data Control.
 //
 
 import AlertController
 import ConfigurableKit
-import Digger
-import Logger
 import Storage
 import UIKit
 
@@ -33,225 +31,117 @@ extension SettingController.SettingContent {
             super.setupContentViews()
             stackView.addArrangedSubview(SeparatorView())
 
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Conversation",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
+            for object in [Self.cleanUp, Self.eraseAllData, Self.reset] {
+                stackView.addArrangedSubviewWithMargin(object.createView())
+                stackView.addArrangedSubview(SeparatorView())
+            }
+        }
+    }
+}
 
-            let deleteAllConv = ConfigurableObject(
-                icon: "trash",
-                title: "Delete All Conversations",
-                explain: "Delete all conversations and related data.",
-                ephemeralAnnotation: .action { controller in
-                    let alert = AlertViewController(
-                        title: "Delete All Conversations",
-                        message: "Are you sure you want to delete all conversations and related data?",
-                    ) { context in
-                        context.addAction(title: "Cancel") {
-                            context.dispose()
-                        }
-                        context.addAction(title: "Erase All", attribute: .accent) {
-                            context.dispose { ConversationManager.shared.eraseAll()
-                                Indicator.present(
-                                    title: "Deleted",
-                                    referencingView: controller.view,
-                                )
-                            }
-                        }
+private extension SettingController.SettingContent.MaintenanceController {
+    static var cleanUp: ConfigurableObject {
+        ConfigurableObject(
+            icon: "sparkles",
+            title: "Clean Up",
+            explain: "Clear the cache, temporary files, and unsent drafts.",
+            ephemeralAnnotation: .action { controller in
+                let alert = AlertViewController(
+                    title: "Clean Up",
+                    message: "Your conversations and settings won't be affected.",
+                ) { context in
+                    context.addAction(title: "Cancel") {
+                        context.dispose()
                     }
-                    controller.present(alert, animated: true)
-                },
-            ).createView()
-            stackView.addArrangedSubviewWithMargin(deleteAllConv)
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(ConversationManager.removeAllEditorObjects.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "These operations cannot be undone.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Cache",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            let downloadCache = ConfigurableObject(
-                icon: "snowflake",
-                title: "Clean Cache",
-                explain: "Clean image caches, remove partial downloads and more.",
-                ephemeralAnnotation: .action { controller in
-                    let alert = AlertViewController(
-                        title: "Clean Cache",
-                        message: "Are you sure you want to clean the cache? This will also delete partial downloads.",
-                    ) { context in
-                        context.addAction(title: "Cancel") {
-                            context.dispose()
-                        }
-                        context.addAction(title: "Clear", attribute: .accent) {
-                            DiggerCache.cleanDownloadFiles()
-                            DiggerCache.cleanDownloadTempFiles()
-                            LogStore.shared.clear()
-                            LogStore.shared.clearLegacyCacheDirectory()
+                    context.addAction(title: "Clean Up", attribute: .accent) {
+                        context.dispose {
+                            DataMaintenance.cleanUp()
                             Indicator.present(
                                 title: "Cleaned",
                                 referencingView: controller.view,
                             )
-                            context.dispose {}
                         }
                     }
-                    controller.present(alert, animated: true)
-                },
-            ).createView()
+                }
+                controller.present(alert, animated: true)
+            },
+        )
+    }
 
-            stackView.addArrangedSubviewWithMargin(downloadCache)
-            stackView.addArrangedSubview(SeparatorView())
+    static var eraseAllData: ConfigurableObject {
+        ConfigurableObject(
+            icon: "trash",
+            title: "Erase All Data",
+            explain: "Delete all conversations, memories, models, and other data, but keep settings.",
+            ephemeralAnnotation: .action { controller in
+                let alert = AlertViewController(
+                    title: "Erase All Data?",
+                    message: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.",
+                ) { context in
+                    context.addAction(title: "Cancel") {
+                        context.dispose()
+                    }
+                    context.addAction(title: "Erase All", attribute: .accent) {
+                        context.dispose {
+                            // A failure shows its error; the transaction leaves the data as it was.
+                            Indicator.progress(title: "Deleting...", controller: controller) { completion in
+                                try await DataMaintenance.eraseAllData()
+                                await completion {
+                                    Indicator.present(
+                                        title: "Deleted",
+                                        referencingView: controller.view,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                controller.present(alert, animated: true)
+            },
+        )
+    }
 
-            let removeTempDir = ConfigurableObject(
-                icon: "folder.badge.minus",
-                title: "Reset Temporary Items",
-                explain: "This will remove all contents inside temporary directory.",
-                ephemeralAnnotation: .action { controller in
-                    let alert = AlertViewController(
-                        title: "Reset Temporary Items",
-                        message: "Are you sure you want to remove all content inside temporary directory?",
-                    ) { context in
+    static var reset: ConfigurableObject {
+        ConfigurableObject(
+            icon: "arrow.counterclockwise",
+            title: "Reset",
+            explain: "Delete all data and restore default settings, like a fresh install.",
+            ephemeralAnnotation: .action { controller in
+                // Deleting the iCloud data needs the sync engine, which runs only while iCloud Sync is on.
+                let canDeleteICloudData = SyncEngine.isCloudSyncSupported && SyncEngine.isSyncEnabled
+                let alert = AlertViewController(
+                    title: "Reset Everything?",
+                    message: "All data on this device is deleted and settings return to their defaults. This can't be undone. The app will close afterward.",
+                ) { context in
+                    let addCancel = {
                         context.addAction(title: "Cancel") {
                             context.dispose()
                         }
-                        context.addAction(title: "Reset", attribute: .accent) {
-                            context.dispose {
-                                let tempDir = FileManager.default.temporaryDirectory
-                                try? FileManager.default.removeItem(at: tempDir)
-                                try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                                Indicator.present(
-                                    title: "Done",
-                                    referencingView: controller.view,
-                                )
-                            }
+                    }
+                    // Two buttons sit side by side with Cancel first, three stack with Cancel last.
+                    if !canDeleteICloudData { addCancel() }
+                    context.addAction(title: "Reset", attribute: .accent) {
+                        context.dispose {
+                            await DataMaintenance.reset()
                         }
                     }
-                    controller.present(alert, animated: true)
-                },
-            ).createView()
-
-            stackView.addArrangedSubviewWithMargin(removeTempDir)
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "Usually, you don't need to clean caches and temporary files. But if you have any issues, try these.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Reset",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Bring back Delete iCloud Data (dangerous)
-            if SyncEngine.isCloudSyncSupported {
-                let deleteICloud = ConfigurableObject(
-                    icon: "icloud.slash",
-                    title: "Delete iCloud Data ...",
-                    explain: "Delete data stored in iCloud.",
-                    ephemeralAnnotation: .action { controller in
-                        guard SyncEngine.isSyncEnabled else {
-                            let alert = AlertViewController(
-                                title: "Error Occurred",
-                                message: "iCloud synchronization is not enabled",
-                            ) { context in
-                                context.addAction(title: "OK", attribute: .accent) {
-                                    context.dispose()
-                                }
-                            }
-                            controller.present(alert, animated: true)
-                            return
-                        }
-
-                        let alert = AlertViewController(
-                            title: "Delete iCloud Data",
-                            message: "This will remove your synced data from iCloud for this app. Local data on this device will remain.",
-                        ) { context in
-                            context.addAction(title: "Cancel") {
-                                context.dispose()
-                            }
-                            context.addAction(title: "Delete", attribute: .accent) {
-                                context.dispose {
-                                    Indicator.progress(title: "Deleting...", controller: controller) { completion in
-                                        try await syncEngine.deleteServerData()
-                                        await completion {}
+                    if canDeleteICloudData {
+                        context.addAction(title: "Reset and Delete iCloud Data", attribute: .accent) {
+                            context.dispose {
+                                // A failed deletion shows its error and leaves this device as it is.
+                                Indicator.progress(title: "Deleting...", controller: controller) { completion in
+                                    try await DataMaintenance.deleteICloudData()
+                                    await completion {
+                                        await DataMaintenance.reset()
                                     }
                                 }
                             }
                         }
-                        controller.present(alert, animated: true)
-                    },
-                ).createView()
-                stackView.addArrangedSubviewWithMargin(deleteICloud)
-                stackView.addArrangedSubview(SeparatorView())
-            } else {
-                let deleteICloud = ConfigurableObject(
-                    icon: "icloud.slash",
-                    title: "Delete iCloud Data ...",
-                    explain: "Not available on this iOS version.",
-                    ephemeralAnnotation: .action { _ in },
-                ).createView()
-                deleteICloud.isUserInteractionEnabled = false
-                stackView.addArrangedSubviewWithMargin(deleteICloud)
-                stackView.addArrangedSubview(SeparatorView())
-            }
-
-            let resetApp = ConfigurableObject(
-                icon: "arrow.counterclockwise",
-                title: "Reset App",
-                explain: "If you encounter any issues, you can try to reset the app. This will remove all content and reset the entire database.",
-                ephemeralAnnotation: .action { controller in
-                    let alert = AlertViewController(
-                        title: "Reset App",
-                        message: "Are you sure you want to remove all content and reset the entire database? App will close after reset.",
-                    ) { context in
-                        context.addAction(title: "Cancel") {
-                            context.dispose()
-                        }
-                        context.addAction(title: "Reset", attribute: .accent) {
-                            context.dispose {
-                                // 停掉同步,避免同步继续执行会占用db连接，导致后面无法关闭db
-                                try? await syncEngine.stopSyncIfNeeded()
-                                SyncEngine.resetCachedState()
-                                try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory)
-                                try? FileManager.default.removeItem(at: ModelManager.shared.localModelDir)
-
-                                // 在主线程中释放db链接
-                                sdb.reset()
-                                terminateApplication()
-                            }
-                        }
+                        addCancel()
                     }
-                    controller.present(alert, animated: true)
-                },
-            ).createView()
-
-            stackView.addArrangedSubviewWithMargin(resetApp)
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "These operations cannot be undone.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-        }
+                }
+                controller.present(alert, animated: true)
+            },
+        )
     }
 }

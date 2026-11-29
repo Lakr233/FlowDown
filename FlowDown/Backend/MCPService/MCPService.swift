@@ -545,7 +545,7 @@ class MCPService: NSObject {
         }
     }
 
-    private func purgeOrphanedAuthorization() {
+    func purgeOrphanedAuthorization() {
         let known = Set(sdb.modelContextServerList().map(\.id))
         let oauth = oauth
         Task.detached(priority: .utility) { oauth.purge(keeping: known) }

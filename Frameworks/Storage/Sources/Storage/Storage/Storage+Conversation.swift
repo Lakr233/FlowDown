@@ -249,18 +249,6 @@ public extension Storage {
         return newIdentifier
     }
 
-    func conversationsDrop() {
-        try? db.run { handle -> Bool in
-            do {
-                try self.executeEraseAllConversations(handle: handle)
-                return true
-            } catch {
-                assertionFailure(error.localizedDescription)
-                return false
-            }
-        }
-    }
-
     func conversationMarkDelete(conversationId: Conversation.ID, handle: Handle) throws {
         guard !conversationId.isEmpty else {
             return
@@ -319,7 +307,9 @@ public extension Storage {
         try pendingUploadEnqueue(sources: convs.map { ($0, .delete) }, handle: handle)
     }
 
-    private func executeEraseAllConversations(handle: Handle) throws {
+    /// Marks every conversation, message, attachment and summary removed and queues the deletions.
+    /// - Parameter handle: The handle of the enclosing transaction.
+    internal func executeEraseAllConversations(handle: Handle) throws {
         try conversationMarkDelete(handle: handle)
         try messageMarkDelete(skipAttachment: true, handle: handle)
         try attachmentsMarkDelete(handle: handle)

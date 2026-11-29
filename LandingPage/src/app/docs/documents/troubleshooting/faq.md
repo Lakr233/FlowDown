@@ -18,7 +18,7 @@ This page collects common FlowDown questions. If you still need help, see the [I
 
 **How do I enable iCloud sync?**
 
-- Sign in with iCloud, then turn on **Settings → Data → iCloud Sync**. If you hit issues, try toggling sync off and on; if that doesn't help, use **Delete iCloud Data** under **Settings → Data → Maintenance** to clear synced data and start fresh. Still stuck, export logs under **Settings → Support**.
+- Sign in with iCloud, then turn on **Settings → Data → iCloud Sync**. If you hit issues, try toggling sync off and on; if that doesn't help, use **Reset and Delete iCloud Data** under **Settings → Data → Maintenance → Reset** to delete the data on this device and in iCloud and start fresh. Export a backup first if you want to keep it. Still stuck, export logs under **Settings → Support**.
 - See [Data Backup & Reset](../settings/data_backup.md) for detailed steps and safeguards.
 
 **Can I back up or reset data?**

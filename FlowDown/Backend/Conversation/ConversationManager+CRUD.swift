@@ -135,20 +135,35 @@ extension ConversationManager {
         ConversationSessionManager.shared.invalidateSession(for: identifier)
     }
 
-    func eraseAll() {
-        // Capture the identifiers first: after the drop, scanAll no longer
-        // lists the erased conversations, so their sessions would stay cached
-        // and a running reply would keep streaming into deleted rows.
+    /// Stops every running reply before Erase All Data and returns the conversations it erases.
+    ///
+    /// A reply still running would write its message back after the erase, so the replies get
+    /// up to the timeout to end and finish their last write.
+    @MainActor
+    func endAllRepliesBeforeErase(timeout: Duration = .seconds(10)) async -> [Conversation.ID] {
+        // Capture the identifiers first: after the erase, scanAll no longer
+        // lists the erased conversations, so their sessions would stay cached.
         let erasedIdentifiers = Array(conversations.value.keys)
-        for identifier in erasedIdentifiers {
-            ConversationSessionManager.shared.cachedSession(for: identifier)?.cancelCurrentTask {}
+        let sessions = erasedIdentifiers.compactMap {
+            ConversationSessionManager.shared.cachedSession(for: $0)
         }
-        sdb.conversationsDrop()
+        for session in sessions {
+            session.cancelCurrentTask {}
+        }
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while sessions.contains(where: { $0.currentTask != nil }), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return erasedIdentifiers
+    }
+
+    /// Forgets the erased conversations, their sessions and the drafts after Erase All Data.
+    @MainActor
+    func didEraseAllData(erasedConversations: [Conversation.ID]) {
         clearRichEditorObject()
         ConversationManager.shouldShowGuideMessage = true
         scanAll()
-        // Clear all cached sessions after mass deletion
-        for identifier in erasedIdentifiers {
+        for identifier in erasedConversations {
             ConversationSessionManager.shared.invalidateSession(for: identifier)
         }
     }
