@@ -62,14 +62,49 @@ enum FloatingChrome {
         max(0, controlBottom) + pageTail
     }
 
+    /// How far the Home indicator's top edge stands above the bottom edge,
+    /// measured by the designer (Colo, 2026-11-29) on the owner's iPhone Duo
+    /// folded (@3x, 466 × 678 pt, bottom safe area 34). There is no API for
+    /// the indicator's frame, so this is taken as the bottom of a used
+    /// bottom safe area; nothing tappable stands in it. The safe area stays
+    /// the same while the indicator hides itself, so nothing moves then.
+    static let homeIndicatorZone: CGFloat = 13
+
+    /// How far a page's bottom row stands above the Home indicator's top
+    /// (designer, Colo, 2026-11-29).
+    static let homeIndicatorClearance: CGFloat = 8
+
     /// How far a page's bottom row (the input's model row, the sidebar's
-    /// settings row) stands above the bottom edge: just clear of the bottom
-    /// safe area where it is used (the Home indicator), and `margin`, the
-    /// page's side margin, where there is none or it goes unused. Never the
-    /// safe area plus a margin of our own (product lead and designer,
-    /// 2026-11-29).
-    static func bottomRowInset(safeAreaBottom: CGFloat, unused: CGFloat, margin: CGFloat) -> CGFloat {
-        max(safeAreaBottom - unused, margin)
+    /// settings and search buttons) stands above the bottom of its view:
+    /// `homeIndicatorClearance` above the Home indicator's top where the
+    /// bottom safe area is used (21 pt on an iPhone in portrait or a folded
+    /// Duo), and `margin`, the page's side margin, where there is none or
+    /// it goes unused, as on an open Duo held wide. Never below `margin`.
+    /// `raisedBy` is how far the view's bottom stands above the window's,
+    /// as the chat card's does beside the open sidebar, which brings the
+    /// indicator's top that much closer (designer, Colo, 2026-11-29).
+    static func bottomRowInset(
+        safeAreaBottom: CGFloat,
+        unused: CGFloat,
+        margin: CGFloat,
+        raisedBy: CGFloat = 0,
+    ) -> CGFloat {
+        guard safeAreaBottom - unused > 0 else { return margin }
+        return max(homeIndicatorZone + homeIndicatorClearance - max(0, raisedBy), margin)
+    }
+
+    /// `bottomRowInset` for `view` in its window.
+    static func bottomRowInset(of view: UIView, margin: CGFloat) -> CGFloat {
+        var raisedBy: CGFloat = 0
+        if let window = view.window {
+            raisedBy = window.bounds.maxY - view.convert(view.bounds, to: window).maxY
+        }
+        return bottomRowInset(
+            safeAreaBottom: view.safeAreaInsets.bottom,
+            unused: unusedBottomSafeArea(of: view),
+            margin: margin,
+            raisedBy: raisedBy,
+        )
     }
 
     /// The bottom safe area nothing is drawn in: all of it on an open iPhone

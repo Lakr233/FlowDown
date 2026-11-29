@@ -128,16 +128,13 @@ extension MainController {
     }
 
     /// How far the sidebar column ends above the bottom of the safe area,
-    /// so its settings row stands `FloatingChrome.bottomRowInset` above the
-    /// bottom edge, with the column's 20 pt side margin where the bottom
-    /// safe area is empty or goes unused. Below zero it reaches into it.
+    /// so its settings and search buttons stand `FloatingChrome.bottomRowInset`
+    /// above the bottom edge: 8 pt above the Home indicator, or the column's
+    /// 20 pt side margin where the bottom safe area is empty or goes unused.
+    /// Below zero it reaches into it.
     var sidebarBottomInset: CGFloat {
-        let safeBottom = view.safeAreaInsets.bottom
-        return FloatingChrome.bottomRowInset(
-            safeAreaBottom: safeBottom,
-            unused: FloatingChrome.unusedBottomSafeArea(of: view),
-            margin: Self.relaxedLayoutSpacing,
-        ) - safeBottom
+        FloatingChrome.bottomRowInset(of: view, margin: Self.relaxedLayoutSpacing)
+            - view.safeAreaInsets.bottom
     }
 
     func setupLayoutAsRelaxedStyle() {
