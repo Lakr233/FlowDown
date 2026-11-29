@@ -31,6 +31,9 @@ extension SettingController.SettingContent {
             action: nil,
         )
 
+        /// The stored memories, listed under the settings.
+        private let memoryListView = MemoryListView()
+
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .background
@@ -54,7 +57,16 @@ extension SettingController.SettingContent {
                     Task { await self.clearAllMemories(from: self) }
                 },
             ])
-            navigationItem.rightBarButtonItem = actionsBarItem
+            let addMemoryBarItem = UIBarButtonItem(
+                systemItem: .add,
+                primaryAction: UIAction { [weak self] _ in
+                    self?.memoryListView.addMemory()
+                },
+            )
+            navigationItem.rightBarButtonItems = [actionsBarItem, addMemoryBarItem]
+
+            memoryListView.presenter = self
+            memoryListView.reload()
         }
 
         override func setupContentViews() {
@@ -64,13 +76,31 @@ extension SettingController.SettingContent {
             stackView.addArrangedSubviewWithMargin(MemorySetting.configurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
 
-            let editMemories = ConfigurableObject(
-                icon: "square.and.pencil",
-                title: "Edit Memories",
-                explain: "Browse, search, and manage stored memories.",
-                ephemeralAnnotation: .page { MemoryListController() },
-            ).createView()
-            stackView.addArrangedSubviewWithMargin(editMemories)
+            // Proactive Memory Section
+            stackView.addArrangedSubviewWithMargin(
+                ConfigurableSectionHeaderView().with(
+                    header: "Proactive Memory",
+                ),
+            ) { $0.bottom /= 2 }
+            stackView.addArrangedSubview(SeparatorView())
+
+            stackView.addArrangedSubviewWithMargin(MemoryProactiveProvisionSetting.configurableObject.createView())
+            stackView.addArrangedSubview(SeparatorView())
+
+            stackView.addArrangedSubviewWithMargin(
+                ConfigurableSectionFooterView().with(
+                    footer: "Choose how we proactively shares stored memories with the model during conversations and automations. This includes system Shortcuts.",
+                ),
+            ) { $0.top /= 2 }
+            stackView.addArrangedSubview(SeparatorView())
+
+            // Memory List Section
+            stackView.addArrangedSubviewWithMargin(
+                ConfigurableSectionHeaderView().with(
+                    header: "Memory List",
+                ),
+            ) { $0.bottom /= 2 }
+            stackView.addArrangedSubview(memoryListView)
             stackView.addArrangedSubview(SeparatorView())
         }
 
@@ -140,6 +170,7 @@ extension SettingController.SettingContent {
                         do {
                             try await MemoryStore.shared.deleteAllMemoriesAsync()
                             await MainActor.run {
+                                self.memoryListView.reload()
                                 Indicator.present(
                                     title: "Memories Cleared",
                                     referencingView: controller.view,
