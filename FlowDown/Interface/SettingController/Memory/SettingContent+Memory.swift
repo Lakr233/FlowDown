@@ -6,6 +6,7 @@
 //
 
 import AlertController
+import Combine
 import ConfigurableKit
 import Foundation
 import Storage
@@ -84,14 +85,15 @@ extension SettingController.SettingContent {
             ) { $0.bottom /= 2 }
             stackView.addArrangedSubview(SeparatorView())
 
-            stackView.addArrangedSubviewWithMargin(MemoryProactiveProvisionSetting.configurableObject.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "Choose how we proactively shares stored memories with the model during conversations and automations. This includes system Shortcuts.",
-                ),
-            ) { $0.top /= 2 }
+            // Proactive memory is off while Memory is off, so the row is
+            // dimmed and can't be used then. The chosen scope stays stored
+            // and applies again once Memory is back on.
+            let proactiveView = MemoryProactiveProvisionSetting.configurableObject.createView()
+            proactiveView.subscribeToAvailability(
+                MemorySetting.publisher(),
+                initialValue: MemorySetting.isEnabled,
+            )
+            stackView.addArrangedSubviewWithMargin(proactiveView)
             stackView.addArrangedSubview(SeparatorView())
 
             // Memory List Section

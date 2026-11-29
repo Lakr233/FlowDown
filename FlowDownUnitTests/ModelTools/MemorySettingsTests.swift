@@ -5,6 +5,7 @@
 //  Created by GPT-5 Codex on 4/11/26.
 //
 
+import Combine
 import ConfigurableKit
 import Foundation
 import Testing
@@ -142,6 +143,35 @@ struct MemorySettingsTests {
         #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: stored) == scope)
         #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: false, storedScope: stored) == .off)
       }
+    }
+  }
+
+  @Test
+  func `memory switch publisher starts with the stored value and keeps the scope`() throws {
+    try withScratchStorage { storage in
+      func firstValue() -> Bool? {
+        var value: Bool?
+        let cancellable = MemorySetting.publisher(storage: storage).first().sink { value = $0 }
+        cancellable.cancel()
+        return value
+      }
+
+      // Unset reads as the default, which is on.
+      #expect(firstValue() == true)
+
+      ConfigurableKit.set(
+        value: MemoryProactiveProvisionScope.pastWeek.rawValue,
+        forKey: MemoryProactiveProvisionSetting.storageKey,
+        storage: storage,
+      )
+      ConfigurableKit.set(value: false, forKey: MemorySetting.storageKey, storage: storage)
+      #expect(firstValue() == false)
+      // Turning Memory off leaves the chosen scope stored.
+      #expect(MemoryProactiveProvisionSetting.storedScope(storage: storage)?.rawValue == "pastWeek")
+
+      ConfigurableKit.set(value: true, forKey: MemorySetting.storageKey, storage: storage)
+      #expect(firstValue() == true)
+      #expect(MemoryProactiveProvisionSetting.storedScope(storage: storage)?.rawValue == "pastWeek")
     }
   }
 
