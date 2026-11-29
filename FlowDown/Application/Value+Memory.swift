@@ -18,6 +18,48 @@ enum MemoryProactiveProvisionScope: String, CaseIterable, Codable {
     case recent30
     case all
 
+    var icon: String {
+        switch self {
+        case .off:
+            "nosign"
+        case .pastDay:
+            "sun.max"
+        case .pastWeek:
+            "calendar"
+        case .pastMonth:
+            "calendar"
+        case .pastYear:
+            "calendar.badge.clock"
+        case .recent15:
+            "list.number"
+        case .recent30:
+            "list.number"
+        case .all:
+            "tray.full"
+        }
+    }
+
+    var title: String.LocalizationValue {
+        switch self {
+        case .off:
+            "Off"
+        case .pastDay:
+            "Past Day"
+        case .pastWeek:
+            "Past Week"
+        case .pastMonth:
+            "Past Month"
+        case .pastYear:
+            "Past Year"
+        case .recent15:
+            "Latest 15 Items"
+        case .recent30:
+            "Latest 30 Items"
+        case .all:
+            "All Memories"
+        }
+    }
+
     var briefDescription: String.LocalizationValue {
         switch self {
         case .off:
@@ -69,8 +111,8 @@ enum MemoryProactiveProvisionScope: String, CaseIterable, Codable {
 }
 
 /// The Memory switch. On, conversations and automations offer the model
-/// all five memory tools and share stored memories with it proactively;
-/// off, they do neither.
+/// all five memory tools and share stored memories with it at the
+/// Proactive Memory scope; off, they do neither.
 enum MemorySetting {
     static let storageKey = "app.memory.enabled"
     static let defaultEnabled = true
@@ -137,11 +179,27 @@ enum MemorySetting {
 }
 
 enum MemoryProactiveProvisionSetting {
-    /// The scope the Proactive Memory menu of earlier versions saved. It has
-    /// no control any more; a scope chosen there still applies while Memory
-    /// is on.
+    /// The scope chosen in the Proactive Memory menu. It applies while
+    /// Memory is on.
     static let storageKey = "app.memory.proactive.provision.scope"
     static let defaultScope: MemoryProactiveProvisionScope = .recent30
+
+    static let configurableObject: ConfigurableObject = .init(
+        icon: "brain.head.profile",
+        title: "Proactive Memory Context",
+        explain: "Choose how we proactively shares stored memories with the model during conversations and automations. This includes system Shortcuts.",
+        key: storageKey,
+        defaultValue: defaultScope.rawValue,
+        annotation: .menu {
+            MemoryProactiveProvisionScope.allCases.map { scope in
+                .init(
+                    icon: scope.icon,
+                    title: scope.title,
+                    rawValue: scope.rawValue,
+                )
+            }
+        },
+    )
 
     static var currentScope: MemoryProactiveProvisionScope {
         scope(
@@ -155,16 +213,15 @@ enum MemoryProactiveProvisionSetting {
         return raw.flatMap(MemoryProactiveProvisionScope.init(rawValue:))
     }
 
-    /// Off while Memory is off. While it is on, the stored scope, or the
-    /// default when none is stored or the stored one is Off: Memory on
-    /// always shares memories proactively.
+    /// Off while Memory is off. While it is on, the scope chosen in the
+    /// Proactive Memory menu, Off included, or the default when none is
+    /// stored.
     static func scope(
         memoryEnabled: Bool,
         storedScope: MemoryProactiveProvisionScope?,
     ) -> MemoryProactiveProvisionScope {
         guard memoryEnabled else { return .off }
-        guard let storedScope, storedScope != .off else { return defaultScope }
-        return storedScope
+        return storedScope ?? defaultScope
     }
 
     static func shouldInjectRecentConversationContext(

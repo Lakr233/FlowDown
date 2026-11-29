@@ -102,7 +102,12 @@ struct MemorySettingsTests {
     #expect(
       Set(manager.enabledMemoryWritingTools.map(\.functionName))
         == ["store_memory", "update_memory", "delete_memory"])
-    #expect(MemoryProactiveProvisionSetting.currentScope != .off)
+    #expect(
+      MemoryProactiveProvisionSetting.currentScope
+        == MemoryProactiveProvisionSetting.scope(
+          memoryEnabled: true,
+          storedScope: MemoryProactiveProvisionSetting.storedScope(storage: ConfigurableKit.storage),
+        ))
     #expect(
       ModelToolsManager.shouldExposeMemory(
         modelWillExecuteTools: true,
@@ -114,15 +119,30 @@ struct MemorySettingsTests {
   func `proactive scope follows the memory switch and keeps a stored choice`() {
     #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: false, storedScope: nil) == .off)
     #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: false, storedScope: .all) == .off)
-    #expect(
-      MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: nil)
-        == MemoryProactiveProvisionSetting.defaultScope)
+    #expect(MemoryProactiveProvisionSetting.defaultScope == .recent30)
+    #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: nil) == .recent30)
     #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: .pastWeek) == .pastWeek)
     #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: .all) == .all)
-    // Memory on always shares memories; an old Off choice falls back to the default.
-    #expect(
-      MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: .off)
-        == MemoryProactiveProvisionSetting.defaultScope)
+    // Off in the Proactive Memory menu stays off while Memory is on.
+    #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: .off) == .off)
+  }
+
+  @Test
+  func `proactive scope reads the stored choice including off`() throws {
+    try withScratchStorage { storage in
+      #expect(MemoryProactiveProvisionSetting.storedScope(storage: storage)?.rawValue == nil)
+      for scope in MemoryProactiveProvisionScope.allCases {
+        ConfigurableKit.set(
+          value: scope.rawValue,
+          forKey: MemoryProactiveProvisionSetting.storageKey,
+          storage: storage,
+        )
+        let stored = MemoryProactiveProvisionSetting.storedScope(storage: storage)
+        #expect(stored?.rawValue == scope.rawValue)
+        #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: true, storedScope: stored) == scope)
+        #expect(MemoryProactiveProvisionSetting.scope(memoryEnabled: false, storedScope: stored) == .off)
+      }
+    }
   }
 
   // MARK: - Migration
