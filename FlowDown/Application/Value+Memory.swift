@@ -5,6 +5,7 @@
 //  Created by GPT-5 Codex on 11/6/25.
 //
 
+import Combine
 import ConfigurableKit
 import Foundation
 
@@ -145,6 +146,14 @@ enum MemorySetting {
         ConfigurableKit.value(forKey: storageKey, storage: storage) ?? defaultEnabled
     }
 
+    /// The switch's value now, then each change.
+    static func publisher(storage: KeyValueStorage = ConfigurableKit.storage) -> AnyPublisher<Bool, Never> {
+        ConfigurableKit.publisher(forKey: storageKey, type: Bool.self, storage: storage)
+            .map { $0 ?? defaultEnabled }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
     /// Sets the Memory switch from the settings it replaced, the first time
     /// the app runs with it, then forgets the per-tool switches. The chosen
     /// proactive scope stays: it is used while Memory is on.
@@ -180,7 +189,7 @@ enum MemorySetting {
 
 enum MemoryProactiveProvisionSetting {
     /// The scope chosen in the Proactive Memory menu. It applies while
-    /// Memory is on.
+    /// Memory is on; turning Memory off leaves it stored.
     static let storageKey = "app.memory.proactive.provision.scope"
     static let defaultScope: MemoryProactiveProvisionScope = .recent30
 
