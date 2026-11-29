@@ -97,7 +97,7 @@ class ChatTemplateManager {
         reloadFromStorage()
     }
 
-    private func reloadFromStorage() {
+    func reloadFromStorage() {
         let records = sdb.templateList()
         let items = records.compactMap { makeTemplate(from: $0) }
         templates = OrderedDictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })

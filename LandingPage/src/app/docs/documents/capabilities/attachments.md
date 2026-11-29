@@ -29,5 +29,5 @@ Attachments let you add documents, screenshots, audio clips, and notes to a conv
 ## Troubleshooting
 
 - **Upload failed**: Usually due to limited storage or unsupported formats; convert to PDF or Markdown and retry.
-- **Sync differences**: Try toggling iCloud Sync off and on under **Settings → Data**, or use **Delete iCloud Data** under **Settings → Data → Maintenance** to clear and resync.
+- **Sync differences**: Try toggling iCloud Sync off and on under **Settings → Data**. To start over, see [Data Backup & Reset](../settings/data_backup.md).
 - **Privacy review**: Attachments leave the device only when you use cloud models, tool calls, or iCloud sync.

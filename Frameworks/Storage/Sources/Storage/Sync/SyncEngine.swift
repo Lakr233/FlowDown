@@ -87,6 +87,11 @@ public final actor SyncEngine: Sendable {
         .appendingPathComponent("wiki.qaq.flowdown.syncengine")
         .appending(component: "Asset")
 
+    /// The directory in the temporary directory that holds the payloads of the records being sent.
+    public nonisolated static var temporaryDirectory: URL {
+        temporaryAssetStorage.deletingLastPathComponent()
+    }
+
     /// 最后一次同步时间, 在 MainActor 中更新。可安全的在UI线程中访问
     public private(set) nonisolated static var LastSyncDate: Date? {
         get {
@@ -347,6 +352,9 @@ public extension SyncEngine {
     }
 
     /// 删除云端数据
+    ///
+    /// The deletion is confirmed by `ServerDataDeleted`. The records still waiting to be sent are
+    /// dropped, so the data on this device is not uploaded again; reset it afterwards.
     func deleteServerData() async throws {
         guard SyncEngine.isCloudSyncSupported else {
             Logger.syncEngine.infoFile("Skip deleteServerData because cloud sync is not supported")
@@ -362,6 +370,8 @@ public extension SyncEngine {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
             }
 
+            // A record still waiting to be saved would create the zone again right after its deletion.
+            syncEngine.state.remove(pendingRecordZoneChanges: syncEngine.state.pendingRecordZoneChanges)
             syncEngine.state.add(pendingDatabaseChanges: [.deleteZone(SyncEngine.zoneID)])
             try await syncEngine.performingSendChanges()
             return

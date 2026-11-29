@@ -101,14 +101,14 @@ struct StorageConversationLifecycleTests {
     }
 
     @Test
-    func eraseAllConversations_removesConversationSummaries() throws {
+    func eraseAllData_removesConversationSummaries() throws {
         try withTemporaryStorage { storage in
             let conversation = storage.conversationMake { $0.update(\.title, to: "Summarized") }
             let summary = ConversationSummary(deviceId: Storage.deviceId, conversationId: conversation.id)
             try storage.insertOrUpdateSummary(summary)
             #expect(try storage.getRecentSummaries().count == 1)
 
-            storage.conversationsDrop()
+            try storage.eraseAllData()
 
             #expect(try storage.getRecentSummaries().isEmpty)
             #expect(try storage.getSummary(forConversation: conversation.id) == nil)
