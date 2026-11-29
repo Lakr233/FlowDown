@@ -76,43 +76,6 @@ extension SettingController.SettingContent {
                 stackView.addArrangedSubviewWithMargin(syncToggle)
                 stackView.addArrangedSubview(SeparatorView())
 
-                let refreshAction = ConfigurableObject(
-                    icon: "arrow.clockwise.icloud",
-                    title: "Fetch Updates Now",
-                    explain: "This will request the latest changes from iCloud immediately, but depending on the amount of data and network conditions, it may take some time to complete",
-                    ephemeralAnnotation: .action { controller in
-                        guard SyncEngine.isSyncEnabled else {
-                            let alert = AlertViewController(
-                                title: "Error Occurred",
-                                message: "iCloud synchronization is not enabled. You have to enable iCloud sync in settings before fetching updates.",
-                            ) { context in
-                                context.allowSimpleDispose()
-                                context.addAction(title: "OK", attribute: .accent) { context.dispose() }
-                            }
-                            controller.present(alert, animated: true)
-                            return
-                        }
-
-                        Indicator.progress(title: "Refreshing...", controller: controller) { completion in
-                            try await syncEngine.fetchChanges()
-                            await completion {
-                                let alert = AlertViewController(
-                                    title: "Update Requested",
-                                    message: "The request to fetch updates has been sent. Depending on the amount of data, it may take some time to complete.",
-                                ) { context in
-                                    context.allowSimpleDispose()
-                                    context.addAction(title: "OK", attribute: .accent) {
-                                        context.dispose()
-                                    }
-                                }
-                                controller.present(alert, animated: true)
-                            }
-                        }
-                    },
-                ).createView()
-                stackView.addArrangedSubviewWithMargin(refreshAction)
-                stackView.addArrangedSubview(SeparatorView())
-
                 stackView.addArrangedSubviewWithMargin(
                     ConfigurableSectionFooterView().with(
                         footer: "When sync is off, no new changes are shared. Existing data remains intact. Re‑enable sync to fetch the latest state before resuming.",

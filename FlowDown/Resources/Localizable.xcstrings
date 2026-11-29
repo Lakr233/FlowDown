@@ -20304,52 +20304,6 @@
         }
       }
     },
-    "Fetch Updates Now" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Updates jetzt abrufen"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fetch Updates Now"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Obtener actualizaciones ahora"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Récupérer les mises à jour maintenant"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "今すぐアップデートを取得"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "지금 업데이트 가져오기"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "立即获取更新"
-          }
-        }
-      }
-    },
     "Fetching Content" : {
       "localizations" : {
         "de" : {
@@ -22338,52 +22292,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "iCloud 同步未启用"
-          }
-        }
-      }
-    },
-    "iCloud synchronization is not enabled. You have to enable iCloud sync in settings before fetching updates." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud-Synchronisation ist nicht aktiviert. Bitte vor dem Abrufen von Updates in den Einstellungen aktivieren."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud synchronization is not enabled. You have to enable iCloud sync in settings before fetching updates."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La sincronización con iCloud no está activada. Debes habilitarla en Ajustes antes de obtener actualizaciones."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La synchronisation iCloud n’est pas activée. Vous devez l’activer dans les réglages avant de récupérer les mises à jour."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 同期が有効になっていません。更新を取得する前に設定で同期を有効にしてください。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 동기화가 활성화되어 있지 않습니다. 업데이트를 가져오기 전에 설정에서 iCloud 동기화를 켜야 합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 同步未启用。在获取更新之前，你需要在设置中启用 iCloud 同步。"
           }
         }
       }
@@ -37393,52 +37301,6 @@
         }
       }
     },
-    "Refreshing..." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aktualisiere..."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Refreshing..."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Actualizando..."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Actualisation..."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "更新中..."
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "새로 고침 중..."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在刷新..."
-          }
-        }
-      }
-    },
     "Regarding whether the prompt from the application should be inherited or ignored when creating a new conversation from this template." : {
       "localizations" : {
         "de" : {
@@ -47241,52 +47103,6 @@
         }
       }
     },
-    "The request to fetch updates has been sent. Depending on the amount of data, it may take some time to complete." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Die Anfrage zum Abrufen von Updates wurde gesendet. Je nach Datenmenge kann dies etwas dauern."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The request to fetch updates has been sent. Depending on the amount of data, it may take some time to complete."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se envió la solicitud para obtener actualizaciones. Según la cantidad de datos, puede tardar."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La requête de récupération des mises à jour a été envoyée. Selon la quantité de données, cela peut prendre du temps."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "更新取得リクエストを送信しました。データ量により時間がかかる場合があります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "업데이트 요청을 보냈습니다. 데이터 양에 따라 완료까지 시간이 걸릴 수 있습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "获取更新的请求已发送。根据数据量的大小，可能需要一些时间才能完成。"
-          }
-        }
-      }
-    },
     "The selected conversation could not be found. Please choose another conversation or create a new one." : {
       "localizations" : {
         "de" : {
@@ -49078,52 +48894,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "这将从 iCloud 中删除此应用的同步数据。本设备上的本地数据将保留。"
-          }
-        }
-      }
-    },
-    "This will request the latest changes from iCloud immediately, but depending on the amount of data and network conditions, it may take some time to complete" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dies fordert sofort die neuesten Änderungen aus iCloud an; je nach Datenmenge und Netzwerk kann es einige Zeit dauern."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This will request the latest changes from iCloud immediately, but depending on the amount of data and network conditions, it may take some time to complete"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Esto solicitará de inmediato los últimos cambios de iCloud, pero según los datos y la red puede tardar."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cela demandera immédiatement les dernières modifications depuis iCloud, mais selon la quantité de données et le réseau, cela peut prendre du temps."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud から直ちに最新変更を取得しますが、データ量やネット環境により完了まで時間がかかる場合があります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "지금 바로 iCloud에서 최신 변경 사항을 요청하지만, 데이터 양과 네트워크 상태에 따라 완료까지 시간이 걸릴 수 있습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这将立即从 iCloud 请求最新更改，但根据数据量和网络状况，可能需要一些时间才能完成"
           }
         }
       }
@@ -52921,52 +52691,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更新提醒事项"
-          }
-        }
-      }
-    },
-    "Update Requested" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Update angefordert"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Update Requested"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Actualización solicitada"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mise à jour demandée"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "更新を要求しました"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "업데이트 요청됨"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已请求更新"
           }
         }
       }
