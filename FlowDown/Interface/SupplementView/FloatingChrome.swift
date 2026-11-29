@@ -76,20 +76,22 @@ enum FloatingChrome {
 
     /// How far a page's bottom row (the input's model row, the sidebar's
     /// settings and search buttons) stands above the bottom of its view:
-    /// `homeIndicatorClearance` above the Home indicator's top where the
-    /// bottom safe area is used (21 pt on an iPhone in portrait or a folded
-    /// Duo), and `margin`, the page's side margin, where there is none or
-    /// it goes unused, as on an open Duo held wide. Never below `margin`.
+    /// `homeIndicatorClearance` above the Home indicator's top wherever there
+    /// is a bottom safe area (21 pt), and `margin`, the page's side margin,
+    /// where there is none (the keyboard is up, or the device has no Home
+    /// indicator). Never below `margin`. An open Duo held wide counts too:
+    /// the owner's device shows a Home indicator there (2026-11-30), so it
+    /// gets the same 21 pt as a folded Duo or an iPhone in either
+    /// orientation (designer, Colo, 2026-11-29).
     /// `raisedBy` is how far the view's bottom stands above the window's,
     /// as the chat card's does beside the open sidebar, which brings the
     /// indicator's top that much closer (designer, Colo, 2026-11-29).
     static func bottomRowInset(
         safeAreaBottom: CGFloat,
-        unused: CGFloat,
         margin: CGFloat,
         raisedBy: CGFloat = 0,
     ) -> CGFloat {
-        guard safeAreaBottom - unused > 0 else { return margin }
+        guard safeAreaBottom > 0 else { return margin }
         return max(homeIndicatorZone + homeIndicatorClearance - max(0, raisedBy), margin)
     }
 
@@ -101,44 +103,8 @@ enum FloatingChrome {
         }
         return bottomRowInset(
             safeAreaBottom: view.safeAreaInsets.bottom,
-            unused: unusedBottomSafeArea(of: view),
             margin: margin,
             raisedBy: raisedBy,
-        )
-    }
-
-    /// The bottom safe area nothing is drawn in: all of it on an open iPhone
-    /// Duo held so its window is wider than tall, nothing everywhere else.
-    ///
-    /// There the status bar stands in a column at the side, so the top has no
-    /// safe area, and there is no Home indicator, yet 34 pt are still kept at
-    /// the bottom. Laid out against them, the input's model row and the
-    /// sidebar's settings row stood 44 and 54 pt above the edge while the
-    /// header stands 8 pt below the top. Without them they stand their side
-    /// margin above it (`bottomRowInset`; product lead and designer,
-    /// 2026-11-28). A portrait iPhone, an iPad and the Mac keep the safe area.
-    static func unusedBottomSafeArea(
-        safeArea: UIEdgeInsets,
-        windowSize: CGSize,
-        idiom: UIUserInterfaceIdiom,
-    ) -> CGFloat {
-        #if targetEnvironment(macCatalyst)
-            return 0
-        #else
-            guard idiom == .phone,
-                  safeArea.top == 0,
-                  windowSize.width > windowSize.height
-            else { return 0 }
-            return max(0, safeArea.bottom)
-        #endif
-    }
-
-    /// `unusedBottomSafeArea` for the window `view` stands in.
-    static func unusedBottomSafeArea(of view: UIView) -> CGFloat {
-        unusedBottomSafeArea(
-            safeArea: view.safeAreaInsets,
-            windowSize: view.window?.bounds.size ?? view.bounds.size,
-            idiom: view.traitCollection.userInterfaceIdiom,
         )
     }
 

@@ -130,7 +130,7 @@ extension MainController {
     /// How far the sidebar column ends above the bottom of the safe area,
     /// so its settings and search buttons stand `FloatingChrome.bottomRowInset`
     /// above the bottom edge: 8 pt above the Home indicator, or the column's
-    /// 20 pt side margin where the bottom safe area is empty or goes unused.
+    /// 20 pt side margin where there is no bottom safe area.
     /// Below zero it reaches into it.
     var sidebarBottomInset: CGFloat {
         FloatingChrome.bottomRowInset(of: view, margin: Self.relaxedLayoutSpacing)
