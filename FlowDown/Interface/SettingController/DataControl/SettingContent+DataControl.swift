@@ -76,18 +76,41 @@ extension SettingController.SettingContent {
                 stackView.addArrangedSubviewWithMargin(syncToggle)
                 stackView.addArrangedSubview(SeparatorView())
 
-                // Sync scope submenu
-                let syncScopeMenu = ConfigurableObject(
-                    icon: "slider.horizontal.3",
-                    title: "Sync Scope",
-                    explain: "Configure which data groups sync with iCloud.",
-                    ephemeralAnnotation: .action { [weak self] _ in
-                        guard let self else { return }
-                        let controller = SyncScopePage()
-                        navigationController?.pushViewController(controller, animated: true)
+                let refreshAction = ConfigurableObject(
+                    icon: "arrow.clockwise.icloud",
+                    title: "Fetch Updates Now",
+                    explain: "This will request the latest changes from iCloud immediately, but depending on the amount of data and network conditions, it may take some time to complete",
+                    ephemeralAnnotation: .action { controller in
+                        guard SyncEngine.isSyncEnabled else {
+                            let alert = AlertViewController(
+                                title: "Error Occurred",
+                                message: "iCloud synchronization is not enabled. You have to enable iCloud sync in settings before fetching updates.",
+                            ) { context in
+                                context.allowSimpleDispose()
+                                context.addAction(title: "OK", attribute: .accent) { context.dispose() }
+                            }
+                            controller.present(alert, animated: true)
+                            return
+                        }
+
+                        Indicator.progress(title: "Refreshing...", controller: controller) { completion in
+                            try await syncEngine.fetchChanges()
+                            await completion {
+                                let alert = AlertViewController(
+                                    title: "Update Requested",
+                                    message: "The request to fetch updates has been sent. Depending on the amount of data, it may take some time to complete.",
+                                ) { context in
+                                    context.allowSimpleDispose()
+                                    context.addAction(title: "OK", attribute: .accent) {
+                                        context.dispose()
+                                    }
+                                }
+                                controller.present(alert, animated: true)
+                            }
+                        }
                     },
                 ).createView()
-                stackView.addArrangedSubviewWithMargin(syncScopeMenu)
+                stackView.addArrangedSubviewWithMargin(refreshAction)
                 stackView.addArrangedSubview(SeparatorView())
 
                 stackView.addArrangedSubviewWithMargin(

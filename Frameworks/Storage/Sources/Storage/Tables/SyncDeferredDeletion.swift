@@ -6,11 +6,11 @@
 import Foundation
 import WCDBSwift
 
-/// A remote deletion fetched while its Sync Scope group was turned off.
+/// A remote deletion fetched while its Sync Scope group was turned off, by a version before Sync Scope was removed.
 ///
 /// CloudKit moves the change token past a fetched deletion and never delivers it again,
-/// so it is kept here and applied when the group is turned back on.
-/// The table stays on this device and is never synced.
+/// so it was kept here; the next fetch from a nil change token applies it first.
+/// Every table syncs now, so no new entries are added. The table stays on this device and is never synced.
 package final class SyncDeferredDeletion: Identifiable, Codable, TableNamed, TableCodable {
     package static let tableName: String = "SyncDeferredDeletion"
 
@@ -18,7 +18,7 @@ package final class SyncDeferredDeletion: Identifiable, Codable, TableNamed, Tab
         recordName
     }
 
-    /// Table of the deleted object, which decides its Sync Scope group.
+    /// Table of the deleted object.
     package var tableName: String = .init()
     /// CloudKit record name of the deleted object.
     package var recordName: String = .init()

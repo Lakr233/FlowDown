@@ -9,7 +9,6 @@ import Foundation
 import Testing
 
 /// Drives `SyncEngine` event handling against a temporary database and a `MockSyncEngine`.
-/// Serialized because the cases change the shared Sync Scope preferences.
 @Suite(.serialized)
 struct SyncEngineTests {
     private static let zoneID = CKRecordZone.ID(zoneName: "FlowDownSync", ownerName: CKCurrentUserDefaultName)
@@ -18,17 +17,15 @@ struct SyncEngineTests {
     // MARK: - Account change
 
     @Test
-    func accountSignOut_disabledGroup_keepsLocalRowsAndPendingUploads() async throws {
+    func accountSignOut_removesLocalRowsPendingUploadsAndMetadata() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.models, enabled: false)
-        defer { restoreGroup() }
 
         let model = CloudModel(
             deviceId: Storage.deviceId,
-            model_identifier: "local-only-model",
+            model_identifier: "synced-model",
             endpoint: "https://example.com/v1/chat/completions",
-            token: "local-only-token",
+            token: "synced-token",
         )
         try environment.storage.cloudModelPut(model)
         let recordName = Self.makeRecordName(objectId: model.objectId, tableName: CloudModel.tableName)
@@ -39,17 +36,15 @@ struct SyncEngineTests {
             syncEngine: environment.mock,
         )
 
-        #expect(environment.storage.cloudModel(with: model.id)?.token == "local-only-token")
-        #expect(environment.storage.pendingUploadList(tables: [CloudModel.tableName]).map(\.objectId) == [model.objectId])
+        #expect(environment.storage.cloudModel(with: model.id) == nil)
+        #expect(environment.storage.pendingUploadList(tables: [CloudModel.tableName]).isEmpty)
         #expect(try Self.findMetadata(recordName: recordName, in: environment.storage) == nil)
     }
 
     @Test
-    func accountSwitch_enabledGroup_removesLocalRowsAndPendingUploads() async throws {
+    func accountSwitch_removesLocalRowsAndPendingUploads() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.models, enabled: true)
-        defer { restoreGroup() }
 
         let model = CloudModel(
             deviceId: Storage.deviceId,
@@ -77,8 +72,6 @@ struct SyncEngineTests {
     func remoteMessageDeletion_notifiesConversationOfDeletedMessage() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.conversations, enabled: true)
-        defer { restoreGroup() }
 
         let conversation = environment.storage.conversationMake { _ in }
         let message = environment.storage.makeMessage(with: conversation.id) { _ in }
@@ -116,8 +109,6 @@ struct SyncEngineTests {
     func remoteDeletion_pendingSave_dropsQueuedUploadAndSendsNoRecord() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.memory, enabled: true)
-        defer { restoreGroup() }
 
         let memory = Memory(deviceId: Storage.deviceId, content: "Remember this", conversationId: "conversation-id")
         try environment.storage.insertMemory(memory)
@@ -356,13 +347,6 @@ private extension SyncEngineTests {
             defer { lock.unlock() }
             storage.append(info)
         }
-    }
-
-    /// Sets a Sync Scope group and returns a closure that restores the previous value.
-    static func setGroup(_ group: SyncPreferences.Group, enabled: Bool) -> () -> Void {
-        let previous = SyncPreferences.isGroupEnabled(group)
-        SyncPreferences.setGroup(group, enabled: enabled)
-        return { SyncPreferences.setGroup(group, enabled: previous) }
     }
 
     static func makeRecordName(objectId: String, tableName: String) -> String {

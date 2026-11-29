@@ -64,8 +64,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
         application.registerForRemoteNotifications()
 
-        if SyncEngine.isSyncEnabled {
-            Task {
+        Task {
+            // Once after upgrading from a version with Sync Scope, groups that were kept out of iCloud sync in full.
+            await syncEngine.migrateSyncScopeIfNeeded()
+            if SyncEngine.isSyncEnabled {
                 try? await syncEngine.fetchChanges()
             }
         }

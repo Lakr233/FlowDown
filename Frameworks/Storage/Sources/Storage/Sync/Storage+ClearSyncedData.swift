@@ -11,7 +11,7 @@ extension Storage {
     ///
     /// Tables that are not listed, and their pending uploads, stay on this device.
     /// All `SyncMetadata` and `SyncDeferredDeletion` rows are removed because they belong to the previous account.
-    /// - Parameter tables: Data tables to clear, usually `SyncPreferences.enabledTables()`.
+    /// - Parameter tables: Data tables to clear, usually `SyncEngine.syncedTables`.
     func clearLocalData(tables: [String]) throws {
         try db.run(transaction: {
             for table in tables {
