@@ -135,7 +135,7 @@ class ModelManager: NSObject {
                 self?.dumpEligibleModelsToAppGroup()
             }
             .store(in: &cancellables)
-        // Mirror the stored value at launch; this covers a settings backup restore, which relaunches the app.
+        // Mirror the stored value at launch.
         dumpAdditionalPromptToAppGroup()
 
         NotificationCenter.default.publisher(for: SyncEngine.CloudModelChanged)

@@ -48,10 +48,8 @@ extension SimpleSpeechController {
             }
         }
         sessionItems.removeAll()
-        // Give the shared session back: stop ducking other apps and restore the
-        // playback category that stream audio feedback relies on.
+        // Give the shared session back so other apps stop ducking.
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        SoundEffectPlayer.shared.updateMode()
     }
 
     /// Returns false when the sheet was closed while a permission prompt was up.

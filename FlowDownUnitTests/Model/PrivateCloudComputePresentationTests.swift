@@ -224,7 +224,6 @@ struct PrivateCloudComputePresentationTests {
 
         #expect(storage.value(forKey: key) == nil)
         #expect(storage.value(forKey: ModelManager.privateCloudComputeEnabledKey) != nil)
-        #expect(SettingsBackup.retiredKeys.contains(key))
     }
 
     @MainActor

@@ -16,17 +16,16 @@ import Testing
                     return controller
                 },
                 executingSessionCountProvider: { 1 },
+                authorizationProvider: { true },
             )
 
             service.update(
                 conversationCount: 2,
                 streamingSessionTextCount: 8,
-                enabled: true,
             )
             service.update(
                 conversationCount: 3,
                 streamingSessionTextCount: 13,
-                enabled: true,
             )
             try await waitUntil {
                 controller.requestedStates().count == 1 && controller.updatedStates().count == 1
@@ -52,6 +51,7 @@ import Testing
                     return controller
                 },
                 executingSessionCountProvider: { 0 },
+                authorizationProvider: { true },
             )
 
             service.appWillEnterBackground()
@@ -61,6 +61,32 @@ import Testing
             }
 
             #expect(controller.endCount() == 1)
+        }
+
+        @Test
+        @MainActor
+        func `update starts nothing and ends the activity when the system turns Live Activities off`() async throws {
+            let controller = LiveActivityControllerSpy()
+            let service = LiveActivityService(
+                existingActivityProvider: { controller },
+                activityControllerFactory: { _, _ in
+                    Issue.record("No live activity should be requested while Live Activities are off")
+                    return controller
+                },
+                executingSessionCountProvider: { 1 },
+                authorizationProvider: { false },
+            )
+
+            service.update(
+                conversationCount: 1,
+                streamingSessionTextCount: 5,
+            )
+            try await waitUntil {
+                controller.endCount() == 1
+            }
+
+            #expect(controller.endCount() == 1)
+            #expect(controller.updatedStates().isEmpty)
         }
 
         @MainActor

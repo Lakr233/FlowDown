@@ -42,24 +42,6 @@ final class ConversationSessionManager {
             handleMessageChanged(notification)
         }
 
-        ConfigurableKit.publisher(forKey: LiveActivitySetting.storageKey, type: Bool.self)
-            .ensureMainThread()
-            .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshLiveActivity()
-                }
-            }
-            .store(in: &cancellables)
-
-        ConfigurableKit.publisher(forKey: StreamAudioEffectSetting.storageKey, type: Int.self)
-            .ensureMainThread()
-            .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.refreshLiveActivity()
-                }
-            }
-            .store(in: &cancellables)
-
         // Loaded sessions follow the global default. Only a real change counts:
         // this publisher also fires whenever the model list is rescanned.
         ModelManager.shared.modelChangedPublisher
@@ -180,15 +162,11 @@ final class ConversationSessionManager {
 
     @MainActor
     func refreshLiveActivity() {
-        let audioEnabled = StreamAudioEffectSetting.configuredMode() != .off
-        let enabled = LiveActivitySetting.isEnabled() && audioEnabled
-
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
             if #available(iOS 16.2, *) {
                 LiveActivityService.shared.update(
                     conversationCount: executingSessionsPublisher.value.count,
                     streamingSessionTextCount: streamingSessionTextCount,
-                    enabled: enabled,
                 )
             }
         #endif
