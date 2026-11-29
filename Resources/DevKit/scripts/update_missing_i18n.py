@@ -690,7 +690,7 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
             "✨ **FlowDown을 마음껏 즐겨보세요!**"
         ),
         "zh-Hans": (
-            "**欢迎使用浮望 🐦**，一款注重隐私、极速流畅且轻量高效的 LLM 客户端。\n\n"
+            "**欢迎使用 FlowDown 🐦**，一款注重隐私、极速流畅且轻量高效的 LLM 客户端。\n\n"
             "你可以使用 Apple Intelligence，或在支持的设备上 _运行本地模型_。也可以使用自己的服务提供商 _配置云端模型_。\n\n"
             "💡 更多信息，请查阅[用户手册](https://flowdown.ai/docs/)。\n\n"
             "---\n**接下来可以做些什么？**\n\n"
