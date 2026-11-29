@@ -43,7 +43,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "FlowDown"
+            "value": "浮望"
           }
         }
       }
@@ -90,7 +90,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "FlowDown"
+            "value": "浮望"
           }
         }
       }
@@ -232,7 +232,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "© 2025 FlowDown 团队 版权所有"
+            "value": "© 2025 浮望团队 版权所有"
           }
         }
       }
@@ -655,7 +655,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "FlowDown 模型评估清单"
+            "value": "浮望模型评估清单"
           }
         }
       }
@@ -701,7 +701,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "FlowDown 模型评估结果"
+            "value": "浮望模型评估结果"
           }
         }
       }
