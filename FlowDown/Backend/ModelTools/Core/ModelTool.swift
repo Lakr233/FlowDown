@@ -92,17 +92,25 @@ extension ModelTool {
     }
 }
 
-/// A built-in tool, switched on and off in settings by its control object.
-protocol ConfigurableModelTool: ModelTool {
-    static var controlObject: ConfigurableObject { get }
+/// A built-in tool: the registry lists it and a conversation offers it
+/// while it is enabled.
+protocol BuiltInModelTool: ModelTool {
     var group: ModelToolGroup? { get }
+    var isEnabled: Bool { get set }
 }
 
-extension ConfigurableModelTool {
+extension BuiltInModelTool {
     var group: ModelToolGroup? {
         nil
     }
+}
 
+/// A built-in tool, switched on and off in settings by its control object.
+protocol ConfigurableModelTool: BuiltInModelTool {
+    static var controlObject: ConfigurableObject { get }
+}
+
+extension ConfigurableModelTool {
     var interfaceIcon: String {
         Self.controlObject.icon
     }
@@ -116,5 +124,20 @@ extension ConfigurableModelTool {
         MainActor.assumeIsolated {
             Self.controlObject.createView()
         }
+    }
+}
+
+/// A memory tool. It has no switch of its own: the Memory switch offers
+/// all of them or none.
+protocol MemoryModelTool: BuiltInModelTool {}
+
+extension MemoryModelTool {
+    var group: ModelToolGroup? {
+        .memory
+    }
+
+    var isEnabled: Bool {
+        get { MemorySetting.isEnabled }
+        set { MemorySetting.isEnabled = newValue }
     }
 }

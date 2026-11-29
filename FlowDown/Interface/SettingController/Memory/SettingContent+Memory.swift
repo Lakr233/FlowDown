@@ -23,103 +23,54 @@ extension SettingController.SettingContent {
             fatalError()
         }
 
+        /// Holds Export and Clear All; the export's share sheet anchors here.
+        private let actionsBarItem = UIBarButtonItem(
+            image: UIImage(systemName: "ellipsis.circle"),
+            style: .plain,
+            target: nil,
+            action: nil,
+        )
+
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .background
+
+            actionsBarItem.title = String(localized: "More Actions")
+            actionsBarItem.accessibilityLabel = String(localized: "More Actions")
+            actionsBarItem.menu = UIMenu(children: [
+                UIAction(
+                    title: String(localized: "Export Memories"),
+                    image: UIImage(systemName: "square.and.arrow.up"),
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    Task { await self.exportMemories(from: self) }
+                },
+                UIAction(
+                    title: String(localized: "Clear All Memories"),
+                    image: UIImage(systemName: "trash"),
+                    attributes: .destructive,
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    Task { await self.clearAllMemories(from: self) }
+                },
+            ])
+            navigationItem.rightBarButtonItem = actionsBarItem
         }
 
         override func setupContentViews() {
             super.setupContentViews()
             stackView.addArrangedSubview(SeparatorView())
 
-            // Proactive Memory Section
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Proactive Memory",
-                ),
-            ) { $0.bottom /= 2 }
+            stackView.addArrangedSubviewWithMargin(MemorySetting.configurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
 
-            stackView.addArrangedSubviewWithMargin(MemoryProactiveProvisionSetting.configurableObject.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "Choose how we proactively shares stored memories with the model during conversations and automations. This includes system Shortcuts.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Memory Tools Section
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Memory Tools",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Add memory tool controls
-            let memoryTools = ModelToolsManager.shared.memoryTools
-
-            for tool in memoryTools {
-                stackView.addArrangedSubviewWithMargin(tool.createConfigurableObjectView())
-                stackView.addArrangedSubview(SeparatorView())
-            }
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "These tools allow the AI to store, recall, and manage important information from conversations for better context awareness.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Data Management Section
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Data Management",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // View All Memories
-            let viewMemories = ConfigurableObject(
-                icon: "waveform.path.ecg",
-                title: "Memory List",
+            let editMemories = ConfigurableObject(
+                icon: "square.and.pencil",
+                title: "Edit Memories",
                 explain: "Browse, search, and manage stored memories.",
                 ephemeralAnnotation: .page { MemoryListController() },
             ).createView()
-            stackView.addArrangedSubviewWithMargin(viewMemories)
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Export Memories
-            let exportMemories = ConfigurableObject(
-                icon: "square.and.arrow.up",
-                title: "Export Memories",
-                explain: "Export all memories as JSON file.",
-                ephemeralAnnotation: .action { controller in
-                    await self.exportMemories(from: controller)
-                },
-            ).createView()
-            stackView.addArrangedSubviewWithMargin(exportMemories)
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Clear All Memories
-            let clearMemories = ConfigurableObject(
-                icon: "trash",
-                title: "Clear All Memories",
-                explain: "Delete all stored memories permanently.",
-                ephemeralAnnotation: .action { controller in
-                    await self.clearAllMemories(from: controller)
-                },
-            ).createView()
-            stackView.addArrangedSubviewWithMargin(clearMemories)
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "All memory data is stored locally on your device. Export operations allow you to backup your memory data.",
-                ),
-            ) { $0.top /= 2 }
+            stackView.addArrangedSubviewWithMargin(editMemories)
             stackView.addArrangedSubview(SeparatorView())
         }
 
@@ -160,7 +111,7 @@ extension SettingController.SettingContent {
                 try jsonData.write(to: fileURL)
 
                 DisposableExporter(deletableItem: fileURL, title: "Export Memories")
-                    .run(anchor: controller.view)
+                    .run(anchor: actionsBarItem, presenter: controller)
             } catch {
                 let alert = AlertViewController(
                     title: "Export Failed",

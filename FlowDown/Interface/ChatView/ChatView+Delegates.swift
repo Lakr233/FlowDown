@@ -211,9 +211,6 @@ extension ChatView: RichEditorView.Delegate {
       }
     }
 
-    let memoryTools = ModelToolsManager.shared.memoryTools
-    let memoryToolsHasOneEnabled = memoryTools.contains { $0.isEnabled }
-
     let calendarTools = ModelToolsManager.shared.calendarTools
     let calendarToolsHasOneEnabled = calendarTools.contains { $0.isEnabled }
 
@@ -259,14 +256,13 @@ extension ChatView: RichEditorView.Delegate {
           title: String(localized: "Memory Tools"),
           image: UIImage(systemName: "memorychip"),
           attributes: [.keepsMenuPresented],
-          state: memoryToolsHasOneEnabled ? .on : .off,
+          state: MemorySetting.isEnabled ? .on : .off,
         ) { [weak self] _ in
+          // The Memory switch in settings: all memory tools and proactive
+          // memories together.
           self?.applyToolSelectionChange(requestReload: requestReload) {
-            let target = !memoryTools.contains { $0.isEnabled }
-            for tool in memoryTools {
-              tool.isEnabled = target
-            }
-            return target
+            MemorySetting.isEnabled.toggle()
+            return MemorySetting.isEnabled
           }
         }
       ],
