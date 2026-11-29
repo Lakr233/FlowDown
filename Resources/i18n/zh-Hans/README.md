@@ -1,11 +1,11 @@
-# 浮望 (FlowDown)
+# FlowDown
 
 <p align="center">
   <a href="../../../README.md">English</a> |
   <a href="/Resources/i18n/zh-Hans/README.md">简体中文</a>
 </p>
 
-浮望 (FlowDown) 是一款为 Apple 平台精心打造的原生 AI 对话客户端，追求极致的速度与流畅体验，并始终将你的隐私放在首位。无论是在 iPhone、iPad 还是 Mac 上，浮望都能为你提供与 AI 模型交互的绝佳体验。
+FlowDown 是一款为 Apple 平台精心打造的原生 AI 对话客户端，追求极致的速度与流畅体验，并始终将你的隐私放在首位。无论是在 iPhone、iPad 还是 Mac 上，FlowDown 都能为你提供与 AI 模型交互的绝佳体验。
 
 ![Preview](../../../Resources/SCR-PREVIEW.png)
 
@@ -55,15 +55,15 @@ FlowDown 内置了免费模型供您快速上手。如需更多控制权，可�
 
 ## 特别说明
 
-浮望面向希望完全掌控 AI 模型配置、并愿意手动配置的用户。每个模型的表现因其能力、部署方式和硬件资源而异。你需要对自己配置和使用的每个模型负责。浮望提供工具和接口——配置由你负责。
+FlowDown 面向希望完全掌控 AI 模型配置、并愿意手动配置的用户。每个模型的表现因其能力、部署方式和硬件资源而异。你需要对自己配置和使用的每个模型负责。FlowDown 提供工具和接口——配置由你负责。
 
-如需批量管理，浮望支持导入和导出模型配置文件（`.fdmodel` 格式）。你可以编写脚本批量生成配置文件，然后一次性导入。欢迎加入我们的 [Discord](https://discord.gg/UHKMRyJcgc) 讨论配置方案，但请记住：社区建议不能替代你自己的测试验证。
+如需批量管理，FlowDown 支持导入和导出模型配置文件（`.fdmodel` 格式）。你可以编写脚本批量生成配置文件，然后一次性导入。欢迎加入我们的 [Discord](https://discord.gg/UHKMRyJcgc) 讨论配置方案，但请记住：社区建议不能替代你自己的测试验证。
 
 ## 许可证
 
 项目源代码基于 AGPL-3.0 许可证。你可以在 [LICENSE](../../../LICENSE) 文件中找到完整的许可证文本。
 
-用于构建浮望或从中提取的解耦库如下，其各自许可证如下：
+用于构建 FlowDown 或从中提取的解耦库如下，其各自许可证如下：
 
 - [AlertController](https://github.com/Lakr233/AlertController) - MIT License
 - [ColorfulX](https://github.com/Lakr233/ColorfulX) - MIT License
@@ -72,7 +72,7 @@ FlowDown 内置了免费模型供您快速上手。如需更多控制权，可�
 - [GlyphixTextFx](https://github.com/ktiays/GlyphixTextFx/) - MIT License
 - [LanguageModelChatUI](https://github.com/Lakr233/LanguageModelChatUI) - MIT License
 
-请注意，项目代码遵循开源许可，但“浮望”的名称、图标及相关视觉设计为专有资产。如需商业授权，请与我们联系。
+请注意，项目代码遵循开源许可，但“FlowDown”的名称、图标及相关视觉设计为专有资产。如需商业授权，请与我们联系。
 
 ---
 
