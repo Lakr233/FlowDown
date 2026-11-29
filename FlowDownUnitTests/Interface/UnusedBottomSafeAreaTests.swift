@@ -50,5 +50,18 @@ struct UnusedBottomSafeAreaTests {
                 #expect(unused == 0)
             }
         }
+
+        @Test
+        func bottomRow_clearsTheHomeIndicatorOnly() {
+            #expect(FloatingChrome.bottomRowInset(safeAreaBottom: 34, unused: 0, margin: 10) == 34)
+            #expect(FloatingChrome.bottomRowInset(safeAreaBottom: 34, unused: 0, margin: 20) == 34)
+        }
+
+        @Test
+        func bottomRow_keepsTheSideMarginWithoutAHomeIndicator() {
+            #expect(FloatingChrome.bottomRowInset(safeAreaBottom: 0, unused: 0, margin: 10) == 10)
+            #expect(FloatingChrome.bottomRowInset(safeAreaBottom: 34, unused: 34, margin: 10) == 10)
+            #expect(FloatingChrome.bottomRowInset(safeAreaBottom: 34, unused: 34, margin: 20) == 20)
+        }
     #endif
 }

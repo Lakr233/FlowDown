@@ -365,7 +365,7 @@ class MainController: UIViewController {
 
     #if !targetEnvironment(macCatalyst)
         /// The sidebar column's bottom follows the safe area
-        /// (`relaxedSidebarBottomInset`), which can change without the frame.
+        /// (`sidebarBottomInset`), which can change without the frame.
         override func viewSafeAreaInsetsDidChange() {
             super.viewSafeAreaInsetsDidChange()
             view.setNeedsUpdateConstraints()

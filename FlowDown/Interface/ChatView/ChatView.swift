@@ -62,8 +62,8 @@ class ChatView: UIView {
 
     let editor = RichEditorView()
     #if !targetEnvironment(macCatalyst)
-        /// The input's bottom on the safe area, lowered past the part of it
-        /// that goes unused (`FloatingChrome.unusedBottomSafeArea`).
+        /// The input's bottom on the safe area, lowered so its model row
+        /// stands `FloatingChrome.bottomRowInset` above the bottom edge.
         private var editorBottomConstraint: Constraint?
     #endif
     #if targetEnvironment(macCatalyst)
@@ -159,8 +159,8 @@ class ChatView: UIView {
                 make.width.equalToSuperview().priority(.low)
             #else
                 // Kept between the side insets too: an iPhone Duo keeps the
-                // clock and the camera in a column along one side. Below the
-                // bottom safe area where it goes unused (`layoutSubviews`).
+                // clock and the camera in a column along one side. Lowered
+                // into the bottom safe area in `layoutSubviews`.
                 editorBottomConstraint = make.bottom.equalTo(safeAreaLayoutGuide).constraint
                 make.centerX.equalTo(safeAreaLayoutGuide)
                 make.width.lessThanOrEqualTo(750)
@@ -384,11 +384,20 @@ class ChatView: UIView {
     override func layoutSubviews() {
         #if !targetEnvironment(macCatalyst)
             // Before the pass, so the input stands at its new place in it.
-            let unusedBottom = FloatingChrome.unusedBottomSafeArea(of: self)
+            // The input keeps `spacing` below its model row; the row itself
+            // stands `bottomRowInset` above the bottom edge (or the keyboard,
+            // which leaves no bottom safe area).
+            let safeBottom = safeAreaInsets.bottom
+            let rowInset = FloatingChrome.bottomRowInset(
+                safeAreaBottom: safeBottom,
+                unused: FloatingChrome.unusedBottomSafeArea(of: self),
+                margin: editor.spacing,
+            )
+            let editorOffset = safeBottom + editor.spacing - rowInset
             if let editorBottomConstraint,
-               editorBottomConstraint.layoutConstraints.first?.constant != unusedBottom
+               editorBottomConstraint.layoutConstraints.first?.constant != editorOffset
             {
-                editorBottomConstraint.update(offset: unusedBottom)
+                editorBottomConstraint.update(offset: editorOffset)
             }
         #endif
         super.layoutSubviews()
@@ -404,6 +413,12 @@ class ChatView: UIView {
     }
 
     #if !targetEnvironment(macCatalyst)
+        /// The input's place follows the bottom safe area (`layoutSubviews`).
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            setNeedsLayout()
+        }
+
         private func layoutEdgeBlurs() {
             // From the top of the screen, ignoring the safe area.
             let button = escapeButton.convert(escapeButton.bounds, to: self)
