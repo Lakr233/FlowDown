@@ -47,48 +47,48 @@
         }
       }
     },
-    "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID in this server's settings, then sign in." : {
+    "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID from the ⋯ menu in this server's settings, then sign in." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ erfordert eine Anmeldung, die sich aber nicht automatisch einrichten lässt. Gib in den Einstellungen dieses Servers eine Client ID ein und melde dich dann an."
+            "value" : "%@ erfordert eine Anmeldung, die sich aber nicht automatisch einrichten lässt. Gib über das ⋯-Menü in den Einstellungen dieses Servers eine Client ID ein und melde dich dann an."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID in this server's settings, then sign in."
+            "value" : "%@ needs you to sign in, but can't set it up automatically. Enter a Client ID from the ⋯ menu in this server's settings, then sign in."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ requiere que inicies sesión, pero no se puede configurar automáticamente. Introduce un Client ID en los ajustes de este servidor y luego inicia sesión."
+            "value" : "%@ requiere que inicies sesión, pero no se puede configurar automáticamente. Introduce un Client ID desde el menú ⋯ en los ajustes de este servidor y luego inicia sesión."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ nécessite que vous vous connectiez, mais la connexion ne peut pas être configurée automatiquement. Saisissez un Client ID dans les réglages de ce serveur, puis connectez-vous."
+            "value" : "%@ nécessite que vous vous connectiez, mais la connexion ne peut pas être configurée automatiquement. Saisissez un Client ID depuis le menu ⋯ dans les réglages de ce serveur, puis connectez-vous."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ にはサインインが必要ですが、自動では設定できません。このサーバーの設定で Client ID を入力してから、サインインしてください。"
+            "value" : "%@ にはサインインが必要ですが、自動では設定できません。このサーバーの設定の ⋯ メニューで Client ID を入力してから、サインインしてください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@에 로그인해야 하지만 자동으로 설정할 수 없습니다. 이 서버의 설정에서 Client ID를 입력한 다음 로그인하세요."
+            "value" : "%@에 로그인해야 하지만 자동으로 설정할 수 없습니다. 이 서버 설정의 ⋯ 메뉴에서 Client ID를 입력한 다음 로그인하세요."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ 需要登录，但无法自动设置。请先在这个服务器的设置里填写 Client ID，再登录。"
+            "value" : "%@ 需要登录，但无法自动设置。请先在这个服务器设置页的 ⋯ 菜单里填写 Client ID，再登录。"
           }
         }
       }
@@ -2068,6 +2068,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "调整标记文本的字体大小。"
+          }
+        }
+      }
+    },
+    "Advanced" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erweitert"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avanzado"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Avancé"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "詳細"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고급"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "進階"
           }
         }
       }
@@ -7100,6 +7152,58 @@
         }
       }
     },
+    "Client ID…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID…"
+          }
+        }
+      }
+    },
     "Client ID Required" : {
       "localizations" : {
         "de" : {
@@ -11196,52 +11300,6 @@
         }
       }
     },
-    "Customization" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Anpassung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Customization"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Personalización"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Personnalisation"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "カスタマイズ"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "사용자 설정"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "个性化"
-          }
-        }
-      }
-    },
     "Dark" : {
       "localizations" : {
         "de" : {
@@ -12112,52 +12170,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "删除模板"
-          }
-        }
-      }
-    },
-    "Delete this MCP server permanently." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diesen MCP-Server dauerhaft löschen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Delete this MCP server permanently."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Eliminar este servidor MCP de forma permanente."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Supprimez définitivement ce serveur MCP."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この MCP サーバーを完全に削除します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 MCP 서버를 영구적으로 삭제합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "永久删除这个 MCP 服务器。"
           }
         }
       }
@@ -14232,7 +14244,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "닉네임 편집"
+            "value" : "별명 편집"
           }
         },
         "zh-Hans" : {
@@ -16574,52 +16586,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "导出对话模板到文件以便共享。"
-          }
-        }
-      }
-    },
-    "Export this MCP server as a .fdmcp file for sharing or backup." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Diesen MCP-Server als .fdmcp-Datei zum Teilen oder Backup exportieren."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Export this MCP server as a .fdmcp file for sharing or backup."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exporta este servidor MCP como archivo .fdmcp para compartirlo o respaldarlo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exportez ce serveur MCP en fichier .fdmcp pour le partage ou la sauvegarde."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この MCP サーバーを .fdmcp として共有・バックアップ用にエクスポートします。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 MCP 서버를 공유 또는 백업용 .fdmcp 파일로 내보냅니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "将此 MCP 服务器配置导出为 .fdmcp 文件用于备份或共享。"
           }
         }
       }
@@ -20597,6 +20563,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "今天的额度已用完，明天再试。"
+          }
+        }
+      }
+    },
+    "Use Automatic Client ID" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatische Client ID verwenden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Automatic Client ID"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usar Client ID automático"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utiliser un Client ID automatique"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID を自動に戻す"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "자동 Client ID 사용"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID 改回自动"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Client ID 改回自動"
           }
         }
       }
@@ -27663,6 +27681,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "昵称"
+          }
+        }
+      }
+    },
+    "Nickname…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spitzname…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nickname…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apodo…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Surnom…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ニックネーム…"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "별명…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "昵称…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暱稱…"
           }
         }
       }
@@ -48746,52 +48816,6 @@
         }
       }
     },
-    "Verification" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verifizierung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verification"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verificación"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérification"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "検証"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "검증"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证"
-          }
-        }
-      }
-    },
     "Verified Model Only" : {
       "localizations" : {
         "de" : {
@@ -49018,52 +49042,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "验证模型"
-          }
-        }
-      }
-    },
-    "Verify the configuration of this MCP server and list available tools for your inform." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Konfiguration dieses MCP-Servers prüfen und verfügbare Tools auflisten."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verify the configuration of this MCP server and list available tools for your inform."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Verifica la configuración de este servidor MCP y lista las herramientas disponibles para tu referencia."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vérifiez la configuration de ce serveur MCP et listez les outils disponibles pour information."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "この MCP サーバーの設定を検証し、利用可能なツールを一覧表示します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 MCP 서버 구성을 검증하고 사용 가능한 도구를 나열합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证此 MCP 服务器的配置文件并列出可用的工具列表。"
           }
         }
       }

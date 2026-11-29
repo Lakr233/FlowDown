@@ -27,7 +27,7 @@ enum MCPError: Swift.Error, LocalizedError, Equatable {
         case let .signInRequired(name):
             String(localized: "\(name) needs you to sign in. Go to Settings > Tools > MCP Tools and tap Sign In for this server.")
         case let .clientIDRequired(name):
-            String(localized: "\(name) needs you to sign in, but can't set it up automatically. Enter a Client ID in this server's settings, then sign in.")
+            String(localized: "\(name) needs you to sign in, but can't set it up automatically. Enter a Client ID from the ⋯ menu in this server's settings, then sign in.")
         case let .authorizationUnsupported(name):
             String(localized: "\(name) doesn't support sign-in. Fill in the Authorization field in this server's settings instead.")
         }
