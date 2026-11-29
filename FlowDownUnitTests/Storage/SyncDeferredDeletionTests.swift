@@ -8,9 +8,8 @@ import Foundation
 @testable import Storage
 import Testing
 
-/// Covers remote deletions fetched while their Sync Scope group is off: the local table that keeps them,
-/// and applying them through the remote-deletion path once the group is turned back on.
-/// Serialized because the cases change the shared Sync Scope preferences.
+/// Covers the remote deletions that versions with Sync Scope kept while a group was off: the local table
+/// that holds them, and draining the entries left after the upgrade through the remote-deletion path.
 @Suite(.serialized)
 struct SyncDeferredDeletionTests {
     private static let zoneID = CKRecordZone.ID(zoneName: "FlowDownSync", ownerName: CKCurrentUserDefaultName)
@@ -47,64 +46,58 @@ struct SyncDeferredDeletionTests {
         #expect(try storage.syncDeferredDeletionList(tables: [Memory.tableName]).map(\.recordName) == [memoryRecordName])
     }
 
-    // MARK: - Fetching while the group is off
+    // MARK: - Fetching
 
     @Test
-    func remoteDeletion_disabledGroup_keepsRowAndDefersDeletion() async throws {
+    func remoteDeletion_formerlyExcludableTable_deletesRowWithoutDeferring() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.mcp, enabled: false)
-        defer { restoreGroup() }
 
-        let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Kept MCP") }
+        let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Deleted MCP") }
         let recordName = Self.makeRecordName(objectId: server.objectId, tableName: ModelContextServer.tableName)
 
         await environment.fetch(deletions: [recordName])
 
-        #expect(environment.storage.modelContextServerWith(server.id) != nil)
-        #expect(environment.storage.pendingUploadList(tables: [ModelContextServer.tableName]).map(\.objectId) == [server.objectId])
-        #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).map(\.recordName) == [recordName])
+        #expect(environment.storage.modelContextServerWith(server.id) == nil)
+        #expect(environment.storage.pendingUploadList(tables: [ModelContextServer.tableName]).isEmpty)
+        #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).isEmpty)
     }
 
     @Test
-    func remoteModification_afterDeferredDeletion_dropsDeferredDeletion() async throws {
+    func remoteModification_afterLeftoverDeferredDeletion_dropsDeferredDeletion() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.mcp, enabled: false)
-        defer { restoreGroup() }
 
         let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Re-created MCP") }
         let recordName = Self.makeRecordName(objectId: server.objectId, tableName: ModelContextServer.tableName)
-        await environment.fetch(deletions: [recordName])
-        #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).count == 1)
+        try environment.storage.syncDeferredDeletionSave([
+            SyncDeferredDeletion(tableName: ModelContextServer.tableName, recordName: recordName),
+        ])
 
-        // The record was re-created after its deletion; the group is still off, so the record itself is dropped.
+        // The record was re-created after its deletion, so the kept deletion no longer applies.
         await environment.fetch(modifications: [recordName])
         #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).isEmpty)
 
-        SyncPreferences.setGroup(.mcp, enabled: true)
         await environment.engine.applyDeferredRemoteDeletions(syncEngine: environment.mock)
 
         #expect(environment.storage.modelContextServerWith(server.id) != nil)
         #expect(environment.storage.pendingUploadList(tables: [ModelContextServer.tableName]).map(\.objectId) == [server.objectId])
     }
 
-    // MARK: - Turning the group back on
+    // MARK: - Draining entries left by the upgrade
 
     @Test
-    func deferredDeletion_groupTurnedBackOn_deletesRowAndPendingUpload() async throws {
+    func leftoverDeferredDeletion_applied_deletesRowPendingUploadAndMetadata() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.mcp, enabled: false)
-        defer { restoreGroup() }
 
         let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Deleted MCP") }
         let recordName = Self.makeRecordName(objectId: server.objectId, tableName: ModelContextServer.tableName)
         try environment.storage.syncMetadataUpdate([Self.makeMetadata(recordName: recordName)])
-        await environment.fetch(deletions: [recordName])
-        #expect(environment.storage.modelContextServerWith(server.id) != nil)
+        try environment.storage.syncDeferredDeletionSave([
+            SyncDeferredDeletion(tableName: ModelContextServer.tableName, recordName: recordName),
+        ])
 
-        SyncPreferences.setGroup(.mcp, enabled: true)
         await environment.engine.applyDeferredRemoteDeletions(syncEngine: environment.mock)
 
         #expect(environment.storage.modelContextServerWith(server.id) == nil)
@@ -114,28 +107,9 @@ struct SyncDeferredDeletionTests {
     }
 
     @Test
-    func deferredDeletion_groupStillOff_keepsRowAndEntry() async throws {
+    func remoteDeletion_removesLeftoverDeferredEntry() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.mcp, enabled: false)
-        defer { restoreGroup() }
-
-        let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Kept MCP") }
-        let recordName = Self.makeRecordName(objectId: server.objectId, tableName: ModelContextServer.tableName)
-        await environment.fetch(deletions: [recordName])
-
-        await environment.engine.applyDeferredRemoteDeletions(syncEngine: environment.mock)
-
-        #expect(environment.storage.modelContextServerWith(server.id) != nil)
-        #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).map(\.recordName) == [recordName])
-    }
-
-    @Test
-    func remoteDeletion_enabledGroup_removesDeferredEntry() async throws {
-        let environment = try Environment()
-        defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.mcp, enabled: true)
-        defer { restoreGroup() }
 
         let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Deleted MCP") }
         let recordName = Self.makeRecordName(objectId: server.objectId, tableName: ModelContextServer.tableName)
@@ -152,16 +126,15 @@ struct SyncDeferredDeletionTests {
     // MARK: - Account change
 
     @Test
-    func accountSwitch_disabledGroup_clearsDeferredDeletionsAndKeepsRow() async throws {
+    func accountSwitch_clearsLeftoverDeferredDeletions() async throws {
         let environment = try Environment()
         defer { environment.tearDown() }
-        let restoreGroup = Self.setGroup(.mcp, enabled: false)
-        defer { restoreGroup() }
 
         let server = environment.storage.modelContextServerMake { $0.update(\.name, to: "Local MCP") }
         let recordName = Self.makeRecordName(objectId: server.objectId, tableName: ModelContextServer.tableName)
-        await environment.fetch(deletions: [recordName])
-        #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).count == 1)
+        try environment.storage.syncDeferredDeletionSave([
+            SyncDeferredDeletion(tableName: ModelContextServer.tableName, recordName: recordName),
+        ])
 
         await environment.engine.handleEvent(
             .accountChange(changeType: .switchAccounts(
@@ -171,8 +144,7 @@ struct SyncDeferredDeletionTests {
             syncEngine: environment.mock,
         )
 
-        // The kept deletion belongs to the previous account, so it must not delete this row later.
-        #expect(environment.storage.modelContextServerWith(server.id) != nil)
+        // The kept deletion belongs to the previous account, so it must not reach the next one.
         #expect(try environment.storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).isEmpty)
     }
 }
@@ -233,13 +205,6 @@ private extension SyncDeferredDeletionTests {
                 syncEngine: mock,
             )
         }
-    }
-
-    /// Sets a Sync Scope group and returns a closure that restores the previous value.
-    static func setGroup(_ group: SyncPreferences.Group, enabled: Bool) -> () -> Void {
-        let previous = SyncPreferences.isGroupEnabled(group)
-        SyncPreferences.setGroup(group, enabled: enabled)
-        return { SyncPreferences.setGroup(group, enabled: previous) }
     }
 
     static func makeRecordName(objectId: String, tableName: String) -> String {

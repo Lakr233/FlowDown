@@ -400,6 +400,19 @@ package extension Storage {
 }
 
 package extension Storage {
+    private static var syncableTables: [any (Syncable & SyncQueryable).Type] {
+        [
+            CloudModel.self,
+            ModelContextServer.self,
+            Conversation.self,
+            Message.self,
+            Attachment.self,
+            Memory.self,
+            ChatTemplateRecord.self,
+            ConversationSummary.self,
+        ]
+    }
+
     /// 初始化上传队列，通常只在app升级数据迁移或者导入数据库需要执行
     func reinitializeUploadQueue() throws {
         let start = Date.now
@@ -410,20 +423,9 @@ package extension Storage {
 
             try $0.delete(fromTable: UploadQueue.tableName)
 
-            let tables: [any (Syncable & SyncQueryable).Type] = [
-                CloudModel.self,
-                ModelContextServer.self,
-                Conversation.self,
-                Message.self,
-                Attachment.self,
-                Memory.self,
-                ChatTemplateRecord.self,
-                ConversationSummary.self,
-            ]
-
             let row = try $0.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
             var startId = row[0].int64Value
-            for table in tables {
+            for table in Storage.syncableTables {
                 guard try db.isTableExists(table.tableName) else {
                     Logger.database.infoFile("[*] reinitializeUploadQueue skip missing table \(table.tableName)")
                     continue
@@ -435,6 +437,26 @@ package extension Storage {
 
         let elapsed = Date.now.timeIntervalSince(start) * 1000.0
         Logger.database.infoFile("[*] reinitializeUploadQueue end elapsed \(Int(elapsed))ms")
+    }
+
+    /// Queues every row of the given tables for upload, after the entries already queued.
+    ///
+    /// A removed row is queued as a deletion. Each row keeps its record name, `objectId##tableName`,
+    /// so a record already in iCloud is saved over instead of being added a second time, and the
+    /// newest queue entry of an object replaces its older ones.
+    func pendingUploadEnqueueAll(tables: [String]) throws {
+        try db.run(transaction: { [weak self] in
+            guard let self else { return }
+
+            let row = try $0.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
+            var startId = row[0].int64Value
+            for table in Storage.syncableTables where tables.contains(table.tableName) {
+                guard try db.isTableExists(table.tableName) else { continue }
+                startId = try initializeMigrationUploadQueue(table: table, handle: $0, startId: startId + 1)
+            }
+        })
+
+        uploadQueueEnqueueHandler?()
     }
 
     private func initializeMigrationUploadQueue<T: Syncable & SyncQueryable>(

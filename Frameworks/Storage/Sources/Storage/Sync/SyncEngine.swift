@@ -35,6 +35,18 @@ public final actor SyncEngine: Sendable {
     private static let SyncEngineStateKey: String = "FlowDownSyncEngineState"
     package static let CKRecordSentQueueIdSeparator: String = "##"
 
+    /// Every table that syncs with iCloud.
+    package static let syncedTables: [String] = [
+        Conversation.tableName,
+        Message.tableName,
+        Attachment.tableName,
+        ConversationSummary.tableName,
+        CloudModel.tableName,
+        Memory.tableName,
+        ModelContextServer.tableName,
+        ChatTemplateRecord.tableName,
+    ]
+
     public nonisolated static var isCloudSyncSupported: Bool {
         #if targetEnvironment(simulator)
             return false
@@ -53,7 +65,7 @@ public final actor SyncEngine: Sendable {
     private let createSyncEngine: (@Sendable (SyncEngine) -> AnyObject)?
     private var _syncEngine: AnyObject?
 
-    private let storage: Storage
+    let storage: Storage
     package let container: any CloudContainer
     // deprecated: use isAutomaticallySyncEnabled computed property
     private let automaticallySync: Bool
@@ -317,9 +329,7 @@ public extension SyncEngine {
     func deleteLocalData() async throws {
         Logger.syncEngine.infoFile("Deleting local data")
 
-        // Only synced groups are cleared. Groups turned off in Sync Scope never reach iCloud,
-        // so they stay on this device with their pending uploads.
-        try storage.clearLocalData(tables: SyncPreferences.enabledTables())
+        try storage.clearLocalData(tables: SyncEngine.syncedTables)
 
         // 如果我们要删除所有内容，也需要清除我们的同步引擎状态。
         // 为了做到这一点，也需要重新初始化同步引擎。
@@ -396,15 +406,16 @@ public extension SyncEngine {
 }
 
 extension SyncEngine {
-    /// Applies the remote deletions kept while their Sync Scope group was turned off, for the groups that sync now.
+    /// Applies the remote deletions that earlier versions kept while their Sync Scope group was turned off.
     ///
+    /// Every table syncs now, so no new entries are kept; this drains the ones left from before the upgrade.
     /// Call it only right before a fetch from a nil change token. The deletions run first,
     /// so a record re-created after its deletion comes back with that fetch instead of being deleted.
     @available(iOS 17, macCatalyst 17, *)
     package func applyDeferredRemoteDeletions(syncEngine: any SyncEngineProtocol) async {
         let deferred: [SyncDeferredDeletion]
         do {
-            deferred = try storage.syncDeferredDeletionList(tables: SyncPreferences.enabledTables())
+            deferred = try storage.syncDeferredDeletionList(tables: SyncEngine.syncedTables)
         } catch {
             Logger.syncEngine.errorFile("ListDeferredDeletions error \(error)")
             return
@@ -418,7 +429,7 @@ extension SyncEngine {
                 recordType: SyncEngine.recordType
             )
         }
-        // The remote-deletion path removes each applied entry, and keeps any whose group was turned off again meanwhile.
+        // The remote-deletion path removes each applied entry.
         await handleFetchedRecordZoneChanges(deletions: deletions)
     }
 }
@@ -535,13 +546,8 @@ private extension SyncEngine {
 
         // 查出UploadQueue 队列中的数据 构建 CKSyncEngine Changes
         // 每次最多发送100条
-        let tables = SyncPreferences.enabledTables()
-        guard !tables.isEmpty else {
-            return
-        }
-
         let batchSize = 100
-        let objects = storage.pendingUploadList(tables: tables, batchSize: batchSize)
+        let objects = storage.pendingUploadList(tables: SyncEngine.syncedTables, batchSize: batchSize)
 
         Logger.syncEngine.infoFile("ScheduleUpload \(objects.count)")
         guard !objects.isEmpty else {
@@ -724,47 +730,17 @@ private extension SyncEngine {
     ) async {
         Logger.syncEngine.infoFile("Received RecordZoneChanges modifications: \(modifications.count) deletions: \(deletions.count)")
 
-        // Filter by user group preferences
-        let filteredModifications = modifications.filter { record in
-            guard let (_, tableName) = UploadQueue.parseCKRecordID(record.recordID.recordName) else { return true }
-            return SyncPreferences.isTableSyncEnabled(tableName: tableName)
-        }
-
         do {
-            try storage.handleRemoteUpsert(modifications: filteredModifications)
+            try storage.handleRemoteUpsert(modifications: modifications)
         } catch {
             Logger.syncEngine.errorFile("HandleRemoteUpsert error \(error)")
         }
 
-        // A fetched record is live, so a deletion of it kept earlier no longer applies,
-        // whether or not the record was dropped above because its group is still off.
+        // A fetched record is live, so a deletion of it that an earlier version kept no longer applies.
         do {
             try storage.syncDeferredDeletionRemove(recordNames: modifications.map(\.recordID.recordName))
         } catch {
             Logger.syncEngine.errorFile("RemoveDeferredDeletions error \(error)")
-        }
-
-        let filteredDeletions = deletions.filter { deletion in
-            guard let (_, tableName) = UploadQueue.parseCKRecordID(deletion.recordID.recordName) else { return true }
-            return SyncPreferences.isTableSyncEnabled(tableName: tableName)
-        }
-
-        // The change token moves past the deletions dropped above and CloudKit never delivers them again,
-        // so they are kept until their group is turned back on. See applyDeferredRemoteDeletions.
-        let appliedRecordNames = Set(filteredDeletions.map { $0.recordID.recordName })
-        let deferredDeletions = deletions.compactMap { deletion -> SyncDeferredDeletion? in
-            let recordName = deletion.recordID.recordName
-            guard !appliedRecordNames.contains(recordName),
-                  let (_, tableName) = UploadQueue.parseCKRecordID(recordName)
-            else { return nil }
-            return SyncDeferredDeletion(tableName: tableName, recordName: recordName)
-        }
-        if !deferredDeletions.isEmpty {
-            do {
-                try storage.syncDeferredDeletionSave(deferredDeletions)
-            } catch {
-                Logger.syncEngine.errorFile("SaveDeferredDeletions error \(error)")
-            }
         }
 
         /// Groups the object IDs by table name, keeping their order within each table.
@@ -778,7 +754,7 @@ private extension SyncEngine {
         }
 
         // Deletions are collected before they are applied, because the message lookup reads the rows being deleted.
-        let deletionsByTable = objectIdsByTable(filteredDeletions.map { $0.recordID })
+        let deletionsByTable = objectIdsByTable(deletions.map { $0.recordID })
         let deletedMessages = deletionsByTable[Message.tableName] ?? []
 
         var deletionMessageMap: [Conversation.ID: [Message.ID]] = [:]
@@ -787,13 +763,13 @@ private extension SyncEngine {
         }
 
         // A pending upload for a remotely deleted object has no row left to send and would recreate the record empty.
-        let deletedQueueObjectIds = filteredDeletions.compactMap { UploadQueue.parseCKRecordID($0.recordID.recordName) }
-        if !filteredDeletions.isEmpty {
+        let deletedQueueObjectIds = deletions.compactMap { UploadQueue.parseCKRecordID($0.recordID.recordName) }
+        if !deletions.isEmpty {
             do {
                 try storage.runTransaction {
-                    try self.storage.handleRemoteDeleted(deletions: filteredDeletions, handle: $0)
+                    try self.storage.handleRemoteDeleted(deletions: deletions, handle: $0)
                     try self.storage.pendingUploadDequeueDeleted(by: deletedQueueObjectIds, handle: $0)
-                    try self.storage.syncDeferredDeletionRemove(recordNames: Array(appliedRecordNames), handle: $0)
+                    try self.storage.syncDeferredDeletionRemove(recordNames: deletions.map(\.recordID.recordName), handle: $0)
                 }
             } catch {
                 Logger.syncEngine.errorFile("HandleRemoteDeleted error \(error)")
@@ -801,7 +777,7 @@ private extension SyncEngine {
         }
 
         // 收集变化
-        let modificationsByTable = objectIdsByTable(filteredModifications.map(\.recordID))
+        let modificationsByTable = objectIdsByTable(modifications.map(\.recordID))
         let modificationMessages = modificationsByTable[Message.tableName] ?? []
 
         var modificationMessageMap: [Conversation.ID: [Message.ID]] = [:]

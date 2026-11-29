@@ -76,20 +76,6 @@ extension SettingController.SettingContent {
                 stackView.addArrangedSubviewWithMargin(syncToggle)
                 stackView.addArrangedSubview(SeparatorView())
 
-                // Sync scope submenu
-                let syncScopeMenu = ConfigurableObject(
-                    icon: "slider.horizontal.3",
-                    title: "Sync Scope",
-                    explain: "Configure which data groups sync with iCloud.",
-                    ephemeralAnnotation: .action { [weak self] _ in
-                        guard let self else { return }
-                        let controller = SyncScopePage()
-                        navigationController?.pushViewController(controller, animated: true)
-                    },
-                ).createView()
-                stackView.addArrangedSubviewWithMargin(syncScopeMenu)
-                stackView.addArrangedSubview(SeparatorView())
-
                 stackView.addArrangedSubviewWithMargin(
                     ConfigurableSectionFooterView().with(
                         footer: "When sync is off, no new changes are shared. Existing data remains intact. Re‑enable sync to fetch the latest state before resuming.",

@@ -7,7 +7,9 @@ import Foundation
 import WCDBSwift
 
 package extension Storage {
-    /// Keeps remote deletions whose Sync Scope group is turned off, replacing any earlier entry for the same record.
+    /// Keeps remote deletions to apply later, replacing any earlier entry for the same record.
+    ///
+    /// Only versions with Sync Scope kept deletions; the entries they left are applied by the next full fetch.
     func syncDeferredDeletionSave(_ deletions: [SyncDeferredDeletion]) throws {
         guard !deletions.isEmpty else {
             return
