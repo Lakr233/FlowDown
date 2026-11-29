@@ -364,7 +364,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "**欢迎使用 FlowDown 🐦**，一款注重隐私、极速流畅且轻量高效的 LLM 客户端。\n\n你可以使用 Apple Intelligence，或在支持的设备上 _运行本地模型_。也可以使用自己的服务提供商 _配置云端模型_。\n\n💡 更多信息，请查阅[用户手册](https://flowdown.ai/docs/)。\n\n---\n**接下来可以做些什么？**\n\n1.  _选择或添加新模型_，然后 **开始一个新对话**。\n2.  之后，你可以前往 **设置** 来自定义你的使用体验。\n3.  若有任何疑问反馈或建议，欢迎[联系我们](https://discord.gg/UHKMRyJcgc)。\n\n✨ **祝你使用愉快！**"
+            "value" : "**欢迎使用浮望 🐦**，一款注重隐私、极速流畅且轻量高效的 LLM 客户端。\n\n你可以使用 Apple Intelligence，或在支持的设备上 _运行本地模型_。也可以使用自己的服务提供商 _配置云端模型_。\n\n💡 更多信息，请查阅[用户手册](https://flowdown.ai/docs/)。\n\n---\n**接下来可以做些什么？**\n\n1.  _选择或添加新模型_，然后 **开始一个新对话**。\n2.  之后，你可以前往 **设置** 来自定义你的使用体验。\n3.  若有任何疑问反馈或建议，欢迎[联系我们](https://discord.gg/UHKMRyJcgc)。\n\n✨ **祝你使用愉快！**"
           }
         }
       }
@@ -5024,7 +5024,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "浏览并选择任意一个 FlowDown 对话。"
+            "value" : "浏览并选择任意一个浮望对话。"
           }
         }
       }
@@ -6589,7 +6589,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择 FlowDown 中可用的模型。"
+            "value" : "选择浮望中可用的模型。"
           }
         }
       }
@@ -15135,7 +15135,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "输入在服务器上登记 FlowDown 时拿到的 Client ID。回调地址填 flowdown://mcp-oauth/callback。"
+            "value" : "输入在服务器上登记浮望时拿到的 Client ID。回调地址填 flowdown://mcp-oauth/callback。"
           }
         }
       }
@@ -18557,6 +18557,59 @@
         }
       }
     },
+    "FlowDown" : {
+      "comment" : "The product name: 浮望 in zh-Hans and zh-Hant, FlowDown in every other language.",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望"
+          }
+        }
+      }
+    },
     "FlowDown couldn't finish signing in. Details: %@" : {
       "localizations" : {
         "de" : {
@@ -18644,7 +18697,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown 无法在这个服务器上登记。详情：%@"
+            "value" : "浮望无法在这个服务器上登记。详情：%@"
           }
         }
       }
@@ -18690,7 +18743,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown 将重新启动以应用导入的数据库。"
+            "value" : "浮望将重新启动以应用导入的数据库。"
           }
         }
       }
@@ -20129,7 +20182,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "受苹果限制，Private Cloud Compute 仅在 App Store 版 FlowDown 中可用。"
+            "value" : "受苹果限制，Private Cloud Compute 仅在 App Store 版浮望中可用。"
           }
         }
       }
@@ -22430,7 +22483,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FlowDown 使用向导"
+            "value" : "浮望使用向导"
           }
         }
       }
@@ -23454,7 +23507,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "只打开 FlowDown，不执行其他操作。"
+            "value" : "只打开浮望，不执行其他操作。"
           }
         }
       }
@@ -29312,7 +29365,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅在服务器无法自动为 FlowDown 设置登录时需要。在服务器上登记 FlowDown 时，回调地址（Redirect URI）填 flowdown://mcp-oauth/callback。"
+            "value" : "仅在服务器无法自动为浮望设置登录时需要。在服务器上登记浮望时，回调地址（Redirect URI）填 flowdown://mcp-oauth/callback。"
           }
         }
       }
@@ -29496,7 +29549,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开 FlowDown"
+            "value" : "打开浮望"
           }
         }
       }
@@ -43695,7 +43748,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个服务器无法自动为 FlowDown 设置登录。请先填写 Client ID，再登录。"
+            "value" : "这个服务器无法自动为浮望设置登录。请先填写 Client ID，再登录。"
           }
         }
       }
@@ -43787,7 +43840,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这个服务器不支持 FlowDown 所需的安全登录方式（PKCE S256），因此无法登录。"
+            "value" : "这个服务器不支持浮望所需的安全登录方式（PKCE S256），因此无法登录。"
           }
         }
       }
@@ -49838,7 +49891,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "我们准备了详细的用户手册，帮你更好地了解和使用 FlowDown。"
+            "value" : "我们准备了详细的用户手册，帮你更好地了解和使用浮望。"
           }
         }
       }

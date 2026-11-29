@@ -122,6 +122,7 @@ FlowDown is a Swift-based AI/LLM client for iOS and macOS (Catalyst) with a priv
 ## Localization Guidelines
 
 - Source all user-visible strings from localization files instead of hardcoded literals. We ship en plus de, es, fr, ja, ko, and zh-Hans; every new key must land with all of them.
+- Product name: in zh-Hans and zh-Hant the product is always 浮望, written with no spaces around it (欢迎使用浮望). Every other language uses FlowDown. This covers the home screen name, extensions, widgets, in-app copy, the privacy policy and the README. This also covers the App Store listings: name, subtitle, promotional text and description. Do not change the product name in any language without the owner's explicit approval. If an instruction about the name can be read more than one way, ask the owner before changing anything.
 - Localization files (main app `FlowDown/Resources/`, plus `FlowDownTranslationProvider/` and `FlowDownWidgets/`) each carry `Localizable.xcstrings` and `InfoPlist.xcstrings`. They exceed 10k lines—regenerate through the scripts instead of editing the JSON by hand.
 - Scripts, all under `Resources/DevKit/scripts/`:
   - `update_missing_i18n.py <file>` scaffolds new keys; add every language to the `NEW_STRINGS` dict first (`{"Key": {"de": …, "es": …, "fr": …, "ja": …, "ko": …, "zh-Hans": …}}`).

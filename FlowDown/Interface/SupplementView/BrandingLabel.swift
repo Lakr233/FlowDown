@@ -9,8 +9,10 @@ import GlyphixTextFx
 import UIKit
 
 class BrandingLabel: GlyphixTextLabel {
-    /// The app's name inside the app, the same in every language.
-    nonisolated static let brandingName = "FlowDown"
+    /// The app's name inside the app: 浮望 in Chinese (zh-Hans and zh-Hant), FlowDown in every other language.
+    nonisolated static var brandingName: String {
+        String(localized: "FlowDown", comment: "The product name: 浮望 in zh-Hans and zh-Hant, FlowDown in every other language.")
+    }
 
     /// Where the removed Edit Branding Name setting saved a custom name.
     nonisolated static let retiredBrandingTextKey = "BrandingLabel.Text"
