@@ -12,255 +12,52 @@ import Testing
 @testable import FlowDown
 
 struct ConversationSystemPromptBuilderTests {
-  struct MemoryExposureCase: CustomTestStringConvertible {
-    enum ToolSet {
-      case memory
-      case nonMemory
-    }
-
-    let tools: ToolSet
-    let modelWillExecuteTools: Bool
-    let expectsProactiveMemory: Bool
-    let expectsProactiveProviderRequest: Bool
-
-    var testDescription: String {
-      let toolDescription =
-        switch tools {
-        case .memory: "memory tools"
-        case .nonMemory: "non-memory tools"
-        }
-      return "\(toolDescription), tool execution: \(modelWillExecuteTools)"
-    }
-  }
-
-  struct RecentConversationCase: CustomTestStringConvertible {
-    enum ToolSet {
-      case memory
-      case nonMemory
-    }
-
-    let tools: ToolSet
-    let modelWillExecuteTools: Bool
-
-    var testDescription: String {
-      let toolDescription =
-        switch tools {
-        case .memory: "memory tools"
-        case .nonMemory: "non-memory tools"
-        }
-      return "\(toolDescription), tool execution: \(modelWillExecuteTools)"
-    }
-  }
-
   @Test
-  func `cross conversation context is suppressed when proactive memory is off`() async {
-    let recorder = PromptContextProviderRecorder()
-    let messages = await buildMessages(
+  func `tool guidance is added only when tools execute`() async throws {
+    let withTools = await buildMessages(
       input: .init(
         userText: "continue",
         modelName: "test-model",
         modelWillExecuteTools: true,
       ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .off,
-        enabledTools: [MTRecallMemoryTool()],
-        recorder: recorder,
-        proactiveMemoryContext: "Proactive Memory Context\n1. user preference",
-        recentConversationContext:
-          "Recent conversation context (for background awareness only):\n1. previous chat",
-      ),
+      dependencies: .init(runtimeSystemInfoProvider: nil),
     )
-
-    let promptTexts = promptTexts(in: messages)
-    let recorderSnapshot = await recorder.snapshot()
-
-    #expect(promptTexts.allSatisfy { !$0.contains("Proactive Memory Context") })
-    #expect(
-      promptTexts.allSatisfy {
-        !$0.contains("Recent conversation context (for background awareness only):")
-      })
-    #expect(recorderSnapshot.proactiveRequests == 0)
-    #expect(recorderSnapshot.recentRequests == 0)
-    #expect(messages.last?.plainUserText == "continue")
-  }
-
-  @Test(arguments: [
-    RecentConversationCase(tools: .memory, modelWillExecuteTools: true),
-    RecentConversationCase(tools: .memory, modelWillExecuteTools: false),
-    RecentConversationCase(tools: .nonMemory, modelWillExecuteTools: true),
-    RecentConversationCase(tools: .nonMemory, modelWillExecuteTools: false),
-  ])
-  func `recent conversation context is injected whenever memory is enabled`(
-    _ testCase: RecentConversationCase
-  ) async {
-    let enabledTools: [any ModelTool] =
-      switch testCase.tools {
-      case .memory:
-        [MTRecallMemoryTool()]
-      case .nonMemory:
-        [MTWebScraperTool()]
-      }
-    let recorder = PromptContextProviderRecorder()
-    let recentConversationContext =
-      "Recent conversation context (for background awareness only):\n1. previous chat"
-    let messages = await buildMessages(
-      input: .init(
-        userText: "continue",
-        modelName: "test-model",
-        modelWillExecuteTools: testCase.modelWillExecuteTools,
-      ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: enabledTools,
-        recorder: recorder,
-        recentConversationContext: recentConversationContext,
-      ),
-    )
-
-    let recorderSnapshot = await recorder.snapshot()
-
-    #expect(contextText(in: messages)?.contains(recentConversationContext) == true)
-    #expect(recorderSnapshot.recentRequests == 1)
-  }
-
-  @Test(arguments: [
-    MemoryExposureCase(
-      tools: .memory,
-      modelWillExecuteTools: true,
-      expectsProactiveMemory: true,
-      expectsProactiveProviderRequest: true,
-    ),
-    MemoryExposureCase(
-      tools: .memory,
-      modelWillExecuteTools: false,
-      expectsProactiveMemory: false,
-      expectsProactiveProviderRequest: false,
-    ),
-    MemoryExposureCase(
-      tools: .nonMemory,
-      modelWillExecuteTools: true,
-      expectsProactiveMemory: false,
-      expectsProactiveProviderRequest: false,
-    ),
-    MemoryExposureCase(
-      tools: .nonMemory,
-      modelWillExecuteTools: false,
-      expectsProactiveMemory: false,
-      expectsProactiveProviderRequest: false,
-    ),
-  ])
-  func `proactive memory exposure requires both tool execution and a memory tool`(
-    _ testCase: MemoryExposureCase
-  ) async {
-    let enabledTools: [any ModelTool] =
-      switch testCase.tools {
-      case .memory:
-        [MTRecallMemoryTool()]
-      case .nonMemory:
-        [MTWebScraperTool()]
-      }
-    let recorder = PromptContextProviderRecorder()
-
-    let messages = await buildMessages(
-      input: .init(
-        userText: "continue",
-        modelName: "test-model",
-        modelWillExecuteTools: testCase.modelWillExecuteTools,
-      ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: enabledTools,
-        recorder: recorder,
-        proactiveMemoryContext: "Proactive Memory Context\n1. user preference",
-      ),
-    )
-
-    let hasProactiveMemory = promptTexts(in: messages).contains {
-      $0.contains("Proactive Memory Context")
-    }
-    let recorderSnapshot = await recorder.snapshot()
-
-    #expect(hasProactiveMemory == testCase.expectsProactiveMemory)
-    #expect(
-      recorderSnapshot.proactiveRequests == (testCase.expectsProactiveProviderRequest ? 1 : 0))
-  }
-
-  @Test
-  func `memory tool guidance remains available when proactive memory is off`() async throws {
-    let messages = await buildMessages(
-      input: .init(
-        userText: "continue",
-        modelName: "test-model",
-        modelWillExecuteTools: true,
-      ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .off,
-        enabledTools: [MTRecallMemoryTool()],
-        proactiveMemoryContext: "Proactive Memory Context\n1. hidden",
-        recentConversationContext:
-          "Recent conversation context (for background awareness only):\n1. hidden",
-      ),
-    )
-
-    let guidance = try #require(lastSystemText(in: messages))
-
-    #expect(guidance.contains("store_memory"))
-    #expect(!guidance.contains(ConversationSystemPromptBuilder.proactiveMemoryNote))
-    #expect(promptTexts(in: messages).allSatisfy { !$0.contains("Proactive Memory Context") })
-    #expect(
-      promptTexts(in: messages).allSatisfy {
-        !$0.contains("Recent conversation context (for background awareness only):")
-      })
-  }
-
-  @Test
-  func `memory tool guidance is omitted when memory tools are unavailable`() async throws {
-    let messages = await buildMessages(
-      input: .init(
-        userText: "continue",
-        modelName: "test-model",
-        modelWillExecuteTools: true,
-      ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: [MTWebScraperTool()],
-      ),
-    )
-
-    let guidance = try #require(lastSystemText(in: messages))
-
-    #expect(!guidance.isEmpty)
-    #expect(!guidance.contains("store_memory"))
-  }
-
-  @Test
-  func `tool guidance is omitted when tool execution is disabled`() async {
-    let messages = await buildMessages(
+    let withoutTools = await buildMessages(
       input: .init(
         userText: "continue",
         modelName: "test-model",
         modelWillExecuteTools: false,
       ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: [MTRecallMemoryTool()],
-      ),
+      dependencies: .init(runtimeSystemInfoProvider: nil),
     )
 
-    let toolsDisabledSystemCount = systemTexts(in: messages).count
-    let toolsEnabledMessages = await buildMessages(
+    let guidance = try #require(lastSystemText(in: withTools))
+    #expect(guidance == ConversationSystemPromptBuilder.toolGuidance)
+    #expect(systemTexts(in: withoutTools).isEmpty)
+    #expect(withTools.last?.plainUserText == "continue")
+    #expect(withoutTools.last?.plainUserText == "continue")
+  }
+
+  @Test(arguments: [true, false])
+  func `prompt never mentions memory`(_ modelWillExecuteTools: Bool) async {
+    let messages = await buildMessages(
       input: .init(
         userText: "continue",
         modelName: "test-model",
-        modelWillExecuteTools: true,
+        modelWillExecuteTools: modelWillExecuteTools,
       ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: [MTRecallMemoryTool()],
-      ),
+      dependencies: makeFullDependencies(),
     )
-    let toolsEnabledSystemCount = systemTexts(in: toolsEnabledMessages).count
-    #expect(toolsDisabledSystemCount < toolsEnabledSystemCount)
+
+    #expect(
+      promptTexts(in: messages).allSatisfy {
+        !$0.localizedCaseInsensitiveContains("memor")
+      })
+    #expect(
+      promptTexts(in: messages).allSatisfy {
+        !$0.contains("Recent conversation context")
+      })
+    #expect(!ConversationSystemPromptBuilder.toolGuidance.localizedCaseInsensitiveContains("memor"))
   }
 
   @Test
@@ -271,10 +68,7 @@ struct ConversationSystemPromptBuilderTests {
         modelName: "test-model",
         modelWillExecuteTools: false,
       ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: [],
-      ),
+      dependencies: .init(runtimeSystemInfoProvider: nil),
     )
 
     #expect(
@@ -291,13 +85,7 @@ struct ConversationSystemPromptBuilderTests {
         modelName: "test-model",
         modelWillExecuteTools: false,
       ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: [],
-        runtimeSystemInfoProvider: { modelName in
-          "runtime info for \(modelName)"
-        },
-      ),
+      dependencies: makeFullDependencies(),
     )
     let disabledMessages = await buildMessages(
       input: .init(
@@ -305,11 +93,7 @@ struct ConversationSystemPromptBuilderTests {
         modelName: "test-model",
         modelWillExecuteTools: false,
       ),
-      dependencies: makeDependencies(
-        proactiveMemoryScope: .recent30,
-        enabledTools: [],
-        runtimeSystemInfoProvider: nil,
-      ),
+      dependencies: .init(runtimeSystemInfoProvider: nil),
     )
 
     #expect(contextText(in: enabledMessages)?.contains("runtime info for test-model") == true)
@@ -342,9 +126,7 @@ struct ConversationSystemPromptBuilderTests {
     // Fixed: stored prompt, then tool guidance, both ahead of the history.
     #expect(messages.count == 5)
     #expect(messages[0].systemText == "stored prompt")
-    let guidance = try #require(messages[1].systemText)
-    #expect(guidance.contains("store_memory"))
-    #expect(!guidance.contains(ConversationSystemPromptBuilder.proactiveMemoryNote))
+    #expect(messages[1].systemText == ConversationSystemPromptBuilder.toolGuidance)
     #expect(messages[2].plainUserText == "earlier question")
     #expect(systemTexts(in: messages).count == 2)
 
@@ -354,15 +136,11 @@ struct ConversationSystemPromptBuilderTests {
     #expect(finalText.hasSuffix(ConversationSystemPromptBuilder.contextSectionClosing + "\n\nfinal user message"))
     #expect(messages.last?.plainUserText == "final user message")
     let context = try #require(contextText(in: messages))
-    #expect(context.hasPrefix(ConversationSystemPromptBuilder.contextSectionOpening + "\n"))
-    #expect(context.hasSuffix("\n" + ConversationSystemPromptBuilder.contextSectionClosing))
-    let runtime = try #require(context.range(of: "runtime info for test-model"))
-    let memory = try #require(context.range(of: "Proactive Memory Context"))
-    let note = try #require(context.range(of: ConversationSystemPromptBuilder.proactiveMemoryNote))
-    let recent = try #require(context.range(of: "Recent conversation context"))
-    #expect(runtime.lowerBound < memory.lowerBound)
-    #expect(memory.lowerBound < note.lowerBound)
-    #expect(note.lowerBound < recent.lowerBound)
+    #expect(
+      context
+        == ConversationSystemPromptBuilder.contextSectionOpening
+        + "\nruntime info for test-model\n"
+        + ConversationSystemPromptBuilder.contextSectionClosing)
   }
 
   @Test
@@ -380,13 +158,10 @@ struct ConversationSystemPromptBuilderTests {
     )
 
     let systemTexts = systemTexts(in: messages)
-    #expect(systemTexts.count == 5)
+    #expect(systemTexts.count == 3)
     #expect(systemTexts[0] == "stored prompt")
-    #expect(systemTexts[1].contains("store_memory"))
+    #expect(systemTexts[1] == ConversationSystemPromptBuilder.toolGuidance)
     #expect(systemTexts[2] == "runtime info for test-model")
-    #expect(systemTexts[3].hasPrefix("Proactive Memory Context"))
-    #expect(systemTexts[3].hasSuffix(ConversationSystemPromptBuilder.proactiveMemoryNote))
-    #expect(systemTexts[4].contains("Recent conversation context"))
     #expect(messages.last?.plainUserText == "final user message")
 
     let instructions = AppleIntelligencePromptBuilder.makeInstructions(
@@ -395,7 +170,7 @@ struct ConversationSystemPromptBuilderTests {
       additionalDirectives: [],
     )
     #expect(instructions.contains("runtime info for test-model"))
-    #expect(instructions.contains("Proactive Memory Context"))
+    #expect(!instructions.localizedCaseInsensitiveContains("memor"))
     #expect(AppleIntelligencePromptBuilder.makePrompt(from: messages) == "final user message")
   }
 
@@ -462,40 +237,10 @@ struct ConversationSystemPromptBuilderTests {
     return messages
   }
 
-  private func makeDependencies(
-    proactiveMemoryScope: MemoryProactiveProvisionScope,
-    enabledTools: [any ModelTool],
-    runtimeSystemInfoProvider: ((String) -> String)? = nil,
-    recorder: PromptContextProviderRecorder? = nil,
-    proactiveMemoryContext: String? = nil,
-    recentConversationContext: String? = nil,
-  ) -> ConversationSystemPromptBuilder.Dependencies {
-    .init(
-      enabledTools: enabledTools,
-      proactiveMemoryScope: proactiveMemoryScope,
-      runtimeSystemInfoProvider: runtimeSystemInfoProvider,
-      proactiveMemoryContextProvider: {
-        await recorder?.recordProactiveRequest()
-        return proactiveMemoryContext
-      },
-      recentConversationContextProvider: { _ in
-        await recorder?.recordRecentRequest()
-        return recentConversationContext
-      },
-    )
-  }
-
   private func makeFullDependencies() -> ConversationSystemPromptBuilder.Dependencies {
-    makeDependencies(
-      proactiveMemoryScope: .recent30,
-      enabledTools: [MTRecallMemoryTool()],
-      runtimeSystemInfoProvider: { modelName in
-        "runtime info for \(modelName)"
-      },
-      proactiveMemoryContext: "Proactive Memory Context\n1. user preference",
-      recentConversationContext:
-        "Recent conversation context (for background awareness only):\n1. previous chat",
-    )
+    .init(runtimeSystemInfoProvider: { modelName in
+      "runtime info for \(modelName)"
+    })
   }
 
   private func systemTexts(in messages: [ChatRequestBody.Message]) -> [String] {
@@ -515,31 +260,6 @@ struct ConversationSystemPromptBuilderTests {
 
   private func lastSystemText(in messages: [ChatRequestBody.Message]) -> String? {
     systemTexts(in: messages).last
-  }
-}
-
-private actor PromptContextProviderRecorder {
-  struct Snapshot {
-    let proactiveRequests: Int
-    let recentRequests: Int
-  }
-
-  private var proactiveRequests = 0
-  private var recentRequests = 0
-
-  func recordProactiveRequest() {
-    proactiveRequests += 1
-  }
-
-  func recordRecentRequest() {
-    recentRequests += 1
-  }
-
-  func snapshot() -> Snapshot {
-    .init(
-      proactiveRequests: proactiveRequests,
-      recentRequests: recentRequests,
-    )
   }
 }
 

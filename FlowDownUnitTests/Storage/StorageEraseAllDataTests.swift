@@ -35,7 +35,6 @@ struct StorageEraseAllDataTests {
         #expect(storage.conversationList().isEmpty)
         #expect(storage.listMessages(within: fixture.conversation.id).isEmpty)
         #expect(storage.cloudModelList().isEmpty)
-        #expect(try storage.getAllMemories().isEmpty)
         #expect(storage.modelContextServerList().isEmpty)
         #expect(storage.templateList().isEmpty)
         #expect(try storage.getRecentSummaries().isEmpty)
@@ -274,7 +273,6 @@ private extension StorageEraseAllDataTests {
                 endpoint: "https://example.com/v1/chat/completions",
                 token: "erased-token",
             ))
-            try storage.insertMemory(Memory(deviceId: deviceId, content: "Erased memory", conversationId: conversation.id))
             _ = storage.modelContextServerMake { $0.endpoint = "https://example.com/mcp" }
             storage.templateSave(record: ChatTemplateRecord(deviceId: deviceId, name: "Erased template"))
 

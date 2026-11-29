@@ -28,17 +28,6 @@ extension ModelContextServer: Syncable, SyncQueryable {
     }
 }
 
-extension Memory: Syncable, SyncQueryable {
-    package static let SyncQuery: SyncQueryProperties = .init(objectId: Memory.Properties.objectId.asProperty(), creation: Memory.Properties.creation.asProperty(), modified: Memory.Properties.modified.asProperty(), removed: Memory.Properties.removed.asProperty())
-    package func encodePayload() throws -> Data {
-        try Storage.encodePayloadSyncable(self)
-    }
-
-    package static func decodePayload(_ data: Data) throws -> Self {
-        try Storage.decodePayloadSyncable(Self.self, data)
-    }
-}
-
 extension Conversation: Syncable, SyncQueryable {
     package static let SyncQuery: SyncQueryProperties = .init(objectId: Conversation.Properties.objectId.asProperty(), creation: Conversation.Properties.creation.asProperty(), modified: Conversation.Properties.modified.asProperty(), removed: Conversation.Properties.removed.asProperty())
     package func encodePayload() throws -> Data {

@@ -42,9 +42,17 @@ public final actor SyncEngine: Sendable {
         Attachment.tableName,
         ConversationSummary.tableName,
         CloudModel.tableName,
-        Memory.tableName,
         ModelContextServer.tableName,
         ChatTemplateRecord.tableName,
+    ]
+
+    /// Tables that synced in earlier versions and no longer exist here.
+    ///
+    /// Devices still on those versions keep saving and deleting their records in the zone. This
+    /// version leaves those records alone: it skips them when they arrive, sends no change for them,
+    /// and never deletes them, so the devices that still use them keep them.
+    package static let retiredTables: Set<String> = [
+        Memory.tableName,
     ]
 
     public nonisolated static var isCloudSyncSupported: Bool {
@@ -811,10 +819,6 @@ private extension SyncEngine {
             modifications: modificationsByTable[ModelContextServer.tableName] ?? [],
             deletions: deletionsByTable[ModelContextServer.tableName] ?? [],
         )
-        let memoryNotificationInfo = MemoryNotificationInfo(
-            modifications: modificationsByTable[Memory.tableName] ?? [],
-            deletions: deletionsByTable[Memory.tableName] ?? [],
-        )
         let templateNotificationInfo = ChatTemplateNotificationInfo(
             modifications: modificationsByTable[ChatTemplateRecord.tableName] ?? [],
             deletions: deletionsByTable[ChatTemplateRecord.tableName] ?? [],
@@ -861,16 +865,6 @@ private extension SyncEngine {
                     object: nil,
                     userInfo: [
                         SyncEngine.ModelContextServerNotificationKey: MCPNotificationInfo,
-                    ],
-                )
-            }
-
-            if !memoryNotificationInfo.isEmpty {
-                NotificationCenter.default.post(
-                    name: SyncEngine.MemoryChanged,
-                    object: nil,
-                    userInfo: [
-                        SyncEngine.MemoryNotificationKey: memoryNotificationInfo,
                     ],
                 )
             }
@@ -1276,6 +1270,14 @@ extension SyncEngine: SyncEngineDelegate {
 
                 recordsToSaveQueueIds.append((queueId, recordId))
             case let .deleteRecord(recordId):
+                // A deletion queued before the upgrade for a table this version no longer has
+                // would delete the record for the devices that still use it.
+                if let (_, tableName) = UploadQueue.parseCKRecordID(recordId.recordName),
+                   SyncEngine.retiredTables.contains(tableName)
+                {
+                    syncEngine.state.remove(pendingRecordZoneChanges: [.deleteRecord(recordId)])
+                    continue
+                }
                 realRecordIDsToDeleteSet.append(recordId)
             @unknown default:
                 continue

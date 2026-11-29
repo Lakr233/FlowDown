@@ -35,30 +35,16 @@ final class ModelToolsManager {
             registry.append(MTLocationTool())
         #endif
 
-        registry += [
-            MTStoreMemoryTool(),
-            MTRecallMemoryTool(),
-            MTListMemoriesTool(),
-            MTUpdateMemoryTool(),
-            MTDeleteMemoryTool(),
-        ]
-
         tools = registry
 
         assert(Set(tools.map { $0.functionName }).count == tools.count)
 
         ModelToolAuthorization.migrateLegacySetting()
-        MemorySetting.migrateLegacySettings()
     }
 
-    /// The built-in tools a conversation offers. The memory tools are all
-    /// here while the Memory switch is on and none while it is off.
+    /// The built-in tools a conversation offers.
     var enabledTools: [any BuiltInModelTool] {
         tools.filter { $0.isEnabled }
-    }
-
-    var memoryTools: [any BuiltInModelTool] {
-        tools.filter { $0.group == .memory }
     }
 
     var calendarTools: [any BuiltInModelTool] {
@@ -72,21 +58,6 @@ final class ModelToolsManager {
     /// The tools settings and the tools menu list one by one.
     var configurableTools: [any ConfigurableModelTool] {
         tools.compactMap { $0.group == nil ? $0 as? any ConfigurableModelTool : nil }
-    }
-
-    var enabledMemoryWritingTools: [any BuiltInModelTool] {
-        enabledTools.filter { $0 is MTStoreMemoryTool || $0 is MTUpdateMemoryTool || $0 is MTDeleteMemoryTool }
-    }
-
-    var canStoreMemory: Bool {
-        enabledTools.contains { $0 is MTStoreMemoryTool }
-    }
-
-    static func shouldExposeMemory(
-        modelWillExecuteTools: Bool,
-        enabledTools: [any ModelTool],
-    ) -> Bool {
-        modelWillExecuteTools && enabledTools.contains { ($0 as? any BuiltInModelTool)?.group == .memory }
     }
 
     /// The enabled built-in tools, then the tools of every connected MCP

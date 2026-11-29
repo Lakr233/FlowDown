@@ -17,7 +17,8 @@ package enum SyncScopeMigration {
             "com.flowdown.storage.sync.group.conversations",
             [Conversation.tableName, Message.tableName, Attachment.tableName, ConversationSummary.tableName]
         ),
-        ("com.flowdown.storage.sync.group.memory", [Memory.tableName]),
+        // Memory was removed, so turning its group off left nothing to sync again; the key is only removed.
+        ("com.flowdown.storage.sync.group.memory", []),
         ("com.flowdown.storage.sync.group.mcp", [ModelContextServer.tableName]),
         ("com.flowdown.storage.sync.group.models", [CloudModel.tableName]),
         ("com.flowdown.storage.sync.group.templates", [ChatTemplateRecord.tableName]),

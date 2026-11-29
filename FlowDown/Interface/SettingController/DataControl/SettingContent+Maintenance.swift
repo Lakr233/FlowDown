@@ -72,7 +72,7 @@ private extension SettingController.SettingContent.MaintenanceController {
         ConfigurableObject(
             icon: "trash",
             title: "Erase All Data",
-            explain: "Delete all conversations, memories, models, and other data, but keep settings.",
+            explain: "Delete all conversations, models, and other data, but keep settings.",
             ephemeralAnnotation: .action { controller in
                 let alert = AlertViewController(
                     title: "Erase All Data?",

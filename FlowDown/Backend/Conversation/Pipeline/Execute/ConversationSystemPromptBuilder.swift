@@ -16,10 +16,10 @@ import Foundation
 /// 1. Fixed: the stored system prompt (already in history), then the tool
 ///    guidance, which depends only on settings. It goes right after the
 ///    leading system messages, ahead of the history.
-/// 2. Variable: runtime info (model name, day-precision date, locale),
-///    proactive memory and recent conversations. They travel as a
-///    `<context>` block leading the current user message's text, which is
-///    never stored, so the history replays byte-identical next turn.
+/// 2. Variable: runtime info (model name, day-precision date, locale). It
+///    travels as a `<context>` block leading the current user message's
+///    text, which is never stored, so the history replays byte-identical
+///    next turn.
 ///
 /// Apple Intelligence (on device and Cloud) rebuilds its session for every request and folds all
 /// system messages into its instructions, so it gets the variable parts as
@@ -51,25 +51,13 @@ enum ConversationSystemPromptBuilder {
     }
 
     struct Dependencies {
-        let enabledTools: [any ModelTool]
-        let proactiveMemoryScope: MemoryProactiveProvisionScope
         let runtimeSystemInfoProvider: ((String) -> String)?
-        let proactiveMemoryContextProvider: () async -> String?
-        let recentConversationContextProvider: (_ limit: Int) async -> String?
 
         static func live() -> Dependencies {
             .init(
-                enabledTools: ModelToolsManager.shared.enabledTools.map { $0 as any ModelTool },
-                proactiveMemoryScope: MemoryProactiveProvisionSetting.currentScope,
                 runtimeSystemInfoProvider: ModelManager.shared.includeDynamicSystemInfo ? { modelName in
                     runtimeSystemInfo(modelName: modelName, date: Date().promptDay())
                 } : nil,
-                proactiveMemoryContextProvider: {
-                    await MemoryStore.shared.formattedProactiveMemoryContext()
-                },
-                recentConversationContextProvider: { limit in
-                    await ConversationSummarizer.shared.formattedRecentSummaries(limit: limit)
-                },
             )
         }
     }
@@ -92,18 +80,10 @@ enum ConversationSystemPromptBuilder {
         input: Input,
         dependencies: Dependencies,
     ) async {
-        let shouldExposeMemory = ModelToolsManager.shouldExposeMemory(
-            modelWillExecuteTools: input.modelWillExecuteTools,
-            enabledTools: dependencies.enabledTools,
-        )
-
         // Fixed parts.
         var fixedBlocks: [String] = []
         if input.modelWillExecuteTools {
-            fixedBlocks.append(toolGuidance(
-                includesMemoryTools: shouldExposeMemory,
-                proactiveMemoryProvided: false,
-            ))
+            fixedBlocks.append(toolGuidance)
         }
 
         // Variable parts.
@@ -114,28 +94,6 @@ enum ConversationSystemPromptBuilder {
             if !runtimeContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 contextBlocks.append(runtimeContent)
             }
-        }
-
-        let shouldInjectCrossConversationContext =
-            MemoryProactiveProvisionSetting.shouldInjectRecentConversationContext(
-                for: dependencies.proactiveMemoryScope,
-            )
-
-        if shouldExposeMemory,
-           shouldInjectCrossConversationContext,
-           let proactiveMemoryContext = await dependencies.proactiveMemoryContextProvider(),
-           !proactiveMemoryContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            // The note refers to the summary "above", so it follows it here
-            // rather than the fixed tool guidance.
-            contextBlocks.append(proactiveMemoryContext + "\n\n" + proactiveMemoryNote)
-        }
-
-        if shouldInjectCrossConversationContext,
-           let recentConversationContext = await dependencies.recentConversationContextProvider(15),
-           !recentConversationContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            contextBlocks.append(recentConversationContext)
         }
 
         var systemMessages = fixedBlocks.map { ChatRequestBody.Message.system(content: .text($0)) }
@@ -173,24 +131,10 @@ enum ConversationSystemPromptBuilder {
         ].joined(separator: "\n")
     }
 
-    static func toolGuidance(includesMemoryTools: Bool, proactiveMemoryProvided: Bool) -> String {
-        var guidance = String(localized:
+    static var toolGuidance: String {
+        String(localized:
             """
             Use the provided tools when they fit the user's request. Don't look up what is already given or easily inferred.
             """)
-
-        if includesMemoryTools {
-            guidance += "\n\n" + MemoryStore.memoryToolsPrompt
-        }
-
-        if proactiveMemoryProvided {
-            guidance += "\n\n" + proactiveMemoryNote
-        }
-
-        return guidance
-    }
-
-    static var proactiveMemoryNote: String {
-        String(localized: "The memory summary above follows the user's settings. Treat it as reliable and keep it current with the memory tools.")
     }
 }

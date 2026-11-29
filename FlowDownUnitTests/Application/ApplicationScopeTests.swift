@@ -5,22 +5,6 @@ import UIKit
 
 struct ApplicationScopeTests {
     @Test
-    func `memory scope filters and privacy gate match the configured scope`() {
-        expectFilter(MemoryProactiveProvisionScope.off.filter, equals: .none)
-        expectFilter(MemoryProactiveProvisionScope.pastDay.filter, equals: .timeInterval(24 * 60 * 60))
-        expectFilter(MemoryProactiveProvisionScope.pastWeek.filter, equals: .timeInterval(7 * 24 * 60 * 60))
-        expectFilter(MemoryProactiveProvisionScope.pastMonth.filter, equals: .timeInterval(30 * 24 * 60 * 60))
-        expectFilter(MemoryProactiveProvisionScope.pastYear.filter, equals: .timeInterval(365 * 24 * 60 * 60))
-        expectFilter(MemoryProactiveProvisionScope.recent15.filter, equals: .count(15))
-        expectFilter(MemoryProactiveProvisionScope.recent30.filter, equals: .count(30))
-        expectFilter(MemoryProactiveProvisionScope.all.filter, equals: .all)
-
-        #expect(!MemoryProactiveProvisionSetting.shouldInjectRecentConversationContext(for: .off))
-        #expect(MemoryProactiveProvisionSetting.shouldInjectRecentConversationContext(for: .recent15))
-        #expect(MemoryProactiveProvisionSetting.shouldInjectRecentConversationContext(for: .all))
-    }
-
-    @Test
     func `application settings expose stable titles icons and option ordering`() {
         #expect(UIUserInterfaceStyle.cases == [.light, .dark, .unspecified])
         #expect(UIUserInterfaceStyle.light.icon == "sun.max")
@@ -30,21 +14,5 @@ struct ApplicationScopeTests {
         #expect(!String(localized: MarkdownTheme.FontScale.tiny.title).isEmpty)
         #expect(!String(localized: MarkdownTheme.FontScale.middle.title).isEmpty)
         #expect(!String(localized: MarkdownTheme.FontScale.huge.title).isEmpty)
-    }
-
-    private func expectFilter(
-        _ actual: MemoryProactiveProvisionScope.Filter,
-        equals expected: MemoryProactiveProvisionScope.Filter,
-    ) {
-        switch (actual, expected) {
-        case (.none, .none), (.all, .all):
-            #expect(Bool(true))
-        case let (.count(lhs), .count(rhs)):
-            #expect(lhs == rhs)
-        case let (.timeInterval(lhs), .timeInterval(rhs)):
-            #expect(lhs == rhs)
-        default:
-            Issue.record("Unexpected filter combination: \(actual) vs \(expected)")
-        }
     }
 }

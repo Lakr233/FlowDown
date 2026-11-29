@@ -37,7 +37,6 @@ struct DatabaseUpgradeTests {
                 Message.tableName,
                 Attachment.tableName,
                 CloudModel.tableName,
-                Memory.tableName,
                 ModelContextServer.tableName,
                 ChatTemplateRecord.tableName,
                 ConversationSummary.tableName,
@@ -45,6 +44,7 @@ struct DatabaseUpgradeTests {
             ] {
                 #expect(try storage.db.isTableExists(table), "missing table \(table)")
             }
+            #expect(try !storage.db.isTableExists(Memory.tableName))
             let conversation = storage.conversationMake { $0.update(\.title, to: "Fresh") }
             storage.db.close()
 
@@ -112,7 +112,9 @@ private extension DatabaseUpgradeTests {
         #expect(messages.map(\.document) == ["Hello", "World"])
         #expect(messages.map(\.role) == [.user, .assistant])
 
-        #expect(try storage.getMemoriesWithLimit(10).map(\.content) == ["Prefers metric units"])
+        // Memory was removed: the version 1 memories are copied by MigrationV1ToV2, then dropped.
+        #expect(try !storage.db.isTableExists(Memory.tableName))
+        #expect(storage.pendingUploadList(tables: [Memory.tableName]).isEmpty)
         #expect(storage.cloudModelList().map(\.model_identifier) == ["legacy-model"])
     }
 }

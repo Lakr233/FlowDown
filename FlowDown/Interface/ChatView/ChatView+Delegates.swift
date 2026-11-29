@@ -251,21 +251,6 @@ extension ChatView: RichEditorView.Delegate {
         }
       ],
       createAction(for: ModelToolsManager.shared.configurableTools),
-      [
-        UIAction(
-          title: String(localized: "Memory Tools"),
-          image: UIImage(systemName: "memorychip"),
-          attributes: [.keepsMenuPresented],
-          state: MemorySetting.isEnabled ? .on : .off,
-        ) { [weak self] _ in
-          // The Memory switch in settings: all memory tools and proactive
-          // memories together.
-          self?.applyToolSelectionChange(requestReload: requestReload) {
-            MemorySetting.isEnabled.toggle()
-            return MemorySetting.isEnabled
-          }
-        }
-      ],
     ].flatMap(\.self)
 
     toolMenuItems.append(
