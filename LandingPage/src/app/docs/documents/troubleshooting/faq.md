@@ -21,8 +21,6 @@ This page collects common FlowDown questions. If you still need help, see the [I
 - Sign in with iCloud, then turn on **Settings → Data → iCloud Sync**. If you hit issues, try toggling sync off and on; if that doesn't help, use **Delete iCloud Data** on the same page to clear synced data and start fresh. Still stuck, export logs under **Settings → Support**.
 - See [Data Backup & Reset](../settings/data_backup.md) for detailed steps and safeguards.
 
-![Sync scope configuration](../../../res/screenshots/imgs/flowdown-data-synchronization-configuration.png)
-
 **Can I back up or reset data?**
 
 - Yes. Follow [Data Backup & Reset](../settings/data_backup.md) for current steps and cautions. Always export a backup before upgrades or rollbacks.

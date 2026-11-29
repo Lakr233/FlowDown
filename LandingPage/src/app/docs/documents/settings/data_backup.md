@@ -20,4 +20,4 @@ Centralize backup, export, and reset guidance so you can safely move or wipe dat
 
 - Before upgrading TestFlight or switching devices, export workspace + settings.
 - Remove credentials before sharing backups.
-- After resets, verify iCloud toggles and scopes before re-enabling sync.
+- After resets, verify the iCloud Sync toggle before re-enabling sync.

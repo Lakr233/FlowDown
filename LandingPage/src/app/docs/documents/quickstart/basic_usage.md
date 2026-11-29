@@ -34,8 +34,6 @@ FlowDown stores data locally and can optionally sync through CloudKit.
 - After adding a new device or resolving conflicts, toggle iCloud Sync off and on to refresh data.
 - You can export a backup anytime via **Settings → Data → Export Database**. Restoring replaces all local data with the imported backup.
 
-![Sync scope on iPad](../../../res/screenshots/imgs/configuring-sync-scope.png)
-
 ## Next steps
 
 - Use built-in tools: see [Tools](../capabilities/tools_automation.md) and [Web Search](../capabilities/web_search.md).
