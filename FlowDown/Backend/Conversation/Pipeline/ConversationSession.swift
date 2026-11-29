@@ -159,7 +159,7 @@ final class ConversationSession: Identifiable {
 
     class Models {
         var chat: ModelManager.ModelIdentifier?
-        /// Auxiliary tasks (titles, icons, search keywords, memory, summaries)
+        /// Auxiliary tasks (titles, icons, search keywords)
         /// always run on the conversation's chat model.
         var auxiliary: ModelManager.ModelIdentifier? {
             chat

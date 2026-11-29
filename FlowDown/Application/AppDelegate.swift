@@ -41,6 +41,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         ModelManager.removeRetiredSettings()
         RetiredAudioSettings.remove()
         BrandingLabel.removeRetiredBrandingText()
+        RetiredMemorySettings.remove()
 
         AlertControllerConfiguration.alertImage = .avatar
         AlertControllerConfiguration.accentColor = .accent

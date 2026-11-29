@@ -93,10 +93,8 @@ struct PromptCacheStabilityTests {
         #expect(messages.first?["role"] as? String == "system")
         let system = try #require(systemMessages.first?["content"] as? String)
         #expect(system.hasPrefix(Self.storedPrompt))
-        #expect(system.contains("store_memory"))
-        for variable in [Self.morning, "Proactive Memory Context", "Recent conversation context"] {
-            #expect(!system.contains(variable))
-        }
+        #expect(system.contains(ConversationSystemPromptBuilder.toolGuidance))
+        #expect(!system.contains(Self.morning))
         // Text-only user messages, the final one included, go out as plain
         // strings: context block, blank line, the user's text.
         let userMessages = messages.filter { $0["role"] as? String == "user" }
@@ -131,7 +129,7 @@ struct PromptCacheStabilityTests {
             // Chat Completions nests the name under `function`, Responses does not.
             ((tool["function"] as? [String: Any])?["name"] as? String) ?? (tool["name"] as? String)
         }
-        let builtInTools: [any ModelTool] = [MTWebScraperTool(), MTRecallMemoryTool()]
+        let builtInTools: [any ModelTool] = [MTWebScraperTool(), MTQueryCalendarTool()]
         let builtIns = builtInTools.compactMap(\.definition.functionName)
         #expect(names == builtIns + ["fetch_page", "search", "add_event", "list_events"])
     }
@@ -207,16 +205,8 @@ private extension PromptCacheStabilityTests {
 
     func dependencies(date: String) -> ConversationSystemPromptBuilder.Dependencies {
         .init(
-            enabledTools: [MTWebScraperTool(), MTRecallMemoryTool()],
-            proactiveMemoryScope: .recent30,
             runtimeSystemInfoProvider: { modelName in
                 ConversationSystemPromptBuilder.runtimeSystemInfo(modelName: modelName, date: date)
-            },
-            proactiveMemoryContextProvider: {
-                "Proactive Memory Context\n1. User prefers metric units."
-            },
-            recentConversationContextProvider: { _ in
-                "Recent conversation context (for background awareness only):\n1. Trip planning."
             },
         )
     }
@@ -225,7 +215,7 @@ private extension PromptCacheStabilityTests {
         let mcp = MCPService.sortedForListing(mcpTools).map {
             MCPTool(toolInfo: $0, mcpService: MCPService.shared) as any ModelTool
         }
-        let builtIns: [any ModelTool] = [MTWebScraperTool(), MTRecallMemoryTool()]
+        let builtIns: [any ModelTool] = [MTWebScraperTool(), MTQueryCalendarTool()]
         return ModelToolSet(tools: builtIns + mcp).definitions ?? []
     }
 

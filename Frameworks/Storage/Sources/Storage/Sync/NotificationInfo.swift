@@ -46,19 +46,6 @@ public final class ModelContextServerNotificationInfo: Sendable {
     }
 }
 
-public final class MemoryNotificationInfo: Sendable {
-    public let modifications: [Memory.ID]
-    public let deletions: [Memory.ID]
-    public var isEmpty: Bool {
-        modifications.isEmpty && deletions.isEmpty
-    }
-
-    public init(modifications: [Memory.ID], deletions: [Memory.ID]) {
-        self.modifications = modifications
-        self.deletions = deletions
-    }
-}
-
 public final class MessageNotificationInfo: Sendable {
     public let modifications: [Conversation.ID: [Message.ID]]
     public let deletions: [Conversation.ID: [Message.ID]]

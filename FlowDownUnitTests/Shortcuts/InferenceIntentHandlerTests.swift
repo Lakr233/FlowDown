@@ -10,10 +10,6 @@ struct InferenceIntentHandlerTests {
         dependencies.resolveModelIdentifier = { _ in "shortcut-model" }
         dependencies.modelCapabilities = { _ in [] }
         dependencies.preparePrompt = { "System Prompt" }
-        dependencies.enabledToolsProvider = { [] }
-        dependencies.shouldExposeMemory = { _, _ in false }
-        dependencies.proactiveMemoryContextProvider = { nil }
-        dependencies.memoryWritingToolsProvider = { [] }
         dependencies.streamingInfer = { _, messages, tools, toolChoice in
             #expect(messages.count == 2)
             #expect(tools == nil)
@@ -40,17 +36,13 @@ struct InferenceIntentHandlerTests {
     func `execute falls back to tool call summary when model emits only tool requests`() async throws {
         let toolRequest = try JSONDecoder().decode(
             ToolRequest.self,
-            from: Data(#"{"id":"tool-1","name":"memory_write","args":"{}"}"#.utf8),
+            from: Data(#"{"id":"tool-1","name":"web_scraper","args":"{}"}"#.utf8),
         )
 
         var dependencies = InferenceIntentHandler.Dependencies.live
         dependencies.resolveModelIdentifier = { _ in "shortcut-model" }
         dependencies.modelCapabilities = { _ in [] }
         dependencies.preparePrompt = { "" }
-        dependencies.enabledToolsProvider = { [] }
-        dependencies.shouldExposeMemory = { _, _ in false }
-        dependencies.proactiveMemoryContextProvider = { nil }
-        dependencies.memoryWritingToolsProvider = { [] }
         dependencies.streamingInfer = { _, _, _, _ in
             makeResponseStream([.tool(toolRequest)])
         }

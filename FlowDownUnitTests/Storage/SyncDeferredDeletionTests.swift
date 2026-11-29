@@ -24,10 +24,10 @@ struct SyncDeferredDeletionTests {
         let storage = environment.storage
 
         let serverRecordName = Self.makeRecordName(objectId: "server-id", tableName: ModelContextServer.tableName)
-        let memoryRecordName = Self.makeRecordName(objectId: "memory-id", tableName: Memory.tableName)
+        let templateRecordName = Self.makeRecordName(objectId: "template-id", tableName: ChatTemplateRecord.tableName)
         try storage.syncDeferredDeletionSave([
             SyncDeferredDeletion(tableName: ModelContextServer.tableName, recordName: serverRecordName),
-            SyncDeferredDeletion(tableName: Memory.tableName, recordName: memoryRecordName),
+            SyncDeferredDeletion(tableName: ChatTemplateRecord.tableName, recordName: templateRecordName),
         ])
         // The same deletion fetched again replaces its entry instead of adding a second one.
         try storage.syncDeferredDeletionSave([
@@ -36,14 +36,14 @@ struct SyncDeferredDeletionTests {
 
         #expect(try storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).map(\.recordName) == [serverRecordName])
         #expect(try storage.syncDeferredDeletionList(tables: []).isEmpty)
-        let both = try storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName, Memory.tableName])
+        let both = try storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName, ChatTemplateRecord.tableName])
         #expect(both.count == 2)
-        #expect(Set(both.map(\.recordName)) == [serverRecordName, memoryRecordName])
+        #expect(Set(both.map(\.recordName)) == [serverRecordName, templateRecordName])
 
         try storage.syncDeferredDeletionRemove(recordNames: [serverRecordName])
 
         #expect(try storage.syncDeferredDeletionList(tables: [ModelContextServer.tableName]).isEmpty)
-        #expect(try storage.syncDeferredDeletionList(tables: [Memory.tableName]).map(\.recordName) == [memoryRecordName])
+        #expect(try storage.syncDeferredDeletionList(tables: [ChatTemplateRecord.tableName]).map(\.recordName) == [templateRecordName])
     }
 
     // MARK: - Fetching

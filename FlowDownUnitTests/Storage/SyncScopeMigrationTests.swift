@@ -16,6 +16,7 @@ struct SyncScopeMigrationTests {
     private static let memoryKey = "com.flowdown.storage.sync.group.memory"
     private static let conversationsKey = "com.flowdown.storage.sync.group.conversations"
     private static let modelsKey = "com.flowdown.storage.sync.group.models"
+    private static let templatesKey = "com.flowdown.storage.sync.group.templates"
 
     // MARK: - Plan
 
@@ -29,7 +30,7 @@ struct SyncScopeMigrationTests {
     @Test
     func plan_everyStoredGroupOn_onlyRemovesPreferences() {
         let defaults = Self.makeDefaults()
-        defaults.set(true, forKey: Self.memoryKey)
+        defaults.set(true, forKey: Self.templatesKey)
         defaults.set(true, forKey: Self.modelsKey)
         #expect(SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: true) == .removePreferences)
     }
@@ -37,7 +38,7 @@ struct SyncScopeMigrationTests {
     @Test
     func plan_groupOffWhileSyncOff_onlyRemovesPreferences() {
         let defaults = Self.makeDefaults()
-        defaults.set(false, forKey: Self.memoryKey)
+        defaults.set(false, forKey: Self.templatesKey)
         #expect(SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: false) == .removePreferences)
     }
 
@@ -45,7 +46,7 @@ struct SyncScopeMigrationTests {
     func plan_groupsOffWhileSyncOn_resyncsTheirTables() {
         let defaults = Self.makeDefaults()
         defaults.set(false, forKey: Self.conversationsKey)
-        defaults.set(false, forKey: Self.memoryKey)
+        defaults.set(false, forKey: Self.templatesKey)
         defaults.set(true, forKey: Self.modelsKey)
 
         let expected = [
@@ -53,7 +54,7 @@ struct SyncScopeMigrationTests {
             Message.tableName,
             Attachment.tableName,
             ConversationSummary.tableName,
-            Memory.tableName,
+            ChatTemplateRecord.tableName,
         ]
         #expect(SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: true) == .resync(tables: expected))
     }
@@ -61,8 +62,19 @@ struct SyncScopeMigrationTests {
     @Test
     func plan_nonBoolValue_readsAsOn() {
         let defaults = Self.makeDefaults()
-        defaults.set("off", forKey: Self.memoryKey)
+        defaults.set("off", forKey: Self.templatesKey)
         #expect(SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: true) == .removePreferences)
+    }
+
+    /// Memory was removed, so its group being off leaves nothing to sync again.
+    @Test
+    func plan_memoryGroupOffWhileSyncOn_onlyRemovesPreferences() {
+        let defaults = Self.makeDefaults()
+        defaults.set(false, forKey: Self.memoryKey)
+        #expect(SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: true) == .removePreferences)
+
+        defaults.set(false, forKey: Self.modelsKey)
+        #expect(SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: true) == .resync(tables: [CloudModel.tableName]))
     }
 
     // MARK: - Migration
@@ -73,18 +85,18 @@ struct SyncScopeMigrationTests {
         defer { environment.tearDown() }
         let storage = environment.storage
         let defaults = Self.makeDefaults()
-        defaults.set(false, forKey: Self.memoryKey)
+        defaults.set(false, forKey: Self.templatesKey)
         defaults.set(true, forKey: Self.modelsKey)
 
         // Uploaded before the group was turned off: nothing queued, so only a full re-enqueue sends it again.
-        let uploaded = try Self.makeUploadedMemory(content: "Uploaded", in: storage)
+        let uploaded = try Self.makeUploadedTemplate(name: "Uploaded", in: storage)
         // Saved while the group was off: still queued.
-        let pending = Memory(deviceId: Storage.deviceId, content: "Pending", conversationId: "conversation-id")
-        try storage.insertMemory(pending)
+        let pending = ChatTemplateRecord(deviceId: Storage.deviceId, name: "Pending")
+        storage.templateSave(record: pending)
         // Removed on this device after its delete went out.
-        let removed = try Self.makeUploadedMemory(content: "Removed", in: storage)
-        try storage.deleteMemory(id: removed.id)
-        try storage.pendingUploadDequeueDeleted(by: [(objectId: removed.objectId, tableName: Memory.tableName)])
+        let removed = try Self.makeUploadedTemplate(name: "Removed", in: storage)
+        storage.templateMarkDelete(identifier: removed.id)
+        try storage.pendingUploadDequeueDeleted(by: [(objectId: removed.objectId, tableName: ChatTemplateRecord.tableName)])
         // A group that was on and is fully uploaded stays as it is.
         let model = CloudModel(
             deviceId: Storage.deviceId,
@@ -97,12 +109,12 @@ struct SyncScopeMigrationTests {
 
         await environment.engine.migrateSyncScopeIfNeeded(defaults: defaults, isSyncEnabled: true)
 
-        let queued = storage.pendingUploadList(tables: [Memory.tableName])
+        let queued = storage.pendingUploadList(tables: [ChatTemplateRecord.tableName])
         #expect(Set(queued.map(\.objectId)) == [uploaded.objectId, pending.objectId, removed.objectId])
         #expect(queued.first { $0.objectId == removed.objectId }?.changes == .delete)
         #expect(queued.first { $0.objectId == uploaded.objectId }?.changes == .insert)
         #expect(storage.pendingUploadList(tables: [CloudModel.tableName]).isEmpty)
-        #expect(defaults.object(forKey: Self.memoryKey) == nil)
+        #expect(defaults.object(forKey: Self.templatesKey) == nil)
         #expect(defaults.object(forKey: Self.modelsKey) == nil)
 
         // Later launches find nothing stored and queue nothing more.
@@ -117,18 +129,18 @@ struct SyncScopeMigrationTests {
         defer { environment.tearDown() }
         let storage = environment.storage
         let defaults = Self.makeDefaults()
-        defaults.set(false, forKey: Self.memoryKey)
+        defaults.set(false, forKey: Self.templatesKey)
 
-        let memory = try Self.makeUploadedMemory(content: "Uploaded", in: storage)
-        let recordName = Self.makeRecordName(objectId: memory.objectId, tableName: Memory.tableName)
+        let template = try Self.makeUploadedTemplate(name: "Uploaded", in: storage)
+        let recordName = Self.makeRecordName(objectId: template.objectId, tableName: ChatTemplateRecord.tableName)
 
         await environment.engine.migrateSyncScopeIfNeeded(defaults: defaults, isSyncEnabled: true)
 
-        let queued = try #require(storage.pendingUploadList(tables: [Memory.tableName]).first)
+        let queued = try #require(storage.pendingUploadList(tables: [ChatTemplateRecord.tableName]).first)
         let separator = SyncEngine.CKRecordSentQueueIdSeparator
         environment.mock.state.add(pendingRecordZoneChanges: [
             .saveRecord(CKRecord.ID(
-                recordName: "\(queued.id)\(separator)\(memory.objectId)\(separator)\(Storage.deviceId)",
+                recordName: "\(queued.id)\(separator)\(template.objectId)\(separator)\(Storage.deviceId)",
                 zoneID: Self.zoneID,
             )),
         ])
@@ -150,12 +162,26 @@ struct SyncScopeMigrationTests {
         let environment = try Environment()
         defer { environment.tearDown() }
         let defaults = Self.makeDefaults()
-        defaults.set(false, forKey: Self.memoryKey)
-        _ = try Self.makeUploadedMemory(content: "Uploaded", in: environment.storage)
+        defaults.set(false, forKey: Self.templatesKey)
+        _ = try Self.makeUploadedTemplate(name: "Uploaded", in: environment.storage)
 
         await environment.engine.migrateSyncScopeIfNeeded(defaults: defaults, isSyncEnabled: false)
 
-        #expect(environment.storage.pendingUploadList(tables: [Memory.tableName]).isEmpty)
+        #expect(environment.storage.pendingUploadList(tables: [ChatTemplateRecord.tableName]).isEmpty)
+        #expect(defaults.object(forKey: Self.templatesKey) == nil)
+    }
+
+    @Test
+    func migrate_memoryGroupOffWhileSyncOn_removesPreferenceAndQueuesNothing() async throws {
+        let environment = try Environment()
+        defer { environment.tearDown() }
+        let defaults = Self.makeDefaults()
+        defaults.set(false, forKey: Self.memoryKey)
+        _ = try Self.makeUploadedTemplate(name: "Uploaded", in: environment.storage)
+
+        await environment.engine.migrateSyncScopeIfNeeded(defaults: defaults, isSyncEnabled: true)
+
+        #expect(environment.storage.pendingUploadList(tables: SyncEngine.syncedTables).isEmpty)
         #expect(defaults.object(forKey: Self.memoryKey) == nil)
     }
 
@@ -167,7 +193,7 @@ struct SyncScopeMigrationTests {
         for group in SyncScopeMigration.legacyGroups {
             defaults.set(true, forKey: group.key)
         }
-        _ = try Self.makeUploadedMemory(content: "Uploaded", in: environment.storage)
+        _ = try Self.makeUploadedTemplate(name: "Uploaded", in: environment.storage)
 
         await environment.engine.migrateSyncScopeIfNeeded(defaults: defaults, isSyncEnabled: true)
 
@@ -226,17 +252,17 @@ private extension SyncScopeMigrationTests {
         "\(objectId)\(UploadQueue.CKRecordIDSeparator)\(tableName)"
     }
 
-    /// A memory whose upload already finished: no queued upload, one `SyncMetadata` row.
-    static func makeUploadedMemory(content: String, in storage: Storage) throws -> Memory {
-        let memory = Memory(deviceId: Storage.deviceId, content: content, conversationId: "conversation-id")
-        try storage.insertMemory(memory)
-        try storage.pendingUploadDequeueDeleted(by: [(objectId: memory.objectId, tableName: Memory.tableName)])
+    /// A template whose upload already finished: no queued upload, one `SyncMetadata` row.
+    static func makeUploadedTemplate(name: String, in storage: Storage) throws -> ChatTemplateRecord {
+        let template = ChatTemplateRecord(deviceId: Storage.deviceId, name: name)
+        storage.templateSave(record: template)
+        try storage.pendingUploadDequeueDeleted(by: [(objectId: template.objectId, tableName: ChatTemplateRecord.tableName)])
 
-        let recordName = makeRecordName(objectId: memory.objectId, tableName: Memory.tableName)
+        let recordName = makeRecordName(objectId: template.objectId, tableName: ChatTemplateRecord.tableName)
         try storage.syncMetadataUpdate([
             SyncMetadata(record: CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: recordName, zoneID: zoneID))),
         ])
-        #expect(storage.pendingUploadList(tables: [Memory.tableName]).allSatisfy { $0.objectId != memory.objectId })
-        return memory
+        #expect(storage.pendingUploadList(tables: [ChatTemplateRecord.tableName]).allSatisfy { $0.objectId != template.objectId })
+        return template
     }
 }

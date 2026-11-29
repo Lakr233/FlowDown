@@ -738,3 +738,44 @@ struct MigrationV6ToV7: DBMigration {
         Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) end elapsed \(Int(elapsed))ms")
     }
 }
+
+/// Drops the table of the removed Memory feature, and everything that tracked its sync.
+///
+/// The memories on this device are deleted, not exported. Their records stay in iCloud for the
+/// devices still on a version with Memory; this version neither uploads nor applies them
+/// (`SyncEngine.retiredTables`). Every statement is idempotent, so a migration cut short runs
+/// again on the next launch.
+struct MigrationV7ToV8: DBMigration {
+    let fromVersion: DBVersion = .Version7
+    let toVersion: DBVersion = .Version8
+
+    func migrate(db: Database) throws {
+        let start = Date.now
+        Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) begin")
+
+        let tableName = Memory.tableName
+        let recordNameSuffix = "\(UploadQueue.CKRecordIDSeparator)\(tableName)"
+
+        try db.run(transaction: { handle in
+            // A queued memory change would otherwise go out to iCloud, and a save with no row left
+            // to read would empty the record that the older devices still use.
+            try handle.delete(
+                fromTable: UploadQueue.tableName,
+                where: UploadQueue.Properties.tableName == tableName,
+            )
+            try handle.delete(
+                fromTable: SyncMetadata.tableName,
+                where: SyncMetadata.Properties.recordName.like("%\(recordNameSuffix)"),
+            )
+            try handle.delete(
+                fromTable: SyncDeferredDeletion.tableName,
+                where: SyncDeferredDeletion.Properties.tableName == tableName,
+            )
+            try handle.exec(StatementDropTable().drop(table: tableName).ifExists())
+            try handle.exec(StatementPragma().pragma(.userVersion).to(toVersion.rawValue))
+        })
+
+        let elapsed = Date.now.timeIntervalSince(start) * 1000.0
+        Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) end elapsed \(Int(elapsed))ms")
+    }
+}

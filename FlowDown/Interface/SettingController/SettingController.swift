@@ -92,7 +92,7 @@ import UIKit
 
         // UINavigationController derives its preferred content size from the
         // top view controller, so pages that stack a search bar under the
-        // navigation bar (Model, Memory, Logs) grow the form sheet on push
+        // navigation bar (Model, Logs) grow the form sheet on push
         // and shrink it back on pop. Pin the size so the sheet stays put.
         override var preferredContentSize: CGSize {
             get { .init(width: 550, height: 550) }
@@ -132,7 +132,6 @@ extension SettingController {
         case modelManagement
         case modelEditor(model: ModelManager.ModelIdentifier)
         case tools
-        case memory
         case dataControl
         case permissionList
         case contactUs

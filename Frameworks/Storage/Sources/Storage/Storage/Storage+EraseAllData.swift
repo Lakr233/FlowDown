@@ -20,7 +20,6 @@ public extension Storage {
             guard let self else { return }
             try executeEraseAllConversations(handle: $0)
             try markAllRemoved(CloudModel.self, handle: $0)
-            try markAllRemoved(Memory.self, handle: $0)
             try markAllRemoved(ModelContextServer.self, handle: $0)
             try markAllRemoved(ChatTemplateRecord.self, handle: $0)
             try clearRemovedContent(modifiedAfter: .distantPast, handle: $0)

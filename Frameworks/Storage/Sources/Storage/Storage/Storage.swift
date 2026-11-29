@@ -99,6 +99,7 @@ public class Storage {
             MigrationV4ToV5(),
             MigrationV5ToV6(),
             MigrationV6ToV7(),
+            MigrationV7ToV8(),
         ]
         migrations = existsDatabaseFile ? [MigrationV0ToV1()] + tail : tail
         initVersion = existsDatabaseFile ? .Version0 : .Version1
@@ -239,11 +240,6 @@ public extension Storage {
                             && CloudModel.Properties.removed == true
                     )
                     try $0.delete(
-                        fromTable: Memory.tableName,
-                        where: Memory.Properties.modified <= deleteAt
-                            && Memory.Properties.removed == true
-                    )
-                    try $0.delete(
                         fromTable: ModelContextServer.tableName,
                         where: ModelContextServer.Properties.modified <= deleteAt
                             && ModelContextServer.Properties.removed == true
@@ -266,7 +262,6 @@ public extension Storage {
                         Message.tableName,
                         Attachment.tableName,
                         CloudModel.tableName,
-                        Memory.tableName,
                         ModelContextServer.tableName,
                         ChatTemplateRecord.tableName,
                         ConversationSummary.tableName,
@@ -330,8 +325,6 @@ public extension Storage {
                     let atts: [Attachment] = try db.getObjects(fromTable: Attachment.tableName)
                     atts.filter(\.removed).forEach { $0.clearContentForExport() }
                     try expdb.insert(atts, intoTable: Attachment.tableName)
-                    let mems: [Memory] = try db.getObjects(fromTable: Memory.tableName)
-                    try expdb.insert(mems, intoTable: Memory.tableName)
                     let templates: [ChatTemplateRecord] = try db.getObjects(fromTable: ChatTemplateRecord.tableName)
                     try expdb.insert(templates, intoTable: ChatTemplateRecord.tableName)
                     let summaries: [ConversationSummary] = try db.getObjects(fromTable: ConversationSummary.tableName)

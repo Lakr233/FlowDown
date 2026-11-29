@@ -123,9 +123,8 @@ struct ModelToolExecutionTests {
     }
 
     @Test
-    func `built-in tools that reach private data ask, web and memory tools do not`() {
+    func `built-in tools that reach private data ask, web tools do not`() {
         #expect(MTWebScraperTool().access == .general)
-        #expect(MTStoreMemoryTool().access == .general)
         #expect(MTAddCalendarTool().access == .privateData)
         #expect(MTQueryReminderTool().access == .privateData)
     }

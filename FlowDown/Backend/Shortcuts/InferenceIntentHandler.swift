@@ -17,23 +17,20 @@ enum InferenceIntentHandler {
         let allowsImages: Bool
         let allowsAudio: Bool
         let saveToConversation: Bool
-        let enableMemory: Bool
         /// When set, the model must answer through this single tool; the
         /// returned value is the raw JSON arguments of that call. Requires a
-        /// model with tool call capability and bypasses memory tools.
+        /// model with tool call capability.
         let forcedTool: ChatRequestBody.Tool?
 
         init(
             allowsImages: Bool,
             allowsAudio: Bool = false,
             saveToConversation: Bool = false,
-            enableMemory: Bool = false,
             forcedTool: ChatRequestBody.Tool? = nil,
         ) {
             self.allowsImages = allowsImages
             self.allowsAudio = allowsAudio
             self.saveToConversation = saveToConversation
-            self.enableMemory = enableMemory
             self.forcedTool = forcedTool
         }
     }
@@ -51,25 +48,6 @@ enum InferenceIntentHandler {
             InferenceIntentHandler.preparePrompt()
         }
 
-        var enabledToolsProvider: () -> [any ModelTool] = {
-            ModelToolsManager.shared.enabledTools.map { $0 as any ModelTool }
-        }
-
-        var shouldExposeMemory: (Bool, [any ModelTool]) -> Bool = { modelWillExecuteTools, enabledTools in
-            ModelToolsManager.shouldExposeMemory(
-                modelWillExecuteTools: modelWillExecuteTools,
-                enabledTools: enabledTools,
-            )
-        }
-
-        var proactiveMemoryContextProvider: () async -> String? = {
-            await MemoryStore.shared.formattedProactiveMemoryContext()
-        }
-
-        var memoryWritingToolsProvider: () -> [any ModelTool] = {
-            ModelToolsManager.shared.enabledMemoryWritingTools.map { $0 as any ModelTool }
-        }
-
         var streamingInfer: (
             ModelManager.ModelIdentifier,
             [ChatRequestBody.Message],
@@ -82,10 +60,6 @@ enum InferenceIntentHandler {
                 tools: tools,
                 toolChoice: toolChoice,
             )
-        }
-
-        var executeMemoryWritingToolCalls: ([ToolRequest], ModelToolSet) async -> Void = { toolCalls, toolSet in
-            await InferenceIntentHandler.executeMemoryWritingToolCalls(toolCalls, using: toolSet)
         }
 
         var persistConversation: @MainActor (
@@ -159,29 +133,6 @@ enum InferenceIntentHandler {
             requestMessages.append(.system(content: .text(prompt)))
         }
 
-        var proactiveMemoryProvided = false
-        var memoryWritingTools: [any ModelTool] = []
-        let enabledTools = dependencies.enabledToolsProvider()
-        let shouldExposeMemory = options.forcedTool == nil
-            && dependencies.shouldExposeMemory(options.enableMemory, enabledTools)
-
-        if shouldExposeMemory {
-            if let memoryContext = await dependencies.proactiveMemoryContextProvider(),
-               !memoryContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                proactiveMemoryProvided = true
-                requestMessages.append(.system(content: .text(memoryContext)))
-            }
-            if modelCapabilities.contains(.tool) {
-                let guidance = ConversationSystemPromptBuilder.toolGuidance(
-                    includesMemoryTools: true,
-                    proactiveMemoryProvided: proactiveMemoryProvided,
-                )
-                requestMessages.append(.system(content: .text(guidance)))
-                memoryWritingTools = dependencies.memoryWritingToolsProvider()
-            }
-        }
-
         var attachmentsForConversation: [RichEditorView.Object.Attachment] = []
         var contentParts: [ChatRequestBody.Message.ContentPart] = []
         if let image {
@@ -215,8 +166,7 @@ enum InferenceIntentHandler {
 
         requestMessages.append(userMessage)
 
-        let memoryToolSet = ModelToolSet(tools: memoryWritingTools)
-        var toolDefinitions = memoryToolSet.definitions
+        var toolDefinitions: [ChatRequestBody.Tool]?
         var toolChoice: ChatRequestBody.ToolChoice?
         if let forcedTool = options.forcedTool {
             toolDefinitions = [forcedTool]
@@ -267,10 +217,6 @@ enum InferenceIntentHandler {
             } else {
                 response = String(localized: "Executed \(toolRequests.count) tool calls")
             }
-        }
-
-        if !memoryToolSet.isEmpty, !toolRequests.isEmpty {
-            await dependencies.executeMemoryWritingToolCalls(toolRequests, memoryToolSet)
         }
 
         if options.saveToConversation {
@@ -503,22 +449,5 @@ enum InferenceIntentHandler {
 
         session.save()
         session.notifyMessagesDidChange()
-    }
-
-    /// Memory tools reach no private data, so they run without a card;
-    /// anything that would ask is skipped, since Shortcuts has no one to ask.
-    private static func executeMemoryWritingToolCalls(_ toolCalls: [ToolRequest], using toolSet: ModelToolSet) async {
-        for request in toolCalls {
-            guard let call = toolSet.resolve(request) else { continue }
-            guard !ModelToolAuthorization.needsApproval(call.tool) else {
-                Logger.model.errorFile("skipped \(call.tool.functionName): it needs approval")
-                continue
-            }
-            do {
-                _ = try await call.tool.execute(call.arguments, context: .headless)
-            } catch {
-                Logger.model.errorFile("Memory tool \(call.tool.functionName) failed: \(error.localizedDescription)")
-            }
-        }
     }
 }

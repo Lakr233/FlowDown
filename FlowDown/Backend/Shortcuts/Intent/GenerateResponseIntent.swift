@@ -25,23 +25,18 @@ struct GenerateResponseIntent: AppIntent {
     @Parameter(title: "Save to Conversation", default: false)
     var saveToConversation: Bool
 
-    @Parameter(title: "Enable Memory Tools", default: false)
-    var enableMemory: Bool
-
     static var parameterSummary: some ParameterSummary {
         When(\.$model, .hasAnyValue) {
             Summary("Send your \(\.$message) with the selected model") {
                 \.$model
                 \.$message
                 \.$saveToConversation
-                \.$enableMemory
             }
         } otherwise: {
             Summary("Send your \(\.$message) with the default model") {
                 \.$model
                 \.$message
                 \.$saveToConversation
-                \.$enableMemory
             }
         }
     }
@@ -55,7 +50,6 @@ struct GenerateResponseIntent: AppIntent {
             options: .init(
                 allowsImages: false,
                 saveToConversation: saveToConversation,
-                enableMemory: enableMemory,
             ),
         )
         let dialog = IntentDialog(.init(stringLiteral: response))
@@ -88,9 +82,6 @@ struct GenerateChatResponseWithImagesIntent: AppIntent {
     @Parameter(title: "Save to Conversation", default: false)
     var saveToConversation: Bool
 
-    @Parameter(title: "Enable Memory", default: false)
-    var enableMemory: Bool
-
     static var parameterSummary: some ParameterSummary {
         When(\.$model, .hasAnyValue) {
             Summary("Send your \(\.$message) with the selected model") {
@@ -98,7 +89,6 @@ struct GenerateChatResponseWithImagesIntent: AppIntent {
                 \.$message
                 \.$image
                 \.$saveToConversation
-                \.$enableMemory
             }
         } otherwise: {
             Summary("Send your \(\.$message) with the default model") {
@@ -106,7 +96,6 @@ struct GenerateChatResponseWithImagesIntent: AppIntent {
                 \.$message
                 \.$image
                 \.$saveToConversation
-                \.$enableMemory
             }
         }
     }
@@ -120,7 +109,6 @@ struct GenerateChatResponseWithImagesIntent: AppIntent {
             options: .init(
                 allowsImages: true,
                 saveToConversation: saveToConversation,
-                enableMemory: enableMemory,
             ),
         )
         let dialog = IntentDialog(.init(stringLiteral: response))

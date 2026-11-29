@@ -42,12 +42,6 @@ extension SettingController {
                 ephemeralAnnotation: .page { ToolsController() },
             ),
             .init(
-                icon: "moon.stars",
-                title: "Memory",
-                explain: "Manage AI memory tools and stored conversation memories.",
-                ephemeralAnnotation: .page { MemoryController() },
-            ),
-            .init(
                 icon: "lock.shield",
                 title: "Data",
                 explain: "Get control of your data, configure cloud sync, export database or reset the app.",
@@ -197,8 +191,6 @@ extension SettingController.EntryPage {
             return SettingController.SettingContent.ModelController()
         case .tools:
             return SettingController.SettingContent.ToolsController()
-        case .memory:
-            return SettingController.SettingContent.MemoryController()
         case .dataControl:
             return SettingController.SettingContent.DataControlController()
         case .permissionList:

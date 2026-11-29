@@ -15,7 +15,7 @@ import UIKit
 /// that reaches the user's private data or an MCP server waits for the
 /// user; any other call runs at once.
 enum ModelToolAccess: Sendable, Equatable {
-    /// The web, or data the app keeps itself, such as memories.
+    /// The web, or data the app keeps itself.
     case general
     /// Data the system guards for the user: calendar, reminders, location.
     case privateData
@@ -27,7 +27,6 @@ enum ModelToolAccess: Sendable, Equatable {
 enum ModelToolGroup: Sendable, Equatable {
     case calendar
     case reminders
-    case memory
 }
 
 /// A function the model can call. A tool only reads its arguments and does
@@ -124,20 +123,5 @@ extension ConfigurableModelTool {
         MainActor.assumeIsolated {
             Self.controlObject.createView()
         }
-    }
-}
-
-/// A memory tool. It has no switch of its own: the Memory switch offers
-/// all of them or none.
-protocol MemoryModelTool: BuiltInModelTool {}
-
-extension MemoryModelTool {
-    var group: ModelToolGroup? {
-        .memory
-    }
-
-    var isEnabled: Bool {
-        get { MemorySetting.isEnabled }
-        set { MemorySetting.isEnabled = newValue }
     }
 }

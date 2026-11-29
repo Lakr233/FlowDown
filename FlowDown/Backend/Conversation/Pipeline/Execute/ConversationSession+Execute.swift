@@ -278,28 +278,6 @@ extension ConversationSession {
 
         Logger.app.infoFile("inference done")
 
-        let shouldExtractMemory = modelWillExecuteTools && ModelToolsManager.shared.canStoreMemory
-        let recentMessages = Array(messages.suffix(6))
-        let auxModel = models.auxiliary
-        let convId = id
-        let allMessages = messages
-        await MainActor.run {
-            _ = Task {
-                if shouldExtractMemory {
-                    await MemoryExtractor.shared.extractIfNeeded(
-                        from: recentMessages,
-                        conversationId: convId.description,
-                        using: auxModel,
-                    )
-                }
-                await ConversationSummarizer.shared.summarizeIfNeeded(
-                    conversationId: convId,
-                    messages: allMessages,
-                    using: auxModel,
-                )
-            }
-        }
-
         try checkCancellation()
         if shouldAutoRename {
             await updateTitleAndIcon()

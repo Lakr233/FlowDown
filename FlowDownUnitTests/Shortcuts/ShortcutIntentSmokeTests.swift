@@ -54,7 +54,6 @@ struct ShortcutIntentSmokeTests {
             )
             intent.message = "Hello FlowDown"
             intent.saveToConversation = true
-            intent.enableMemory = true
 
             let result = try await intent.perform()
             let persisted = recorder.persisted.first
@@ -62,7 +61,6 @@ struct ShortcutIntentSmokeTests {
 
             #expect(result.value == "Generated reply")
             #expect(recorder.resolvedModel?.id == "shortcut-model")
-            #expect(recorder.shouldExposeMemoryCalls == [true])
             #expect(userText == "Hello FlowDown")
             #expect(persisted?.modelIdentifier == "shortcut-model")
             #expect(persisted?.userMessage == "Hello FlowDown")
@@ -222,7 +220,6 @@ private extension ShortcutIntentSmokeTests {
 
         var resolvedModel: ShortcutsEntities.ModelEntity?
         var streamedMessages: [[ChatRequestBody.Message]] = []
-        var shouldExposeMemoryCalls: [Bool] = []
         var persisted: [PersistInvocation] = []
     }
 
@@ -251,13 +248,6 @@ private extension ShortcutIntentSmokeTests {
             modelCapabilities
         }
         dependencies.preparePrompt = { "" }
-        dependencies.enabledToolsProvider = { [] }
-        dependencies.shouldExposeMemory = { enabled, _ in
-            recorder.shouldExposeMemoryCalls.append(enabled)
-            return false
-        }
-        dependencies.proactiveMemoryContextProvider = { nil }
-        dependencies.memoryWritingToolsProvider = { [] }
         dependencies.streamingInfer = { _, messages, _, _ in
             recorder.streamedMessages.append(messages)
             return makeResponseStream([.text(responseText)])

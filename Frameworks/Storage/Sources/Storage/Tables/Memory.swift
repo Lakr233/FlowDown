@@ -8,25 +8,27 @@
 import Foundation
 import WCDBSwift
 
-public final class Memory: Identifiable, Codable, TableNamed, TableCodable {
-    public static let tableName: String = "Memory"
+/// The table of the removed Memory feature, kept only for the migrations that came before its removal.
+///
+/// `MigrationV1ToV2` still creates this table and copies the version 1 memories into it, and
+/// `MigrationV7ToV8` drops it again, so nothing else reads or writes it. Earlier versions still
+/// sync it: its records stay in iCloud for them, and this version ignores them
+/// (`SyncEngine.retiredTables`).
+final class Memory: Codable, TableNamed, TableCodable {
+    static let tableName: String = "Memory"
 
-    public var id: String {
-        objectId
-    }
+    var objectId: String = UUID().uuidString
+    var deviceId: String = ""
+    var content: String = ""
+    var creation: Date = .now
+    var conversationId: String? = nil
 
-    public package(set) var objectId: String = UUID().uuidString
-    public package(set) var deviceId: String = ""
-    public package(set) var content: String = ""
-    public package(set) var creation: Date = .now
-    public package(set) var conversationId: String? = nil
+    var removed: Bool = false
+    var modified: Date = .now
 
-    public package(set) var removed: Bool = false
-    public package(set) var modified: Date = .now
-
-    public enum CodingKeys: String, CodingTableKey {
-        public typealias Root = Memory
-        public static let objectRelationalMapping = TableBinding(CodingKeys.self) {
+    enum CodingKeys: String, CodingTableKey {
+        typealias Root = Memory
+        static let objectRelationalMapping = TableBinding(CodingKeys.self) {
             BindColumnConstraint(objectId, isNotNull: true, isUnique: true)
             BindColumnConstraint(deviceId, isNotNull: true)
 
@@ -52,55 +54,26 @@ public final class Memory: Identifiable, Codable, TableNamed, TableCodable {
         case modified
     }
 
-    public init(deviceId: String, content: String, conversationId: String? = nil) {
+    init(deviceId: String, content: String, conversationId: String? = nil) {
         self.deviceId = deviceId
         self.content = content
         self.conversationId = conversationId
     }
 
-    public func markModified(_ date: Date = .now) {
+    func markModified(_ date: Date = .now) {
         modified = date
     }
 }
 
-extension Memory: Updatable {
-    @discardableResult
-    public func update<Value: Equatable>(
-        _ keyPath: ReferenceWritableKeyPath<Memory, Value>,
-        to newValue: Value
-    ) -> Bool {
-        let oldValue = self[keyPath: keyPath]
-        guard oldValue != newValue else { return false }
-        assign(keyPath, to: newValue)
-        return true
+/// `MigrationV1ToV2` queues the memories it copies for upload; `MigrationV7ToV8` drops those entries.
+extension Memory: Syncable, SyncQueryable {
+    static let SyncQuery: SyncQueryProperties = .init(objectId: Memory.Properties.objectId.asProperty(), creation: Memory.Properties.creation.asProperty(), modified: Memory.Properties.modified.asProperty(), removed: Memory.Properties.removed.asProperty())
+
+    func encodePayload() throws -> Data {
+        try Storage.encodePayloadSyncable(self)
     }
 
-    public func assign<Value>(_ keyPath: ReferenceWritableKeyPath<Memory, Value>, to newValue: Value) {
-        self[keyPath: keyPath] = newValue
-        markModified()
-    }
-}
-
-extension Memory: Equatable {
-    public static func == (lhs: Memory, rhs: Memory) -> Bool {
-        lhs.objectId == rhs.objectId &&
-            lhs.deviceId == rhs.deviceId &&
-            lhs.content == rhs.content &&
-            lhs.creation == rhs.creation &&
-            lhs.modified == rhs.modified &&
-            lhs.conversationId == rhs.conversationId &&
-            lhs.removed == rhs.removed
-    }
-}
-
-extension Memory: Hashable {
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(objectId)
-        hasher.combine(deviceId)
-        hasher.combine(content)
-        hasher.combine(creation)
-        hasher.combine(modified)
-        hasher.combine(conversationId)
-        hasher.combine(removed)
+    static func decodePayload(_ data: Data) throws -> Self {
+        try Storage.decodePayloadSyncable(Self.self, data)
     }
 }

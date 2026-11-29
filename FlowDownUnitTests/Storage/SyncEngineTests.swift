@@ -110,19 +110,19 @@ struct SyncEngineTests {
         let environment = try Environment()
         defer { environment.tearDown() }
 
-        let memory = Memory(deviceId: Storage.deviceId, content: "Remember this", conversationId: "conversation-id")
-        try environment.storage.insertMemory(memory)
-        let queued = try #require(environment.storage.pendingUploadList(tables: [Memory.tableName]).first)
+        let template = ChatTemplateRecord(deviceId: Storage.deviceId, name: "Queued template")
+        environment.storage.templateSave(record: template)
+        let queued = try #require(environment.storage.pendingUploadList(tables: [ChatTemplateRecord.tableName]).first)
 
         let separator = SyncEngine.CKRecordSentQueueIdSeparator
         let sentQueueRecordID = CKRecord.ID(
-            recordName: "\(queued.id)\(separator)\(memory.objectId)\(separator)\(Storage.deviceId)",
+            recordName: "\(queued.id)\(separator)\(template.objectId)\(separator)\(Storage.deviceId)",
             zoneID: Self.zoneID,
         )
         environment.mock.state.add(pendingRecordZoneChanges: [.saveRecord(sentQueueRecordID)])
 
         let recordID = CKRecord.ID(
-            recordName: Self.makeRecordName(objectId: memory.objectId, tableName: Memory.tableName),
+            recordName: Self.makeRecordName(objectId: template.objectId, tableName: ChatTemplateRecord.tableName),
             zoneID: Self.zoneID,
         )
         await environment.engine.handleEvent(
@@ -133,8 +133,8 @@ struct SyncEngineTests {
             syncEngine: environment.mock,
         )
 
-        #expect(try environment.storage.getMemory(id: memory.id) == nil)
-        #expect(environment.storage.pendingUploadList(tables: [Memory.tableName]).isEmpty)
+        #expect(environment.storage.template(with: template.id) == nil)
+        #expect(environment.storage.pendingUploadList(tables: [ChatTemplateRecord.tableName]).isEmpty)
 
         let batch = await environment.engine.nextRecordZoneChangeBatch(
             reason: .manual,
@@ -150,23 +150,23 @@ struct SyncEngineTests {
         let environment = try Environment()
         defer { environment.tearDown() }
 
-        let memory = Memory(deviceId: Storage.deviceId, content: "Remember this", conversationId: "conversation-id")
-        try environment.storage.insertMemory(memory)
+        let template = ChatTemplateRecord(deviceId: Storage.deviceId, name: "Deleted template")
+        environment.storage.templateSave(record: template)
         let record = CKRecord(
             recordType: Self.recordType,
             recordID: CKRecord.ID(
-                recordName: Self.makeRecordName(objectId: memory.objectId, tableName: Memory.tableName),
+                recordName: Self.makeRecordName(objectId: template.objectId, tableName: ChatTemplateRecord.tableName),
                 zoneID: Self.zoneID,
             ),
         )
-        record.encryptedValues["payload"] = try memory.encodePayload()
-        record.lastModifiedMilliseconds = memory.modified.millisecondsSince1970 - 1000
+        record.encryptedValues["payload"] = try template.encodePayload()
+        record.lastModifiedMilliseconds = template.modified.millisecondsSince1970 - 1000
 
-        try environment.storage.deleteMemory(id: memory.id)
+        environment.storage.templateMarkDelete(identifier: template.id)
         try environment.storage.handleRemoteUpsert(modifications: [record])
 
-        let latest = environment.storage.pendingUploadList(tables: [Memory.tableName])
-            .filter { $0.objectId == memory.objectId }
+        let latest = environment.storage.pendingUploadList(tables: [ChatTemplateRecord.tableName])
+            .filter { $0.objectId == template.objectId }
         #expect(latest.map(\.changes) == [.delete])
     }
 

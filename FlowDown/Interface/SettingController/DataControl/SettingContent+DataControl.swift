@@ -183,7 +183,7 @@ extension SettingController.SettingContent {
         private func presentImportConfirmation(from controller: UIViewController) {
             let alert = AlertViewController(
                 title: "Import Database",
-                message: "Importing a database backup will replace all current conversations, memories, and cloud model settings. This action cannot be undone.",
+                message: "Importing a database backup will replace all current conversations and cloud model settings. This action cannot be undone.",
             ) { [weak self] context in
                 context.allowSimpleDispose()
                 context.addAction(title: "Cancel") {

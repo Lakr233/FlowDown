@@ -51,8 +51,6 @@ package extension Storage {
             try deleteRemoteRow(CloudModel.self, objectId: objectId, handle: handle)
         case ModelContextServer.tableName:
             try deleteRemoteRow(ModelContextServer.self, objectId: objectId, handle: handle)
-        case Memory.tableName:
-            try deleteRemoteRow(Memory.self, objectId: objectId, handle: handle)
         case ChatTemplateRecord.tableName:
             try deleteRemoteRow(ChatTemplateRecord.self, objectId: objectId, handle: handle)
         case ConversationSummary.tableName:
@@ -84,6 +82,12 @@ package extension Storage {
             for modification in modifications {
                 let recordID = modification.recordID
                 guard let (_, tableName) = UploadQueue.parseCKRecordID(recordID.recordName) else { continue }
+                // Devices on an older version still save records of a removed table. Nothing here
+                // reads them, and keeping no metadata for them means this device never sends one back.
+                guard !SyncEngine.retiredTables.contains(tableName) else {
+                    Logger.syncEngine.infoFile("handleRemoteUpsert skip retired table \(tableName) record=\(recordID.recordName)")
+                    continue
+                }
                 try handleRemoteUpsert(tableName: tableName, serverRecord: modification, handle: $0)
                 let metadata = SyncMetadata(record: modification)
                 try $0.insertOrReplace([metadata], intoTable: SyncMetadata.tableName)
@@ -117,8 +121,6 @@ package extension Storage {
                 remote.lastConnected = local?.lastConnected
                 remote.capabilities = local?.capabilities ?? .init([])
             }
-        case Memory.tableName:
-            try handleRemoteUpsert(Memory.self, serverRecord: serverRecord, handle: handle)
         case ChatTemplateRecord.tableName:
             try handleRemoteUpsert(ChatTemplateRecord.self, serverRecord: serverRecord, handle: handle)
         case ConversationSummary.tableName:

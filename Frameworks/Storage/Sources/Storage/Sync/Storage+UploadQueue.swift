@@ -381,8 +381,6 @@ package extension Storage {
                 object.realObject = getObject(CloudModel.self, objectId: object.objectId)
             case ModelContextServer.tableName:
                 object.realObject = getObject(ModelContextServer.self, objectId: object.objectId)
-            case Memory.tableName:
-                object.realObject = getObject(Memory.self, objectId: object.objectId)
             case Conversation.tableName:
                 object.realObject = getObject(Conversation.self, objectId: object.objectId)
             case Message.tableName:
@@ -407,7 +405,6 @@ package extension Storage {
             Conversation.self,
             Message.self,
             Attachment.self,
-            Memory.self,
             ChatTemplateRecord.self,
             ConversationSummary.self,
         ]
