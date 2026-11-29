@@ -40,6 +40,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         ScrubberConfiguration.setup() // build access control rule
         ModelManager.removeRetiredSettings()
         RetiredAudioSettings.remove()
+        BrandingLabel.removeRetiredBrandingText()
 
         AlertControllerConfiguration.alertImage = .avatar
         AlertControllerConfiguration.accentColor = .accent
