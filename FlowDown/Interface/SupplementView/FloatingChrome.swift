@@ -25,32 +25,42 @@ enum FloatingChrome {
     static let buttonSpacing: CGFloat = 8
 
     /// How far the chat page's top edge fades out past the bottom of the
-    /// header buttons (owner, tuned in Blur Tuner for 5.3.2).
-    static let topEdgeTail: CGFloat = 24
+    /// header buttons (owner, tuned in Blur Tuner, 2026-12-01).
+    static let topEdgeTail: CGFloat = 64
+
+    /// How far above the top of the header buttons the chat page's top edge
+    /// stops holding full strength (owner, tuned in Blur Tuner, 2026-12-01:
+    /// "button top -38", 32 pt from the top of the screen on an iPhone 18
+    /// Pro Max, where the buttons stand at 70 pt). Follows the buttons on
+    /// every device, and never above the top of the screen.
+    static let topEdgeHoldAboveButtonTop: CGFloat = 38
 
     /// The opacity of the page's own background laid over the chat page's
-    /// top edge (`EdgeTintView`), faded with the frost (owner, 5.3.2).
-    static let topEdgeTintOpacity: Double = 0.25
+    /// top edge (`EdgeTintView`), faded with the frost (owner, 2026-12-01).
+    static let topEdgeTintOpacity: Double = 0.8
 
     /// The chat page's top edge: from the top of the screen to the bottom of
-    /// the header buttons, then `topEdgeTail` further (owner, 5.3.2). The
-    /// fade runs inside this band; nothing is blurred below it.
+    /// the header buttons, then `topEdgeTail` further (owner, 2026-12-01;
+    /// 178 pt on an iPhone 18 Pro Max). The fade runs inside this band;
+    /// nothing is blurred below it.
     static func topEdgeHeight(buttonBottom: CGFloat) -> CGFloat {
         max(0, buttonBottom) + topEdgeTail
     }
 
-    /// The chat page's top edge style (owner, tuned in Blur Tuner for
-    /// 5.3.2): full strength from the top of the screen to the bottom of the
-    /// header buttons, then a straight fade to nothing at the band's end. A
-    /// 1 pt blur under a stronger frost (24 pt, 0.8) than the other edges,
-    /// which keep `edgeStyle`.
-    static func topEdgeStyle(height: CGFloat, buttonBottom: CGFloat) -> ProgressiveBlurStyle {
+    /// The chat page's top edge style (owner, tuned in Blur Tuner,
+    /// 2026-12-01): full strength from the top of the screen to
+    /// `topEdgeHoldAboveButtonTop` above the top of the header buttons, then
+    /// a straight fade to nothing at the band's end. A 2 pt blur under a
+    /// full frost (2 pt, 1.0), with the page's background over it
+    /// (`topEdgeTintOpacity`); the other edges keep `edgeStyle`.
+    static func topEdgeStyle(height: CGFloat, buttonTop: CGFloat) -> ProgressiveBlurStyle {
         var style = ProgressiveBlurStyle.standard
-        style.radius = 1
-        style.frostRadius = 24
-        style.frostOpacity = 0.8
+        style.radius = 2
+        style.frostRadius = 2
+        style.frostOpacity = 1
         style.curve = .linear
-        style.hold = height > 0 ? min(max(buttonBottom / height, 0), 1) : 0
+        let holdTo = max(0, buttonTop - topEdgeHoldAboveButtonTop)
+        style.hold = height > 0 ? min(max(holdTo / height, 0), 1) : 0
         return style
     }
 

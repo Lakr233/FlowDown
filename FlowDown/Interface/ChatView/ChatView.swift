@@ -34,8 +34,9 @@ class ChatView: UIView {
 
         /// The soft edge under the title row, from the top of the screen to
         /// `FloatingChrome.topEdgeTail` past the bottom of the header buttons
-        /// (`FloatingChrome.topEdgeHeight`), full strength down to the
-        /// buttons' bottom (`FloatingChrome.topEdgeStyle`).
+        /// (`FloatingChrome.topEdgeHeight`), full strength down to
+        /// `FloatingChrome.topEdgeHoldAboveButtonTop` above the buttons' top
+        /// (`FloatingChrome.topEdgeStyle`).
         /// Absent where `FloatingChrome.usesSystemScrollEdge` (never, today):
         /// there the message list's own scroll edge effect is the edge
         /// (`topEdgeElements`).
@@ -429,7 +430,7 @@ class ChatView: UIView {
                 let height = FloatingChrome.topEdgeHeight(buttonBottom: button.maxY)
                 let frame = CGRect(x: 0, y: 0, width: bounds.width, height: height)
                 topEdgeBlur.frame = frame
-                let style = FloatingChrome.topEdgeStyle(height: height, buttonBottom: button.maxY)
+                let style = FloatingChrome.topEdgeStyle(height: height, buttonTop: button.minY)
                 if topEdgeBlur.style != style { topEdgeBlur.style = style }
                 if let topEdgeTint {
                     topEdgeTint.frame = frame
