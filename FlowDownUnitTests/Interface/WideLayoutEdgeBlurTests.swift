@@ -107,10 +107,20 @@ struct WideLayoutEdgeBlurTests {
             // No bar background or hairline of its own across either band.
             #expect(isTransparent(chatView.title.backgroundColor))
             #expect(isTransparent(chatView.editorBackgroundView.backgroundColor))
+            // The top edge's tint is the page's background, but masked to
+            // fade with the frost to nothing at the band's end: not a bar.
+            let topTint = try #require(chatView.topEdgeTint)
+            #expect(topTint.frame == topBlur.frame)
+            #expect(topTint.layer.mask is CAGradientLayer)
+            #expect(topTint.alpha(at: 0) <= CGFloat(FloatingChrome.topEdgeTintOpacity))
+            #expect(topTint.alpha(at: 1) < 0.0001)
+            #expect(index(of: topBlur, in: chatView) < index(of: topTint, in: chatView))
+            #expect(index(of: topTint, in: chatView) < index(of: chatView.title, in: chatView))
+
             let topBand = CGRect(x: 0, y: 0, width: chatView.bounds.width, height: topBlur.frame.maxY)
             let bottomBand = bottomBlur.frame
             for (name, band) in [("top", topBand), ("input", bottomBand)] {
-                let offenders = barLikeViews(in: chatView, crossing: band, skipping: [listView, topBlur, bottomBlur])
+                let offenders = barLikeViews(in: chatView, crossing: band, skipping: [listView, topBlur, topTint, bottomBlur])
                 #expect(offenders.isEmpty, "\(name) edge is covered by \(offenders)")
             }
             #expect(main.navigationController == nil)

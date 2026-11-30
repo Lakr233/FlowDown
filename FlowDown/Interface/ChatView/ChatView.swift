@@ -33,13 +33,16 @@ class ChatView: UIView {
         }
 
         /// The soft edge under the title row, from the top of the screen to
-        /// the bottom of the header buttons plus their top margin
+        /// `FloatingChrome.topEdgeTail` past the bottom of the header buttons
         /// (`FloatingChrome.topEdgeHeight`), full strength down to the
-        /// buttons' top (`FloatingChrome.topEdgeStyle`).
+        /// buttons' bottom (`FloatingChrome.topEdgeStyle`).
         /// Absent where `FloatingChrome.usesSystemScrollEdge` (never, today):
         /// there the message list's own scroll edge effect is the edge
         /// (`topEdgeElements`).
         let topEdgeBlur: ProgressiveBlurView? = FloatingChrome.usesSystemScrollEdge ? nil : ProgressiveBlurView()
+        /// The page's own background over `topEdgeBlur`, in its frame and
+        /// faded with its frost (`FloatingChrome.topEdgeTintOpacity`).
+        let topEdgeTint: EdgeTintView? = FloatingChrome.usesSystemScrollEdge ? nil : EdgeTintView()
         /// Where `FloatingChrome.usesSystemScrollEdge`: holds the sidebar
         /// button and the title bar, so the system runs the list's soft top
         /// edge under them.
@@ -129,6 +132,9 @@ class ChatView: UIView {
             } else {
                 if let topEdgeBlur {
                     addSubview(topEdgeBlur)
+                }
+                if let topEdgeTint {
+                    addSubview(topEdgeTint)
                 }
                 addSubview(escapeButtonGlass)
                 addSubview(title)
@@ -420,14 +426,15 @@ class ChatView: UIView {
             // From the top of the screen, ignoring the safe area.
             let button = escapeButton.convert(escapeButton.bounds, to: self)
             if let topEdgeBlur {
-                let height = FloatingChrome.topEdgeHeight(
-                    safeAreaTop: safeAreaInsets.top,
-                    buttonTop: button.minY,
-                    buttonBottom: button.maxY,
-                )
-                topEdgeBlur.frame = CGRect(x: 0, y: 0, width: bounds.width, height: height)
-                let style = FloatingChrome.topEdgeStyle(height: height, buttonTop: button.minY)
+                let height = FloatingChrome.topEdgeHeight(buttonBottom: button.maxY)
+                let frame = CGRect(x: 0, y: 0, width: bounds.width, height: height)
+                topEdgeBlur.frame = frame
+                let style = FloatingChrome.topEdgeStyle(height: height, buttonBottom: button.maxY)
                 if topEdgeBlur.style != style { topEdgeBlur.style = style }
+                if let topEdgeTint {
+                    topEdgeTint.frame = frame
+                    topEdgeTint.update(opacity: FloatingChrome.topEdgeTintOpacity, style: style)
+                }
             }
 
             // The input card (or the tool-approval card that stands in for
