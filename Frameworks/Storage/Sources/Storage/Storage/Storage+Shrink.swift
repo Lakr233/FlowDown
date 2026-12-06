@@ -127,6 +127,15 @@ public extension Storage {
         }
         guard shouldContinue() else { return .cancelled }
 
+        // The vacuum builds the new file from the tables alone, and leaves the version at 0.
+        let userVersion: Int
+        do {
+            userVersion = try readUserVersion()
+        } catch {
+            Logger.database.errorFile("shrink unable to read user_version: \(error.localizedDescription)")
+            return .skipped(.unableToMeasure)
+        }
+
         Logger.database.infoFile("shrink begin, \(before.totalBytes) bytes with \(before.reclaimableBytes) free")
         let cancelled = ShrinkCancellation()
         let begin = Date()
@@ -138,6 +147,7 @@ public extension Storage {
             })
         } catch {
             let elapsed = Int(Date().timeIntervalSince(begin) * 1000)
+            keepUserVersion(userVersion)
             if cancelled.isSet {
                 defaults.set(now.addingTimeInterval(policy.intervalAfterCancel), forKey: Storage.nextShrinkDateKey)
                 Logger.database.infoFile("shrink cancelled after \(elapsed)ms")
@@ -147,6 +157,7 @@ public extension Storage {
             Logger.database.errorFile("shrink failed after \(elapsed)ms: \(error.localizedDescription)")
             return .failed(error.localizedDescription)
         }
+        keepUserVersion(userVersion)
         defaults.set(now.addingTimeInterval(policy.interval), forKey: Storage.nextShrinkDateKey)
 
         let elapsed = Int(Date().timeIntervalSince(begin) * 1000)
@@ -157,6 +168,21 @@ public extension Storage {
 }
 
 extension Storage {
+    /// Writes the version from before a shrink back to the database. Without it the next open
+    /// takes the database for one from before version 1.
+    func keepUserVersion(_ version: Int) {
+        do {
+            let found = try readUserVersion()
+            if found != version {
+                try writeUserVersion(version)
+            }
+            Logger.database.infoFile("shrink kept user_version \(version), read \(found) after the vacuum")
+        } catch {
+            // the next open restores it from the tables
+            Logger.database.errorFile("shrink unable to write user_version \(version): \(error.localizedDescription)")
+        }
+    }
+
     func freeDiskBytes() -> Int64? {
         let values = try? databaseDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return values?.volumeAvailableCapacityForImportantUsage
