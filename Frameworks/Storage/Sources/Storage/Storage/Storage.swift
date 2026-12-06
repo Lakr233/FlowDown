@@ -53,32 +53,48 @@ public class Storage {
         return id
     }
 
+    /// The name of the app's database folder in Documents, without `.db`.
+    #if DEBUG
+        static let databaseBaseName = "Objects+Debug"
+    #else
+        static let databaseBaseName = "Objects"
+    #endif
+
     convenience init(name: String) throws {
-        #if DEBUG
-            let baseName = "Objects+Debug"
-        #else
-            let baseName = "Objects"
-        #endif
         try self.init(
             name: name,
             documentsDirectory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!,
-            baseName: baseName,
+            baseName: Storage.databaseBaseName,
         )
     }
 
     /// Opens `<baseName>.db` in the documents directory. A database that cannot be opened is moved
     /// aside to `<baseName>+Recovery+<timestamp>.db` and an empty one is made in its place.
-    convenience init(name: String, documentsDirectory: URL, baseName: String) throws {
+    ///
+    /// A recovery folder that the user chose to recover is first put in place of the database, see
+    /// `DatabaseRecovery`. If it does not open, both folders go back and the database opens as before.
+    convenience init(
+        name: String,
+        documentsDirectory: URL,
+        baseName: String,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default,
+    ) throws {
         let databaseDir = documentsDirectory.appendingPathComponent("\(baseName).db")
 
-        let restore = DatabaseRecoveryRestore(documentsDirectory: documentsDirectory, baseName: baseName)
-        if let swap = restore.restoreIfNeeded(databaseDir: databaseDir) {
+        let recovery = DatabaseRecovery(
+            documentsDirectory: documentsDirectory,
+            baseName: baseName,
+            defaults: defaults,
+            fileManager: fileManager,
+        )
+        if let swap = recovery.performScheduledRecovery(databaseDir: databaseDir) {
             do {
                 try self.init(name: name, databaseDir: databaseDir)
-                Logger.database.infoFile("opened the database restored from \(swap.recoveryDir.lastPathComponent)")
+                Logger.database.infoFile("opened the database recovered from \(swap.recoveryDir.lastPathComponent)")
                 return
             } catch {
-                Logger.database.errorFile("unable to open the database restored from \(swap.recoveryDir.lastPathComponent): \(error.localizedDescription)")
+                Logger.database.errorFile("unable to open the database recovered from \(swap.recoveryDir.lastPathComponent): \(error.localizedDescription)")
                 swap.undo()
             }
         }

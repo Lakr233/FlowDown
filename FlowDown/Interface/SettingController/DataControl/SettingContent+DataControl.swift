@@ -141,6 +141,22 @@ extension SettingController.SettingContent {
             ) { $0.top /= 2 }
             stackView.addArrangedSubview(SeparatorView())
 
+            // Only when an open set a database aside.
+            if !DatabaseRecovery.main.candidates().isEmpty {
+                let recoverDatabase = ConfigurableObject(
+                    icon: "clock.arrow.circlepath",
+                    title: "Try Recovering Database",
+                    explain: "Recover a database that FlowDown set aside because it couldn't open it.",
+                    ephemeralAnnotation: .action { [weak self] _ in
+                        guard let self else { return }
+                        let controller = SettingController.SettingContent.DatabaseRecoveryController()
+                        navigationController?.pushViewController(controller, animated: true)
+                    },
+                ).createView()
+                stackView.addArrangedSubviewWithMargin(recoverDatabase)
+                stackView.addArrangedSubview(SeparatorView())
+            }
+
             let maintenance = ConfigurableObject(
                 icon: "wrench.and.screwdriver",
                 title: "Maintenance",

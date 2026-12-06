@@ -11,7 +11,8 @@ import class Storage.Attachment
 import Testing
 
 /// Covers the version of the database, kept in `PRAGMA user_version`, across a shrink of the file
-/// and across an open that finds it reset to 0.
+/// and across an open that finds it reset to 0, and the recovery from Settings of a database that
+/// an open set aside.
 @Suite(.serialized)
 struct StorageDatabaseVersionTests {
     static let latestVersion = DBVersion.allCases.last!.rawValue
@@ -130,21 +131,117 @@ struct StorageDatabaseVersionTests {
         #expect(schema.inferredVersion == nil)
     }
 
-    // MARK: - Restoring a recovery folder at launch
+    // MARK: - Recovering a set-aside database from Settings
 
     @Test
-    func restore_emptyDatabaseAndARecoveryFolder_swapsThemAndKeepsTheEmptyOne() async throws {
+    func recovery_listsTheFoldersNewestFirstWithTheirDateAndSize() throws {
         let documents = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: documents) }
-        let current = try makeCurrentDatabase(in: documents, withUserMessage: false)
-        let (recovery, fixture) = try await makeRecoveryFolder(in: documents, secondsAgo: 1)
+        func folder(_ name: String, files: [String: Int]) throws {
+            let directory = documents.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for (file, size) in files {
+                try Data(count: size).write(to: directory.appendingPathComponent(file))
+            }
+        }
+        try folder("Objects+Recovery+1000.5.db", files: ["database.db": 100, "database.db-wal": 20, "database.db-shm": 7, "other": 1000])
+        try folder("Objects+Recovery+3000.db", files: ["database.db": 50])
+        try folder("Objects+Recovery+2000.db", files: ["database.db": 10, "database.db-wal": 5])
+        // not listed
+        try folder("Objects+Recovery+4000.db", files: ["database.db-wal": 5])
+        try folder("Objects+Recovery+later.db", files: ["database.db": 5])
+        try folder("Objects+Replaced+5000.db", files: ["database.db": 5])
+        try folder("Other+Recovery+6000.db", files: ["database.db": 5])
+        try folder("Objects.db", files: ["database.db": 5])
 
-        let storage = try Storage(name: "Restored", documentsDirectory: documents, baseName: Self.baseName)
+        let candidates = makeRecovery(in: documents).candidates()
+        #expect(candidates.map(\.id) == ["Objects+Recovery+3000.db", "Objects+Recovery+2000.db", "Objects+Recovery+1000.5.db"])
+        #expect(candidates.map(\.date) == [3000, 2000, 1000.5].map { Date(timeIntervalSince1970: $0) })
+        #expect(candidates.map(\.size) == [50, 15, 127])
+    }
+
+    /// Up to 5.3.2 a DEBUG build set its `Objects+Debug.db` aside as `Objects+Recovery+<timestamp>.db`.
+    @Test
+    func recovery_otherBaseName_listsItsFoldersAndThoseNamedAsBefore() throws {
+        let documents = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        for name in ["Objects+Debug+Recovery+2000.db", "Objects+Recovery+1000.db", "Other+Recovery+3000.db"] {
+            let directory = documents.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(count: 10).write(to: directory.appendingPathComponent("database.db"))
+        }
+
+        let debug = DatabaseRecovery(documentsDirectory: documents, baseName: "Objects+Debug", defaults: .standard)
+        #expect(debug.candidates().map(\.id) == ["Objects+Debug+Recovery+2000.db", "Objects+Recovery+1000.db"])
+        #expect(makeRecovery(in: documents).candidates().map(\.id) == ["Objects+Recovery+1000.db"])
+    }
+
+    @Test(arguments: ["corrupt", "legacy", "newer"])
+    func recovery_probe_rejectsADatabaseItCannotRecoverAndChangesNothing(kind: String) async throws {
+        let documents = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = try makeCurrentDatabase(in: documents, defaults: defaults)
+
+        let recoveryDir: URL
+        switch kind {
+        case "corrupt":
+            recoveryDir = documents.appendingPathComponent("\(Self.baseName)+Recovery+\(Date().timeIntervalSince1970).db")
+            try FileManager.default.createDirectory(at: recoveryDir, withIntermediateDirectories: true)
+            try Data((0 ..< 64 * 1024).map { _ in UInt8.random(in: .min ... .max) })
+                .write(to: recoveryDir.appendingPathComponent("database.db"))
+        case "legacy":
+            // the tables of version 1, with the version a shrink would have left
+            recoveryDir = documents.appendingPathComponent("\(Self.baseName)+Recovery+\(Date().timeIntervalSince1970).db")
+            try FileManager.default.createDirectory(at: recoveryDir, withIntermediateDirectories: true)
+            #expect(Storage.runMigrationsFromVersion0ForTesting(databaseDir: recoveryDir, upTo: 1) == nil)
+            try setUserVersion(0, in: recoveryDir)
+        default:
+            recoveryDir = try await makeRecoveryFolder(in: documents).0
+            try setUserVersion(Self.latestVersion + 1, in: recoveryDir)
+        }
+        let before = try databaseFiles(in: recoveryDir)
+        let recovery = makeRecovery(in: documents, defaults: defaults)
+        let candidate = try #require(recovery.candidates().first)
+
+        #expect(throws: DatabaseRecovery.ProbeError.self) { try recovery.probe(candidate) }
+        #expect(try databaseFiles(in: recoveryDir) == before)
+        #expect(recovery.scheduledName == nil)
+
+        // and an open leaves it alone
+        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
+        #expect(storage.conversationList().map(\.id) == [current])
+        #expect(try databaseFiles(in: recoveryDir) == before)
+        #expect(folders(in: documents, named: "+Replaced+").isEmpty)
+    }
+
+    @Test
+    func recovery_validFolder_passesTheProbeAndIsSwappedInAtTheNextOpen() async throws {
+        let documents = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = try makeCurrentDatabase(in: documents, defaults: defaults)
+        let (recoveryDir, fixture) = try await makeRecoveryFolder(in: documents)
+
+        let recovery = makeRecovery(in: documents, defaults: defaults)
+        let candidate = try #require(recovery.candidates().first)
+        let result = try recovery.probe(candidate)
+        #expect(result.userVersion == 0)
+        #expect(result.schemaVersion == Self.latestVersion)
+        #expect(result.conversations == 1)
+        recovery.schedule(candidate)
+        #expect(recovery.scheduledName == recoveryDir.lastPathComponent)
+
+        let storage = try Storage(name: "Recovered", documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
         expectFixture(fixture, in: storage)
         #expect(try storage.readUserVersion() == Self.latestVersion)
-        #expect(!FileManager.default.fileExists(atPath: recovery.path))
+        #expect(!FileManager.default.fileExists(atPath: recoveryDir.path))
+        #expect(recovery.scheduledName == nil)
+        #expect(recovery.candidates().isEmpty)
 
-        let replaced = folders(in: documents, named: "+Replaced+")
+        let replaced = folders(in: documents, named: "\(Self.baseName)+Replaced+")
         #expect(replaced.count == 1)
         if let replaced = replaced.first {
             let database = try ReadOnlyDatabase(file: replaced.appendingPathComponent("database.db"))
@@ -152,72 +249,97 @@ struct StorageDatabaseVersionTests {
         }
     }
 
+    /// Without a recovery the user chose, an open never touches the recovery folders, even with an
+    /// empty database in use.
     @Test
-    func restore_databaseWithAUserMessage_isLeftAloneWithTheRecoveryFolder() async throws {
+    func recovery_openWithNothingScheduled_leavesTheRecoveryFoldersAlone() async throws {
         let documents = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: documents) }
-        let current = try makeCurrentDatabase(in: documents, withUserMessage: true)
-        let (recovery, _) = try await makeRecoveryFolder(in: documents, secondsAgo: 1)
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = try makeCurrentDatabase(in: documents, defaults: defaults, withUserMessage: false)
+        let (recoveryDir, _) = try await makeRecoveryFolder(in: documents)
+        let before = try databaseFiles(in: recoveryDir)
 
-        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName)
+        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
         #expect(storage.conversationList().map(\.id) == [current])
-        #expect(try ReadOnlyDatabase(file: recovery.appendingPathComponent("database.db")).userVersion() == 0)
+        #expect(try databaseFiles(in: recoveryDir) == before)
         #expect(folders(in: documents, named: "+Replaced+").isEmpty)
     }
 
-    @Test(arguments: ["corrupt", "legacy"])
-    func restore_recoveryFolderNotAtTheLatestSchema_isLeftAlone(kind: String) throws {
+    @Test
+    func recovery_scheduledFolderThatIsGone_isClearedAndNothingMoves() throws {
         let documents = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: documents) }
-        let current = try makeCurrentDatabase(in: documents, withUserMessage: false)
-        let recovery = documents.appendingPathComponent(
-            "\(Self.baseName)+Recovery+\(Date().timeIntervalSince1970 - 1).db", isDirectory: true,
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = try makeCurrentDatabase(in: documents, defaults: defaults)
+        defaults.set("\(Self.baseName)+Recovery+1000.db", forKey: DatabaseRecovery.scheduledKey)
+
+        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
+        #expect(storage.conversationList().map(\.id) == [current])
+        #expect(defaults.string(forKey: DatabaseRecovery.scheduledKey) == nil)
+        #expect(folders(in: documents, named: "+Replaced+").isEmpty)
+    }
+
+    @Test
+    func recovery_failedMoveIntoPlace_putsBothFoldersBackAndOpensTheCurrentDatabase() async throws {
+        let documents = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = try makeCurrentDatabase(in: documents, defaults: defaults)
+        let (recoveryDir, _) = try await makeRecoveryFolder(in: documents)
+        let before = try databaseFiles(in: recoveryDir)
+        let recovery = makeRecovery(in: documents, defaults: defaults)
+        try recovery.schedule(#require(recovery.candidates().first))
+
+        let storage = try Storage(
+            name: "Current",
+            documentsDirectory: documents,
+            baseName: Self.baseName,
+            defaults: defaults,
+            fileManager: RecoveryMoveFailingFileManager(),
         )
-        try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true)
-        let file = recovery.appendingPathComponent("database.db")
-        switch kind {
-        case "corrupt":
-            try Data((0 ..< 64 * 1024).map { _ in UInt8.random(in: .min ... .max) }).write(to: file)
-        default:
-            // the tables of version 1, with the version a shrink would have left
-            #expect(Storage.runMigrationsFromVersion0ForTesting(databaseDir: recovery, upTo: 1) == nil)
-            try setUserVersion(0, in: recovery)
+        #expect(storage.conversationList().map(\.id) == [current])
+        #expect(try databaseFiles(in: recoveryDir) == before)
+        #expect(folders(in: documents, named: "+Replaced+").isEmpty)
+        #expect(recovery.scheduledName == nil)
+    }
+
+    @Test
+    func recovery_recoveredDatabaseThatDoesNotOpen_isPutBackAndTheCurrentDatabaseOpens() async throws {
+        let documents = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: documents) }
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = try makeCurrentDatabase(in: documents, defaults: defaults)
+        let (recoveryDir, _) = try await makeRecoveryFolder(in: documents)
+        let recovery = makeRecovery(in: documents, defaults: defaults)
+        let candidate = try #require(recovery.candidates().first)
+        try recovery.probe(candidate)
+        recovery.schedule(candidate)
+        // damaged after it was checked
+        try? FileManager.default.removeItem(at: recoveryDir.appendingPathComponent("database.db-wal"))
+        try Data((0 ..< 64 * 1024).map { _ in UInt8.random(in: .min ... .max) })
+            .write(to: recoveryDir.appendingPathComponent("database.db"))
+        let before = try Data(contentsOf: recoveryDir.appendingPathComponent("database.db"))
+
+        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
+        #expect(storage.conversationList().map(\.id) == [current])
+        #expect(try Data(contentsOf: recoveryDir.appendingPathComponent("database.db")) == before)
+        #expect(folders(in: documents, named: "+Replaced+").isEmpty)
+        #expect(folders(in: documents, named: "+Recovery+").map(\.lastPathComponent) == [recoveryDir.lastPathComponent])
+    }
+}
+
+/// Fails to move a recovery folder, as when it cannot be renamed.
+final class RecoveryMoveFailingFileManager: FileManager, @unchecked Sendable {
+    override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        if srcURL.lastPathComponent.contains("+Recovery+") {
+            throw CocoaError(.fileWriteNoPermission)
         }
-        let bytes = try Data(contentsOf: file)
-
-        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName)
-        #expect(storage.conversationList().map(\.id) == [current])
-        #expect(try Data(contentsOf: file) == bytes)
-        #expect(folders(in: documents, named: "+Replaced+").isEmpty)
-    }
-
-    @Test
-    func restore_twoRecoveryFolders_restoresTheNewest() async throws {
-        let documents = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: documents) }
-        _ = try makeCurrentDatabase(in: documents, withUserMessage: false)
-        let (older, _) = try await makeRecoveryFolder(in: documents, secondsAgo: 30, title: "Older")
-        let (newer, fixture) = try await makeRecoveryFolder(in: documents, secondsAgo: 1, title: "Newer")
-
-        let storage = try Storage(name: "Restored", documentsDirectory: documents, baseName: Self.baseName)
-        expectFixture(fixture, in: storage)
-        #expect(!FileManager.default.fileExists(atPath: newer.path))
-        #expect(FileManager.default.fileExists(atPath: older.appendingPathComponent("database.db").path))
-        #expect(folders(in: documents, named: "+Replaced+").count == 1)
-    }
-
-    /// A folder moved aside long before the database in use was made, as after a reset, stays.
-    @Test
-    func restore_recoveryFolderOlderThanTheDatabaseInUse_isLeftAlone() async throws {
-        let documents = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: documents) }
-        let current = try makeCurrentDatabase(in: documents, withUserMessage: false)
-        let (recovery, _) = try await makeRecoveryFolder(in: documents, secondsAgo: 3600)
-
-        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName)
-        #expect(storage.conversationList().map(\.id) == [current])
-        #expect(FileManager.default.fileExists(atPath: recovery.appendingPathComponent("database.db").path))
-        #expect(folders(in: documents, named: "+Replaced+").isEmpty)
+        try super.moveItem(at: srcURL, to: dstURL)
     }
 }
 
@@ -301,8 +423,8 @@ extension StorageDatabaseVersionTests {
     /// The database in use, as a launch after its predecessor was moved aside makes it: a
     /// conversation made at launch, with the welcome from the app, and with `withUserMessage`, a
     /// message from the user. Returns the identifier of the conversation.
-    func makeCurrentDatabase(in documents: URL, withUserMessage: Bool) throws -> String {
-        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName)
+    func makeCurrentDatabase(in documents: URL, defaults: UserDefaults, withUserMessage: Bool = true) throws -> String {
+        let storage = try Storage(name: "Current", documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
         defer { storage.closeForTesting() }
         let conversation = storage.conversationMake { $0.update(\.title, to: "Conversation") }
         _ = storage.makeMessage(with: conversation.id) {
@@ -322,7 +444,7 @@ extension StorageDatabaseVersionTests {
     /// recovery folder named as if it was moved aside that many seconds ago.
     func makeRecoveryFolder(
         in documents: URL,
-        secondsAgo: TimeInterval,
+        secondsAgo: TimeInterval = 1,
         title: String = "Kept",
     ) async throws -> (URL, Fixture) {
         let (directory, fixture) = try await makeLatestDatabaseWithVersion0(title: title)
@@ -330,6 +452,26 @@ extension StorageDatabaseVersionTests {
         let recovery = documents.appendingPathComponent("\(Self.baseName)+Recovery+\(timestamp).db", isDirectory: true)
         try FileManager.default.moveItem(at: directory, to: recovery)
         return (recovery, fixture)
+    }
+
+    func makeRecovery(in documents: URL, defaults: UserDefaults = .standard) -> DatabaseRecovery {
+        DatabaseRecovery(documentsDirectory: documents, baseName: Self.baseName, defaults: defaults)
+    }
+
+    func makeDefaults() throws -> (UserDefaults, String) {
+        let suite = "StorageDatabaseVersionTests.\(UUID().uuidString)"
+        return (try #require(UserDefaults(suiteName: suite)), suite)
+    }
+
+    /// The database files of a folder by name, -shm aside: a read-only open may make one.
+    func databaseFiles(in directory: URL) throws -> [String: Data] {
+        var files: [String: Data] = [:]
+        for name in ["database.db", "database.db-wal"] {
+            let file = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            files[name] = try Data(contentsOf: file)
+        }
+        return files
     }
 
     func folders(in documents: URL, named part: String) -> [URL] {
