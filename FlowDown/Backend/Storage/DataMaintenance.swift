@@ -134,6 +134,23 @@ enum DataMaintenance {
         terminateApplication()
     }
 
+    // MARK: - Recover Database
+
+    /// Puts a database that an open set aside in place of the one in use at the next launch, then quits.
+    ///
+    /// The one in use is kept as `<base name>+Replaced+<timestamp>.db`, see `DatabaseRecovery`.
+    /// The files move only at the next launch, before the database opens, so none of them is open.
+    @MainActor
+    static func recoverDatabase(from candidate: DatabaseRecovery.Candidate) async {
+        // Stop sync first, so that it writes nothing more to the database in use.
+        try? await syncEngine.stopSyncIfNeeded()
+        // The recovered database has not seen what sync fetched since it was set aside, so sync
+        // starts over and fetches everything, as after an import.
+        SyncEngine.resetCachedState()
+        DatabaseRecovery.main.schedule(candidate)
+        terminateApplication()
+    }
+
     /// Removes every setting stored in the domain: the ConfigurableKit values, the iCloud Sync
     /// switch and its engine state, the unsent drafts, the device identifier and the rest of the
     /// app's defaults.

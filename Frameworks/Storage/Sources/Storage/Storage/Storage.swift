@@ -53,31 +53,62 @@ public class Storage {
         return id
     }
 
+    /// The name of the app's database folder in Documents, without `.db`.
+    #if DEBUG
+        static let databaseBaseName = "Objects+Debug"
+    #else
+        static let databaseBaseName = "Objects"
+    #endif
+
     convenience init(name: String) throws {
-        #if DEBUG
-            let databaseDir = FileManager.default
-                .urls(for: .documentDirectory, in: .userDomainMask)
-                .first!
-                .appendingPathComponent("Objects+Debug.db")
-        #else
-            let databaseDir = FileManager.default
-                .urls(for: .documentDirectory, in: .userDomainMask)
-                .first!
-                .appendingPathComponent("Objects.db")
-        #endif
+        try self.init(
+            name: name,
+            documentsDirectory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!,
+            baseName: Storage.databaseBaseName,
+        )
+    }
+
+    /// Opens `<baseName>.db` in the documents directory. A database that cannot be opened is moved
+    /// aside to `<baseName>+Recovery+<timestamp>.db` and an empty one is made in its place.
+    ///
+    /// A recovery folder that the user chose to recover is first put in place of the database, see
+    /// `DatabaseRecovery`. If it does not open, both folders go back and the database opens as before.
+    convenience init(
+        name: String,
+        documentsDirectory: URL,
+        baseName: String,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default,
+    ) throws {
+        let databaseDir = documentsDirectory.appendingPathComponent("\(baseName).db")
+
+        let recovery = DatabaseRecovery(
+            documentsDirectory: documentsDirectory,
+            baseName: baseName,
+            defaults: defaults,
+            fileManager: fileManager,
+        )
+        if let swap = recovery.performScheduledRecovery(databaseDir: databaseDir) {
+            do {
+                try self.init(name: name, databaseDir: databaseDir)
+                Logger.database.infoFile("opened the database recovered from \(swap.recoveryDir.lastPathComponent)")
+                return
+            } catch {
+                Logger.database.errorFile("unable to open the database recovered from \(swap.recoveryDir.lastPathComponent): \(error.localizedDescription)")
+                swap.undo()
+            }
+        }
 
         do {
             try self.init(name: name, databaseDir: databaseDir)
         } catch {
-            Logger.database.error("unable to initialize database at \(databaseDir): \(error.localizedDescription)")
+            Logger.database.errorFile("unable to initialize database at \(databaseDir): \(error.localizedDescription)")
             // copy to a backup path
-            let backupPath = FileManager.default
-                .urls(for: .documentDirectory, in: .userDomainMask)
-                .first!
-                .appendingPathComponent("Objects+Recovery+\(Date().timeIntervalSince1970).db")
+            let backupPath = documentsDirectory
+                .appendingPathComponent("\(baseName)+Recovery+\(Date().timeIntervalSince1970).db")
             try? FileManager.default.removeItem(at: backupPath)
             try FileManager.default.moveItem(at: databaseDir, to: backupPath)
-            Logger.database.info("moved corrupted database to \(backupPath)")
+            Logger.database.infoFile("moved corrupted database to \(backupPath)")
             // try again
             try self.init(name: name, databaseDir: databaseDir)
         }
@@ -136,6 +167,10 @@ public class Storage {
             try currentVersion()
         } else {
             initVersion
+        }
+        // A shrink used to reset the version of a database at any version to 0.
+        if existsDatabaseFile, version == .Version0, let restored = restoreVersionFromSchema() {
+            version = restored
         }
 
         while let migration = migrations.first(where: { $0.fromVersion == version }) {
