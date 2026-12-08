@@ -50,6 +50,13 @@ class ChatView: UIView {
         private let topEdgeElements: FloatingChromeElementContainer? =
             FloatingChrome.usesSystemScrollEdge ? FloatingChromeElementContainer() : nil
         private var topEdgeInteraction: UIInteraction?
+        /// Follows the offset of the message list on screen, which fades
+        /// the top edge in as it scrolls (`updateTopEdgeVisibility`).
+        private var topEdgeOffsetObservations: [NSKeyValueObservation] = []
+        /// How far the list scrolls past its resting place before the top
+        /// edge is at full strength; at rest it is not there at all, so the
+        /// first message is never blurred.
+        private static let topEdgeFadeDistance: CGFloat = 24
         /// The soft edge above the input: full strength at the input card's
         /// centre line, fading out 28 pt above the card.
         let bottomEdgeBlur = ProgressiveBlurView().with {
@@ -342,6 +349,9 @@ class ChatView: UIView {
                 }
             }
             listView.isHidden = false
+            #if !targetEnvironment(macCatalyst)
+                observeTopEdgeOffset(of: listView.listView)
+            #endif
         }
 
         for key in messageListViews.keys {
@@ -413,6 +423,8 @@ class ChatView: UIView {
         updateCurrentMessageListInsets()
         #if !targetEnvironment(macCatalyst)
             layoutEdgeBlurs()
+            // The insets just set move where the list rests.
+            updateTopEdgeVisibility()
         #endif
     }
 
@@ -421,6 +433,40 @@ class ChatView: UIView {
         override func safeAreaInsetsDidChange() {
             super.safeAreaInsetsDidChange()
             setNeedsLayout()
+        }
+
+        private func observeTopEdgeOffset(of scrollView: UIScrollView) {
+            topEdgeOffsetObservations = []
+            guard topEdgeBlur != nil || topEdgeTint != nil else { return }
+            // The inset too: the list sets it in its own layout pass, which
+            // moves where it rests.
+            topEdgeOffsetObservations = [
+                scrollView.observe(\.contentOffset) { [weak self] _, _ in
+                    // Called on the main thread, like every scroll.
+                    MainActor.assumeIsolated { self?.updateTopEdgeVisibility() }
+                },
+                scrollView.observe(\.contentInset) { [weak self] _, _ in
+                    MainActor.assumeIsolated { self?.updateTopEdgeVisibility() }
+                },
+            ]
+            updateTopEdgeVisibility()
+        }
+
+        /// The top edge (blur and its tint) is clear while the list rests at
+        /// its top, and comes in over the first `topEdgeFadeDistance` of a
+        /// scroll up, following the finger rather than animating on its own.
+        private func updateTopEdgeVisibility() {
+            guard topEdgeBlur != nil || topEdgeTint != nil else { return }
+            var alpha: CGFloat = 0
+            if let scrollView = currentMessageListView?.listView {
+                let scrolled = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+                alpha = min(max(scrolled / Self.topEdgeFadeDistance, 0), 1)
+            }
+            // Quantised so a scroll past the ramp writes nothing.
+            alpha = (alpha * 100).rounded() / 100
+            for view in [topEdgeBlur, topEdgeTint].compactMap(\.self) where view.alpha != alpha {
+                view.alpha = alpha
+            }
         }
 
         private func layoutEdgeBlurs() {
