@@ -69,6 +69,22 @@ class ChatView: UIView {
             $0.backgroundColor = .background
             $0.isUserInteractionEnabled = false
         }
+
+        /// One line under the title bar while the list is pulled past its
+        /// top (#257): "Pull down for new conversation", then "Release for
+        /// new conversation" past the threshold. Above the top soft edge, so
+        /// the blur never covers it.
+        let pullHintLabel = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .footnote)
+            $0.adjustsFontForContentSizeCategory = true
+            $0.textColor = .secondaryLabel
+            $0.textAlignment = .center
+            $0.numberOfLines = 1
+            $0.alpha = 0
+            $0.isUserInteractionEnabled = false
+        }
+        private var pullHintState: PullToNewConversation.Hint?
+        private let pullHaptic = UIImpactFeedbackGenerator(style: .light)
     #endif
 
     let editor = RichEditorView()
@@ -113,6 +129,16 @@ class ChatView: UIView {
         // If the message list view is not found, create a new one.
         let listView = MessageListView()
         listView.session = sessionManager.session(for: id)
+        #if !targetEnvironment(macCatalyst)
+            listView.onPullToNewConversationUpdate = { [weak self, weak listView] update in
+                guard let self, let listView, listView === currentMessageListView else { return }
+                updatePullHint(update)
+            }
+            listView.onPullToNewConversation = { [weak self, weak listView] in
+                guard let self, let listView, listView === currentMessageListView else { return }
+                pullDidRequestNewConversation(from: listView)
+            }
+        #endif
         messageListViews[id] = listView
         return listView
     }
@@ -136,6 +162,7 @@ class ChatView: UIView {
         #if !targetEnvironment(macCatalyst)
             let escapeButtonGlass = escapeButton.wrappedInFloatingButtonSurface()
             if let topEdgeElements {
+                addSubview(pullHintLabel)
                 addSubview(topEdgeElements)
                 topEdgeElements.addSubview(title)
                 topEdgeElements.addSubview(escapeButtonGlass)
@@ -147,6 +174,7 @@ class ChatView: UIView {
                 if let topEdgeTint {
                     addSubview(topEdgeTint)
                 }
+                addSubview(pullHintLabel)
                 addSubview(escapeButtonGlass)
                 addSubview(title)
                 bringSubviewToFront(escapeButtonGlass)
@@ -316,6 +344,9 @@ class ChatView: UIView {
     }
 
     func prepareForReuse() {
+        #if !targetEnvironment(macCatalyst)
+            currentMessageListView?.cancelPullToNewConversation()
+        #endif
         if let conversationIdentifier, sessionManager.isSessionExecuting(conversationIdentifier) {
             // A running stream keeps updating this list view, so it stays in
             // the view hierarchy and is only hidden.
@@ -530,6 +561,76 @@ class ChatView: UIView {
                 width: bounds.width,
                 height: max(0, bounds.height - fillTop),
             )
+        }
+
+        // MARK: - Pull down for a new conversation (#257)
+
+        /// Places the hint in the gap the pull opens between the title bar
+        /// and the first message, and follows the finger there.
+        private func updatePullHint(_ update: PullToNewConversation.Update) {
+            guard let hint = update.hint else {
+                pullHintState = nil
+                guard pullHintLabel.alpha > 0 else { return }
+                UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                    self.pullHintLabel.alpha = 0
+                }
+                return
+            }
+            if pullHintState == nil { pullHaptic.prepare() }
+            if pullHintState != hint {
+                let text = switch hint {
+                case .pull: String(localized: "Pull down for new conversation")
+                case .release: String(localized: "Release for new conversation")
+                }
+                if pullHintState == nil {
+                    pullHintLabel.text = text
+                } else {
+                    UIView.transition(with: pullHintLabel, duration: 0.15, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                        self.pullHintLabel.text = text
+                    }
+                }
+                pullHintState = hint
+            }
+            if update.crossedThreshold {
+                pullHaptic.impactOccurred()
+                pullHaptic.prepare()
+            }
+
+            let titleBottom = title.convert(title.bounds, to: self).maxY
+            let gap = (currentMessageListView?.contentSafeAreaInsets.top ?? titleBottom) - titleBottom
+            let size = pullHintLabel.sizeThatFits(CGSize(width: bounds.width - 40, height: .greatestFiniteMagnitude))
+            pullHintLabel.layer.removeAllAnimations()
+            pullHintLabel.bounds = CGRect(origin: .zero, size: CGSize(width: min(size.width, bounds.width - 40), height: size.height))
+            pullHintLabel.center = CGPoint(x: bounds.midX, y: titleBottom + (gap + update.overscroll) / 2)
+            // Comes in over the first part of the pull, once there is room
+            // for the line between the title bar and the first message.
+            let fadeStart = size.height - gap
+            pullHintLabel.alpha = min(max((update.overscroll - fadeStart) / 24, 0), 1)
+        }
+
+        /// The pull was released past the threshold: open a new conversation
+        /// the way the New Conversation button does, or say there is no need.
+        private func pullDidRequestNewConversation(from listView: MessageListView) {
+            guard let conversationIdentifier else { return }
+            let session = sessionManager.session(for: conversationIdentifier)
+            if session.messages.allSatisfy({ $0.role == .system }) {
+                Indicator.present(title: "Already in a new conversation", referencingView: self)
+                return
+            }
+            // The old list leaves downwards, the way it was pulled, while the
+            // new conversation's list fades in under it.
+            if let snapshot = listView.snapshotView(afterScreenUpdates: false) {
+                snapshot.frame = listView.frame
+                snapshot.isUserInteractionEnabled = false
+                insertSubview(snapshot, aboveSubview: listView)
+                UIView.animate(withDuration: 0.35, delay: 0, options: [.curveEaseOut]) {
+                    snapshot.transform = CGAffineTransform(translationX: 0, y: self.bounds.height / 4)
+                    snapshot.alpha = 0
+                } completion: { _ in
+                    snapshot.removeFromSuperview()
+                }
+            }
+            onCreateNewChat?()
         }
     #endif
 

@@ -130,6 +130,35 @@ final class MessageListView: UIView {
         }
     }
 
+    #if !targetEnvironment(macCatalyst)
+        /// Pulling the list down past its top (#257): the hint to show, on
+        /// every move of a drag that began at the top.
+        var onPullToNewConversationUpdate: ((PullToNewConversation.Update) -> Void)?
+        /// The pull was released past the threshold.
+        var onPullToNewConversation: (() -> Void)?
+        private var pullToNewConversation = PullToNewConversation()
+        private var lastPullUpdate = PullToNewConversation.Update(hint: nil, overscroll: 0, crossedThreshold: false)
+
+        /// How far the list is pulled past its top: 0 at rest, positive when pulled.
+        var pullOverscroll: CGFloat {
+            listView.minimumContentOffset.y - listView.contentOffset.y
+        }
+
+        private func reportPull(_ update: PullToNewConversation.Update) {
+            // Hidden twice in a row is nothing new: a scroll through history
+            // reports nothing.
+            guard update != lastPullUpdate else { return }
+            lastPullUpdate = update
+            onPullToNewConversationUpdate?(update)
+        }
+
+        /// The drag in progress is taken away, as when another conversation opens.
+        func cancelPullToNewConversation() {
+            pullToNewConversation.cancel()
+            reportPull(.init(hint: nil, overscroll: 0, crossedThreshold: false))
+        }
+    #endif
+
     /// The trace sheet open from a summary in this list, which follows it.
     weak var openTrace: TraceController?
     private(set) lazy var markdownSizingViewPool: MarkdownSizingViewPool = .init()
@@ -452,6 +481,37 @@ extension MessageListView: UIScrollViewDelegate {
             Logger.ui.infoFile("[scroll-diag] willBeginDragging -> auto=false")
         #endif
         isAutoScrollingToBottom = false
+        #if !targetEnvironment(macCatalyst)
+            pullToNewConversation.beginDragging(overscroll: pullOverscroll)
+        #endif
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        #if !targetEnvironment(macCatalyst)
+            // Only a finger on the list moves the hint; momentum and the
+            // spring back hide it.
+            reportPull(pullToNewConversation.update(
+                overscroll: pullOverscroll,
+                isTracking: scrollView.isTracking && scrollView.isDragging,
+            ))
+        #endif
+    }
+
+    func scrollViewWillEndDragging(
+        _: UIScrollView,
+        withVelocity _: CGPoint,
+        targetContentOffset _: UnsafeMutablePointer<CGPoint>,
+    ) {
+        #if !targetEnvironment(macCatalyst)
+            let triggers = pullToNewConversation.endDragging(overscroll: pullOverscroll)
+            reportPull(.init(hint: nil, overscroll: 0, crossedThreshold: false))
+            if triggers {
+                // After UIKit is done ending the drag.
+                DispatchQueue.main.async { [weak self] in
+                    self?.onPullToNewConversation?()
+                }
+            }
+        #endif
     }
 
     func scrollViewDidEndDecelerating(_: UIScrollView) {

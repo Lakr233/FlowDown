@@ -131,8 +131,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ListViewKit",
       "state" : {
-        "revision" : "faa00d636ee895a25f26ea966cd32293a87eca8b",
-        "version" : "4.10.0"
+        "revision" : "f4cf4dda385ff4ddeb48ff455cf9817acbe79a5b",
+        "version" : "4.12.0"
       }
     },
     {
