@@ -15,10 +15,19 @@ class TranslationProviderExtension: TranslationUIProviderExtension {
 
     var body: some TranslationUIProviderExtensionScene {
         TranslationUIProviderSelectedTextScene { context in
-            TranslationProviderView(
-                initialInputText: context.inputText.map { NSAttributedString($0).string } ?? "",
-                onFinish: { context.finish(translation: nil) },
-            )
+            TranslationProviderSceneView(context: context)
         }
+    }
+}
+
+@MainActor
+private struct TranslationProviderSceneView: View {
+    let context: any TranslationUIProviderContext
+
+    var body: some View {
+        TranslationProviderView(
+            inputText: TranslationProviderView.extractInputText(from: context.inputText),
+            onFinish: { context.finish(translation: nil) },
+        )
     }
 }
