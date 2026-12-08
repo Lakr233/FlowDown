@@ -72,6 +72,9 @@ class ChatView: UIView {
     #endif
 
     let editor = RichEditorView()
+    /// Keeps the input to the reading width; off while the content width is
+    /// relaxed (`MessageContentWidth`).
+    private var editorReadableWidthConstraint: Constraint?
     #if !targetEnvironment(macCatalyst)
         /// The input's bottom on the safe area, lowered so its model row
         /// stands `FloatingChrome.bottomRowInset` above the bottom edge.
@@ -168,7 +171,7 @@ class ChatView: UIView {
             #if targetEnvironment(macCatalyst)
                 make.bottom.equalToSuperview()
                 make.centerX.equalToSuperview()
-                make.width.lessThanOrEqualTo(750)
+                editorReadableWidthConstraint = make.width.lessThanOrEqualTo(Self.editorReadableWidth).constraint
                 make.width.lessThanOrEqualToSuperview()
                 make.width.equalToSuperview().priority(.low)
             #else
@@ -177,11 +180,18 @@ class ChatView: UIView {
                 // into the bottom safe area in `layoutSubviews`.
                 editorBottomConstraint = make.bottom.equalTo(safeAreaLayoutGuide).constraint
                 make.centerX.equalTo(safeAreaLayoutGuide)
-                make.width.lessThanOrEqualTo(750)
+                editorReadableWidthConstraint = make.width.lessThanOrEqualTo(Self.editorReadableWidth).constraint
                 make.width.lessThanOrEqualTo(safeAreaLayoutGuide)
                 make.width.equalTo(safeAreaLayoutGuide).priority(.low)
             #endif
         }
+
+        updateEditorWidth(for: MessageContentWidth.current)
+        MessageContentWidth.didChange
+            .sink { [weak self] contentWidth in
+                self?.updateEditorWidth(for: contentWidth)
+            }
+            .store(in: &cancellables)
 
         editorBackgroundView.snp.makeConstraints { make in
             make.left.right.equalToSuperview()
@@ -289,6 +299,20 @@ class ChatView: UIView {
 
     func focusEditor() {
         editor.focus()
+    }
+
+    /// The input card at its widest while the content width is compact: the message rows' readable width (`MessageListView.rowReadableWidth`)
+    /// and the card's 10 pt gap each side.
+    static let editorReadableWidth: CGFloat = 750
+
+    /// The input keeps to the reading width, or spans the chat like the
+    /// messages above it.
+    private func updateEditorWidth(for contentWidth: MessageContentWidth) {
+        switch contentWidth {
+        case .compact: editorReadableWidthConstraint?.activate()
+        case .relaxed: editorReadableWidthConstraint?.deactivate()
+        }
+        setNeedsLayout()
     }
 
     func prepareForReuse() {

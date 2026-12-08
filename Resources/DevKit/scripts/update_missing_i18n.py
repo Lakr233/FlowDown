@@ -788,6 +788,38 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         "ko": "복구 중...",
         "zh-Hans": "正在恢复...",
     },
+    "Content Width": {
+        "de": "Inhaltsbreite",
+        "es": "Ancho del contenido",
+        "fr": "Largeur du contenu",
+        "ja": "コンテンツの幅",
+        "ko": "콘텐츠 너비",
+        "zh-Hans": "内容宽度",
+    },
+    "Adjust the width of messages and the input box in conversations.": {
+        "de": "Passe die Breite der Nachrichten und des Eingabefelds in Unterhaltungen an.",
+        "es": "Ajusta el ancho de los mensajes y del cuadro de entrada en las conversaciones.",
+        "fr": "Ajustez la largeur des messages et de la zone de saisie dans les conversations.",
+        "ja": "会話内のメッセージと入力欄の幅を調整します。",
+        "ko": "대화의 메시지와 입력창 너비를 조정합니다.",
+        "zh-Hans": "调整对话中消息和输入框的宽度。",
+    },
+    "Compact": {
+        "de": "Kompakt",
+        "es": "Compacto",
+        "fr": "Compact",
+        "ja": "コンパクト",
+        "ko": "컴팩트",
+        "zh-Hans": "紧凑",
+    },
+    "Relaxed": {
+        "de": "Großzügig",
+        "es": "Amplio",
+        "fr": "Aéré",
+        "ja": "ゆったり",
+        "ko": "여유롭게",
+        "zh-Hans": "宽松",
+    },
 }
 
 if __name__ == "__main__":

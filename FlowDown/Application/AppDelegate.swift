@@ -37,6 +37,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         MLX.GPU.startMemoryPressureMonitoring()
         EditorBehavior.subscribeToConfigurableItem()
         MarkdownTheme.subscribeToConfigurableItem()
+        MessageContentWidth.subscribeToConfigurableItem()
         ScrubberConfiguration.setup() // build access control rule
         ModelManager.removeRetiredSettings()
         RetiredAudioSettings.remove()
