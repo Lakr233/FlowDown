@@ -48,6 +48,8 @@ extension MessageListView {
         var content: String
         /// Whether this is the reply still being written.
         var isStreaming: Bool
+        /// How many earlier versions are saved on this assistant reply.
+        var previousVersionCount: Int
 
         init(from message: Message) {
             id = message.objectId
@@ -55,6 +57,7 @@ extension MessageListView {
             role = message.role
             content = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
             isStreaming = false
+            previousVersionCount = 0
         }
     }
 
@@ -214,6 +217,7 @@ extension MessageListView {
                     checkAddDateHint(message.creation)
                     var representation = MessageRepresentation(from: message)
                     representation.isStreaming = message.objectId == streamingMessageID
+                    representation.previousVersionCount = session.previousVersions(of: message).count
                     if let description = ReplyErrorDocument.description(
                         in: messageContent,
                         isStreaming: representation.isStreaming,

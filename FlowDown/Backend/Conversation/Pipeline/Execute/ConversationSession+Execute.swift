@@ -15,6 +15,7 @@ extension ConversationSession {
     func doInfere(
         modelID: ModelManager.ModelIdentifier,
         inputObject: RichEditorView.Object,
+        carriedPreviousVersions: [AssistantReplyVersion] = [],
         completion: @escaping () -> Void,
     ) {
         cancelCurrentTask { [self] in
@@ -54,6 +55,7 @@ extension ConversationSession {
                 await doInfereExecute(
                     modelID: modelID,
                     inputObject: inputObject,
+                    carriedPreviousVersions: carriedPreviousVersions,
                 )
                 self.currentTask = nil
                 // Check if there's a pending refresh after task completion
@@ -75,6 +77,7 @@ extension ConversationSession {
     private nonisolated func doInfereExecute(
         modelID: ModelManager.ModelIdentifier,
         inputObject: RichEditorView.Object,
+        carriedPreviousVersions: [AssistantReplyVersion] = [],
     ) async {
         let modelCapabilities = ModelManager.shared.modelCapabilities(identifier: modelID)
 
@@ -90,12 +93,14 @@ extension ConversationSession {
 
         let usesPrivateCloudCompute = modelID == PrivateCloudComputeCenter.modelIdentifier
 
+        var turnUserMessageID: Message.ID?
         do {
             try await doInfereExecuteCore(
                 inputObject,
                 modelCapabilities,
                 &requestMessages,
                 modelID,
+                turnUserMessageID: &turnUserMessageID,
             )
         } catch {
             logger.errorFile("\(error.localizedDescription)")
@@ -120,6 +125,10 @@ extension ConversationSession {
                 let errorMessage = appendNewMessage(role: .assistant)
                 errorMessage.update(\.document, to: ReplyErrorDocument.document(for: sanitized))
             }
+        }
+
+        if let turnUserMessageID, !carriedPreviousVersions.isEmpty {
+            attachCarriedPreviousVersions(carriedPreviousVersions, afterUserMessageID: turnUserMessageID)
         }
 
         stopThinkingForAll()
@@ -160,6 +169,7 @@ extension ConversationSession {
         _ modelCapabilities: Set<ModelCapabilities>,
         _ requestMessages: inout [ChatRequestBody.Message],
         _ modelID: ModelManager.ModelIdentifier,
+        turnUserMessageID: inout Message.ID?,
     ) async throws {
         let modelName = ModelManager.shared.modelName(identifier: modelID)
         let modelContextLength = ModelManager.shared.modelContextLength(identifier: modelID)
@@ -173,6 +183,7 @@ extension ConversationSession {
 
         let document = object.text
         let userMessage = appendNewMessage(role: .user)
+        turnUserMessageID = userMessage.objectId
         userMessage.update(\.document, to: document)
 
         addAttachments(object.attachments, to: userMessage)
