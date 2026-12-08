@@ -62,12 +62,16 @@ struct TranslateTextIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Translate text into a target language using a selected model."),
+            LocalizedStringResource("Translate text into a target language using a selected model. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."),
             categoryName: LocalizedStringResource("Translation"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Text", requestValueDialog: "What text should be translated?")
@@ -97,32 +101,28 @@ struct TranslateTextIntent: AppIntent {
         guard !trimmed.isEmpty else { throw ShortcutError.emptyMessage }
 
         let language = targetLanguage.rawValue
-        let directive =
+        // Placed in an isolated system prompt so user chat personas never leak into
+        // deterministic translation output and responses stay direct within the 30s limit.
+        let systemPrompt =
             """
-            You are a professional translator. Your task is to translate the input text into \(language).
+            You are a professional translator. Translate the user's message directly into \(language).
 
             Strict Rules:
-            1. **Line-by-Line Correspondence**: The translated output must have exactly the same number of lines as the source text. Do not merge or split lines.
-            2. **Pure Output**: Output ONLY the translated result. No explanations, no "Here is the translation", no quotes.
-            3. **Plain Text**: Do NOT use Markdown, XML tags, or any special formatting.
-            4. **Empty Lines**: If a specific line in the source is empty, keep it empty in the translation.
-
-            The text to translate will be provided as the user message.
+            1. Line-by-Line Correspondence: Keep the exact same number of lines as the source text. Do not merge or split lines.
+            2. Pure Output: Output ONLY the translated text. No commentary, no preamble, no quotes, and no unnecessary reasoning.
+            3. Plain Text: Do NOT add Markdown, XML tags, or extra formatting unless present in the source.
+            4. Empty Lines: Preserve empty lines in place.
             """
-
-        let message = [
-            directive,
-            "",
-            "---",
-            trimmed,
-        ].joined(separator: "\n")
 
         let response = try await InferenceIntentHandler.execute(
             model: model,
-            message: message,
+            message: trimmed,
             image: nil,
             audio: nil,
-            options: .init(allowsImages: false),
+            options: .init(
+                allowsImages: false,
+                systemPromptMode: .isolated(systemPrompt),
+            ),
         )
         let dialog = IntentDialog(.init(stringLiteral: response))
         return .result(value: response, dialog: dialog)

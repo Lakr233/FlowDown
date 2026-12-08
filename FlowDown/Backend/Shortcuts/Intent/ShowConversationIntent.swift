@@ -33,12 +33,14 @@ struct ShowConversationIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+
         let identifier = conversation.id
 
-        await MainActor.run {
+        try await MainActor.run {
             guard sdb.conversationWith(identifier: identifier) != nil else {
                 Logger.app.errorFile("conversation not found: \(identifier)")
-                return
+                throw ShortcutUtilitiesError.conversationNotFound
             }
 
             ChatSelection.shared.select(identifier, options: [.collapseSidebar, .focusEditor])

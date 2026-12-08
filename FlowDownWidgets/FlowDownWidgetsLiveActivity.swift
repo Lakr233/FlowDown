@@ -125,7 +125,6 @@ private extension FlowDownWidgetsAttributes.ContentState {
     }
 }
 
-@available(iOS 17.0, *)
 #Preview("Notification", as: .content, using: FlowDownWidgetsAttributes()) {
     FlowDownWidgetsLiveActivity()
 } contentStates: {

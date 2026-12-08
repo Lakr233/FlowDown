@@ -44,18 +44,13 @@ struct FillConversationMessageIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        try await performInMainThread()
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
 
-        let message = String(localized: "Message filled successfully")
-        let dialog = IntentDialog(.init(stringLiteral: message))
-        return .result(dialog: dialog)
-    }
-
-    @MainActor
-    private func performInMainThread() async throws {
         let identifier = conversation.id
-
-        guard sdb.conversationWith(identifier: identifier) != nil else {
+        let exists = await MainActor.run {
+            sdb.conversationWith(identifier: identifier) != nil
+        }
+        guard exists else {
             throw ShortcutUtilitiesError.conversationNotFound
         }
 
@@ -63,16 +58,63 @@ struct FillConversationMessageIntent: AppIntent {
         let storage = TemporaryStorage(id: identifier)
         let storageDirectory = storage.storageDir
 
+        // Keep file I/O, image decoding, and audio transcoding off the main actor.
+        let attachmentsToAppend = try await prepareAttachments(
+            images: images,
+            audio: audio,
+            storage: storage,
+        )
+
+        await MainActor.run {
+            var editorObject = ConversationManager.shared.getRichEditorObject(identifier: identifier)
+                ?? RichEditorView.Object()
+
+            if !trimmedText.isEmpty {
+                if editorObject.text.isEmpty {
+                    editorObject.text = trimmedText
+                } else {
+                    editorObject.text += "\n" + trimmedText
+                }
+            }
+
+            if !attachmentsToAppend.isEmpty {
+                editorObject.attachments.append(contentsOf: attachmentsToAppend)
+            }
+
+            if editorObject.options[.storagePrefix] == nil {
+                editorObject.options[.storagePrefix] = .url(storageDirectory)
+            }
+
+            ConversationManager.shared.setRichEditorObject(identifier: identifier, editorObject)
+        }
+
+        // Flush draft persistence synchronously before returning so a background
+        // Shortcuts process never loses the draft to the 1-second UI debounce.
+        await ConversationManager.shared.saveRichEditorObjectsNow()
+
+        await MainActor.run {
+            NotificationCenter.default.post(
+                name: NSNotification.Name("RefreshRichEditor"),
+                object: identifier,
+            )
+        }
+
+        let message = String(localized: "Message filled successfully")
+        let dialog = IntentDialog(.init(stringLiteral: message))
+        return .result(dialog: dialog)
+    }
+
+    private func prepareAttachments(
+        images: [IntentFile]?,
+        audio: IntentFile?,
+        storage: TemporaryStorage,
+    ) async throws -> [RichEditorView.Object.Attachment] {
         var attachmentsToAppend: [RichEditorView.Object.Attachment] = []
 
         if let images, !images.isEmpty {
             for file in images {
-                var data = file.data
-                if data.isEmpty, let url = file.fileURL {
-                    data = (try? Data(contentsOf: url, options: .mappedIfSafe)) ?? Data()
-                }
+                let data = (try? ShortcutFileReader.readData(from: file)) ?? Data()
                 guard !data.isEmpty else { continue }
-                // processing and the file write run off the main thread
                 if let attachment = await RichEditorView.Object.Attachment.makeImageAttachment(
                     data: data,
                     storage: storage,
@@ -83,17 +125,31 @@ struct FillConversationMessageIntent: AppIntent {
         }
 
         if let audio {
-            let data = audio.data
-            let filename = audio.filename.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let fileExtension = filename.flatMap { name -> String? in
-                let ext = URL(fileURLWithPath: name).pathExtension
-                return ext.isEmpty ? nil : ext
+            let data: Data
+            do {
+                data = try ShortcutFileReader.readData(from: audio)
+            } catch {
+                throw ShortcutError.invalidAudio
             }
-            let transcoded = try await AudioTranscoder.transcode(
-                data: data,
-                fileExtension: fileExtension,
-                output: .mediumQualityM4A,
-            )
+            guard !data.isEmpty else {
+                throw ShortcutError.invalidAudio
+            }
+
+            let filename = audio.filename.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? audio.fileURL?.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let fileExtension = ShortcutFileReader.inferredFileExtension(from: audio)
+
+            let transcoded: AudioTranscoder.Result
+            do {
+                transcoded = try await AudioTranscoder.transcode(
+                    data: data,
+                    fileExtension: fileExtension,
+                    output: .mediumQualityM4A,
+                )
+            } catch {
+                throw ShortcutError.invalidAudio
+            }
+
             let attachment = try await RichEditorView.Object.Attachment.makeAudioAttachment(
                 transcoded: transcoded,
                 storage: storage,
@@ -102,29 +158,6 @@ struct FillConversationMessageIntent: AppIntent {
             attachmentsToAppend.append(attachment)
         }
 
-        var editorObject = ConversationManager.shared.getRichEditorObject(identifier: identifier)
-            ?? RichEditorView.Object()
-
-        if !trimmedText.isEmpty {
-            if editorObject.text.isEmpty {
-                editorObject.text = trimmedText
-            } else {
-                editorObject.text += "\n" + trimmedText
-            }
-        }
-
-        if !attachmentsToAppend.isEmpty {
-            editorObject.attachments.append(contentsOf: attachmentsToAppend)
-        }
-
-        if editorObject.options[.storagePrefix] == nil {
-            editorObject.options[.storagePrefix] = .url(storageDirectory)
-        }
-
-        ConversationManager.shared.setRichEditorObject(identifier: identifier, editorObject)
-        NotificationCenter.default.post(
-            name: NSNotification.Name("RefreshRichEditor"),
-            object: identifier,
-        )
+        return attachmentsToAppend
     }
 }

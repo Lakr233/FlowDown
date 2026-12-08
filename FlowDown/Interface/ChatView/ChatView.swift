@@ -315,6 +315,7 @@ class ChatView: UIView {
                       let conversationID = notification.object as? Conversation.ID,
                       conversationID == conversationIdentifier
                 else { return }
+                _ = ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversationID)
                 editor.submitValues()
             }
             .store(in: &cancellables)
@@ -372,6 +373,10 @@ class ChatView: UIView {
 
     func use(conversation: Conversation.ID, completion: (() -> Void)? = nil) {
         if conversationIdentifier == conversation {
+            if ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
+                editor.restoreEditorStatusIfPossible()
+                editor.submitValues()
+            }
             completion?()
             return
         }
@@ -438,7 +443,13 @@ class ChatView: UIView {
 
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         removeUnusedListViews()
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            if let self,
+               conversationIdentifier == conversation,
+               ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation)
+            {
+                editor.submitValues()
+            }
             completion?()
         }
     }

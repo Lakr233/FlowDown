@@ -58529,6 +58529,3456 @@
           }
         }
       }
+    },
+    "Additional Images" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Additional Images"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zusätzliche Bilder"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imágenes adicionales"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Images supplémentaires"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "追加の画像"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추가 이미지"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更多图片"
+          }
+        }
+      }
+    },
+    "Allow Web Reader" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow Web Reader"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Web-Reader erlauben"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Permitir Lector web"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Autoriser le Lecteur web"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Webリーダーを許可"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "웹 리더 허용"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允许网页阅读"
+          }
+        }
+      }
+    },
+    "Allow the model to fetch and read web pages from links when supported. May increase response time." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow the model to fetch and read web pages from links when supported. May increase response time."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erlaubt dem Modell, Webseiten über Links abzurufen und zu lesen, sofern unterstützt. Kann die Antwortzeit verlängern."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Permite que el modelo obtenga y lea páginas web desde enlaces cuando sea compatible. Puede aumentar el tiempo de respuesta."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Autorise le modèle à récupérer et lire des pages web depuis des liens lorsque pris en charge. Peut augmenter le temps de réponse."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "対応している場合、モデルがリンク先のWebページを取得して読み取ることを許可します。応答時間が長くなる場合があります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지원되는 경우 모델이 링크의 웹 페이지를 가져와 읽을 수 있도록 허용합니다. 응답 시간이 길어질 수 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在模型支持时允许读取链接中的网页内容，可能会增加响应时间。"
+          }
+        }
+      }
+    },
+    "At least one field name is required." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "At least one field name is required."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mindestens ein Feldname ist erforderlich."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se requiere al menos un nombre de campo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Au moins un nom de champ est requis."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フィールド名を少なくとも1つ指定してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최소 하나의 필드 이름이 필요합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请至少提供一个字段名称。"
+          }
+        }
+      }
+    },
+    "Attachment" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attachment"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anhang"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivo adjunto"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pièce jointe"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添付ファイル"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "첨부 파일"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "附件"
+          }
+        }
+      }
+    },
+    "Browse and select a saved chat template in FlowDown." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Browse and select a saved chat template in FlowDown."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespeicherte Chat-Vorlagen in FlowDown durchsuchen und auswählen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Explora y selecciona una plantilla de chat guardada en FlowDown."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parcourir et sélectionner un modèle de discussion enregistré dans FlowDown."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDownに保存されているチャットテンプレートを参照して選択します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown에 저장된 채팅 템플릿을 탐색하고 선택합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在浮望中浏览并选择已保存的对话模板。"
+          }
+        }
+      }
+    },
+    "Candidates" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Candidates"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kandidaten"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Candidatos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Candidats"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "候補"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "후보"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "候选项"
+          }
+        }
+      }
+    },
+    "Choose from the models available in FlowDown. Shortcuts time out after about 30 seconds, so pick a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose from the models available in FlowDown. Shortcuts time out after about 30 seconds, so pick a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wähle eines der in FlowDown verfügbaren Modelle. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige entre los modelos disponibles en FlowDown. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choisissez parmi les modèles disponibles dans FlowDown. Les raccourcis expirent après environ 30 secondes, privilégiez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDownで利用可能なモデルから選択します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown에서 사용할 수 있는 모델을 선택하세요. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하는 것이 좋습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从浮望可用模型中选择。快捷指令会在约30秒后超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Classify text or an image into one of the labels from a list. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classify text or an image into one of the labels from a list. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klassifiziert Text oder ein Bild anhand einer Liste von Bezeichnungen. Wenn das Modell sich nicht entscheiden kann, wird der erste Kandidat zurückgegeben. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell mit Werkzeugaufrufen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clasifica texto o una imagen en una de las etiquetas de una lista. Si el modelo no puede decidir, se devuelve el primer candidato. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido compatible con herramientas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classe un texte ou une image selon l'une des étiquettes d'une liste. Si le modèle ne peut pas décider, le premier candidat est renvoyé. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide prenant en charge les outils."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "テキストまたは画像をリスト内のラベルのいずれかに分類します。モデルが判断できない場合は最初の候補を返します。ショートカットは約30秒でタイムアウトするため、ツール呼び出し対応の高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "텍스트나 이미지를 목록의 레이블 중 하나로 분류합니다. 모델이 결정할 수 없으면 첫 번째 후보를 반환합니다. 단축어는 약 30초 후 시간이 초과되므로 도구 호출을 지원하는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将文本或图片归类到候选列表中的某一项；如果模型无法判断，将返回第一个候选项。快捷指令约30秒超时，建议选择支持工具调用且响应快的模型。"
+          }
+        }
+      }
+    },
+    "Classify with Candidate List" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classify with Candidate List"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit Kandidatenliste klassifizieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clasificar con lista de candidatos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classer avec une liste de candidats"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "候補リストで分類"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "후보 목록으로 분류"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按候选列表分类"
+          }
+        }
+      }
+    },
+    "Classify with the default model using ${candidates}" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classify with the default model using ${candidates}"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit dem Standardmodell anhand von ${candidates} klassifizieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clasificar con el modelo predeterminado usando ${candidates}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classer avec le modèle par défaut à l'aide de ${candidates}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "デフォルトモデルで ${candidates} を使って分類"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기본 모델로 ${candidates}을(를) 사용하여 분류"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用默认模型按 ${candidates} 分类"
+          }
+        }
+      }
+    },
+    "Classify with the selected model using ${candidates}" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classify with the selected model using ${candidates}"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit dem ausgewählten Modell anhand von ${candidates} klassifizieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clasificar con el modelo seleccionado usando ${candidates}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classer avec le modèle sélectionné à l'aide de ${candidates}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択したモデルで ${candidates} を使って分類"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 모델로 ${candidates}을(를) 사용하여 분류"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用所选模型按 ${candidates} 分类"
+          }
+        }
+      }
+    },
+    "Content Mode" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Content Mode"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inhaltsmodus"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modo de contenido"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mode de contenu"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンテンツモード"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "콘텐츠 모드"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内容模式"
+          }
+        }
+      }
+    },
+    "Continue Conversation" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue Conversation"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Konversation fortsetzen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuar conversación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Poursuivre la conversation"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会話を続ける"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화 이어가기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续对话"
+          }
+        }
+      }
+    },
+    "Convert an audio recording into text using a model that supports audio input. Shortcuts time out after about 30 seconds, so choose a fast audio-capable model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Convert an audio recording into text using a model that supports audio input. Shortcuts time out after about 30 seconds, so choose a fast audio-capable model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wandelt eine Audioaufnahme mit einem audiofähigen Modell in Text um. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles audiofähiges Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Convierte una grabación de audio en texto usando un modelo compatible con entrada de audio. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido con audio y sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Convertit un enregistrement audio en texte avec un modèle prenant en charge l'audio. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle audio rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音声入力に対応したモデルを使って音声録音をテキストに変換します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速な音声対応モデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오디오 입력을 지원하는 모델을 사용해 음성 녹음을 텍스트로 변환합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 오디오 지원 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用支持音频输入的模型将录音转为文字。快捷指令约30秒超时，建议选择响应快、不深度思考的音频模型。"
+          }
+        }
+      }
+    },
+    "Create a new conversation with an optional model, template, or title, and optionally switch to it." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Create a new conversation with an optional model, template, or title, and optionally switch to it."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erstellt eine neue Konversation mit optionalem Modell, Vorlage oder Titel und wechselt bei Bedarf dorthin."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Crea una nueva conversación con un modelo, plantilla o título opcionales y cambia a ella si lo deseas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Crée une nouvelle conversation avec un modèle, un modèle de discussion ou un titre facultatif, et bascule dessus en option."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任意のモデル、テンプレート、またはタイトルで新しい会話を作成し、必要に応じて切り替えます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 모델, 템플릿 또는 제목으로 새 대화를 만들고 필요하면 해당 대화로 전환합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "创建新对话，可指定模型、模板或标题，并可选择立即切换到该对话。"
+          }
+        }
+      }
+    },
+    "Enter a keyword to search for, or leave empty to return recent conversations." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a keyword to search for, or leave empty to return recent conversations."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gib ein Suchwort ein oder lasse das Feld leer, um aktuelle Konversationen zurückzugeben."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Introduce una palabra clave para buscar o déjalo vacío para devolver las conversaciones recientes."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saisissez un mot-clé à rechercher ou laissez vide pour renvoyer les conversations récentes."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "検索するキーワードを入力するか、空のままにして最近の会話を取得します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "검색할 키워드를 입력하거나 비워 두어 최근 대화를 가져오세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入要搜索的关键词，留空则返回最近的对话。"
+          }
+        }
+      }
+    },
+    "Extract ${fields} with the default model" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract ${fields} with the default model"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${fields} mit dem Standardmodell extrahieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extraer ${fields} con el modelo predeterminado"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extraire ${fields} avec le modèle par défaut"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "デフォルトモデルで ${fields} を抽出"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기본 모델로 ${fields} 추출"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用默认模型提取 ${fields}"
+          }
+        }
+      }
+    },
+    "Extract ${fields} with the selected model" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract ${fields} with the selected model"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${fields} mit dem ausgewählten Modell extrahieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extraer ${fields} con el modelo seleccionado"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extraire ${fields} avec le modèle sélectionné"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択したモデルで ${fields} を抽出"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 모델로 ${fields} 추출"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用所选模型提取 ${fields}"
+          }
+        }
+      }
+    },
+    "Extract Structured Info" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract Structured Info"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Strukturierte Informationen extrahieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extraer información estructurada"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extraire des informations structurées"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "構造化情報を抽出"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "구조화 정보 추출"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提取结构化信息"
+          }
+        }
+      }
+    },
+    "Extract requested fields from text or an image as JSON using a model that supports tool calling. Shortcuts time out after about 30 seconds, so choose a fast, direct model." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extract requested fields from text or an image as JSON using a model that supports tool calling. Shortcuts time out after about 30 seconds, so choose a fast, direct model."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extrahiert angeforderte Felder aus Text oder einem Bild als JSON mit einem Modell, das Werkzeugaufrufe unterstützt. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles, direktes Modell."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extrae los campos solicitados de un texto o una imagen en formato JSON con un modelo compatible con herramientas. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido y directo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extrait les champs demandés d'un texte ou d'une image au format JSON à l'aide d'un modèle prenant en charge les outils. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide et direct."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ツール呼び出し対応モデルを使い、テキストまたは画像から指定フィールドをJSON形式で抽出します。ショートカットは約30秒でタイムアウトするため、高速で簡潔なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "도구 호출을 지원하는 모델을 사용해 텍스트나 이미지에서 요청한 필드를 JSON으로 추출합니다. 단축어는 약 30초 후 시간이 초과되므로 빠르고 간결한 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用支持工具调用的模型从文本或图片中提取指定字段并返回 JSON。快捷指令约30秒超时，建议选择响应快、直接输出的模型。"
+          }
+        }
+      }
+    },
+    "Failed to export the audio recording." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to export the audio recording."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Audioaufnahme konnte nicht exportiert werden."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo exportar la grabación de audio."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible d'exporter l'enregistrement audio."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音声録音の書き出しに失敗しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오디오 녹음을 내보내지 못했습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出音频文件失败。"
+          }
+        }
+      }
+    },
+    "Failed to transcode the audio recording." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to transcode the audio recording."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Audioaufnahme konnte nicht konvertiert werden."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo transcodificar la grabación de audio."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de transcoder l'enregistrement audio."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音声録音の変換に失敗しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오디오 녹음을 변환하지 못했습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "转码音频文件失败。"
+          }
+        }
+      }
+    },
+    "Fields" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fields"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Felder"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Campos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Champs"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フィールド"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "필드"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "字段"
+          }
+        }
+      }
+    },
+    "Find Conversations" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Find Conversations"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Konversationen finden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buscar conversaciones"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trouver des conversations"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会話を検索"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화 찾기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查找对话"
+          }
+        }
+      }
+    },
+    "Find conversations matching ${keyword}" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Find conversations matching ${keyword}"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Konversationen passend zu ${keyword} finden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buscar conversaciones que coincidan con ${keyword}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trouver des conversations correspondant à ${keyword}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${keyword} に一致する会話を検索"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${keyword}와(과) 일치하는 대화 찾기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查找匹配 ${keyword} 的对话"
+          }
+        }
+      }
+    },
+    "FlowDown is not ready yet. Please open the app and try again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown is not ready yet. Please open the app and try again."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown ist noch nicht bereit. Bitte öffne die App und versuche es erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown aún no está listo. Abre la app e inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown n'est pas encore prêt. Veuillez ouvrir l'app et réessayer."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDownの準備がまだ完了していません。アプリを開いてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown이 아직 준비되지 않았습니다. 앱을 연 다음 다시 시도하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "浮望尚未准备就绪，请先打开应用后再试。"
+          }
+        }
+      }
+    },
+    "Found %d model(s)." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Found %d model(s)."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d Modell(e) gefunden."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se encontraron %d modelo(s)."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d modèle(s) trouvé(s)."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d件のモデルが見つかりました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%d개의 모델을 찾았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找到 %d 个模型。"
+          }
+        }
+      }
+    },
+    "Full Transcript" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Full Transcript"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständiges Transkript"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcripción completa"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription complète"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全文"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "전체 대화 기록"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完整对话记录"
+          }
+        }
+      }
+    },
+    "Get ${mode} from ${conversation}" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Get ${mode} from ${conversation}"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${mode} aus ${conversation} abrufen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtener ${mode} de ${conversation}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtenir ${mode} depuis ${conversation}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${conversation} から ${mode} を取得"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${conversation}에서 ${mode} 가져오기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取 ${conversation} 的 ${mode}"
+          }
+        }
+      }
+    },
+    "Get Conversation Content" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Get Conversation Content"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Konversationsinhalt abrufen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtener contenido de la conversación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtenir le contenu de la conversation"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会話の内容を取得"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화 내용 가져오기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取对话内容"
+          }
+        }
+      }
+    },
+    "Get Default Model" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Get Default Model"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standardmodell abrufen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtener modelo predeterminado"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtenir le modèle par défaut"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "デフォルトモデルを取得"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기본 모델 가져오기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取默认模型"
+          }
+        }
+      }
+    },
+    "Get the default conversation model" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Get the default conversation model"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard-Konversationsmodell abrufen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtener el modelo predeterminado de conversación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Obtenir le modèle de conversation par défaut"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "デフォルトの会話モデルを取得"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기본 대화 모델 가져오기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取默认对话模型"
+          }
+        }
+      }
+    },
+    "How many conversations should be returned?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "How many conversations should be returned?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wie viele Konversationen sollen zurückgegeben werden?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Cuántas conversaciones deben devolverse?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Combien de conversations doivent être renvoyées ?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "何件の会話を返しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "몇 개의 대화를 반환할까요?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要返回多少条对话？"
+          }
+        }
+      }
+    },
+    "Latest Reply" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Latest Reply"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letzte Antwort"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Última respuesta"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dernière réponse"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最新の返信"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최근 답변"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最新回复"
+          }
+        }
+      }
+    },
+    "List ${source} models" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "List ${source} models"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${source}-Modelle auflisten"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Listar modelos de ${source}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lister les modèles ${source}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${source}のモデルを一覧表示"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${source} 모델 목록 보기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "列出 ${source} 模型"
+          }
+        }
+      }
+    },
+    "List Models" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "List Models"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle auflisten"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Listar modelos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lister les modèles"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル一覧を取得"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델 목록 가져오기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "列出模型"
+          }
+        }
+      }
+    },
+    "Mode" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mode"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modus"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mode"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モード"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모드"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模式"
+          }
+        }
+      }
+    },
+    "Model Source" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model Source"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modellquelle"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Origen del modelo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Source du modèle"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデルの提供元"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델 출처"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型来源"
+          }
+        }
+      }
+    },
+    "No models available." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No models available."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Modelle verfügbar."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No hay modelos disponibles."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucun modèle disponible."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "利用可能なモデルがありません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "사용 가능한 모델이 없습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有可用的模型。"
+          }
+        }
+      }
+    },
+    "One or more provided files could not be read as text." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "One or more provided files could not be read as text."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mindestens eine bereitgestellte Datei konnte nicht als Text gelesen werden."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo leer como texto uno o más archivos proporcionados."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un ou plusieurs fichiers fournis n'ont pas pu être lus en tant que texte."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "指定されたファイルの一部またはすべてをテキストとして読み込めませんでした。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "제공된 파일 중 하나 이상을 텍스트로 읽을 수 없습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法将部分或全部提供的文件读取为文本。"
+          }
+        }
+      }
+    },
+    "Optional custom system prompt. Overrides the selected template and the app's default prompt." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional custom system prompt. Overrides the selected template and the app's default prompt."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionaler eigener System-Prompt. Überschreibt die gewählte Vorlage und den Standard-Prompt der App."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt del sistema personalizado opcional. Anula la plantilla seleccionada y el prompt predeterminado de la app."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instruction système personnalisée facultative. Remplace le modèle sélectionné et l'instruction par défaut de l'app."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任意のカスタムシステムプロンプトです。選択したテンプレートおよびアプリのデフォルトプロンプトを上書きします。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택 사항인 사용자 지정 시스템 프롬프트입니다. 선택한 템플릿과 앱 기본 프롬프트를 덮어씁니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选的自定义系统提示词，会覆盖所选模板和应用默认提示词。"
+          }
+        }
+      }
+    },
+    "Optional extra instructions such as formatting rules or units." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional extra instructions such as formatting rules or units."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionale zusätzliche Anweisungen wie Formatierungsregeln oder Einheiten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instrucciones adicionales opcionales, como reglas de formato o unidades."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instructions supplémentaires facultatives, comme des règles de format ou des unités."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "書式ルールや単位などの任意の追加指示。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "형식 규칙이나 단위 같은 선택적 추가 지침입니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选的补充要求，例如格式规范或单位说明。"
+          }
+        }
+      }
+    },
+    "Optional model override. Defaults to the conversation's model or the app default. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional model override. Defaults to the conversation's model or the app default. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionale Modellauswahl. Standardmäßig wird das Modell der Konversation oder der App-Standard verwendet. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelo alternativo opcional. Usa por defecto el modelo de la conversación o el predeterminado de la app. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modèle personnalisé facultatif. Utilise par défaut le modèle de la conversation ou celui de l'app. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任意でモデルを指定できます。未指定の場合は会話のモデルまたはアプリのデフォルトが使われます。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택적으로 모델을 지정합니다. 비워 두면 대화 모델 또는 앱 기본 모델이 사용됩니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选的模型覆盖，默认使用当前对话模型或应用默认模型。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionale Modellauswahl. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell mit Unterstützung für Werkzeugaufrufe."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelo alternativo opcional. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido compatible con herramientas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modèle personnalisé facultatif. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide prenant en charge les outils."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任意でモデルを指定できます。ショートカットは約30秒でタイムアウトするため、ツール呼び出し対応の高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택적으로 모델을 지정합니다. 단축어는 약 30초 후 시간이 초과되므로 도구 호출을 지원하는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选的模型覆盖。快捷指令约30秒超时，建议选择支持工具调用且响应快的模型。"
+          }
+        }
+      }
+    },
+    "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionale Modellauswahl. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelo alternativo opcional. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modèle personnalisé facultatif. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任意でモデルを指定できます。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택적으로 모델을 지정합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选的模型覆盖。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Optional model to assign to the new conversation." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional model to assign to the new conversation."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionales Modell für die neue Konversation."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelo opcional para asignar a la nueva conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modèle facultatif à associer à la nouvelle conversation."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新しい会話に割り当てる任意のモデル。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "새 대화에 지정할 선택적 모델입니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选，为新对话指定模型。"
+          }
+        }
+      }
+    },
+    "Provide the candidate labels to choose from." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Provide the candidate labels to choose from."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gib die möglichen Bezeichnungen zur Auswahl an."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Proporciona las etiquetas candidatas entre las que elegir."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Indiquez les étiquettes candidates parmi lesquelles choisir."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択対象となる候補ラベルを指定してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택할 후보 레이블을 입력하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请提供可供选择的候选标签。"
+          }
+        }
+      }
+    },
+    "Read the latest reply or the full transcript of a selected conversation." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read the latest reply or the full transcript of a selected conversation."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Liest die letzte Antwort oder das vollständige Transkript einer ausgewählten Konversation."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lee la última respuesta o la transcripción completa de una conversación seleccionada."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lit la dernière réponse ou la transcription complète d'une conversation sélectionnée."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択した会話の最新の返信または全文を取得します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 대화의 최근 답변이나 전체 대화 기록을 읽습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "读取指定对话的最新回复或完整对话记录。"
+          }
+        }
+      }
+    },
+    "Return available models in FlowDown, optionally filtered by source." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return available models in FlowDown, optionally filtered by source."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gibt die in FlowDown verfügbaren Modelle zurück, optional nach Quelle gefiltert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Devuelve los modelos disponibles en FlowDown, filtrados opcionalmente por origen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Renvoie les modèles disponibles dans FlowDown, éventuellement filtrés par source."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDownで利用可能なモデルを返します。提供元で絞り込むこともできます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown에서 사용 가능한 모델 목록을 반환하며 필요 시 출처별로 필터링합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回浮望中可用的模型，可按来源筛选。"
+          }
+        }
+      }
+    },
+    "Return the current default conversation model in FlowDown." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return the current default conversation model in FlowDown."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gibt das aktuelle Standard-Konversationsmodell in FlowDown zurück."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Devuelve el modelo de conversación predeterminado actual en FlowDown."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Renvoie le modèle de conversation par défaut actuel dans FlowDown."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDownの現在のデフォルト会話モデルを返します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FlowDown의 현재 기본 대화 모델을 반환합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回浮望当前的默认对话模型。"
+          }
+        }
+      }
+    },
+    "Returned the full conversation transcript." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Returned the full conversation transcript."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständiges Konversationstranskript zurückgegeben."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se devolvió la transcripción completa de la conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription complète de la conversation renvoyée."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "会話の全文を返しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "전체 대화 기록을 반환했습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已返回完整对话记录。"
+          }
+        }
+      }
+    },
+    "Returned the latest reply." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Returned the latest reply."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letzte Antwort zurückgegeben."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se devolvió la última respuesta."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dernière réponse renvoyée."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最新の返信を返しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최근 답변을 반환했습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已返回最新回复。"
+          }
+        }
+      }
+    },
+    "Rewrite text in a more professional tone while preserving meaning. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rewrite text in a more professional tone while preserving meaning. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Formuliert Text professioneller um, ohne die Bedeutung zu verändern. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reescribe el texto con un tono más profesional conservando el significado. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réécrit le texte sur un ton plus professionnel tout en préservant le sens. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "意味を保ったまま、よりプロフェッショナルな表現に書き換えます。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "의미를 유지하면서 텍스트를 더 전문적인 어조로 다시 작성합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在保留原意的前提下将文本改写得更专业。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Rewrite text with a warmer and more approachable tone. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rewrite text with a warmer and more approachable tone. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Formuliert Text freundlicher und zugänglicher um. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reescribe el texto con un tono más cercano y amable. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réécrit le texte sur un ton plus chaleureux et accessible. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "より温かく親しみやすい表現に書き換えます。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "텍스트를 더 따뜻하고 친근한 어조로 다시 작성합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将文本改写得更温和友好、易于亲近。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Search conversations by keyword and return matching conversation items for use in later actions." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search conversations by keyword and return matching conversation items for use in later actions."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Durchsucht Konversationen nach einem Stichwort und gibt passende Konversationsobjekte für weitere Aktionen zurück."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Busca conversaciones por palabra clave y devuelve elementos de conversación coincidentes para usarlos en acciones posteriores."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recherche des conversations par mot-clé et renvoie les éléments de conversation correspondants pour les actions suivantes."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キーワードで会話を検索し、後続のアクションで使える会話項目を返します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "키워드로 대화를 검색해 이후 동작에서 사용할 수 있는 대화 항목을 반환합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按关键词搜索对话，并返回可供后续操作串联使用的对话对象。"
+          }
+        }
+      }
+    },
+    "Send ${message} in ${conversation}" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send ${message} in ${conversation}"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${message} in ${conversation} senden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enviar ${message} en ${conversation}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer ${message} dans ${conversation}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${conversation} で ${message} を送信"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${conversation}에 ${message} 보내기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 ${conversation} 中发送 ${message}"
+          }
+        }
+      }
+    },
+    "Send ${message} in ${conversation} with the selected model" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send ${message} in ${conversation} with the selected model"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "${message} in ${conversation} mit dem ausgewählten Modell senden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enviar ${message} en ${conversation} con el modelo seleccionado"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer ${message} dans ${conversation} avec le modèle sélectionné"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択したモデルを使って ${conversation} で ${message} を送信"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 모델로 ${conversation}에 ${message} 보내기"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用所选模型在 ${conversation} 中发送 ${message}"
+          }
+        }
+      }
+    },
+    "Send a follow-up message in an existing conversation and return the model's reply. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send a follow-up message in an existing conversation and return the model's reply. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sendet eine Folgenachricht in einer bestehenden Konversation und gibt die Antwort des Modells zurück. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía un mensaje de seguimiento en una conversación existente y devuelve la respuesta del modelo. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoie un message de suivi dans une conversation existante et renvoie la réponse du modèle. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "既存の会話に続けてメッセージを送信し、モデルの返信を返します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기존 대화에 후속 메시지를 보내고 모델의 답변을 반환합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "向已有对话发送后续消息并返回模型回复。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Send a message and get the model's response. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send a message and get the model's response. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sendet eine Nachricht und gibt die Antwort des Modells zurück. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía un mensaje y obtén la respuesta del modelo. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoie un message et obtient la réponse du modèle. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メッセージを送信してモデルの応答を取得します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지를 보내고 모델의 응답을 받습니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发送消息并获取模型回复。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Send a message with images and get the model's response. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send a message with images and get the model's response. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sendet eine Nachricht mit Bildern und gibt die Antwort des Modells zurück. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía un mensaje con imágenes y obtén la respuesta del modelo. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoie un message avec des images et obtient la réponse du modèle. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "画像付きでメッセージを送信してモデルの応答を取得します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이미지와 함께 메시지를 보내고 모델의 응답을 받습니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发送附带图片的消息并获取模型回复。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Source" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Source"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quelle"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Origen"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Source"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提供元"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "출처"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "来源"
+          }
+        }
+      }
+    },
+    "Summarize content into a list of key points. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Summarize content into a list of key points. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fasst Inhalte in einer Liste wichtiger Punkte zusammen. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume el contenido en una lista de puntos clave. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Résume le contenu en une liste de points clés. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内容を要点のリストに要約します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내용을 핵심 요점 목록으로 요약합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将内容总结为要点列表。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Summarize content into a short paragraph. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Summarize content into a short paragraph. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fasst Inhalte in einem kurzen Absatz zusammen. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume el contenido en un párrafo breve. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Résume le contenu en un court paragraphe. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内容を短い段落に要約します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내용을 짧은 단락으로 요약합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将内容总结为简短段落。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "System Prompt" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System Prompt"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System-Prompt"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt del sistema"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instruction système"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "システムプロンプト"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "시스템 프롬프트"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统提示词"
+          }
+        }
+      }
+    },
+    "Text Files" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text Files"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Textdateien"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos de texto"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fichiers texte"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "テキストファイル"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "텍스트 파일"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文本文件"
+          }
+        }
+      }
+    },
+    "This conversation does not have any assistant replies yet." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This conversation does not have any assistant replies yet."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Konversation enthält noch keine Antworten des Assistenten."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta conversación aún no tiene respuestas del asistente."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette conversation ne contient pas encore de réponse de l'assistant."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この会話にはまだアシスタントからの返信がありません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대화에는 아직 어시스턴트의 답변이 없습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该对话尚无助手回复。"
+          }
+        }
+      }
+    },
+    "Translate text into a target language using a selected model. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translate text into a target language using a selected model. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Übersetzt Text mit dem ausgewählten Modell in eine Zielsprache. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traduce texto al idioma de destino usando el modelo seleccionado. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traduit un texte dans la langue cible à l'aide du modèle sélectionné. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択したモデルを使ってテキストを指定言語に翻訳します。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 모델로 텍스트를 대상 언어로 번역합니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用所选模型将文本翻译为目标语言。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Trim text to be more concise without losing the key message. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trim text to be more concise without losing the key message. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kürzt Text prägnanter, ohne die Kernaussage zu verlieren. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell ohne langes Denken."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acorta el texto para que sea más conciso sin perder el mensaje clave. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido sin razonamiento extenso."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Raccourcit le texte pour le rendre plus concis sans perdre l'essentiel. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide sans raisonnement prolongé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要点を失わずにテキストをより簡潔に整えます。ショートカットは約30秒でタイムアウトするため、過度な推論を行わない高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "핵심 내용을 잃지 않으면서 텍스트를 더 간결하게 줄입니다. 단축어는 약 30초 후 시간이 초과되므로 깊은 추론이 없는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在不丢失核心信息的前提下精简文本。快捷指令约30秒超时，建议选择响应快、不深度思考的模型。"
+          }
+        }
+      }
+    },
+    "Unable to find the selected chat template." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to find the selected chat template."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die ausgewählte Chat-Vorlage konnte nicht gefunden werden."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo encontrar la plantilla de chat seleccionada."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de trouver le modèle de discussion sélectionné."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択されたチャットテンプレートが見つかりません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택한 채팅 템플릿을 찾을 수 없습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到所选的对话模板。"
+          }
+        }
+      }
+    },
+    "Use the model to classify an image into one of the provided candidates. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast vision model that supports tool calling." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use the model to classify an image into one of the provided candidates. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast vision model that supports tool calling."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klassifiziert ein Bild anhand der angegebenen Kandidaten. Wenn das Modell sich nicht entscheiden kann, wird der erste Kandidat zurückgegeben. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Vision-Modell mit Werkzeugaufrufen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa el modelo para clasificar una imagen en uno de los candidatos proporcionados. Si el modelo no puede decidir, se devuelve el primer candidato. Los atajos expiran tras unos 30 segundos, así que elige un modelo de visión rápido compatible con herramientas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilise le modèle pour classer une image parmi les candidats fournis. Si le modèle ne peut pas décider, le premier candidat est renvoyé. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle de vision rapide prenant en charge les outils."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデルを使って画像を指定候補のいずれかに分類します。モデルが判断できない場合は最初の候補を返します。ショートカットは約30秒でタイムアウトするため、ツール呼び出し対応の高速な画像対応モデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델을 사용해 이미지를 제공된 후보 중 하나로 분류합니다. 모델이 결정할 수 없으면 첫 번째 후보를 반환합니다. 단축어는 약 30초 후 시간이 초과되므로 도구 호출을 지원하는 빠른 비전 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用模型将图片归类到给定候选项之一；如果模型无法判断，将返回第一个候选项。快捷指令约30秒超时，建议选择支持视觉和工具调用且响应快的模型。"
+          }
+        }
+      }
+    },
+    "Use the model to classify content into one of the provided candidates. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use the model to classify content into one of the provided candidates. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klassifiziert Inhalte anhand der angegebenen Kandidaten. Wenn das Modell sich nicht entscheiden kann, wird der erste Kandidat zurückgegeben. Kurzbefehle laufen nach etwa 30 Sekunden ab, wähle daher ein schnelles Modell mit Werkzeugaufrufen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa el modelo para clasificar contenido en uno de los candidatos proporcionados. Si el modelo no puede decidir, se devuelve el primer candidato. Los atajos expiran tras unos 30 segundos, así que elige un modelo rápido compatible con herramientas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilise le modèle pour classer le contenu parmi les candidats fournis. Si le modèle ne peut pas décider, le premier candidat est renvoyé. Les raccourcis expirent après environ 30 secondes, choisissez donc un modèle rapide prenant en charge les outils."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデルを使って内容を指定候補のいずれかに分類します。モデルが判断できない場合は最初の候補を返します。ショートカットは約30秒でタイムアウトするため、ツール呼び出し対応の高速なモデルを選んでください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델을 사용해 콘텐츠를 제공된 후보 중 하나로 분류합니다. 모델이 결정할 수 없으면 첫 번째 후보를 반환합니다. 단축어는 약 30초 후 시간이 초과되므로 도구 호출을 지원하는 빠른 모델을 선택하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用模型将内容归类到给定候选项之一；如果模型无法判断，将返回第一个候选项。快捷指令约30秒超时，建议选择支持工具调用且响应快的模型。"
+          }
+        }
+      }
+    },
+    "What content should information be extracted from?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "What content should information be extracted from?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus welchem Inhalt sollen Informationen extrahiert werden?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿De qué contenido se debe extraer la información?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De quel contenu faut-il extraire les informations ?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "どの内容から情報を抽出しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어떤 내용에서 정보를 추출할까요?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要从哪段内容中提取信息？"
+          }
+        }
+      }
+    },
+    "What message do you want to send?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "What message do you want to send?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Welche Nachricht möchtest du senden?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué mensaje quieres enviar?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quel message souhaitez-vous envoyer ?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "どのメッセージを送信しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어떤 메시지를 보낼까요?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你想发送什么消息？"
+          }
+        }
+      }
+    },
+    "Which fields should be extracted?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Which fields should be extracted?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Welche Felder sollen extrahiert werden?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué campos se deben extraer?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quels champs doivent être extraits ?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "どのフィールドを抽出しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어떤 필드를 추출할까요?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要提取哪些字段？"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

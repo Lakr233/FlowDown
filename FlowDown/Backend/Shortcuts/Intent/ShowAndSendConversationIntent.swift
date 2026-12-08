@@ -33,22 +33,20 @@ struct ShowAndSendConversationIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+
         let identifier = conversation.id
 
-        await MainActor.run {
+        try await MainActor.run {
             guard sdb.conversationWith(identifier: identifier) != nil else {
                 Logger.app.errorFile("conversation not found: \(identifier)")
-                return
+                throw ShortcutUtilitiesError.conversationNotFound
             }
 
+            // Record the pending send deterministically so `ChatView` submits once
+            // the conversation is mounted and ready (or immediately if already visible).
+            ShortcutPendingSendCoordinator.shared.markPendingSend(for: identifier)
             ChatSelection.shared.select(identifier, options: [.collapseSidebar, .focusEditor])
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                NotificationCenter.default.post(
-                    name: NSNotification.Name("TriggerSendMessage"),
-                    object: identifier,
-                )
-            }
         }
 
         let message = String(

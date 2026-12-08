@@ -10,12 +10,16 @@ struct TranscribeAudioIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Convert an audio recording into text using a model that supports audio input."),
+            LocalizedStringResource("Convert an audio recording into text using a model that supports audio input. Shortcuts time out after about 30 seconds, so choose a fast audio-capable model without heavy reasoning."),
             categoryName: LocalizedStringResource("Transcription"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(
@@ -56,19 +60,17 @@ struct TranscribeAudioIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let trimmedHint = languageHint?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
 
-        var instructions: [String.LocalizationValue] = [
-            "You are a transcription assistant. Accurately transcribe the provided audio recording into written text with clear punctuation.",
-            "Return only the transcription without additional commentary.",
+        var systemLines: [String] = [
+            "You are a fast, accurate transcription assistant. Transcribe the provided audio recording into written text with clear punctuation.",
+            "Return only the transcription directly without extra commentary or overthinking.",
         ]
-        if let trimmedHint { instructions.append("The recording is primarily in \(trimmedHint).") }
-
-        let message = instructions
-            .map { String(localized: $0) }
-            .joined(separator: " ")
+        if let trimmedHint {
+            systemLines.append("The recording is primarily in \(trimmedHint).")
+        }
 
         let response = try await InferenceIntentHandler.execute(
             model: model,
-            message: message,
+            message: "Transcribe the attached audio recording.",
             image: nil,
             audio: audio,
             options: .init(
@@ -76,6 +78,7 @@ struct TranscribeAudioIntent: AppIntent {
                 allowsAudio: true,
                 saveToConversation: saveToConversation,
                 titleSource: .custom(Self.conversationTitleHint(from: audio)),
+                systemPromptMode: .isolated(systemLines.joined(separator: " ")),
             ),
         )
 

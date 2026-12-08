@@ -163,12 +163,10 @@ final class ConversationSessionManager {
     @MainActor
     func refreshLiveActivity() {
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            if #available(iOS 16.2, *) {
-                LiveActivityService.shared.update(
-                    conversationCount: executingSessionsPublisher.value.count,
-                    streamingSessionTextCount: streamingSessionTextCount,
-                )
-            }
+            LiveActivityService.shared.update(
+                conversationCount: executingSessionsPublisher.value.count,
+                streamingSessionTextCount: streamingSessionTextCount,
+            )
         #endif
     }
 }

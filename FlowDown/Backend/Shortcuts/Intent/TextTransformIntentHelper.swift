@@ -9,32 +9,27 @@ import AppIntents
 import Foundation
 
 /// Shared body of every "run this directive over the user's text" shortcut.
-/// The rewrite and summarize intents only differ in the directive and in how
-/// the source block is labelled.
+/// Places the task directive in an isolated system message so user chat
+/// prompts never leak into utility output and responses stay direct inside
+/// Shortcuts' ~30-second timeout.
 enum TextTransformIntentHelper {
     static func perform(
         model: ShortcutsEntities.ModelEntity?,
         text: String,
         directive: String,
-        sourceLabel: String,
     ) async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ShortcutError.emptyMessage }
 
-        let message = [
-            directive,
-            "",
-            "---",
-            sourceLabel,
-            trimmed,
-        ].joined(separator: "\n")
-
         let response = try await InferenceIntentHandler.execute(
             model: model,
-            message: message,
+            message: trimmed,
             image: nil,
             audio: nil,
-            options: .init(allowsImages: false),
+            options: .init(
+                allowsImages: false,
+                systemPromptMode: .isolated(directive),
+            ),
         )
         return .result(value: response, dialog: IntentDialog(.init(stringLiteral: response)))
     }
