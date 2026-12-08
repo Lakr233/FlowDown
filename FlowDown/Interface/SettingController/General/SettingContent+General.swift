@@ -41,6 +41,9 @@ extension SettingController.SettingContent {
             stackView.addArrangedSubviewWithMargin(UIUserInterfaceStyle.configurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
 
+            stackView.addArrangedSubviewWithMargin(MessageContentWidth.configurableObject.createView())
+            stackView.addArrangedSubview(SeparatorView())
+
             stackView.addArrangedSubviewWithMargin(MarkdownTheme.configurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
 

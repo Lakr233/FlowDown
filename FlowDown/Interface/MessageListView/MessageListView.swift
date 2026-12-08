@@ -100,10 +100,21 @@ final class MessageListView: UIView {
     /// Between one row's content and the next.
     static let rowSpacing: CGFloat = 16
 
-    /// A row's insets at `width`: the padding, or more to centre the content
-    /// in the readable width, and the spacing below it.
+    /// A row's insets at `width` for the content width the reader chose.
     static func listRowInsets(for width: CGFloat) -> UIEdgeInsets {
-        let side = max(rowHorizontalPadding, ((width - rowReadableWidth) / 2).rounded(.down))
+        listRowInsets(for: width, contentWidth: MessageContentWidth.current)
+    }
+
+    /// A row's insets at `width`: the padding, or more to centre the content
+    /// in the readable width when the content keeps to it
+    /// (`MessageContentWidth`), and the spacing below it.
+    static func listRowInsets(for width: CGFloat, contentWidth: MessageContentWidth) -> UIEdgeInsets {
+        let side = switch contentWidth {
+        case .readingWidth:
+            max(rowHorizontalPadding, ((width - rowReadableWidth) / 2).rounded(.down))
+        case .fillWindow:
+            rowHorizontalPadding
+        }
         return .init(top: 0, left: side, bottom: rowSpacing, right: side)
     }
 
@@ -204,6 +215,16 @@ final class MessageListView: UIView {
                 theme = ChatMarkdownView.chatTheme(from: .default)
                 listView.reloadData()
                 updateList()
+            }
+            .store(in: &viewCancellables)
+
+        // Every row's content runs at a new width, as at a window resize:
+        // rebuilt and measured again in place.
+        MessageContentWidth.didChange
+            .sink { [weak self] _ in
+                guard let self else { return }
+                listView.reloadData()
+                setNeedsLayout()
             }
             .store(in: &viewCancellables)
     }
