@@ -59,11 +59,30 @@ class ConversationManager: NSObject {
     }
 
     @objc private func saveObjects() {
+        let snapshot = temporaryEditorObjects
         Task.detached { [weak self] in
             guard let self else { return }
-            _temporaryEditorObjects = temporaryEditorObjects
-            Logger.app.infoFile("\(temporaryEditorObjects.count) temporary editor objects saved.")
+            _temporaryEditorObjects = snapshot
+            Logger.app.infoFile("\(snapshot.count) temporary editor objects saved.")
         }
+    }
+
+    /// Cancels the debounced draft save and flushes the current editor drafts to disk
+    /// before returning. Used by background Shortcuts so drafts are not lost if the
+    /// extension or background process is suspended right after `perform()` returns.
+    @MainActor
+    func saveRichEditorObjectsNow() async {
+        NSObject.cancelPreviousPerformRequests(
+            withTarget: self,
+            selector: #selector(saveObjects),
+            object: nil,
+        )
+        let snapshot = temporaryEditorObjects
+        await Task.detached { [weak self] in
+            guard let self else { return }
+            _temporaryEditorObjects = snapshot
+            Logger.app.infoFile("\(snapshot.count) temporary editor objects flushed immediately.")
+        }.value
     }
 }
 

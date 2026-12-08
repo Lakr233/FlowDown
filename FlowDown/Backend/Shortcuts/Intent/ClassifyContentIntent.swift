@@ -9,12 +9,16 @@ struct ClassifyContentIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Use the model to classify content into one of the provided candidates. If the model cannot decide, the first candidate is returned."),
+            LocalizedStringResource("Use the model to classify content into one of the provided candidates. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling."),
             categoryName: LocalizedStringResource("Classification"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Content", requestValueDialog: "What content should be classified?")
@@ -70,10 +74,14 @@ struct ClassifyContentIntent: AppIntent {
 
         let response = try await InferenceIntentHandler.execute(
             model: model,
-            message: request.message,
+            message: request.userMessage,
             image: nil,
             audio: nil,
-            options: .init(allowsImages: false, forcedTool: request.tool),
+            options: .init(
+                allowsImages: false,
+                forcedTool: request.tool,
+                systemPromptMode: .isolated(request.systemPrompt),
+            ),
         )
 
         let resolved = request.resolveCandidate(from: response)
@@ -90,12 +98,16 @@ struct ClassifyContentWithImageIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Use the model to classify content with the help of an accompanying image. If the model cannot decide, the first candidate is returned."),
+            LocalizedStringResource("Use the model to classify an image into one of the provided candidates. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast vision model that supports tool calling."),
             categoryName: LocalizedStringResource("Classification"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(
@@ -152,10 +164,94 @@ struct ClassifyContentWithImageIntent: AppIntent {
 
         let response = try await InferenceIntentHandler.execute(
             model: model,
-            message: request.message,
+            message: request.userMessage,
             image: image,
             audio: nil,
-            options: .init(allowsImages: true, forcedTool: request.tool),
+            options: .init(
+                allowsImages: true,
+                forcedTool: request.tool,
+                systemPromptMode: .isolated(request.systemPrompt),
+            ),
+        )
+
+        let resolved = request.resolveCandidate(from: response)
+        let dialog = IntentDialog(.init(stringLiteral: resolved))
+        return .result(value: resolved, dialog: dialog)
+    }
+}
+
+struct ClassifyWithListIntent: AppIntent {
+    static var title: LocalizedStringResource {
+        "Classify with Candidate List"
+    }
+
+    static var description: IntentDescription {
+        IntentDescription(
+            LocalizedStringResource("Classify text or an image into one of the labels from a list. If the model cannot decide, the first candidate is returned. Shortcuts time out after about 30 seconds, so choose a fast model that supports tool calling."),
+            categoryName: LocalizedStringResource("Classification"),
+        )
+    }
+
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
+    var model: ShortcutsEntities.ModelEntity?
+
+    @Parameter(title: "Content", default: nil, requestValueDialog: "What content should be classified?")
+    var content: String?
+
+    @Parameter(title: "Image", default: nil)
+    var image: IntentFile?
+
+    @Parameter(title: "Candidates", requestValueDialog: "Provide the candidate labels to choose from.")
+    var candidates: [String]
+
+    static var parameterSummary: some ParameterSummary {
+        When(\.$model, .hasAnyValue) {
+            Summary("Classify with the selected model using \(\.$candidates)") {
+                \.$model
+                \.$content
+                \.$image
+                \.$candidates
+            }
+        } otherwise: {
+            Summary("Classify with the default model using \(\.$candidates)") {
+                \.$model
+                \.$content
+                \.$image
+                \.$candidates
+            }
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let trimmedContent = content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedContent.isEmpty || image != nil else {
+            throw ShortcutError.emptyMessage
+        }
+
+        let resolvedCandidates = try CandidateInputResolver.resolveCandidates(
+            manualCandidates: candidates,
+        )
+
+        let request = try ClassificationPromptBuilder.make(
+            content: trimmedContent.isEmpty ? nil : trimmedContent,
+            candidates: resolvedCandidates,
+            includeImageInstruction: image != nil,
+        )
+
+        let response = try await InferenceIntentHandler.execute(
+            model: model,
+            message: request.userMessage,
+            image: image,
+            audio: nil,
+            options: .init(
+                allowsImages: image != nil,
+                forcedTool: request.tool,
+                systemPromptMode: .isolated(request.systemPrompt),
+            ),
         )
 
         let resolved = request.resolveCandidate(from: response)
@@ -194,7 +290,8 @@ private enum ClassificationToolCall {
 
 private enum ClassificationPromptBuilder {
     struct Request {
-        let message: String
+        let systemPrompt: String
+        let userMessage: String
         let tool: ChatRequestBody.Tool
         let sanitizedCandidates: [String]
         let primaryCandidate: String
@@ -225,32 +322,26 @@ private enum ClassificationPromptBuilder {
             throw ShortcutError.invalidCandidates
         }
 
-        var instructionSegments = [
-            "You are a classification assistant. Choose the best candidate for the provided content and report it by calling \(ClassificationToolCall.name).",
+        var systemSegments = [
+            "You are a fast, direct classification assistant. Choose the single best matching candidate label and report it immediately by calling \(ClassificationToolCall.name) without extra explanation or overthinking.",
         ]
 
         if includeImageInstruction {
-            instructionSegments.append(
+            systemSegments.append(
                 "An image is provided with this request. Consider the visual details when selecting the candidate.",
             )
         }
 
-        instructionSegments.append("Candidates:")
-        instructionSegments.append(candidates.map { "- \($0)" }.joined(separator: "\n"))
+        systemSegments.append("Candidates:\n" + candidates.map { "- \($0)" }.joined(separator: "\n"))
+        systemSegments.append("If you are unsure, choose \(primaryCandidate).")
 
-        if !trimmedContent.isEmpty {
-            instructionSegments.append("Content:")
-            instructionSegments.append(trimmedContent)
-        }
-
-        instructionSegments.append(
-            "If you are unsure, choose \(primaryCandidate).",
-        )
-
-        let message = instructionSegments.joined(separator: "\n\n")
+        let userMessage = trimmedContent.isEmpty
+            ? "Classify the provided image."
+            : trimmedContent
 
         return Request(
-            message: message,
+            systemPrompt: systemSegments.joined(separator: "\n\n"),
+            userMessage: userMessage,
             tool: ClassificationToolCall.definition(candidates: candidates),
             sanitizedCandidates: candidates,
             primaryCandidate: primaryCandidate,

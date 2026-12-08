@@ -15,12 +15,16 @@ struct ShortcutsScopeTests {
     }
 
     @Test
+    @MainActor
     func `latest conversation transcript includes title user assistant and reasoning`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
 
         let unique = UUID().uuidString
         let conversation = sdb.conversationMake { conversation in
             conversation.update(\.title, to: "Unit \(unique)")
+        }
+        defer {
+            ConversationManager.shared.deleteConversation(identifier: conversation.id)
         }
         let userMessage = sdb.makeMessage(with: conversation.id) { message in
             message.update(\.role, to: .user)
@@ -55,12 +59,19 @@ struct ShortcutsScopeTests {
             .audioNotSupportedByModel,
             .invalidAudio,
             .invalidCandidates,
+            .toolCallNotSupportedByModel,
+            .appNotReady,
+            .templateUnavailable,
+            .invalidFields,
+            .invalidAttachment,
+            .inferenceFailed("Custom failure"),
         ]
         let utilityErrors: [ShortcutUtilitiesError] = [
             .unableToCreateURL,
             .invalidMessageEncoding,
             .conversationNotFound,
             .conversationHasNoMessages,
+            .conversationHasNoReplies,
         ]
 
         for error in shortcutErrors {

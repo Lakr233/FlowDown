@@ -20,6 +20,11 @@ enum ShortcutError: LocalizedError {
     case invalidAudio
     case invalidCandidates
     case toolCallNotSupportedByModel
+    case appNotReady
+    case templateUnavailable
+    case invalidFields
+    case invalidAttachment
+    case inferenceFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +50,16 @@ enum ShortcutError: LocalizedError {
             String(localized: "At least one candidate is required.")
         case .toolCallNotSupportedByModel:
             String(localized: "This model does not support tool call or no model is selected.")
+        case .appNotReady:
+            String(localized: "FlowDown is not ready yet. Please open the app and try again.")
+        case .templateUnavailable:
+            String(localized: "Unable to find the selected chat template.")
+        case .invalidFields:
+            String(localized: "At least one field name is required.")
+        case .invalidAttachment:
+            String(localized: "One or more provided files could not be read as text.")
+        case let .inferenceFailed(message):
+            message
         }
     }
 }

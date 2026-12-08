@@ -72,18 +72,14 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidBecomeActive(_: UIScene) {
         guard !RecoveryMode.isActivated else { return }
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            if #available(iOS 16.2, *) {
-                LiveActivityService.shared.appDidEnterForeground()
-            }
+            LiveActivityService.shared.appDidEnterForeground()
         #endif
     }
 
     func sceneWillResignActive(_: UIScene) {
         guard !RecoveryMode.isActivated else { return }
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            if #available(iOS 16.2, *) {
-                LiveActivityService.shared.appWillEnterBackground()
-            }
+            LiveActivityService.shared.appWillEnterBackground()
         #endif
     }
 

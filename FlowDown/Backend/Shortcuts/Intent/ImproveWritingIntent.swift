@@ -8,12 +8,16 @@ struct ImproveWritingMoreProfessionalIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Rewrite text in a more professional tone while preserving meaning."),
+            LocalizedStringResource("Rewrite text in a more professional tone while preserving meaning. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."),
             categoryName: LocalizedStringResource("Writing Assistance"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Content", requestValueDialog: "What text should be rewritten?")
@@ -37,10 +41,7 @@ struct ImproveWritingMoreProfessionalIntent: AppIntent {
         try await TextTransformIntentHelper.perform(
             model: model,
             text: text,
-            directive: String(
-                localized: "Rewrite the following content so it reads professional, confident, and concise while preserving the original meaning. Reply with the revised text only.",
-            ),
-            sourceLabel: String(localized: "Original Text:"),
+            directive: "Rewrite the user's text so it reads professional, confident, and concise while preserving the original meaning and language. Reply directly with the revised text only and no extra commentary.",
         )
     }
 }
@@ -52,12 +53,16 @@ struct ImproveWritingMoreFriendlyIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Rewrite text with a warmer and more approachable tone."),
+            LocalizedStringResource("Rewrite text with a warmer and more approachable tone. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."),
             categoryName: LocalizedStringResource("Writing Assistance"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Content", requestValueDialog: "What text should be rewritten?")
@@ -81,10 +86,7 @@ struct ImproveWritingMoreFriendlyIntent: AppIntent {
         try await TextTransformIntentHelper.perform(
             model: model,
             text: text,
-            directive: String(
-                localized: "Rewrite the following content to sound warm, friendly, and easy to understand while keeping the same intent. Reply with the revised text only.",
-            ),
-            sourceLabel: String(localized: "Original Text:"),
+            directive: "Rewrite the user's text to sound warm, friendly, and easy to understand while preserving the original meaning and language. Reply directly with the revised text only and no extra commentary.",
         )
     }
 }
@@ -96,12 +98,16 @@ struct ImproveWritingMoreConciseIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Trim text to be more concise without losing the key message."),
+            LocalizedStringResource("Trim text to be more concise without losing the key message. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."),
             categoryName: LocalizedStringResource("Writing Assistance"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Content", requestValueDialog: "What text should be rewritten?")
@@ -125,10 +131,7 @@ struct ImproveWritingMoreConciseIntent: AppIntent {
         try await TextTransformIntentHelper.perform(
             model: model,
             text: text,
-            directive: String(
-                localized: "Rewrite the following content to be more concise and direct while keeping essential details. Reply with the revised text only.",
-            ),
-            sourceLabel: String(localized: "Original Text:"),
+            directive: "Rewrite the user's text to be more concise and direct while keeping all essential details and the original language. Reply directly with the revised text only and no extra commentary.",
         )
     }
 }

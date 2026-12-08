@@ -369,6 +369,10 @@ extension ModelManager {
     ///   callers keep partial output. Pass `true` when a truncated result must
     ///   not be accepted; the stream then throws whenever an error was
     ///   collected, even after text.
+    /// - Parameter throttleForUI: Smooths streaming deltas through
+    ///   `BalancedEmitter` for Markdown UI layout. Pass `false` for headless
+    ///   callers such as App Intents / Shortcuts that do not render tokens
+    ///   incrementally and must finish within strict execution budgets (~30s).
     func streamingInfer(
         with modelID: ModelIdentifier,
         maxCompletionTokens: Int? = nil,
@@ -376,6 +380,7 @@ extension ModelManager {
         tools: [ChatRequestBody.Tool]? = nil,
         toolChoice: ChatRequestBody.ToolChoice? = nil,
         failsOnCollectedErrors: Bool = false,
+        throttleForUI: Bool = true,
     ) async throws -> AsyncThrowingStream<ChatResponseChunk, Error> {
         let (client, body) = try makeRequest(
             modelID: modelID,
@@ -386,18 +391,22 @@ extension ModelManager {
         )
         let onDeviceQueue = runsOnDevice(modelID) ? localInferenceQueue : nil
         return AsyncThrowingStream(ChatResponseChunk.self, bufferingPolicy: .unbounded) { cont in
-            let reasoningEmitter = BalancedEmitter(
-                duration: 1.0,
-                frequency: 30,
-            ) { chunk in
-                cont.yield(.reasoning(chunk))
-            }
-            let textEmitter = BalancedEmitter(
-                duration: 0.5,
-                frequency: 20,
-            ) { chunk in
-                cont.yield(.text(chunk))
-            }
+            let reasoningEmitter: BalancedEmitter? = throttleForUI
+                ? BalancedEmitter(
+                    duration: 1.0,
+                    frequency: 30,
+                ) { chunk in
+                    cont.yield(.reasoning(chunk))
+                }
+                : nil
+            let textEmitter: BalancedEmitter? = throttleForUI
+                ? BalancedEmitter(
+                    duration: 0.5,
+                    frequency: 20,
+                ) { chunk in
+                    cont.yield(.text(chunk))
+                }
+                : nil
 
             func produce() async {
                 // Large outputs make each Markdown layout pass slow (~0.1s), so throttle the text emitter
@@ -417,27 +426,39 @@ extension ModelManager {
                             // per step, pacing the whole stream to about 30 characters a second.
                             break
                         case let .reasoning(string):
-                            await textEmitter.wait()
-                            await reasoningEmitter.add(string)
-                        case let .text(string):
-                            await reasoningEmitter.wait()
-                            if emittedTextCount >= 5000 {
-                                await textEmitter.update(duration: 1.0, frequency: 3)
-                            } else if emittedTextCount >= 2000 {
-                                await textEmitter.update(duration: 1.0, frequency: 9)
-                            } else if emittedTextCount >= 1000 {
-                                await textEmitter.update(duration: 0.5, frequency: 15)
+                            if let reasoningEmitter, let textEmitter {
+                                await textEmitter.wait()
+                                await reasoningEmitter.add(string)
+                            } else {
+                                cont.yield(.reasoning(string))
                             }
-                            await textEmitter.add(string)
+                        case let .text(string):
+                            if let reasoningEmitter, let textEmitter {
+                                await reasoningEmitter.wait()
+                                if emittedTextCount >= 5000 {
+                                    await textEmitter.update(duration: 1.0, frequency: 3)
+                                } else if emittedTextCount >= 2000 {
+                                    await textEmitter.update(duration: 1.0, frequency: 9)
+                                } else if emittedTextCount >= 1000 {
+                                    await textEmitter.update(duration: 0.5, frequency: 15)
+                                }
+                                await textEmitter.add(string)
+                            } else {
+                                cont.yield(.text(string))
+                            }
                             emittedTextCount += string.count
                         default:
-                            await reasoningEmitter.wait()
-                            await textEmitter.wait()
+                            if let reasoningEmitter, let textEmitter {
+                                await reasoningEmitter.wait()
+                                await textEmitter.wait()
+                            }
                             cont.yield(chunk)
                         }
                     }
-                    await reasoningEmitter.wait()
-                    await textEmitter.wait()
+                    if let reasoningEmitter, let textEmitter {
+                        await reasoningEmitter.wait()
+                        await textEmitter.wait()
+                    }
                     if emittedTextCount == 0 {
                         Logger.model.debugFile("model \(modelID) generated no text output in streaming inference")
                     }
@@ -485,9 +506,11 @@ extension ModelManager {
             // in wait() so it can observe that cancellation.
             cont.onTermination = { _ in
                 producer.cancel()
-                Task.detached {
-                    await reasoningEmitter.cancel()
-                    await textEmitter.cancel()
+                if let reasoningEmitter, let textEmitter {
+                    Task.detached {
+                        await reasoningEmitter.cancel()
+                        await textEmitter.cancel()
+                    }
                 }
             }
         }

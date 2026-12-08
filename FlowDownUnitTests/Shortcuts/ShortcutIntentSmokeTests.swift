@@ -108,7 +108,7 @@ struct ShortcutIntentSmokeTests {
 
     @Test
     @MainActor
-    func `summarize intent wraps source text in the summarization directive`() async throws {
+    func `summarize intent puts directive in isolated system prompt and source text in user message`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
 
         let recorder = ShortcutIntentRecorder()
@@ -117,22 +117,28 @@ struct ShortcutIntentSmokeTests {
                 recorder: recorder,
                 modelCapabilities: [],
                 responseText: "Short summary",
+                appPrompt: "SHOULD_NOT_LEAK_CHAT_PROMPT",
             ),
         ) {
             let intent = SummarizeTextIntent()
             intent.text = "Long article body"
 
             let result = try await intent.perform()
-            let userText = userText(in: recorder.streamedMessages.first ?? [])
+            let messages = recorder.streamedMessages.first ?? []
+            let system = systemText(in: messages)
+            let user = userText(in: messages)
 
             #expect(result.value == "Short summary")
-            #expect(userText?.contains("Long article body") == true)
+            #expect(user == "Long article body")
+            #expect(system?.contains("Summarize") == true)
+            #expect(system?.contains("SHOULD_NOT_LEAK_CHAT_PROMPT") == false)
+            #expect(recorder.preparePromptCallCount == 0)
         }
     }
 
     @Test
     @MainActor
-    func `translate text intent injects the selected target language into the prompt`() async throws {
+    func `translate text intent injects target language into isolated system prompt`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
 
         let recorder = ShortcutIntentRecorder()
@@ -141,6 +147,7 @@ struct ShortcutIntentSmokeTests {
                 recorder: recorder,
                 modelCapabilities: [],
                 responseText: "Hallo Welt",
+                appPrompt: "SHOULD_NOT_LEAK_CHAT_PROMPT",
             ),
         ) {
             let intent = TranslateTextIntent()
@@ -148,17 +155,21 @@ struct ShortcutIntentSmokeTests {
             intent.targetLanguage = .german
 
             let result = try await intent.perform()
-            let userText = userText(in: recorder.streamedMessages.first ?? [])
+            let messages = recorder.streamedMessages.first ?? []
+            let system = systemText(in: messages)
+            let user = userText(in: messages)
 
             #expect(result.value == "Hallo Welt")
-            #expect(userText?.contains("translate the input text into Deutsch") == true)
-            #expect(userText?.contains("Hello world") == true)
+            #expect(system?.contains("Deutsch") == true)
+            #expect(system?.contains("SHOULD_NOT_LEAK_CHAT_PROMPT") == false)
+            #expect(user == "Hello world")
+            #expect(recorder.preparePromptCallCount == 0)
         }
     }
 
     @Test
     @MainActor
-    func `transcribe audio intent forwards audio content language hint and save option`() async throws {
+    func `transcribe audio intent forwards audio content language hint in isolated system prompt and save option`() async throws {
         guard #available(iOS 18.0, macCatalyst 18.0, *) else {
             return
         }
@@ -170,6 +181,7 @@ struct ShortcutIntentSmokeTests {
                 recorder: recorder,
                 modelCapabilities: [.auditory],
                 responseText: "Transcribed speech",
+                appPrompt: "SHOULD_NOT_LEAK_CHAT_PROMPT",
             ),
         ) {
             let intent = TranscribeAudioIntent()
@@ -188,19 +200,17 @@ struct ShortcutIntentSmokeTests {
 
             let result = try await intent.perform()
             let streamedMessages = recorder.streamedMessages.first ?? []
+            let system = systemText(in: streamedMessages)
             let userParts = userContentParts(in: streamedMessages)
             let persisted = recorder.persisted.first
 
             #expect(result.value == "Transcribed speech")
             #expect(recorder.resolvedModel?.id == "audio-model")
+            #expect(system?.contains("Japanese") == true)
+            #expect(system?.contains("SHOULD_NOT_LEAK_CHAT_PROMPT") == false)
+            #expect(recorder.preparePromptCallCount == 0)
             #expect(userParts?.contains(where: {
                 if case .audioBase64 = $0 { return true }
-                return false
-            }) == true)
-            #expect(userParts?.contains(where: {
-                if case let .text(text) = $0 {
-                    return text.contains("Japanese")
-                }
                 return false
             }) == true)
             #expect(persisted?.modelIdentifier == "audio-model")
@@ -224,6 +234,7 @@ private extension ShortcutIntentSmokeTests {
         var resolvedModel: ShortcutsEntities.ModelEntity?
         var streamedMessages: [[ChatRequestBody.Message]] = []
         var persisted: [PersistInvocation] = []
+        var preparePromptCallCount = 0
     }
 
     @MainActor
@@ -241,6 +252,7 @@ private extension ShortcutIntentSmokeTests {
         recorder: ShortcutIntentRecorder,
         modelCapabilities: Set<ModelCapabilities>,
         responseText: String,
+        appPrompt: String = "",
     ) -> InferenceIntentHandler.Dependencies {
         var dependencies = InferenceIntentHandler.Dependencies.live
         dependencies.resolveModelIdentifier = { model in
@@ -250,7 +262,10 @@ private extension ShortcutIntentSmokeTests {
         dependencies.modelCapabilities = { _ in
             modelCapabilities
         }
-        dependencies.preparePrompt = { "" }
+        dependencies.preparePrompt = {
+            recorder.preparePromptCallCount += 1
+            return appPrompt
+        }
         dependencies.streamingInfer = { _, messages, _, _ in
             recorder.streamedMessages.append(messages)
             return makeResponseStream([.text(responseText)])
@@ -267,6 +282,19 @@ private extension ShortcutIntentSmokeTests {
             )
         }
         return dependencies
+    }
+
+    func systemText(in messages: [ChatRequestBody.Message]) -> String? {
+        let parts = messages.compactMap { message -> String? in
+            guard case let .system(content, _) = message else { return nil }
+            switch content {
+            case let .text(text):
+                return text
+            case let .parts(texts):
+                return texts.joined(separator: "\n")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     func userText(in messages: [ChatRequestBody.Message]) -> String? {

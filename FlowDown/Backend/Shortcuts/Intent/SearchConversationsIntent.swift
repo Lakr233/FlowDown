@@ -35,6 +35,8 @@ struct SearchConversationsIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<[String]> & ProvidesDialog {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+
         let sanitizedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
 
         let results = SearchConversationsIntentHelper.search(
@@ -60,14 +62,46 @@ struct SearchConversationsIntent: AppIntent {
 enum SearchConversationsIntentHelper {
     private static let maximumResultLimit = 50
 
-    private static func normalizeLimit(_ limit: Int) -> Int {
+    static func normalizeLimit(_ limit: Int) -> Int {
         min(max(limit, 1), maximumResultLimit)
+    }
+
+    static func matchingConversations(
+        keyword: String?,
+        maxResults: Int,
+    ) -> [Conversation] {
+        guard AppEnvironment.isBootstrapped else { return [] }
+        let conversations = sdb.conversationList()
+        let limit = normalizeLimit(maxResults)
+        let trimmedKeyword = keyword?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+        var matched: [Conversation] = []
+        for conversation in conversations {
+            if let trimmedKeyword {
+                let titleMatches = conversation.title.localizedCaseInsensitiveContains(trimmedKeyword)
+                if !titleMatches {
+                    let messages = sdb
+                        .listMessages(within: conversation.id)
+                        .filter { [.user, .assistant].contains($0.role) }
+                    guard messages.contains(where: { $0.matches(keyword: trimmedKeyword) }) else {
+                        continue
+                    }
+                }
+            }
+
+            matched.append(conversation)
+            if matched.count >= limit {
+                break
+            }
+        }
+        return matched
     }
 
     static func search(
         keyword: String?,
         maxResults: Int,
     ) -> [String] {
+        guard AppEnvironment.isBootstrapped else { return [] }
         let conversations = sdb.conversationList()
 
         var results: [String] = []
@@ -85,19 +119,23 @@ enum SearchConversationsIntentHelper {
                 .listMessages(within: conversation.id)
                 .filter { [.user, .assistant].contains($0.role) }
 
-            if messages.isEmpty {
-                continue
-            }
-
             let filteredMessages: [Message]
             if let keyword, !keyword.isEmpty {
-                filteredMessages = messages.filter { message in
+                let titleMatches = conversation.title.localizedCaseInsensitiveContains(keyword)
+                let matchingMessages = messages.filter { message in
                     message.matches(keyword: keyword)
                 }
-                if filteredMessages.isEmpty {
+                if !matchingMessages.isEmpty {
+                    filteredMessages = matchingMessages
+                } else if titleMatches {
+                    filteredMessages = messages
+                } else {
                     continue
                 }
             } else {
+                if messages.isEmpty {
+                    continue
+                }
                 filteredMessages = messages
             }
 

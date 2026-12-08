@@ -21,9 +21,14 @@ struct SetConversationModelIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+
         let modelID = model.id
 
-        let displayName = await MainActor.run { () -> String in
+        let displayName = try await MainActor.run { () -> String in
+            guard ShortcutsModelCatalog.isModelAvailable(modelID) else {
+                throw ShortcutError.modelUnavailable
+            }
             ModelManager.ModelIdentifier.defaultModelForConversation = modelID
             return ModelManager.shared.modelName(identifier: modelID)
         }

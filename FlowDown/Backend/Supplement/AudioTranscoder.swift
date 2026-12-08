@@ -501,10 +501,10 @@ extension AudioTranscoderError: LocalizedError {
         switch self {
         case .assetNotSupported:
             String(localized: "This audio asset is not supported.")
-        case let .exportFailed(message):
-            message
-        case let .readerWriterFailed(message):
-            message
+        case .exportFailed:
+            String(localized: "Failed to export the audio recording.")
+        case .readerWriterFailed:
+            String(localized: "Failed to transcode the audio recording.")
         }
     }
 }

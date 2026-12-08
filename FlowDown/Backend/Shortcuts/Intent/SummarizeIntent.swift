@@ -8,12 +8,16 @@ struct SummarizeTextIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Summarize content into a short paragraph."),
+            LocalizedStringResource("Summarize content into a short paragraph. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."),
             categoryName: LocalizedStringResource("Writing Assistance"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Content", requestValueDialog: "What text should be summarized?")
@@ -37,10 +41,7 @@ struct SummarizeTextIntent: AppIntent {
         try await TextTransformIntentHelper.perform(
             model: model,
             text: text,
-            directive: String(
-                localized: "Summarize the following content into a concise paragraph that captures the main ideas. Reply with the summary only.",
-            ),
-            sourceLabel: String(localized: "Source Text:"),
+            directive: "Summarize the user's text into a single concise paragraph that captures the main ideas. Respond directly in the same language as the input, with the summary only and no extra commentary.",
         )
     }
 }
@@ -52,12 +53,16 @@ struct SummarizeTextUsingListIntent: AppIntent {
 
     static var description: IntentDescription {
         IntentDescription(
-            LocalizedStringResource("Summarize content into a list of key points."),
+            LocalizedStringResource("Summarize content into a list of key points. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning."),
             categoryName: LocalizedStringResource("Writing Assistance"),
         )
     }
 
-    @Parameter(title: "Model", default: nil)
+    @Parameter(
+        title: "Model",
+        description: "Optional model override. Shortcuts time out after about 30 seconds, so choose a fast model without heavy reasoning.",
+        default: nil,
+    )
     var model: ShortcutsEntities.ModelEntity?
 
     @Parameter(title: "Content", requestValueDialog: "What text should be summarized?")
@@ -81,10 +86,7 @@ struct SummarizeTextUsingListIntent: AppIntent {
         try await TextTransformIntentHelper.perform(
             model: model,
             text: text,
-            directive: String(
-                localized: "Summarize the following content into a list of short bullet points that highlight the essential facts. Reply with the bullet list only.",
-            ),
-            sourceLabel: String(localized: "Source Text:"),
+            directive: "Summarize the user's text into a concise list of short bullet points highlighting the essential facts. Respond directly in the same language as the input, with the bullet list only and no extra commentary.",
         )
     }
 }
