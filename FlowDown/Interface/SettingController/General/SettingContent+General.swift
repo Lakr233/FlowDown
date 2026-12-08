@@ -72,15 +72,6 @@ extension SettingController.SettingContent {
             stackView.addArrangedSubview(SeparatorView())
             stackView.addArrangedSubviewWithMargin(EditorBehavior.pasteAsFileConfigurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
-            stackView.addArrangedSubviewWithMargin(EditorBehavior.compressImageConfigurableObject.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "Regardless of whether image compression is enabled, the EXIF information of the image will be removed. This will delete information such as the shooting date and location.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
         }
     }
 }

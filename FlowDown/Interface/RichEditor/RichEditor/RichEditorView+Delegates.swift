@@ -69,9 +69,19 @@ private extension RichEditorView {
     func importPasteboardContentAsAttachment() -> Bool {
         let pasteboard = UIPasteboard.general
 
-        if pasteboard.hasImages, let image = pasteboard.image {
-            process(image: image)
-            return true
+        if pasteboard.hasImages {
+            // prefer the encoded bytes so a large picture is not decoded at full size
+            if let type = pasteboard.types.first(where: { UTType($0)?.conforms(to: .image) == true }),
+               let data = pasteboard.data(forPasteboardType: type),
+               data.isImageData
+            {
+                process(imageData: data)
+                return true
+            }
+            if let image = pasteboard.image {
+                process(image: image)
+                return true
+            }
         }
 
         if let fileURL = extractFileURL(from: pasteboard) {

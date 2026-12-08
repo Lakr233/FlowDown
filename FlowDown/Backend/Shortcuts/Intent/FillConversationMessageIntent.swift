@@ -67,9 +67,16 @@ struct FillConversationMessageIntent: AppIntent {
 
         if let images, !images.isEmpty {
             for file in images {
-                let data = file.data
-                guard let image = UIImage(data: data) else { continue }
-                if let attachment = RichEditorView.Object.Attachment(image: image, storage: storage) {
+                var data = file.data
+                if data.isEmpty, let url = file.fileURL {
+                    data = (try? Data(contentsOf: url, options: .mappedIfSafe)) ?? Data()
+                }
+                guard !data.isEmpty else { continue }
+                // processing and the file write run off the main thread
+                if let attachment = await RichEditorView.Object.Attachment.makeImageAttachment(
+                    data: data,
+                    storage: storage,
+                ) {
                     attachmentsToAppend.append(attachment)
                 }
             }

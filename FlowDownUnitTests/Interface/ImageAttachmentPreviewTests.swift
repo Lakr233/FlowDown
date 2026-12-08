@@ -19,17 +19,19 @@ struct ImageAttachmentPreviewTests {
     ])
     func imageAttachment_previewStaysWithinThePixelLimit(
         sample: (size: CGSize, scale: CGFloat, previewPixelSize: CGSize),
-    ) throws {
+    ) async throws {
         let image = makeImage(size: sample.size, scale: sample.scale)
         let storage = TemporaryStorage(id: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: storage.storageDir) }
 
-        let attachment = try #require(RichEditorView.Object.Attachment(image: image, storage: storage))
+        let attachment = try #require(
+            await RichEditorView.Object.Attachment.makeImageAttachment(image: image, storage: storage),
+        )
 
         #expect(pixelSize(of: attachment.previewImage) == sample.previewPixelSize)
         // the picture sent to the model is not the preview
-        let picture = try #require(image.prepareAttachment())
-        #expect(pixelSize(of: attachment.imageRepresentation) == pixelSize(of: picture))
+        let picture = try #require(ImageAttachmentProcessor.process(image: image))
+        #expect(pixelSize(of: attachment.imageRepresentation) == picture.pixelSize)
         #expect(try Data(contentsOf: storage.absoluteURL(attachment.storageSuffix)) == attachment.imageRepresentation)
     }
 }

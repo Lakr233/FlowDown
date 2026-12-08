@@ -7,26 +7,63 @@ import Foundation
 import UIKit
 
 extension RichEditorView.Object.Attachment {
-    init?(image: UIImage, storage: TemporaryStorage) {
-        guard let compressed = image.prepareAttachment() else { return nil }
-        let suffix = storage.random() + ".jpeg"
+    /// Processes the encoded picture off the main thread and stores the result
+    /// next to a preview of it.
+    static func makeImageAttachment(
+        data: Data,
+        storage: TemporaryStorage,
+        name: String = "Image",
+    ) async -> Self? {
+        let processed = await Task.detached(priority: .userInitiated) {
+            ImageAttachmentProcessor.process(data: data)
+        }.value
+        guard let processed else { return nil }
+        return await storeImageAttachment(processed, storage: storage, name: name)
+    }
+
+    /// Processes a picture that is already decoded off the main thread.
+    static func makeImageAttachment(
+        image: UIImage,
+        storage: TemporaryStorage,
+        name: String = "Image",
+    ) async -> Self? {
+        let processed = await Task.detached(priority: .userInitiated) {
+            ImageAttachmentProcessor.process(image: image)
+        }.value
+        guard let processed else { return nil }
+        return await storeImageAttachment(processed, storage: storage, name: name)
+    }
+
+    private static func storeImageAttachment(
+        _ processed: ImageAttachmentProcessor.Result,
+        storage: TemporaryStorage,
+        name: String,
+    ) async -> Self? {
+        let suffix = storage.random() + "." + processed.fileExtension
         let url = storage.absoluteURL(suffix)
-        do {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true,
-            )
-            try? FileManager.default.removeItem(at: url)
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-            try compressed.write(to: url)
-        } catch {
-            return nil
-        }
-        self.init(
+        let preview = await Task.detached(priority: .userInitiated) {
+            ImageAttachmentProcessor.previewData(for: processed.data)
+        }.value
+
+        let written = await Task.detached(priority: .utility) { () -> Bool in
+            do {
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true,
+                )
+                try processed.data.write(to: url, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }.value
+        guard written else { return nil }
+
+        return .init(
             type: .image,
-            name: "Image",
-            previewImage: image.prepareAttachmentPreview() ?? .init(),
-            imageRepresentation: compressed,
+            name: name,
+            previewImage: preview ?? .init(),
+            imageRepresentation: processed.data,
             textRepresentation: "",
             storageSuffix: suffix,
         )
