@@ -2,8 +2,22 @@
 import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
+import Observation
 @preconcurrency import Storage
 import Testing
+
+private protocol MockTranslationContext: Observable {
+    var inputText: AttributedString? { get }
+}
+
+@Observable
+private final class ObservableMockTranslationContext: MockTranslationContext {
+    var inputText: AttributedString?
+
+    init(inputText: AttributedString? = nil) {
+        self.inputText = inputText
+    }
+}
 
 @MainActor
 struct TranslationProviderTests {
@@ -307,6 +321,147 @@ struct TranslationProviderTests {
         )
         #expect(conversion.tools.count == 1)
         #expect(conversion.skipped.isEmpty)
+    }
+
+    @Test
+    func `input sync transitions from initial empty to async non-empty input and normalizes it`() {
+        var syncState = TranslationInputSyncState(initialRawInputText: "")
+        #expect(syncState.activeInputText.isEmpty)
+        #expect(syncState.sync(incomingRawText: "") == nil)
+        #expect(syncState.activeInputText.isEmpty)
+
+        let triggered = syncState.sync(incomingRawText: "  Hello\n\n\nWorld  \n")
+        #expect(triggered == "Hello\nWorld")
+        #expect(syncState.activeInputText == "Hello\nWorld")
+        #expect(syncState.lastTriggeredInputText == "Hello\nWorld")
+    }
+
+    @Test
+    func `input sync preserves non-empty input when late empty update arrives`() {
+        var syncState = TranslationInputSyncState(initialRawInputText: "Hello\n\nWorld")
+        #expect(syncState.activeInputText == "Hello\nWorld")
+        #expect(syncState.sync(incomingRawText: "Hello\n\nWorld") == "Hello\nWorld")
+
+        // Late empty / whitespace-only update from host must not wipe active text or re-trigger translation.
+        #expect(syncState.sync(incomingRawText: "") == nil)
+        #expect(syncState.activeInputText == "Hello\nWorld")
+        #expect(syncState.sync(incomingRawText: "   \n\n  ") == nil)
+        #expect(syncState.activeInputText == "Hello\nWorld")
+    }
+
+    @Test
+    func `input sync ignores duplicate non-empty input normalizing to the same text`() {
+        var syncState = TranslationInputSyncState(initialRawInputText: "")
+        #expect(syncState.sync(incomingRawText: "Hello\n\nWorld") == "Hello\nWorld")
+
+        // Extra surrounding whitespace or blank lines normalize identically and must not restart translation.
+        #expect(syncState.sync(incomingRawText: "  Hello\n\n\nWorld  ") == nil)
+        #expect(syncState.sync(incomingRawText: "Hello\nWorld") == nil)
+
+        // Even after a transient empty update, receiving the same text again must not restart translation.
+        #expect(syncState.sync(incomingRawText: "") == nil)
+        #expect(syncState.sync(incomingRawText: "Hello\n\nWorld") == nil)
+        #expect(syncState.activeInputText == "Hello\nWorld")
+    }
+
+    @Test
+    func `input sync updates active input and triggers translation when different non-empty input arrives`() {
+        var syncState = TranslationInputSyncState(initialRawInputText: "First selection")
+        #expect(syncState.sync(incomingRawText: "First selection") == "First selection")
+
+        let next = syncState.sync(incomingRawText: "  Second\n\nselection  ")
+        #expect(next == "Second\nselection")
+        #expect(syncState.activeInputText == "Second\nselection")
+        #expect(syncState.lastTriggeredInputText == "Second\nselection")
+
+        // Repeated delivery of the new text is also deduplicated.
+        #expect(syncState.sync(incomingRawText: "Second\nselection") == nil)
+    }
+
+    @Test
+    func `observable mock context delivers async inputText transitions and drives translation once per distinct input`() async throws {
+        let concreteContext = ObservableMockTranslationContext(inputText: nil)
+        let existentialContext: any MockTranslationContext = concreteContext
+
+        let spy = ChatServiceSpy(streamHandler: { _ in
+            AnyAsyncSequence(makeResponseStream([.text("已翻译")]))
+        })
+        let model = TranslationModelOption.cloud(makeCloudModel(capabilities: []))
+        let viewModel = TranslationProviderModel(
+            serviceFactory: { _ in spy },
+            additionalPromptProvider: { "" },
+        )
+
+        func recordedUserInputs() -> [String] {
+            spy.receivedBodies.compactMap { body in
+                guard let userMessage = body.messages.last,
+                      case let .user(content, _) = userMessage,
+                      case let .parts(parts) = content,
+                      case let .text(text) = parts.first
+                else { return nil }
+                return text
+            }
+        }
+
+        var syncState = TranslationInputSyncState(
+            initialRawInputText: TranslationProviderView.extractInputText(from: existentialContext.inputText),
+        )
+        #expect(syncState.activeInputText.isEmpty)
+
+        var observationFireCount = 0
+        func readTrackedInput() -> String {
+            withObservationTracking {
+                TranslationProviderView.extractInputText(from: existentialContext.inputText)
+            } onChange: {
+                observationFireCount += 1
+            }
+        }
+
+        // Initial render before XPC delivery sees empty text and does not translate.
+        let initialRaw = readTrackedInput()
+        #expect(initialRaw.isEmpty)
+        #expect(syncState.sync(incomingRawText: initialRaw) == nil)
+        #expect(recordedUserInputs().isEmpty)
+
+        // 1. Async XPC delivery: nil -> AttributedString("Hello\n\nWorld")
+        concreteContext.inputText = AttributedString("Hello\n\nWorld")
+        #expect(observationFireCount == 1)
+        let firstDelivered = readTrackedInput()
+        if let toTranslate = syncState.sync(incomingRawText: firstDelivered) {
+            viewModel.translate(inputText: toTranslate, model: model, language: "Chinese (Mandarin, Simplified)", structured: false)
+            await viewModel.waitForCurrentTranslation()
+        }
+        #expect(syncState.activeInputText == "Hello\nWorld")
+        #expect(recordedUserInputs() == ["Hello\nWorld"])
+        #expect(viewModel.translationPlainResult == "已翻译")
+
+        // 2. Host clears selection: AttributedString("Hello\n\nWorld") -> nil
+        concreteContext.inputText = nil
+        #expect(observationFireCount == 2)
+        let clearedDelivered = readTrackedInput()
+        #expect(clearedDelivered.isEmpty)
+        #expect(syncState.sync(incomingRawText: clearedDelivered) == nil)
+        #expect(syncState.activeInputText == "Hello\nWorld")
+        #expect(recordedUserInputs() == ["Hello\nWorld"])
+        #expect(viewModel.translationPlainResult == "已翻译")
+
+        // 3. Host re-delivers equivalent text with extra whitespace -> deduplicated
+        concreteContext.inputText = AttributedString("  Hello\n\n\nWorld  ")
+        #expect(observationFireCount == 3)
+        let duplicateDelivered = readTrackedInput()
+        #expect(syncState.sync(incomingRawText: duplicateDelivered) == nil)
+        #expect(recordedUserInputs() == ["Hello\nWorld"])
+
+        // 4. Host delivers genuinely new text -> updates input and triggers translation #2
+        concreteContext.inputText = AttributedString("Goodbye\n\nWorld")
+        #expect(observationFireCount == 4)
+        let updatedDelivered = readTrackedInput()
+        if let toTranslate = syncState.sync(incomingRawText: updatedDelivered) {
+            viewModel.translate(inputText: toTranslate, model: model, language: "Chinese (Mandarin, Simplified)", structured: false)
+            await viewModel.waitForCurrentTranslation()
+        }
+        #expect(syncState.activeInputText == "Goodbye\nWorld")
+        #expect(recordedUserInputs() == ["Hello\nWorld", "Goodbye\nWorld"])
     }
 
     private func makeCloudModel(capabilities: Set<ModelCapabilities>) -> CloudModel {

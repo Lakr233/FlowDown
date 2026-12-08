@@ -234,7 +234,7 @@
             }
 
             let view = TranslationProviderView(
-                initialInputText: inputText,
+                inputText: inputText,
                 availableModels: models,
                 serviceFactory: { _ in
                     ScriptedTranslationChatService(chunks: chunks, chunkInterval: chunkInterval)

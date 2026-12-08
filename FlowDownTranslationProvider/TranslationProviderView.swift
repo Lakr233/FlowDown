@@ -20,17 +20,63 @@ private final class TranslationModelBox {
     }
 }
 
+/// Tracks normalized active input text across asynchronous `TranslationUIProviderContext.inputText` updates.
+struct TranslationInputSyncState: Equatable, Sendable {
+    private(set) var activeInputText: String
+    private(set) var lastTriggeredInputText: String?
+
+    init(initialRawInputText: String = "") {
+        activeInputText = Self.normalize(initialRawInputText)
+        lastTriggeredInputText = nil
+    }
+
+    /// Synchronizes an incoming raw text value from the host context.
+    ///
+    /// - Keeps an already non-empty `activeInputText` intact when an empty/`nil` update arrives late.
+    /// - Returns the normalized input text when a new translation should be started, or `nil` when
+    ///   no translation should be triggered.
+    @discardableResult
+    mutating func sync(incomingRawText: String) -> String? {
+        let normalized = Self.normalize(incomingRawText)
+        if !normalized.isEmpty {
+            activeInputText = normalized
+        }
+        guard !activeInputText.isEmpty, activeInputText != lastTriggeredInputText else {
+            return nil
+        }
+        lastTriggeredInputText = activeInputText
+        return activeInputText
+    }
+
+    static func normalize(_ raw: String) -> String {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while candidate.contains("\n\n") {
+            candidate = candidate.replacingOccurrences(of: "\n\n", with: "\n")
+        }
+        return candidate
+    }
+}
+
 @MainActor
 struct TranslationProviderView: View {
+    let incomingInputText: String
     let models: [TranslationModelOption]
     let onFinish: () -> Void
 
-    @State var inputText: String
+    @State private var inputSync: TranslationInputSyncState
     @State private var modelBox: TranslationModelBox
     @AppStorage var selectedModelIdentifier: String
     @AppStorage var selectedLanguageHint: String
-    @State var translateOnAppear = true
+    @State private var hasScheduledBootReveal = false
     @State var booting = true
+
+    var inputText: String {
+        inputSync.activeInputText
+    }
+
+    var normalizedIncomingInputText: String {
+        Self.normalizeInputText(incomingInputText)
+    }
 
     var selectedModel: TranslationModelOption? {
         models.first { $0.id == selectedModelIdentifier } ?? models.first
@@ -45,7 +91,7 @@ struct TranslationProviderView: View {
     }
 
     init(
-        initialInputText: String,
+        inputText: String,
         availableModels: [TranslationModelOption]? = nil,
         serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
         additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
@@ -53,9 +99,10 @@ struct TranslationProviderView: View {
         defaults: UserDefaults = .standard,
         onFinish: @escaping () -> Void = {},
     ) {
+        incomingInputText = inputText
         models = availableModels ?? scanTranslationModels()
         self.onFinish = onFinish
-        _inputText = State(initialValue: Self.normalizeInputText(initialInputText))
+        _inputSync = State(initialValue: TranslationInputSyncState(initialRawInputText: inputText))
         let model = TranslationProviderModel(
             serviceFactory: serviceFactory,
             additionalPromptProvider: additionalPromptProvider,
@@ -118,32 +165,46 @@ struct TranslationProviderView: View {
             .padding(.bottom, 12)
         }
         .onAppear {
-            guard translateOnAppear else { return }
-            translateOnAppear = false
-            if models.first(where: { $0.id == selectedModelIdentifier }) == nil {
-                selectedModelIdentifier = models.first?.id ?? ""
-            }
-            translate()
+            ensureSelectedModelIdentifier()
+            syncIncomingInputText(normalizedIncomingInputText)
+            guard !hasScheduledBootReveal else { return }
+            hasScheduledBootReveal = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 booting = false
             }
         }
+        .onChange(of: normalizedIncomingInputText) { _, newValue in
+            ensureSelectedModelIdentifier()
+            syncIncomingInputText(newValue)
+        }
     }
 
-    func translate() {
-        guard canTranslate, let model = selectedModel else { return }
+    private func ensureSelectedModelIdentifier() {
+        if models.first(where: { $0.id == selectedModelIdentifier }) == nil {
+            selectedModelIdentifier = models.first?.id ?? ""
+        }
+    }
+
+    private func syncIncomingInputText(_ rawText: String) {
+        guard let textToTranslate = inputSync.sync(incomingRawText: rawText) else { return }
+        translate(inputText: textToTranslate)
+    }
+
+    func translate(inputText overrideInputText: String? = nil) {
+        let resolvedInput = overrideInputText ?? inputText
+        guard !resolvedInput.isEmpty, let model = selectedModel else { return }
         modelBox.model.translate(
-            inputText: inputText,
+            inputText: resolvedInput,
             model: model,
             language: targetLanguage,
         )
     }
 
+    static func extractInputText(from attributedText: AttributedString?) -> String {
+        attributedText.map { NSAttributedString($0).string } ?? ""
+    }
+
     static func normalizeInputText(_ raw: String) -> String {
-        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while candidate.contains("\n\n") {
-            candidate = candidate.replacingOccurrences(of: "\n\n", with: "\n")
-        }
-        return candidate
+        TranslationInputSyncState.normalize(raw)
     }
 }
