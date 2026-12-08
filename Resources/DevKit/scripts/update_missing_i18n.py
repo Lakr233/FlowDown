@@ -820,6 +820,30 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         "ko": "여유롭게",
         "zh-Hans": "宽松",
     },
+    "Pull down for new conversation": {
+        "de": "Nach unten ziehen für neue Unterhaltung",
+        "es": "Desliza hacia abajo para una nueva conversación",
+        "fr": "Tirez vers le bas pour une nouvelle conversation",
+        "ja": "下に引っ張って新規会話",
+        "ko": "아래로 당겨서 새 대화 시작",
+        "zh-Hans": "下拉新建对话",
+    },
+    "Release for new conversation": {
+        "de": "Loslassen für neue Unterhaltung",
+        "es": "Suelta para una nueva conversación",
+        "fr": "Relâchez pour une nouvelle conversation",
+        "ja": "指を離して新規会話",
+        "ko": "놓으면 새 대화 시작",
+        "zh-Hans": "松手新建对话",
+    },
+    "Already in a new conversation": {
+        "de": "Bereits in einer neuen Unterhaltung",
+        "es": "Ya estás en una conversación nueva",
+        "fr": "Déjà dans une nouvelle conversation",
+        "ja": "すでに新規会話です",
+        "ko": "이미 새 대화입니다",
+        "zh-Hans": "已经是新对话了",
+    },
 }
 
 if __name__ == "__main__":
