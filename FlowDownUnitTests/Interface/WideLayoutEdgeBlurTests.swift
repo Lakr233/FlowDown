@@ -1,5 +1,6 @@
 @preconcurrency @testable import FlowDown
 import Foundation
+import ListViewKit
 import Storage
 import SwiftUI
 import Testing
@@ -72,7 +73,21 @@ struct WideLayoutEdgeBlurTests {
             let button = chatView.escapeButton.convert(chatView.escapeButton.bounds, to: chatView)
             #expect(topBlur.superview === chatView)
             #expect(topBlur.edge == .top)
-            #expect(!topBlur.isHidden && topBlur.alpha == 1)
+            #expect(!topBlur.isHidden)
+            // Clear while the list rests at its top, so the first message is
+            // never blurred; full once the list scrolls past the fade.
+            // As a UIScrollView: ListView's own `contentOffset` is final, so
+            // writing through it skips the Objective-C setter, and with it the
+            // key-value notice the chat follows. A real scroll goes through it.
+            let scrollView: UIScrollView = listView.listView
+            let restingOffset = CGPoint(x: scrollView.contentOffset.x, y: -scrollView.adjustedContentInset.top)
+            scrollView.contentOffset = restingOffset
+            #expect(topBlur.alpha == 0, "the top blur shows over a list at rest")
+            scrollView.contentOffset = CGPoint(x: restingOffset.x, y: restingOffset.y + 100)
+            #expect(topBlur.alpha == 1, "the top blur is not full once the list has scrolled")
+            #expect(chatView.topEdgeTint?.alpha == topBlur.alpha)
+            scrollView.contentOffset = restingOffset
+            #expect(topBlur.alpha == 0, "the top blur does not clear when the list returns to rest")
             #expect(topBlur.frame.minY == 0)
             #expect(topBlur.frame.minX == 0 && topBlur.frame.width == chatView.bounds.width)
             #expect(topBlur.frame.maxY > button.maxY)
