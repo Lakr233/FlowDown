@@ -24,31 +24,35 @@ private final class InMemoryKeyValueStorage: KeyValueStorage {
 
 struct MessageContentWidthTests {
     @Test
-    func `content keeps to the reading width until the reader chooses otherwise`() {
+    func `content width is compact until the reader chooses otherwise`() {
         let storage = InMemoryKeyValueStorage()
 
-        #expect(MessageContentWidth.defaultValue == .readingWidth)
-        #expect(MessageContentWidth.configured(storage: storage) == .readingWidth)
+        #expect(MessageContentWidth.defaultValue == .compact)
+        #expect(MessageContentWidth.configured(storage: storage) == .compact)
     }
 
     @Test
     func `the choice is stored under its key and read back`() {
         let storage = InMemoryKeyValueStorage()
 
-        MessageContentWidth.set(.fillWindow, storage: storage)
+        MessageContentWidth.set(.relaxed, storage: storage)
         #expect(storage.value(forKey: MessageContentWidth.storageKey) != nil)
-        #expect(MessageContentWidth.configured(storage: storage) == .fillWindow)
+        #expect(ConfigurableKit.value(forKey: MessageContentWidth.storageKey, storage: storage) == "relaxed")
+        #expect(MessageContentWidth.configured(storage: storage) == .relaxed)
 
-        MessageContentWidth.set(.readingWidth, storage: storage)
-        #expect(MessageContentWidth.configured(storage: storage) == .readingWidth)
+        MessageContentWidth.set(.compact, storage: storage)
+        #expect(ConfigurableKit.value(forKey: MessageContentWidth.storageKey, storage: storage) == "compact")
+        #expect(MessageContentWidth.configured(storage: storage) == .compact)
     }
 
     @Test
     func `an unknown stored value reads as the default`() {
         let storage = InMemoryKeyValueStorage()
 
-        ConfigurableKit.set(value: "half", forKey: MessageContentWidth.storageKey, storage: storage)
-        #expect(MessageContentWidth.configured(storage: storage) == .readingWidth)
+        for unknown in ["half", "reading", "fill", ""] {
+            ConfigurableKit.set(value: unknown, forKey: MessageContentWidth.storageKey, storage: storage)
+            #expect(MessageContentWidth.configured(storage: storage) == .compact)
+        }
     }
 
     @Test
@@ -59,29 +63,29 @@ struct MessageContentWidthTests {
         let cancellable = MessageContentWidth.publisher(storage: storage).sink { received.append($0) }
         defer { cancellable.cancel() }
 
-        MessageContentWidth.set(.fillWindow, storage: storage)
-        MessageContentWidth.set(.fillWindow, storage: storage)
-        MessageContentWidth.set(.readingWidth, storage: storage)
-        #expect(received == [.readingWidth, .fillWindow, .readingWidth])
+        MessageContentWidth.set(.relaxed, storage: storage)
+        MessageContentWidth.set(.relaxed, storage: storage)
+        MessageContentWidth.set(.compact, storage: storage)
+        #expect(received == [.compact, .relaxed, .compact])
     }
 
     @Test
     @MainActor
-    func `rows centre in the reading width or span the window`() {
+    func `compact rows centre in the reading width and relaxed rows span the window`() {
         let wide: CGFloat = 1400
-        let reading = MessageListView.listRowInsets(for: wide, contentWidth: .readingWidth)
-        #expect(wide - reading.left - reading.right == MessageListView.rowReadableWidth)
-        #expect(reading.left == reading.right)
+        let compact = MessageListView.listRowInsets(for: wide, contentWidth: .compact)
+        #expect(wide - compact.left - compact.right == MessageListView.rowReadableWidth)
+        #expect(compact.left == compact.right)
 
-        let filled = MessageListView.listRowInsets(for: wide, contentWidth: .fillWindow)
-        #expect(filled.left == MessageListView.rowHorizontalPadding)
-        #expect(filled.right == MessageListView.rowHorizontalPadding)
+        let relaxed = MessageListView.listRowInsets(for: wide, contentWidth: .relaxed)
+        #expect(relaxed.left == MessageListView.rowHorizontalPadding)
+        #expect(relaxed.right == MessageListView.rowHorizontalPadding)
 
         // Narrower than the reading width, both keep the same padding.
         let narrow: CGFloat = 390
         #expect(
-            MessageListView.listRowInsets(for: narrow, contentWidth: .readingWidth)
-                == MessageListView.listRowInsets(for: narrow, contentWidth: .fillWindow),
+            MessageListView.listRowInsets(for: narrow, contentWidth: .compact)
+                == MessageListView.listRowInsets(for: narrow, contentWidth: .relaxed),
         )
     }
 }

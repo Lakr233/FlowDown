@@ -7,28 +7,28 @@ import Combine
 import ConfigurableKit
 import Foundation
 
-/// How wide a conversation's messages and its input run. At reading width,
-/// the default, they keep to a centred column no wider than
-/// `MessageListView.rowReadableWidth` (the input card, 750 pt); filling the
-/// window, they span it less the usual side padding.
+/// How wide a conversation's messages and its input run. Compact, the
+/// default, keeps them to a centred column no wider than
+/// `MessageListView.rowReadableWidth` (the input card, 750 pt); relaxed, they
+/// span the window less the usual side padding.
 enum MessageContentWidth: String, CaseIterable {
-    case readingWidth = "reading"
-    case fillWindow = "fill"
+    case compact
+    case relaxed
 
     static let storageKey = "app.appearance.message.content.width"
-    static let defaultValue: MessageContentWidth = .readingWidth
+    static let defaultValue: MessageContentWidth = .compact
 
     var icon: String {
         switch self {
-        case .readingWidth: "text.justify"
-        case .fillWindow: "arrow.left.and.right"
+        case .compact: "text.justify"
+        case .relaxed: "arrow.left.and.right"
         }
     }
 
     var title: String.LocalizationValue {
         switch self {
-        case .readingWidth: "Align to Reading Width"
-        case .fillWindow: "Expand to Fill Window"
+        case .compact: "Compact"
+        case .relaxed: "Relaxed"
         }
     }
 

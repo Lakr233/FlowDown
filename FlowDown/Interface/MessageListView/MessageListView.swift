@@ -106,13 +106,13 @@ final class MessageListView: UIView {
     }
 
     /// A row's insets at `width`: the padding, or more to centre the content
-    /// in the readable width when the content keeps to it
+    /// in the readable width while the content width is compact
     /// (`MessageContentWidth`), and the spacing below it.
     static func listRowInsets(for width: CGFloat, contentWidth: MessageContentWidth) -> UIEdgeInsets {
         let side = switch contentWidth {
-        case .readingWidth:
+        case .compact:
             max(rowHorizontalPadding, ((width - rowReadableWidth) / 2).rounded(.down))
-        case .fillWindow:
+        case .relaxed:
             rowHorizontalPadding
         }
         return .init(top: 0, left: side, bottom: rowSpacing, right: side)

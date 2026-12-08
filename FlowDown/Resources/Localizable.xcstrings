@@ -56460,94 +56460,94 @@
         }
       }
     },
-    "Align to Reading Width" : {
+    "Compact" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Align to Reading Width"
+            "value" : "Compact"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "An Lesebreite ausrichten"
+            "value" : "Kompakt"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ajustar al ancho de lectura"
+            "value" : "Compacto"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aligner sur la largeur de lecture"
+            "value" : "Compact"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "読みやすい幅に揃える"
+            "value" : "コンパクト"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "읽기 너비에 맞춤"
+            "value" : "컴팩트"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "对齐阅读宽度"
+            "value" : "紧凑"
           }
         }
       }
     },
-    "Expand to Fill Window" : {
+    "Relaxed" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Expand to Fill Window"
+            "value" : "Relaxed"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auf Fensterbreite erweitern"
+            "value" : "Großzügig"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Expandir para llenar la ventana"
+            "value" : "Amplio"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Étendre à toute la fenêtre"
+            "value" : "Aéré"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ウインドウ全体に広げる"
+            "value" : "ゆったり"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "윈도우 전체로 확장"
+            "value" : "여유롭게"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "扩展至填满窗口"
+            "value" : "宽松"
           }
         }
       }

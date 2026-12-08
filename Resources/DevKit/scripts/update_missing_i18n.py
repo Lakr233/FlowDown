@@ -804,21 +804,21 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         "ko": "대화의 메시지와 입력창 너비를 조정합니다.",
         "zh-Hans": "调整对话中消息和输入框的宽度。",
     },
-    "Align to Reading Width": {
-        "de": "An Lesebreite ausrichten",
-        "es": "Ajustar al ancho de lectura",
-        "fr": "Aligner sur la largeur de lecture",
-        "ja": "読みやすい幅に揃える",
-        "ko": "읽기 너비에 맞춤",
-        "zh-Hans": "对齐阅读宽度",
+    "Compact": {
+        "de": "Kompakt",
+        "es": "Compacto",
+        "fr": "Compact",
+        "ja": "コンパクト",
+        "ko": "컴팩트",
+        "zh-Hans": "紧凑",
     },
-    "Expand to Fill Window": {
-        "de": "Auf Fensterbreite erweitern",
-        "es": "Expandir para llenar la ventana",
-        "fr": "Étendre à toute la fenêtre",
-        "ja": "ウインドウ全体に広げる",
-        "ko": "윈도우 전체로 확장",
-        "zh-Hans": "扩展至填满窗口",
+    "Relaxed": {
+        "de": "Großzügig",
+        "es": "Amplio",
+        "fr": "Aéré",
+        "ja": "ゆったり",
+        "ko": "여유롭게",
+        "zh-Hans": "宽松",
     },
 }
 
