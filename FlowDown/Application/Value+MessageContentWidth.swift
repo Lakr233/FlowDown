@@ -66,7 +66,7 @@ enum MessageContentWidth: String, CaseIterable {
     @discardableResult
     static func normalise(storage: KeyValueStorage = ConfigurableKit.storage) -> MessageContentWidth {
         let rawValue: String? = ConfigurableKit.value(forKey: storageKey, storage: storage)
-        if let rawValue, MessageContentWidth(rawValue: rawValue) == nil {
+        if let rawValue, !allCases.contains(where: { $0.rawValue == rawValue }) {
             set(defaultValue, storage: storage)
         }
         return configured(storage: storage)
