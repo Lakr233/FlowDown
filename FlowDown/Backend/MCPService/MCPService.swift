@@ -17,6 +17,15 @@ class MCPService: NSObject {
     // MARK: - Properties
 
     let servers: CurrentValueSubject<[ModelContextServer], Never> = .init([])
+    /// Server IDs currently enabled on this device.
+    let enabledServerIDs: CurrentValueSubject<Set<ModelContextServer.ID>, Never> = .init([])
+    /// Per-device enabled state stored in `UserDefaults` and never synced.
+    /// Mutable so tests can swap in an isolated store; production never writes it.
+    var enabledStore: MCPServerDeviceEnabledStore = .init() {
+        didSet {
+            syncEnabledStateFromStore()
+        }
+    }
     private var cancellables = Set<AnyCancellable>()
     /// Sign-in state, tokens and clients. Mutable so tests can swap in an
     /// in-memory store and a stub browser; production never writes it.
@@ -59,6 +68,7 @@ class MCPService: NSObject {
         }
         updateFromDatabase()
         purgeOrphanedAuthorization()
+        purgeOrphanedEnabledStates()
         setupServerSync()
 
         NotificationCenter.default.publisher(for: SyncEngine.ModelContextServerChanged)
@@ -67,6 +77,7 @@ class MCPService: NSObject {
                 logger.infoFile("Recived SyncEngine.ModelContextServerChanged")
                 self?.updateFromDatabase()
                 self?.purgeOrphanedAuthorization()
+                self?.purgeOrphanedEnabledStates()
             }
             .store(in: &cancellables)
     }
@@ -75,7 +86,10 @@ class MCPService: NSObject {
 
     private func setupServerSync() {
         servers
-            .map { $0.filter(\.isEnabled) }
+            .combineLatest(enabledServerIDs)
+            .map { servers, enabledIDs in
+                servers.filter { enabledIDs.contains($0.id) }
+            }
             .removeDuplicates()
             .ensureMainThread()
             .sink { [weak self] enabledServers in
@@ -87,6 +101,40 @@ class MCPService: NSObject {
             .store(in: &cancellables)
     }
 
+    // MARK: - Device-Local Enabled State
+
+    func isEnabled(for serverID: ModelContextServer.ID) -> Bool {
+        enabledStore.isEnabled(for: serverID)
+    }
+
+    var hasEnabledServers: Bool {
+        let enabled = enabledStore.enabledServerIDs()
+        return servers.value.contains { enabled.contains($0.id) }
+    }
+
+    func setEnabled(_ isEnabled: Bool, for serverID: ModelContextServer.ID) {
+        enabledStore.setEnabled(isEnabled, for: serverID)
+        syncEnabledStateFromStore()
+    }
+
+    func purgeOrphanedEnabledStates() {
+        let known = Set(sdb.modelContextServerList().map(\.id))
+        enabledStore.purge(keeping: known)
+        syncEnabledStateFromStore()
+    }
+
+    private func removeEnabledState(for serverID: ModelContextServer.ID) {
+        enabledStore.remove(serverID: serverID)
+        syncEnabledStateFromStore()
+    }
+
+    private func syncEnabledStateFromStore() {
+        let current = enabledStore.enabledServerIDs()
+        if enabledServerIDs.value != current {
+            enabledServerIDs.send(current)
+        }
+    }
+
     // MARK: - Public Methods
 
     /// Connects every enabled server that is not connected yet — including
@@ -96,7 +144,7 @@ class MCPService: NSObject {
     /// waiting for them.
     @discardableResult
     func prepareForConversation(progress: (@Sendable (String) -> Void)? = nil) async -> [Swift.Error] {
-        let targets = servers.value.filter(\.isEnabled)
+        let targets = servers.value.filter { isEnabled(for: $0.id) }
         guard !targets.isEmpty else { return [] }
         let total = targets.count
 
@@ -160,6 +208,7 @@ class MCPService: NSObject {
         server.update(\.lastConnected, to: nil)
         server.update(\.connectionStatus, to: .disconnected)
 
+        setEnabled(server.isEnabled, for: server.id)
         insert(server)
         return server
     }
@@ -188,6 +237,7 @@ class MCPService: NSObject {
 
     func ensureOrReconnect(_ serverID: ModelContextServer.ID) {
         Task { @MainActor in
+            guard self.isEnabled(for: serverID) else { return }
             if let connection = connections[serverID], connection.isConnected { return }
             guard let server = self.server(with: serverID) else { return }
             updateServerStatus(serverID, status: .disconnected)
@@ -235,7 +285,7 @@ class MCPService: NSObject {
                 let fingerprint = Self.configFingerprint(server)
                 await MainActor.run {
                     if let current = self.server(with: serverID),
-                       current.isEnabled,
+                       self.isEnabled(for: serverID),
                        self.connectionGeneration[serverID, default: 0] == generation,
                        Self.configFingerprint(current) == fingerprint
                     {
@@ -327,7 +377,7 @@ class MCPService: NSObject {
             return await MainActor.run {
                 self.clearFlight(for: serverID, generation: generation)
                 guard let current = self.server(with: serverID),
-                      current.isEnabled,
+                      self.isEnabled(for: serverID),
                       self.connectionGeneration[serverID, default: 0] == generation,
                       Self.configFingerprint(current) == fingerprint
                 else {
@@ -395,7 +445,7 @@ class MCPService: NSObject {
         guard await Self.sessionRejectsPing(connection) else { return nil }
         let flight: Task<(any MCPConnectionControlling)?, Never>? = await MainActor.run {
             guard let current = self.connections[serverID], current === connection,
-                  let server = self.server(with: serverID), server.isEnabled
+                  let server = self.server(with: serverID), self.isEnabled(for: serverID)
             else { return nil }
             Logger.network.errorFile("session for server \(serverID) stopped answering, reconnecting")
             return self.connectionTask(for: server)
@@ -540,7 +590,7 @@ class MCPService: NSObject {
     private func reconnectAfterAuthorizationChange(_ serverID: ModelContextServer.ID) {
         dropConnection(for: serverID)
         updateServerStatus(serverID, status: .disconnected)
-        if let server = server(with: serverID), server.isEnabled {
+        if let server = server(with: serverID), isEnabled(for: serverID) {
             _ = connectionTask(for: server)
         }
     }
@@ -558,8 +608,13 @@ class MCPService: NSObject {
     }
 
     func create(block: Storage.ModelContextServerMakeInitDataBlock? = nil) -> ModelContextServer {
-        defer { updateFromDatabase() }
-        return sdb.modelContextServerMake(block)
+        let server = sdb.modelContextServerMake(block)
+        // Enable newly created servers on this device by default (honoring an
+        // explicit initial flag in `block`). Persist before publishing `servers`
+        // so server sync observes the final local state once.
+        setEnabled(server.isEnabled, for: server.id)
+        updateFromDatabase()
+        return server
     }
 
     func server(with identifier: ModelContextServer.ID?) -> ModelContextServer? {
@@ -570,6 +625,7 @@ class MCPService: NSObject {
     func remove(_ identifier: ModelContextServer.ID) {
         defer { updateFromDatabase() }
         sdb.modelContextServerRemove(identifier: identifier)
+        removeEnabledState(for: identifier)
         oauth.removeAll(for: identifier)
     }
 

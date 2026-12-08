@@ -41,8 +41,8 @@ extension MCPService {
     func getAllTools() async -> [MCPToolInfo] {
         let snapshot: [(id: ModelContextServer.ID, connection: any MCPConnectionControlling)] = await MainActor.run {
             connections.compactMap { serverID, connection in
-                guard let server = server(with: serverID),
-                      server.isEnabled,
+                guard server(with: serverID) != nil,
+                      isEnabled(for: serverID),
                       connection.isConnected
                 else { return nil }
                 return (serverID, connection)

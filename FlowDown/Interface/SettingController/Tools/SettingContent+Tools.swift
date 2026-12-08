@@ -45,8 +45,9 @@ extension SettingController.SettingContent {
       navigationItem.rightBarButtonItem = addItem
 
       MCPService.shared.servers
+        .combineLatest(MCPService.shared.enabledServerIDs)
         .ensureMainThread()
-        .sink { [weak self] servers in
+        .sink { [weak self] servers, _ in
           self?.applyMCPServers(servers.map(\.id))
         }
         .store(in: &mcpCancellables)

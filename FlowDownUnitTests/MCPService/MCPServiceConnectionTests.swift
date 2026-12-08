@@ -127,9 +127,7 @@ struct MCPServiceConnectionTests {
         // Background sync starts the flight; wait until it is inside connect.
         #expect(await eventually { gatedConnection.connectStarted })
 
-        service.edit(identifier: server.id) {
-            $0.update(\.isEnabled, to: false)
-        }
+        service.setEnabled(false, for: server.id)
         // The disable must reach syncServerConnections before the flight is
         // allowed to finish connecting.
         #expect(await eventually {

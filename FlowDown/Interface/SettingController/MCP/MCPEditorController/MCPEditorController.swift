@@ -146,11 +146,9 @@ class MCPEditorController: StackScrollController {
 
         stackView.addArrangedSubview(SeparatorView())
         let enabledView = ConfigurableToggleActionView()
-        enabledView.boolValue = server.isEnabled
+        enabledView.boolValue = MCPService.shared.isEnabled(for: serverId)
         enabledView.actionBlock = { value in
-            MCPService.shared.edit(identifier: self.serverId) {
-                $0.update(\.isEnabled, to: value)
-            }
+            MCPService.shared.setEnabled(value, for: self.serverId)
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(500))
                 // let toggle finish animate

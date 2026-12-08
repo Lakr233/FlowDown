@@ -211,7 +211,7 @@ extension ConversationSession {
             save()
         }
 
-        let shouldPrepareMCP = MCPService.shared.servers.value.contains(where: \.isEnabled)
+        let shouldPrepareMCP = MCPService.shared.hasEnabledServers
         if shouldPrepareMCP {
             showActivity(String(localized: "Preparing Model Context"))
             let mcpErrors = await MCPService.shared.prepareForConversation { [weak self] status in
