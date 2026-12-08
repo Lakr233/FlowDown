@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/Litext",
       "state" : {
-        "revision" : "0c789d2c8eda7f8574175b8e75a39088295579aa",
-        "version" : "3.7.0"
+        "revision" : "69d94ef6ca599613731be301081f6f71ec960175",
+        "version" : "3.7.1"
       }
     },
     {
@@ -32,8 +32,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/MarkdownView",
       "state" : {
-        "revision" : "c8c029d7f50998554d6ef863b894e329def82ccb",
-        "version" : "4.8.7"
+        "revision" : "663c6f9de4e01524beec9341cca0f92f1bbd26fa",
+        "version" : "4.8.8"
       }
     },
     {
