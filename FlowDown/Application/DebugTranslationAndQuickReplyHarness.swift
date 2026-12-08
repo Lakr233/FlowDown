@@ -42,9 +42,31 @@
             if let scenario = translationScenario {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak controller] in
                     guard let controller else { return }
-                    presentTranslationSheet(scenario: scenario, from: controller)
+                    if scenario == "settings_general" {
+                        presentGeneralSettings(from: controller)
+                    } else {
+                        presentTranslationSheet(scenario: scenario, from: controller)
+                    }
                 }
             }
+        }
+
+        private static func presentGeneralSettings(from controller: UIViewController) {
+            #if !targetEnvironment(macCatalyst)
+                let settings = SettingController()
+                let general = SettingController.SettingContent.GeneralController()
+                settings.pushViewController(general, animated: false)
+                controller.present(settings, animated: true) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        let scrollView = general.scrollView
+                        let maxOffsetY = max(
+                            -scrollView.adjustedContentInset.top,
+                            scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom,
+                        )
+                        scrollView.setContentOffset(CGPoint(x: 0, y: maxOffsetY), animated: false)
+                    }
+                }
+            #endif
         }
 
         private static func seedQuickReplyConversationsAndOpenSidebar(in controller: MainController) {
@@ -111,29 +133,30 @@
             let models: [TranslationModelOption]
             let inputText: String
             let chunks: [ChatResponseChunk]
+            let structuredEnabled: Bool
 
             switch scenario {
             case "pcc_plain":
                 models = [.privateCloudCompute]
                 defaults.set(PrivateCloudComputeIdentity.modelIdentifier, forKey: "wiki.qaq.fd.tp.selectedModelIdentifier")
                 defaults.set("中文（普通话，简体）", forKey: "wiki.qaq.fd.tp.selectedLanguageHint")
-                defaults.set(false, forKey: "wiki.qaq.fd.tp.structuredTranslation")
+                structuredEnabled = false
                 inputText = """
                 **Private Cloud Compute** extends Apple Intelligence into the cloud with verifiable privacy guarantees.
                 - Requests are never stored or accessible to Apple.
-                - Use `Structured Translation` whenever you want line-by-line source alignment.
+                - Enable `Structured Translation` in Settings for segment-by-segment comparison.
                 """
                 chunks = [
                     .text("**Private Cloud Compute** 将 Apple 智能扩展到云端，并提供可验证的隐私保障。\n\n"),
                     .text("- 请求内容不会被存储，Apple 也无法访问。\n"),
-                    .text("- 当你需要逐句对照原文与译文时，可以开启 `结构化翻译`。"),
+                    .text("- 如需逐段对照原文与译文，可在设置中开启 `结构化翻译`。"),
                 ]
 
             case "pcc_structured":
                 models = [.privateCloudCompute, .cloud(cloudWithTools), .cloud(cloudNoTools)]
                 defaults.set(PrivateCloudComputeIdentity.modelIdentifier, forKey: "wiki.qaq.fd.tp.selectedModelIdentifier")
                 defaults.set("中文（普通话，简体）", forKey: "wiki.qaq.fd.tp.selectedLanguageHint")
-                defaults.set(true, forKey: "wiki.qaq.fd.tp.structuredTranslation")
+                structuredEnabled = true
                 inputText = """
                 **Private Cloud Compute** processes complex requests while preserving user privacy.
                 Use `output_translation` to stream every translated segment reliably.
@@ -170,7 +193,7 @@
                 models = [.cloud(cloudNoTools), .privateCloudCompute]
                 defaults.set(cloudNoTools.id, forKey: "wiki.qaq.fd.tp.selectedModelIdentifier")
                 defaults.set("中文（普通话，简体）", forKey: "wiki.qaq.fd.tp.selectedLanguageHint")
-                defaults.set(true, forKey: "wiki.qaq.fd.tp.structuredTranslation")
+                structuredEnabled = true
                 inputText = """
                 FlowDown translates selected text with your preferred model.
                 Models without tool calling automatically fall back to clean translation output.
@@ -191,6 +214,7 @@
                     ScriptedTranslationChatService(chunks: chunks)
                 },
                 additionalPromptProvider: { "" },
+                structuredTranslationProvider: { structuredEnabled },
                 defaults: defaults,
                 onFinish: { [weak controller] in
                     controller?.dismiss(animated: true)
@@ -202,7 +226,7 @@
             if let sheet = host.sheetPresentationController {
                 sheet.detents = [
                     .custom(identifier: .init("translationSheet")) { context in
-                        min(540, context.maximumDetentValue * 0.72)
+                        min(500, context.maximumDetentValue * 0.66)
                     },
                     .large(),
                 ]

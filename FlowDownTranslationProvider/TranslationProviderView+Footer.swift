@@ -23,9 +23,6 @@ extension TranslationProviderView {
                     .frame(maxWidth: .infinity)
                     .transition(.opacity)
             }
-            if canTranslate {
-                structuredTranslationToggle
-            }
             HStack {
                 buttons
             }
@@ -38,33 +35,6 @@ extension TranslationProviderView {
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
-    }
-
-    private var structuredTranslationToggle: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Toggle(
-                String(localized: "Structured Translation"),
-                isOn: Binding(
-                    get: { selectedModelSupportsTools ? structuredTranslation : false },
-                    set: { newValue in
-                        guard selectedModelSupportsTools else { return }
-                        structuredTranslation = newValue
-                        translate()
-                    },
-                ),
-            )
-            .font(.subheadline)
-            .disabled(!selectedModelSupportsTools)
-
-            if !selectedModelSupportsTools {
-                Text("Current model does not support tool calling.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
     }
 
     @ViewBuilder

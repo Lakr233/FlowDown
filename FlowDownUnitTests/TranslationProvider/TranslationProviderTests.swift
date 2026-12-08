@@ -147,6 +147,40 @@ struct TranslationProviderTests {
     }
 
     @Test
+    func `translate reads structuredTranslationProvider dynamically on each request`() async throws {
+        var settingEnabled = false
+        let toolCall = makeToolCall(
+            id: "call-dyn",
+            json: #"{"segments":[{"input":"Hello","translated":"你好"}]}"#,
+        )
+        let spy = ChatServiceSpy(streamHandler: { body in
+            if body.tools != nil {
+                return AnyAsyncSequence(makeResponseStream([.tool(toolCall)]))
+            }
+            return AnyAsyncSequence(makeResponseStream([.text("你好")]))
+        })
+        let model = TranslationModelOption.privateCloudCompute
+        let viewModel = TranslationProviderModel(
+            serviceFactory: { _ in spy },
+            additionalPromptProvider: { "" },
+            structuredTranslationProvider: { settingEnabled },
+        )
+
+        viewModel.translate(inputText: "Hello", model: model, language: "Chinese (Mandarin, Simplified)")
+        await viewModel.waitForCurrentTranslation()
+        #expect(viewModel.activeModeIsStructured == false)
+        #expect(viewModel.translationPlainResult == "你好")
+        #expect(spy.receivedBodies.first?.tools == nil)
+
+        settingEnabled = true
+        viewModel.translate(inputText: "Hello", model: model, language: "Chinese (Mandarin, Simplified)")
+        await viewModel.waitForCurrentTranslation()
+        #expect(viewModel.activeModeIsStructured == true)
+        #expect(viewModel.translationSegmentedResult.map(\.translated) == ["你好"])
+        #expect(spy.receivedBodies.last?.tools?.count == 1)
+    }
+
+    @Test
     func `scanTranslationModels includes PCC with zero cloud models and honors AppGroup switch`() {
         let pccOnly = scanTranslationModels(
             cloudModels: [],

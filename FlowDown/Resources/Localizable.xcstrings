@@ -56782,52 +56782,6 @@
         }
       }
     },
-    "Current model does not support tool calling." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Current model does not support tool calling."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Das aktuelle Modell unterstützt keine Tool-Aufrufe."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "El modelo actual no admite llamadas de herramienta."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Le modèle actuel ne prend pas en charge les appels d’outil."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "現在のモデルはツール呼び出しに対応していません。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "현재 모델은 도구 호출을 지원하지 않습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "当前模型不支持工具调用。"
-          }
-        }
-      }
-    },
     "The model did not return structured translation chunks." : {
       "localizations" : {
         "en" : {
@@ -57882,6 +57836,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "越南语"
+          }
+        }
+      }
+    },
+    "Show source and translated text segment by segment using tool calling. Requires a model that supports tool calling; otherwise only the translation is shown." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show source and translated text segment by segment using tool calling. Requires a model that supports tool calling; otherwise only the translation is shown."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quelltext und Übersetzung per Tool-Aufruf abschnittsweise anzeigen. Erfordert ein Modell mit Tool-Unterstützung; andernfalls wird nur die Übersetzung angezeigt."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Muestra el texto original y la traducción segmento por segmento mediante llamadas de herramienta. Requiere un modelo compatible con herramientas; de lo contrario, solo se muestra la traducción."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Affiche le texte source et la traduction segment par segment à l’aide des appels d’outil. Nécessite un modèle prenant en charge les outils ; sinon, seule la traduction s’affiche."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ツール呼び出しを使って原文と訳文をセグメントごとに並べて表示します。ツール呼び出し対応モデルが必要です。未対応の場合は訳文のみを表示します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "도구 호출을 사용해 원문과 번역문을 구간별로 나란히 표시합니다. 도구 호출을 지원하는 모델이 필요하며, 그렇지 않으면 번역문만 표시됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过工具调用逐段对照显示原文与译文。需要支持工具调用的模型，否则仅显示译文。"
           }
         }
       }

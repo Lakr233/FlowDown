@@ -17,7 +17,6 @@ struct TranslationProviderView: View {
     @StateObject var translationModel: TranslationProviderModel
     @AppStorage var selectedModelIdentifier: String
     @AppStorage var selectedLanguageHint: String
-    @AppStorage var structuredTranslation: Bool
     @State var translateOnAppear = true
     @State var booting = true
 
@@ -29,14 +28,6 @@ struct TranslationProviderView: View {
         selectedModel != nil && !inputText.isEmpty
     }
 
-    var selectedModelSupportsTools: Bool {
-        selectedModel?.supportsTools ?? false
-    }
-
-    var effectiveStructuredTranslation: Bool {
-        structuredTranslation && selectedModelSupportsTools
-    }
-
     var targetLanguage: String {
         selectedLanguageHint.isEmpty ? Locale.current.identifier : selectedLanguageHint
     }
@@ -46,6 +37,7 @@ struct TranslationProviderView: View {
         availableModels: [TranslationModelOption]? = nil,
         serviceFactory: TranslationProviderModel.ServiceFactory? = nil,
         additionalPromptProvider: TranslationProviderModel.AdditionalPromptProvider? = nil,
+        structuredTranslationProvider: TranslationProviderModel.StructuredTranslationProvider? = nil,
         defaults: UserDefaults = .standard,
         onFinish: @escaping () -> Void = {},
     ) {
@@ -56,6 +48,7 @@ struct TranslationProviderView: View {
             wrappedValue: TranslationProviderModel(
                 serviceFactory: serviceFactory,
                 additionalPromptProvider: additionalPromptProvider,
+                structuredTranslationProvider: structuredTranslationProvider,
             ),
         )
         _selectedModelIdentifier = AppStorage(
@@ -66,11 +59,6 @@ struct TranslationProviderView: View {
         _selectedLanguageHint = AppStorage(
             wrappedValue: "",
             "wiki.qaq.fd.tp.selectedLanguageHint",
-            store: defaults,
-        )
-        _structuredTranslation = AppStorage(
-            wrappedValue: false,
-            "wiki.qaq.fd.tp.structuredTranslation",
             store: defaults,
         )
     }
@@ -91,7 +79,6 @@ struct TranslationProviderView: View {
         .animation(.spring, value: translationModel.isTranslating)
         .animation(.spring, value: selectedModelIdentifier)
         .animation(.spring, value: selectedLanguageHint)
-        .animation(.spring, value: structuredTranslation)
         .onAppear {
             guard translateOnAppear else { return }
             translateOnAppear = false
@@ -111,7 +98,6 @@ struct TranslationProviderView: View {
             inputText: inputText,
             model: model,
             language: targetLanguage,
-            structured: effectiveStructuredTranslation,
         )
     }
 

@@ -75,6 +75,20 @@ extension SettingController.SettingContent {
             stackView.addArrangedSubview(SeparatorView())
             stackView.addArrangedSubviewWithMargin(EditorBehavior.pasteAsFileConfigurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
+
+            #if !targetEnvironment(macCatalyst)
+                stackView.addArrangedSubviewWithMargin(
+                    ConfigurableSectionHeaderView().with(
+                        header: "Translation",
+                    ),
+                ) { $0.bottom /= 2 }
+                stackView.addArrangedSubview(SeparatorView())
+
+                stackView.addArrangedSubviewWithMargin(
+                    TranslationSettings.structuredTranslationConfigurableObject.createView(),
+                )
+                stackView.addArrangedSubview(SeparatorView())
+            #endif
         }
     }
 }

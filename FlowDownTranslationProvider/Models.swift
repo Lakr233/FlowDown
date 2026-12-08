@@ -85,6 +85,20 @@ func readSharedPrivateCloudComputeEnabled(from url: URL? = AppGroup.sharedPrivat
     return true
 }
 
+/// Reads the Structured Translation switch written by the main app into the App Group.
+/// Defaults to `false` when the file is absent.
+func readSharedStructuredTranslationEnabled(
+    from url: URL? = AppGroup.sharedStructuredTranslationEnabledURL,
+) -> Bool {
+    guard let url,
+          let data = try? Data(contentsOf: url)
+    else { return false }
+    let value = String(decoding: data, as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    return value == "1" || value == "true"
+}
+
 func isPrivateCloudComputeAvailableForTranslation() -> Bool {
     #if DEBUG
         if let raw = ProcessInfo.processInfo.environment["FLOWDOWN_PCC_FIXTURE"],

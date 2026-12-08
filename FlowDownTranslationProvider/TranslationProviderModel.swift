@@ -15,6 +15,7 @@ import SwiftUI
 final class TranslationProviderModel: ObservableObject {
     typealias ServiceFactory = (TranslationModelOption) throws -> any ChatService
     typealias AdditionalPromptProvider = () -> String
+    typealias StructuredTranslationProvider = () -> Bool
 
     static let outputTranslationToolName = "output_translation"
 
@@ -71,14 +72,17 @@ final class TranslationProviderModel: ObservableObject {
 
     private let serviceFactory: ServiceFactory?
     private let additionalPromptProvider: AdditionalPromptProvider
+    private let structuredTranslationProvider: StructuredTranslationProvider
     private var translationTask: Task<Void, Never>?
 
     init(
         serviceFactory: ServiceFactory? = nil,
         additionalPromptProvider: AdditionalPromptProvider? = nil,
+        structuredTranslationProvider: StructuredTranslationProvider? = nil,
     ) {
         self.serviceFactory = serviceFactory
         self.additionalPromptProvider = additionalPromptProvider ?? Self.defaultAdditionalPrompt
+        self.structuredTranslationProvider = structuredTranslationProvider ?? { readSharedStructuredTranslationEnabled() }
     }
 
     deinit {
@@ -89,10 +93,11 @@ final class TranslationProviderModel: ObservableObject {
         inputText: String,
         model: TranslationModelOption,
         language: String,
-        structured: Bool = false,
+        structured: Bool? = nil,
     ) {
         translationTask?.cancel()
-        let useStructured = structured && model.supportsTools
+        let requestedStructured = structured ?? structuredTranslationProvider()
+        let useStructured = requestedStructured && model.supportsTools
         activeModeIsStructured = useStructured
         translationRevision += 1
         isTranslating = true

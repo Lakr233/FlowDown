@@ -1,4 +1,5 @@
 @preconcurrency @testable import FlowDown
+import ConfigurableKit
 import Foundation
 import Testing
 
@@ -61,6 +62,39 @@ struct ModelManagerAppGroupPromptTests {
 
         try ModelManager.writeSharedPrivateCloudComputeEnabled(true, to: url)
         #expect(readSharedPrivateCloudComputeEnabled(from: url) == true)
+    }
+
+    @Test
+    func `sharedStructuredTranslationEnabled round-trips false and true and defaults to false when missing`() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root
+            .appendingPathComponent("Translation")
+            .appendingPathComponent("StructuredTranslationEnabled.txt")
+
+        #expect(readSharedStructuredTranslationEnabled(from: url) == false)
+
+        try TranslationSettings.writeSharedStructuredTranslationEnabled(true, to: url)
+        #expect(readSharedStructuredTranslationEnabled(from: url) == true)
+
+        try TranslationSettings.writeSharedStructuredTranslationEnabled(false, to: url)
+        #expect(readSharedStructuredTranslationEnabled(from: url) == false)
+    }
+
+    @Test
+    func `TranslationSettings defaults to false and persists changes`() {
+        let suiteName = "TranslationSettingsTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let storage = UserDefaultKeyValueStorage(suite: defaults)
+
+        #expect(TranslationSettings.isStructuredTranslationEnabled(storage: storage) == false)
+
+        TranslationSettings.setStructuredTranslationEnabled(true, storage: storage)
+        #expect(TranslationSettings.isStructuredTranslationEnabled(storage: storage) == true)
+
+        TranslationSettings.setStructuredTranslationEnabled(false, storage: storage)
+        #expect(TranslationSettings.isStructuredTranslationEnabled(storage: storage) == false)
     }
 
     private func makeTemporaryDirectory() -> URL {
