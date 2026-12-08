@@ -32,4 +32,18 @@ enum AppGroup {
             .appendingPathComponent("Prompts")
             .appendingPathComponent("Additional.txt")
     }
+
+    /// The app writes this file and FlowDownTranslationProvider, which links this source file, reads it.
+    static var sharedPrivateCloudComputeEnabledURL: URL? {
+        flowDownDirectoryURL?
+            .appendingPathComponent("Models")
+            .appendingPathComponent("PrivateCloudComputeEnabled.txt")
+    }
+
+    /// The app writes this file and FlowDownTranslationProvider, which links this source file, reads it.
+    static var sharedStructuredTranslationEnabledURL: URL? {
+        flowDownDirectoryURL?
+            .appendingPathComponent("Translation")
+            .appendingPathComponent("StructuredTranslationEnabled.txt")
+    }
 }

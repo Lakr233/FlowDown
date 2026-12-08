@@ -5,32 +5,44 @@
 //  Created by qaq on 13/12/2025.
 //
 
-@preconcurrency import Storage
 import SwiftUI
-import TranslationUIProvider
 
-private extension CloudModel {
-    var buttonName: String {
-        if !name.isEmpty {
-            return name
+@MainActor
+struct TranslationProviderErrorBanner: View {
+    @ObservedObject var errorState: TranslationProviderModel.ErrorState
+
+    var body: some View {
+        Group {
+            if let message = errorState.message {
+                Text(message)
+                    .foregroundStyle(.red)
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .transition(.opacity)
+            }
         }
-        return model_identifier
+        .animation(.spring, value: errorState.message)
     }
 }
 
-extension TranslationProviderView {
+@MainActor
+struct TranslationProviderFooterControls: View {
+    let models: [TranslationModelOption]
+    let selectedModel: TranslationModelOption?
+    let targetLanguage: String
+    let canTranslate: Bool
+    let onSelectModel: (String) -> Void
+    let onSelectLanguage: (String) -> Void
+    let onRetry: () -> Void
+    let onCopy: () -> Void
+
     private var controlText: String {
-        "\(selectedModel?.buttonName ?? "") - \(targetLanguage)"
+        "\(selectedModel?.displayName ?? "") - \(targetLanguage)"
     }
 
-    var footer: some View {
+    var body: some View {
         VStack(spacing: 8) {
-            if let translationError = translationModel.translationError {
-                Text(translationError.localizedDescription)
-                    .foregroundStyle(.red)
-                    .font(.caption)
-                    .transition(.opacity)
-            }
             HStack {
                 buttons
             }
@@ -40,6 +52,8 @@ extension TranslationProviderView {
                 .opacity(0.5)
                 .contentTransition(.numericText())
                 .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 
@@ -47,12 +61,11 @@ extension TranslationProviderView {
     private var buttons: some View {
         Menu {
             ForEach(models) { model in
-                Toggle(model.buttonName, isOn: .init(get: {
-                    selectedModelIdentifier == model.id
+                Toggle(model.displayName, isOn: .init(get: {
+                    selectedModel?.id == model.id
                 }, set: { newValue in
                     if newValue {
-                        selectedModelIdentifier = model.id
-                        translate()
+                        onSelectModel(model.id)
                     }
                 }))
             }
@@ -61,11 +74,12 @@ extension TranslationProviderView {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.modelMenuButton")
+
         Menu {
             ForEach(CommonTranslationLanguage.allCases) { language in
                 Button(language.title) {
-                    selectedLanguageHint = language.localizedDescription
-                    translate()
+                    onSelectLanguage(language.localizedDescription)
                 }
             }
         } label: {
@@ -73,21 +87,22 @@ extension TranslationProviderView {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.languageMenuButton")
+
         Button {
-            translate()
+            onRetry()
         } label: {
             IconButtonContainer(icon: "arrow.clockwise", foregroundColor: .primary)
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.retryButton")
+
         Button {
-            let text = translationModel.copyableResult
-            if !text.isEmpty {
-                UIPasteboard.general.string = text
-            }
-            context.finish(translation: nil)
+            onCopy()
         } label: {
-            IconButtonContainer(icon: "doc.on.doc.fill", foregroundColor: .accent)
+            IconButtonContainer(icon: "doc.on.doc.fill", foregroundColor: .accentColor, isEmphasized: true)
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.copyButton")
     }
 }

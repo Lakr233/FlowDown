@@ -65,7 +65,9 @@ class ModelManager: NSObject {
         key: ModelManager.privateCloudComputeEnabledKey,
         defaultValue: true,
     )
-    var privateCloudComputeEnabled: Bool
+    var privateCloudComputeEnabled: Bool {
+        didSet { dumpPrivateCloudComputeEnabledToAppGroup() }
+    }
 
     @TypedStorage(key: "Model.Default.Conversation", defaultValue: "")
     // swiftformat:disable:next redundantFileprivate
@@ -135,8 +137,9 @@ class ModelManager: NSObject {
                 self?.dumpEligibleModelsToAppGroup()
             }
             .store(in: &cancellables)
-        // Mirror the stored value at launch.
+        // Mirror the stored values at launch.
         dumpAdditionalPromptToAppGroup()
+        dumpPrivateCloudComputeEnabledToAppGroup()
 
         NotificationCenter.default.publisher(for: SyncEngine.CloudModelChanged)
             .debounce(for: .seconds(2), scheduler: RunLoop.main)
@@ -336,6 +339,30 @@ class ModelManager: NSObject {
             withIntermediateDirectories: true,
         )
         try Data(trimmed.utf8).write(to: url, options: .atomic)
+    }
+
+    /// Shares the Private Cloud Compute switch with the translation extension, which cannot read the app's settings.
+    func dumpPrivateCloudComputeEnabledToAppGroup() {
+        guard let url = AppGroup.sharedPrivateCloudComputeEnabledURL else {
+            Logger.model.errorFile("unable to determine app group location, skipping private cloud compute setting sync")
+            return
+        }
+        do {
+            try Self.writeSharedPrivateCloudComputeEnabled(privateCloudComputeEnabled, to: url)
+        } catch {
+            Logger.model.errorFile(
+                "unable to write private cloud compute setting on \(url.path) with error \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// Writes `"1"` or `"0"` to `url` so extensions can read the Private Cloud Compute preference.
+    static func writeSharedPrivateCloudComputeEnabled(_ enabled: Bool, to url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+        )
+        try Data((enabled ? "1" : "0").utf8).write(to: url, options: .atomic)
     }
 }
 

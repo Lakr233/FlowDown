@@ -18,6 +18,6 @@ func print(_ items: Any..., separator: String = " ", terminator: String = "\n") 
 
 print("[*] starting translation provider")
 
-_ = scanModels()
+_ = scanTranslationModels()
 
 try TranslationProviderExtension.main()

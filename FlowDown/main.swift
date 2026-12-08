@@ -22,6 +22,11 @@ let disposableResourcesDir = FileManager.default
     .appendingPathComponent("DisposableResources")
 
 private func boot() throws -> Never {
+    #if DEBUG
+        if let locale = ProcessInfo.processInfo.environment["FLOWDOWN_HARNESS_LOCALE"], !locale.isEmpty {
+            UserDefaults.standard.set([locale], forKey: "AppleLanguages")
+        }
+    #endif
     #if !targetEnvironment(simulator)
         // refuse to run unsandboxed
         let sandboxTestDir = URL(fileURLWithPath: "/tmp/sandbox.test.\(UUID().uuidString)")

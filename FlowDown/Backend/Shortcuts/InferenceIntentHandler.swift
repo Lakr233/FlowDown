@@ -13,6 +13,14 @@ import UIKit
 import UniformTypeIdentifiers
 
 enum InferenceIntentHandler {
+    enum QuickReplyTitleSource: Equatable {
+        /// Derives the title from the user's trimmed input message.
+        case userMessage
+        /// Uses an explicit custom title hint (or falls back to the time-based
+        /// title when `nil` / blank), avoiding system-authored prompt text.
+        case custom(String?)
+    }
+
     struct Options {
         let allowsImages: Bool
         let allowsAudio: Bool
@@ -21,17 +29,20 @@ enum InferenceIntentHandler {
         /// returned value is the raw JSON arguments of that call. Requires a
         /// model with tool call capability.
         let forcedTool: ChatRequestBody.Tool?
+        let titleSource: QuickReplyTitleSource
 
         init(
             allowsImages: Bool,
             allowsAudio: Bool = false,
             saveToConversation: Bool = false,
             forcedTool: ChatRequestBody.Tool? = nil,
+            titleSource: QuickReplyTitleSource = .userMessage,
         ) {
             self.allowsImages = allowsImages
             self.allowsAudio = allowsAudio
             self.saveToConversation = saveToConversation
             self.forcedTool = forcedTool
+            self.titleSource = titleSource
         }
     }
 
@@ -69,14 +80,16 @@ enum InferenceIntentHandler {
             String,
             String,
             Date,
-        ) -> Void = { modelIdentifier, userMessage, attachments, response, reasoning, date in
-            InferenceIntentHandler.persistQuickReplyConversation(
+            String?,
+        ) -> Void = { modelIdentifier, userMessage, attachments, response, reasoning, date, titleSource in
+            _ = InferenceIntentHandler.persistQuickReplyConversation(
                 modelIdentifier: modelIdentifier,
                 userMessage: userMessage,
                 attachments: attachments,
                 response: response,
                 reasoning: reasoning,
                 date: date,
+                titleSource: titleSource,
             )
         }
 
@@ -221,6 +234,12 @@ enum InferenceIntentHandler {
 
         if options.saveToConversation {
             let now = dependencies.clock()
+            let resolvedTitleSource: String? = switch options.titleSource {
+            case .userMessage:
+                trimmedMessage
+            case let .custom(hint):
+                hint
+            }
             await dependencies.persistConversation(
                 modelIdentifier,
                 trimmedMessage,
@@ -228,6 +247,7 @@ enum InferenceIntentHandler {
                 response,
                 trimmedReasoning,
                 now,
+                resolvedTitleSource,
             )
         }
 
@@ -373,17 +393,19 @@ enum InferenceIntentHandler {
         return ext.isEmpty ? nil : ext
     }
 
-    @MainActor
-    private static func persistQuickReplyConversation(
-        modelIdentifier: ModelManager.ModelIdentifier,
-        userMessage: String,
-        attachments: [RichEditorView.Object.Attachment],
-        response: String,
-        reasoning: String,
+    static let quickReplyIconEmoji = "💨"
+
+    static func quickReplyTitle(
+        from titleSource: String?,
         date: Date,
-    ) {
+        locale: Locale = .current,
+    ) -> String {
+        if let titleSource, let prefix = ConversationFallbackTitle.make(from: titleSource) {
+            return prefix
+        }
+
         let formatter = DateFormatter()
-        formatter.locale = .current
+        formatter.locale = locale
         formatter.dateStyle = .none
         formatter.timeStyle = .short
         let suffix = formatter.string(from: date)
@@ -391,9 +413,22 @@ enum InferenceIntentHandler {
         let titleFormat = String(
             localized: "Quick Reply %@",
         )
-        let title = String(format: titleFormat, suffix)
+        return String(format: titleFormat, suffix)
+    }
 
-        let iconData = "💨".textToImage(size: 128)?.pngData() ?? Data()
+    @discardableResult
+    @MainActor
+    static func persistQuickReplyConversation(
+        modelIdentifier: ModelManager.ModelIdentifier,
+        userMessage: String,
+        attachments: [RichEditorView.Object.Attachment],
+        response: String,
+        reasoning: String,
+        date: Date,
+        titleSource: String?,
+    ) -> Conversation {
+        let title = quickReplyTitle(from: titleSource, date: date)
+        let iconData = quickReplyIconEmoji.textToImage(size: 128)?.pngData() ?? Data()
 
         let conversation = ConversationManager.shared.createNewConversation { conv in
             conv.update(\.icon, to: iconData)
@@ -426,5 +461,6 @@ enum InferenceIntentHandler {
 
         session.save()
         session.notifyMessagesDidChange()
+        return conversation
     }
 }

@@ -38,6 +38,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         EditorBehavior.subscribeToConfigurableItem()
         MarkdownTheme.subscribeToConfigurableItem()
         MessageContentWidth.subscribeToConfigurableItem()
+        TranslationSettings.subscribeToConfigurableItem()
         ScrubberConfiguration.setup() // build access control rule
         ModelManager.removeRetiredSettings()
         RetiredAudioSettings.remove()

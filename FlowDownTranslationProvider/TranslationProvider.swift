@@ -15,7 +15,10 @@ class TranslationProviderExtension: TranslationUIProviderExtension {
 
     var body: some TranslationUIProviderExtensionScene {
         TranslationUIProviderSelectedTextScene { context in
-            TranslationProviderView(context: context)
+            TranslationProviderView(
+                initialInputText: context.inputText.map { NSAttributedString($0).string } ?? "",
+                onFinish: { context.finish(translation: nil) },
+            )
         }
     }
 }
