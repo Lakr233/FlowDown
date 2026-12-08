@@ -11,43 +11,26 @@ extension TranslationProviderView {
     @ViewBuilder
     var content: some View {
         if canTranslate {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !translationModel.translationSegmentedResult.isEmpty {
-                        ForEach(translationModel.translationSegmentedResult) { segment in
-                            TranslateSegmentView(segment: segment)
-                        }
-                        .transition(.opacity)
-                    } else if !translationModel.translationPlainResult.isEmpty {
-                        Text(translationModel.translationPlainResult)
-                            .textSelection(.enabled)
-                            .font(.body)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .contentTransition(.numericText())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if !translationModel.isTranslating {
-                        Text("(Empty Content)")
-                            .opacity(0.5)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                    }
-                    if translationModel.isTranslating {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                            .transition(.opacity)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            TranslationResultListView(
+                revision: translationModel.translationRevision,
+                isStructured: translationModel.activeModeIsStructured,
+                plainText: translationModel.translationPlainResult,
+                segments: translationModel.translationSegmentedResult,
+                isTranslating: translationModel.isTranslating,
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ZStack {
                 if inputText.isEmpty {
                     Text("Please select text to translate")
+                        .multilineTextAlignment(.center)
                 } else if models.isEmpty {
-                    Text("No cloud models available for translation. Please add cloud models in FlowDown app.")
+                    Text("No models available for translation. Add a cloud model or enable Apple Intelligence PCC in FlowDown.")
+                        .multilineTextAlignment(.center)
                 }
             }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

@@ -54,6 +54,12 @@ extension MainController {
     }
 
     func scheduleWelcomeIfNeeded() {
+        #if DEBUG
+            if DebugTranslationAndQuickReplyHarness.isActive {
+                DebugTranslationAndQuickReplyHarness.runIfNeeded(in: self)
+                return
+            }
+        #endif
         // The app closed in the welcome's cloud model editor: a model left
         // blank there goes away.
         WelcomeExperience.discardBlankPendingCloudModelAtLaunch()

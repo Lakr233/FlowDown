@@ -10,10 +10,11 @@ import SwiftUI
 struct IconButtonContainer: View {
     let icon: String
     let foregroundColor: Color
+    var isEmphasized: Bool = false
 
     var body: some View {
         RoundedRectangle(cornerRadius: Self.cornerRadius)
-            .foregroundStyle(foregroundColor.opacity(foregroundColor == .accent ? 0.2 : 0.1))
+            .foregroundStyle(foregroundColor.opacity(isEmphasized ? 0.2 : 0.1))
             .overlay {
                 Image(systemName: icon)
                     .fontWeight(.semibold)

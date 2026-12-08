@@ -75,10 +75,30 @@ struct TranscribeAudioIntent: AppIntent {
                 allowsImages: false,
                 allowsAudio: true,
                 saveToConversation: saveToConversation,
+                titleSource: .custom(Self.conversationTitleHint(from: audio)),
             ),
         )
 
         let dialog = IntentDialog(.init(stringLiteral: response))
         return .result(value: response, dialog: dialog)
+    }
+
+    static func conversationTitleHint(from file: IntentFile) -> String? {
+        let filename = file.filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !filename.isEmpty {
+            let base = (filename as NSString).deletingPathExtension
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !base.isEmpty {
+                return base
+            }
+        }
+        if let url = file.fileURL {
+            let base = url.deletingPathExtension().lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !base.isEmpty {
+                return base
+            }
+        }
+        return nil
     }
 }

@@ -26,6 +26,10 @@
 		506837F32EED628000EBF35F /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = 506837F22EED628000EBF35F /* Storage */; };
 		506837F42EED62CB00EBF35F /* ChatClientKit in Embed Frameworks */ = {isa = PBXBuildFile; productRef = ED16359B2D5C5BDA0081BD0B /* ChatClientKit */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		506837FA2EED63FB00EBF35F /* Storage in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 50C9035A2D428DAD00E6E3A8 /* Storage */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		5071B0012F91A00100EBF35F /* ListViewKit in Frameworks */ = {isa = PBXBuildFile; productRef = 5071B0022F91A00100EBF35F /* ListViewKit */; };
+		5071B0032F91A00100EBF35F /* MarkdownView in Frameworks */ = {isa = PBXBuildFile; productRef = 5071B0042F91A00100EBF35F /* MarkdownView */; };
+		5071B0052F91A00100EBF35F /* Litext in Frameworks */ = {isa = PBXBuildFile; productRef = 5071B0062F91A00100EBF35F /* Litext */; };
+		5071B0072F91A00100EBF35F /* LitextAnimation in Frameworks */ = {isa = PBXBuildFile; productRef = 5071B0082F91A00100EBF35F /* LitextAnimation */; };
 		5078496A2D285B5900B1F430 /* MarkdownView in Frameworks */ = {isa = PBXBuildFile; productRef = 507849692D285B5900B1F430 /* MarkdownView */; };
 		5081A0142D6DBBBA0079ECBE /* RunestoneEditor in Frameworks */ = {isa = PBXBuildFile; productRef = 5081A0132D6DBBBA0079ECBE /* RunestoneEditor */; };
 		509038622FB0EB8500110DDB /* iCalendarParser in Frameworks */ = {isa = PBXBuildFile; productRef = 509038612FB0EB8500110DDB /* iCalendarParser */; };
@@ -209,6 +213,10 @@
 			files = (
 				506837F32EED628000EBF35F /* Storage in Frameworks */,
 				5053972E2EED55AF00655FF7 /* ChatClientKit in Frameworks */,
+				5071B0012F91A00100EBF35F /* ListViewKit in Frameworks */,
+				5071B0032F91A00100EBF35F /* MarkdownView in Frameworks */,
+				5071B0052F91A00100EBF35F /* Litext in Frameworks */,
+				5071B0072F91A00100EBF35F /* LitextAnimation in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -326,6 +334,10 @@
 			packageProductDependencies = (
 				5053972D2EED55AF00655FF7 /* ChatClientKit */,
 				506837F22EED628000EBF35F /* Storage */,
+				5071B0022F91A00100EBF35F /* ListViewKit */,
+				5071B0042F91A00100EBF35F /* MarkdownView */,
+				5071B0062F91A00100EBF35F /* Litext */,
+				5071B0082F91A00100EBF35F /* LitextAnimation */,
 			);
 			productName = FlowDownTranslationProvider;
 			productReference = 5017A3E82EED53FD0023F420 /* FlowDownTranslationProvider.appex */;
@@ -1374,6 +1386,26 @@
 		506837F22EED628000EBF35F /* Storage */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = Storage;
+		};
+		5071B0022F91A00100EBF35F /* ListViewKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50DDB16F2DDF16F200351E46 /* XCRemoteSwiftPackageReference "ListViewKit" */;
+			productName = ListViewKit;
+		};
+		5071B0042F91A00100EBF35F /* MarkdownView */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50A350B92DE4B5C3008F094E /* XCRemoteSwiftPackageReference "MarkdownView" */;
+			productName = MarkdownView;
+		};
+		5071B0062F91A00100EBF35F /* Litext */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50A350BA2F20A00000B1F430 /* XCRemoteSwiftPackageReference "Litext" */;
+			productName = Litext;
+		};
+		5071B0082F91A00100EBF35F /* LitextAnimation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50A350BA2F20A00000B1F430 /* XCRemoteSwiftPackageReference "Litext" */;
+			productName = LitextAnimation;
 		};
 		507849692D285B5900B1F430 /* MarkdownView */ = {
 			isa = XCSwiftPackageProductDependency;

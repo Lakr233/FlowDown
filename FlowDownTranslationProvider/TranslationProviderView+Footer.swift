@@ -5,22 +5,12 @@
 //  Created by qaq on 13/12/2025.
 //
 
-@preconcurrency import Storage
 import SwiftUI
-import TranslationUIProvider
-
-private extension CloudModel {
-    var buttonName: String {
-        if !name.isEmpty {
-            return name
-        }
-        return model_identifier
-    }
-}
+import UIKit
 
 extension TranslationProviderView {
     private var controlText: String {
-        "\(selectedModel?.buttonName ?? "") - \(targetLanguage)"
+        "\(selectedModel?.displayName ?? "") - \(targetLanguage)"
     }
 
     var footer: some View {
@@ -29,7 +19,12 @@ extension TranslationProviderView {
                 Text(translationError.localizedDescription)
                     .foregroundStyle(.red)
                     .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
                     .transition(.opacity)
+            }
+            if canTranslate {
+                structuredTranslationToggle
             }
             HStack {
                 buttons
@@ -40,15 +35,44 @@ extension TranslationProviderView {
                 .opacity(0.5)
                 .contentTransition(.numericText())
                 .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
+    }
+
+    private var structuredTranslationToggle: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(
+                String(localized: "Structured Translation"),
+                isOn: Binding(
+                    get: { selectedModelSupportsTools ? structuredTranslation : false },
+                    set: { newValue in
+                        guard selectedModelSupportsTools else { return }
+                        structuredTranslation = newValue
+                        translate()
+                    },
+                ),
+            )
+            .font(.subheadline)
+            .disabled(!selectedModelSupportsTools)
+
+            if !selectedModelSupportsTools {
+                Text("Current model does not support tool calling.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
     }
 
     @ViewBuilder
     private var buttons: some View {
         Menu {
             ForEach(models) { model in
-                Toggle(model.buttonName, isOn: .init(get: {
-                    selectedModelIdentifier == model.id
+                Toggle(model.displayName, isOn: .init(get: {
+                    selectedModel?.id == model.id
                 }, set: { newValue in
                     if newValue {
                         selectedModelIdentifier = model.id
@@ -61,6 +85,8 @@ extension TranslationProviderView {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.modelMenuButton")
+
         Menu {
             ForEach(CommonTranslationLanguage.allCases) { language in
                 Button(language.title) {
@@ -73,21 +99,26 @@ extension TranslationProviderView {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.languageMenuButton")
+
         Button {
             translate()
         } label: {
             IconButtonContainer(icon: "arrow.clockwise", foregroundColor: .primary)
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.retryButton")
+
         Button {
             let text = translationModel.copyableResult
             if !text.isEmpty {
                 UIPasteboard.general.string = text
             }
-            context.finish(translation: nil)
+            onFinish()
         } label: {
-            IconButtonContainer(icon: "doc.on.doc.fill", foregroundColor: .accent)
+            IconButtonContainer(icon: "doc.on.doc.fill", foregroundColor: .accentColor, isEmphasized: true)
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("translation.copyButton")
     }
 }

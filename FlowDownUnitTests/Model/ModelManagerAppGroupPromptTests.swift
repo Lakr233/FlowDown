@@ -46,6 +46,23 @@ struct ModelManagerAppGroupPromptTests {
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 
+    @Test
+    func `sharedPrivateCloudComputeEnabled round-trips true and false and defaults to true when missing`() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root
+            .appendingPathComponent("Models")
+            .appendingPathComponent("PrivateCloudComputeEnabled.txt")
+
+        #expect(readSharedPrivateCloudComputeEnabled(from: url) == true)
+
+        try ModelManager.writeSharedPrivateCloudComputeEnabled(false, to: url)
+        #expect(readSharedPrivateCloudComputeEnabled(from: url) == false)
+
+        try ModelManager.writeSharedPrivateCloudComputeEnabled(true, to: url)
+        #expect(readSharedPrivateCloudComputeEnabled(from: url) == true)
+    }
+
     private func makeTemporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("ModelManagerAppGroupPromptTests-\(UUID().uuidString)")

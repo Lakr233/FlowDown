@@ -64,6 +64,7 @@ struct ShortcutIntentSmokeTests {
             #expect(userText == "Hello FlowDown")
             #expect(persisted?.modelIdentifier == "shortcut-model")
             #expect(persisted?.userMessage == "Hello FlowDown")
+            #expect(persisted?.titleSource == "Hello FlowDown")
             #expect(persisted?.attachments.count == 0)
             #expect(persisted?.response == "Generated reply")
         }
@@ -203,6 +204,7 @@ struct ShortcutIntentSmokeTests {
                 return false
             }) == true)
             #expect(persisted?.modelIdentifier == "audio-model")
+            #expect(persisted?.titleSource == "sample")
             #expect(persisted?.attachments.count == 1)
             #expect(persisted?.response == "Transcribed speech")
         }
@@ -216,6 +218,7 @@ private extension ShortcutIntentSmokeTests {
             let userMessage: String
             let attachments: [RichEditorView.Object.Attachment]
             let response: String
+            let titleSource: String?
         }
 
         var resolvedModel: ShortcutsEntities.ModelEntity?
@@ -252,13 +255,14 @@ private extension ShortcutIntentSmokeTests {
             recorder.streamedMessages.append(messages)
             return makeResponseStream([.text(responseText)])
         }
-        dependencies.persistConversation = { modelIdentifier, userMessage, attachments, response, _, _ in
+        dependencies.persistConversation = { modelIdentifier, userMessage, attachments, response, _, _, titleSource in
             recorder.persisted.append(
                 .init(
                     modelIdentifier: modelIdentifier,
                     userMessage: userMessage,
                     attachments: attachments,
                     response: response,
+                    titleSource: titleSource,
                 ),
             )
         }
