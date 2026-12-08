@@ -76,7 +76,10 @@ struct WideLayoutEdgeBlurTests {
             #expect(!topBlur.isHidden)
             // Clear while the list rests at its top, so the first message is
             // never blurred; full once the list scrolls past the fade.
-            let scrollView = listView.listView
+            // As a UIScrollView: ListView's own `contentOffset` is final, so
+            // writing through it skips the Objective-C setter, and with it the
+            // key-value notice the chat follows. A real scroll goes through it.
+            let scrollView: UIScrollView = listView.listView
             let restingOffset = CGPoint(x: scrollView.contentOffset.x, y: -scrollView.adjustedContentInset.top)
             scrollView.contentOffset = restingOffset
             #expect(topBlur.alpha == 0, "the top blur shows over a list at rest")
