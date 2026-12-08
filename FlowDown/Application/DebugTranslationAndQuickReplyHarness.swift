@@ -134,8 +134,34 @@
             let inputText: String
             let chunks: [ChatResponseChunk]
             let structuredEnabled: Bool
+            var chunkInterval: Duration = .milliseconds(80)
 
             switch scenario {
+            case "pcc_streaming":
+                models = [.privateCloudCompute, .cloud(cloudWithTools), .cloud(cloudNoTools)]
+                defaults.set(PrivateCloudComputeIdentity.modelIdentifier, forKey: "wiki.qaq.fd.tp.selectedModelIdentifier")
+                defaults.set("中文（普通话，简体）", forKey: "wiki.qaq.fd.tp.selectedLanguageHint")
+                structuredEnabled = false
+                chunkInterval = .milliseconds(110)
+                inputText = """
+                Private Cloud Compute streams translated Markdown smoothly while keeping footer menus responsive.
+                """
+                let tokens = [
+                    "**Private Cloud Compute** ", "正在持续流式输出译文，", "与此同时底部的", "模型选择菜单与", "目标语言菜单",
+                    "都应保持完全可点击、", "正常弹出，", "不会被刷新过程打断。\n\n",
+                    "- 第一点：", "流式内容更新", "仅限于结果列表区域，", "不会触发底部按钮重绘。\n",
+                    "- 第二点：", "使用 `ListViewKit` 与 ", "`MarkdownView` ", "平滑呈现增量文字。\n",
+                    "- 第三点：", "随时可以切换模型、", "更改语言或重新翻译，", "交互始终顺畅稳定。\n\n",
+                    "持续流式验证中：", "第一段，", "第二段，", "第三段，", "第四段，",
+                    "第五段，", "第六段，", "第七段，", "第八段，", "第九段，",
+                    "第十段，", "第十一段，", "第十二段，", "第十三段，", "第十四段，",
+                    "第十五段，", "第十六段，", "第十七段，", "第十八段，", "第十九段，",
+                    "第二十段，", "第二十一段，", "第二十二段，", "第二十三段，", "第二十四段，",
+                    "第二十五段，", "第二十六段，", "第二十七段，", "第二十八段，", "第二十九段，",
+                    "第三十段，", "流式传输验证完成。",
+                ]
+                chunks = tokens.map { .text($0) }
+
             case "pcc_plain":
                 models = [.privateCloudCompute]
                 defaults.set(PrivateCloudComputeIdentity.modelIdentifier, forKey: "wiki.qaq.fd.tp.selectedModelIdentifier")
@@ -211,7 +237,7 @@
                 initialInputText: inputText,
                 availableModels: models,
                 serviceFactory: { _ in
-                    ScriptedTranslationChatService(chunks: chunks)
+                    ScriptedTranslationChatService(chunks: chunks, chunkInterval: chunkInterval)
                 },
                 additionalPromptProvider: { "" },
                 structuredTranslationProvider: { structuredEnabled },
@@ -274,17 +300,20 @@
     private final class ScriptedTranslationChatService: ChatService, @unchecked Sendable {
         let errorCollector = ErrorCollector.new()
         let chunks: [ChatResponseChunk]
+        let chunkInterval: Duration
 
-        init(chunks: [ChatResponseChunk]) {
+        init(chunks: [ChatResponseChunk], chunkInterval: Duration = .milliseconds(80)) {
             self.chunks = chunks
+            self.chunkInterval = chunkInterval
         }
 
         func streamingChat(body _: ChatRequestBody) async throws -> AnyAsyncSequence<ChatResponseChunk> {
             let scriptedChunks = chunks
+            let interval = chunkInterval
             return AnyAsyncSequence(AsyncThrowingStream { continuation in
                 let task = Task {
                     for chunk in scriptedChunks {
-                        try? await Task.sleep(for: .milliseconds(80))
+                        try? await Task.sleep(for: interval)
                         if Task.isCancelled { break }
                         continuation.yield(chunk)
                     }

@@ -6,23 +6,43 @@
 //
 
 import SwiftUI
-import UIKit
 
-extension TranslationProviderView {
-    private var controlText: String {
-        "\(selectedModel?.displayName ?? "") - \(targetLanguage)"
-    }
+@MainActor
+struct TranslationProviderErrorBanner: View {
+    @ObservedObject var errorState: TranslationProviderModel.ErrorState
 
-    var footer: some View {
-        VStack(spacing: 8) {
-            if let translationError = translationModel.translationError {
-                Text(translationError.localizedDescription)
+    var body: some View {
+        Group {
+            if let message = errorState.message {
+                Text(message)
                     .foregroundStyle(.red)
                     .font(.caption)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
                     .transition(.opacity)
             }
+        }
+        .animation(.spring, value: errorState.message)
+    }
+}
+
+@MainActor
+struct TranslationProviderFooterControls: View {
+    let models: [TranslationModelOption]
+    let selectedModel: TranslationModelOption?
+    let targetLanguage: String
+    let canTranslate: Bool
+    let onSelectModel: (String) -> Void
+    let onSelectLanguage: (String) -> Void
+    let onRetry: () -> Void
+    let onCopy: () -> Void
+
+    private var controlText: String {
+        "\(selectedModel?.displayName ?? "") - \(targetLanguage)"
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
             HStack {
                 buttons
             }
@@ -45,8 +65,7 @@ extension TranslationProviderView {
                     selectedModel?.id == model.id
                 }, set: { newValue in
                     if newValue {
-                        selectedModelIdentifier = model.id
-                        translate()
+                        onSelectModel(model.id)
                     }
                 }))
             }
@@ -60,8 +79,7 @@ extension TranslationProviderView {
         Menu {
             ForEach(CommonTranslationLanguage.allCases) { language in
                 Button(language.title) {
-                    selectedLanguageHint = language.localizedDescription
-                    translate()
+                    onSelectLanguage(language.localizedDescription)
                 }
             }
         } label: {
@@ -72,7 +90,7 @@ extension TranslationProviderView {
         .accessibilityIdentifier("translation.languageMenuButton")
 
         Button {
-            translate()
+            onRetry()
         } label: {
             IconButtonContainer(icon: "arrow.clockwise", foregroundColor: .primary)
         }
@@ -80,11 +98,7 @@ extension TranslationProviderView {
         .accessibilityIdentifier("translation.retryButton")
 
         Button {
-            let text = translationModel.copyableResult
-            if !text.isEmpty {
-                UIPasteboard.general.string = text
-            }
-            onFinish()
+            onCopy()
         } label: {
             IconButtonContainer(icon: "doc.on.doc.fill", foregroundColor: .accentColor, isEmphasized: true)
         }

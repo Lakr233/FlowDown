@@ -145,9 +145,11 @@ final class TranslationResultListContainerView: UIView {
         }
 
         guard entries != lastAppliedEntries else { return }
-        let hadContent = !lastAppliedEntries.isEmpty
+        let previousIDs = lastAppliedEntries.map(\.id)
+        let nextIDs = entries.map(\.id)
+        let structureChanged = !previousIDs.isEmpty && previousIDs != nextIDs
         lastAppliedEntries = entries
-        listView.apply(entries, animated: hadContent && !UIAccessibility.isReduceMotionEnabled)
+        listView.apply(entries, animated: structureChanged && !UIAccessibility.isReduceMotionEnabled)
     }
 
     private func refreshThemes() {

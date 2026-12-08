@@ -1,4 +1,5 @@
 @testable import ChatClientKit
+import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
 @preconcurrency import Storage
@@ -178,6 +179,57 @@ struct TranslationProviderTests {
         #expect(viewModel.activeModeIsStructured == true)
         #expect(viewModel.translationSegmentedResult.map(\.translated) == ["你好"])
         #expect(spy.receivedBodies.last?.tools?.count == 1)
+    }
+
+    @Test
+    func `errorState emits only when error changes and stays quiet during streaming chunks`() async throws {
+        var shouldFail = false
+        let spy = ChatServiceSpy(streamHandler: { _ in
+            if shouldFail {
+                throw NSError(
+                    domain: "TestError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Transient failure"],
+                )
+            }
+            return AnyAsyncSequence(makeResponseStream([
+                .text("Chunk 1 "),
+                .text("Chunk 2 "),
+                .text("Chunk 3 "),
+                .text("Chunk 4"),
+            ]))
+        })
+        let model = TranslationModelOption.cloud(makeCloudModel(capabilities: [.tool]))
+        let viewModel = TranslationProviderModel(
+            serviceFactory: { _ in spy },
+            additionalPromptProvider: { "" },
+        )
+
+        var errorStateChangeCount = 0
+        let cancellable = viewModel.errorState.objectWillChange.sink {
+            errorStateChangeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // Streaming plain text across multiple chunks must not notify errorState.
+        viewModel.translate(inputText: "Hello", model: model, language: "Chinese (Mandarin, Simplified)", structured: false)
+        await viewModel.waitForCurrentTranslation()
+        #expect(viewModel.errorState.message == nil)
+        #expect(errorStateChangeCount == 0)
+
+        // Failing request notifies errorState once with the error message.
+        shouldFail = true
+        viewModel.translate(inputText: "Hello", model: model, language: "Chinese (Mandarin, Simplified)", structured: false)
+        await viewModel.waitForCurrentTranslation()
+        #expect(viewModel.errorState.message == "Transient failure")
+        #expect(errorStateChangeCount == 1)
+
+        // Starting a clean retry clears errorState once, then stays quiet across streamed chunks.
+        shouldFail = false
+        viewModel.translate(inputText: "Hello", model: model, language: "Chinese (Mandarin, Simplified)", structured: false)
+        await viewModel.waitForCurrentTranslation()
+        #expect(viewModel.errorState.message == nil)
+        #expect(errorStateChangeCount == 2)
     }
 
     @Test

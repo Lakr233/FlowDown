@@ -7,9 +7,14 @@
 
 import SwiftUI
 
-extension TranslationProviderView {
-    @ViewBuilder
-    var content: some View {
+@MainActor
+struct TranslationProviderContentView: View {
+    @ObservedObject var translationModel: TranslationProviderModel
+    let canTranslate: Bool
+    let isInputTextEmpty: Bool
+    let areModelsEmpty: Bool
+
+    var body: some View {
         if canTranslate {
             TranslationResultListView(
                 revision: translationModel.translationRevision,
@@ -21,10 +26,10 @@ extension TranslationProviderView {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ZStack {
-                if inputText.isEmpty {
+                if isInputTextEmpty {
                     Text("Please select text to translate")
                         .multilineTextAlignment(.center)
-                } else if models.isEmpty {
+                } else if areModelsEmpty {
                     Text("No models available for translation. Add a cloud model or enable Apple Intelligence PCC in FlowDown.")
                         .multilineTextAlignment(.center)
                 }

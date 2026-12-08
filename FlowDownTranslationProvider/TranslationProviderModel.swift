@@ -13,6 +13,17 @@ import SwiftUI
 
 @MainActor
 final class TranslationProviderModel: ObservableObject {
+    @MainActor
+    final class ErrorState: ObservableObject {
+        @Published private(set) var message: String?
+
+        fileprivate func update(_ error: Error?) {
+            let nextMessage = error?.localizedDescription
+            guard message != nextMessage else { return }
+            message = nextMessage
+        }
+    }
+
     typealias ServiceFactory = (TranslationModelOption) throws -> any ChatService
     typealias AdditionalPromptProvider = () -> String
     typealias StructuredTranslationProvider = () -> Bool
@@ -54,9 +65,15 @@ final class TranslationProviderModel: ObservableObject {
         strict: true,
     )
 
+    let errorState = ErrorState()
+
     @Published private(set) var translationPlainResult: String = ""
     @Published private(set) var translationSegmentedResult: [TranslationSegment] = []
-    @Published private(set) var translationError: Error?
+    @Published private(set) var translationError: Error? {
+        didSet {
+            errorState.update(translationError)
+        }
+    }
     @Published private(set) var isTranslating: Bool = false
     @Published private(set) var activeModeIsStructured: Bool = false
     @Published private(set) var translationRevision: Int = 0

@@ -7,6 +7,18 @@
 
 import Storage
 import SwiftUI
+import UIKit
+
+/// Holds `TranslationProviderModel` without conforming to `ObservableObject`,
+/// keeping `TranslationProviderView` and its footer `Menu` controls completely
+/// isolated from streaming `@Published` updates.
+private final class TranslationModelBox {
+    let model: TranslationProviderModel
+
+    init(model: TranslationProviderModel) {
+        self.model = model
+    }
+}
 
 @MainActor
 struct TranslationProviderView: View {
@@ -14,7 +26,7 @@ struct TranslationProviderView: View {
     let onFinish: () -> Void
 
     @State var inputText: String
-    @StateObject var translationModel: TranslationProviderModel
+    @State private var modelBox: TranslationModelBox
     @AppStorage var selectedModelIdentifier: String
     @AppStorage var selectedLanguageHint: String
     @State var translateOnAppear = true
@@ -44,13 +56,12 @@ struct TranslationProviderView: View {
         models = availableModels ?? scanTranslationModels()
         self.onFinish = onFinish
         _inputText = State(initialValue: Self.normalizeInputText(initialInputText))
-        _translationModel = StateObject(
-            wrappedValue: TranslationProviderModel(
-                serviceFactory: serviceFactory,
-                additionalPromptProvider: additionalPromptProvider,
-                structuredTranslationProvider: structuredTranslationProvider,
-            ),
+        let model = TranslationProviderModel(
+            serviceFactory: serviceFactory,
+            additionalPromptProvider: additionalPromptProvider,
+            structuredTranslationProvider: structuredTranslationProvider,
         )
+        _modelBox = State(initialValue: TranslationModelBox(model: model))
         _selectedModelIdentifier = AppStorage(
             wrappedValue: "",
             "wiki.qaq.fd.tp.selectedModelIdentifier",
@@ -65,20 +76,47 @@ struct TranslationProviderView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            content
-                .opacity(booting ? 0 : 1)
-                .animation(.spring, value: booting)
+            TranslationProviderContentView(
+                translationModel: modelBox.model,
+                canTranslate: canTranslate,
+                isInputTextEmpty: inputText.isEmpty,
+                areModelsEmpty: models.isEmpty,
+            )
+            .opacity(booting ? 0 : 1)
+            .animation(.spring, value: booting)
             Divider()
                 .opacity(canTranslate ? 1 : 0)
-            footer
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 12)
+            VStack(spacing: 8) {
+                TranslationProviderErrorBanner(errorState: modelBox.model.errorState)
+                TranslationProviderFooterControls(
+                    models: models,
+                    selectedModel: selectedModel,
+                    targetLanguage: targetLanguage,
+                    canTranslate: canTranslate,
+                    onSelectModel: { modelID in
+                        selectedModelIdentifier = modelID
+                        translate()
+                    },
+                    onSelectLanguage: { language in
+                        selectedLanguageHint = language
+                        translate()
+                    },
+                    onRetry: {
+                        translate()
+                    },
+                    onCopy: {
+                        let text = modelBox.model.copyableResult
+                        if !text.isEmpty {
+                            UIPasteboard.general.string = text
+                        }
+                        onFinish()
+                    },
+                )
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
         }
-        .animation(.spring, value: translationModel.translationError?.localizedDescription)
-        .animation(.spring, value: translationModel.isTranslating)
-        .animation(.spring, value: selectedModelIdentifier)
-        .animation(.spring, value: selectedLanguageHint)
         .onAppear {
             guard translateOnAppear else { return }
             translateOnAppear = false
@@ -94,7 +132,7 @@ struct TranslationProviderView: View {
 
     func translate() {
         guard canTranslate, let model = selectedModel else { return }
-        translationModel.translate(
+        modelBox.model.translate(
             inputText: inputText,
             model: model,
             language: targetLanguage,
