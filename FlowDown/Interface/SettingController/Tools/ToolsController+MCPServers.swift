@@ -234,7 +234,9 @@ extension SettingController.SettingContent.ToolsController: UITableViewDelegate 
         point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
         guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath),
-              let server = MCPService.shared.server(with: clientId) else { return nil }
+              MCPService.shared.server(with: clientId) != nil else { return nil }
+
+        let isEnabled = MCPService.shared.isEnabled(for: clientId)
 
         var signIn: [UIMenuElement] = []
         if MCPService.shared.authorizationState(for: clientId).needsSignIn {
@@ -249,12 +251,10 @@ extension SettingController.SettingContent.ToolsController: UITableViewDelegate 
         let menu = UIMenu(children: [
             UIMenu(options: [.displayInline], children: signIn + [
                 UIAction(
-                    title: server.isEnabled ? String(localized: "Disable") : String(localized: "Enable"),
-                    image: UIImage(systemName: server.isEnabled ? "pause.circle" : "play.circle"),
+                    title: isEnabled ? String(localized: "Disable") : String(localized: "Enable"),
+                    image: UIImage(systemName: isEnabled ? "pause.circle" : "play.circle"),
                 ) { _ in
-                    MCPService.shared.edit(identifier: clientId) {
-                        $0.update(\.isEnabled, to: !$0.isEnabled)
-                    }
+                    MCPService.shared.setEnabled(!MCPService.shared.isEnabled(for: clientId), for: clientId)
                 },
             ]),
             UIMenu(options: [.displayInline], children: [

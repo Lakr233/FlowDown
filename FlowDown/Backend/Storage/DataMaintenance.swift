@@ -83,6 +83,7 @@ enum DataMaintenance {
         ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
         MCPService.shared.updateFromDatabase()
         MCPService.shared.purgeOrphanedAuthorization()
+        MCPService.shared.purgeOrphanedEnabledStates()
         ChatTemplateManager.shared.reloadFromStorage()
     }
 

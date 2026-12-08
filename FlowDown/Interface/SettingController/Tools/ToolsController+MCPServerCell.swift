@@ -79,14 +79,15 @@ extension SettingController.SettingContent.ToolsController {
             var descriptions: [String] = []
             descriptions.append(client.type.rawValue.uppercased())
 
+            let isEnabled = MCPService.shared.isEnabled(for: clientId)
             let authorization = MCPService.shared.authorizationState(for: clientId)
-            if client.isEnabled, client.connectionStatus != .connected, authorization.needsSignIn {
+            if isEnabled, client.connectionStatus != .connected, authorization.needsSignIn {
                 descriptions.append(String(localized: "Sign-In Required"))
                 configurableView.iconView.tintColor = .systemOrange
-            } else if client.isEnabled, client.connectionStatus != .connected, case .unsupported = authorization {
+            } else if isEnabled, client.connectionStatus != .connected, case .unsupported = authorization {
                 descriptions.append(String(localized: "Authorization Required"))
                 configurableView.iconView.tintColor = .systemRed
-            } else if client.isEnabled {
+            } else if isEnabled {
                 let connectionStatusText = getConnectionStatusText(client.connectionStatus)
                 descriptions.append(connectionStatusText)
 

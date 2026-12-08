@@ -270,14 +270,12 @@ extension ChatView: RichEditorView.Delegate {
           title: name,
           image: UIImage(systemName: "server.rack"),
           attributes: [.keepsMenuPresented],
-          state: server.isEnabled ? .on : .off,
+          state: MCPService.shared.isEnabled(for: server.id) ? .on : .off,
         ) { [weak self] _ in
           self?.applyToolSelectionChange(requestReload: requestReload) {
             // The menu stays open between picks, so read the stored value.
-            let target = !(MCPService.shared.server(with: server.id)?.isEnabled ?? server.isEnabled)
-            MCPService.shared.edit(identifier: server.id) {
-              $0.update(\.isEnabled, to: target)
-            }
+            let target = !MCPService.shared.isEnabled(for: server.id)
+            MCPService.shared.setEnabled(target, for: server.id)
             return target
           }
         }
