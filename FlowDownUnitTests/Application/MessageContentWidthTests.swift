@@ -56,6 +56,24 @@ struct MessageContentWidthTests {
     }
 
     @Test
+    func `an unknown stored value is replaced by the default at launch`() {
+        let storage = InMemoryKeyValueStorage()
+
+        ConfigurableKit.set(value: "fill", forKey: MessageContentWidth.storageKey, storage: storage)
+        #expect(MessageContentWidth.normalise(storage: storage) == .compact)
+        #expect(ConfigurableKit.value(forKey: MessageContentWidth.storageKey, storage: storage) == "compact")
+
+        // A known choice, or none at all, is left as it is.
+        MessageContentWidth.set(.relaxed, storage: storage)
+        #expect(MessageContentWidth.normalise(storage: storage) == .relaxed)
+        #expect(ConfigurableKit.value(forKey: MessageContentWidth.storageKey, storage: storage) == "relaxed")
+
+        let empty = InMemoryKeyValueStorage()
+        #expect(MessageContentWidth.normalise(storage: empty) == .compact)
+        #expect(empty.value(forKey: MessageContentWidth.storageKey) == nil)
+    }
+
+    @Test
     func `the publisher sends the current choice and then each change`() {
         let storage = InMemoryKeyValueStorage()
 

@@ -59,6 +59,19 @@ enum MessageContentWidth: String, CaseIterable {
         ConfigurableKit.set(value: value.rawValue, forKey: storageKey, storage: storage)
     }
 
+    /// The value in effect, with a stored value this build does not know — one
+    /// an older build wrote — replaced by the default: the settings row reads
+    /// its title from what is stored, and an unknown string would show as
+    /// itself there.
+    @discardableResult
+    static func normalise(storage: KeyValueStorage = ConfigurableKit.storage) -> MessageContentWidth {
+        let rawValue: String? = ConfigurableKit.value(forKey: storageKey, storage: storage)
+        if let rawValue, MessageContentWidth(rawValue: rawValue) == nil {
+            set(defaultValue, storage: storage)
+        }
+        return configured(storage: storage)
+    }
+
     /// The current value, then each change.
     static func publisher(storage: KeyValueStorage = ConfigurableKit.storage) -> AnyPublisher<MessageContentWidth, Never> {
         ConfigurableKit.publisher(forKey: storageKey, type: String.self, storage: storage)
@@ -76,7 +89,7 @@ enum MessageContentWidth: String, CaseIterable {
     @MainActor
     static func subscribeToConfigurableItem() {
         assert(cancellables.isEmpty)
-        current = configured()
+        current = normalise()
         publisher()
             .receive(on: RunLoop.main)
             .sink { value in
