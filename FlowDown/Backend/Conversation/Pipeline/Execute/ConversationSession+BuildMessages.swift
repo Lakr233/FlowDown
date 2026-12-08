@@ -130,6 +130,142 @@ extension ConversationSession {
         logger.debugFile("[*] encoded additional info to message \(message.objectId) with value \(dic)")
     }
 
+    func removeAdditionalInfoKeys(_ keys: [String], from message: Message) {
+        guard var existing = metadataDictionary(of: message) else { return }
+        var changed = false
+        for key in keys where existing.removeValue(forKey: key) != nil {
+            changed = true
+        }
+        guard changed else { return }
+        let data: Data? = existing.isEmpty
+            ? nil
+            : (try? JSONSerialization.data(withJSONObject: existing, options: [.fragmentsAllowed]))
+        message.update(\.metadata, to: data)
+    }
+
+    // MARK: - Previous Versions
+
+    private static let previousVersionsMetadataKey = "previous_versions"
+    private static let versionCreatedAtMetadataKey = "version_created_at"
+
+    func previousVersions(of message: Message) -> [AssistantReplyVersion] {
+        guard message.role == .assistant else { return [] }
+        return AssistantReplyVersion.decodeJSONArray(
+            metadataDictionary(of: message)?[Self.previousVersionsMetadataKey],
+        )
+    }
+
+    func encodePreviousVersions(_ versions: [AssistantReplyVersion], on message: Message) {
+        let normalized = AssistantReplyVersion.normalized(versions)
+        if normalized.isEmpty {
+            removeAdditionalInfoKeys([Self.previousVersionsMetadataKey], from: message)
+            return
+        }
+        guard let encoded = AssistantReplyVersion.encodeJSONArray(normalized) else { return }
+        encodeAdditionalInfoAndAttachToMessage(message, dic: [
+            Self.previousVersionsMetadataKey: encoded,
+        ])
+    }
+
+    func currentVersionCreatedAt(of message: Message) -> Date {
+        if let ms = metadataDictionary(of: message)?[Self.versionCreatedAtMetadataKey] as? NSNumber {
+            return Date(timeIntervalSince1970: ms.doubleValue / 1000.0)
+        }
+        return message.creation
+    }
+
+    func makeReplyVersion(from message: Message) -> AssistantReplyVersion? {
+        guard message.role == .assistant else { return nil }
+        let trimmed = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !documentIsPlaceholder(message),
+              !MessageListView.emptyReplyPlaceholders.contains(trimmed),
+              ReplyErrorDocument.description(in: trimmed, isStreaming: false) == nil
+        else { return nil }
+        return AssistantReplyVersion(
+            document: message.document,
+            reasoningContent: message.reasoningContent,
+            thinkingDuration: message.thinkingDuration,
+            createdAt: currentVersionCreatedAt(of: message),
+        )
+    }
+
+    /// Captures the replaced assistant reply (plus any earlier versions it
+    /// already carried) before a retry clears the turn.
+    func capturedPreviousVersionsForRetry(
+        triggeredBy messageIdentifier: Message.ID,
+        nearestUserMessage: Message,
+    ) -> [AssistantReplyVersion] {
+        let replacedAssistant: Message? = {
+            if let triggered = self.message(for: messageIdentifier), triggered.role == .assistant {
+                return triggered
+            }
+            guard let userIndex = messages.firstIndex(where: { $0.objectId == nearestUserMessage.objectId }) else {
+                return nil
+            }
+            var candidate: Message?
+            for message in messages[(userIndex + 1)...] {
+                if message.role == .user, !isAttachmentHolder(message) {
+                    break
+                }
+                if message.role == .assistant,
+                   makeReplyVersion(from: message) != nil || !previousVersions(of: message).isEmpty
+                {
+                    candidate = message
+                }
+            }
+            return candidate
+        }()
+
+        guard let replacedAssistant else { return [] }
+        var versions = previousVersions(of: replacedAssistant)
+        if let current = makeReplyVersion(from: replacedAssistant) {
+            versions.insert(current, at: 0)
+        }
+        return AssistantReplyVersion.normalized(versions)
+    }
+
+    /// Attaches carried previous versions to the final non-empty assistant
+    /// reply created for the turn that started with `userMessageID`.
+    func attachCarriedPreviousVersions(
+        _ versions: [AssistantReplyVersion],
+        afterUserMessageID userMessageID: Message.ID,
+    ) {
+        guard !versions.isEmpty,
+              let userIndex = messages.firstIndex(where: { $0.objectId == userMessageID })
+        else { return }
+        guard let target = messages[(userIndex + 1)...].last(where: {
+            $0.role == .assistant && makeReplyVersion(from: $0) != nil
+        }) else { return }
+        encodePreviousVersions(versions, on: target)
+    }
+
+    /// Swaps an earlier version into `messageIdentifier`, placing the current
+    /// reply into the history so neither version is lost. Keeps `creation`
+    /// untouched so conversation ordering never shifts.
+    func restorePreviousVersion(id versionID: String, for messageIdentifier: Message.ID) {
+        cancelCurrentTask { [self] in
+            guard let message = self.message(for: messageIdentifier),
+                  message.role == .assistant
+            else { return }
+            var versions = previousVersions(of: message)
+            guard let index = versions.firstIndex(where: { $0.id == versionID }) else { return }
+            let selected = versions.remove(at: index)
+            if let current = makeReplyVersion(from: message) {
+                versions.insert(current, at: 0)
+            }
+            message.update(\.document, to: selected.document)
+            message.update(\.reasoningContent, to: selected.reasoningContent)
+            message.update(\.thinkingDuration, to: selected.thinkingDuration)
+            encodeAdditionalInfoAndAttachToMessage(message, dic: [
+                Self.versionCreatedAtMetadataKey: selected.createdAt.timeIntervalSince1970 * 1000.0,
+            ])
+            encodePreviousVersions(versions, on: message)
+            sdb.messagePut(messages: [message])
+            notifyMessagesDidChange()
+        }
+    }
+
     func encodeToolRequestAndAttachToToolMessage(_ toolRequest: ToolRequest, message: Message) {
         let precoded = try? JSONEncoder().encode(toolRequest)
         let predic = try? JSONSerialization.jsonObject(

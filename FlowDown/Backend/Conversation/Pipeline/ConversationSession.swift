@@ -433,10 +433,16 @@ final class ConversationSession: Identifiable {
             return
         }
 
+        let carriedVersions = capturedPreviousVersionsForRetry(
+            triggeredBy: messageIdentifier,
+            nearestUserMessage: nearestUserMessage,
+        )
+
         deleteCurrentAndAfter(messageIdentifier: nearestUserMessage.objectId) {
             self.doInfere(
                 modelID: modelID,
                 inputObject: editorObject,
+                carriedPreviousVersions: carriedVersions,
             ) {}
         }
     }

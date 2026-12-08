@@ -15,6 +15,19 @@ final class AiMessageView: MessageListRowView {
         $0.throttleInterval = 1 / 60
     }
 
+    private let previousVersionsButton: UIButton = {
+        let button = UIButton(type: .custom)
+        button.contentHorizontalAlignment = .leading
+        button.titleLabel?.numberOfLines = 1
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
+        button.alpha = 0.5
+        button.isHidden = true
+        return button
+    }()
+
+    /// Vertical space between the reply Markdown body and the previous-versions line.
+    static let previousVersionsTopSpacing: CGFloat = 10
+
     private var representedMessageID: Message.ID?
     private var representedPackage: MarkdownContent?
     /// The content the view shows in full right now: what was last put in
@@ -27,6 +40,10 @@ final class AiMessageView: MessageListRowView {
     /// The reply has finished, but its last text is still fading in.
     private var finishesStreamWhenStill = false
     private var revealObservation: NSKeyValueObservation?
+    private var previousVersionCount = 0
+    private var representedIsStreaming = false
+
+    var onOpenPreviousVersions: (() -> Void)?
 
     var linkTapHandler: ((LinkPayload, NSRange, CGPoint) -> Void)? {
         get { markdownView.linkHandler }
@@ -41,6 +58,8 @@ final class AiMessageView: MessageListRowView {
     init() {
         super.init(frame: .zero)
         contentView.addSubview(markdownView)
+        contentView.addSubview(previousVersionsButton)
+        previousVersionsButton.addTarget(self, action: #selector(handlePreviousVersionsTap), for: .touchUpInside)
         revealObservation = markdownView.streamLabel.observe(\.isAnimating) { [weak self] _, _ in
             // Called while the label is still taking its animation down.
             DispatchQueue.main.async { [weak self] in
@@ -64,6 +83,7 @@ final class AiMessageView: MessageListRowView {
     /// back the content it already shows; that is skipped rather than rebuilt.
     func setMarkdownPackage(_ package: MarkdownContent, for messageID: Message.ID, isStreaming: Bool) {
         let firstFill = representedMessageID != messageID
+        representedIsStreaming = isStreaming
         markdownView.streamIdentity = messageID
         let animates = !UIAccessibility.isReduceMotionEnabled
         // The update that ends a reply often brings its last chunk too.
@@ -90,6 +110,61 @@ final class AiMessageView: MessageListRowView {
         if finishesStreamWhenStill, !markdownView.streamLabel.isAnimating {
             finishStream()
         }
+        updatePreviousVersionsAppearance()
+    }
+
+    func setPreviousVersionCount(_ count: Int, isStreaming: Bool) {
+        previousVersionCount = count
+        representedIsStreaming = isStreaming
+        updatePreviousVersionsAppearance()
+        setNeedsLayout()
+    }
+
+    static func previousVersionsTitle(count: Int) -> String {
+        String(localized: "View previous versions (\(count))")
+    }
+
+    static func previousVersionsFooterHeight(count: Int, isStreaming: Bool, font: UIFont) -> CGFloat {
+        guard count > 0, !isStreaming else { return 0 }
+        return previousVersionsTopSpacing + ceil(font.lineHeight)
+    }
+
+    private var showsPreviousVersionsFooter: Bool {
+        previousVersionCount > 0 && !representedIsStreaming && !finishesStreamWhenStill
+    }
+
+    private func updatePreviousVersionsAppearance() {
+        let visible = showsPreviousVersionsFooter
+        previousVersionsButton.isHidden = !visible
+        guard visible else { return }
+        let title = Self.previousVersionsTitle(count: previousVersionCount)
+        let attributed = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: theme.fonts.body,
+                .foregroundColor: theme.colors.body,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ],
+        )
+        previousVersionsButton.setAttributedTitle(attributed, for: .normal)
+        previousVersionsButton.accessibilityLabel = title
+    }
+
+    @objc private func handlePreviousVersionsTap() {
+        onOpenPreviousVersions?()
+    }
+
+    override func themeDidUpdate() {
+        super.themeDidUpdate()
+        updatePreviousVersionsAppearance()
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onOpenPreviousVersions = nil
+        previousVersionCount = 0
+        representedIsStreaming = false
+        previousVersionsButton.isHidden = true
     }
 
     /// Has a reply drawn in tiles bring them to where the list just put it, in
@@ -120,11 +195,34 @@ final class AiMessageView: MessageListRowView {
     private func finishStream() {
         finishesStreamWhenStill = false
         markdownView.isStreaming = false
+        updatePreviousVersionsAppearance()
+        setNeedsLayout()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        markdownView.frame = contentView.bounds
+        if showsPreviousVersionsFooter {
+            let lineHeight = ceil(theme.fonts.body.lineHeight)
+            let footerTotal = Self.previousVersionsTopSpacing + lineHeight
+            let markdownHeight = max(0, contentView.bounds.height - footerTotal)
+            markdownView.frame = CGRect(
+                x: 0,
+                y: 0,
+                width: contentView.bounds.width,
+                height: markdownHeight,
+            )
+            let measuredWidth = ceil(previousVersionsButton.intrinsicContentSize.width)
+            let buttonWidth = min(contentView.bounds.width, max(measuredWidth, 44))
+            previousVersionsButton.frame = CGRect(
+                x: 0,
+                y: markdownHeight + Self.previousVersionsTopSpacing,
+                width: buttonWidth,
+                height: lineHeight,
+            )
+        } else {
+            markdownView.frame = contentView.bounds
+            previousVersionsButton.frame = .zero
+        }
         markdownView.trackedScrollView = nearestScrollView
     }
 }

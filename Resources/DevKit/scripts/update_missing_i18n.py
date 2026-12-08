@@ -844,6 +844,42 @@ NEW_STRINGS: dict[str, dict[str, str]] = {
         "ko": "이미 새 대화입니다",
         "zh-Hans": "已经是新对话了",
     },
+    "View previous versions (%lld)": {
+        "en": "View previous versions (%lld)",
+        "de": "Vorherige Versionen anzeigen (%lld)",
+        "es": "Ver versiones anteriores (%lld)",
+        "fr": "Voir les versions précédentes (%lld)",
+        "ja": "以前のバージョンを表示 (%lld)",
+        "ko": "이전 버전 보기 (%lld)",
+        "zh-Hans": "查看之前的版本 (%lld)",
+    },
+    "Previous Versions": {
+        "en": "Previous Versions",
+        "de": "Vorherige Versionen",
+        "es": "Versiones anteriores",
+        "fr": "Versions précédentes",
+        "ja": "以前のバージョン",
+        "ko": "이전 버전",
+        "zh-Hans": "之前的版本",
+    },
+    "Use This Version": {
+        "en": "Use This Version",
+        "de": "Diese Version verwenden",
+        "es": "Usar esta versión",
+        "fr": "Utiliser cette version",
+        "ja": "このバージョンに戻す",
+        "ko": "이 버전 사용",
+        "zh-Hans": "换回此版本",
+    },
+    "Switching to a previous version invalidates the inference cache for this conversation.": {
+        "en": "Switching to a previous version invalidates the inference cache for this conversation.",
+        "de": "Beim Wechseln zu einer vorherigen Version geht der Inferenz-Cache dieser Unterhaltung verloren.",
+        "es": "Cambiar a una versión anterior invalida la caché de inferencia de esta conversación.",
+        "fr": "Revenir à une version précédente invalide le cache d’inférence de cette conversation.",
+        "ja": "以前のバージョンに切り替えると、この会話の推論キャッシュは無効になります。",
+        "ko": "이전 버전으로 전환하면 이 대화의 추론 캐시가 무효화됩니다.",
+        "zh-Hans": "切换到之前的版本会导致当前对话的推理缓存失效。",
+    },
 }
 
 if __name__ == "__main__":

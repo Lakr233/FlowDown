@@ -92,6 +92,10 @@ extension MessageListView {
                     prepare(row, for: entry)
                     let package = markdownPackageCache.package(for: message, theme: theme)
                     row.setMarkdownPackage(package, for: messageID, isStreaming: message.isStreaming)
+                    row.setPreviousVersionCount(message.previousVersionCount, isStreaming: message.isStreaming)
+                    row.onOpenPreviousVersions = { [weak self] in
+                        self?.presentPreviousVersions(for: messageID)
+                    }
                     row.linkTapHandler = { [weak self, weak row] link, range, touchLocation in
                         guard let self, let row else { return }
                         handleLinkTapped(link, in: range, at: row.convert(touchLocation, to: self))
@@ -151,14 +155,19 @@ extension MessageListView {
         inListWidth listWidth: CGFloat,
         buildsRow: Bool,
     ) -> CGFloat {
-        rowHeight(inListWidth: listWidth) { containerWidth in
+        let footerHeight = AiMessageView.previousVersionsFooterHeight(
+            count: message.previousVersionCount,
+            isStreaming: message.isStreaming,
+            font: theme.fonts.body,
+        )
+        return rowHeight(inListWidth: listWidth) { containerWidth in
             if let height = heightOnOwnRow(of: message, entry: entry, width: containerWidth, buildsRow: buildsRow) {
-                return ceil(height)
+                return ceil(height) + footerHeight
             }
             let sizingView = markdownSizingViewPool.view(for: message, theme: theme) {
                 markdownPackageCache.package(for: message, theme: theme)
             }
-            return ceil(sizingView.boundingSize(for: containerWidth).height)
+            return ceil(sizingView.boundingSize(for: containerWidth).height) + footerHeight
         }
     }
 
@@ -189,6 +198,7 @@ extension MessageListView {
         let row = AiMessageView()
         row.theme = theme
         row.setMarkdownPackage(package, for: message.id, isStreaming: false)
+        row.setPreviousVersionCount(message.previousVersionCount, isStreaming: false)
         return row
     }
 
@@ -308,6 +318,21 @@ extension MessageListView {
         guard let parentViewController, parentViewController.presentedViewController == nil else { return }
         let controller = ErrorDetailController(details: details, sourceView: sourceView, sourceRect: sourceRect)
         parentViewController.present(controller, animated: true)
+    }
+
+    /// Opens the previous versions saved on an assistant reply.
+    private func presentPreviousVersions(for messageID: Message.ID) {
+        guard let message = session.message(for: messageID) else { return }
+        let versions = session.previousVersions(of: message)
+        guard !versions.isEmpty else { return }
+        let controller = PreviousVersionsController(
+            versions: versions,
+            theme: theme,
+            onRestore: { [weak self] versionID in
+                self?.session.restorePreviousVersion(id: versionID, for: messageID)
+            },
+        )
+        presentSheet(controller)
     }
 
     /// Opens the trace behind a summary in a sheet, which follows the run
