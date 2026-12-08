@@ -23,10 +23,4 @@ enum EditorBehavior {
             NotificationCenter.default.post(name: .EditorBehaviorChanged, object: nil)
         }
     }
-
-    static var compressImage: Bool = true {
-        didSet {
-            NotificationCenter.default.post(name: .EditorBehaviorChanged, object: nil)
-        }
-    }
 }

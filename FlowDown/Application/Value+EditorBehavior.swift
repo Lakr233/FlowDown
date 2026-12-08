@@ -11,7 +11,6 @@ import Foundation
 
 extension EditorBehavior {
     static let pasteAsFileStorageKey = "app.editor.paste.as.file"
-    static let compressImageStorageKey = "app.editor.compress.image"
     static let useConfirmationOnSendKey = "app.editor.confirmation.on.send"
 
     private static var cancellables: Set<AnyCancellable> = []
@@ -34,15 +33,6 @@ extension EditorBehavior {
         annotation: .toggle,
     )
 
-    static let compressImageConfigurableObject: ConfigurableObject = .init(
-        icon: "text.below.photo",
-        title: "Compress Image",
-        explain: "If enabled, images will be compressed before added to chat. Compressed image will be easier to upload but may lose some quality.",
-        key: compressImageStorageKey,
-        defaultValue: true,
-        annotation: .toggle,
-    )
-
     static func subscribeToConfigurableItem() {
         assert(cancellables.isEmpty)
         ConfigurableKit.publisher(forKey: useConfirmationOnSendKey, type: Bool.self)
@@ -57,13 +47,6 @@ extension EditorBehavior {
                 guard let input else { return }
                 Logger.ui.debugFile("applying editor behavior: paste as file: \(input)")
                 pasteLargeTextContentAsFile = input
-            }
-            .store(in: &cancellables)
-        ConfigurableKit.publisher(forKey: compressImageStorageKey, type: Bool.self)
-            .sink { input in
-                guard let input else { return }
-                Logger.ui.debugFile("applying editor behavior: compress image: \(input)")
-                compressImage = input
             }
             .store(in: &cancellables)
     }

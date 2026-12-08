@@ -281,38 +281,28 @@ enum InferenceIntentHandler {
             data = try Data(contentsOf: url)
         }
 
-        guard !data.isEmpty, let image = UIImage(data: data) else {
+        // Same normalization as the editor: capped size, upright pixels, no
+        // metadata. ImageIO decodes straight to the target size, so a large
+        // HEIC is never decoded at full resolution here.
+        guard !data.isEmpty, let processed = ImageAttachmentProcessor.process(data: data) else {
             throw ShortcutError.invalidImage
         }
 
-        // Compress and normalize before sending or storing
-        let compressedData = image.prepareAttachment() ?? data
-        guard let compressedImage = UIImage(data: compressedData) else {
+        guard let requestData = ImageAttachmentProcessor.jpegThumbnail(
+            from: processed.data,
+            maxPixelSize: 1024,
+            quality: ImageAttachmentProcessor.jpegCompressionQuality,
+        ) else {
             throw ShortcutError.invalidImage
         }
-
-        let processedForRequest = resize(image: compressedImage, maxDimension: 1024)
-        let requestData: Data
-        let mimeType: String
-        if let jpegData = processedForRequest.jpegData(compressionQuality: 0.8) {
-            requestData = jpegData
-            mimeType = "image/jpeg"
-        } else if let pngData = processedForRequest.pngData() {
-            requestData = pngData
-            mimeType = "image/png"
-        } else {
-            throw ShortcutError.invalidImage
-        }
+        let mimeType = "image/jpeg"
 
         let base64 = requestData.base64EncodedString()
         guard let url = URL(string: "data:\(mimeType);base64,\(base64)") else {
             throw ShortcutError.invalidImage
         }
 
-        let previewImage = resize(image: compressedImage, maxDimension: 320)
-        let previewData = previewImage.jpegData(compressionQuality: 0.7)
-            ?? previewImage.pngData()
-            ?? Data()
+        let previewData = ImageAttachmentProcessor.previewData(for: processed.data) ?? Data()
         let attachmentName = file.filename.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             ?? String(localized: "Image")
 
@@ -320,7 +310,7 @@ enum InferenceIntentHandler {
             type: .image,
             name: attachmentName,
             previewImage: previewData,
-            imageRepresentation: compressedData,
+            imageRepresentation: processed.data,
             textRepresentation: "",
             storageSuffix: UUID().uuidString,
         )
@@ -381,19 +371,6 @@ enum InferenceIntentHandler {
         let suffixStart = filename.index(after: dotIndex)
         let ext = filename[suffixStart...].trimmingCharacters(in: .whitespacesAndNewlines)
         return ext.isEmpty ? nil : ext
-    }
-
-    static func resize(image: UIImage, maxDimension: CGFloat) -> UIImage {
-        let largestSide = max(image.size.width, image.size.height)
-        guard largestSide > maxDimension else { return image }
-
-        let scale = maxDimension / largestSide
-        let newSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-
-        UIGraphicsBeginImageContextWithOptions(newSize, false, 1)
-        defer { UIGraphicsEndImageContext() }
-        image.draw(in: CGRect(origin: .zero, size: newSize))
-        return UIGraphicsGetImageFromCurrentImageContext() ?? image
     }
 
     @MainActor

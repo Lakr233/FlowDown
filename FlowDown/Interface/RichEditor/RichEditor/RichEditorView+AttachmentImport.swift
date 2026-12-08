@@ -58,9 +58,34 @@ extension RichEditorView {
         parent.present(picker, animated: true)
     }
 
+    /// Adds a picture that is already decoded, such as one from the camera or
+    /// the pasteboard. Processing runs off the main thread.
     func process(image: UIImage) {
-        guard let attachment = Object.Attachment(image: image, storage: storage) else {
+        let storage = storage
+        Task { @MainActor [weak self] in
+            let attachment = await Object.Attachment.makeImageAttachment(image: image, storage: storage)
+            self?.insertProcessedImage(attachment, storage: storage)
+        }
+    }
+
+    /// Adds a picture from its encoded bytes. ImageIO decodes it straight to
+    /// the attachment size, so a large photo is never decoded at full size.
+    func process(imageData data: Data) {
+        let storage = storage
+        Task { @MainActor [weak self] in
+            let attachment = await Object.Attachment.makeImageAttachment(data: data, storage: storage)
+            self?.insertProcessedImage(attachment, storage: storage)
+        }
+    }
+
+    private func insertProcessedImage(_ attachment: Object.Attachment?, storage: TemporaryStorage) {
+        guard let attachment else {
             delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
+            return
+        }
+        // the editor moved to another conversation while the picture was processed
+        guard storage === self.storage else {
+            try? FileManager.default.removeItem(at: storage.absoluteURL(attachment.storageSuffix))
             return
         }
         attachmentsBar.insert(item: attachment)
@@ -74,8 +99,20 @@ extension RichEditorView {
             return
         }
 
-        if let image = UIImage(contentsOfFile: file.path) {
-            process(image: image)
+        if let fileType = UTType(filenameExtension: file.pathExtension),
+           fileType.conforms(to: .image),
+           let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+           data.isImageData
+        {
+            process(imageData: data)
+            return
+        }
+
+        if UTType(filenameExtension: file.pathExtension)?.conforms(to: .pdf) != true,
+           let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+           data.isImageData
+        {
+            process(imageData: data)
             return
         }
 

@@ -8032,52 +8032,6 @@
         }
       }
     },
-    "Compress Image" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bild komprimieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Compress Image"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Comprimir imagen"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Compresser l’image"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "画像を圧縮"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이미지 압축"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "压缩图片"
-          }
-        }
-      }
-    },
     "Compress to New Chat" : {
       "localizations" : {
         "de" : {
@@ -20011,52 +19965,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在识别图像: %lld/%lld"
-          }
-        }
-      }
-    },
-    "If enabled, images will be compressed before added to chat. Compressed image will be easier to upload but may lose some quality." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Wenn aktiviert, werden Bilder vor dem Hinzufügen zum Chat komprimiert. Sie sind leichter hochzuladen, können aber Qualitätsverlust haben."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "If enabled, images will be compressed before added to chat. Compressed image will be easier to upload but may lose some quality."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Si está activado, las imágenes se comprimirán antes de añadirse al chat. La imagen comprimida será más fácil de subir pero puede perder calidad."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Si activé, les images seront compressées avant d’être ajoutées au chat. Elles seront plus faciles à envoyer mais peuvent perdre en qualité."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "有効にすると、チャットに追加する前に画像を圧縮します。アップロードは容易になりますが品質が低下する場合があります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "켜면 이미지가 채팅에 추가되기 전에 압축됩니다. 압축 이미지가 업로드하기 쉬워지지만 품질이 저하될 수 있습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "如果启用，照片在添加到对话前将被压缩。压缩后的图片更容易上传，但会丢失细节信息。"
           }
         }
       }
@@ -33648,52 +33556,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关于在从此模板创建新会话时，是否应继承或忽略来自应用程序配置的提示词。"
-          }
-        }
-      }
-    },
-    "Regardless of whether image compression is enabled, the EXIF information of the image will be removed. This will delete information such as the shooting date and location." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Unabhängig davon, ob Bildkomprimierung aktiviert ist, werden die EXIF-Informationen entfernt, z. B. Aufnahmedatum und Standort."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Regardless of whether image compression is enabled, the EXIF information of the image will be removed. This will delete information such as the shooting date and location."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Independientemente de si la compresión está activada, se eliminará la información EXIF de la imagen, como fecha y ubicación."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Que la compression d’image soit activée ou non, les informations EXIF seront supprimées, y compris la date et la localisation de prise de vue."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "画像圧縮の有無にかかわらず、画像の EXIF 情報は削除されます（撮影日時や位置情報などが消えます）。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이미지 압축 여부와 관계없이 EXIF 정보가 제거됩니다. 촬영 날짜와 위치 등의 정보가 삭제됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "不论是否启用图片压缩，图片的 EXIF 信息都会被删除。这将删除包括拍摄日期、位置等信息。"
           }
         }
       }

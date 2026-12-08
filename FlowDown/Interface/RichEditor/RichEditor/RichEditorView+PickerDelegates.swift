@@ -29,7 +29,19 @@ extension RichEditorView: PHPickerViewControllerDelegate {
     public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         for result in results {
-            result.itemProvider.loadObject(ofClass: UIImage.self) { [weak self] reading, _ in
+            let provider = result.itemProvider
+            // Ask for the encoded bytes (HEIC, JPEG, PNG...) so ImageIO can decode
+            // straight to the attachment size instead of a full-size UIImage.
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
+                    guard let data else { return }
+                    Task { @MainActor [weak self] in
+                        self?.process(imageData: data)
+                    }
+                }
+                continue
+            }
+            provider.loadObject(ofClass: UIImage.self) { [weak self] reading, _ in
                 guard let image = reading as? UIImage else { return }
                 Task { @MainActor [weak self] in
                     self?.process(image: image)
