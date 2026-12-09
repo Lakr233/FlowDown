@@ -7,7 +7,18 @@ import UIKit
 
 /// Ordinary blocks share a gap; list items keep their own compact spacing.
 final class ChatMarkdownView: MarkdownStreamView {
+    private enum InlineDecorationCacheKey: Hashable {
+        case identity
+    }
+
     static let blockSpacing: CGFloat = 16
+
+    /// `ChatMarkdownView` leaves `decorate(inlineText:theme:)` at the default
+    /// identity implementation; supplying a stable key opts it into
+    /// `MarkdownContent`'s cross-view rendered-document and pure-block cache.
+    override var inlineDecorationCacheKey: AnyHashable? {
+        AnyHashable(InlineDecorationCacheKey.identity)
+    }
 
     /// Whether the label reads the document shown now (`updateSpokenText`).
     private var spokenTextIsCurrent = false

@@ -97,4 +97,15 @@ struct ChatMarkdownViewTests {
         untiled.updateTilesAfterListLayout()
         #expect(!untiled.markdownView.textLabelView.layer.needsLayout())
     }
+
+    @Test
+    @MainActor
+    func `chat markdown views opt into cross-view render caching and deferred cell layout`() {
+        let view = ChatMarkdownView()
+        #expect(view.inlineDecorationCacheKey != nil)
+
+        let row = AiMessageView()
+        #expect(row.markdownView.defersLayoutDuringContentUpdate)
+        #expect(row.markdownView.inlineDecorationCacheKey == view.inlineDecorationCacheKey)
+    }
 }

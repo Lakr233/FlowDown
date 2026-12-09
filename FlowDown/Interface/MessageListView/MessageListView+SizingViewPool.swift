@@ -55,11 +55,10 @@ extension MessageListView {
 
             // The same view class the row draws with, so the two lay out alike.
             // Out of a window it never animates.
-            let view = entries[message.id]?.view ?? ChatMarkdownView()
-            // Assigning the theme reinstalls the current content, so it goes
-            // first while the view is still empty or already stale.
-            view.theme = theme
-            view.setContentImmediately(content())
+            let view = entries[message.id]?.view ?? ChatMarkdownView().with {
+                $0.defersLayoutDuringContentUpdate = true
+            }
+            view.setContentImmediately(content(), theme: theme)
             entries[message.id] = .init(
                 view: view,
                 contentHash: contentHash,
