@@ -28,6 +28,15 @@ WELCOME_MESSAGE = (
 # Populate this map with explicit translations when introducing new keys.
 # Format: {"Key": {"zh-Hans": "示例", "es": "Ejemplo"}}
 NEW_STRINGS: dict[str, dict[str, str]] = {
+    "Search conversations...": {
+        "en": "Search conversations...",
+        "de": "Unterhaltungen durchsuchen...",
+        "es": "Buscar conversaciones...",
+        "fr": "Rechercher des conversations...",
+        "ja": "会話を検索...",
+        "ko": "대화 검색...",
+        "zh-Hans": "搜索对话...",
+    },
     "%@: %@": {
         "en": "%1$@: %2$@",
         "de": "%1$@: %2$@",

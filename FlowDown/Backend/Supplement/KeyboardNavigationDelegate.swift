@@ -7,7 +7,10 @@
 
 import Foundation
 
+@MainActor
 protocol KeyboardNavigationDelegate: AnyObject {
     func didPressUpArrow()
     func didPressDownArrow()
+    func didPressEscape()
+    func didPressCommandNumber(_ number: Int)
 }

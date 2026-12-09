@@ -5,109 +5,69 @@
 //  Created by 秋星桥 on 7/9/25.
 //
 
+import SnapKit
 import UIKit
 
 extension SearchContentController {
-    func setupNoResultsView() {
-        noResultsView.backgroundColor = .clear
+    func setupStatusView() {
+        statusView.backgroundColor = .clear
+        statusView.isUserInteractionEnabled = false
 
         let stackView = UIStackView()
         stackView.axis = .vertical
-        stackView.spacing = 12
+        stackView.spacing = 4
         stackView.alignment = .center
 
-        let iconView = UIImageView()
-        iconView.image = UIImage(systemName: "moon.zzz")
-        iconView.tintColor = .secondaryLabel
-        iconView.contentMode = .scaleAspectFit
-        iconView.snp.makeConstraints { make in
-            make.width.height.equalTo(64)
-        }
+        statusTitleLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        statusTitleLabel.textColor = .secondaryLabel
+        statusTitleLabel.textAlignment = .center
+        statusTitleLabel.numberOfLines = 1
 
-        let titleLabel = UILabel()
-        titleLabel.text = String(localized: "No Results")
-        titleLabel.font = .preferredFont(forTextStyle: .body)
-        titleLabel.textColor = .label
-        titleLabel.textAlignment = .center
+        statusSubtitleLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
+        statusSubtitleLabel.textColor = .tertiaryLabel
+        statusSubtitleLabel.textAlignment = .center
+        statusSubtitleLabel.numberOfLines = 2
 
-        let subtitleLabel = UILabel()
-        subtitleLabel.text = String(localized: "Check the spelling or try a new search.")
-        subtitleLabel.font = .preferredFont(forTextStyle: .body)
-        subtitleLabel.textColor = .secondaryLabel
-        subtitleLabel.textAlignment = .center
-        subtitleLabel.numberOfLines = 0
+        stackView.addArrangedSubview(statusTitleLabel)
+        stackView.addArrangedSubview(statusSubtitleLabel)
 
-        stackView.addArrangedSubview(iconView)
-        stackView.addArrangedSubview(titleLabel)
-        stackView.addArrangedSubview(subtitleLabel)
-
-        noResultsView.addSubview(stackView)
+        statusView.addSubview(stackView)
         stackView.snp.makeConstraints { make in
             make.center.equalToSuperview()
-            make.width.lessThanOrEqualTo(300)
+            make.left.greaterThanOrEqualToSuperview().offset(24)
+            make.right.lessThanOrEqualToSuperview().offset(-24)
+            make.width.lessThanOrEqualTo(320)
         }
 
-        view.addSubview(noResultsView)
-        noResultsView.snp.makeConstraints { make in
+        view.addSubview(statusView)
+        statusView.snp.makeConstraints { make in
             make.edges.equalTo(tableView)
         }
 
-        noResultsView.isHidden = true
+        statusView.isHidden = true
     }
 
-    func setupEmptyStateView() {
-        emptyStateView.backgroundColor = .clear
-
-        let stackView = UIStackView()
-        stackView.axis = .vertical
-        stackView.spacing = 12
-        stackView.alignment = .center
-
-        let iconView = UIImageView()
-        iconView.image = UIImage(systemName: "loupe")
-        iconView.tintColor = .secondaryLabel
-        iconView.contentMode = .scaleAspectFit
-        iconView.snp.makeConstraints { make in
-            make.width.height.equalTo(64)
-        }
-
-        let titleLabel = UILabel()
-        titleLabel.text = String(localized: "Search Conversations")
-        titleLabel.font = .preferredFont(forTextStyle: .body)
-        titleLabel.textColor = .label
-        titleLabel.textAlignment = .center
-
-        let subtitleLabel = UILabel()
-        subtitleLabel.text = String(localized: "Find conversations by title or message")
-        subtitleLabel.font = .preferredFont(forTextStyle: .body)
-        subtitleLabel.textColor = .secondaryLabel
-        subtitleLabel.textAlignment = .center
-        subtitleLabel.numberOfLines = 0
-
-        stackView.addArrangedSubview(iconView)
-        stackView.addArrangedSubview(titleLabel)
-        stackView.addArrangedSubview(subtitleLabel)
-
-        emptyStateView.addSubview(stackView)
-        stackView.snp.makeConstraints { make in
-            make.center.equalToSuperview()
-            make.width.lessThanOrEqualTo(300)
-        }
-
-        view.addSubview(emptyStateView)
-        emptyStateView.snp.makeConstraints { make in
-            make.edges.equalTo(tableView)
-        }
-    }
-}
-
-extension SearchContentController {
-    func updateNoResultsView() {
-        let hasQuery = !(searchBar.text ?? "").isEmpty
+    func updateStatusView() {
+        let hasQuery = !trimmedQueryText.isEmpty
         let hasResults = !searchResults.isEmpty
 
-        noResultsView.isHidden = !hasQuery || hasResults
-        emptyStateView.isHidden = hasQuery
-        tableView.isHidden = hasQuery && !hasResults
+        if hasResults {
+            statusView.isHidden = true
+            tableView.isHidden = false
+            return
+        }
+
+        tableView.isHidden = true
+        statusView.isHidden = false
+
+        if hasQuery {
+            statusTitleLabel.text = String(localized: "No Results")
+            statusSubtitleLabel.text = String(localized: "Check the spelling or try a new search.")
+            statusSubtitleLabel.isHidden = false
+        } else {
+            statusTitleLabel.text = String(localized: "No conversations found.")
+            statusSubtitleLabel.text = nil
+            statusSubtitleLabel.isHidden = true
+        }
     }
 }
