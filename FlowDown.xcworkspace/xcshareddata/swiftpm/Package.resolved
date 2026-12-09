@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/AlertController",
       "state" : {
-        "revision" : "02806b7fb8424a609ddad9b5a60bb235c63e92cd",
-        "version" : "3.0.0"
+        "revision" : "3ffa5fb61f9ad5f0ed71ef7c54c4b8afdb516dba",
+        "version" : "3.0.1"
       }
     },
     {
