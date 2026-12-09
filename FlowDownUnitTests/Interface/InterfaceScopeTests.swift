@@ -21,7 +21,7 @@ struct InterfaceScopeTests {
         switch result.matchType {
         case .message:
             #expect(Bool(true))
-        case .title:
+        case .title, .recent:
             Issue.record("Expected message match type")
         }
         #expect(result.matchedText == "needle")

@@ -14,9 +14,10 @@
     enum DebugTranslationAndQuickReplyHarness {
         static let translationScenarioKey = "FLOWDOWN_TRANSLATION_HARNESS"
         static let quickReplyHarnessKey = "FLOWDOWN_QUICK_REPLY_HARNESS"
+        static let searchScenarioKey = "FLOWDOWN_SEARCH_HARNESS"
 
         static var isActive: Bool {
-            translationScenario != nil || isQuickReplyHarnessEnabled
+            translationScenario != nil || isQuickReplyHarnessEnabled || searchScenario != nil
         }
 
         static var translationScenario: String? {
@@ -29,6 +30,12 @@
             ProcessInfo.processInfo.environment[quickReplyHarnessKey] == "1"
         }
 
+        static var searchScenario: String? {
+            let raw = ProcessInfo.processInfo.environment[searchScenarioKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (raw?.isEmpty == false) ? raw : nil
+        }
+
         private static var hasInstalled = false
 
         static func runIfNeeded(in controller: MainController) {
@@ -39,6 +46,11 @@
                 seedQuickReplyConversationsAndOpenSidebar(in: controller)
             }
 
+            if let scenario = searchScenario {
+                seedAndPresentSearchScenario(scenario, in: controller)
+                return
+            }
+
             if let scenario = translationScenario {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak controller] in
                     guard let controller else { return }
@@ -46,6 +58,140 @@
                         presentGeneralSettings(from: controller)
                     } else {
                         presentTranslationSheet(scenario: scenario, from: controller)
+                    }
+                }
+            }
+        }
+
+        private static func seedAndPresentSearchScenario(_ scenario: String, in controller: MainController) {
+            let existing = ConversationManager.shared.conversations.value.values
+            let hasSeeded = existing.contains { $0.title == "Spotlight Design Review" }
+            if !hasSeeded {
+                let now = Date()
+                let samples: [(title: String, emoji: String, offset: TimeInterval, messages: [(Message.Role, String)])] = [
+                    (
+                        "Spotlight Design Review",
+                        "🔎",
+                        -60,
+                        [
+                            (.system, "System prompt hidden from preview."),
+                            (.user, "Compare the new floating Spotlight switcher layout\nwith keyboard shortcuts and compact rows."),
+                            (.assistant, "The floating panel opens directly to recent chats\nwith single-line previews and Cmd+1 through Cmd+9."),
+                        ],
+                    ),
+                    (
+                        "Empty Scratchpad",
+                        "📝",
+                        -180,
+                        [],
+                    ),
+                    (
+                        "Tokyo Autumn Itinerary",
+                        "🚅",
+                        -3600,
+                        [
+                            (.user, "Plan a three-day rail trip across Kyoto and Tokyo."),
+                            (.assistant, "Start with Shinkansen early morning from Tokyo Station to Kyoto, then visit Arashiyama."),
+                        ],
+                    ),
+                    (
+                        "Swift Concurrency Notes",
+                        "⚡️",
+                        -7200,
+                        [
+                            (.user, "How should MainActor isolation work for UI search debouncing?"),
+                            (.assistant, "Dispatch search off the main queue and validate the request token back on MainActor."),
+                        ],
+                    ),
+                    (
+                        "MusicKit Audio Pipeline",
+                        "🎵",
+                        -86400,
+                        [
+                            (.user, "Investigate spotlight search latency for large playlists."),
+                            (.assistant, "Caching normalized strings cuts filtering latency under 5ms on iPad and Mac."),
+                        ],
+                    ),
+                    (
+                        "Weekend Espresso Dial-In",
+                        "☕️",
+                        -172_800,
+                        [
+                            (.user, "18g in, 38g out in 29 seconds with light roast Ethiopian beans."),
+                            (.assistant, "Try grinding slightly finer and raising temperature to 93C for sweeter florals."),
+                        ],
+                    ),
+                    (
+                        "Quarterly Architecture Notes",
+                        "🏛️",
+                        -259_200,
+                        [
+                            (.user, "Summarize storage migration checkpoints."),
+                            (.assistant, "All WCDB schema updates remain backward-compatible with zero sync regressions."),
+                        ],
+                    ),
+                    (
+                        "Board Game Night Guide",
+                        "🎲",
+                        -345_600,
+                        [
+                            (.user, "Best 4-player strategy games under 60 minutes."),
+                            (.assistant, "Azul, Cascadia, and Wingspan balance quick turns with tactical depth."),
+                        ],
+                    ),
+                ]
+
+                for sample in samples.reversed() {
+                    let conv = sdb.conversationMake { conversation in
+                        conversation.update(\.title, to: sample.title)
+                        if let iconData = sample.emoji.textToImage(size: 128)?.pngData() {
+                            conversation.update(\.icon, to: iconData)
+                        }
+                    }
+                    conv.update(\.creation, to: now.addingTimeInterval(sample.offset))
+                    sdb.conversationUpdate(object: conv)
+                    let session = ConversationSessionManager.shared.session(for: conv.id)
+                    for (role, text) in sample.messages {
+                        session.appendNewMessage(role: role) {
+                            $0.update(\.document, to: text)
+                        }
+                    }
+                    session.save()
+                }
+                ConversationManager.shared.scanAll()
+            }
+
+            if let firstID = ConversationManager.shared.recentConversations().first?.conversation.id {
+                ChatSelection.shared.select(firstID)
+            }
+
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                controller.isSidebarCollapsed = false
+                controller.view.setNeedsUpdateConstraints()
+                controller.view.layoutIfNeeded()
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak controller] in
+                guard let controller else { return }
+                let search = ConversationSearchController { _ in }
+                controller.present(search, animated: false) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        switch scenario {
+                        case "recent":
+                            search.contentController.applyQueryImmediately("")
+                            if search.contentController.searchResults.count > 2 {
+                                search.contentController.updateHighlightedIndex(
+                                    IndexPath(row: 2, section: 0),
+                                    scrollToVisible: false,
+                                )
+                            }
+                        case "matches":
+                            search.contentController.applyQueryImmediately("Spotlight")
+                        case "no_results":
+                            search.contentController.applyQueryImmediately("zzxxyy-no-match")
+                        default:
+                            break
+                        }
                     }
                 }
             }

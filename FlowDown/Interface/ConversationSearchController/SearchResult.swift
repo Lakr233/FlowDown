@@ -14,7 +14,8 @@ struct ConversationSearchResult {
     let matchedText: String
     let messagePreview: String?
 
-    enum MatchType {
+    enum MatchType: Equatable {
+        case recent
         case title
         case message
     }

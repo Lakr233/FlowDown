@@ -7,41 +7,38 @@
 
 import UIKit
 
-extension SearchContentController: UISearchBarDelegate {
-    func searchBar(_: UISearchBar, textDidChange searchText: String) {
-        focusedIndexPath = nil
+extension SearchContentController: UITextFieldDelegate {
+    @objc func searchFieldTextDidChange() {
+        updateClearButtonVisibility()
 
-        guard !searchText.isEmpty else {
-            searchResults = []
-            return
-        }
-
+        let trimmed = trimmedQueryText
         NSObject.cancelPreviousPerformRequests(
             withTarget: self,
             selector: #selector(performSearch(query:)),
             object: nil,
         )
-        perform(#selector(performSearch(query:)), with: searchText, afterDelay: 0.1)
-    }
 
-    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
-        searchBar.resignFirstResponder()
-        guard !searchResults.isEmpty else { return }
-
-        let indexToSelect = focusedIndexPath?.row ?? 0
-        focusedIndexPath = .init(row: indexToSelect, section: 0)
-        handleEnterKey()
-    }
-
-    func searchBarCancelButtonClicked(_: UISearchBar) {
-        if let navController = navigationController {
-            navController.dismiss(animated: true) { [weak self] in
-                self?.callback(nil)
-            }
-        } else {
-            dismiss(animated: true) { [weak self] in
-                self?.callback(nil)
-            }
+        guard !trimmed.isEmpty else {
+            loadRecentConversations()
+            return
         }
+
+        perform(#selector(performSearch(query:)), with: trimmed, afterDelay: 0.06)
+    }
+
+    @objc func clearButtonTapped() {
+        searchField.text = ""
+        updateClearButtonVisibility()
+        loadRecentConversations()
+        searchField.becomeFirstResponder()
+    }
+
+    func updateClearButtonVisibility() {
+        clearButton.isHidden = currentQueryText.isEmpty
+    }
+
+    func textFieldShouldReturn(_: UITextField) -> Bool {
+        handleEnterKey()
+        return false
     }
 }
