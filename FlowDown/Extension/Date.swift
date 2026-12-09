@@ -20,17 +20,18 @@ extension Date {
         promptTimestampFormatter.string(from: self)
     }
 
-    /// Day-precision date for per-request model context, eg:
-    /// `2026-08-19 Wednesday (Asia/Shanghai, GMT+08:00)`. It changes once a
-    /// day, so requests within a day stay byte-identical.
-    func promptDay(in timeZone: TimeZone = .current) -> String {
+    /// Minute-precision timestamp for per-message model context, eg:
+    /// `2026-12-09 22:52 Wednesday (Asia/Shanghai, GMT+08:00)`.
+    /// Frozen on each user message when sent so replaying history stays
+    /// byte-identical across turns and tool rounds.
+    func promptDateTime(in timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd EEEE"
-        let day = formatter.string(from: self)
+        formatter.dateFormat = "yyyy-MM-dd HH:mm EEEE"
+        let dateTime = formatter.string(from: self)
         formatter.dateFormat = "'GMT'xxx"
         let offset = formatter.string(from: self)
-        return "\(day) (\(timeZone.identifier), \(offset))"
+        return "\(dateTime) (\(timeZone.identifier), \(offset))"
     }
 }

@@ -146,6 +146,44 @@ struct ConversationTrimTests {
 
         #expect(withReasoning > withoutReasoning + 100)
     }
+
+    @Test
+    @MainActor
+    func `trim summarizes evicted timestamped user message using user text instead of context tag`() async throws {
+        try await withTemporarySession { _, session in
+            let filler = String(repeating: "extra detail about packing. ", count: 250)
+            let stampedUser = ConversationSystemPromptBuilder.userMessageText(
+                "Plan a trip to Kyoto.\n\(filler)",
+                timestamp: "2026-12-09 22:52 Wednesday (Asia/Shanghai, GMT+08:00)",
+            )
+            var requestMessages: [ChatRequestBody.Message] = [
+                .system(content: .text("You are a helpful assistant.")),
+                .user(content: .text(stampedUser)),
+                .assistant(content: .text("Sure, here is a Kyoto itinerary.\n\(filler)")),
+                .user(content: .text("What about Osaka?")),
+            ]
+
+            let trimmed = try await runOffMain {
+                try session.removeOutOfContextContents(
+                    &requestMessages,
+                    nil,
+                    512,
+                    preservesReasoning: false,
+                )
+            }
+
+            #expect(trimmed)
+            let summary = requestMessages.compactMap { message -> String? in
+                if case let .system(.text(text), _) = message, text.contains("summarized due to context length") {
+                    return text
+                }
+                return nil
+            }.first
+            let summaryText = try #require(summary)
+            #expect(summaryText.contains("user: Plan a trip to Kyoto."))
+            #expect(!summaryText.contains("user: <context>"))
+        }
+    }
 }
 
 private extension ConversationTrimTests {

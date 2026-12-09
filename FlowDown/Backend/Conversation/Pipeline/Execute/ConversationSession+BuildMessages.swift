@@ -13,6 +13,8 @@ extension ConversationSession {
     func buildInitialRequestMessages(
         _ requestMessages: inout [ChatRequestBody.Message],
         _ modelCapabilities: Set<ModelCapabilities>,
+        contextPlacement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage,
+        includeDynamicSystemInfo: Bool = ModelManager.shared.includeDynamicSystemInfo,
     ) async {
         let stored = messages
         for (index, message) in stored.enumerated() {
@@ -40,7 +42,14 @@ extension ConversationSession {
                 )
                 requestMessages.append(contentsOf: attachmentMessages)
                 if !message.document.isEmpty {
-                    requestMessages.append(.user(content: .text(message.document)))
+                    let timestamp: String? = (includeDynamicSystemInfo && contextPlacement == .finalUserMessage)
+                        ? promptTimestamp(of: message)
+                        : nil
+                    let text = ConversationSystemPromptBuilder.userMessageText(
+                        message.document,
+                        timestamp: timestamp,
+                    )
+                    requestMessages.append(.user(content: .text(text)))
                 } else {
                     assertionFailure()
                 }
@@ -141,6 +150,31 @@ extension ConversationSession {
             ? nil
             : (try? JSONSerialization.data(withJSONObject: existing, options: [.fragmentsAllowed]))
         message.update(\.metadata, to: data)
+    }
+
+    // MARK: - Prompt Timestamp
+
+    private static let promptTimestampMetadataKey = "prompt_timestamp"
+
+    /// Freezes the minute-precision timestamp string in `Message.metadata` so
+    /// replaying this user message on future turns emits identical bytes.
+    func recordPromptTimestamp(_ timestamp: String, on message: Message) {
+        let trimmed = timestamp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        encodeAdditionalInfoAndAttachToMessage(message, dic: [
+            Self.promptTimestampMetadataKey: trimmed,
+        ])
+    }
+
+    /// Returns the frozen prompt timestamp recorded when this user message was
+    /// sent, or nil for legacy messages and attachment holders.
+    func promptTimestamp(of message: Message) -> String? {
+        guard message.role == .user, !isAttachmentHolder(message) else { return nil }
+        guard let timestamp = metadataDictionary(of: message)?[Self.promptTimestampMetadataKey] as? String else {
+            return nil
+        }
+        let trimmed = timestamp.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     // MARK: - Previous Versions

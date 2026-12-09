@@ -28,6 +28,24 @@ WELCOME_MESSAGE = (
 # Populate this map with explicit translations when introducing new keys.
 # Format: {"Key": {"zh-Hans": "示例", "es": "Ejemplo"}}
 NEW_STRINGS: dict[str, dict[str, str]] = {
+    "Current context:\nYour Name: %@\nUser Locale: %@": {
+        "en": "Current context:\nYour Name: %@\nUser Locale: %@",
+        "de": "Aktueller Kontext:\nDein Name: %@\nNutzer-Locale: %@",
+        "es": "Contexto actual:\nTu nombre: %@\nConfiguración regional: %@",
+        "fr": "Contexte actuel :\nVotre nom : %@\nLangue de l’utilisateur : %@",
+        "ja": "現在のコンテキスト:\nあなたの名前: %@\nユーザーのロケール: %@",
+        "ko": "현재 컨텍스트:\n이름: %@\n사용자 로캘: %@",
+        "zh-Hans": "当前上下文：\n你的名称：%@\n用户区域设置：%@",
+    },
+    "Current Time: %@": {
+        "en": "Current Time: %@",
+        "de": "Aktuelle Uhrzeit: %@",
+        "es": "Hora actual: %@",
+        "fr": "Heure actuelle : %@",
+        "ja": "現在時刻: %@",
+        "ko": "현재 시각: %@",
+        "zh-Hans": "当前时间：%@",
+    },
     "Search conversations...": {
         "en": "Search conversations...",
         "de": "Unterhaltungen durchsuchen...",

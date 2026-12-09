@@ -88,8 +88,13 @@ extension ConversationSession {
         save()
 
         // Build the request from history; attachments still in the editor are added later.
+        let contextPlacement = ConversationSystemPromptBuilder.contextPlacement(for: modelID)
         var requestMessages: [ChatRequestBody.Message] = []
-        await buildInitialRequestMessages(&requestMessages, modelCapabilities)
+        await buildInitialRequestMessages(
+            &requestMessages,
+            modelCapabilities,
+            contextPlacement: contextPlacement,
+        )
 
         let usesPrivateCloudCompute = modelID == PrivateCloudComputeCenter.modelIdentifier
 
@@ -181,10 +186,12 @@ extension ConversationSession {
         try checkCancellation()
         showActivity()
 
+        let sentTimestamp = Date().promptDateTime()
         let document = object.text
         let userMessage = appendNewMessage(role: .user)
         turnUserMessageID = userMessage.objectId
         userMessage.update(\.document, to: document)
+        recordPromptTimestamp(sentTimestamp, on: userMessage)
 
         addAttachments(object.attachments, to: userMessage)
         await requestUpdate()
@@ -232,6 +239,7 @@ extension ConversationSession {
                 userText: object.text,
                 modelName: modelName,
                 modelWillExecuteTools: modelWillExecuteTools,
+                userMessageTimestamp: sentTimestamp,
                 contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: modelID),
             ),
             dependencies: .live(),

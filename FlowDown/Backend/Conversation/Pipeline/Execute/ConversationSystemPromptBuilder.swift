@@ -10,25 +10,31 @@ import Foundation
 
 /// Adds the per-request prompt parts around the stored history.
 ///
-/// Providers cache a request by its prefix, so the parts are ordered by how
-/// often they change:
+/// Providers cache a request by its prefix, so every part stays immutable once
+/// emitted:
 ///
-/// 1. Fixed: the stored system prompt (already in history), then the tool
-///    guidance, which depends only on settings. It goes right after the
-///    leading system messages, ahead of the history.
-/// 2. Variable: runtime info (model name, day-precision date, locale). It
-///    travels as a `<context>` block leading the current user message's
-///    text, which is never stored, so the history replays byte-identical
-///    next turn.
+/// 1. Fixed leading system messages (inserted right after the stored system
+///    messages, ahead of the history):
+///    - Runtime system info (model name and user locale), when enabled.
+///    - Tool guidance, when the turn may execute tools.
+/// 2. Per-message timestamp: each newly sent user message freezes its
+///    minute-precision sent timestamp in `Message.metadata`. For
+///    ``ContextPlacement/finalUserMessage`` providers, that frozen timestamp
+///    leads every user message that carries one (both replayed history and the
+///    current turn) inside a `<context>` block, so Turn 1's entire prefix
+///    stays byte-for-byte identical on subsequent turns and across multi-round
+///    tool loops. Legacy user messages without a stored timestamp replay
+///    untouched.
 ///
-/// Apple Intelligence (on device and Cloud) rebuilds its session for every request and folds all
-/// system messages into its instructions, so it gets the variable parts as
-/// system messages instead (``ContextPlacement/systemMessages``).
+/// Apple Intelligence (on device and Cloud) rebuilds its session for every
+/// request and folds all system messages into its instructions, so it gets
+/// both the runtime info and the current minute-precision timestamp as system
+/// messages instead (``ContextPlacement/systemMessages``).
 enum ConversationSystemPromptBuilder {
     enum ContextPlacement {
-        /// Leading block of the final user message's text.
+        /// Leading `<context>` block on user messages carrying a frozen timestamp.
         case finalUserMessage
-        /// Separate system messages after the fixed ones.
+        /// Separate system messages after the stored leading system messages.
         case systemMessages
     }
 
@@ -47,72 +53,136 @@ enum ConversationSystemPromptBuilder {
         let userText: String
         let modelName: String
         let modelWillExecuteTools: Bool
+        var userMessageTimestamp: String?
         var contextPlacement: ContextPlacement = .finalUserMessage
     }
 
     struct Dependencies {
+        /// Fixed runtime info (model name and user locale) placed in the
+        /// leading system messages. Nil when dynamic system info is disabled.
         let runtimeSystemInfoProvider: ((String) -> String)?
+        /// Formats a user message's frozen minute-precision timestamp for the
+        /// model. Nil when dynamic system info is disabled.
+        let messageTimestampProvider: ((String) -> String)?
+
+        init(
+            runtimeSystemInfoProvider: ((String) -> String)?,
+            messageTimestampProvider: ((String) -> String)? = nil,
+        ) {
+            self.runtimeSystemInfoProvider = runtimeSystemInfoProvider
+            self.messageTimestampProvider = messageTimestampProvider
+        }
 
         static func live() -> Dependencies {
-            .init(
-                runtimeSystemInfoProvider: ModelManager.shared.includeDynamicSystemInfo ? { modelName in
-                    runtimeSystemInfo(modelName: modelName, date: Date().promptDay())
-                } : nil,
+            guard ModelManager.shared.includeDynamicSystemInfo else {
+                return .init(runtimeSystemInfoProvider: nil, messageTimestampProvider: nil)
+            }
+            return .init(
+                runtimeSystemInfoProvider: { modelName in
+                    runtimeSystemInfo(modelName: modelName)
+                },
+                messageTimestampProvider: { timestamp in
+                    messageTimestampContext(timestamp)
+                },
             )
         }
     }
 
-    static func runtimeSystemInfo(modelName: String, date: String) -> String {
+    static func runtimeSystemInfo(
+        modelName: String,
+        localeIdentifier: String = Locale.current.identifier,
+    ) -> String {
         String(localized:
             """
             Current context:
             Your Name: \(modelName)
-            Date: \(date)
-            User Locale: \(Locale.current.identifier)
+            User Locale: \(localeIdentifier)
             """)
+    }
+
+    static func messageTimestampContext(_ timestamp: String) -> String {
+        String(localized: "Current Time: \(timestamp)")
     }
 
     static let contextSectionOpening = "<context>"
     static let contextSectionClosing = "</context>"
+
+    /// Formats a user message's text with its optional frozen timestamp.
+    /// Shared by historical replay and the current turn so both emit identical bytes.
+    static func userMessageText(
+        _ text: String,
+        timestamp: String?,
+        timestampFormatter: ((String) -> String)? = { messageTimestampContext($0) },
+    ) -> String {
+        guard let timestamp = timestamp?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !timestamp.isEmpty,
+              let timestampFormatter
+        else {
+            return text
+        }
+        let formatted = timestampFormatter(timestamp).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !formatted.isEmpty else { return text }
+        return contextSection([formatted]) + "\n\n" + text
+    }
+
+    /// Removes a leading `<context>...</context>\n\n` block from user text when present.
+    static func strippingContextSection(from text: String) -> String {
+        let closing = contextSectionClosing + "\n\n"
+        guard text.hasPrefix(contextSectionOpening),
+              let end = text.range(of: closing)
+        else {
+            return text
+        }
+        return String(text[end.upperBound...])
+    }
 
     static func appendMessages(
         to requestMessages: inout [ChatRequestBody.Message],
         input: Input,
         dependencies: Dependencies,
     ) async {
-        // Fixed parts.
+        // Fixed leading system blocks.
         var fixedBlocks: [String] = []
+        if let runtimeSystemInfoProvider = dependencies.runtimeSystemInfoProvider {
+            let runtimeContent = runtimeSystemInfoProvider(input.modelName)
+            if !runtimeContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fixedBlocks.append(runtimeContent)
+            }
+        }
         if input.modelWillExecuteTools {
             fixedBlocks.append(toolGuidance)
         }
 
-        // Variable parts.
-        var contextBlocks: [String] = []
-
-        if let runtimeSystemInfoProvider = dependencies.runtimeSystemInfoProvider {
-            let runtimeContent = runtimeSystemInfoProvider(input.modelName)
-            if !runtimeContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                contextBlocks.append(runtimeContent)
+        // Per-message minute-precision timestamp.
+        let timestampBlock: String? = {
+            guard let timestamp = input.userMessageTimestamp?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !timestamp.isEmpty,
+                  let messageTimestampProvider = dependencies.messageTimestampProvider
+            else {
+                return nil
             }
-        }
+            let formatted = messageTimestampProvider(timestamp).trimmingCharacters(in: .whitespacesAndNewlines)
+            return formatted.isEmpty ? nil : formatted
+        }()
 
         var systemMessages = fixedBlocks.map { ChatRequestBody.Message.system(content: .text($0)) }
         let userMessage: ChatRequestBody.Message
         switch input.contextPlacement {
         case .systemMessages:
-            systemMessages += contextBlocks.map { .system(content: .text($0)) }
+            if let timestampBlock {
+                systemMessages.append(.system(content: .text(timestampBlock)))
+            }
             userMessage = .user(content: .text(input.userText))
         case .finalUserMessage:
             // Attachments travel as their own messages before this one, so
             // the final message is text only. A single string keeps it
             // acceptable to servers that reject array content for text.
-            if contextBlocks.isEmpty {
-                userMessage = .user(content: .text(input.userText))
-            } else {
-                userMessage = .user(content: .text(
-                    contextSection(contextBlocks) + "\n\n" + input.userText,
-                ))
-            }
+            let text = userMessageText(
+                input.userText,
+                timestamp: input.userMessageTimestamp,
+                timestampFormatter: dependencies.messageTimestampProvider,
+            )
+            userMessage = .user(content: .text(text))
         }
 
         let leadingSystemCount = requestMessages.prefix { message in

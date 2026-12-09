@@ -156,15 +156,19 @@ extension ConversationSession {
     }
 
     /// User messages are multimodal: only the first text part carries a line.
+    /// Any leading `<context>` block is skipped so evicted-turn summaries keep
+    /// the user's actual text rather than the `<context>` tag.
     private func firstNonEmptyLine(
         of content: ChatRequestBody.Message.MessageContent<String, [ChatRequestBody.Message.ContentPart]>
     ) -> String {
         switch content {
         case let .text(text):
-            firstNonEmptyLine(text)
+            firstNonEmptyLine(ConversationSystemPromptBuilder.strippingContextSection(from: text))
         case let .parts(parts):
             firstNonEmptyLine(parts.compactMap { part -> String? in
-                if case let .text(partText) = part { return partText }
+                if case let .text(partText) = part {
+                    return ConversationSystemPromptBuilder.strippingContextSection(from: partText)
+                }
                 return nil
             }.first ?? "")
         }
