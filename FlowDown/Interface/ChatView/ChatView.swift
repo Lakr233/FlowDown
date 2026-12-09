@@ -84,6 +84,7 @@ class ChatView: UIView {
             $0.isUserInteractionEnabled = false
         }
         private var pullHintState: PullToNewConversation.Hint?
+        private var pullHintOverscroll: CGFloat = 0
         private let pullHaptic = UIImpactFeedbackGenerator(style: .light)
     #endif
 
@@ -491,11 +492,15 @@ class ChatView: UIView {
             layoutEdgeBlurs()
             // The insets just set move where the list rests.
             updateTopEdgeVisibility()
+            if pullHintState != nil {
+                layoutPullHint(overscroll: pullHintOverscroll)
+            }
         #endif
     }
 
     #if !targetEnvironment(macCatalyst)
-        /// The input's place follows the bottom safe area (`layoutSubviews`).
+        /// The input's place and any visible pull hint follow the safe area
+        /// (`layoutSubviews`).
         override func safeAreaInsetsDidChange() {
             super.safeAreaInsetsDidChange()
             setNeedsLayout()
@@ -576,18 +581,57 @@ class ChatView: UIView {
 
         // MARK: - Pull down for a new conversation (#257)
 
+        struct PullHintLayout: Equatable {
+            var size: CGSize
+            var center: CGPoint
+            var alpha: CGFloat
+        }
+
+        /// Horizontal margin on each side of the pull hint inside the safe area.
+        static let pullHintHorizontalMargin: CGFloat = 20
+
+        /// Computes the pull hint's size, center, and opacity inside the
+        /// horizontal safe area so asymmetric side insets (such as iPhone Duo's
+        /// vertical bar or landscape cutouts) keep it aligned with the title
+        /// bar and messages.
+        static func pullHintLayout(
+            bounds: CGRect,
+            safeAreaInsets: UIEdgeInsets,
+            titleBottom: CGFloat,
+            listTopInset: CGFloat,
+            overscroll: CGFloat,
+            fittingSize: (CGFloat) -> CGSize,
+        ) -> PullHintLayout {
+            let safeWidth = max(0, bounds.width - safeAreaInsets.left - safeAreaInsets.right)
+            let safeMidX = bounds.minX + safeAreaInsets.left + safeWidth / 2
+            let maxWidth = max(0, safeWidth - pullHintHorizontalMargin * 2)
+            let gap = listTopInset - titleBottom
+            let fitted = fittingSize(maxWidth)
+            let size = CGSize(width: min(fitted.width, maxWidth), height: fitted.height)
+            let center = CGPoint(x: safeMidX, y: titleBottom + (gap + overscroll) / 2)
+            // Comes in over the first part of the pull, once there is room
+            // for the line between the title bar and the first message.
+            let fadeStart = size.height - gap
+            let alpha = min(max((overscroll - fadeStart) / 24, 0), 1)
+            return PullHintLayout(size: size, center: center, alpha: alpha)
+        }
+
         /// Places the hint in the gap the pull opens between the title bar
         /// and the first message, and follows the finger there.
-        private func updatePullHint(_ update: PullToNewConversation.Update) {
+        func updatePullHint(_ update: PullToNewConversation.Update) {
             guard let hint = update.hint else {
                 pullHintState = nil
+                pullHintOverscroll = 0
                 guard pullHintLabel.alpha > 0 else { return }
                 UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
                     self.pullHintLabel.alpha = 0
                 }
                 return
             }
-            if pullHintState == nil { pullHaptic.prepare() }
+            if pullHintState == nil {
+                pullHaptic.prepare()
+                pullHintLabel.layer.removeAllAnimations()
+            }
             if pullHintState != hint {
                 let text = switch hint {
                 case .pull: String(localized: "Pull down for new conversation")
@@ -607,16 +651,26 @@ class ChatView: UIView {
                 pullHaptic.prepare()
             }
 
+            pullHintOverscroll = update.overscroll
+            layoutPullHint(overscroll: update.overscroll)
+        }
+
+        private func layoutPullHint(overscroll: CGFloat) {
             let titleBottom = title.convert(title.bounds, to: self).maxY
-            let gap = (currentMessageListView?.contentSafeAreaInsets.top ?? titleBottom) - titleBottom
-            let size = pullHintLabel.sizeThatFits(CGSize(width: bounds.width - 40, height: .greatestFiniteMagnitude))
-            pullHintLabel.layer.removeAllAnimations()
-            pullHintLabel.bounds = CGRect(origin: .zero, size: CGSize(width: min(size.width, bounds.width - 40), height: size.height))
-            pullHintLabel.center = CGPoint(x: bounds.midX, y: titleBottom + (gap + update.overscroll) / 2)
-            // Comes in over the first part of the pull, once there is room
-            // for the line between the title bar and the first message.
-            let fadeStart = size.height - gap
-            pullHintLabel.alpha = min(max((update.overscroll - fadeStart) / 24, 0), 1)
+            let listTopInset = currentMessageListView?.contentSafeAreaInsets.top ?? titleBottom
+            let layout = Self.pullHintLayout(
+                bounds: bounds,
+                safeAreaInsets: safeAreaInsets,
+                titleBottom: titleBottom,
+                listTopInset: listTopInset,
+                overscroll: overscroll,
+                fittingSize: { maxWidth in
+                    self.pullHintLabel.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+                },
+            )
+            pullHintLabel.bounds = CGRect(origin: .zero, size: layout.size)
+            pullHintLabel.center = layout.center
+            pullHintLabel.alpha = layout.alpha
         }
 
         /// The pull was released past the threshold: open a new conversation
