@@ -6,11 +6,12 @@
 //
 
 @testable import ChatClientKit
+@preconcurrency @testable import FlowDown
 import Foundation
+import Storage
 import Testing
 
-@testable import FlowDown
-
+@Suite(.serialized)
 struct ConversationSystemPromptBuilderTests {
   @Test
   func `tool guidance is added only when tools execute`() async throws {
@@ -45,6 +46,7 @@ struct ConversationSystemPromptBuilderTests {
         userText: "continue",
         modelName: "test-model",
         modelWillExecuteTools: modelWillExecuteTools,
+        userMessageTimestamp: Self.sampleTimestamp,
       ),
       dependencies: makeFullDependencies(),
     )
@@ -78,12 +80,13 @@ struct ConversationSystemPromptBuilderTests {
   }
 
   @Test
-  func `runtime system info is appended only when enabled`() async {
+  func `runtime system info and timestamps are appended only when enabled`() async {
     let enabledMessages = await buildMessages(
       input: .init(
         userText: "hello",
         modelName: "test-model",
         modelWillExecuteTools: false,
+        userMessageTimestamp: Self.sampleTimestamp,
       ),
       dependencies: makeFullDependencies(),
     )
@@ -92,22 +95,21 @@ struct ConversationSystemPromptBuilderTests {
         userText: "hello",
         modelName: "test-model",
         modelWillExecuteTools: false,
+        userMessageTimestamp: Self.sampleTimestamp,
       ),
-      dependencies: .init(runtimeSystemInfoProvider: nil),
+      dependencies: .init(runtimeSystemInfoProvider: nil, messageTimestampProvider: nil),
     )
 
-    #expect(contextText(in: enabledMessages)?.contains("runtime info for test-model") == true)
-    #expect(
-      promptTexts(in: disabledMessages).allSatisfy {
-        !$0.contains("runtime info for")
-      })
-    // Nothing variable left: the user message goes out exactly as stored.
+    #expect(systemTexts(in: enabledMessages) == ["runtime info for test-model"])
+    #expect(contextText(in: enabledMessages)?.contains(Self.sampleTimestamp) == true)
+
+    #expect(systemTexts(in: disabledMessages).isEmpty)
     #expect(contextText(in: disabledMessages) == nil)
-    #expect(disabledMessages.last?.plainUserText == "hello")
+    #expect(disabledMessages.last?.userStringContent == "hello")
   }
 
   @Test
-  func `fixed parts lead and variable context rides on the final user message`() async throws {
+  func `fixed runtime info and tool guidance lead and only the frozen timestamp rides on the user message`() async throws {
     var messages: [ChatRequestBody.Message] = [
       .system(content: .text("stored prompt")),
       .user(content: .text("earlier question")),
@@ -119,18 +121,21 @@ struct ConversationSystemPromptBuilderTests {
         userText: "final user message",
         modelName: "test-model",
         modelWillExecuteTools: true,
+        userMessageTimestamp: Self.sampleTimestamp,
       ),
       dependencies: makeFullDependencies(),
     )
 
-    // Fixed: stored prompt, then tool guidance, both ahead of the history.
-    #expect(messages.count == 5)
+    // Fixed: stored prompt, fixed runtime info (model + locale), then tool guidance,
+    // all ahead of the history.
+    #expect(messages.count == 6)
     #expect(messages[0].systemText == "stored prompt")
-    #expect(messages[1].systemText == ConversationSystemPromptBuilder.toolGuidance)
-    #expect(messages[2].plainUserText == "earlier question")
-    #expect(systemTexts(in: messages).count == 2)
+    #expect(messages[1].systemText == "runtime info for test-model")
+    #expect(messages[2].systemText == ConversationSystemPromptBuilder.toolGuidance)
+    #expect(messages[3].plainUserText == "earlier question")
+    #expect(systemTexts(in: messages).count == 3)
 
-    // Variable: one delimited context block leading the final user message,
+    // Per-message timestamp: one delimited context block leading the user message,
     // sent as a single string, then a blank line and the user's text.
     let finalText = try #require(messages.last?.userStringContent)
     #expect(finalText.hasSuffix(ConversationSystemPromptBuilder.contextSectionClosing + "\n\nfinal user message"))
@@ -139,12 +144,14 @@ struct ConversationSystemPromptBuilderTests {
     #expect(
       context
         == ConversationSystemPromptBuilder.contextSectionOpening
-        + "\nruntime info for test-model\n"
+        + "\nCurrent Time: \(Self.sampleTimestamp)\n"
         + ConversationSystemPromptBuilder.contextSectionClosing)
+    // Fixed runtime info does not leak into the per-message context block.
+    #expect(!context.contains("runtime info for test-model"))
   }
 
   @Test
-  func `apple intelligence placement keeps the context in its instructions`() async throws {
+  func `apple intelligence placement keeps runtime info and minute timestamp in its instructions`() async throws {
     var messages: [ChatRequestBody.Message] = [.system(content: .text("stored prompt"))]
     await ConversationSystemPromptBuilder.appendMessages(
       to: &messages,
@@ -152,17 +159,19 @@ struct ConversationSystemPromptBuilderTests {
         userText: "final user message",
         modelName: "test-model",
         modelWillExecuteTools: true,
+        userMessageTimestamp: Self.sampleTimestamp,
         contextPlacement: .systemMessages,
       ),
       dependencies: makeFullDependencies(),
     )
 
     let systemTexts = systemTexts(in: messages)
-    #expect(systemTexts.count == 3)
+    #expect(systemTexts.count == 4)
     #expect(systemTexts[0] == "stored prompt")
-    #expect(systemTexts[1] == ConversationSystemPromptBuilder.toolGuidance)
-    #expect(systemTexts[2] == "runtime info for test-model")
-    #expect(messages.last?.plainUserText == "final user message")
+    #expect(systemTexts[1] == "runtime info for test-model")
+    #expect(systemTexts[2] == ConversationSystemPromptBuilder.toolGuidance)
+    #expect(systemTexts[3] == "Current Time: \(Self.sampleTimestamp)")
+    #expect(messages.last?.userStringContent == "final user message")
 
     let instructions = AppleIntelligencePromptBuilder.makeInstructions(
       persona: "",
@@ -170,13 +179,17 @@ struct ConversationSystemPromptBuilderTests {
       additionalDirectives: [],
     )
     #expect(instructions.contains("runtime info for test-model"))
+    #expect(instructions.contains(Self.sampleTimestamp))
     #expect(!instructions.localizedCaseInsensitiveContains("memor"))
     #expect(AppleIntelligencePromptBuilder.makePrompt(from: messages) == "final user message")
   }
 
   @Test
-  func `only apple intelligence takes the context as system messages`() {
+  func `only apple intelligence and private cloud compute take the context as system messages`() {
     #expect(ConversationSystemPromptBuilder.contextPlacement(for: "cloud-model") == .finalUserMessage)
+    #expect(
+      ConversationSystemPromptBuilder.contextPlacement(
+        for: PrivateCloudComputeCenter.modelIdentifier) == .systemMessages)
     if #available(iOS 26.0, macCatalyst 26.0, *) {
       #expect(
         ConversationSystemPromptBuilder.contextPlacement(
@@ -185,25 +198,28 @@ struct ConversationSystemPromptBuilderTests {
   }
 
   @Test
-  func `runtime date has day precision with the time zone`() throws {
+  func `promptDateTime has minute precision with date weekday and time zone`() throws {
     let timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = timeZone
-    let morning = try #require(
-      calendar.date(from: DateComponents(year: 2026, month: 11, day: 11, hour: 0, minute: 5)))
-    let night = try #require(
-      calendar.date(from: DateComponents(year: 2026, month: 11, day: 11, hour: 23, minute: 55)))
+    let startOfMinute = try #require(
+      calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 22, minute: 52, second: 3)))
+    let endOfMinute = try #require(
+      calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 22, minute: 52, second: 58)))
+    let nextMinute = try #require(
+      calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 22, minute: 53, second: 0)))
 
-    #expect(morning.promptDay(in: timeZone) == "2026-11-11 Wednesday (Asia/Shanghai, GMT+08:00)")
-    #expect(night.promptDay(in: timeZone) == morning.promptDay(in: timeZone))
+    #expect(startOfMinute.promptDateTime(in: timeZone) == "2026-12-09 22:52 Wednesday (Asia/Shanghai, GMT+08:00)")
+    #expect(endOfMinute.promptDateTime(in: timeZone) == startOfMinute.promptDateTime(in: timeZone))
+    #expect(nextMinute.promptDateTime(in: timeZone) == "2026-12-09 22:53 Wednesday (Asia/Shanghai, GMT+08:00)")
 
     let info = ConversationSystemPromptBuilder.runtimeSystemInfo(
       modelName: "test-model",
-      date: morning.promptDay(in: timeZone),
+      localeIdentifier: "en_US",
     )
     #expect(info.contains("test-model"))
-    #expect(info.contains("2026-11-11 Wednesday (Asia/Shanghai, GMT+08:00)"))
-    #expect(!info.contains("00:05"))
+    #expect(info.contains("en_US"))
+    #expect(!info.contains("2026-12-09"))
   }
 
   @Test
@@ -214,15 +230,95 @@ struct ConversationSystemPromptBuilderTests {
     defer { manager.includeDynamicSystemInfo = original }
 
     manager.includeDynamicSystemInfo = false
-    #expect(ConversationSystemPromptBuilder.Dependencies.live().runtimeSystemInfoProvider == nil)
+    let disabled = ConversationSystemPromptBuilder.Dependencies.live()
+    #expect(disabled.runtimeSystemInfoProvider == nil)
+    #expect(disabled.messageTimestampProvider == nil)
 
     manager.includeDynamicSystemInfo = true
-    let provider = try #require(
-      ConversationSystemPromptBuilder.Dependencies.live().runtimeSystemInfoProvider)
-    let info = provider("test-model")
+    let enabled = ConversationSystemPromptBuilder.Dependencies.live()
+    let runtimeProvider = try #require(enabled.runtimeSystemInfoProvider)
+    let timestampProvider = try #require(enabled.messageTimestampProvider)
+    let info = runtimeProvider("test-model")
     #expect(info.contains("test-model"))
-    #expect(info.contains(Date().promptDay()))
+    #expect(info.contains(Locale.current.identifier))
+    let timestampText = timestampProvider(Self.sampleTimestamp)
+    #expect(timestampText.contains(Self.sampleTimestamp))
   }
+
+  @Test
+  @MainActor
+  func `session replay preserves frozen timestamps leaves legacy messages untouched and respects setting`() async throws {
+    try await withTemporarySession { _, session in
+      session.appendNewMessage(role: .system) { $0.update(\.document, to: "System prompt") }
+
+      // Legacy user message without timestamp metadata.
+      session.appendNewMessage(role: .user) { $0.update(\.document, to: "Legacy question") }
+      session.appendNewMessage(role: .assistant) { $0.update(\.document, to: "Legacy answer") }
+
+      // New user message with frozen timestamp metadata.
+      let stampedUser = session.appendNewMessage(role: .user) { $0.update(\.document, to: "New question") }
+      session.recordPromptTimestamp(Self.sampleTimestamp, on: stampedUser)
+
+      // Attachment holder row should never receive a timestamp even if metadata is written.
+      let holder = session.appendNewMessage(role: .user) { $0.update(\.document, to: "Received an image") }
+      session.markAsAttachmentHolder(holder)
+      session.recordPromptTimestamp(Self.sampleTimestamp, on: holder)
+
+      session.appendNewMessage(role: .assistant) { $0.update(\.document, to: "New answer") }
+
+      // 1. Enabled + .finalUserMessage: stamped user gets exact frozen context, legacy & holder stay plain.
+      var enabledReplay: [ChatRequestBody.Message] = []
+      await session.buildInitialRequestMessages(
+        &enabledReplay,
+        [],
+        contextPlacement: .finalUserMessage,
+        includeDynamicSystemInfo: true,
+      )
+      let enabledUserTexts = enabledReplay.compactMap(\.userStringContent)
+      #expect(enabledUserTexts == [
+        "Legacy question",
+        ConversationSystemPromptBuilder.userMessageText("New question", timestamp: Self.sampleTimestamp),
+        "Received an image",
+      ])
+
+      // 2. Disabled: omits every timestamp, including stamped messages.
+      var disabledReplay: [ChatRequestBody.Message] = []
+      await session.buildInitialRequestMessages(
+        &disabledReplay,
+        [],
+        contextPlacement: .finalUserMessage,
+        includeDynamicSystemInfo: false,
+      )
+      let disabledUserTexts = disabledReplay.compactMap(\.userStringContent)
+      #expect(disabledUserTexts == [
+        "Legacy question",
+        "New question",
+        "Received an image",
+      ])
+
+      // 3. .systemMessages (Apple Intelligence / PCC): user history stays free of <context> blocks.
+      var systemPlacementReplay: [ChatRequestBody.Message] = []
+      await session.buildInitialRequestMessages(
+        &systemPlacementReplay,
+        [],
+        contextPlacement: .systemMessages,
+        includeDynamicSystemInfo: true,
+      )
+      let systemPlacementUserTexts = systemPlacementReplay.compactMap(\.userStringContent)
+      #expect(systemPlacementUserTexts == [
+        "Legacy question",
+        "New question",
+        "Received an image",
+      ])
+
+      // 4. Editing a stamped user message keeps its frozen timestamp immutable.
+      session.update(messageIdentifier: stampedUser.objectId, content: "Edited question")
+      try await waitUntil { stampedUser.document == "Edited question" }
+      #expect(session.promptTimestamp(of: stampedUser) == Self.sampleTimestamp)
+    }
+  }
+
+  private static let sampleTimestamp = "2026-12-09 22:52 Wednesday (Asia/Shanghai, GMT+08:00)"
 
   private func buildMessages(
     input: ConversationSystemPromptBuilder.Input,
@@ -238,9 +334,14 @@ struct ConversationSystemPromptBuilderTests {
   }
 
   private func makeFullDependencies() -> ConversationSystemPromptBuilder.Dependencies {
-    .init(runtimeSystemInfoProvider: { modelName in
-      "runtime info for \(modelName)"
-    })
+    .init(
+      runtimeSystemInfoProvider: { modelName in
+        "runtime info for \(modelName)"
+      },
+      messageTimestampProvider: { timestamp in
+        "Current Time: \(timestamp)"
+      },
+    )
   }
 
   private func systemTexts(in messages: [ChatRequestBody.Message]) -> [String] {
@@ -260,6 +361,42 @@ struct ConversationSystemPromptBuilderTests {
 
   private func lastSystemText(in messages: [ChatRequestBody.Message]) -> String? {
     systemTexts(in: messages).last
+  }
+
+  @MainActor
+  private func withTemporarySession(
+    _ body: @MainActor (Conversation, ConversationSession) async throws -> Void,
+  ) async throws {
+    try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+    let conversation = sdb.conversationMake { conversation in
+      conversation.update(\.title, to: "Prompt Builder Tests \(UUID().uuidString.prefix(8))")
+    }
+    let session = ConversationSessionManager.shared.session(for: conversation.id)
+    do {
+      try await body(conversation, session)
+      ConversationManager.shared.deleteConversation(identifier: conversation.id)
+    } catch {
+      ConversationManager.shared.deleteConversation(identifier: conversation.id)
+      throw error
+    }
+  }
+
+  @MainActor
+  private func waitUntil(
+    timeout: Duration = .seconds(5),
+    pollInterval: Duration = .milliseconds(20),
+    _ condition: @MainActor () -> Bool,
+  ) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+      if condition() { return }
+      try await Task.sleep(for: pollInterval)
+    }
+    throw NSError(
+      domain: "ConversationSystemPromptBuilderTests",
+      code: 1,
+      userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for condition."],
+    )
   }
 }
 

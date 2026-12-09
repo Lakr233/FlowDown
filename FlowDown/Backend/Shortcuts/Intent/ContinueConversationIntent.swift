@@ -110,7 +110,11 @@ struct ContinueConversationIntent: AppIntent {
         }
 
         var priorMessages: [ChatRequestBody.Message] = []
-        await session.buildInitialRequestMessages(&priorMessages, modelCapabilities)
+        await session.buildInitialRequestMessages(
+            &priorMessages,
+            modelCapabilities,
+            contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: resolvedModelID),
+        )
 
         let execution = try await InferenceIntentHandler.executeDetailed(
             model: effectiveModelEntity,

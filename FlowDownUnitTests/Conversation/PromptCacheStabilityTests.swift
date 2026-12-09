@@ -5,13 +5,16 @@
 //  Providers reuse a cached prompt only for an identical prefix. These tests
 //  serialize real request bodies, through the same `resolve` and
 //  `makeURLRequest` steps the clients' `streamingChat` takes, and check that
-//  only the final user message varies between requests.
+//  the entire prefix — system prompt, fixed runtime info, tool guidance,
+//  earlier timestamped user messages, tool calls, and assistant replies —
+//  stays byte-for-byte identical across turns and multi-round tool loops.
 //
 
 @testable import ChatClientKit
-@testable import FlowDown
+@preconcurrency @testable import FlowDown
 import Foundation
 import MCP
+import Storage
 import Testing
 
 @Suite(.serialized)
@@ -27,37 +30,37 @@ struct PromptCacheStabilityTests {
 
     @Test(arguments: API.allCases)
     func `same input serializes to identical bytes`(_ api: API) async throws {
-        let first = try await serializedBody(api, userText: "What should I pack?", date: Self.morning)
+        let first = try await serializedBody(api, userText: "What should I pack?", timestamp: Self.turnOneTime)
         let second = try await serializedBody(
             api,
             userText: "What should I pack?",
-            date: Self.morning,
+            timestamp: Self.turnOneTime,
             mcpTools: Array(Self.mcpTools.reversed()),
         )
         #expect(first == second)
     }
 
     @Test(arguments: API.allCases)
-    func `changing only the date keeps everything outside the context identical`(_ api: API) async throws {
-        let morning = try await serializedBody(api, userText: "What should I pack?", date: Self.morning)
-        let evening = try await serializedBody(api, userText: "What should I pack?", date: Self.evening)
-        #expect(morning != evening)
+    func `changing only the timestamp keeps everything outside the final user context identical`(_ api: API) async throws {
+        let earlier = try await serializedBody(api, userText: "What should I pack?", timestamp: Self.turnOneTime)
+        let later = try await serializedBody(api, userText: "What should I pack?", timestamp: Self.turnTwoTime)
+        #expect(earlier != later)
 
-        let contextStart = try #require(morning.range(of: Data(Self.finalMessageOpening(api).utf8))).lowerBound
+        let contextStart = try #require(earlier.range(of: Data(Self.finalMessageOpening(api).utf8))).lowerBound
         let contextEnd = try #require(
-            morning.range(of: Data(ConversationSystemPromptBuilder.contextSectionClosing.utf8)),
+            earlier.range(of: Data(ConversationSystemPromptBuilder.contextSectionClosing.utf8), options: .backwards),
         ).upperBound
         // Every byte before the final user message matches, and so does
         // everything after its context block (Responses sorts `instructions`
         // and `tools` after `input`).
-        #expect(commonPrefixLength(morning, evening) > contextStart)
-        #expect(commonSuffixLength(morning, evening) >= morning.count - contextEnd)
+        #expect(commonPrefixLength(earlier, later) > contextStart)
+        #expect(commonSuffixLength(earlier, later) >= earlier.count - contextEnd)
     }
 
     @Test(arguments: API.allCases)
     func `changing only the user message keeps everything before it identical`(_ api: API) async throws {
-        let first = try await serializedBody(api, userText: "What should I pack?", date: Self.morning)
-        let second = try await serializedBody(api, userText: "Is it going to rain?", date: Self.morning)
+        let first = try await serializedBody(api, userText: "What should I pack?", timestamp: Self.turnOneTime)
+        let second = try await serializedBody(api, userText: "Is it going to rain?", timestamp: Self.turnOneTime)
         #expect(first != second)
 
         let userText = try #require(first.range(of: Data("What should I pack?".utf8)))
@@ -66,26 +69,144 @@ struct PromptCacheStabilityTests {
     }
 
     @Test(arguments: API.allCases)
-    func `next turn replays the previous request up to its final user message`(_ api: API) async throws {
-        let firstTurn = try await serializedBody(api, userText: "What should I pack?", date: Self.morning)
-        let secondTurn = try await serializedBody(
+    func `turn 1 entire prefix including timestamped user message tools and reply is byte-identical in turn 2`(_ api: API) async throws {
+        let turn1Round1 = try await serializedBody(
             api,
-            history: Self.history + [
-                .user(content: .text("What should I pack?")),
-                .assistant(content: .text("A raincoat.")),
-            ],
-            userText: "Is it going to rain?",
-            date: Self.evening,
+            history: Self.history,
+            userText: "What should I pack?",
+            timestamp: Self.turnOneTime,
         )
 
-        let finalMessageStart = try #require(firstTurn.range(of: Data(Self.finalMessageOpening(api).utf8))).lowerBound
-        #expect(commonPrefixLength(firstTurn, secondTurn) >= finalMessageStart)
+        // Multi-round tool loop in Turn 1 appends tool call + tool result without touching Turn 1's timestamp.
+        var turn1Round2Messages = Self.history
+        await ConversationSystemPromptBuilder.appendMessages(
+            to: &turn1Round2Messages,
+            input: .init(
+                userText: "What should I pack?",
+                modelName: "test-model",
+                modelWillExecuteTools: true,
+                userMessageTimestamp: Self.turnOneTime,
+            ),
+            dependencies: dependencies(),
+        )
+        let turn1ToolCall: ChatRequestBody.Message = .assistant(
+            content: nil,
+            toolCalls: [.init(id: "call_weather", function: .init(name: "web_scraper", arguments: #"{"url":"https://example.com/weather"}"#))],
+        )
+        let turn1ToolResult: ChatRequestBody.Message = .tool(content: .text("Rainy, 12C"), toolCallID: "call_weather")
+        turn1Round2Messages.append(turn1ToolCall)
+        turn1Round2Messages.append(turn1ToolResult)
+        let turn1Round2 = try encode(api, ChatRequestBody(messages: turn1Round2Messages, tools: toolDefinitions(mcpTools: Self.mcpTools)))
+
+        // Turn 2 happens later (even the next day) and replays Turn 1's frozen timestamped user message + tools + reply.
+        let turn1ReplayedUser = ChatRequestBody.Message.user(
+            content: .text(ConversationSystemPromptBuilder.userMessageText(
+                "What should I pack?",
+                timestamp: Self.turnOneTime,
+                timestampFormatter: { "Current Time: \($0)" },
+            )),
+        )
+        let turn2 = try await serializedBody(
+            api,
+            history: Self.history + [
+                turn1ReplayedUser,
+                turn1ToolCall,
+                turn1ToolResult,
+                .assistant(content: .text("Pack a raincoat.")),
+            ],
+            userText: "What about shoes?",
+            timestamp: Self.turnTwoTime,
+        )
+
+        // Every byte through the end of Turn 1's user message ("What should I pack?") matches in both
+        // Turn 1 Round 2 and Turn 2!
+        let turn1UserEnd = try #require(turn1Round1.range(of: Data("What should I pack?".utf8))).upperBound
+        #expect(commonPrefixLength(turn1Round1, turn1Round2) >= turn1UserEnd)
+        #expect(commonPrefixLength(turn1Round1, turn2) >= turn1UserEnd)
+
+        // Every byte through Turn 1's tool result ("Rainy, 12C") in Turn 1 Round 2 is also a byte-identical
+        // prefix of Turn 2!
+        let turn1ToolEnd = try #require(turn1Round2.range(of: Data("Rainy, 12C".utf8))).upperBound
+        #expect(commonPrefixLength(turn1Round2, turn2) >= turn1ToolEnd)
+
+        // For Responses API, `instructions` (system + runtime info + tool guidance) is also byte-identical.
+        if api == .responses {
+            let instructions1 = try #require(jsonObject(turn1Round1)["instructions"] as? String)
+            let instructions2 = try #require(jsonObject(turn2)["instructions"] as? String)
+            #expect(instructions1 == instructions2)
+        }
     }
 
     @Test
-    func `variable context stays out of the system prompt and instructions`() async throws {
+    @MainActor
+    func `conversation session replay matches turn 1 user message bytes on turn 2`() async throws {
+        let conversation = sdb.conversationMake { $0.update(\.title, to: "Cache Replay \(UUID().uuidString.prefix(8))") }
+        defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
+        let session = ConversationSessionManager.shared.session(for: conversation.id)
+
+        session.appendNewMessage(role: .system) { $0.update(\.document, to: Self.storedPrompt) }
+
+        // Turn 1: build from history, record frozen timestamp, append current user message.
+        var turn1Messages: [ChatRequestBody.Message] = []
+        await session.buildInitialRequestMessages(
+            &turn1Messages,
+            [],
+            contextPlacement: .finalUserMessage,
+            includeDynamicSystemInfo: true,
+        )
+        let user1 = session.appendNewMessage(role: .user) { $0.update(\.document, to: "What should I pack?") }
+        session.recordPromptTimestamp(Self.turnOneTime, on: user1)
+        await ConversationSystemPromptBuilder.appendMessages(
+            to: &turn1Messages,
+            input: .init(
+                userText: "What should I pack?",
+                modelName: "test-model",
+                modelWillExecuteTools: true,
+                userMessageTimestamp: Self.turnOneTime,
+            ),
+            dependencies: .init(
+                runtimeSystemInfoProvider: { ConversationSystemPromptBuilder.runtimeSystemInfo(modelName: $0, localeIdentifier: "en_US") },
+                messageTimestampProvider: { ConversationSystemPromptBuilder.messageTimestampContext($0) },
+            ),
+        )
+        session.appendNewMessage(role: .assistant) { $0.update(\.document, to: "Pack a raincoat.") }
+
+        // Turn 2: replay stored messages + append Turn 2 with a later timestamp.
+        var turn2Messages: [ChatRequestBody.Message] = []
+        await session.buildInitialRequestMessages(
+            &turn2Messages,
+            [],
+            contextPlacement: .finalUserMessage,
+            includeDynamicSystemInfo: true,
+        )
+        let user2 = session.appendNewMessage(role: .user) { $0.update(\.document, to: "What about shoes?") }
+        session.recordPromptTimestamp(Self.turnTwoTime, on: user2)
+        await ConversationSystemPromptBuilder.appendMessages(
+            to: &turn2Messages,
+            input: .init(
+                userText: "What about shoes?",
+                modelName: "test-model",
+                modelWillExecuteTools: true,
+                userMessageTimestamp: Self.turnTwoTime,
+            ),
+            dependencies: .init(
+                runtimeSystemInfoProvider: { ConversationSystemPromptBuilder.runtimeSystemInfo(modelName: $0, localeIdentifier: "en_US") },
+                messageTimestampProvider: { ConversationSystemPromptBuilder.messageTimestampContext($0) },
+            ),
+        )
+
+        #expect(turn2Messages.count == turn1Messages.count + 2)
+        for api in API.allCases {
+            let turn1Prefix = try encode(api, ChatRequestBody(messages: turn1Messages))
+            let turn2Prefix = try encode(api, ChatRequestBody(messages: Array(turn2Messages.prefix(turn1Messages.count))))
+            #expect(turn2Prefix == turn1Prefix)
+        }
+    }
+
+    @Test
+    func `fixed runtime info stays in system prompt and timestamp rides on user messages`() async throws {
         let completions = try jsonObject(
-            await serializedBody(.completions, userText: "What should I pack?", date: Self.morning),
+            await serializedBody(.completions, userText: "What should I pack?", timestamp: Self.turnOneTime),
         )
         let messages = try #require(completions["messages"] as? [[String: Any]])
         let systemMessages = messages.filter { $0["role"] as? String == "system" }
@@ -93,20 +214,24 @@ struct PromptCacheStabilityTests {
         #expect(messages.first?["role"] as? String == "system")
         let system = try #require(systemMessages.first?["content"] as? String)
         #expect(system.hasPrefix(Self.storedPrompt))
+        #expect(system.contains("test-model"))
+        #expect(system.contains("en_US"))
         #expect(system.contains(ConversationSystemPromptBuilder.toolGuidance))
-        #expect(!system.contains(Self.morning))
+        #expect(!system.contains(Self.turnOneTime))
+
         // Text-only user messages, the final one included, go out as plain
-        // strings: context block, blank line, the user's text.
+        // strings: timestamp context block, blank line, the user's text.
         let userMessages = messages.filter { $0["role"] as? String == "user" }
         #expect(userMessages.count == 2)
         #expect(userMessages.allSatisfy { $0["content"] is String })
         let finalText = try #require(messages.last?["content"] as? String)
         #expect(finalText.hasPrefix(ConversationSystemPromptBuilder.contextSectionOpening + "\n"))
-        #expect(finalText.contains(Self.morning))
+        #expect(finalText.contains(Self.turnOneTime))
+        #expect(!finalText.contains("test-model"))
         #expect(finalText.hasSuffix(ConversationSystemPromptBuilder.contextSectionClosing + "\n\nWhat should I pack?"))
 
         let responses = try jsonObject(
-            await serializedBody(.responses, userText: "What should I pack?", date: Self.morning),
+            await serializedBody(.responses, userText: "What should I pack?", timestamp: Self.turnOneTime),
         )
         let instructions = try #require(responses["instructions"] as? String)
         #expect(instructions == system)
@@ -152,8 +277,8 @@ struct PromptCacheStabilityTests {
 // MARK: - Fixtures
 
 private extension PromptCacheStabilityTests {
-    static let morning = "2026-11-11 Wednesday (Asia/Shanghai, GMT+08:00)"
-    static let evening = "2026-11-12 Thursday (Asia/Shanghai, GMT+08:00)"
+    static let turnOneTime = "2026-12-09 22:52 Wednesday (Asia/Shanghai, GMT+08:00)"
+    static let turnTwoTime = "2026-12-10 08:15 Thursday (Asia/Shanghai, GMT+08:00)"
     static let storedPrompt = "You are a helpful assistant. Chat was created at 2026-11-11 09:41 Wednesday GMT+08:00."
 
     /// How the final user message, carrying context, starts once encoded
@@ -203,10 +328,16 @@ private extension PromptCacheStabilityTests {
         )
     }
 
-    func dependencies(date: String) -> ConversationSystemPromptBuilder.Dependencies {
+    func dependencies() -> ConversationSystemPromptBuilder.Dependencies {
         .init(
             runtimeSystemInfoProvider: { modelName in
-                ConversationSystemPromptBuilder.runtimeSystemInfo(modelName: modelName, date: date)
+                ConversationSystemPromptBuilder.runtimeSystemInfo(
+                    modelName: modelName,
+                    localeIdentifier: "en_US",
+                )
+            },
+            messageTimestampProvider: { timestamp in
+                "Current Time: \(timestamp)"
             },
         )
     }
@@ -223,7 +354,7 @@ private extension PromptCacheStabilityTests {
         _ api: API,
         history: [ChatRequestBody.Message] = Self.history,
         userText: String,
-        date: String,
+        timestamp: String,
         mcpTools: [MCPToolInfo] = Self.mcpTools,
     ) async throws -> Data {
         var messages = history
@@ -233,8 +364,9 @@ private extension PromptCacheStabilityTests {
                 userText: userText,
                 modelName: "test-model",
                 modelWillExecuteTools: true,
+                userMessageTimestamp: timestamp,
             ),
-            dependencies: dependencies(date: date),
+            dependencies: dependencies(),
         )
         return try encode(api, ChatRequestBody(messages: messages, tools: toolDefinitions(mcpTools: mcpTools)))
     }
