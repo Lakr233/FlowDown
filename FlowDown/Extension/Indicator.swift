@@ -31,7 +31,11 @@ enum Indicator {
         ensureMainThread {
             let titleString = String(localized: title)
             let messageString = message.map { String(localized: $0) }
-            let view = SPIndicatorView(title: titleString, message: messageString, preset: preset)
+            #if !targetEnvironment(macCatalyst)
+                let view = SafeAreaIndicatorView(title: titleString, message: messageString, preset: preset)
+            #else
+                let view = SPIndicatorView(title: titleString, message: messageString, preset: preset)
+            #endif
             if let window = referencingView as? UIWindow {
                 view.presentWindow = window
             } else if let window = referencingView?.window {
@@ -40,6 +44,16 @@ enum Indicator {
             view.present(haptic: .success, completion: nil)
         }
     }
+
+    #if !targetEnvironment(macCatalyst)
+        /// Centers a window-level indicator horizontally within the container's
+        /// safe area so asymmetric side insets (such as iPhone Duo's vertical
+        /// status bar) do not shift it off center.
+        static func safeHorizontalCenterX(bounds: CGRect, safeAreaInsets: UIEdgeInsets) -> CGFloat {
+            let safeWidth = max(0, bounds.width - safeAreaInsets.left - safeAreaInsets.right)
+            return bounds.minX + safeAreaInsets.left + safeWidth / 2
+        }
+    #endif
 
     typealias CompletionDismissRequest = @MainActor () async -> Void
     typealias CompletionCallback = (CompletionDismissRequest) async -> Void
@@ -134,3 +148,29 @@ private extension UIViewController {
         }
     }
 }
+
+#if !targetEnvironment(macCatalyst)
+    private final class SafeAreaIndicatorView: SPIndicatorView {
+        override func present(
+            duration: TimeInterval,
+            haptic: SPIndicatorHaptic = .success,
+            completion: (() -> Void)? = nil,
+        ) {
+            super.present(duration: duration, haptic: haptic, completion: completion)
+            alignHorizontallyToSafeArea()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            alignHorizontallyToSafeArea()
+        }
+
+        private func alignHorizontallyToSafeArea() {
+            guard let container = presentWindow ?? superview else { return }
+            center.x = Indicator.safeHorizontalCenterX(
+                bounds: container.bounds,
+                safeAreaInsets: container.safeAreaInsets,
+            )
+        }
+    }
+#endif
