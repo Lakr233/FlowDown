@@ -77,6 +77,8 @@ final class TranslationResultListContainerView: UIView {
         super.init(frame: frame)
         backgroundColor = .clear
 
+        primarySizingView.defersLayoutDuringContentUpdate = true
+        secondarySizingView.defersLayoutDuringContentUpdate = true
         primarySizingView.theme = primaryTheme
         secondarySizingView.theme = secondaryTheme
 
@@ -155,6 +157,8 @@ final class TranslationResultListContainerView: UIView {
     private func refreshThemes() {
         primaryTheme = TranslationMarkdownView.primaryTheme()
         secondaryTheme = TranslationMarkdownView.secondaryTheme()
+        primarySizingView.defersLayoutDuringContentUpdate = true
+        secondarySizingView.defersLayoutDuringContentUpdate = true
         primarySizingView.theme = primaryTheme
         secondarySizingView.theme = secondaryTheme
         contentCache.removeAll()
@@ -299,7 +303,15 @@ final class TranslationResultListContainerView: UIView {
 
 @MainActor
 private final class TranslationMarkdownView: MarkdownStreamView {
+    private enum InlineDecorationCacheKey: Hashable {
+        case identity
+    }
+
     static let revealDuration: TimeInterval = 0.35
+
+    override var inlineDecorationCacheKey: AnyHashable? {
+        AnyHashable(InlineDecorationCacheKey.identity)
+    }
 
     static let reveal = LTXFadeInAnimator.Configuration(
         duration: revealDuration,
@@ -383,6 +395,7 @@ private final class TranslationPlainRowView: ListRowView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
+        markdownView.defersLayoutDuringContentUpdate = true
         addSubview(markdownView)
     }
 
@@ -399,9 +412,6 @@ private final class TranslationPlainRowView: ListRowView {
         scrollView: UIScrollView?,
     ) {
         let isFirstFill = currentIdentity != streamIdentity
-        if markdownView.theme != theme {
-            markdownView.theme = theme
-        }
         markdownView.streamIdentity = streamIdentity
         markdownView.trackedScrollView = scrollView
         let animates = isStreaming && !UIAccessibility.isReduceMotionEnabled
@@ -411,10 +421,15 @@ private final class TranslationPlainRowView: ListRowView {
             currentIdentity = streamIdentity
             currentContent = content
             if isFirstFill || !animates {
-                markdownView.setContentImmediately(content)
+                markdownView.setContentImmediately(content, theme: theme)
             } else {
+                if markdownView.theme != theme {
+                    markdownView.theme = theme
+                }
                 markdownView.setContent(content)
             }
+        } else if markdownView.theme != theme {
+            markdownView.theme = theme
         }
         setNeedsLayout()
     }
@@ -462,7 +477,9 @@ private final class TranslationSegmentRowView: ListRowView {
 
         sourceMarkdownView.alpha = 0.78
         sourceMarkdownView.isStreaming = false
+        sourceMarkdownView.defersLayoutDuringContentUpdate = true
         translatedMarkdownView.isStreaming = false
+        translatedMarkdownView.defersLayoutDuringContentUpdate = true
 
         separatorView.backgroundColor = UIColor.separator.withAlphaComponent(0.35)
 
@@ -503,13 +520,6 @@ private final class TranslationSegmentRowView: ListRowView {
         showsSeparator: Bool,
         scrollView: UIScrollView?,
     ) {
-        if sourceMarkdownView.theme != sourceTheme {
-            sourceMarkdownView.theme = sourceTheme
-        }
-        if translatedMarkdownView.theme != translatedTheme {
-            translatedMarkdownView.theme = translatedTheme
-        }
-
         sourceMarkdownView.trackedScrollView = scrollView
         translatedMarkdownView.trackedScrollView = scrollView
 
@@ -522,7 +532,9 @@ private final class TranslationSegmentRowView: ListRowView {
             sourceMarkdownView.isHidden = false
             if idChanged || currentSourceContent !== sourceContent {
                 currentSourceContent = sourceContent
-                sourceMarkdownView.setContentImmediately(sourceContent)
+                sourceMarkdownView.setContentImmediately(sourceContent, theme: sourceTheme)
+            } else if sourceMarkdownView.theme != sourceTheme {
+                sourceMarkdownView.theme = sourceTheme
             }
         } else {
             sourceMarkdownView.isHidden = true
@@ -532,7 +544,9 @@ private final class TranslationSegmentRowView: ListRowView {
 
         if idChanged || currentTranslatedContent !== translatedContent {
             currentTranslatedContent = translatedContent
-            translatedMarkdownView.setContentImmediately(translatedContent)
+            translatedMarkdownView.setContentImmediately(translatedContent, theme: translatedTheme)
+        } else if translatedMarkdownView.theme != translatedTheme {
+            translatedMarkdownView.theme = translatedTheme
         }
 
         separatorView.isHidden = !showsSeparator

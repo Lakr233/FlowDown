@@ -13,6 +13,7 @@ import UIKit
 final class AiMessageView: MessageListRowView {
     private(set) lazy var markdownView: ChatMarkdownView = .init().with {
         $0.throttleInterval = 1 / 60
+        $0.defersLayoutDuringContentUpdate = true
     }
 
     private let previousVersionsButton: UIButton = {

@@ -41,8 +41,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ColorfulX",
       "state" : {
-        "revision" : "025be056e59a62d06c6867ad65a7cb03fc63baf1",
-        "version" : "6.2.1"
+        "revision" : "059c2b45f4279e59ab05a1b88e0b8b661650a86e",
+        "version" : "6.3.0"
       }
     },
     {
@@ -59,8 +59,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ConfigurableKit",
       "state" : {
-        "revision" : "e0cfe2c5b75b1d8cf60255433c9e50be52b484c0",
-        "version" : "4.2.0"
+        "revision" : "d96d318c2bd68c4f3541ac972e410c41e452767d",
+        "version" : "4.2.2"
       }
     },
     {
@@ -140,8 +140,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/Litext",
       "state" : {
-        "revision" : "69d94ef6ca599613731be301081f6f71ec960175",
-        "version" : "3.7.1"
+        "revision" : "a1702d0ac4ec802f60737f81167b6601b496c526",
+        "version" : "3.8.1"
       }
     },
     {
@@ -158,8 +158,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/MarkdownView",
       "state" : {
-        "revision" : "663c6f9de4e01524beec9341cca0f92f1bbd26fa",
-        "version" : "4.8.8"
+        "revision" : "028d78bc11d66051d371b89d6c3e6774df3319e9",
+        "version" : "4.9.1"
       }
     },
     {
@@ -176,8 +176,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ktiays/Respring",
       "state" : {
-        "revision" : "2148e8fce312b4dcf76b8f909226b19f3ae38186",
-        "version" : "1.1.0"
+        "revision" : "12235ff6f69764340cbf3d808526f004461966d4",
+        "version" : "1.2.0"
       }
     },
     {
