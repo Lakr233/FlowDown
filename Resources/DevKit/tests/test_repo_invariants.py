@@ -150,6 +150,167 @@ class RepoInvariantsTests(unittest.TestCase):
         violations = cri.check_ui_edge_blur_scroll_edge(self.root, [fc, pb, other])
         self.assertEqual(len(violations), 5, violations)
 
+    def test_ui_glass_and_header_chrome(self) -> None:
+        good = "FlowDown/Interface/ChatView/GoodGlass.swift"
+        write_file(
+            self.root,
+            good,
+            """
+            #if !targetEnvironment(macCatalyst)
+            func makeGlass() -> UIView {
+                if #available(iOS 26.0, *) {
+                    return UIVisualEffectView(effect: UIGlassContainerEffect())
+                }
+                return UIVisualEffectView(effect: UIBlurEffect(style: .regular))
+            }
+            func makeGuardedGlass() -> UIView {
+                guard #available(iOS 26, *) else { return UIView() }
+                return UIVisualEffectView(effect: UIGlassEffect())
+            }
+            @available(iOS 26, *)
+            final class GlassHolder {
+                let effect = UIGlassEffect()
+            }
+            #endif
+            """,
+        )
+        bad_glass = "FlowDown/Interface/ChatView/BadGlass.swift"
+        write_file(
+            self.root,
+            bad_glass,
+            """
+            func leaked() {
+                if #available(iOS 26, *) {
+                    _ = UIGlassEffect()
+                }
+                #if !targetEnvironment(macCatalyst)
+                _ = UIGlassContainerEffect()
+                #endif
+                _ = NSClassFromString("CAFilter")
+                _ = NSClassFromString("CABackdropLayer")
+            }
+            """,
+        )
+        chat = "FlowDown/Interface/ChatView/ChatView.swift"
+        write_file(
+            self.root,
+            chat,
+            """
+            #if !targetEnvironment(macCatalyst)
+            final class ChatHeaderGlassBackgroundContainerView: UIView {
+                override init(frame: CGRect) {
+                    super.init(frame: frame)
+                }
+            }
+            #endif
+            """,
+        )
+        fc = "FlowDown/Interface/SupplementView/FloatingChrome.swift"
+        write_file(self.root, fc, "enum FloatingChrome { static let usesSystemScrollEdge = false }\n")
+
+        violations = cri.check_ui_glass_and_header_chrome(
+            self.root, [good, bad_glass, chat, fc]
+        )
+        self.assertFalse(any(good in v for v in violations), violations)
+        self.assertTrue(any("macCatalyst" in v and bad_glass in v for v in violations), violations)
+        self.assertTrue(any("#available(iOS 26" in v and bad_glass in v for v in violations), violations)
+        self.assertTrue(any('"CAFilter"' in v for v in violations), violations)
+        self.assertTrue(any('"CABackdropLayer"' in v for v in violations), violations)
+        self.assertTrue(any("UIGlassContainerEffect" in v and chat in v for v in violations), violations)
+        self.assertTrue(any("pre-iOS 26 fallback" in v and chat in v for v in violations), violations)
+        self.assertTrue(any("topEdgeEffect.isHidden = true" in v for v in violations), violations)
+        self.assertTrue(any("bottomEdgeEffect.isHidden = true" in v for v in violations), violations)
+        self.assertTrue(any("UIBlurEffect fallback" in v for v in violations), violations)
+
+    def test_tiled_reply_rendering_and_coalescing(self) -> None:
+        good = "FlowDown/Interface/MessageListView/GoodCapture.swift"
+        write_file(
+            self.root,
+            good,
+            """
+            /// Render via layer.render(in:), NOT snapshotView(afterScreenUpdates:) or drawHierarchy(in:).
+            func renderFullReplyImage(for view: UIView) -> UIImage {
+                UIGraphicsImageRenderer(bounds: view.bounds).image { view.layer.render(in: $0.cgContext) }
+            }
+            func contextMenuPreview(_ view: UIView) -> UIView? {
+                view.snapshotView(afterScreenUpdates: false)
+            }
+            """,
+        )
+        bad = "FlowDown/Interface/MessageListView/BadCapture.swift"
+        write_file(
+            self.root,
+            bad,
+            """
+            func renderBadHierarchy(for view: UIView) -> UIImage {
+                UIGraphicsImageRenderer(bounds: view.bounds).image { _ in
+                    view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+                }
+            }
+            func renderBadSnapshot(for view: UIView) -> UIImage {
+                _ = view.snapshotView(afterScreenUpdates: true)
+                return UIImage()
+            }
+            """,
+        )
+        adapter = "FlowDown/Interface/MessageListView/MessageListView+Adapter.swift"
+        write_file(self.root, adapter, "func image(ofRow rowView: UIView) -> UIImage { UIImage() }\n")
+        capture = "FlowDown/Interface/ConversationCaptureView/ConversationCaptureView.swift"
+        write_file(self.root, capture, "final class ConversationCaptureView { func go() { _ = snapshotView(afterScreenUpdates: false) } }\n")
+        md = "FlowDown/Interface/MessageListView/Components/Support/ChatMarkdownView.swift"
+        write_file(self.root, md, "final class ChatMarkdownView {}\n")
+        ai = "FlowDown/Interface/MessageListView/Components/AiMessageView.swift"
+        write_file(self.root, ai, "final class AiMessageView { func updateTilesAfterListLayout() {} }\n")
+        retaining = "FlowDown/Interface/MessageListView/MessageListView+RetainingListView.swift"
+        write_file(self.root, retaining, "class RetainingListView { override func layoutContent() { super.layoutContent() } }\n")
+        main_ctrl = "FlowDown/Interface/MainController/MainController.swift"
+        write_file(self.root, main_ctrl, "class MainController { func scheduleSidebarLayout() { updateViewConstraints() } }\n")
+
+        violations = cri.check_tiled_reply_rendering_and_coalescing(
+            self.root, [good, bad, adapter, capture, md, ai, retaining, main_ctrl]
+        )
+        self.assertFalse(any(good in v for v in violations), violations)
+        self.assertTrue(any("drawHierarchy" in v and bad in v for v in violations), violations)
+        self.assertTrue(any("renderBadSnapshot" in v and bad in v for v in violations), violations)
+        self.assertTrue(any(adapter in v for v in violations), violations)
+        self.assertTrue(any(capture in v and "layer.render" in v for v in violations), violations)
+        self.assertTrue(any(capture in v and "snapshotView" in v for v in violations), violations)
+        self.assertTrue(any(md in v for v in violations), violations)
+        self.assertTrue(any(ai in v for v in violations), violations)
+        self.assertTrue(any(retaining in v for v in violations), violations)
+        self.assertTrue(any(main_ctrl in v for v in violations), violations)
+
+    def test_model_tool_definitions_and_registration(self) -> None:
+        mgr = "FlowDown/Backend/ModelTools/ModelToolsManager.swift"
+        write_file(self.root, mgr, "final class ModelToolsManager { let tools = [MTGoodTool()] }\n")
+        good = "FlowDown/Backend/ModelTools/CalendarTools/GoodTool.swift"
+        write_file(
+            self.root,
+            good,
+            """
+            final class MTGoodTool: CalendarModelTool {
+                var parameters: [ModelToolParameter] { [.int("days", "Days")] }
+            }
+            """,
+        )
+        bad = "FlowDown/Backend/ModelTools/CalendarTools/BadTool.swift"
+        write_file(
+            self.root,
+            bad,
+            """
+            final class MTUnregisteredTool: CalendarModelTool {
+                var parameters: [ModelToolParameter] { [.str("reason", "Why")] }
+            }
+            """,
+        )
+        violations = cri.check_model_tool_definitions_and_registration(
+            self.root, [mgr, good, bad]
+        )
+        self.assertFalse(any(good in v for v in violations), violations)
+        self.assertEqual(len(violations), 2, violations)
+        self.assertTrue(any("MTUnregisteredTool" in v and "not registered" in v for v in violations))
+        self.assertTrue(any('"reason"' in v and bad in v for v in violations))
+
     def test_model_tools_no_ui(self) -> None:
         ok = "FlowDown/Backend/ModelTools/Core/ModelTool.swift"
         bad = "FlowDown/Backend/ModelTools/WebTools/BadTool.swift"

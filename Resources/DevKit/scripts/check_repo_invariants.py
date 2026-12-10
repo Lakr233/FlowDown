@@ -80,6 +80,18 @@ MODEL_TOOL_FORBIDDEN_UI: list[tuple[str, re.Pattern[str]]] = [
 
 TEST_PREDICATE_FORBIDDEN_RE = re.compile(r"(#expect\b|#require\b|\bIssue\.record\b)")
 
+IOS26_AVAILABILITY_RE = re.compile(r"[#@]available\s*\([^)]*\biOS\s+26(?:\.\d+)?\b")
+GLASS_EFFECT_RE = re.compile(r"\bUIGlass(?:Container)?Effect\b")
+PRIVATE_CA_BLUR_LOOKUP_RE = re.compile(r'"(?:CAFilter|CABackdropLayer)"')
+DRAW_HIERARCHY_RE = re.compile(r"\bdrawHierarchy\s*\(")
+SNAPSHOT_VIEW_RE = re.compile(r"\bsnapshotView\s*\(")
+MODEL_TOOL_CLASS_RE = re.compile(
+    r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*\b(?:ConfigurableModelTool|CalendarModelTool|ReminderModelTool)\b"
+)
+MODEL_TOOL_DUPLICATE_REASON_RE = re.compile(
+    r'\.(?:str|bool|int|choices)\s*\(\s*"reason"|\bModelToolParameter\s*\(\s*name\s*:\s*"reason"'
+)
+
 
 def default_repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
@@ -576,6 +588,433 @@ def check_ui_edge_blur_scroll_edge(root: Path, tracked_files: list[str]) -> list
                     f"{rel}:{line_no}: [ui_edge_blur_scroll_edge] "
                     'private "variableBlur" filter is forbidden outside ProgressiveBlur.swift'
                 )
+
+    return violations
+
+
+def _non_catalyst_guard_lines(code: str) -> set[int]:
+    """Return 1-based line numbers active under #if !targetEnvironment(macCatalyst)."""
+    stack: list[str] = []
+    guarded: set[int] = set()
+    neg_cat_re = re.compile(r"!\s*targetEnvironment\s*\(\s*macCatalyst\s*\)")
+    pos_cat_re = re.compile(r"^\s*targetEnvironment\s*\(\s*macCatalyst\s*\)\s*$")
+
+    for line_no, raw_line in enumerate(code.splitlines(), 1):
+        stripped = raw_line.strip()
+        if stripped.startswith("#if "):
+            stack.append(stripped[4:].strip())
+            continue
+        if stripped.startswith("#elseif "):
+            if stack:
+                stack[-1] = stripped[8:].strip()
+            continue
+        if re.match(r"^#else\b", stripped):
+            if stack:
+                prev = stack[-1]
+                if pos_cat_re.match(prev):
+                    stack[-1] = "!targetEnvironment(macCatalyst)"
+                elif neg_cat_re.search(prev) and "||" not in prev:
+                    stack[-1] = "targetEnvironment(macCatalyst)"
+                else:
+                    stack[-1] = ""
+            continue
+        if re.match(r"^#endif\b", stripped):
+            if stack:
+                stack.pop()
+            continue
+        if any(neg_cat_re.search(cond) and "||" not in cond for cond in stack):
+            guarded.add(line_no)
+    return guarded
+
+
+def _enclosing_brace_positions(code: str, offset: int) -> list[int]:
+    """Return open '{' positions enclosing offset (outermost first), skipping strings."""
+    open_braces: list[int] = []
+    i = 0
+    in_str = False
+    in_multi = False
+    hashes = 0
+
+    while i < offset:
+        ch = code[i]
+        if in_multi:
+            end_tok = '"""' + "#" * hashes
+            if code.startswith(end_tok, i):
+                in_multi = False
+                i += len(end_tok)
+            else:
+                i += 1
+            continue
+        if in_str:
+            if ch == "\\" and hashes == 0:
+                i += 2
+                continue
+            end_tok = '"' + "#" * hashes
+            if code.startswith(end_tok, i):
+                in_str = False
+                i += len(end_tok)
+            else:
+                i += 1
+            continue
+        if ch == "#":
+            j = i
+            while j < offset and code[j] == "#":
+                j += 1
+            if code[j : j + 3] == '"""':
+                in_multi = True
+                hashes = j - i
+                i = j + 3
+                continue
+            if j < offset and code[j] == '"':
+                in_str = True
+                hashes = j - i
+                i = j + 1
+                continue
+        if code[i : i + 3] == '"""':
+            in_multi = True
+            hashes = 0
+            i += 3
+            continue
+        if ch == '"':
+            in_str = True
+            hashes = 0
+            i += 1
+            continue
+        if ch == "{":
+            open_braces.append(i)
+        elif ch == "}" and open_braces:
+            open_braces.pop()
+        i += 1
+    return open_braces
+
+
+def _strip_nested_braces(text: str) -> str:
+    """Replace nested {...} blocks inside a scope prefix with spaces."""
+    out: list[str] = []
+    depth = 0
+    in_str = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\":
+                if depth == 0:
+                    out.append(text[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            if depth == 0:
+                out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            if depth == 0:
+                out.append(ch)
+        elif ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_enclosing_ios26_availability(code: str, offset: int) -> bool:
+    """Verify offset sits inside an #available/@available(iOS 26, *) guard."""
+    for brace_pos in reversed(_enclosing_brace_positions(code, offset)):
+        prev_sep = max(
+            code.rfind("{", 0, brace_pos),
+            code.rfind("}", 0, brace_pos),
+            code.rfind(";", 0, brace_pos),
+        )
+        header_start = max(prev_sep + 1, brace_pos - 400)
+        if IOS26_AVAILABILITY_RE.search(code[header_start:brace_pos]):
+            return True
+        scope_prefix = _strip_nested_braces(code[brace_pos + 1 : offset])
+        if re.search(
+            r"\bguard\b[^;{}]*#available\s*\([^)]*\biOS\s+26(?:\.\d+)?\b",
+            scope_prefix,
+        ):
+            return True
+    return False
+
+
+def _iter_swift_functions(code: str) -> list[tuple[str, int, str, str]]:
+    """Return (name, line_no, signature_suffix, body) tuples for Swift functions."""
+    functions: list[tuple[str, int, str, str]] = []
+    for match in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>\s*)?\(", code):
+        name = match.group(1)
+        params = _extract_balanced_parens(code, match.end() - 1)
+        if not params:
+            continue
+        _param_text, close_paren = params
+        brace_idx = code.find("{", close_paren + 1)
+        if brace_idx < 0:
+            continue
+        suffix = code[close_paren + 1 : brace_idx]
+        if ";" in suffix or "\n" in suffix and re.search(
+            r"^\s*(?:func|class|struct|enum|protocol|extension|var|let)\b",
+            suffix,
+            re.MULTILINE,
+        ):
+            continue
+        body = _extract_balanced_braces(code, brace_idx)
+        if body is None:
+            continue
+        functions.append((name, line_number_for_offset(code, match.start()), suffix, body))
+    return functions
+
+
+def check_ui_glass_and_header_chrome(root: Path, tracked_files: list[str]) -> list[str]:
+    violations: list[str] = []
+    pb_rel = "FlowDown/Interface/SupplementView/ProgressiveBlur.swift"
+
+    for rel in tracked_files:
+        if not (rel.startswith("FlowDown/") and rel.endswith(".swift")):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        raw = path.read_text(encoding="utf-8")
+        needs_glass = "UIGlass" in raw
+        needs_ca = rel != pb_rel and ("CAFilter" in raw or "CABackdropLayer" in raw)
+        if not needs_glass and not needs_ca:
+            continue
+        code = strip_swift_comments(raw)
+
+        if needs_glass:
+            non_cat_lines = _non_catalyst_guard_lines(code)
+            for match in GLASS_EFFECT_RE.finditer(code):
+                line_no = line_number_for_offset(code, match.start())
+                sym = match.group(0)
+                if line_no not in non_cat_lines:
+                    violations.append(
+                        f"{rel}:{line_no}: [ui_glass_and_header_chrome] "
+                        f"{sym} must be guarded by #if !targetEnvironment(macCatalyst)"
+                    )
+                if not _has_enclosing_ios26_availability(code, match.start()):
+                    violations.append(
+                        f"{rel}:{line_no}: [ui_glass_and_header_chrome] "
+                        f"{sym} must be guarded by #available(iOS 26, *)"
+                    )
+
+        if needs_ca:
+            for match in PRIVATE_CA_BLUR_LOOKUP_RE.finditer(code):
+                line_no = line_number_for_offset(code, match.start())
+                violations.append(
+                    f"{rel}:{line_no}: [ui_glass_and_header_chrome] "
+                    f"private CoreAnimation lookup {match.group(0)} is forbidden outside ProgressiveBlur.swift"
+                )
+
+    chat_rel = "FlowDown/Interface/ChatView/ChatView.swift"
+    chat_path = root / chat_rel
+    if chat_path.is_file():
+        chat_code = strip_swift_comments(chat_path.read_text(encoding="utf-8"))
+        hdr_match = re.search(
+            r"\bclass\s+ChatHeaderGlassBackgroundContainerView\b[^{]*\{",
+            chat_code,
+        )
+        if not hdr_match:
+            violations.append(
+                f"{chat_rel}:1: [ui_glass_and_header_chrome] "
+                "missing ChatHeaderGlassBackgroundContainerView for iOS 26+ chat header glass"
+            )
+        else:
+            hdr_body = _extract_balanced_braces(chat_code, hdr_match.end() - 1) or ""
+            hdr_line = line_number_for_offset(chat_code, hdr_match.start())
+            if "UIGlassContainerEffect" not in hdr_body:
+                violations.append(
+                    f"{chat_rel}:{hdr_line}: [ui_glass_and_header_chrome] "
+                    "ChatHeaderGlassBackgroundContainerView must use UIGlassContainerEffect on iOS 26+"
+                )
+            if not re.search(r"\belse\b", hdr_body):
+                violations.append(
+                    f"{chat_rel}:{hdr_line}: [ui_glass_and_header_chrome] "
+                    "ChatHeaderGlassBackgroundContainerView must keep an explicit pre-iOS 26 fallback branch"
+                )
+
+    fc_rel = "FlowDown/Interface/SupplementView/FloatingChrome.swift"
+    fc_path = root / fc_rel
+    if fc_path.is_file():
+        fc_code = strip_swift_comments(fc_path.read_text(encoding="utf-8"))
+        for edge_prop in ("topEdgeEffect.isHidden = true", "bottomEdgeEffect.isHidden = true"):
+            if edge_prop not in fc_code:
+                violations.append(
+                    f"{fc_rel}:1: [ui_glass_and_header_chrome] "
+                    f"FloatingChrome must hide system scroll edge via '{edge_prop}'"
+                )
+        if "UIBlurEffect(" not in fc_code:
+            violations.append(
+                f"{fc_rel}:1: [ui_glass_and_header_chrome] "
+                "FloatingChrome must keep a UIBlurEffect fallback for pre-iOS 26 and Mac Catalyst"
+            )
+
+    return violations
+
+
+def check_tiled_reply_rendering_and_coalescing(
+    root: Path, tracked_files: list[str]
+) -> list[str]:
+    violations: list[str] = []
+
+    for rel in tracked_files:
+        if not (rel.startswith("FlowDown/Interface/") and rel.endswith(".swift")):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        raw = path.read_text(encoding="utf-8")
+        if "drawHierarchy" not in raw and "snapshotView" not in raw:
+            continue
+        code = strip_swift_comments(raw)
+        for match in DRAW_HIERARCHY_RE.finditer(code):
+            line_no = line_number_for_offset(code, match.start())
+            violations.append(
+                f"{rel}:{line_no}: [tiled_reply_rendering_and_coalescing] "
+                "drawHierarchy(...) drops off-screen tiles on tall replies; use CALayer.render(in:)"
+            )
+        if "snapshotView" in code:
+            for name, fn_line, suffix, body in _iter_swift_functions(code):
+                is_image_capture = bool(
+                    re.search(r"->\s*UIImage\??\b", suffix)
+                    or "UIGraphicsImageRenderer" in body
+                )
+                if is_image_capture and SNAPSHOT_VIEW_RE.search(body):
+                    violations.append(
+                        f"{rel}:{fn_line}: [tiled_reply_rendering_and_coalescing] "
+                        f"'{name}' captures UIImage via snapshotView(...); use CALayer.render(in:) for tiled replies"
+                    )
+
+    adapter_rel = "FlowDown/Interface/MessageListView/MessageListView+Adapter.swift"
+    adapter_path = root / adapter_rel
+    if adapter_path.is_file():
+        adapter_code = strip_swift_comments(adapter_path.read_text(encoding="utf-8"))
+        row_img_fn = next(
+            (fn for fn in _iter_swift_functions(adapter_code) if fn[0] == "image"),
+            None,
+        )
+        if not row_img_fn or ".layer.render(" not in row_img_fn[3]:
+            violations.append(
+                f"{adapter_rel}:1: [tiled_reply_rendering_and_coalescing] "
+                "MessageListView.image(ofRow:) must capture rows via layer.render(in:)"
+            )
+
+    capture_rel = "FlowDown/Interface/ConversationCaptureView/ConversationCaptureView.swift"
+    capture_path = root / capture_rel
+    if capture_path.is_file():
+        capture_code = strip_swift_comments(capture_path.read_text(encoding="utf-8"))
+        if ".layer.render(" not in capture_code:
+            violations.append(
+                f"{capture_rel}:1: [tiled_reply_rendering_and_coalescing] "
+                "ConversationCaptureView must capture via layer.render(in:)"
+            )
+        if SNAPSHOT_VIEW_RE.search(capture_code):
+            line_no = find_first_line(capture_code, "snapshotView(")
+            violations.append(
+                f"{capture_rel}:{line_no}: [tiled_reply_rendering_and_coalescing] "
+                "ConversationCaptureView must not use snapshotView(...)"
+            )
+
+    md_rel = "FlowDown/Interface/MessageListView/Components/Support/ChatMarkdownView.swift"
+    md_path = root / md_rel
+    if md_path.is_file():
+        md_code = strip_swift_comments(md_path.read_text(encoding="utf-8"))
+        if not re.search(r"textLabelView\.tiledDrawing\s*=", md_code):
+            violations.append(
+                f"{md_rel}:1: [tiled_reply_rendering_and_coalescing] "
+                "ChatMarkdownView must wire tiledDrawing onto textLabelView"
+            )
+
+    ai_rel = "FlowDown/Interface/MessageListView/Components/AiMessageView.swift"
+    ai_path = root / ai_rel
+    if ai_path.is_file():
+        ai_code = strip_swift_comments(ai_path.read_text(encoding="utf-8"))
+        tile_fn = next(
+            (fn for fn in _iter_swift_functions(ai_code) if fn[0] == "updateTilesAfterListLayout"),
+            None,
+        )
+        if not tile_fn or "setNeedsLayout()" not in tile_fn[3]:
+            violations.append(
+                f"{ai_rel}:1: [tiled_reply_rendering_and_coalescing] "
+                "AiMessageView.updateTilesAfterListLayout() must call setNeedsLayout() on the tiled label"
+            )
+
+    list_rel = "FlowDown/Interface/MessageListView/MessageListView+RetainingListView.swift"
+    list_path = root / list_rel
+    if list_path.is_file():
+        list_code = strip_swift_comments(list_path.read_text(encoding="utf-8"))
+        layout_fn = next(
+            (fn for fn in _iter_swift_functions(list_code) if fn[0] == "layoutContent"),
+            None,
+        )
+        if not layout_fn or "updateTilesAfterListLayout()" not in layout_fn[3]:
+            violations.append(
+                f"{list_rel}:1: [tiled_reply_rendering_and_coalescing] "
+                "RetainingListView.layoutContent() must invoke updateTilesAfterListLayout() on visible AiMessageViews"
+            )
+
+    main_ctrl_rel = "FlowDown/Interface/MainController/MainController.swift"
+    main_ctrl_path = root / main_ctrl_rel
+    if main_ctrl_path.is_file():
+        mc_code = strip_swift_comments(main_ctrl_path.read_text(encoding="utf-8"))
+        sched_fn = next(
+            (fn for fn in _iter_swift_functions(mc_code) if fn[0] == "scheduleSidebarLayout"),
+            None,
+        )
+        if not sched_fn or "CADisplayLink(" not in sched_fn[3] or ".common" not in sched_fn[3]:
+            violations.append(
+                f"{main_ctrl_rel}:1: [tiled_reply_rendering_and_coalescing] "
+                "MainController.scheduleSidebarLayout() must coalesce drags onto CADisplayLink in .common mode"
+            )
+
+    return violations
+
+
+def check_model_tool_definitions_and_registration(
+    root: Path, tracked_files: list[str]
+) -> list[str]:
+    violations: list[str] = []
+    mgr_rel = "FlowDown/Backend/ModelTools/ModelToolsManager.swift"
+    mgr_path = root / mgr_rel
+    mgr_code = (
+        strip_swift_comments(mgr_path.read_text(encoding="utf-8"))
+        if mgr_path.is_file()
+        else None
+    )
+
+    for rel in tracked_files:
+        if not (rel.startswith("FlowDown/Backend/ModelTools/") and rel.endswith(".swift")):
+            continue
+        if rel == mgr_rel or rel.startswith("FlowDown/Backend/ModelTools/Execution/"):
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        code = strip_swift_comments(path.read_text(encoding="utf-8"))
+
+        if mgr_code is not None and not rel.startswith("FlowDown/Backend/ModelTools/Core/"):
+            for match in MODEL_TOOL_CLASS_RE.finditer(code):
+                cls_name = match.group(1)
+                if not re.search(rf"\b{re.escape(cls_name)}\s*\(", mgr_code):
+                    line_no = line_number_for_offset(code, match.start())
+                    violations.append(
+                        f"{rel}:{line_no}: [model_tool_definitions] "
+                        f"built-in tool '{cls_name}' is not registered in {mgr_rel}"
+                    )
+
+        for match in MODEL_TOOL_DUPLICATE_REASON_RE.finditer(code):
+            line_no = line_number_for_offset(code, match.start())
+            violations.append(
+                f"{rel}:{line_no}: [model_tool_definitions] "
+                'built-in tool must not manually declare "reason" parameter (ModelToolSet injects ModelToolReason)'
+            )
 
     return violations
 
@@ -1079,7 +1518,10 @@ CHECKS = [
     ("shell_script_hygiene", check_shell_script_hygiene),
     ("submodule_override", check_submodule_override),
     ("ui_edge_blur_scroll_edge", check_ui_edge_blur_scroll_edge),
+    ("ui_glass_and_header_chrome", check_ui_glass_and_header_chrome),
+    ("tiled_reply_rendering_and_coalescing", check_tiled_reply_rendering_and_coalescing),
     ("model_tools_no_ui", check_model_tools_no_ui),
+    ("model_tool_definitions", check_model_tool_definitions_and_registration),
     ("boot_sequence_and_hardening", check_boot_sequence_and_hardening),
     ("test_predicate_purity", check_test_predicate_purity),
     ("ci_and_xcode_cloud", check_ci_and_xcode_cloud),

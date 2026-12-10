@@ -134,11 +134,13 @@ extension DBMigration {
     var isSingleStep: Bool { toVersion.rawValue - fromVersion.rawValue == 1 }
 
     func runTimed(db: Database, writeVersion: Bool = true, _ body: () throws -> Void) throws {
-        let start = Date.now
-        Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) begin")
-        try body()
-        if writeVersion { try db.exec(StatementPragma().pragma(.userVersion).to(toVersion.rawValue)) }
-        Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) end elapsed \(Int(Date.now.timeIntervalSince(start) * 1000.0))ms")
+        try Storage.schemaSetupLock.withLock {
+            let start = Date.now
+            Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) begin")
+            try body()
+            if writeVersion { try db.exec(StatementPragma().pragma(.userVersion).to(toVersion.rawValue)) }
+            Logger.database.infoFile("[*] migrate version \(fromVersion.rawValue) -> \(toVersion.rawValue) end elapsed \(Int(Date.now.timeIntervalSince(start) * 1000.0))ms")
+        }
     }
 }
 

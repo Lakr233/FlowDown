@@ -17,6 +17,8 @@ extension Database: StorageExecutor {}
 public class Storage {
     private static let DeviceIDKey = "FlowdownStorageDeviceId"
     private static let cachedDeviceId = OSAllocatedUnfairLock<String?>(initialState: nil)
+    // WCDB's C++ BaseBinding index map is not thread-safe during concurrent createTable calls.
+    static let schemaSetupLock = OSAllocatedUnfairLock()
     private static var instance: Storage?
 
     /// Soft-deleted rows are physically purged after 30 days.
