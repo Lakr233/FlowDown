@@ -61,6 +61,18 @@ extension SettingController.SettingContent {
             ) { $0.bottom /= 2 }
             stackView.addArrangedSubview(SeparatorView())
 
+            stackView.addArrangedSubviewWithMargin(
+                ConfigurableObject(
+                    icon: "character.bubble",
+                    title: "Chat Template",
+                    explain: "The template used for new conversations. You can customize the system prompt and other parameters here. Also known as assistant.",
+                    ephemeralAnnotation: .page {
+                        ChatTemplateListController()
+                    },
+                ).createView(),
+            )
+            stackView.addArrangedSubview(SeparatorView())
+
             stackView.addArrangedSubviewWithMargin(InlineActivityStepsSetting.configurableObject.createView())
             stackView.addArrangedSubview(SeparatorView())
 

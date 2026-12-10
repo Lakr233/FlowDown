@@ -66,4 +66,11 @@ struct ToolsMCPSectionTests {
         #expect(item?.menu != nil)
         #expect(item?.accessibilityLabel == String(localized: "Add MCP Server"))
     }
+
+    @Test
+    func serverRowDescription_joinsTransportAndStatusOnSingleLine() {
+        let formatted = ToolsController.MCPServerCell.formattedDescription(["HTTP", "Connected"])
+        #expect(formatted == "HTTP, Connected")
+        #expect(!formatted.contains("\n"))
+    }
 }

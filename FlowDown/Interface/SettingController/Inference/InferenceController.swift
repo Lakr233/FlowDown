@@ -48,25 +48,6 @@ extension SettingController.SettingContent {
         override func setupContentViews() {
             super.setupContentViews()
 
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Conversation",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableObject(
-                    icon: "character.bubble",
-                    title: "Chat Template",
-                    explain: "The template used for new conversations. You can customize the system prompt and other parameters here. Also known as assistant.",
-                    ephemeralAnnotation: .page {
-                        ChatTemplateListController()
-                    },
-                ).createView(),
-            )
-            stackView.addArrangedSubview(SeparatorView())
-
             defer { updateDefaultModelinfoFile() }
 
             stackView.addArrangedSubviewWithMargin(
