@@ -18,13 +18,14 @@ final class ModelToolsManager {
 
     private init() {
         var registry: [any BuiltInModelTool] = [
-            MTAddCalendarTool(),
             MTQueryCalendarTool(),
+            MTAddCalendarTool(),
+            MTUpdateCalendarTool(),
+            MTDeleteCalendarTool(),
 
-            MTAddReminderTool(),
             MTQueryReminderTool(),
+            MTAddReminderTool(),
             MTUpdateReminderTool(),
-            MTCompleteReminderTool(),
             MTDeleteReminderTool(),
 
             MTWebScraperTool(),
@@ -82,7 +83,7 @@ extension ModelToolsManager {
             $0.actionBlock = { calendarValue = $0 }
             $0.configure(icon: UIImage(systemName: "calendar"))
             $0.configure(title: "Calendar")
-            $0.configure(description: "Allows LLM to save events to your calendar.")
+            $0.configure(description: "Allows LLM to view, create, update, and delete events in your calendar.")
             $0.boolValue = calendarValue
         }
     }
@@ -97,7 +98,7 @@ extension ModelToolsManager {
             $0.actionBlock = { remindersValue = $0 }
             $0.configure(icon: UIImage(systemName: "checklist"))
             $0.configure(title: "Reminders")
-            $0.configure(description: "Allows LLM to create reminders in your system Reminders.")
+            $0.configure(description: "Allows LLM to view, create, update, and delete your reminders.")
             $0.boolValue = remindersValue
         }
     }

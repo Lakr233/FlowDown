@@ -11,10 +11,15 @@ import CoreLocation
 import Foundation
 
 final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable {
+    static let maxCachedLocationAge: TimeInterval = 60
+    static let maxAcceptableHorizontalAccuracy: CLLocationAccuracy = 500
+    static let locationTimeout: Duration = .seconds(15)
+
     private var locationManager: CLLocationManager?
     private let geocoder = CLGeocoder()
 
     private var locationCompletion: ((Result<String, Error>) -> Void)?
+    private var timeoutTask: Task<Void, Never>?
     private var currentLocale: Locale = .current
     private var isGeocoding = false
 
@@ -22,23 +27,27 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
         String(localized: "Current Location")
     }
 
+    var argumentOrder: [String] {
+        ["locale"]
+    }
+
     var definition: ChatRequestBody.Tool {
         .function(
             name: "get_current_location",
             description:
-            "Get the user's current location as a structured address: country, city, street and postal code where available.",
+            "Get the user's current location as coordinates, accuracy, timestamp, and a structured address (country, city, street, postal code, and time zone where available).",
             parameters: [
                 "type": "object",
                 "properties": [
                     "locale": [
                         "type": "string",
-                        "description": "Locale for address formatting, e.g. \"en_US\". Pass an empty string for the system locale.",
+                        "description": "Optional locale identifier for address formatting, e.g. \"en_US\". Omit to use the system locale.",
                     ],
                 ],
-                "required": ["locale"],
+                "required": [],
                 "additionalProperties": false,
             ],
-            strict: true,
+            strict: false,
         )
     }
 
@@ -57,9 +66,17 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
         .privateData
     }
 
+    /// Whether a cached `CLLocation` fix is fresh and accurate enough to use
+    /// directly without requesting a new GPS/network fix.
+    static func isFreshEnough(_ location: CLLocation, now: Date = .now) -> Bool {
+        location.horizontalAccuracy >= 0
+            && location.horizontalAccuracy <= maxAcceptableHorizontalAccuracy
+            && abs(now.timeIntervalSince(location.timestamp)) <= maxCachedLocationAge
+    }
+
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
         var locale: Locale = .current
-        if let localeIdentifier = arguments.string("locale"), !localeIdentifier.isEmpty {
+        if let localeIdentifier = arguments.nonEmptyString("locale") {
             locale = Locale(identifier: localeIdentifier)
         }
 
@@ -74,20 +91,23 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
     }
 
     /// Starts a one-shot lookup on the main actor, where the location manager
-    /// delivers its callbacks, and waits for the address.
+    /// delivers its callbacks, and waits for the address with timeout protection.
     @MainActor
     private func requestLocation(locale: Locale) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            // Both the authorization callback and the explicit check below can
-            // finish the lookup; only the first answer counts.
-            var isCompletionCalled = false
             locationCompletion = { result in
-                guard !isCompletionCalled else { return }
-                isCompletionCalled = true
                 continuation.resume(with: result)
             }
             currentLocale = locale
             isGeocoding = false
+
+            timeoutTask?.cancel()
+            timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: Self.locationTimeout)
+                guard !Task.isCancelled else { return }
+                let message = String(localized: "Timed out waiting for current location.")
+                self?.finish(with: .failure(ModelToolError.failure(message)))
+            }
 
             let manager = CLLocationManager()
             manager.delegate = self
@@ -101,52 +121,75 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
 
             case .denied, .restricted:
                 let message = String(localized: "Location access is not available. Please check your device settings.")
-                locationCompletion?(.failure(ModelToolError.failure(message)))
+                finish(with: .failure(ModelToolError.failure(message)))
 
             case .authorizedWhenInUse, .authorizedAlways:
                 performLocationLookup()
 
             @unknown default:
                 let message = String(localized: "Unknown authorization status for location services.")
-                locationCompletion?(.failure(ModelToolError.failure(message)))
+                finish(with: .failure(ModelToolError.failure(message)))
             }
         }
     }
 
-    private func performLocationLookup() {
+    @MainActor
+    private func finish(with result: Result<String, Error>) {
         guard let completion = locationCompletion else { return }
+        locationCompletion = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        locationManager?.delegate = nil
+        locationManager = nil
+        isGeocoding = false
+        completion(result)
+    }
+
+    @MainActor
+    private func performLocationLookup(deliveredLocation: CLLocation? = nil) {
+        guard locationCompletion != nil else { return }
 
         // Both the authorization callback and the explicit check land here;
         // a second request on the same geocoder would cancel the first.
         guard !isGeocoding else { return }
 
-        guard let location = locationManager?.location else {
-            // `location` only holds a cached fix, which is nil until the app
-            // has received one; ask for a fresh fix and continue from the
-            // delegate once it arrives.
+        let targetLocation: CLLocation?
+        if let deliveredLocation, deliveredLocation.horizontalAccuracy >= 0 {
+            targetLocation = deliveredLocation
+        } else if let cached = locationManager?.location, Self.isFreshEnough(cached) {
+            targetLocation = cached
+        } else {
+            targetLocation = nil
+        }
+
+        guard let location = targetLocation else {
             locationManager?.requestLocation()
             return
         }
 
         isGeocoding = true
-        geocoder.reverseGeocodeLocation(location, preferredLocale: currentLocale) { placemarks, error in
-            if let error {
-                let message = String(localized: "Error getting location details: \(error.localizedDescription)")
-                completion(.failure(ModelToolError.failure(message)))
-                return
-            }
+        let locale = currentLocale
+        geocoder.reverseGeocodeLocation(location, preferredLocale: locale) { [weak self] placemarks, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let error {
+                    let message = String(localized: "Error getting location details: \(error.localizedDescription)")
+                    self.finish(with: .failure(ModelToolError.failure(message)))
+                    return
+                }
 
-            guard let placemark = placemarks?.first else {
-                completion(.failure(ModelToolError.failure(String(localized: "No location details found."))))
-                return
-            }
+                guard let placemark = placemarks?.first else {
+                    self.finish(with: .failure(ModelToolError.failure(String(localized: "No location details found."))))
+                    return
+                }
 
-            completion(.success(Self.describe(placemark, at: location)))
+                self.finish(with: .success(Self.describe(placemark, at: location)))
+            }
         }
     }
 
-    /// The address the model reads, one labelled field per line.
-    private static func describe(_ placemark: CLPlacemark, at location: CLLocation) -> String {
+    /// The address and fix metadata the model reads, one labelled field per line.
+    static func describe(_ placemark: CLPlacemark, at location: CLLocation) -> String {
         var addressComponents = [String]()
 
         let latitude = location.coordinate.latitude
@@ -157,6 +200,17 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
                 "Coordinates: \(String(format: "%.6f", latitude)), \(String(format: "%.6f", longitude))",
             ),
         )
+
+        if location.horizontalAccuracy >= 0 {
+            let meters = Int(round(location.horizontalAccuracy))
+            addressComponents.append(String(localized: "Accuracy: \(meters) meters"))
+        }
+
+        let timestampFormatter = ISO8601DateFormatter()
+        timestampFormatter.formatOptions = [.withInternetDateTime]
+        timestampFormatter.timeZone = placemark.timeZone ?? .current
+        let timestampString = timestampFormatter.string(from: location.timestamp)
+        addressComponents.append(String(localized: "Timestamp: \(timestampString)"))
 
         if let name = placemark.name, !name.isEmpty {
             addressComponents.append(String(localized: "Name: \(name)"))
@@ -212,30 +266,39 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
 
 extension MTLocationTool: CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        switch manager.authorizationStatus {
-        case .authorizedWhenInUse, .authorizedAlways:
-            performLocationLookup()
+        let status = manager.authorizationStatus
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            switch status {
+            case .authorizedWhenInUse, .authorizedAlways:
+                self.performLocationLookup()
 
-        case .denied, .restricted:
-            let message = String(localized: "Location access denied by user.")
-            locationCompletion?(.failure(ModelToolError.failure(message)))
+            case .denied, .restricted:
+                let message = String(localized: "Location access denied by user.")
+                self.finish(with: .failure(ModelToolError.failure(message)))
 
-        case .notDetermined:
-            break
+            case .notDetermined:
+                break
 
-        @unknown default:
-            let message = String(localized: "Unknown authorization status for location services.")
-            locationCompletion?(.failure(ModelToolError.failure(message)))
+            @unknown default:
+                let message = String(localized: "Unknown authorization status for location services.")
+                self.finish(with: .failure(ModelToolError.failure(message)))
+            }
         }
     }
 
-    func locationManager(_: CLLocationManager, didUpdateLocations _: [CLLocation]) {
-        performLocationLookup()
+    func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        let latest = locations.last
+        Task { @MainActor [weak self] in
+            self?.performLocationLookup(deliveredLocation: latest)
+        }
     }
 
     func locationManager(_: CLLocationManager, didFailWithError _: Error) {
-        guard !isGeocoding else { return }
-        let message = String(localized: "Could not determine current location.")
-        locationCompletion?(.failure(ModelToolError.failure(message)))
+        Task { @MainActor [weak self] in
+            guard let self, !self.isGeocoding else { return }
+            let message = String(localized: "Could not determine current location.")
+            self.finish(with: .failure(ModelToolError.failure(message)))
+        }
     }
 }

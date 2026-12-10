@@ -1,86 +1,159 @@
 @testable import FlowDown
-import EventKit
 import Foundation
 import Testing
 
 struct AddCalendarToolTests {
     @Test
-    func parseICSContent_bareEvent_parses() throws {
-        let ics = "BEGIN:VEVENT\nSUMMARY:Lunch\nDTSTART:20261005T040000Z\nDTEND:20261005T050000Z\nEND:VEVENT"
-        let event = try #require(parse(ics))
-        try expectLunch(event)
+    func `bare start_date infers all-day single-day event`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        let request = try MTAddCalendarTool.parse(
+            ModelToolArguments(object: [
+                "title": "Team Offsite",
+                "start_date": "2026-12-15",
+            ]),
+            calendar: shanghai,
+        )
+
+        #expect(request.title == "Team Offsite")
+        #expect(request.allDay)
+        #expect(request.startDate == (try instant("2026-12-14T16:00:00Z")))
+        #expect(request.endDate == request.startDate)
     }
 
     @Test
-    func parseICSContent_calendarWithoutProdId_parses() throws {
-        let ics = """
-        BEGIN:VCALENDAR
-        VERSION:2.0
-        BEGIN:VEVENT
-        SUMMARY:Lunch
-        DTSTART:20261005T040000Z
-        DTEND:20261005T050000Z
-        END:VEVENT
-        END:VCALENDAR
-        """
-        let event = try #require(parse(ics))
-        try expectLunch(event)
+    func `bare start and end dates infer multi-day all-day event`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        let request = try MTAddCalendarTool.parse(
+            ModelToolArguments(object: [
+                "title": "Conference",
+                "start_date": "2026-12-15",
+                "end_date": "2026-12-17",
+            ]),
+            calendar: shanghai,
+        )
+
+        #expect(request.allDay)
+        #expect(request.startDate == (try instant("2026-12-14T16:00:00Z")))
+        #expect(request.endDate == (try instant("2026-12-16T16:00:00Z")))
     }
 
     @Test
-    func parseICSContent_descriptionMentioningProdId_stillParses() throws {
-        let ics = [
-            "BEGIN:VEVENT",
-            "SUMMARY:Lunch",
-            "DESCRIPTION:PRODID:-//Example//EN",
-            "DTSTART:20261005T040000Z",
-            "DTEND:20261005T050000Z",
-            "END:VEVENT",
-        ].joined(separator: "\n")
-        let event = try #require(parse(ics))
-        try expectLunch(event)
-        #expect(event.notes == "PRODID:-//Example//EN")
+    func `local timed start_date defaults end_date to one hour later`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        let request = try MTAddCalendarTool.parse(
+            ModelToolArguments(object: [
+                "title": "Lunch",
+                "start_date": "2026-12-15 12:30",
+                "location": "Noodle House",
+                "notes": "Bring receipts",
+                "url": "https://example.com/menu",
+                "alert_minutes": 15,
+                "calendar_name": "Personal",
+            ]),
+            calendar: shanghai,
+        )
+
+        #expect(!request.allDay)
+        #expect(request.startDate == (try instant("2026-12-15T04:30:00Z")))
+        #expect(request.endDate == (try instant("2026-12-15T05:30:00Z")))
+        #expect(request.location == "Noodle House")
+        #expect(request.notes == "Bring receipts")
+        #expect(request.url?.absoluteString == "https://example.com/menu")
+        #expect(request.alertMinutes == 15)
+        #expect(request.calendarName == "Personal")
     }
 
     @Test
-    func parseICSContent_crlfWithFoldedDescription_keepsFullText() throws {
-        let ics = [
-            "BEGIN:VCALENDAR",
-            "VERSION:2.0",
-            "PRODID:-//Example//EN",
-            "BEGIN:VEVENT",
-            "SUMMARY:Lunch",
-            "DESCRIPTION:Bring the quarterly",
-            "  report and slides",
-            "DTSTART:20261005T040000Z",
-            "DTEND:20261005T050000Z",
-            "END:VEVENT",
-            "END:VCALENDAR",
-            "",
-        ].joined(separator: "\r\n")
-        let event = try #require(parse(ics))
-        try expectLunch(event)
-        #expect(event.notes == "Bring the quarterly report and slides")
+    func `explicit all_day false on bare date creates timed event with one hour default`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        let request = try MTAddCalendarTool.parse(
+            ModelToolArguments(object: [
+                "title": "Midnight Deploy",
+                "start_date": "2026-12-15",
+                "all_day": false,
+            ]),
+            calendar: shanghai,
+        )
+
+        #expect(!request.allDay)
+        #expect(request.startDate == (try instant("2026-12-14T16:00:00Z")))
+        #expect(request.endDate == (try instant("2026-12-14T17:00:00Z")))
     }
 
     @Test
-    func parseICSContent_withoutEvent_returnsNil() {
-        #expect(parse("BEGIN:VCALENDAR\nPRODID:-//Example//EN\nEND:VCALENDAR") == nil)
+    func `end_date before start_date throws`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        #expect(throws: NSError.self) {
+            try MTAddCalendarTool.parse(
+                ModelToolArguments(object: [
+                    "title": "Invalid",
+                    "start_date": "2026-12-15 15:00",
+                    "end_date": "2026-12-15 14:00",
+                ]),
+                calendar: shanghai,
+            )
+        }
+    }
+
+    @Test
+    func `missing title or invalid url or negative alert_minutes throws`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        #expect(throws: NSError.self) {
+            try MTAddCalendarTool.parse(
+                ModelToolArguments(object: ["title": "   ", "start_date": "2026-12-15"]),
+                calendar: shanghai,
+            )
+        }
+        #expect(throws: NSError.self) {
+            try MTAddCalendarTool.parse(
+                ModelToolArguments(object: ["title": "Link", "start_date": "2026-12-15", "url": "not-a-url"]),
+                calendar: shanghai,
+            )
+        }
+        #expect(throws: NSError.self) {
+            try MTAddCalendarTool.parse(
+                ModelToolArguments(object: ["title": "Alert", "start_date": "2026-12-15", "alert_minutes": -5]),
+                calendar: shanghai,
+            )
+        }
+    }
+
+    @Test
+    func `summary lines include structured fields without raw ISO strings`() throws {
+        let shanghai = try calendar("Asia/Shanghai")
+        let request = try MTAddCalendarTool.parse(
+            ModelToolArguments(object: [
+                "title": "Design Review",
+                "start_date": "2026-12-15 14:00",
+                "end_date": "2026-12-15 15:00",
+                "calendar_name": "Work",
+                "location": "Room 4B",
+                "alert_minutes": 10,
+                "url": "https://example.com/spec",
+                "notes": "Bring slides",
+            ]),
+            calendar: shanghai,
+        )
+        let summary = request.summaryLines(calendar: shanghai, locale: Locale(identifier: "en_US")).joined(separator: "\n")
+        #expect(summary.contains("Design Review"))
+        #expect(summary.contains("Work"))
+        #expect(summary.contains("Room 4B"))
+        #expect(summary.contains("10"))
+        #expect(summary.contains("https://example.com/spec"))
+        #expect(summary.contains("Bring slides"))
     }
 }
 
 private extension AddCalendarToolTests {
-    func parse(_ ics: String) -> EKEvent? {
-        MTAddCalendarTool().parseICSContent(ics, eventStore: EKEventStore())
+    func calendar(_ identifier: String) throws -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: identifier))
+        return calendar
     }
 
-    func expectLunch(_ event: EKEvent) throws {
+    func instant(_ string: String) throws -> Date {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
-        let expectedStart = try #require(formatter.date(from: "2026-10-05T04:00:00Z"))
-        let expectedEnd = try #require(formatter.date(from: "2026-10-05T05:00:00Z"))
-        #expect(event.title == "Lunch")
-        #expect(event.startDate == expectedStart)
-        #expect(event.endDate == expectedEnd)
+        return try #require(formatter.date(from: string))
     }
 }

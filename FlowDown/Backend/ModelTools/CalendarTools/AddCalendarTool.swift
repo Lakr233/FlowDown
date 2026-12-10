@@ -9,33 +9,127 @@ import ChatClientKit
 import ConfigurableKit
 import EventKit
 import Foundation
-import iCalendarParser
 
 final class MTAddCalendarTool: ConfigurableModelTool, @unchecked Sendable {
+    struct Request: Equatable {
+        let title: String
+        let startDate: Date
+        let endDate: Date
+        let allDay: Bool
+        let calendarName: String?
+        let location: String?
+        let notes: String?
+        let url: URL?
+        let alertMinutes: Int?
+
+        func summaryLines(calendar: Calendar = .current, locale: Locale = .current) -> [String] {
+            var lines = [String(localized: "Title: \(title)")]
+
+            if allDay {
+                let dateText = CalendarToolsShared.formatEventTime(
+                    start: startDate,
+                    end: endDate,
+                    isAllDay: true,
+                    calendar: calendar,
+                    locale: locale,
+                )
+                lines.append(String(localized: "Date: \(dateText)"))
+            } else {
+                let startText = ModelToolDateParser.formatDisplayDate(
+                    startDate,
+                    isDateOnly: false,
+                    locale: locale,
+                    timeZone: calendar.timeZone,
+                )
+                let endText = ModelToolDateParser.formatDisplayDate(
+                    endDate,
+                    isDateOnly: false,
+                    locale: locale,
+                    timeZone: calendar.timeZone,
+                )
+                lines.append(String(localized: "Start: \(startText)"))
+                lines.append(String(localized: "End: \(endText)"))
+            }
+
+            if let calendarName {
+                lines.append(String(localized: "Calendar: \(calendarName)"))
+            }
+            if let location {
+                lines.append(String(localized: "Location: \(location)"))
+            }
+            if let alertMinutes {
+                lines.append(String(localized: "Alert: \(CalendarToolsShared.formatAlertMinutes(alertMinutes))"))
+            }
+            if let url {
+                lines.append(String(localized: "URL: \(url.absoluteString)"))
+            }
+            if let notes {
+                lines.append(String(localized: "Notes: \(notes)"))
+            }
+            return lines
+        }
+    }
+
     var interfaceName: String {
         String(localized: "Add to Calendar")
+    }
+
+    var argumentOrder: [String] {
+        ["title", "start_date", "end_date", "all_day", "calendar_name", "location", "notes", "url", "alert_minutes"]
     }
 
     var definition: ChatRequestBody.Tool {
         .function(
             name: "add_calendar_event",
-            description:
-            "Add an event to the user's calendar from ICS content. Convert the user's wording into ICS yourself; never ask them for it.",
+            description: """
+            Add an event to the user's calendar using structured fields.
+            Dates accept local YYYY-MM-DD (inferred as all-day when end_date is omitted or also bare), local YYYY-MM-DD HH:mm, or ISO 8601.
+            Omit optional fields you do not need.
+            """,
             parameters: [
                 "type": "object",
                 "properties": [
-                    "ics_file": [
+                    "title": [
                         "type": "string",
-                        "description": """
-                        iCalendar text containing BEGIN:VEVENT...END:VEVENT with SUMMARY, DTSTART and DTEND.
-                        Dates use yyyyMMdd'T'HHmmss'Z' (UTC); convert from the user's date and locale first.
-                        """,
+                        "description": "Event title, non-empty.",
+                    ],
+                    "start_date": [
+                        "type": "string",
+                        "description": "Event start date or time. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
+                    ],
+                    "end_date": [
+                        "type": "string",
+                        "description": "Event end date or time. Defaults to the same day for all-day events, or 1 hour after start_date for timed events.",
+                    ],
+                    "all_day": [
+                        "type": "boolean",
+                        "description": "Whether this is an all-day event. Inferred automatically from bare YYYY-MM-DD dates when omitted.",
+                    ],
+                    "calendar_name": [
+                        "type": "string",
+                        "description": "Target writable calendar name (case-insensitive). Defaults to the user's default calendar.",
+                    ],
+                    "location": [
+                        "type": "string",
+                        "description": "Event location.",
+                    ],
+                    "notes": [
+                        "type": "string",
+                        "description": "Event notes or description.",
+                    ],
+                    "url": [
+                        "type": "string",
+                        "description": "Associated URL with a scheme such as https://.",
+                    ],
+                    "alert_minutes": [
+                        "type": "integer",
+                        "description": "Alert trigger in minutes before event start (0 or greater).",
                     ],
                 ],
-                "required": ["ics_file"],
+                "required": ["title", "start_date"],
                 "additionalProperties": false,
             ],
-            strict: true,
+            strict: false,
         )
     }
 
@@ -59,133 +153,132 @@ final class MTAddCalendarTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     func approvalSummary(for arguments: ModelToolArguments) async -> String? {
-        guard let icsContent = try? parse(arguments),
-              let event = parseICSContent(icsContent, eventStore: EKEventStore())
-        else { return nil }
-        return eventDetails(for: event).joined(separator: "\n")
+        guard let request = try? Self.parse(arguments) else { return nil }
+        return request.summaryLines().joined(separator: "\n")
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
-        let icsContent = try parse(arguments)
-
-        guard await CalendarToolsShared.requestAccess().granted else {
-            return ModelToolOutput(
-                text: String(localized: "Calendar access denied. Please enable calendar access in Settings."),
-            )
-        }
+        let request = try Self.parse(arguments)
+        try await CalendarToolsShared.requireAccess()
 
         let eventStore = EKEventStore()
-        guard let event = parseICSContent(icsContent, eventStore: eventStore) else {
-            throw ModelToolError.failure(String(localized: "Failed to parse calendar event details."))
-        }
+        let calendar = try CalendarToolsShared.resolveWritableCalendar(
+            named: request.calendarName,
+            eventStore: eventStore,
+        )
+
+        let event = EKEvent(eventStore: eventStore)
+        Self.apply(request, to: event, calendar: calendar)
 
         do {
-            try eventStore.save(event, span: .thisEvent)
+            try eventStore.save(event, span: .thisEvent, commit: true)
         } catch {
             throw ModelToolError.failure(
                 String(localized: "Failed to add event: \(error.localizedDescription)"),
             )
         }
-        return ModelToolOutput(text: String(localized: "Event added to calendar."))
+
+        let id = event.eventIdentifier ?? ""
+        return ModelToolOutput(text: String(localized: "Event added to calendar: \(request.title) [id: \(id)]"))
     }
 
-    /// The ICS text the call carries.
-    private func parse(_ arguments: ModelToolArguments) throws -> String {
-        guard let icsContent = arguments.string("ics_file") else {
-            throw ModelToolError.invalidArguments(String(localized: "Invalid ICS file content"))
+    static func apply(_ request: Request, to event: EKEvent, calendar: EKCalendar) {
+        event.title = request.title
+        event.isAllDay = request.allDay
+        event.startDate = request.startDate
+        event.endDate = request.endDate
+        event.calendar = calendar
+        event.location = request.location
+        event.notes = request.notes
+        event.url = request.url
+        if let alertMinutes = request.alertMinutes {
+            event.addAlarm(EKAlarm(relativeOffset: TimeInterval(-alertMinutes * 60)))
         }
-        return icsContent
     }
 
-    /// The lines that describe `event` on the approval card.
-    private func eventDetails(for event: EKEvent) -> [String] {
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateStyle = .medium
-        dateFormatter.timeStyle = .short
-
-        var lines = [
-            String(localized: "Event: \(event.title ?? String(localized: "Untitled Event"))"),
-        ]
-
-        if let startDate = event.startDate {
-            lines += [String(localized: "Start: \(dateFormatter.string(from: startDate))")]
+    static func parse(
+        _ arguments: ModelToolArguments,
+        calendar: Calendar = .current,
+    ) throws -> Request {
+        guard let title = arguments.nonEmptyString("title") else {
+            throw ModelToolError.invalidArguments(String(localized: "A non-empty title is required."))
+        }
+        guard let startRaw = arguments.nonEmptyString("start_date") else {
+            throw ModelToolError.invalidArguments(String(localized: "start_date is required."))
+        }
+        guard let parsedStart = ModelToolDateParser.parse(startRaw, calendar: calendar) else {
+            throw ModelToolDateParser.invalidDateError(field: "start_date")
         }
 
-        if let endDate = event.endDate {
-            lines += [String(localized: "End: \(dateFormatter.string(from: endDate))")]
-        }
-
-        if let location = event.location, !location.isEmpty {
-            lines += [String(localized: "Location: \(location)")]
-        }
-
-        return lines
-    }
-
-    func parseICSContent(_ content: String, eventStore: EKEventStore) -> EKEvent? {
-        let normalized = normalizeICSToCRLF(content)
-        let parser = ICParser()
-        // ICParser rejects input without a valid PRODID, which the tool schema never
-        // asks for; retry with one so a bare VEVENT still parses.
-        let calendar = parser.calendar(from: normalized)
-            ?? parser.calendar(from: "PRODID:-//FlowDown//EN\r\n" + normalized)
-        guard let icEvent = calendar?.events.first else { return nil }
-
-        let event = EKEvent(eventStore: eventStore)
-        event.title = icEvent.summary.map(decodeICSText) ?? "Event"
-        event.notes = icEvent.description.map(decodeICSText)
-        event.location = icEvent.location.map(decodeICSText)
-        event.startDate = icEvent.dtStart?.date
-        event.endDate = icEvent.dtEnd?.date
-        event.calendar = eventStore.defaultCalendarForNewEvents
-
-        return event
-    }
-
-    /// Normalizes line endings to CRLF and strips folded continuation lines
-    /// so that ICParser can handle both strict and loose ICS input.
-    private func normalizeICSToCRLF(_ content: String) -> String {
-        // Splitting CRLF on `.newlines` leaves an empty line between CR and LF, and a
-        // folded continuation would join that instead of its property.
-        let lines = content
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
-        var result: [String] = []
-        for line in lines {
-            if line.first == " " || line.first == "\t", !result.isEmpty {
-                result[result.count - 1] += String(line.dropFirst())
-            } else {
-                result.append(line)
+        let parsedEnd: ModelToolDateParser.ParsedDate?
+        if let endRaw = arguments.nonEmptyString("end_date") {
+            guard let end = ModelToolDateParser.parse(endRaw, calendar: calendar) else {
+                throw ModelToolDateParser.invalidDateError(field: "end_date")
             }
+            parsedEnd = end
+        } else {
+            parsedEnd = nil
         }
-        return result.joined(separator: "\r\n")
-    }
 
-    /// Decodes iCalendar text-value escapes per RFC 5545 §3.3.11.
-    private func decodeICSText(_ value: String) -> String {
-        var result = ""
-        var index = value.startIndex
-        while index < value.endIndex {
-            let char = value[index]
-            let nextIndex = value.index(after: index)
-            if char == "\\", nextIndex < value.endIndex {
-                let next = value[nextIndex]
-                switch next {
-                case "n", "N":
-                    result += "\n"
-                case "\\", ";", ",":
-                    result.append(next)
-                default:
-                    result += String(char)
-                    result += String(next)
-                }
-                index = value.index(after: nextIndex)
-            } else {
-                result += String(char)
-                index = nextIndex
+        let allDay: Bool
+        if arguments.hasKey("all_day") {
+            guard let explicit = arguments.optionalBool("all_day") else {
+                throw ModelToolError.invalidArguments(String(localized: "all_day must be a boolean."))
             }
+            allDay = explicit
+        } else {
+            allDay = parsedStart.isDateOnly && (parsedEnd == nil || parsedEnd?.isDateOnly == true)
         }
-        return result
+
+        let startDate: Date
+        let endDate: Date
+        if allDay {
+            startDate = calendar.startOfDay(for: parsedStart.date)
+            endDate = parsedEnd.map { calendar.startOfDay(for: $0.date) } ?? startDate
+        } else {
+            startDate = parsedStart.date
+            endDate = parsedEnd?.date ?? startDate.addingTimeInterval(3600)
+        }
+
+        if endDate < startDate {
+            throw ModelToolError.invalidArguments(
+                String(localized: "end_date must be on or after start_date."),
+            )
+        }
+
+        let calendarName = arguments.nonEmptyString("calendar_name")
+        let location = arguments.nonEmptyString("location")
+        let notes = arguments.nonEmptyString("notes")
+
+        let url: URL?
+        if let urlRaw = arguments.nonEmptyString("url") {
+            url = try CalendarToolsShared.parseURL(urlRaw)
+        } else {
+            url = nil
+        }
+
+        let alertMinutes: Int?
+        if arguments.hasKey("alert_minutes") {
+            guard let minutes = arguments.optionalInt("alert_minutes"), minutes >= 0 else {
+                throw ModelToolError.invalidArguments(
+                    String(localized: "alert_minutes must be an integer 0 or greater."),
+                )
+            }
+            alertMinutes = minutes
+        } else {
+            alertMinutes = nil
+        }
+
+        return Request(
+            title: title,
+            startDate: startDate,
+            endDate: endDate,
+            allDay: allDay,
+            calendarName: calendarName,
+            location: location,
+            notes: notes,
+            url: url,
+            alertMinutes: alertMinutes,
+        )
     }
 }

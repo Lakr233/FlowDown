@@ -11,22 +11,104 @@ import EventKit
 import Foundation
 
 final class MTUpdateReminderTool: ConfigurableModelTool, @unchecked Sendable {
-    /// The reminder a call names, and the changes it asks for.
-    private struct Request {
+    enum FieldUpdate<Value: Equatable>: Equatable {
+        case unchanged
+        case clear
+        case set(Value)
+    }
+
+    struct ParsedChanges: Equatable {
+        var newTitle: String?
+        var notes: FieldUpdate<String> = .unchanged
+        var dueDate: FieldUpdate<ModelToolDateParser.ParsedDate> = .unchanged
+        var alertDate: FieldUpdate<ModelToolDateParser.ParsedDate> = .unchanged
+        var priority: FieldUpdate<Int> = .unchanged
+        var newListName: String?
+        var completed: Bool?
+
+        var isEmpty: Bool {
+            newTitle == nil
+                && notes == .unchanged
+                && dueDate == .unchanged
+                && alertDate == .unchanged
+                && priority == .unchanged
+                && newListName == nil
+                && completed == nil
+        }
+
+        var isCompletionOnly: Bool {
+            completed != nil
+                && newTitle == nil
+                && notes == .unchanged
+                && dueDate == .unchanged
+                && alertDate == .unchanged
+                && priority == .unchanged
+                && newListName == nil
+        }
+    }
+
+    struct Request: Equatable {
         let reminderId: String
         let changes: ParsedChanges
+    }
+
+    struct ReminderSnapshot: Equatable {
+        let title: String?
+        let notes: String?
+        let dueDate: Date?
+        let dueIsDateOnly: Bool
+        let alertDate: Date?
+        let priority: Int
+        let listName: String?
+        let isCompleted: Bool
+
+        init(
+            title: String? = nil,
+            notes: String? = nil,
+            dueDate: Date? = nil,
+            dueIsDateOnly: Bool = false,
+            alertDate: Date? = nil,
+            priority: Int = 0,
+            listName: String? = nil,
+            isCompleted: Bool = false,
+        ) {
+            self.title = title
+            self.notes = notes
+            self.dueDate = dueDate
+            self.dueIsDateOnly = dueIsDateOnly
+            self.alertDate = alertDate
+            self.priority = priority
+            self.listName = listName
+            self.isCompleted = isCompleted
+        }
+
+        init(reminder: EKReminder) {
+            title = reminder.title
+            notes = reminder.notes
+            dueDate = ReminderToolsShared.dueDate(of: reminder)
+            dueIsDateOnly = reminder.dueDateComponents?.hour == nil
+            alertDate = (reminder.alarms ?? []).compactMap(\.absoluteDate).first
+            priority = reminder.priority
+            listName = reminder.calendar?.title
+            isCompleted = reminder.isCompleted
+        }
     }
 
     var interfaceName: String {
         String(localized: "Update Reminder")
     }
 
+    var argumentOrder: [String] {
+        ["reminder_id", "title", "notes", "due_date", "alert_date", "priority", "list_name", "completed"]
+    }
+
     var definition: ChatRequestBody.Tool {
         .function(
             name: "update_reminder",
             description: """
-            Update a reminder; get reminder_id from query_reminders first.
-            Leave a field alone with an empty string (-1 for priority) and clear_*=false; erase it with clear_*=true and that same empty value. Sending a value together with clear_*=true is rejected. list_name has no clear flag since every reminder lives in a list. Dates are ISO 8601 UTC.
+            Update a reminder or mark it completed / uncompleted; get reminder_id from query_reminders first.
+            Omit any field to leave it unchanged. Pass an empty string "" for notes, due_date, or alert_date to clear it, or priority="none" to clear priority.
+            Dates accept local YYYY-MM-DD, YYYY-MM-DD HH:mm, or ISO 8601.
             """,
             parameters: [
                 "type": "object",
@@ -37,48 +119,38 @@ final class MTUpdateReminderTool: ConfigurableModelTool, @unchecked Sendable {
                     ],
                     "title": [
                         "type": "string",
-                        "description": "New title. Empty leaves it unchanged.",
+                        "description": "New title (must be non-empty if provided).",
                     ],
                     "notes": [
                         "type": "string",
-                        "description": "New notes. Empty leaves them unchanged.",
-                    ],
-                    "clear_notes": [
-                        "type": "boolean",
-                        "description": "true removes the notes; cannot pair with a notes value.",
+                        "description": "New notes, or empty string \"\" to clear.",
                     ],
                     "due_date": [
                         "type": "string",
-                        "description": "New due date, ISO 8601 UTC. Empty leaves it unchanged.",
+                        "description": "New due date (YYYY-MM-DD, YYYY-MM-DD HH:mm, or ISO 8601), or empty string \"\" to clear.",
                     ],
-                    "clear_due_date": [
-                        "type": "boolean",
-                        "description": "true removes the due date; cannot pair with a due_date value.",
+                    "alert_date": [
+                        "type": "string",
+                        "description": "New alarm date/time (YYYY-MM-DD HH:mm, YYYY-MM-DD, or ISO 8601), or empty string \"\" to clear all alarms.",
                     ],
                     "priority": [
-                        "type": "integer",
-                        "description": "New priority: 0 none, 1 high, 5 medium, 9 low. -1 leaves it unchanged.",
-                    ],
-                    "clear_priority": [
-                        "type": "boolean",
-                        "description": "true clears priority to none; cannot pair with a priority >= 0.",
+                        "type": "string",
+                        "enum": ["none", "low", "medium", "high"],
+                        "description": "New priority: \"none\" clears priority; \"low\", \"medium\", or \"high\" sets it.",
                     ],
                     "list_name": [
                         "type": "string",
-                        "description": "Move to this existing Reminders list. Empty leaves it unchanged.",
+                        "description": "Move reminder to this existing Reminders list (case-insensitive).",
+                    ],
+                    "completed": [
+                        "type": "boolean",
+                        "description": "true marks the reminder completed; false marks it uncompleted.",
                     ],
                 ],
-                "required": [
-                    "reminder_id",
-                    "title",
-                    "notes", "clear_notes",
-                    "due_date", "clear_due_date",
-                    "priority", "clear_priority",
-                    "list_name",
-                ],
+                "required": ["reminder_id"],
                 "additionalProperties": false,
             ],
-            strict: true,
+            strict: false,
         )
     }
 
@@ -102,17 +174,15 @@ final class MTUpdateReminderTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     func approvalSummary(for arguments: ModelToolArguments) async -> String? {
-        guard let request = try? parse(arguments) else { return nil }
+        guard let request = try? Self.parse(arguments) else { return nil }
         return ReminderToolsShared.withExistingReminder(id: request.reminderId) { reminder in
-            let title = ReminderToolsShared.displayTitle(of: reminder)
-            let summary = Self.summarizeChanges(request.changes, currentTitle: reminder.title)
-            guard !summary.isEmpty else { return title }
-            return title + "\n\n" + summary.joined(separator: "\n")
+            let snapshot = ReminderSnapshot(reminder: reminder)
+            return Self.approvalSummaryText(for: request.changes, current: snapshot)
         }
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
-        let request = try parse(arguments)
+        let request = try Self.parse(arguments)
         try await ReminderToolsShared.requireAccess()
 
         let eventStore = EKEventStore()
@@ -132,7 +202,15 @@ final class MTUpdateReminderTool: ConfigurableModelTool, @unchecked Sendable {
             )
         }
 
-        return ModelToolOutput(text: String(localized: "Reminder updated: \(reminder.title ?? "-")"))
+        let title = ReminderToolsShared.displayTitle(of: reminder)
+        if changes.isCompletionOnly, let completed = changes.completed {
+            let message = completed
+                ? String(localized: "Reminder marked completed: \(title)")
+                : String(localized: "Reminder marked uncompleted: \(title)")
+            return ModelToolOutput(text: message)
+        }
+
+        return ModelToolOutput(text: String(localized: "Reminder updated: \(title)"))
     }
 
     /// Writes `changes` onto `reminder` without saving it. Throws when the
@@ -141,127 +219,288 @@ final class MTUpdateReminderTool: ConfigurableModelTool, @unchecked Sendable {
         _ changes: ParsedChanges,
         to reminder: EKReminder,
         eventStore: EKEventStore,
+        calendar: Calendar = .current,
     ) throws {
-        if let newTitle = changes.newTitle { reminder.title = newTitle }
-        if changes.clearNotes {
+        if let newTitle = changes.newTitle {
+            reminder.title = newTitle
+        }
+
+        switch changes.notes {
+        case .unchanged:
+            break
+        case .clear:
             reminder.notes = nil
-        } else if let newNotes = changes.newNotes {
-            reminder.notes = newNotes
+        case let .set(value):
+            reminder.notes = value
         }
-        if changes.clearDueDate {
+
+        switch changes.dueDate {
+        case .unchanged:
+            break
+        case .clear:
             reminder.dueDateComponents = nil
-        } else if let newDueDate = changes.newDueDate,
-                  let components = ReminderToolsShared.dueDateComponents(from: newDueDate)
-        {
-            reminder.dueDateComponents = components
+        case let .set(parsed):
+            if parsed.isDateOnly {
+                reminder.dueDateComponents = calendar.dateComponents([.year, .month, .day], from: parsed.date)
+            } else {
+                reminder.dueDateComponents = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: parsed.date)
+            }
         }
-        if changes.clearPriority {
+
+        switch changes.alertDate {
+        case .unchanged:
+            break
+        case .clear:
+            for alarm in reminder.alarms ?? [] {
+                reminder.removeAlarm(alarm)
+            }
+        case let .set(parsed):
+            for alarm in reminder.alarms ?? [] {
+                reminder.removeAlarm(alarm)
+            }
+            reminder.addAlarm(EKAlarm(absoluteDate: parsed.date))
+        }
+
+        switch changes.priority {
+        case .unchanged:
+            break
+        case .clear:
             reminder.priority = 0
-        } else if let newPriority = changes.newPriority {
-            reminder.priority = newPriority
+        case let .set(value):
+            reminder.priority = value
         }
+
         if let newListName = changes.newListName {
             reminder.calendar = try ReminderToolsShared.resolveCalendarRequiringName(
                 named: newListName,
                 eventStore: eventStore,
             )
         }
+
+        if let completed = changes.completed {
+            reminder.isCompleted = completed
+        }
     }
 
-    private func parse(_ arguments: ModelToolArguments) throws -> Request {
-        guard let json = arguments.object,
-              let reminderId = json["reminder_id"] as? String, !reminderId.isEmpty
-        else {
+    static func parse(
+        _ arguments: ModelToolArguments,
+        calendar: Calendar = .current,
+    ) throws -> Request {
+        guard let reminderId = arguments.nonEmptyString("reminder_id") else {
             throw ModelToolError.invalidArguments(String(localized: "reminder_id is required."))
         }
-        return try Request(reminderId: reminderId, changes: Self.parseChanges(from: json))
+        let changes = try parseChanges(from: arguments, calendar: calendar)
+        return Request(reminderId: reminderId, changes: changes)
     }
 
-    struct ParsedChanges {
-        var newTitle: String?
-        var newNotes: String?
-        var clearNotes: Bool
-        var newDueDate: String?
-        var clearDueDate: Bool
-        var newPriority: Int?
-        var clearPriority: Bool
-        var newListName: String?
-
-        var isEmpty: Bool {
-            newTitle == nil
-                && newNotes == nil && !clearNotes
-                && newDueDate == nil && !clearDueDate
-                && newPriority == nil && !clearPriority
-                && newListName == nil
-        }
+    static func parseChanges(
+        from json: [String: Any],
+        calendar: Calendar = .current,
+    ) throws -> ParsedChanges {
+        try parseChanges(from: ModelToolArguments(object: json), calendar: calendar)
     }
 
-    static func parseChanges(from json: [String: Any]) throws -> ParsedChanges {
-        // Empty strings (and priority < 0) mean "leave unchanged" — strict mode
-        // requires every property in `required`, so the LLM has to provide all
-        // of them on every call. The boolean clear_* siblings are the explicit
-        // "set this back to empty" signal.
-        let titleChange = (json["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        let notesChange = (json["notes"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        let dueDateChange = (json["due_date"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        let priorityRaw = (json["priority"] as? Int).flatMap { $0 < 0 ? nil : $0 }
-        let listNameChange = (json["list_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-
-        let clearNotes = (json["clear_notes"] as? Bool) ?? false
-        let clearDueDate = (json["clear_due_date"] as? Bool) ?? false
-        let clearPriority = (json["clear_priority"] as? Bool) ?? false
-
-        if clearNotes, notesChange != nil {
-            throw ModelToolError.invalidArguments("clear_notes cannot be combined with a non-empty notes value.")
-        }
-        if clearDueDate, dueDateChange != nil {
-            throw ModelToolError.invalidArguments("clear_due_date cannot be combined with a non-empty due_date value.")
-        }
-        if clearPriority, priorityRaw != nil {
-            throw ModelToolError.invalidArguments("clear_priority cannot be combined with a priority >= 0.")
+    static func parseChanges(
+        from arguments: ModelToolArguments,
+        calendar: Calendar = .current,
+    ) throws -> ParsedChanges {
+        guard arguments.object != nil else {
+            throw ModelToolError.invalidArguments(String(localized: "Invalid input parameters"))
         }
 
-        if let dueDateChange, ReminderToolsShared.dueDateComponents(from: dueDateChange) == nil {
-            throw ModelToolError.invalidArguments("Invalid due_date format. Use ISO 8601 UTC.")
+        var changes = ParsedChanges()
+
+        if arguments.hasKey("title") {
+            guard let title = arguments.nonEmptyString("title") else {
+                throw ModelToolError.invalidArguments(String(localized: "title cannot be empty."))
+            }
+            changes.newTitle = title
         }
 
-        return ParsedChanges(
-            newTitle: titleChange,
-            newNotes: notesChange,
-            clearNotes: clearNotes,
-            newDueDate: dueDateChange,
-            clearDueDate: clearDueDate,
-            newPriority: priorityRaw,
-            clearPriority: clearPriority,
-            newListName: listNameChange,
-        )
+        if arguments.hasKey("notes") {
+            guard let raw = arguments.optionalString("notes") else {
+                throw ModelToolError.invalidArguments(String(localized: "notes must be a string."))
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            changes.notes = trimmed.isEmpty ? .clear : .set(raw)
+        }
+
+        if arguments.hasKey("due_date") {
+            guard let raw = arguments.optionalString("due_date") else {
+                throw ModelToolError.invalidArguments(String(localized: "due_date must be a string."))
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                changes.dueDate = .clear
+            } else {
+                guard let parsed = ModelToolDateParser.parse(trimmed, calendar: calendar) else {
+                    throw ModelToolDateParser.invalidDateError(field: "due_date")
+                }
+                changes.dueDate = .set(parsed)
+            }
+        }
+
+        if arguments.hasKey("alert_date") {
+            guard let raw = arguments.optionalString("alert_date") else {
+                throw ModelToolError.invalidArguments(String(localized: "alert_date must be a string."))
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                changes.alertDate = .clear
+            } else {
+                guard let parsed = ModelToolDateParser.parse(trimmed, calendar: calendar) else {
+                    throw ModelToolDateParser.invalidDateError(field: "alert_date")
+                }
+                changes.alertDate = .set(parsed)
+            }
+        }
+
+        if arguments.hasKey("priority"), let rawPriority = arguments["priority"] {
+            let level = try ReminderToolsShared.parsePriority(rawPriority)
+            changes.priority = level == 0 ? .clear : .set(level)
+        }
+
+        if arguments.hasKey("list_name") {
+            guard let listName = arguments.nonEmptyString("list_name") else {
+                throw ModelToolError.invalidArguments(String(localized: "list_name cannot be empty."))
+            }
+            changes.newListName = listName
+        }
+
+        if arguments.hasKey("completed") {
+            guard let completed = arguments.optionalBool("completed") else {
+                throw ModelToolError.invalidArguments(String(localized: "completed must be a boolean."))
+            }
+            changes.completed = completed
+        }
+
+        return changes
     }
 
-    static func summarizeChanges(_ changes: ParsedChanges, currentTitle: String?) -> [String] {
+    static func approvalSummaryText(
+        for changes: ParsedChanges,
+        current: ReminderSnapshot,
+        calendar: Calendar = .current,
+        locale: Locale = .current,
+    ) -> String {
+        let title = current.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? current.title!
+            : String(localized: "Untitled")
+
+        if changes.isCompletionOnly, let completed = changes.completed {
+            let action = completed
+                ? String(localized: "Mark as Done")
+                : String(localized: "Mark as Not Done")
+            return [action, title].joined(separator: "\n")
+        }
+
+        let lines = summarizeChanges(changes, current: current, calendar: calendar, locale: locale)
+        guard !lines.isEmpty else { return title }
+        return title + "\n\n" + lines.joined(separator: "\n")
+    }
+
+    static func summarizeChanges(
+        _ changes: ParsedChanges,
+        current: ReminderSnapshot,
+        calendar: Calendar = .current,
+        locale: Locale = .current,
+    ) -> [String] {
         var lines: [String] = []
+        let cleared = String(localized: "(cleared)")
+
         if let newTitle = changes.newTitle {
-            lines.append(String(localized: "Title: \(currentTitle ?? "-") → \(newTitle)"))
+            lines.append(String(localized: "Title: \(current.title ?? "-") → \(newTitle)"))
         }
-        if changes.clearNotes {
-            lines.append(String(localized: "Notes → \(String(localized: "(cleared)"))"))
-        } else if let newNotes = changes.newNotes {
+
+        switch changes.notes {
+        case .unchanged:
+            break
+        case .clear:
+            lines.append(String(localized: "Notes → \(cleared)"))
+        case let .set(newNotes):
             lines.append(String(localized: "Notes → \(newNotes)"))
         }
-        if changes.clearDueDate {
-            lines.append(String(localized: "Due → \(String(localized: "(cleared)"))"))
-        } else if let newDueDate = changes.newDueDate {
-            lines.append(String(localized: "Due → \(newDueDate)"))
-        }
-        if changes.clearPriority {
-            lines.append(String(localized: "Priority → \(String(localized: "(cleared)"))"))
-        } else if let newPriority = changes.newPriority {
-            lines.append(
-                String(localized: "Priority → \(ReminderToolsShared.priorityLabel(newPriority))"),
+
+        switch changes.dueDate {
+        case .unchanged:
+            break
+        case .clear:
+            lines.append(String(localized: "Due → \(cleared)"))
+        case let .set(parsed):
+            let newText = ModelToolDateParser.formatDisplayDate(
+                parsed.date,
+                isDateOnly: parsed.isDateOnly,
+                locale: locale,
+                timeZone: calendar.timeZone,
             )
+            if let oldDue = current.dueDate {
+                let oldText = ModelToolDateParser.formatDisplayDate(
+                    oldDue,
+                    isDateOnly: current.dueIsDateOnly,
+                    locale: locale,
+                    timeZone: calendar.timeZone,
+                )
+                lines.append(String(localized: "Due: \(oldText) → \(newText)"))
+            } else {
+                lines.append(String(localized: "Due → \(newText)"))
+            }
         }
+
+        switch changes.alertDate {
+        case .unchanged:
+            break
+        case .clear:
+            lines.append(String(localized: "Alert → \(cleared)"))
+        case let .set(parsed):
+            let newText = ModelToolDateParser.formatDisplayDate(
+                parsed.date,
+                isDateOnly: false,
+                locale: locale,
+                timeZone: calendar.timeZone,
+            )
+            if let oldAlert = current.alertDate {
+                let oldText = ModelToolDateParser.formatDisplayDate(
+                    oldAlert,
+                    isDateOnly: false,
+                    locale: locale,
+                    timeZone: calendar.timeZone,
+                )
+                lines.append(String(localized: "Alert: \(oldText) → \(newText)"))
+            } else {
+                lines.append(String(localized: "Alert → \(newText)"))
+            }
+        }
+
+        switch changes.priority {
+        case .unchanged:
+            break
+        case .clear:
+            lines.append(String(localized: "Priority → \(cleared)"))
+        case let .set(newPriority):
+            let newLabel = ReminderToolsShared.priorityLabel(newPriority)
+            if current.priority != 0 {
+                let oldLabel = ReminderToolsShared.priorityLabel(current.priority)
+                lines.append(String(localized: "Priority: \(oldLabel) → \(newLabel)"))
+            } else {
+                lines.append(String(localized: "Priority → \(newLabel)"))
+            }
+        }
+
         if let newListName = changes.newListName {
-            lines.append(String(localized: "List → \(newListName)"))
+            if let oldList = current.listName, !oldList.isEmpty {
+                lines.append(String(localized: "List: \(oldList) → \(newListName)"))
+            } else {
+                lines.append(String(localized: "List → \(newListName)"))
+            }
         }
+
+        if let completed = changes.completed {
+            let statusText = completed
+                ? String(localized: "Mark as Done")
+                : String(localized: "Mark as Not Done")
+            lines.append(String(localized: "Status → \(statusText)"))
+        }
+
         return lines
     }
 }
