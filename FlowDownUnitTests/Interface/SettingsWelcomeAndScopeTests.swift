@@ -141,13 +141,84 @@ struct SettingsAndInterfaceScopeTests {
         #expect(action.name == String(localized: "Show Welcome Screen") && action.actionHandler?(action) == true && opened == 1)
     }
 
-    #if !targetEnvironment(macCatalyst) && compiler(>=6.4.2)
+    private func orderedTexts(in root: UIView) -> [String] {
+        var result: [String] = []
+        if let label = root as? UILabel, let text = label.text, !text.isEmpty {
+            result.append(text)
+        }
+        for subview in root.subviews {
+            result.append(contentsOf: orderedTexts(in: subview))
+        }
+        return result
+    }
+
+    @Test
+    func generalSettings_placesChatTemplateInsideChatSection() throws {
+        let controller = SettingController.SettingContent.GeneralController()
+        controller.loadViewIfNeeded()
+
+        let texts = orderedTexts(in: controller.stackView)
+        let chatIndex = try #require(texts.firstIndex(of: String(localized: "Chat")))
+        let templateIndex = try #require(texts.firstIndex(of: String(localized: "Chat Template")))
+        let editorIndex = try #require(texts.firstIndex(of: String(localized: "Editor")))
+
+        #expect(chatIndex < templateIndex)
+        #expect(templateIndex < editorIndex)
+    }
+
+    @Test
+    func inferenceSettings_removesConversationSectionAndChatTemplate() {
+        let controller = SettingController.SettingContent.InferenceController()
+        controller.loadViewIfNeeded()
+
+        let texts = orderedTexts(in: controller.stackView)
+        #expect(!texts.contains(String(localized: "Chat Template")))
+        #expect(!texts.contains(String(localized: "Conversation")))
+        #expect(texts.contains(String(localized: "Parameters")))
+    }
+
+    #if !targetEnvironment(macCatalyst)
         @Test
-        func settingController_keepsHorizontalBarsForWholeStack() throws {
-            guard #available(iOS 27.1, *) else { return }
+        func settingController_usesSystemNavigationControllerAndPageSheet() {
             let controller = SettingController()
-            controller.pushViewController(UIViewController(), animated: false)
-            #expect(controller.preferredVerticalBarBehavior == .disabled && controller.childForPreferredVerticalBarBehavior == nil)
+
+            #expect(!(controller is FadeBarNavigationController))
+            #expect(controller.modalPresentationStyle == .pageSheet)
+            #if compiler(>=6.4.2)
+                if #available(iOS 27.1, *) {
+                    #expect(controller.preferredVerticalBarBehavior == .automatic)
+                }
+            #endif
+        }
+
+        @Test
+        func settingContent_usesSystemCloseBarButtonItem() throws {
+            let controller = SettingController()
+            let root = try #require(controller.viewControllers.first as? SettingController.SettingContent)
+            root.loadViewIfNeeded()
+
+            let closeItem = try #require(root.navigationItem.rightBarButtonItem)
+            #expect(closeItem.customView == nil)
+        }
+
+        @Test
+        func stackScrollController_usesAutomaticInsetsInSystemNavigationController() {
+            let page = SettingController.SettingContent.GeneralController()
+            let nav = SettingController()
+            nav.pushViewController(page, animated: false)
+            page.loadViewIfNeeded()
+
+            #expect(page.scrollView.contentInsetAdjustmentBehavior == .automatic)
+        }
+
+        @Test
+        func stackScrollController_keepsManualInsetsInFadeBarNavigationController() {
+            let page = StackScrollController()
+            let nav = FadeBarNavigationController(rootViewController: page)
+            _ = nav.view
+            page.loadViewIfNeeded()
+
+            #expect(page.scrollView.contentInsetAdjustmentBehavior == .never)
         }
     #endif
 }

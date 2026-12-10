@@ -3,11 +3,13 @@ import UIKit
 
 extension SettingController {
     class SettingContent: SettingPageController {
-        let closeButton: ImageCircleButton = if #available(iOS 26, macCatalyst 26, *) {
-            .init(name: "xmark", distinctStyle: .none, inset: 8)
-        } else {
-            .init(name: "xmark", distinctStyle: .border, inset: 8)
-        }
+        #if targetEnvironment(macCatalyst)
+            let closeButton: ImageCircleButton = if #available(macCatalyst 26, *) {
+                .init(name: "xmark", distinctStyle: .none, inset: 8)
+            } else {
+                .init(name: "xmark", distinctStyle: .border, inset: 8)
+            }
+        #endif
 
         nonisolated(unsafe) let objects: [ConfigurableObject] = [
             .init(icon: "gear", title: "General", explain: "Change the behavior of the application, adjust text sizes, tuning editor behavior.", ephemeralAnnotation: .page { GeneralController() }),
@@ -25,29 +27,35 @@ extension SettingController {
             super.viewDidLoad()
             #if targetEnvironment(macCatalyst)
                 scrollView.scrollIndicatorInsets = .init(top: 8, left: 0, bottom: 8, right: 0)
+                navigationController?.setNavigationBarHidden(true, animated: false)
             #endif
-            navigationController?.setNavigationBarHidden(true, animated: false)
         }
 
         override func setupContentViews() {
             super.setupContentViews()
-            if #available(iOS 26, macCatalyst 26, *) {
-                #if targetEnvironment(macCatalyst)
+            #if targetEnvironment(macCatalyst)
+                if #available(macCatalyst 26, *) {
                     navigationItem.rightBarButtonItem = .init(customView: closeButton)
-                #else
-                    // A system item joins vertical bars; a custom view never does.
-                    navigationItem.rightBarButtonItem = .init(systemItem: .close, primaryAction: .init { [weak self] _ in self?.navigationController?.dismiss(animated: true) })
-                #endif
-            } else {
-                let closeView = UIView()
-                closeView.addSubview(closeButton)
-                closeButton.snp.makeConstraints { make in
-                    make.top.right.bottom.equalToSuperview()
-                    make.width.height.equalTo(32)
+                } else {
+                    let closeView = UIView()
+                    closeView.addSubview(closeButton)
+                    closeButton.snp.makeConstraints { make in
+                        make.top.right.bottom.equalToSuperview()
+                        make.width.height.equalTo(32)
+                    }
+                    addRow(closeView, separator: false)
                 }
-                addRow(closeView, separator: false)
-            }
-            closeButton.actionBlock = { [weak self] in self?.navigationController?.dismiss(animated: true) }
+                closeButton.actionBlock = { [weak self] in self?.navigationController?.dismiss(animated: true) }
+            #else
+                // A system item keeps its symbol and title wherever the bar
+                // puts it, including a vertical bar on iPhone Duo.
+                navigationItem.rightBarButtonItem = .init(
+                    systemItem: .close,
+                    primaryAction: .init { [weak self] _ in
+                        self?.navigationController?.dismiss(animated: true)
+                    },
+                )
+            #endif
 
             addRow(SettingHeaderView())
             addRows(objects)
@@ -59,22 +67,28 @@ extension SettingController {
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
-            if #available(iOS 26, macCatalyst 26, *) {
-                if let nav = navigationController, nav.isNavigationBarHidden { nav.setNavigationBarHidden(false, animated: animated) }
-            } else {
-                navigationController?.setNavigationBarHidden(true, animated: animated)
-            }
+            #if targetEnvironment(macCatalyst)
+                if #available(macCatalyst 26, *) {
+                    if let nav = navigationController, nav.isNavigationBarHidden {
+                        nav.setNavigationBarHidden(false, animated: animated)
+                    }
+                } else {
+                    navigationController?.setNavigationBarHidden(true, animated: animated)
+                }
+            #endif
             scrollView.flashScrollIndicators()
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            guard let nav = navigationController, nav.isNavigationBarHidden else { return }
-            if #available(iOS 26, macCatalyst 26, *) {
-                nav.setNavigationBarHidden(false, animated: animated)
-            } else if nav.viewControllers.count > 1 {
-                nav.setNavigationBarHidden(false, animated: animated)
-            }
+            #if targetEnvironment(macCatalyst)
+                guard let nav = navigationController, nav.isNavigationBarHidden else { return }
+                if #available(macCatalyst 26, *) {
+                    nav.setNavigationBarHidden(false, animated: animated)
+                } else if nav.viewControllers.count > 1 {
+                    nav.setNavigationBarHidden(false, animated: animated)
+                }
+            #endif
         }
 
         override func viewDidAppear(_ animated: Bool) {

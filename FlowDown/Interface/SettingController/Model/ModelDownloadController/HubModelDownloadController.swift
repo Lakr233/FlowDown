@@ -56,7 +56,8 @@ class HubModelDownloadController: UIViewController {
             $0.register(ConfigurablePageCell.self, forCellReuseIdentifier: "cell")
         }
         tableView.snp.makeConstraints { make in
-            make.left.top.right.equalTo(view.safeAreaLayoutGuide)
+            make.top.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
         }
         // Only add the spinner when animating to avoid empty glass artifacts.

@@ -209,8 +209,13 @@ extension SettingController.SettingContent {
                     (String(localized: "Disabled"), .systemGray)
                 }
                 configurableView.iconView.tintColor = status.1
-                let desc = [client.type.rawValue.uppercased(), status.0].joined(separator: "\n")
+                // Transport and status on a single line, matching model rows.
+                let desc = Self.formattedDescription([client.type.rawValue.uppercased(), status.0])
                 configurableView.configure(description: "\(desc)")
+            }
+
+            static func formattedDescription(_ parts: [String]) -> String {
+                parts.joined(separator: ", ")
             }
         }
 

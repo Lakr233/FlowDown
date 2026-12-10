@@ -11,11 +11,11 @@ struct MCPToolDiscoveryTests {
 
     @Test
     func `getAllTools maps hosts ignores disabled or failing servers and sorts deterministically`() async throws {
-        let fixture = MCPServiceFixture(routes: [
-            "https://alpha.example.com/mcp": [MCPTestSpy(toolNames: ["search"])],
-            "not-a-valid-url": [MCPTestSpy(toolNames: ["echo"])],
-            "https://beta.example.com/mcp": [MCPTestSpy(toolNames: ["broken"], listToolError: FlowDown.MCPError.connectionFailed)],
-            "https://disabled.example.com/mcp": [MCPTestSpy(toolNames: ["hidden"])],
+        let fixture = MCPServiceFixture(factories: [
+            "https://alpha.example.com/mcp": { MCPTestSpy(toolNames: ["search"]) },
+            "not-a-valid-url": { MCPTestSpy(toolNames: ["echo"]) },
+            "https://beta.example.com/mcp": { MCPTestSpy(toolNames: ["broken"], listToolError: FlowDown.MCPError.connectionFailed) },
+            "https://disabled.example.com/mcp": { MCPTestSpy(toolNames: ["hidden"]) },
         ])
         defer { fixture.tearDown() }
 
@@ -37,9 +37,9 @@ struct MCPToolDiscoveryTests {
 
     @Test
     func `getAllTools lists tools by server then name whatever the connection order`() async throws {
-        let fixture = MCPServiceFixture(routes: [
-            "https://zeta.example.com/mcp": [MCPTestSpy(toolNames: ["list_events", "add_event"])],
-            "https://alpha.example.com/mcp": [MCPTestSpy(toolNames: ["search", "fetch_page"])],
+        let fixture = MCPServiceFixture(factories: [
+            "https://zeta.example.com/mcp": { MCPTestSpy(toolNames: ["list_events", "add_event"]) },
+            "https://alpha.example.com/mcp": { MCPTestSpy(toolNames: ["search", "fetch_page"]) },
         ])
         defer { fixture.tearDown() }
 
@@ -55,9 +55,9 @@ struct MCPToolDiscoveryTests {
 
     @Test
     func `listServerTools wraps discovered tools and callTool requires a connection`() async throws {
-        let fixture = MCPServiceFixture(routes: [
-            "https://tools.example.com/mcp": [MCPTestSpy(toolNames: ["translate"], toolDescriptions: ["translate": "translate text"])],
-            "https://offline.example.com/mcp": [MCPTestSpy(connectError: FlowDown.MCPError.connectionFailed)],
+        let fixture = MCPServiceFixture(factories: [
+            "https://tools.example.com/mcp": { MCPTestSpy(toolNames: ["translate"], toolDescriptions: ["translate": "translate text"]) },
+            "https://offline.example.com/mcp": { MCPTestSpy(connectError: FlowDown.MCPError.connectionFailed) },
         ])
         defer { fixture.tearDown() }
 

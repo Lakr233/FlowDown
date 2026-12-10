@@ -113,11 +113,3 @@ func terminateApplication() -> Never {
         fatalError()
     #endif
 }
-
-#if DEBUG
-    @MainActor
-    enum DebugTranslationAndQuickReplyHarness {
-        static let isActive = false
-        static func runIfNeeded(in _: MainController) {}
-    }
-#endif

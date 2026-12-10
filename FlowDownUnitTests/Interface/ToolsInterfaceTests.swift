@@ -237,4 +237,11 @@ struct ToolsMCPSectionTests {
         let config = try #require(controller.tableView(tableView, trailingSwipeActionsConfigurationForRowAt: row1))
         #expect(!config.performsFirstActionWithFullSwipe && config.actions.count == 1 && config.actions.first?.style == .destructive && controller.tableView(tableView, leadingSwipeActionsConfigurationForRowAt: row1) == nil)
     }
+
+    @Test
+    func serverRowDescription_joinsTransportAndStatusOnSingleLine() {
+        let formatted = ToolsController.MCPServerCell.formattedDescription(["HTTP", "Connected"])
+        #expect(formatted == "HTTP, Connected")
+        #expect(!formatted.contains("\n"))
+    }
 }

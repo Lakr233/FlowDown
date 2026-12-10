@@ -602,12 +602,6 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func scheduleWelcomeIfNeeded() {
-        #if DEBUG
-            if DebugTranslationAndQuickReplyHarness.isActive {
-                DebugTranslationAndQuickReplyHarness.runIfNeeded(in: self)
-                return
-            }
-        #endif
         WelcomeExperience.discardBlankPendingCloudModelAtLaunch()
         guard !hasScheduledWelcome, WelcomeExperience.shouldPresentAtLaunch(hasExistingModel: { WelcomeExperience.hasExistingModel }) else { return }
         hasScheduledWelcome = true

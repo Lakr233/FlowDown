@@ -53,28 +53,14 @@ import UIKit
         }
     }
 #else
-    class SettingController: FadeBarNavigationController {
+    class SettingController: UINavigationController {
         init() {
             super.init(rootViewController: SettingContent())
             navigationBar.prefersLargeTitles = false
-            modalPresentationStyle = .formSheet
+            modalPresentationStyle = .pageSheet
             modalTransitionStyle = .coverVertical
             view.backgroundColor = .background
         }
-
-        // Pin preferred size so pages with a stacked search bar (Model, Logs) don't resize the form sheet.
-        override var preferredContentSize: CGSize {
-            get { CGSize(width: 550, height: 550) }
-            set { _ = newValue }
-        }
-
-        // Keep horizontal bars across the whole stack on iPhone Duo's outer display (iOS 27.1+, Swift 6.4.2).
-        #if compiler(>=6.4.2)
-            @available(iOS 27.1, *)
-            override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }
-            @available(iOS 27.1, *)
-            override var childForPreferredVerticalBarBehavior: UIViewController? { nil }
-        #endif
 
         @available(*, unavailable)
         required init?(coder _: NSCoder) { fatalError() }

@@ -92,28 +92,41 @@ final class MCPTestSpy: MCPConnectionControlling, @unchecked Sendable {
 final class MCPServiceFixture: @unchecked Sendable {
     let service: MCPService
     private let originalFactory: MCPService.ConnectionFactory
-    private let routes = OSAllocatedUnfairLock(initialState: [String: (list: [any MCPConnectionControlling], calls: Int)]())
+    private let state: OSAllocatedUnfairLock<(factories: [String: @Sendable () -> any MCPConnectionControlling], calls: [String: Int])>
     private let createdIDs = OSAllocatedUnfairLock(initialState: [ModelContextServer.ID]())
 
-    init(service: MCPService = .shared, routes initial: [String: [any MCPConnectionControlling]] = [:]) {
+    convenience init(service: MCPService = .shared, routes initial: [String: [any MCPConnectionControlling]] = [:]) {
+        let factories = initial.compactMapValues { list -> (@Sendable () -> any MCPConnectionControlling)? in
+            guard !list.isEmpty else { return nil }
+            let cursor = OSAllocatedUnfairLock(initialState: 0)
+            return {
+                let index = cursor.withLock { count -> Int in
+                    defer { count += 1 }
+                    return count
+                }
+                return list[min(index, list.count - 1)]
+            }
+        }
+        self.init(service: service, factories: factories)
+    }
+
+    init(service: MCPService = .shared, factories: [String: @Sendable () -> any MCPConnectionControlling]) {
+        let state = OSAllocatedUnfairLock(initialState: (factories: factories, calls: [String: Int]()))
+        self.state = state
         self.service = service
         let original = service.connectionFactory
         originalFactory = original
-        let routes = routes
-        routes.withLock { map in for (endpoint, list) in initial { map[endpoint] = (list, 0) } }
         service.connectionFactory = { server in
-            let next: (any MCPConnectionControlling)? = routes.withLock { map in
-                guard var entry = map[server.endpoint], !entry.list.isEmpty else { return nil }
-                let connection = entry.list[min(entry.calls, entry.list.count - 1)]
-                entry.calls += 1
-                map[server.endpoint] = entry
-                return connection
+            let factory: (@Sendable () -> any MCPConnectionControlling)? = state.withLock { current in
+                guard let make = current.factories[server.endpoint] else { return nil }
+                current.calls[server.endpoint, default: 0] += 1
+                return make
             }
-            return next ?? original(server)
+            return factory?() ?? original(server)
         }
     }
 
-    func factoryCalls(for endpoint: String) -> Int { routes.withLock { $0[endpoint]?.calls ?? 0 } }
+    func factoryCalls(for endpoint: String) -> Int { state.withLock { $0.calls[endpoint] ?? 0 } }
     func status(of serverID: ModelContextServer.ID) -> ModelContextServer.ConnectionStatus? { service.server(with: serverID)?.connectionStatus }
 
     @discardableResult
@@ -136,11 +149,12 @@ final class MCPServiceFixture: @unchecked Sendable {
     }
 
     func tearDown() {
-        service.connectionFactory = originalFactory
         let ids = createdIDs.withLock { ids -> [ModelContextServer.ID] in
             defer { ids.removeAll() }
             return ids
         }
+        for id in ids { service.enabledStore.remove(serverID: id) }
         for id in ids { service.remove(id) }
+        service.connectionFactory = originalFactory
     }
 }

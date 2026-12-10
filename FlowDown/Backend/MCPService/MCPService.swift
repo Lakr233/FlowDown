@@ -82,7 +82,7 @@ class MCPService {
             .map { servers, enabledIDs in servers.filter { enabledIDs.contains($0.id) } }
             .removeDuplicates()
             .ensureMainThread()
-            .sink { [weak self] enabled in Task { @MainActor in self?.syncServerConnections(enabled) } }
+            .sink { [weak self] _ in Task { @MainActor in self?.syncServerConnections() } }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: SyncEngine.ModelContextServerChanged)
@@ -231,7 +231,9 @@ class MCPService {
     }
 
     @MainActor
-    private func syncServerConnections(_ eligibleServers: [ModelContextServer]) {
+    private func syncServerConnections() {
+        let enabledIDs = enabledStore.enabledServerIDs()
+        let eligibleServers = servers.value.filter { enabledIDs.contains($0.id) }
         for server in eligibleServers { ensureOrReconnect(server.id) }
         let eligibleIDs = Set(eligibleServers.map(\.id))
         for serverID in Set(connections.keys).union(connectionFlights.keys) where !eligibleIDs.contains(serverID) {
@@ -250,9 +252,9 @@ class MCPService {
         }
         let generation = connectionGeneration[serverID, default: 0]
         updateServerStatus(serverID, status: .connecting)
+        let connection = connectionFactory(server)
 
         let task = Task<(any MCPConnectionControlling)?, Never> { [self] in
-            let connection = connectionFactory(server)
             do {
                 try await connect(connection, to: server)
             } catch {
@@ -288,7 +290,7 @@ class MCPService {
         guard let current = server(with: serverID), isEnabled(for: serverID),
               connectionGeneration[serverID, default: 0] == generation, Self.configFingerprint(current) == fingerprint
         else {
-            connection.disconnect()
+            if connections[serverID] !== connection { connection.disconnect() }
             return false
         }
         if let existing = connections[serverID], existing !== connection { existing.disconnect() }

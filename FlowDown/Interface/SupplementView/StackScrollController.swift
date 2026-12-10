@@ -5,8 +5,23 @@ open class StackScrollController: UIViewController {
     public let contentView = UIView()
     public let stackView = UIStackView()
 
+    /// Inside a standard system `UINavigationController` on iOS (such as
+    /// Settings), let UIKit manage the top/bottom safe-area scroll insets and
+    /// scroll-edge effects natively so rows pass smoothly behind the system bar.
+    /// Pages hosted in `FadeBarNavigationController` (or on Mac Catalyst) keep
+    /// their existing manual layout untouched.
+    private var usesSystemNavigationBar = false
     private var appliedBottomInset: CGFloat = 0
     private var keyboardOverlap: CGFloat = 0
+
+    private var resolvesSystemNavigationBar: Bool {
+        #if targetEnvironment(macCatalyst)
+            return false
+        #else
+            guard let navigationController else { return false }
+            return !(navigationController is FadeBarNavigationController)
+        #endif
+    }
 
     override open func viewDidLoad() {
         super.viewDidLoad()
@@ -14,11 +29,14 @@ open class StackScrollController: UIViewController {
             NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameWillChange(_:)), name: name, object: nil)
         }
 
+        usesSystemNavigationBar = resolvesSystemNavigationBar
+
         view.backgroundColor = .background
         stackView.axis = .vertical
         stackView.distribution = .equalSpacing
+        scrollView.clipsToBounds = true
         scrollView.alwaysBounceVertical = true
-        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.contentInsetAdjustmentBehavior = usesSystemNavigationBar ? .automatic : .never
         scrollView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 32, right: 0)
 
         view.addSubview(scrollView)
@@ -26,12 +44,20 @@ open class StackScrollController: UIViewController {
         contentView.addSubview(stackView)
 
         scrollView.snp.makeConstraints { make in
-            make.top.leading.trailing.equalTo(view.safeAreaLayoutGuide)
+            if usesSystemNavigationBar {
+                make.top.equalToSuperview()
+            } else {
+                make.top.equalTo(view.safeAreaLayoutGuide.snp.top)
+            }
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalToSuperview()
         }
         contentView.snp.makeConstraints { make in
             make.edges.width.equalToSuperview()
             make.height.greaterThanOrEqualTo(view.safeAreaLayoutGuide)
+        }
+        if usesSystemNavigationBar {
+            setContentScrollView(scrollView)
         }
         stackView.snp.makeConstraints { make in
             make.top.leading.trailing.equalToSuperview()
@@ -55,7 +81,13 @@ open class StackScrollController: UIViewController {
     }
 
     private func updateBottomInset() {
-        let bottomInset = max(view.safeAreaInsets.bottom, keyboardOverlap)
+        let bottomInset = if usesSystemNavigationBar {
+            // UIKit's automatic inset adjustment already accounts for the
+            // bottom safe area; only add the extra keyboard height above it.
+            max(0, keyboardOverlap - view.safeAreaInsets.bottom)
+        } else {
+            max(view.safeAreaInsets.bottom, keyboardOverlap)
+        }
         let delta = bottomInset - appliedBottomInset
         guard delta != 0 else { return }
         appliedBottomInset = bottomInset

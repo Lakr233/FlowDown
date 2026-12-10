@@ -18,14 +18,8 @@ extension SettingController.SettingContent {
 
         override func setupContentViews() {
             super.setupContentViews()
-            defer { updateDefaultModelinfoFile() }
 
-            addHeader("Conversation")
-            addRow(ConfigurableObject(
-                icon: "character.bubble", title: "Chat Template",
-                explain: "The template used for new conversations. You can customize the system prompt and other parameters here. Also known as assistant.",
-                ephemeralAnnotation: .page { ChatTemplateListController() },
-            ).createView())
+            defer { updateDefaultModelinfoFile() }
 
             addHeader("Parameters")
             addRows([ModelManager.defaultPromptConfigurableObject, ModelManager.extraPromptConfigurableObject, ModelManager.includeDynamicSystemInfo])

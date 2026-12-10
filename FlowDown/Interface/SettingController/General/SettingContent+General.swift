@@ -18,7 +18,15 @@ extension SettingController.SettingContent {
             addFooter("The above setting only adjusts the text size in conversations. To change the font size globally, please go to the system settings, as this app follows the system’s font size preferences.")
 
             addHeader("Chat")
-            addRow(InlineActivityStepsSetting.configurableObject.createView())
+            addRows([
+                ConfigurableObject(
+                    icon: "character.bubble",
+                    title: "Chat Template",
+                    explain: "The template used for new conversations. You can customize the system prompt and other parameters here. Also known as assistant.",
+                    ephemeralAnnotation: .page { ChatTemplateListController() },
+                ),
+                InlineActivityStepsSetting.configurableObject,
+            ])
 
             addHeader("Editor")
             addRows([
