@@ -19,6 +19,7 @@ CATALYST_DESTINATION := generic/platform=macOS,variant=Mac Catalyst
 MACOS_DESTINATION := platform=macOS
 
 XCODEBUILD_WRAPPER := ./Resources/DevKit/scripts/run_xcodebuild.sh
+REPO_INVARIANTS_SCRIPT := Resources/DevKit/scripts/check_repo_invariants.py
 TRANSLATION_CHECK_SCRIPT := Resources/DevKit/scripts/check_untranslated.py
 TRANSLATION_STALE_SCRIPT := Resources/DevKit/scripts/check_translations.py
 
@@ -55,7 +56,7 @@ endef
 
 .PHONY: all help \
 	build build-ios build-ios-simulator build-catalyst build-extension \
-	test test-unit test-chat-client-kit test-storage test-online-e2e \
+	lint test test-unit test-chat-client-kit test-storage test-online-e2e \
 	install-metal-toolchain package-resolve package-update scan-license \
 	localization-check localization-stale-check \
 	archive archive-ios archive-macos \
@@ -72,6 +73,7 @@ help:
 	@echo "  build-extension       Build the translation provider extension"
 	@echo ""
 	@echo "Test:"
+	@echo "  lint                  Run repository invariant and localization checks"
 	@echo "  test                  Run the default test flow"
 	@echo "  test-unit             Run app tests on the first available iOS simulator (UNIT_TEST_ARGUMENTS narrows the run, UNIT_TEST_DESTINATION picks the device)"
 	@echo "  test-chat-client-kit  Run ChatClientKit package tests on macOS"
@@ -176,6 +178,10 @@ package-update:
 
 scan-license:
 	./Resources/DevKit/scripts/scan.license.sh
+
+lint:
+	python3 $(REPO_INVARIANTS_SCRIPT)
+	$(MAKE) localization-check
 
 localization-check:
 	$(call run-localization-script,$(TRANSLATION_CHECK_SCRIPT))

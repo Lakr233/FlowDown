@@ -35,6 +35,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Run Repo Invariant Lint
+        run: make lint
+
       - name: Select Newest Xcode
         run: |
           chmod +x Resources/DevKit/scripts/select_newest_xcode.sh

@@ -96,6 +96,48 @@ struct ModelToolExecutionTests {
     }
 
     @Test
+    func `built-in registry schemas have object root strict false and injected reason`() throws {
+        let tools = ModelToolsManager.shared.tools
+        let offeredSet = ModelToolSet(tools: tools.map { $0 as any ModelTool })
+
+        for tool in tools {
+            guard case let .function(_, _, rawParameters, rawStrict) = tool.definition else {
+                Issue.record("Expected function definition for \(tool.functionName)")
+                continue
+            }
+            #expect(rawParameters?["type"] == .string("object") && rawStrict == false)
+
+            let offered = try #require(offeredSet.definition(named: tool.functionName))
+            guard case let .function(_, _, offeredParameters, offeredStrict) = offered,
+                  case let .object(properties)? = offeredParameters?["properties"],
+                  case let .array(required)? = offeredParameters?["required"]
+            else {
+                Issue.record("Expected offered object schema for \(tool.functionName)")
+                continue
+            }
+            #expect(offeredParameters?["type"] == .string("object") && offeredStrict == false)
+            #expect(properties[ModelToolReason.key] != nil && required.contains(.string(ModelToolReason.key)))
+        }
+
+        let customReasonTool = StubTool(parameters: [
+            "type": "object",
+            "properties": ["reason": ["type": "string", "description": "Custom reason"]],
+            "required": ["reason"],
+            "additionalProperties": false,
+        ])
+        let customOffered = try #require(ModelToolSet(tools: [customReasonTool]).definition(named: customReasonTool.functionName))
+        guard case let .function(_, _, customParameters, _) = customOffered,
+              case let .object(customProperties)? = customParameters?["properties"],
+              case let .object(reasonSchema)? = customProperties[ModelToolReason.key],
+              case let .array(customRequired)? = customParameters?["required"]
+        else {
+            Issue.record("Expected preserved custom reason schema")
+            return
+        }
+        #expect(reasonSchema["description"] == .string("Custom reason") && customRequired == [.string(ModelToolReason.key)])
+    }
+
+    @Test
     func `authorization checks access level built-in defaults legacy migration and approval gate`() async throws {
         let saved = ModelToolAuthorization.requiresConfirmation
         defer { ModelToolAuthorization.requiresConfirmation = saved }
@@ -182,7 +224,7 @@ struct WebAndLocationToolsTests {
                 if case let .string(key) = $0 { return key }
                 return nil
             }
-            #expect(strict == false && required == expectedRequired[name] && Set(tool.argumentOrder) == Set(properties.keys) && tool.argumentOrder.count == properties.count)
+            #expect(parameters?["type"] == .string("object") && strict == false && required == expectedRequired[name] && Set(tool.argumentOrder) == Set(properties.keys) && tool.argumentOrder.count == properties.count)
             for key in properties.keys { #expect(!key.hasPrefix("clear_") && ToolArgumentLabel.known(key) != nil) }
         }
 
