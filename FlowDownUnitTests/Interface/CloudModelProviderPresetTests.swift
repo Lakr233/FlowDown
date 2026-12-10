@@ -92,18 +92,33 @@ struct CloudModelProviderPresetTests {
         let controller = SettingController.SettingContent.ModelController()
         let addMenuItems = controller.createAddModelMenuItems()
         let cloudMenu = try #require(addMenuItems.first as? UIMenu)
-        let cloudActions = try cloudMenu.children.map { try #require($0 as? UIAction) }
+        #expect(cloudMenu.options.contains(.displayInline))
+        #expect(cloudMenu.children.count == 2)
 
-        #expect(cloudActions.count == 21)
-        #expect(cloudActions.first?.title == String(localized: "Empty Model"))
-        #expect(cloudActions.dropFirst().map(\.title) == CloudModelProviderPreset.all.map(\.name))
+        let emptyModelAction = try #require(cloudMenu.children.first as? UIAction)
+        #expect(emptyModelAction.title == String(localized: "Empty Model"))
+        #expect(emptyModelAction.image == UIImage(systemName: "square.dashed"))
 
-        for action in cloudActions {
-            let lowered = action.title.lowercased()
+        let externalProviderMenu = try #require(cloudMenu.children.last as? UIMenu)
+        #expect(externalProviderMenu.title == String(localized: "External Provider"))
+        #expect(externalProviderMenu.image == UIImage(systemName: "cloud"))
+        #expect(!externalProviderMenu.options.contains(.displayInline))
+
+        let providerActions = try externalProviderMenu.children.map { try #require($0 as? UIAction) }
+        #expect(providerActions.count == 20)
+        #expect(providerActions.map(\.title) == CloudModelProviderPreset.all.map(\.name))
+
+        for action in providerActions {
+            #expect(action.image == nil, "Expected nil image for external provider action \(action.title)")
+        }
+
+        let menuTitles = [emptyModelAction.title, externalProviderMenu.title] + providerActions.map(\.title)
+        for title in menuTitles {
+            let lowered = title.lowercased()
             #expect(!lowered.contains(forbiddenCredentialPhrase))
             #expect(!lowered.contains(forbiddenChinesePhrase))
-            #expect(!action.title.contains("·"))
-            #expect(!action.title.contains("•"))
+            #expect(!title.contains("·"))
+            #expect(!title.contains("•"))
         }
     }
 
