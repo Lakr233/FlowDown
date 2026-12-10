@@ -8,353 +8,210 @@ import Testing
 
 @Suite(.serialized)
 struct MCPOAuthTests {
-    private func makeManager(_ server: MCPOAuthTestServer, store: MCPOAuthMemoryStore = .init()) -> (MCPOAuthManager, MCPOAuthStubPresenter) {
-        let presenter = MCPOAuthStubPresenter(server: server)
-        let manager = MCPOAuthManager(
-            store: store,
-            presenter: presenter,
-            configureSession: { MCPOAuthStubProtocol.configure($0) },
-        )
-        return (manager, presenter)
+    private struct OAuthEnv {
+        let backend: MCPOAuthTestServer
+        let store: MCPOAuthMemoryStore
+        let presenter: MCPOAuthStubPresenter
+        let manager: MCPOAuthManager
+        let server: ModelContextServer
+
+        func connection() -> MCPConnection { MCPConnection(config: server) { try $0.createTransport(oauth: manager) } }
+
+        func connectOnce() async throws {
+            let connected = connection()
+            try await connected.connect()
+            connected.disconnect()
+        }
+
+        func withServiceServer(name: String? = nil, _ body: (MCPService, ModelContextServer) async throws -> Void) async throws {
+            try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+            let service = MCPService.shared
+            let original = service.oauth
+            service.oauth = manager
+            let created = service.create {
+                if let name { $0.update(\.name, to: name) }
+                $0.update(\.endpoint, to: backend.endpoint.absoluteString)
+                $0.update(\.isEnabled, to: false)
+            }
+            defer {
+                service.remove(created.id)
+                service.oauth = original
+            }
+            try await body(service, created)
+        }
+
+        @discardableResult
+        func seed(serverID: ModelContextServer.ID? = nil, accessToken: String, expiresAt: Date?, scopes: [String] = []) -> MCPOAuthTokenRecord {
+            let id = serverID ?? server.id
+            backend.registerClient("existing-client")
+            let issued = backend.issueTokens()
+            store.setClient(.init(clientID: "existing-client", clientSecret: nil, tokenEndpointAuthMethod: "none", source: .dynamic, issuer: backend.issuer.absoluteString, endpoint: backend.endpoint.absoluteString), for: id)
+            let record = MCPOAuthTokenRecord(
+                endpoint: backend.endpoint.absoluteString, resource: backend.endpoint.absoluteString, issuer: backend.issuer.absoluteString,
+                accessToken: accessToken, refreshToken: issued.refresh, expiresAt: expiresAt, scopes: scopes, clientID: "existing-client", tokenEndpoint: "https://\(backend.authHost)/token",
+            )
+            store.setTokens(record, for: id)
+            return record
+        }
     }
 
-    private func makeServer(_ endpoint: URL, header: String = "") -> ModelContextServer {
-        let server = ModelContextServer(name: "OAuth MCP", endpoint: endpoint.absoluteString)
+    private func makeEnv(options: MCPOAuthTestServer.Options = .init(), failsTokenWrites: Bool = false, header: String = "", overrideURL: URL? = nil) -> OAuthEnv {
+        let backend = MCPOAuthTestServer(options: options)
+        let store = MCPOAuthMemoryStore(failsTokenWrites: failsTokenWrites)
+        let presenter = MCPOAuthStubPresenter(server: backend, overrideURL: overrideURL)
+        let manager = MCPOAuthManager(store: store, presenter: presenter, configureSession: { MCPOAuthStubProtocol.configure($0) })
+        let server = ModelContextServer(name: "OAuth MCP", endpoint: backend.endpoint.absoluteString)
         server.update(\.header, to: header)
-        return server
+        return OAuthEnv(backend: backend, store: store, presenter: presenter, manager: manager, server: server)
     }
 
-    private func connection(_ server: ModelContextServer, _ manager: MCPOAuthManager) -> MCPConnection {
-        MCPConnection(config: server) { try $0.createTransport(oauth: manager) }
-    }
-
-    // MARK: - 401 Regression
-
-    /// An unattended connect to a server that answers 401 fails promptly with
-    /// sign-in required: no hang, no crash, no browser, no registration.
     @Test(.timeLimit(.minutes(1)))
-    func unauthenticatedConnect_failsPromptlyWithoutUIOrRegistration() async throws {
-        let backend = MCPOAuthTestServer()
-        let (manager, presenter) = makeManager(backend)
-        let server = makeServer(backend.endpoint)
-        let connection = connection(server, manager)
-
+    func unauthenticatedConnect_andTestConnection401_failPromptlyWithSignInRequired() async throws {
+        let env = makeEnv()
+        let connection = env.connection()
         let clock = ContinuousClock()
         let started = clock.now
-        await #expect(throws: (any Error).self) {
-            try await connection.connect()
-        }
-        #expect(clock.now - started < .seconds(10))
-        #expect(!connection.isConnected)
-        #expect(manager.state(for: server.id) == .signInRequired)
-        #expect(presenter.presentCount == 0)
-        #expect(backend.count("/register") == 0)
-        #expect(backend.count("/token") == 0)
-    }
+        await #expect(throws: (any Error).self) { try await connection.connect() }
+        #expect(clock.now - started < .seconds(10) && !connection.isConnected && env.manager.state(for: env.server.id) == .signInRequired)
+        #expect(env.presenter.presentCount == 0 && env.backend.count("/register") == 0 && env.backend.count("/token") == 0)
 
-    /// The same 401 through `MCPService.testConnection` completes exactly
-    /// once, with the sign-in error, which is what the editor's checked
-    /// continuation relies on.
-    @Test(.timeLimit(.minutes(1)))
-    func testConnection401_completesOnceWithSignInRequired() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let backend = MCPOAuthTestServer()
-        let (manager, presenter) = makeManager(backend)
-        let service = MCPService.shared
-        let originalOAuth = service.oauth
-        service.oauth = manager
-        let server = service.create { server in
-            server.update(\.name, to: "OAuth Test MCP")
-            server.update(\.endpoint, to: backend.endpoint.absoluteString)
-            server.update(\.isEnabled, to: false)
-        }
-        defer {
-            service.remove(server.id)
-            service.oauth = originalOAuth
-        }
-
-        let completions = OSAllocatedUnfairLock(initialState: 0)
-        let result: Result<String, Swift.Error> = await withCheckedContinuation { continuation in
-            service.testConnection(serverID: server.id) { result in
-                completions.withLock { $0 += 1 }
-                continuation.resume(returning: result)
-            }
-        }
-        try await Task.sleep(for: .milliseconds(500))
-        #expect(completions.withLock { $0 } == 1)
-        guard case let .failure(error) = result else {
-            Issue.record("expected failure")
-            return
-        }
-        #expect(error as? FlowDown.MCPError == .signInRequired(server.displayName))
-        #expect(presenter.presentCount == 0)
-        #expect(backend.count("/register") == 0)
-        let committed = await MainActor.run { service.connections[server.id] != nil }
-        #expect(!committed)
-    }
-
-    // MARK: - Sign-In
-
-    @Test(.timeLimit(.minutes(1)))
-    func signIn_registersAuthorizesWithPKCEAndConnects() async throws {
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore()
-        let (manager, presenter) = makeManager(backend, store: store)
-        let server = makeServer(backend.endpoint)
-
-        // The unattended attempt learns that sign-in is needed.
-        await #expect(throws: (any Error).self) {
-            try await connection(server, manager).connect()
-        }
-        #expect(manager.state(for: server.id) == .signInRequired)
-
-        try await manager.signIn(server: server)
-        #expect(presenter.presentCount == 1)
-        #expect(backend.count("/register") == 1)
-        #expect(manager.state(for: server.id) == .signedIn)
-
-        let authorize = try #require(backend.state.withLock { $0.authorizeQueries.first })
-        #expect(authorize["resource"] == backend.endpoint.absoluteString)
-        #expect(authorize["redirect_uri"] == "flowdown://mcp-oauth/callback")
-        #expect(authorize["code_challenge_method"] == "S256")
-        #expect(authorize["scope"] == "mcp:tools")
-        let tokenRequest = try #require(backend.state.withLock { $0.tokenRequests.first })
-        #expect(tokenRequest["grant_type"] == "authorization_code")
-        #expect(tokenRequest["resource"] == backend.endpoint.absoluteString)
-        #expect(tokenRequest["code_verifier"] != nil)
-
-        let tokens = try #require(store.tokens(for: server.id))
-        #expect(tokens.endpoint == backend.endpoint.absoluteString)
-        #expect(tokens.refreshToken != nil)
-        #expect(store.client(for: server.id)?.source == .dynamic)
-
-        let connected = connection(server, manager)
-        try await connected.connect()
-        defer { connected.disconnect() }
-        let tools = try await connected.listToolInfos(serverID: server.id, serverName: "oauth")
-        #expect(tools.map(\.name) == ["whoami"])
-        #expect(backend.state.withLock { $0.authorizationHeaders.last } == "Bearer \(tokens.accessToken)")
-        // A second sign-in reuses the stored registration.
-        try await manager.signIn(server: server)
-        #expect(backend.count("/register") == 1)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func signIn_reportsKeychainFailureInsteadOfSigningIn() async throws {
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore(failsTokenWrites: true)
-        let (manager, _) = makeManager(backend, store: store)
-        let server = makeServer(backend.endpoint)
-
-        await #expect(throws: MCPOAuthError.keychainUnavailable) {
-            try await manager.signIn(server: server)
-        }
-        #expect(manager.state(for: server.id) != .signedIn)
-        #expect(store.tokens(for: server.id) == nil)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func expiredToken_isRefreshedBeforeConnecting() async throws {
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore()
-        let (manager, presenter) = makeManager(backend, store: store)
-        let server = makeServer(backend.endpoint)
-        backend.registerClient("existing-client")
-        let issued = backend.issueTokens()
-        store.setClient(
-            .init(clientID: "existing-client", clientSecret: nil, tokenEndpointAuthMethod: "none",
-                  source: .dynamic, issuer: backend.issuer.absoluteString, endpoint: backend.endpoint.absoluteString),
-            for: server.id,
-        )
-        store.setTokens(
-            .init(endpoint: backend.endpoint.absoluteString, resource: backend.endpoint.absoluteString,
-                  issuer: backend.issuer.absoluteString, accessToken: "expired-token", refreshToken: issued.refresh,
-                  expiresAt: .now.addingTimeInterval(-60), scopes: ["mcp:tools"], clientID: "existing-client",
-                  tokenEndpoint: "https://\(backend.authHost)/token"),
-            for: server.id,
-        )
-
-        let connected = connection(server, manager)
-        try await connected.connect()
-        connected.disconnect()
-
-        #expect(presenter.presentCount == 0)
-        let refresh = try #require(backend.state.withLock { $0.tokenRequests.first })
-        #expect(refresh["grant_type"] == "refresh_token")
-        #expect(refresh["resource"] == backend.endpoint.absoluteString)
-        #expect(store.tokens(for: server.id)?.accessToken != "expired-token")
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func revokedAccessToken_401IsAnsweredByRefresh() async throws {
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore()
-        let (manager, _) = makeManager(backend, store: store)
-        let server = makeServer(backend.endpoint)
-        backend.registerClient("existing-client")
-        let issued = backend.issueTokens()
-        store.setClient(
-            .init(clientID: "existing-client", clientSecret: nil, tokenEndpointAuthMethod: "none",
-                  source: .dynamic, issuer: backend.issuer.absoluteString, endpoint: backend.endpoint.absoluteString),
-            for: server.id,
-        )
-        // Not expired locally, but unknown to the server.
-        store.setTokens(
-            .init(endpoint: backend.endpoint.absoluteString, resource: backend.endpoint.absoluteString,
-                  issuer: backend.issuer.absoluteString, accessToken: "revoked-token", refreshToken: issued.refresh,
-                  expiresAt: .now.addingTimeInterval(3600), scopes: [], clientID: "existing-client",
-                  tokenEndpoint: "https://\(backend.authHost)/token"),
-            for: server.id,
-        )
-
-        let connected = connection(server, manager)
-        try await connected.connect()
-        connected.disconnect()
-        #expect(backend.count("/token") == 1)
-        #expect(manager.state(for: server.id) != .signInRequired)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func concurrentRefreshes_shareOneTokenRequest() async throws {
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore()
-        let (manager, _) = makeManager(backend, store: store)
-        let serverID = UUID().uuidString
-        backend.registerClient("existing-client")
-        let issued = backend.issueTokens()
-        store.setClient(
-            .init(clientID: "existing-client", clientSecret: nil, tokenEndpointAuthMethod: "none",
-                  source: .dynamic, issuer: backend.issuer.absoluteString, endpoint: backend.endpoint.absoluteString),
-            for: serverID,
-        )
-        let stale = MCPOAuthTokenRecord(
-            endpoint: backend.endpoint.absoluteString, resource: backend.endpoint.absoluteString,
-            issuer: backend.issuer.absoluteString, accessToken: "stale", refreshToken: issued.refresh,
-            expiresAt: .distantPast, scopes: [], clientID: "existing-client",
-            tokenEndpoint: "https://\(backend.authHost)/token",
-        )
-        store.setTokens(stale, for: serverID)
-
-        let endpoint = backend.endpoint
-        let results = try await withThrowingTaskGroup(of: String.self) { group in
-            for _ in 0 ..< 5 {
-                group.addTask {
-                    try await manager.refreshTokens(serverID: serverID, endpoint: endpoint, replacing: stale).accessToken
+        let svcEnv = makeEnv()
+        try await svcEnv.withServiceServer(name: "OAuth Test MCP") { service, server in
+            let completions = OSAllocatedUnfairLock(initialState: 0)
+            let result: Result<String, Swift.Error> = await withCheckedContinuation { cont in
+                service.testConnection(serverID: server.id) { result in
+                    completions.withLock { $0 += 1 }
+                    cont.resume(returning: result)
                 }
             }
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(completions.withLock { $0 } == 1)
+            guard case let .failure(error) = result else {
+                Issue.record("expected failure")
+                return
+            }
+            #expect(error as? FlowDown.MCPError == .signInRequired(server.displayName))
+            #expect(svcEnv.presenter.presentCount == 0 && svcEnv.backend.count("/register") == 0)
+            #expect(await !MCPTest.isCommitted(server.id, in: service))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func signIn_registersAuthorizesWithPKCEConnectsAndHandlesFailureModes() async throws {
+        let env = makeEnv()
+        await #expect(throws: (any Error).self) { try await env.connection().connect() }
+        #expect(env.manager.state(for: env.server.id) == .signInRequired)
+
+        try await env.manager.signIn(server: env.server)
+        #expect(env.presenter.presentCount == 1 && env.backend.count("/register") == 1 && env.manager.state(for: env.server.id) == .signedIn)
+
+        let authorize = try #require(env.backend.state.withLock { $0.authorizeQueries.first })
+        #expect(authorize["resource"] == env.backend.endpoint.absoluteString && authorize["redirect_uri"] == "flowdown://mcp-oauth/callback" && authorize["code_challenge_method"] == "S256" && authorize["scope"] == "mcp:tools")
+        let tokenReq = try #require(env.backend.state.withLock { $0.tokenRequests.first })
+        #expect(tokenReq["grant_type"] == "authorization_code" && tokenReq["resource"] == env.backend.endpoint.absoluteString && tokenReq["code_verifier"] != nil)
+
+        let tokens = try #require(env.store.tokens(for: env.server.id))
+        #expect(tokens.endpoint == env.backend.endpoint.absoluteString && tokens.refreshToken != nil && env.store.client(for: env.server.id)?.source == .dynamic)
+
+        let connected = env.connection()
+        try await connected.connect()
+        defer { connected.disconnect() }
+        #expect(try await connected.listToolInfos(serverID: env.server.id, serverName: "oauth").map(\.name) == ["whoami"])
+        #expect(env.backend.state.withLock { $0.authorizationHeaders.last } == "Bearer \(tokens.accessToken)")
+        try await env.manager.signIn(server: env.server)
+        #expect(env.backend.count("/register") == 1)
+
+        let keychainFail = makeEnv(failsTokenWrites: true)
+        await #expect(throws: MCPOAuthError.keychainUnavailable) { try await keychainFail.manager.signIn(server: keychainFail.server) }
+        #expect(keychainFail.manager.state(for: keychainFail.server.id) != .signedIn && keychainFail.store.tokens(for: keychainFail.server.id) == nil)
+
+        let noPKCE = makeEnv(options: .init(pkce: false))
+        await #expect(throws: MCPOAuthError.pkceUnsupported) { try await noPKCE.manager.signIn(server: noPKCE.server) }
+        #expect(noPKCE.presenter.presentCount == 0 && noPKCE.backend.count("/register") == 0)
+
+        let plain401 = makeEnv(options: .init(advertiseOAuth: false))
+        await #expect(throws: (any Error).self) { try await plain401.connection().connect() }
+        guard case .unsupported = plain401.manager.state(for: plain401.server.id) else {
+            Issue.record("expected unsupported, got \(plain401.manager.state(for: plain401.server.id))")
+            return
+        }
+
+        let forged = makeEnv(overrideURL: URL(string: "flowdown://mcp-oauth/callback?code=forged&state=wrong")!)
+        await #expect(throws: (any Error).self) { try await forged.manager.signIn(server: forged.server) }
+        #expect(forged.backend.count("/token") == 0 && forged.store.tokens(for: forged.server.id) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func expiredRevokedAndConcurrentTokens_refreshCleanly() async throws {
+        let expired = makeEnv()
+        expired.seed(accessToken: "expired-token", expiresAt: .now.addingTimeInterval(-60), scopes: ["mcp:tools"])
+        try await expired.connectOnce()
+        let refresh = try #require(expired.backend.state.withLock { $0.tokenRequests.first })
+        #expect(expired.presenter.presentCount == 0 && refresh["grant_type"] == "refresh_token" && refresh["resource"] == expired.backend.endpoint.absoluteString && expired.store.tokens(for: expired.server.id)?.accessToken != "expired-token")
+
+        let revoked = makeEnv()
+        revoked.seed(accessToken: "revoked-token", expiresAt: .now.addingTimeInterval(3600))
+        try await revoked.connectOnce()
+        #expect(revoked.backend.count("/token") == 1 && revoked.manager.state(for: revoked.server.id) != .signInRequired)
+
+        let concurrent = makeEnv()
+        let serverID = UUID().uuidString
+        let stale = concurrent.seed(serverID: serverID, accessToken: "stale", expiresAt: .distantPast)
+        let endpoint = concurrent.backend.endpoint
+        let manager = concurrent.manager
+        let results = try await withThrowingTaskGroup(of: String.self) { group in
+            for _ in 0 ..< 5 { group.addTask { try await manager.refreshTokens(serverID: serverID, endpoint: endpoint, replacing: stale).accessToken } }
             var tokens: Set<String> = []
             for try await token in group { tokens.insert(token) }
             return tokens
         }
-        #expect(results.count == 1)
-        #expect(backend.count("/token") == 1)
-    }
-
-    // MARK: - Manual Client
-
-    @Test(.timeLimit(.minutes(1)))
-    func noRegistration_requiresManualClientID() async throws {
-        let backend = MCPOAuthTestServer(options: .init(registration: false))
-        let (manager, presenter) = makeManager(backend)
-        let server = makeServer(backend.endpoint)
-
-        await #expect(throws: (any Error).self) {
-            try await connection(server, manager).connect()
-        }
-        #expect(manager.state(for: server.id) == .clientIDRequired)
-
-        await #expect(throws: MCPOAuthError.clientIDRequired) {
-            try await manager.signIn(server: server)
-        }
-        #expect(presenter.presentCount == 0)
-
-        backend.registerClient("typed-client")
-        manager.setManualClient(server: server, clientID: " typed-client ", clientSecret: "s3cret")
-        #expect(manager.state(for: server.id) == .signInRequired)
-        try await manager.signIn(server: server)
-
-        #expect(backend.count("/register") == 0)
-        #expect(backend.state.withLock { $0.authorizeQueries.first?["client_id"] } == "typed-client")
-        let basic = try #require(backend.state.withLock { $0.tokenBasicAuth.first })
-        #expect(basic == "Basic " + Data("typed-client:s3cret".utf8).base64EncodedString())
-        #expect(manager.state(for: server.id) == .signedIn)
+        #expect(results.count == 1 && concurrent.backend.count("/token") == 1)
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func serverWithoutPKCE_isRefused() async throws {
-        let backend = MCPOAuthTestServer(options: .init(pkce: false))
-        let (manager, presenter) = makeManager(backend)
-        let server = makeServer(backend.endpoint)
-        await #expect(throws: MCPOAuthError.pkceUnsupported) {
-            try await manager.signIn(server: server)
-        }
-        #expect(presenter.presentCount == 0)
-        #expect(backend.count("/register") == 0)
-    }
+    func manualClientHeaderPrecedenceEndpointBindingAndExportCleanup() async throws {
+        let env = makeEnv(options: .init(registration: false))
+        await #expect(throws: (any Error).self) { try await env.connection().connect() }
+        #expect(env.manager.state(for: env.server.id) == .clientIDRequired)
+        await #expect(throws: MCPOAuthError.clientIDRequired) { try await env.manager.signIn(server: env.server) }
+        #expect(env.presenter.presentCount == 0)
 
-    @Test(.timeLimit(.minutes(1)))
-    func plain401WithoutMetadata_isReportedUnsupported() async throws {
-        let backend = MCPOAuthTestServer(options: .init(advertiseOAuth: false))
-        let (manager, _) = makeManager(backend)
-        let server = makeServer(backend.endpoint)
-        await #expect(throws: (any Error).self) {
-            try await connection(server, manager).connect()
-        }
-        guard case .unsupported = manager.state(for: server.id) else {
-            Issue.record("expected unsupported, got \(manager.state(for: server.id))")
-            return
-        }
-    }
+        env.backend.registerClient("typed-client")
+        env.manager.setManualClient(server: env.server, clientID: " typed-client ", clientSecret: "s3cret")
+        #expect(env.manager.state(for: env.server.id) == .signInRequired)
+        try await env.manager.signIn(server: env.server)
+        #expect(env.backend.count("/register") == 0 && env.backend.state.withLock { $0.authorizeQueries.first?["client_id"] } == "typed-client" && env.manager.state(for: env.server.id) == .signedIn)
+        #expect(try #require(env.backend.state.withLock { $0.tokenBasicAuth.first }) == "Basic " + Data("typed-client:s3cret".utf8).base64EncodedString())
 
-    // MARK: - Header Precedence
+        let manual = makeEnv(header: #"{"authorization": "Bearer manual-secret"}"#)
+        #expect(manual.manager.makeAuthorizer(for: manual.server) == nil)
+        try await manual.connectOnce()
+        #expect(manual.backend.state.withLock { $0.authorizationHeaders.first } == "Bearer manual-secret" && manual.backend.count("/.well-known/oauth-protected-resource/mcp") == 0 && manual.backend.count("/.well-known/oauth-authorization-server") == 0)
+        await #expect(throws: MCPOAuthError.manualAuthorizationHeader) { try await manual.manager.signIn(server: manual.server) }
 
-    @Test(.timeLimit(.minutes(1)))
-    func manualAuthorizationHeader_skipsOAuth() async throws {
-        let backend = MCPOAuthTestServer()
-        let (manager, _) = makeManager(backend)
-        let server = makeServer(backend.endpoint, header: #"{"authorization": "Bearer manual-secret"}"#)
+        let bound = makeEnv()
+        bound.store.setTokens(.init(endpoint: "https://other.example.com/mcp", resource: "https://other.example.com/mcp", issuer: nil, accessToken: "other", refreshToken: nil, expiresAt: nil, scopes: [], clientID: nil, tokenEndpoint: nil), for: bound.server.id)
+        #expect(try #require(bound.manager.makeAuthorizer(for: bound.server)).authorizationHeader(for: bound.backend.endpoint) == nil && !bound.manager.hasTokens(for: bound.server))
 
-        #expect(manager.makeAuthorizer(for: server) == nil)
-        let connected = connection(server, manager)
-        try await connected.connect()
-        connected.disconnect()
+        let exportEnv = makeEnv()
+        try await exportEnv.withServiceServer { service, server in
+            try await exportEnv.manager.signIn(server: try #require(service.server(with: server.id)))
+            let tokens = try #require(exportEnv.store.tokens(for: server.id))
+            let client = try #require(exportEnv.store.client(for: server.id))
+            let text = String(decoding: try service.exportServerData(try #require(service.server(with: server.id))), as: UTF8.self)
+            #expect(!text.contains(tokens.accessToken) && !text.contains(client.clientID) && !text.contains("refresh-"))
 
-        #expect(backend.state.withLock { $0.authorizationHeaders.first } == "Bearer manual-secret")
-        #expect(backend.count("/.well-known/oauth-protected-resource/mcp") == 0)
-        #expect(backend.count("/.well-known/oauth-authorization-server") == 0)
-        await #expect(throws: MCPOAuthError.manualAuthorizationHeader) {
-            try await manager.signIn(server: server)
+            service.edit(identifier: server.id) { $0.update(\.endpoint, to: exportEnv.backend.endpoint.absoluteString + "/v2") }
+            #expect(exportEnv.store.tokens(for: server.id) == nil)
+
+            exportEnv.store.setTokens(tokens, for: server.id)
+            service.remove(server.id)
+            #expect(exportEnv.store.tokens(for: server.id) == nil && exportEnv.store.client(for: server.id) == nil)
         }
     }
 
-    // MARK: - Storage
-
-    @Test
-    func tokensBoundToEndpoint_areNotSentElsewhere() throws {
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore()
-        let (manager, _) = makeManager(backend, store: store)
-        let server = makeServer(backend.endpoint)
-        store.setTokens(
-            .init(endpoint: "https://other.example.com/mcp", resource: "https://other.example.com/mcp",
-                  issuer: nil, accessToken: "other", refreshToken: nil, expiresAt: nil, scopes: [], clientID: nil,
-                  tokenEndpoint: nil),
-            for: server.id,
-        )
-        let authorizer = try #require(manager.makeAuthorizer(for: server))
-        #expect(authorizer.authorizationHeader(for: backend.endpoint) == nil)
-        #expect(!manager.hasTokens(for: server))
-    }
-
-    /// An unsigned test host (`make test-unit` builds with code signing off)
-    /// has no keychain access group, so every write fails with
-    /// errSecMissingEntitlement. Only then is the Keychain test skipped.
     static var keychainIsWritable: Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "wiki.qaq.flow.mcp-oauth.tests.probe.\(UUID().uuidString)",
-            kSecAttrAccount as String: "probe",
-        ]
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "wiki.qaq.flow.mcp-oauth.tests.probe.\(UUID().uuidString)", kSecAttrAccount as String: "probe"]
         var item = query
         item[kSecValueData as String] = Data([0])
         let status = SecItemAdd(item as CFDictionary, nil)
@@ -365,102 +222,27 @@ struct MCPOAuthTests {
     @Test(.enabled(if: keychainIsWritable, "The unsigned test host has no keychain entitlement."))
     func keychainStore_isDeviceOnlyAndPerServer() throws {
         let store = MCPOAuthKeychainStore(service: "wiki.qaq.flow.mcp-oauth.tests.\(UUID().uuidString)")
-        let first = UUID().uuidString
-        let second = UUID().uuidString
+        let (first, second) = (UUID().uuidString, UUID().uuidString)
         defer {
             store.removeAll(for: first)
             store.removeAll(for: second)
         }
-        let record = MCPOAuthTokenRecord(
-            endpoint: "https://a.example.com/mcp", resource: "https://a.example.com/mcp", issuer: nil,
-            accessToken: "secret-a", refreshToken: "refresh-a", expiresAt: nil, scopes: [], clientID: "c",
-            tokenEndpoint: nil,
-        )
+        let record = MCPOAuthTokenRecord(endpoint: "https://a.example.com/mcp", resource: "https://a.example.com/mcp", issuer: nil, accessToken: "secret-a", refreshToken: "refresh-a", expiresAt: nil, scopes: [], clientID: "c", tokenEndpoint: nil)
         store.setTokens(record, for: first)
-        store.setClient(
-            .init(clientID: "c", clientSecret: nil, tokenEndpointAuthMethod: "none", source: .manual,
-                  issuer: nil, endpoint: "https://a.example.com/mcp"),
-            for: first,
-        )
+        store.setClient(.init(clientID: "c", clientSecret: nil, tokenEndpointAuthMethod: "none", source: .manual, issuer: nil, endpoint: "https://a.example.com/mcp"), for: first)
+        #expect(store.tokens(for: first) == record && store.tokens(for: second) == nil && store.storedServerIDs() == [first])
 
-        #expect(store.tokens(for: first) == record)
-        #expect(store.tokens(for: second) == nil)
-        #expect(store.storedServerIDs() == [first])
+        let attrs = try #require(store.attributes(forTokensOf: first))
+        #expect(attrs[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        let sync = attrs[kSecAttrSynchronizable as String]
+        #expect(sync == nil || (sync as? Bool) == false || (sync as? NSNumber)?.boolValue == false)
 
-        let attributes = try #require(store.attributes(forTokensOf: first))
-        #expect(attributes[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
-        let synchronizable = attributes[kSecAttrSynchronizable as String]
-        #expect(synchronizable == nil || (synchronizable as? Bool) == false || (synchronizable as? NSNumber)?.boolValue == false)
-
-        // Updating keeps one item.
         var updated = record
         updated.accessToken = "secret-b"
         store.setTokens(updated, for: first)
         #expect(store.tokens(for: first)?.accessToken == "secret-b")
 
         store.removeAll(for: first)
-        #expect(store.tokens(for: first) == nil)
-        #expect(store.client(for: first) == nil)
-        #expect(store.storedServerIDs().isEmpty)
-    }
-
-    /// Signing in writes nothing into the server record, so neither the
-    /// database, iCloud sync nor a .fdmcp export can carry it; removing the
-    /// server deletes the Keychain items.
-    @Test(.timeLimit(.minutes(1)))
-    func signedInServer_exportCarriesNoSecretsAndRemoveDeletesThem() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let backend = MCPOAuthTestServer()
-        let store = MCPOAuthMemoryStore()
-        let (manager, _) = makeManager(backend, store: store)
-        let service = MCPService.shared
-        let originalOAuth = service.oauth
-        service.oauth = manager
-        defer { service.oauth = originalOAuth }
-
-        let server = service.create { server in
-            server.update(\.endpoint, to: backend.endpoint.absoluteString)
-            server.update(\.isEnabled, to: false)
-        }
-        try await manager.signIn(server: try #require(service.server(with: server.id)))
-        let tokens = try #require(store.tokens(for: server.id))
-        let client = try #require(store.client(for: server.id))
-
-        let after = try service.exportServerData(try #require(service.server(with: server.id)))
-        let text = String(decoding: after, as: UTF8.self)
-        #expect(!text.contains(tokens.accessToken))
-        #expect(!text.contains(client.clientID))
-        #expect(!text.contains("refresh-"))
-
-        // Changing the endpoint drops tokens issued for the old one.
-        service.edit(identifier: server.id) { $0.update(\.endpoint, to: backend.endpoint.absoluteString + "/v2") }
-        #expect(store.tokens(for: server.id) == nil)
-
-        store.setTokens(tokens, for: server.id)
-        service.remove(server.id)
-        #expect(store.tokens(for: server.id) == nil)
-        #expect(store.client(for: server.id) == nil)
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func callbackWithWrongState_isRejected() async throws {
-        let backend = MCPOAuthTestServer()
-        final class ForgingPresenter: MCPOAuthPresenting, @unchecked Sendable {
-            func present(authorizationURL _: URL, callbackScheme _: String) async throws -> URL {
-                URL(string: "flowdown://mcp-oauth/callback?code=forged&state=wrong")!
-            }
-        }
-        let store = MCPOAuthMemoryStore()
-        let manager = MCPOAuthManager(
-            store: store,
-            presenter: ForgingPresenter(),
-            configureSession: { MCPOAuthStubProtocol.configure($0) },
-        )
-        let server = makeServer(backend.endpoint)
-        await #expect(throws: (any Error).self) {
-            try await manager.signIn(server: server)
-        }
-        #expect(backend.count("/token") == 0)
-        #expect(store.tokens(for: server.id) == nil)
+        #expect(store.tokens(for: first) == nil && store.client(for: first) == nil && store.storedServerIDs().isEmpty)
     }
 }

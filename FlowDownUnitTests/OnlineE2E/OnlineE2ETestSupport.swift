@@ -1,7 +1,8 @@
 @testable import ChatClientKit
 @testable import FlowDown
 import Foundation
-import Storage
+@testable import Storage
+import Testing
 
 enum OnlineE2ETestSupport {
     static let enableFlag = "FLOWDOWN_ENABLE_E2E"
@@ -9,149 +10,165 @@ enum OnlineE2ETestSupport {
     static let modelIDEnvName = "FLOWDOWN_ONLINE_E2E_MODEL_ID"
 
     private static let runtimeDirectory = URL(fileURLWithPath: "/tmp/flowdown-online-e2e", isDirectory: true)
-    private static let runtimeEndpointFilename = "flowdown-online-e2e.endpoint"
     private static let localToken = "flowdown-local-e2e-token"
     private static let localModelIdentifier = "flowdown-local-e2e"
+    private static let transientErrorCodes: Set<Int> = [
+        NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost,
+        NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorResourceUnavailable, NSURLErrorSecureConnectionFailed,
+    ]
 
-    /// Convenience flag covering the default (chat completions) API path.
-    static var isEnabled: Bool {
-        isEnabled(for: .chatCompletions)
+    static var isEnabled: Bool { isEnabled(for: .chatCompletions) }
+    static var isExecutionEnabled: Bool { isExecutionEnabled(in: ProcessInfo.processInfo.environment) }
+    static var responseFormats: [CloudModel.ResponseFormat] { responseFormats(in: ProcessInfo.processInfo.environment) }
+
+    static func isEnabled(for format: CloudModel.ResponseFormat) -> Bool {
+        isEnabled(for: format, in: ProcessInfo.processInfo.environment)
     }
 
-    static func isEnabled(for responseFormat: CloudModel.ResponseFormat) -> Bool {
-        isEnabled(for: responseFormat, in: ProcessInfo.processInfo.environment)
+    static func isEnabled(for format: CloudModel.ResponseFormat, in env: [String: String]) -> Bool {
+        isExecutionEnabled(in: env) && runtimeEndpoint(for: format, in: env) != nil
     }
 
-    static func isEnabled(
-        for responseFormat: CloudModel.ResponseFormat,
-        in environment: [String: String],
-    ) -> Bool {
-        guard isExecutionEnabled(in: environment) else { return false }
-        return runtimeEndpoint(for: responseFormat, in: environment) != nil
+    static func isExecutionEnabled(in env: [String: String]) -> Bool {
+        if let flag = env[enableFlag] { return flag == "1" }
+        return FileManager.default.fileExists(atPath: runtimeDirectory.appendingPathComponent("flowdown_e2e_enabled").path)
     }
 
-    static var isExecutionEnabled: Bool {
-        isExecutionEnabled(in: ProcessInfo.processInfo.environment)
-    }
-
-    static func isExecutionEnabled(in environment: [String: String]) -> Bool {
-        if let explicitFlag = environment[enableFlag] {
-            return explicitFlag == "1"
-        }
-        if FileManager.default.fileExists(atPath: runtimeDirectory.appendingPathComponent("flowdown_e2e_enabled").path) {
-            return true
-        }
-        return false
-    }
-
-    static var responseFormats: [CloudModel.ResponseFormat] {
-        responseFormats(in: ProcessInfo.processInfo.environment)
-    }
-
-    static func responseFormats(in environment: [String: String]) -> [CloudModel.ResponseFormat] {
-        guard isEnabled(for: .chatCompletions, in: environment) else { return [] }
-        return [.chatCompletions]
+    static func responseFormats(in env: [String: String]) -> [CloudModel.ResponseFormat] {
+        isEnabled(for: .chatCompletions, in: env) ? [.chatCompletions] : []
     }
 
     static func runtimeCloudModel(responseFormat: CloudModel.ResponseFormat = .chatCompletions) throws -> CloudModel {
-        CloudModel(
-            deviceId: Storage.deviceId,
-            model_identifier: runtimeModelIdentifier(in: ProcessInfo.processInfo.environment),
-            model_list_endpoint: responseFormat.defaultModelListEndpoint,
-            creation: .now,
-            endpoint: try resolveEndpoint(for: responseFormat, in: ProcessInfo.processInfo.environment),
-            token: localToken,
-            headers: [:],
-            bodyFields: "",
-            context: .long_100k,
-            capabilities: [.tool],
-            comment: "Local captured fixture server for online E2E tests",
-            name: "Local E2E Fixture",
-            response_format: responseFormat,
+        let env = ProcessInfo.processInfo.environment
+        return CloudModel(
+            deviceId: Storage.deviceId, model_identifier: trimmedNonEmpty(env[modelIDEnvName]) ?? localModelIdentifier,
+            model_list_endpoint: responseFormat.defaultModelListEndpoint, creation: .now,
+            endpoint: try resolveEndpoint(for: responseFormat, in: env), token: localToken, headers: [:], bodyFields: "",
+            context: .long_100k, capabilities: [.tool], comment: "Local captured fixture server for online E2E tests",
+            name: "Local E2E Fixture", response_format: responseFormat,
         )
     }
 
     static func makeCompletionsClient() throws -> RemoteCompletionsChatClient {
-        let endpoint = splitEndpoint(try resolveEndpoint(
-            for: .chatCompletions,
-            in: ProcessInfo.processInfo.environment
-        ))
+        let env = ProcessInfo.processInfo.environment
+        let endpoint = splitEndpoint(try resolveEndpoint(for: .chatCompletions, in: env))
         return RemoteCompletionsChatClient(
-            model: runtimeModelIdentifier(in: ProcessInfo.processInfo.environment),
-            baseURL: endpoint.baseURL,
-            path: endpoint.path,
-            apiKey: localToken,
+            model: trimmedNonEmpty(env[modelIDEnvName]) ?? localModelIdentifier,
+            baseURL: endpoint.baseURL, path: endpoint.path, apiKey: localToken,
         )
     }
 
-    static func makeResponsesClient() throws -> RemoteResponsesChatClient {
-        throw NSError(
-            domain: "OnlineE2ETestSupport",
-            code: 1,
-            userInfo: [
-                NSLocalizedDescriptionKey: "Local online E2E fixtures support chat completions only.",
-            ],
-        )
+    static func makeClient(for format: CloudModel.ResponseFormat) throws -> any ChatService {
+        guard format == .chatCompletions else {
+            throw NSError(domain: "OnlineE2ETestSupport", code: 1, userInfo: [NSLocalizedDescriptionKey: "Local online E2E fixtures support chat completions only."])
+        }
+        return try makeCompletionsClient()
     }
 
-    static func runtimeEndpoint(
-        for responseFormat: CloudModel.ResponseFormat,
-        in environment: [String: String],
-    ) -> String? {
-        guard responseFormat == .chatCompletions else { return nil }
-        if let endpoint = trimmedNonEmpty(environment[endpointEnvName]) {
-            return endpoint
+    static func collect(_ client: any ChatService, body: ChatRequestBody) async throws -> ChatResponse {
+        try await retryingTransientErrors {
+            let stream = try await client.streamingChat(body: body)
+            var chunks: [ChatResponseChunk] = []
+            for try await chunk in stream { chunks.append(chunk) }
+            return ChatResponse(chunks: chunks)
         }
-        if environment.keys.contains(enableFlag) {
-            return nil
-        }
-        let endpointURL = runtimeDirectory.appendingPathComponent(runtimeEndpointFilename)
-        guard let endpoint = try? String(contentsOf: endpointURL, encoding: .utf8) else {
-            return nil
-        }
-        return trimmedNonEmpty(endpoint)
     }
 
-    private static func resolveEndpoint(
-        for responseFormat: CloudModel.ResponseFormat,
-        in environment: [String: String],
-    ) throws -> String {
-        guard let endpoint = runtimeEndpoint(for: responseFormat, in: environment) else {
-            throw NSError(
-                domain: "OnlineE2ETestSupport",
-                code: 2,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Local online E2E endpoint is not configured.",
-                ],
-            )
+    static func retryingTransientErrors<T>(maxAttempts: Int = 3, operation: @escaping () async throws -> T) async throws -> T {
+        precondition(maxAttempts > 0)
+        var lastError: Error?
+        for attempt in 1 ... maxAttempts {
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                guard attempt < maxAttempts, isTransientNetworkError(error) else { throw error }
+                try await Task.sleep(for: .seconds(Double(attempt)))
+            }
+        }
+        throw lastError ?? CancellationError()
+    }
+
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain { return transientErrorCodes.contains(ns.code) }
+        return (ns.userInfo[NSUnderlyingErrorKey] as? Error).map(isTransientNetworkError) ?? false
+    }
+
+    static func parsedArgs(_ raw: String) -> [String: Any] {
+        guard let data = raw.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return obj
+    }
+
+    @MainActor
+    static func withTemporaryCloudModel<T>(
+        responseFormat: CloudModel.ResponseFormat,
+        _ body: (ModelManager.ModelIdentifier) async throws -> T,
+    ) async throws -> T {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        let model = try runtimeCloudModel(responseFormat: responseFormat)
+        ModelManager.shared.insertCloudModel(model)
+        defer { ModelManager.shared.removeCloudModel(identifier: model.id) }
+        return try await body(model.id)
+    }
+
+    static func toolExchange(_ call: ToolRequest, result: String) -> [ChatRequestBody.Message] {
+        [
+            .assistant(content: nil, toolCalls: [.init(id: call.id, function: .init(name: call.name, arguments: call.args))]),
+            .tool(content: .text(result), toolCallID: call.id),
+        ]
+    }
+
+    static func runtimeEndpoint(for format: CloudModel.ResponseFormat, in env: [String: String]) -> String? {
+        guard format == .chatCompletions else { return nil }
+        if let endpoint = trimmedNonEmpty(env[endpointEnvName]) { return endpoint }
+        if env.keys.contains(enableFlag) { return nil }
+        return trimmedNonEmpty(try? String(contentsOf: runtimeDirectory.appendingPathComponent("flowdown-online-e2e.endpoint"), encoding: .utf8))
+    }
+
+    private static func resolveEndpoint(for format: CloudModel.ResponseFormat, in env: [String: String]) throws -> String {
+        guard let endpoint = runtimeEndpoint(for: format, in: env) else {
+            throw NSError(domain: "OnlineE2ETestSupport", code: 2, userInfo: [NSLocalizedDescriptionKey: "Local online E2E endpoint is not configured."])
         }
         return endpoint
     }
 
-    private static func runtimeModelIdentifier(in environment: [String: String]) -> String {
-        trimmedNonEmpty(environment[modelIDEnvName]) ?? localModelIdentifier
-    }
-
     private static func splitEndpoint(_ endpoint: String) -> (baseURL: String?, path: String?) {
-        guard let components = URLComponents(string: endpoint), components.host != nil else {
+        guard let c = URLComponents(string: endpoint), c.host != nil else {
             return (endpoint.isEmpty ? nil : endpoint, endpoint.isEmpty ? nil : "/")
         }
         var base = URLComponents()
-        base.scheme = components.scheme
-        base.host = components.host
-        base.port = components.port
-        let baseURL = base.string
-        var pathComponents = URLComponents()
-        pathComponents.path = components.path.isEmpty ? "/" : components.path
-        pathComponents.queryItems = components.queryItems
-        pathComponents.fragment = components.fragment
-        let path = pathComponents.string ?? components.path
-        return (baseURL, path)
+        base.scheme = c.scheme
+        base.host = c.host
+        base.port = c.port
+        var path = URLComponents()
+        path.path = c.path.isEmpty ? "/" : c.path
+        path.queryItems = c.queryItems
+        path.fragment = c.fragment
+        return (base.string, path.string ?? c.path)
     }
 
     private static func trimmedNonEmpty(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+}
+
+struct OnlineE2ETestSupportTests {
+    @Test
+    func `response formats endpoint resolution and disable flags behave as expected`() {
+        let url = "http://127.0.0.1:8765/v1/chat/completions"
+        let enabled = [OnlineE2ETestSupport.enableFlag: "1", OnlineE2ETestSupport.endpointEnvName: url]
+        #expect(OnlineE2ETestSupport.runtimeEndpoint(for: .chatCompletions, in: enabled) == url)
+        #expect(OnlineE2ETestSupport.runtimeEndpoint(for: .responses, in: enabled) == nil)
+        #expect(OnlineE2ETestSupport.responseFormats(in: enabled) == [.chatCompletions])
+
+        let missing = [OnlineE2ETestSupport.enableFlag: "1"]
+        #expect(OnlineE2ETestSupport.responseFormats(in: missing).isEmpty)
+        #expect(!OnlineE2ETestSupport.isEnabled(for: .chatCompletions, in: missing))
+
+        let disabled = [OnlineE2ETestSupport.enableFlag: "0", OnlineE2ETestSupport.endpointEnvName: url]
+        #expect(!OnlineE2ETestSupport.isExecutionEnabled(in: disabled))
+        #expect(OnlineE2ETestSupport.responseFormats(in: disabled).isEmpty)
     }
 }
