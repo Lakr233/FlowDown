@@ -42,7 +42,6 @@ struct ReminderToolsIntegrationTests {
 
     @Test
     func `resolveCalendarRequiringName throws on a typo'd list name`() {
-        // A non-empty unknown name must surface as a domain error, not silently land on the default list.
         #expect(throws: NSError.self) {
             try ReminderToolsShared.resolveCalendarRequiringName(
                 named: "FlowDown-NonExistent-\(UUID().uuidString)",
@@ -54,7 +53,6 @@ struct ReminderToolsIntegrationTests {
     @Test
     func `resolveCalendarRequiringName falls back to default for empty name`() throws {
         guard environment.eventStore.defaultCalendarForNewReminders() != nil else {
-            // Some hosts may not have a default reminders calendar configured.
             return
         }
         let calendar = try ReminderToolsShared.resolveCalendarRequiringName(
@@ -67,7 +65,7 @@ struct ReminderToolsIntegrationTests {
     // MARK: - Round trip add → query → update → complete → delete
 
     @Test
-    func `add reminder is visible to query and survives update with clear flags`() async throws {
+    func `add reminder is visible to query and survives partial update and completion`() async throws {
         let store = environment.eventStore
         let calendar = environment.calendar
 
@@ -93,9 +91,9 @@ struct ReminderToolsIntegrationTests {
 
         let changes = MTUpdateReminderTool.ParsedChanges(
             newTitle: "Integration renamed",
-            clearNotes: true,
-            clearDueDate: true,
-            clearPriority: true,
+            notes: .clear,
+            dueDate: .clear,
+            priority: .clear,
         )
         try applyChanges(changes, to: reminder, eventStore: store)
 
@@ -105,8 +103,8 @@ struct ReminderToolsIntegrationTests {
         #expect(reloaded.dueDateComponents == nil)
         #expect(reloaded.priority == 0)
 
-        reloaded.isCompleted = true
-        try store.save(reloaded, commit: true)
+        let completeChanges = MTUpdateReminderTool.ParsedChanges(completed: true)
+        try applyChanges(completeChanges, to: reloaded, eventStore: store)
         let completedPredicate = store.predicateForCompletedReminders(
             withCompletionDateStarting: nil,
             ending: nil,
@@ -132,9 +130,6 @@ struct ReminderToolsIntegrationTests {
         environment.track(reminder)
 
         let badChanges = MTUpdateReminderTool.ParsedChanges(
-            clearNotes: false,
-            clearDueDate: false,
-            clearPriority: false,
             newListName: "FlowDown-NonExistent-\(UUID().uuidString)",
         )
         #expect(throws: NSError.self) {
@@ -144,8 +139,6 @@ struct ReminderToolsIntegrationTests {
 
     // MARK: - Helpers
 
-    /// Applies `changes` the way `MTUpdateReminderTool` does, then saves,
-    /// without going through the tool's access request.
     private func applyChanges(
         _ changes: MTUpdateReminderTool.ParsedChanges,
         to reminder: EKReminder,
@@ -216,7 +209,6 @@ final class ReminderTestEnvironment: @unchecked Sendable {
     }
 
     deinit {
-        // Best-effort cleanup so a failing test doesn't leave artifacts behind.
         for id in trackedIds {
             if let reminder = eventStore.calendarItem(withIdentifier: id) as? EKReminder {
                 try? eventStore.remove(reminder, commit: false)
@@ -243,8 +235,6 @@ final class ReminderTestEnvironment: @unchecked Sendable {
     }
 
     private static func preferredSource(in store: EKEventStore) -> EKSource? {
-        // Prefer the same source the system uses for new reminders so the temp
-        // calendar lands somewhere the user can clean up if a teardown is missed.
         if let defaultCalendar = store.defaultCalendarForNewReminders() {
             return defaultCalendar.source
         }

@@ -15,6 +15,10 @@ final class MTDeleteReminderTool: ConfigurableModelTool, @unchecked Sendable {
         String(localized: "Delete Reminder")
     }
 
+    var argumentOrder: [String] {
+        ["reminder_id"]
+    }
+
     var definition: ChatRequestBody.Tool {
         .function(
             name: "delete_reminder",
@@ -31,7 +35,7 @@ final class MTDeleteReminderTool: ConfigurableModelTool, @unchecked Sendable {
                 "required": ["reminder_id"],
                 "additionalProperties": false,
             ],
-            strict: true,
+            strict: false,
         )
     }
 
@@ -88,7 +92,7 @@ final class MTDeleteReminderTool: ConfigurableModelTool, @unchecked Sendable {
 
     /// The id of the reminder the call names.
     private func parse(_ arguments: ModelToolArguments) throws -> String {
-        guard let reminderId = arguments.string("reminder_id"), !reminderId.isEmpty else {
+        guard let reminderId = arguments.nonEmptyString("reminder_id") else {
             throw ModelToolError.invalidArguments(String(localized: "reminder_id is required."))
         }
         return reminderId

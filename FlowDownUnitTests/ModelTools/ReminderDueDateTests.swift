@@ -3,7 +3,7 @@ import Foundation
 import Testing
 
 /// A bare `yyyy-MM-dd` from the model names a day on the user's calendar.
-/// Reading it as UTC midnight moved the due day for users west of UTC.
+/// Local timestamps without an offset resolve in the user's local time zone.
 struct ReminderDueDateTests {
     @Test
     func dueDateComponents_dateOnlyInNewYork_isAllDayOnThatDay() throws {
@@ -39,6 +39,23 @@ struct ReminderDueDateTests {
     }
 
     @Test
+    func dueDateComponents_localTimestampWithoutOffset_keepsLocalHourAndMinute() throws {
+        let newYork = try calendar("America/New_York")
+        let spaceComponents =
+            try #require(ReminderToolsShared.dueDateComponents(from: "2026-10-05 15:30", calendar: newYork))
+        #expect(spaceComponents.year == 2026)
+        #expect(spaceComponents.month == 10)
+        #expect(spaceComponents.day == 5)
+        #expect(spaceComponents.hour == 15)
+        #expect(spaceComponents.minute == 30)
+
+        let tComponents =
+            try #require(ReminderToolsShared.dueDateComponents(from: "2026-10-05T15:30:00", calendar: newYork))
+        #expect(tComponents.hour == 15)
+        #expect(tComponents.minute == 30)
+    }
+
+    @Test
     func dueDateComponents_malformedInput_returnsNil() throws {
         let newYork = try calendar("America/New_York")
         #expect(ReminderToolsShared.dueDateComponents(from: "", calendar: newYork) == nil)
@@ -56,26 +73,16 @@ struct ReminderDueDateTests {
     }
 
     @Test
-    func dueDateComponents_timestampWithoutOffset_returnsNil() throws {
-        // Reading the leading date alone would turn a 15:30 reminder into an
-        // all-day one; rejecting it makes the model resend a UTC timestamp.
+    func parseRange_localTimestampWithoutOffset_resolvesInLocalTimeZone() throws {
         let newYork = try calendar("America/New_York")
-        #expect(ReminderToolsShared.dueDateComponents(from: "2026-10-05T15:30:00", calendar: newYork) == nil)
-        #expect(ReminderToolsShared.dueDateComponents(from: "2026-10-05 15:30", calendar: newYork) == nil)
-        #expect(ReminderToolsShared.parseISODate("2026-10-05T15:30:00") == nil)
-    }
-
-    @Test
-    func parseRange_timestampWithoutOffset_throws() throws {
-        let newYork = try calendar("America/New_York")
-        #expect(throws: NSError.self) {
-            try MTQueryReminderTool.parseRange(
-                prefix: "due",
-                startString: "",
-                endString: "2026-10-05T15:30:00",
-                calendar: newYork,
-            )
-        }
+        let range = try MTQueryReminderTool.parseRange(
+            prefix: "due",
+            startString: "2026-10-05 09:00",
+            endString: "2026-10-05T15:30:00",
+            calendar: newYork,
+        )
+        #expect(range.start == (try instant("2026-10-05T13:00:00Z")))
+        #expect(range.end == (try instant("2026-10-05T19:30:00Z")))
     }
 
     @Test

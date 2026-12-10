@@ -17,6 +17,11 @@ enum ReminderToolsShared {
         case notFound
     }
 
+    struct ReminderListSummary: Equatable, Sendable {
+        let title: String
+        let isDefault: Bool
+    }
+
     /// Every reminder tool runs this before it touches `EKEventStore`: it
     /// asks for access and throws `authorizationDeniedError()` when the user
     /// said no.
@@ -61,53 +66,70 @@ enum ReminderToolsShared {
         }
     }
 
-    static func parseISODate(_ string: String) -> Date? {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = isoFractional.date(from: trimmed) { return date }
-
-        let isoStandard = ISO8601DateFormatter()
-        isoStandard.formatOptions = [.withInternetDateTime]
-        if let date = isoStandard.date(from: trimmed) { return date }
-
-        let dateOnly = ISO8601DateFormatter()
-        dateOnly.formatOptions = [.withFullDate]
-        if isBareDate(trimmed), let date = dateOnly.date(from: trimmed) { return date }
-
-        return nil
+    static func parseISODate(_ string: String, calendar: Calendar = .current) -> Date? {
+        ModelToolDateParser.parse(string, calendar: calendar)?.date
     }
 
     /// A bare date such as `2026-10-05` names a day on the user's calendar,
     /// not an instant. Returns the start of that day in `calendar`'s time
     /// zone, or nil when the string carries a time or does not parse.
     static func parseLocalDay(_ string: String, calendar: Calendar = .current) -> Date? {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isBareDate(trimmed) else { return nil }
-
-        let dateOnly = ISO8601DateFormatter()
-        dateOnly.formatOptions = [.withFullDate]
-        dateOnly.timeZone = calendar.timeZone
-        return dateOnly.date(from: trimmed)
+        guard let parsed = ModelToolDateParser.parse(string, calendar: calendar),
+              parsed.isDateOnly
+        else { return nil }
+        return calendar.startOfDay(for: parsed.date)
     }
 
     /// Due date components for a reminder. A bare date becomes an all-day
     /// due date on that local day; a timestamp keeps its local hour and minute.
     static func dueDateComponents(from string: String, calendar: Calendar = .current) -> DateComponents? {
-        if let day = parseLocalDay(string, calendar: calendar) {
-            return calendar.dateComponents([.year, .month, .day], from: day)
-        }
-        guard let date = parseISODate(string) else { return nil }
-        return calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        ModelToolDateParser.dueDateComponents(from: string, calendar: calendar)
     }
 
-    /// The `.withFullDate` formatter reads the leading date and ignores any
-    /// trailing time, so a timestamp without an offset would silently lose its
-    /// time. Only an exact `yyyy-MM-dd` counts as a bare date.
-    private static func isBareDate(_ trimmed: String) -> Bool {
-        trimmed.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil
+    /// Parses semantic priority (`"none"`, `"low"`, `"medium"`, `"high"`) or
+    /// legacy EventKit integers (`0`, `1`, `5`, `9`).
+    static func parsePriority(_ rawValue: Any) throws -> Int {
+        if let stringValue = rawValue as? String {
+            switch stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "", "none":
+                return 0
+            case "high":
+                return 1
+            case "medium":
+                return 5
+            case "low":
+                return 9
+            default:
+                throw invalidPriorityError()
+            }
+        }
+
+        if let number = rawValue as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            throw invalidPriorityError()
+        }
+
+        let intValue: Int?
+        if let exact = rawValue as? Int {
+            intValue = exact
+        } else if let doubleValue = rawValue as? Double,
+                  doubleValue.isFinite,
+                  doubleValue.rounded() == doubleValue
+        {
+            intValue = Int(doubleValue)
+        } else {
+            intValue = nil
+        }
+
+        guard let intValue, [0, 1, 5, 9].contains(intValue) else {
+            throw invalidPriorityError()
+        }
+        return intValue
+    }
+
+    static func invalidPriorityError() -> NSError {
+        ModelToolError.invalidArguments(
+            String(localized: "Invalid priority. Use \"none\", \"low\", \"medium\", or \"high\"."),
+        )
     }
 
     static func priorityLabel(_ value: Int) -> String {
@@ -118,6 +140,36 @@ enum ReminderToolsShared {
         case 6 ... 9: String(localized: "Low")
         default: "\(value)"
         }
+    }
+
+    static func listSummaries(in eventStore: EKEventStore) -> [ReminderListSummary] {
+        let defaultID = eventStore.defaultCalendarForNewReminders()?.calendarIdentifier
+        return eventStore.calendars(for: .reminder)
+            .sorted { lhs, rhs in
+                let lhsDefault = lhs.calendarIdentifier == defaultID
+                let rhsDefault = rhs.calendarIdentifier == defaultID
+                if lhsDefault != rhsDefault { return lhsDefault }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
+            .map { calendar in
+                ReminderListSummary(
+                    title: calendar.title,
+                    isDefault: calendar.calendarIdentifier == defaultID,
+                )
+            }
+    }
+
+    static func formatListCatalog(_ lists: [ReminderListSummary]) -> String {
+        guard !lists.isEmpty else {
+            return String(localized: "Reminders lists: none")
+        }
+        let items = lists.map { list -> String in
+            if list.isDefault {
+                return "\(list.title) (\(String(localized: "default")))"
+            }
+            return list.title
+        }
+        return String(localized: "Reminders lists: \(items.joined(separator: ", "))")
     }
 
     /// Pure decision over a list of calendar titles. Empty name signals "use the
@@ -141,14 +193,15 @@ enum ReminderToolsShared {
         eventStore: EKEventStore,
     ) throws -> EKCalendar {
         let candidates = eventStore.calendars(for: .reminder)
-        switch matchCalendarTitle(name, in: candidates.map(\.title)) {
+        let titles = candidates.map(\.title)
+        switch matchCalendarTitle(name, in: titles) {
         case .useDefault:
             guard let calendar = eventStore.defaultCalendarForNewReminders() else {
                 throw NSError(
                     domain: errorDomain,
                     code: 500,
                     userInfo: [
-                        NSLocalizedDescriptionKey:  "No default Reminders list is available.",
+                        NSLocalizedDescriptionKey: String(localized: "No default Reminders list is available."),
                     ],
                 )
             }
@@ -156,7 +209,7 @@ enum ReminderToolsShared {
         case let .matched(index):
             return candidates[index]
         case .notFound:
-            throw listNotFoundError(name)
+            throw listNotFoundError(name, availableNames: titles)
         }
     }
 
@@ -171,12 +224,23 @@ enum ReminderToolsShared {
         )
     }
 
-    static func listNotFoundError(_ name: String) -> NSError {
-        NSError(
+    static func listNotFoundError(_ name: String, availableNames: [String] = []) -> NSError {
+        var seen = Set<String>()
+        let uniqueNames = availableNames
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let message: String
+        if uniqueNames.isEmpty {
+            message = String(localized: "No Reminders list named \"\(name)\" found.")
+        } else {
+            let list = uniqueNames.joined(separator: ", ")
+            message = String(localized: "No Reminders list named \"\(name)\" found. Available lists: \(list).")
+        }
+        return NSError(
             domain: errorDomain,
             code: 404,
             userInfo: [
-                NSLocalizedDescriptionKey: String(localized: "No Reminders list named \"\(name)\" found."),
+                NSLocalizedDescriptionKey: message,
             ],
         )
     }
@@ -193,15 +257,29 @@ enum ReminderToolsShared {
         reminder.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
     }
 
-    static func formatReminders(_ reminders: [EKReminder]) -> String {
+    static func formatReminders(
+        _ reminders: [EKReminder],
+        catalog: [ReminderListSummary]? = nil,
+    ) -> String {
+        let catalogLine = catalog.map(formatListCatalog)
+
         if reminders.isEmpty {
-            return String(localized: "No reminders found.")
+            let empty = String(localized: "No reminders found.")
+            if let catalogLine {
+                return [catalogLine, "", empty].joined(separator: "\n")
+            }
+            return empty
         }
 
         let dateFormatter = DateFormatter()
         dateFormatter.dateStyle = .medium
         dateFormatter.timeStyle = .short
         dateFormatter.locale = Locale.current
+
+        let dateOnlyFormatter = DateFormatter()
+        dateOnlyFormatter.dateStyle = .medium
+        dateOnlyFormatter.timeStyle = .none
+        dateOnlyFormatter.locale = Locale.current
 
         var grouped: [String: [EKReminder]] = [:]
         for reminder in reminders {
@@ -210,6 +288,11 @@ enum ReminderToolsShared {
         }
 
         var lines: [String] = []
+        if let catalogLine {
+            lines.append(catalogLine)
+            lines.append("")
+        }
+
         for (listName, items) in grouped.sorted(by: { $0.key < $1.key }) {
             lines.append("# \(listName)")
             lines.append("")
@@ -223,7 +306,11 @@ enum ReminderToolsShared {
                 let title = displayTitle(of: reminder)
                 var meta: [String] = []
                 if let date = dueDate(of: reminder) {
-                    meta.append(String(localized: "due: \(dateFormatter.string(from: date))"))
+                    let isDateOnly = reminder.dueDateComponents?.hour == nil
+                    let formattedDue = isDateOnly
+                        ? dateOnlyFormatter.string(from: date)
+                        : dateFormatter.string(from: date)
+                    meta.append(String(localized: "due: \(formattedDue)"))
                 }
                 let alertDates = (reminder.alarms ?? []).compactMap(\.absoluteDate)
                 if !alertDates.isEmpty {
@@ -240,7 +327,10 @@ enum ReminderToolsShared {
 
                 if let notes = reminder.notes, !notes.isEmpty {
                     let firstLine = notes.split(whereSeparator: \.isNewline).first.map(String.init) ?? notes
-                    lines.append("  📝 \(firstLine)")
+                    lines.append("  \(String(localized: "Notes")): \(firstLine)")
+                }
+                if let url = reminder.url {
+                    lines.append("  \(String(localized: "URL")): \(url.absoluteString)")
                 }
             }
             lines.append("")

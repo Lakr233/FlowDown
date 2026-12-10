@@ -48,18 +48,20 @@ struct ToolArgumentLabelTests {
         let chinese = try #require(Bundle(path: path))
         #expect(ToolArgumentLabel.text(for: "start_date", bundle: chinese) == "开始日期")
         #expect(ToolArgumentLabel.text(for: "end_date", bundle: chinese) == "结束日期")
+        #expect(ToolArgumentLabel.text(for: "include_all_day", bundle: chinese) == "包括全天事件")
         #expect(ToolArgumentLabel.text(for: "include_all_day_events", bundle: chinese) == "包括全天事件")
         // No label: words, in any language.
         #expect(ToolArgumentLabel.text(for: "repoName", bundle: chinese) == "Repo name")
     }
 
     static let gatedTools: [any ModelTool] = [
-        MTAddCalendarTool(),
         MTQueryCalendarTool(),
-        MTAddReminderTool(),
+        MTAddCalendarTool(),
+        MTUpdateCalendarTool(),
+        MTDeleteCalendarTool(),
         MTQueryReminderTool(),
+        MTAddReminderTool(),
         MTUpdateReminderTool(),
-        MTCompleteReminderTool(),
         MTDeleteReminderTool(),
         MTLocationTool(),
     ]
@@ -127,10 +129,10 @@ struct ToolArgumentLabelTests {
 
     @Test
     func `a built-in tool orders its arguments as its schema declares them`() {
-        #expect(MTQueryCalendarTool().argumentOrder == ["start_date", "end_date", "include_all_day_events"])
-        #expect(MTAddReminderTool().argumentOrder == ["title", "notes", "due_date", "priority", "list_name"])
-        #expect(MTUpdateReminderTool().argumentOrder.prefix(4) == ["reminder_id", "title", "notes", "clear_notes"])
-        for tool in Self.gatedTools {
+        #expect(MTQueryCalendarTool().argumentOrder == ["start_date", "end_date", "calendar_name", "query", "include_all_day"])
+        #expect(MTAddReminderTool().argumentOrder == ["title", "notes", "due_date", "alert_date", "priority", "list_name"])
+        #expect(MTUpdateReminderTool().argumentOrder == ["reminder_id", "title", "notes", "due_date", "alert_date", "priority", "list_name", "completed"])
+        for tool in Self.gatedTools + [MTWebScraperTool()] {
             guard case let .function(name, _, parameters, _) = tool.definition,
                   case let .object(properties)? = parameters?["properties"]
             else { continue }
@@ -170,9 +172,9 @@ struct ToolArgumentLabelTests {
         let toolSet = ModelToolSet(tools: [MTQueryCalendarTool()])
         let call = try #require(toolSet.resolve(ToolRequest(
             name: "query_calendar_events",
-            args: #"{"reason":"Check","include_all_day_events":true,"end_date":"2026-11-12","start_date":"2026-11-10"}"#,
+            args: #"{"reason":"Check","include_all_day":true,"end_date":"2026-11-12","start_date":"2026-11-10"}"#,
         )))
-        #expect(call.argumentOrder == ["start_date", "end_date", "include_all_day_events", "reason"])
+        #expect(call.argumentOrder == ["start_date", "end_date", "calendar_name", "query", "include_all_day", "reason"])
         #expect(call.reason == "Check")
     }
 
@@ -215,7 +217,7 @@ struct ToolArgumentLabelTests {
     @Test
     func `the card lists arguments in the schema's order with booleans as Yes or No`() throws {
         let host = EditorHost()
-        var request = Self.request(arguments: #"{"end_date":"2026-11-12","include_all_day_events":true,"start_date":"2026-11-10"}"#)
+        var request = Self.request(arguments: #"{"end_date":"2026-11-12","include_all_day":true,"start_date":"2026-11-10"}"#)
         request.argumentOrder = MTQueryCalendarTool().argumentOrder
         host.editor.showToolApproval(request)
         host.layout()
