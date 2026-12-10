@@ -25,23 +25,27 @@ extension SettingController.SettingContent.ModelController {
             navigationController?.pushViewController(controller, animated: true)
         }
 
-        let presetActions = CloudModelProviderPreset.all.map { preset in
-            UIAction(
-                title: preset.name,
-                image: .init(systemName: "cloud"),
-            ) { [weak self] _ in
-                guard let self else { return }
-                let profile = preset.makeCloudModel(deviceId: Storage.deviceId)
-                _ = ModelManager.shared.newCloudModel(profile: profile)
-                let controller = CloudModelEditorController(
-                    identifier: profile.id,
-                    presentAuthorizationOnAppear: true,
-                )
-                navigationController?.pushViewController(controller, animated: true)
-            }
-        }
+        let externalProviderMenu = UIMenu(
+            title: String(localized: "External Provider"),
+            image: .init(systemName: "cloud"),
+            children: CloudModelProviderPreset.all.map { preset in
+                UIAction(
+                    title: preset.name,
+                    image: nil,
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    let profile = preset.makeCloudModel(deviceId: Storage.deviceId)
+                    _ = ModelManager.shared.newCloudModel(profile: profile)
+                    let controller = CloudModelEditorController(
+                        identifier: profile.id,
+                        presentAuthorizationOnAppear: true,
+                    )
+                    navigationController?.pushViewController(controller, animated: true)
+                }
+            },
+        )
 
-        return [emptyModelAction] + presetActions
+        return [emptyModelAction, externalProviderMenu]
     }
 
     private func createLocalModelMenuItems() -> [UIMenuElement] {
