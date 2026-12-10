@@ -12,6 +12,12 @@ open class StackScrollController: UIViewController {
     public let contentView = UIView()
     public let stackView = UIStackView()
 
+    /// Inside a standard system `UINavigationController` on iOS (such as
+    /// Settings), let UIKit manage the top/bottom safe-area scroll insets and
+    /// scroll-edge effects natively so rows pass smoothly behind the system bar.
+    /// Pages hosted in `FadeBarNavigationController` (or on Mac Catalyst) keep
+    /// their existing manual layout untouched.
+    private var usesSystemNavigationBar = false
     /// Where `FloatingChrome.usesSystemScrollEdge` (never, today) the scroll
     /// view runs up under the bar (to the top of the view) so that what scrolls passes through the system's soft
     /// scroll edge effect instead of being cut off at the bar's bottom. The
@@ -22,6 +28,15 @@ open class StackScrollController: UIViewController {
     private var appliedBottomInset: CGFloat = 0
     /// How much of the view the software keyboard covers, in points.
     private var keyboardOverlap: CGFloat = 0
+
+    private var resolvesSystemNavigationBar: Bool {
+        #if targetEnvironment(macCatalyst)
+            return false
+        #else
+            guard let navigationController else { return false }
+            return !(navigationController is FadeBarNavigationController)
+        #endif
+    }
 
     override open func viewDidLoad() {
         super.viewDidLoad()
@@ -49,9 +64,11 @@ open class StackScrollController: UIViewController {
         scrollView.addSubview(contentView)
         contentView.addSubview(stackView)
 
+        usesSystemNavigationBar = resolvesSystemNavigationBar
+
         scrollView.clipsToBounds = true
         scrollView.alwaysBounceVertical = true
-        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.contentInsetAdjustmentBehavior = usesSystemNavigationBar ? .automatic : .never
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         contentView.translatesAutoresizingMaskIntoConstraints = false
         stackView.translatesAutoresizingMaskIntoConstraints = false
@@ -59,7 +76,7 @@ open class StackScrollController: UIViewController {
         scrollView.contentInset = .init(top: 0, left: 0, bottom: 32, right: 0)
 
         scrollView.snp.makeConstraints { make in
-            if scrollsUnderTopBar {
+            if usesSystemNavigationBar || scrollsUnderTopBar {
                 make.top.equalToSuperview()
             } else {
                 make.top.equalTo(view.safeAreaLayoutGuide.snp.top)
@@ -83,7 +100,9 @@ open class StackScrollController: UIViewController {
             make.height.greaterThanOrEqualTo(view.safeAreaLayoutGuide)
         }
 
-        if scrollsUnderTopBar {
+        if usesSystemNavigationBar {
+            setContentScrollView(scrollView)
+        } else if scrollsUnderTopBar {
             setContentScrollView(scrollView, for: .top)
             FloatingChrome.configureTopEdge(of: scrollView)
             updateTopInset()
@@ -122,7 +141,13 @@ open class StackScrollController: UIViewController {
     /// Keeps the last row clear of the home indicator at the end of the page,
     /// or of the keyboard while it is up.
     private func updateBottomInset() {
-        let bottomInset = max(view.safeAreaInsets.bottom, keyboardOverlap)
+        let bottomInset = if usesSystemNavigationBar {
+            // UIKit's automatic inset adjustment already accounts for the
+            // bottom safe area; only add the extra keyboard height above it.
+            max(0, keyboardOverlap - view.safeAreaInsets.bottom)
+        } else {
+            max(view.safeAreaInsets.bottom, keyboardOverlap)
+        }
         let delta = bottomInset - appliedBottomInset
         guard delta != 0 else { return }
         appliedBottomInset = bottomInset
@@ -134,7 +159,7 @@ open class StackScrollController: UIViewController {
     /// height), moving the offset with it so the content stays where it is
     /// on screen.
     private func updateTopInset() {
-        guard scrollsUnderTopBar else { return }
+        guard !usesSystemNavigationBar, scrollsUnderTopBar else { return }
         let topInset = view.safeAreaInsets.top
         let delta = topInset - appliedTopInset
         guard delta != 0 else { return }
