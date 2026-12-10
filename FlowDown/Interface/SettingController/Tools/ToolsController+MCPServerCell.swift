@@ -97,9 +97,13 @@ extension SettingController.SettingContent.ToolsController {
                 configurableView.iconView.tintColor = .systemGray
             }
 
-            // Transport on the first line, status on its own line below.
-            let desc = descriptions.joined(separator: "\n")
+            // Transport and status on a single line, matching model rows.
+            let desc = Self.formattedDescription(descriptions)
             configurableView.configure(description: "\(desc)")
+        }
+
+        static func formattedDescription(_ parts: [String]) -> String {
+            parts.joined(separator: ", ")
         }
 
         private func getConnectionStatusText(_ status: ModelContextServer.ConnectionStatus) -> String {
