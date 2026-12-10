@@ -14,6 +14,52 @@ extension CloudModelEditorController {
         renderNetworkingSection(model)
         renderFooterSection()
     }
+
+    func presentAuthorizationEditor(for view: ConfigurableInfoView) {
+        guard let currentModel = ModelManager.shared.cloudModel(identifier: identifier) else {
+            return
+        }
+
+        let oldToken = currentModel.token
+        let input = AlertInputViewController(
+            title: "Edit Authorization (Optional)",
+            message: "This token is sent as a Bearer credential in the Authorization header. Leave it blank if the endpoint does not require authentication.",
+            placeholder: "Bearer token",
+            text: currentModel.token,
+        ) { [weak self] newToken in
+            guard let self else { return }
+            ModelManager.shared.editCloudModel(identifier: currentModel.id) {
+                $0.update(\.token, to: newToken)
+            }
+            view.configure(value: newToken.isEmpty ? notAvailableText : configuredText)
+            if let updatedModel = ModelManager.shared.cloudModel(identifier: currentModel.id) {
+                _ = serverModelListLoader.load(.init(model: updatedModel))
+            }
+
+            let affectedModels = ModelManager.shared.cloudModels.value.filter {
+                $0.endpoint == currentModel.endpoint && $0.token == oldToken && $0.id != currentModel.id
+            }
+
+            guard !affectedModels.isEmpty else { return }
+            let alert = AlertViewController(
+                title: "Update All Models",
+                message: "Would you like to apply the new Authorization token to all models with the same inference endpoint and current token?",
+            ) { context in
+                context.addAction(title: "Cancel") { context.dispose() }
+                context.addAction(title: "Update All", attribute: .accent) {
+                    context.dispose {
+                        for item in affectedModels {
+                            ModelManager.shared.editCloudModel(identifier: item.id) {
+                                $0.update(\.token, to: newToken)
+                            }
+                        }
+                    }
+                }
+            }
+            (view.parentViewController ?? self).present(alert, animated: true)
+        }
+        (view.parentViewController ?? self).present(input, animated: true)
+    }
 }
 
 private extension CloudModelEditorController {
@@ -208,47 +254,9 @@ private extension CloudModelEditorController {
 
     func makeTokenView(model: CloudModel?) -> ConfigurableInfoView {
         let view = ConfigurableInfoView().setTapBlock { [weak self] view in
-            guard let self,
-                  let currentModel = ModelManager.shared.cloudModel(identifier: identifier)
-            else { return }
-
-            let oldToken = currentModel.token
-            let input = AlertInputViewController(
-                title: "Edit Authorization (Optional)",
-                message: "This token is sent as a Bearer credential in the Authorization header. Leave it blank if the endpoint does not require authentication.",
-                placeholder: "Bearer token",
-                text: currentModel.token,
-            ) { [weak self] newToken in
-                guard let self else { return }
-                ModelManager.shared.editCloudModel(identifier: currentModel.id) {
-                    $0.update(\.token, to: newToken)
-                }
-                view.configure(value: newToken.isEmpty ? notAvailableText : configuredText)
-
-                let affectedModels = ModelManager.shared.cloudModels.value.filter {
-                    $0.endpoint == currentModel.endpoint && $0.token == oldToken && $0.id != currentModel.id
-                }
-
-                guard !affectedModels.isEmpty else { return }
-                let alert = AlertViewController(
-                    title: "Update All Models",
-                    message: "Would you like to apply the new Authorization token to all models with the same inference endpoint and current token?",
-                ) { context in
-                    context.addAction(title: "Cancel") { context.dispose() }
-                    context.addAction(title: "Update All", attribute: .accent) {
-                        context.dispose {
-                            for item in affectedModels {
-                                ModelManager.shared.editCloudModel(identifier: item.id) {
-                                    $0.update(\.token, to: newToken)
-                                }
-                            }
-                        }
-                    }
-                }
-                view.parentViewController?.present(alert, animated: true)
-            }
-            view.parentViewController?.present(input, animated: true)
+            self?.presentAuthorizationEditor(for: view)
         }
+        tokenInfoView = view
 
         view.configure(icon: .init(systemName: "key.horizontal"))
         view.configure(title: "Authorization (Optional)")

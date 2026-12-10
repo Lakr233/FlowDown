@@ -68,7 +68,7 @@ class EvaluationAssistantController: StackScrollController {
         startButton.accessibilityLabel = String(localized: "Start")
 
         let moreButton = UIBarButtonItem(
-            image: UIImage(systemName: "ellipsis.circle"),
+            image: UIImage(systemName: "ellipsis"),
             menu: moreMenu,
         )
         moreButton.title = String(localized: "More")

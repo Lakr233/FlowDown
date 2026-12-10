@@ -33,7 +33,7 @@ class MCPEditorController: StackScrollController {
     )
     /// Holds the server's actions; built each time it opens.
     let moreActionsBarItem = UIBarButtonItem(
-        image: UIImage(systemName: "ellipsis.circle"),
+        image: UIImage(systemName: "ellipsis"),
         style: .plain,
         target: nil,
         action: nil,
