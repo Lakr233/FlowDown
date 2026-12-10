@@ -1,196 +1,75 @@
-//
-//  Storage+UploadQueue.swift
-//  Storage
-//
-//  Created by king on 2025/10/12.
-//
-
 import Foundation
 import WCDBSwift
 
 package extension Storage {
-    struct DiffSyncableResult<T: Syncable> {
-        /// 新增的
-        package let insert: [T]
-        /// 更新的
-        package let updated: [T]
-        /// 删除的
-        package let deleted: [T]
-
-        package var isEmpty: Bool {
-            insert.isEmpty && updated.isEmpty && deleted.isEmpty
-        }
-
-        package init(insert: [T] = [], updated: [T] = [], deleted: [T] = []) {
-            self.insert = insert
-            self.updated = updated
-            self.deleted = deleted
-        }
-
-        package func insertOrReplace() -> [T] {
-            insert + updated
-        }
-    }
-
-    /// 根据本地数据库现有数据，区分新增/更新/删除对象
-    /// - Parameters:
-    ///   - objects: 需要处理的对象数组
-    ///   - handle: The handle of the enclosing transaction.
-    /// - Returns: 三个数组：新增、更新、删除
-    func diffSyncable<T: Syncable & SyncQueryable>(
-        objects: [T],
-        handle: Handle,
-    ) throws -> DiffSyncableResult<T> {
-        guard !objects.isEmpty else {
-            return DiffSyncableResult()
-        }
-
-        // 1️⃣ 获取所有 objectId
-        let objectIds = objects.map(\.objectId)
-
-        // 2️⃣ 查询本地对应的对象
-        let existsObjects: [T] = try handle.getObjects(
-            fromTable: T.tableName,
-            where: T.SyncQuery.objectId.in(objectIds),
-        )
-
-        // 构建本地字典：objectId -> 本地对象
-        var localDict: [String: T] = [:]
-        for obj in existsObjects {
-            localDict[obj.objectId] = obj
-        }
-
-        // 3️⃣ 遍历传入对象，分类
-        var newObjects: [T] = []
-        var updatedObjects: [T] = []
-        var deletedObjects: [T] = []
-
-        for obj in objects {
-            if let local = localDict[obj.objectId] {
-                // 本地存在
-                if obj.removed {
-                    deletedObjects.append(obj)
-                } else if obj.modified > local.modified {
-                    updatedObjects.append(obj)
-                }
-            } else {
-                // 本地不存在 → 新增
-                newObjects.append(obj)
-            }
-        }
-
-        return DiffSyncableResult(insert: newObjects, updated: updatedObjects, deleted: deletedObjects)
-    }
-
-    /// Writes the objects that differ from the local rows and queues their changes for upload, oldest first.
-    /// - Parameters:
-    ///   - objects: The objects to save.
-    ///   - restoreInsertModified: Whether a new object's modified time is reset to its creation time.
-    ///   - skipSync: Whether the changes stay out of the upload queue.
-    func putSyncable<T: Syncable & SyncQueryable & TableEncodable>(
-        _ objects: [T],
-        restoreInsertModified: Bool = true,
-        skipSync: Bool = false,
-    ) throws {
+    /// Writes rows that differ from local copies and queues their changes for upload, oldest first.
+    func putSyncable<T: Syncable>(_ objects: [T], restoreInsertModified: Bool = true, skipSync: Bool = false) throws {
+        guard !objects.isEmpty else { return }
         let modified = Date.now
 
-        try runTransaction { [weak self] in
-            guard let self else { return }
+        try runTransaction { [self] handle in
+            let existing: [T] = try handle.getObjects(fromTable: T.tableName, where: SyncColumn.objectId.in(objects.map(\.objectId)))
+            let localByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.objectId, $0) })
 
-            let diff = try diffSyncable(objects: objects, handle: $0)
-            guard !diff.isEmpty else {
-                return
+            var inserted: [T] = []
+            var updated: [T] = []
+            var deleted: [T] = []
+            for obj in objects {
+                if let local = localByID[obj.objectId] {
+                    if obj.removed { deleted.append(obj) }
+                    else if obj.modified > local.modified { updated.append(obj) }
+                } else {
+                    inserted.append(obj)
+                }
             }
+            guard !inserted.isEmpty || !updated.isEmpty || !deleted.isEmpty else { return }
 
-            if restoreInsertModified {
-                // 恢复修改时间
-                diff.insert.forEach { $0.markModified($0.creation) }
+            if restoreInsertModified { inserted.forEach { $0.markModified($0.creation) } }
+            try handle.insertOrReplace(inserted + updated, intoTable: T.tableName)
+            if !deleted.isEmpty {
+                try execMarkRemoved(table: T.tableName, modified: modified, where: SyncColumn.objectId.in(deleted.map(\.objectId)), handle: handle)
             }
+            guard !skipSync else { return }
 
-            try $0.insertOrReplace(diff.insertOrReplace(), intoTable: T.tableName)
-
-            if !diff.deleted.isEmpty {
-                let deletedIds = diff.deleted.map(\.objectId)
-                let update = StatementUpdate().update(table: T.tableName)
-                    .set(T.SyncQuery.removed)
-                    .to(true)
-                    .set(T.SyncQuery.modified)
-                    .to(modified)
-                    .where(T.SyncQuery.objectId.in(deletedIds))
-
-                try $0.exec(update)
-            }
-
-            if skipSync {
-                return
-            }
-
-            var changes = diff.insert.map { ($0, UploadQueue.Changes.insert) }
-                + diff.updated.map { ($0, UploadQueue.Changes.update) }
-                + diff.deleted.map { ($0, UploadQueue.Changes.delete) }
-            // 按 modified 升序
+            var changes: [(any Syncable, UploadQueue.Changes)] =
+                inserted.map { ($0, .insert) } + updated.map { ($0, .update) } + deleted.map { ($0, .delete) }
             changes.sort { $0.0.modified < $1.0.modified }
-
-            try pendingUploadEnqueue(sources: changes, handle: $0)
+            try pendingUploadEnqueue(sources: changes, handle: handle)
         }
     }
 
     func pendingUploadEnqueue(
         sources: [(source: any Syncable, changes: UploadQueue.Changes)],
         skipEnqueueHandler: Bool = false,
-        handle: Handle? = nil
+        handle: Handle? = nil,
     ) throws {
-        guard !sources.isEmpty else {
-            return
-        }
-
-        let row = if let handle {
-            try handle.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
-        } else {
-            try db.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
-        }
-
-        precondition(
-            row.count == 1,
-            "unexpected result shape when reading max upload queue id",
-        )
-        var maxId = row[0].int64Value + 1
-
-        let queues = try sources.map {
-            let value = try UploadQueue(source: $0.source, changes: $0.changes)
-            value.id = maxId
-            maxId += 1
-            return value
-        }
-
-        if let handle {
-            try handle.insert(queues, intoTable: UploadQueue.tableName)
-        } else {
-            try db.insert(queues, intoTable: UploadQueue.tableName)
-        }
-
-        if skipEnqueueHandler {
-            return
-        }
-
-        uploadQueueEnqueueHandler?()
+        guard !sources.isEmpty else { return }
+        if let handle { try enqueueUpload(sources, on: handle) } else { try enqueueUpload(sources, on: db) }
+        if !skipEnqueueHandler { uploadQueueEnqueueHandler?() }
     }
 
-    /// 从上传队列中删除记录
-    /// - Parameters:
-    ///   - deleting: 待删除集合
-    ///   - handle: The handle of the enclosing transaction.
-    func pendingUploadDequeue(
-        by deleting: [(queueId: UploadQueue.ID, objectId: String, tableName: String)],
-        handle: Handle
-    ) throws {
-        guard !deleting.isEmpty else {
-            return
+    private func enqueueUpload<E: StorageExecutor>(_ sources: [(source: any Syncable, changes: UploadQueue.Changes)], on executor: E) throws {
+        var nextId = try Self.maxUploadQueueId(on: executor) + 1
+        let queues = try sources.map { source, changes -> UploadQueue in
+            let item = try UploadQueue(source: source, changes: changes)
+            item.id = nextId
+            nextId += 1
+            return item
         }
+        try executor.insert(queues, intoTable: UploadQueue.tableName)
+    }
 
-        try runTransaction(handle: handle) {
+    private static func maxUploadQueueId<E: StorageExecutor>(on executor: E) throws -> Int64 {
+        let row = try executor.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
+        precondition(row.count == 1, "unexpected result shape when reading max upload queue id")
+        return row[0].int64Value
+    }
+
+    func pendingUploadDequeue(by deleting: [(queueId: UploadQueue.ID, objectId: String, tableName: String)], handle: Handle) throws {
+        guard !deleting.isEmpty else { return }
+        try runTransaction(handle: handle) { handle in
             for item in deleting {
-                try $0.delete(
+                try handle.delete(
                     fromTable: UploadQueue.tableName,
                     where: UploadQueue.Properties.id <= item.queueId
                         && UploadQueue.Properties.tableName == item.tableName
@@ -200,101 +79,51 @@ package extension Storage {
         }
     }
 
-    /// 从上传队列中删除记录
-    /// - Parameters:
-    ///   - deleting: 待删除集合
-    ///   - handle: 数据库句柄，传入 nil 时使用主句柄
-    func pendingUploadDequeueDeleted(
-        by deleting: [(objectId: String, tableName: String)],
-        handle: Handle? = nil
-    ) throws {
-        guard !deleting.isEmpty else {
-            return
-        }
-
-        try runTransaction(handle: handle) {
+    func pendingUploadDequeueDeleted(by deleting: [(objectId: String, tableName: String)], handle: Handle? = nil) throws {
+        guard !deleting.isEmpty else { return }
+        try runTransaction(handle: handle) { handle in
             for item in deleting {
-                try $0.delete(
+                try handle.delete(
                     fromTable: UploadQueue.tableName,
-                    where:
-                    UploadQueue.Properties.tableName == item.tableName
-                        && UploadQueue.Properties.objectId == item.objectId,
+                    where: UploadQueue.Properties.tableName == item.tableName && UploadQueue.Properties.objectId == item.objectId,
                 )
-
                 let recordName = "\(item.objectId)\(UploadQueue.CKRecordIDSeparator)\(item.tableName)"
-                try $0.delete(
-                    fromTable: SyncMetadata.tableName,
-                    where: SyncMetadata.Properties.recordName == recordName,
-                )
+                try handle.delete(fromTable: SyncMetadata.tableName, where: SyncMetadata.Properties.recordName == recordName)
             }
         }
     }
 
-    /// 批量更新状态
-    /// - Parameters:
-    ///   - changes: 待更新集合
     func pendingUploadChangeState(by changes: [(queueId: UploadQueue.ID, state: UploadQueue.State)]) throws {
-        guard !changes.isEmpty else {
-            return
-        }
-
-        try runTransaction {
-            let grouped = Dictionary(grouping: changes, by: { $0.state })
-
-            for (state, group) in grouped {
-                let queueIds = group.map(\.queueId)
-
+        guard !changes.isEmpty else { return }
+        try runTransaction { handle in
+            for (state, group) in Dictionary(grouping: changes, by: \.state) {
+                let ids = group.map(\.queueId)
                 let update = StatementUpdate().update(table: UploadQueue.tableName)
                 if case .failed = state {
-                    update.set(UploadQueue.Properties.failCount)
-                        .to(UploadQueue.Properties.failCount + 1)
-                        .set(UploadQueue.Properties.state)
-                        .to(UploadQueue.State.pending)
-                        .where(UploadQueue.Properties.id.in(queueIds))
+                    update.set(UploadQueue.Properties.failCount).to(UploadQueue.Properties.failCount + 1)
+                        .set(UploadQueue.Properties.state).to(UploadQueue.State.pending)
+                        .where(UploadQueue.Properties.id.in(ids))
                 } else {
-                    update.set(UploadQueue.Properties.state)
-                        .to(state)
-                        .where(UploadQueue.Properties.id.in(queueIds))
+                    update.set(UploadQueue.Properties.state).to(state).where(UploadQueue.Properties.id.in(ids))
                 }
-
-                try $0.exec(update)
+                try handle.exec(update)
             }
         }
     }
 
-    /// 将状态为uploading/failed的记录更为状态为pending
-    ///
-    /// A row stays `uploading` when its batch never reported back, such as when
-    /// the app quit mid-send or the sync engine state was reset, and only
-    /// `pending` rows are ever scheduled again.
-    /// - Parameter handle: The handle of the enclosing transaction.
+    /// Resets `uploading`/`failed` rows below `maxFailCount` back to `pending` on launch.
     func pendingUploadRestToPendingState(handle: Handle) throws {
         let update = StatementUpdate().update(table: UploadQueue.tableName)
-        update.set(UploadQueue.Properties.state)
-            .to(UploadQueue.State.pending)
+            .set(UploadQueue.Properties.state).to(UploadQueue.State.pending)
             .where(
                 UploadQueue.Properties.state.in([UploadQueue.State.uploading, UploadQueue.State.failed])
                     && UploadQueue.Properties.failCount < UploadQueue.maxFailCount,
             )
-
         try handle.exec(update)
     }
 
-    /// 查询状态为pending 的集合
-    /// - Parameters:
-    ///   - tables: 表名集合
-    ///   - batchSize: 批次大小
-    /// - Returns: 队列信息， 已按ID进行ascending排序
     func pendingUploadList(tables: [String], batchSize: Int = 0) -> [UploadQueue] {
-        guard !tables.isEmpty else {
-            return []
-        }
-
-        guard let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else {
-            return []
-        }
-
-        // UploadQueue 是本地的修改历史，理论上只取最新的修改记录为准
+        guard !tables.isEmpty, let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else { return [] }
         let subSelect = StatementSelect()
             .select(UploadQueue.Properties.id.max())
             .from(UploadQueue.tableName)
@@ -305,217 +134,103 @@ package extension Storage {
             )
             .group(by: UploadQueue.Properties.objectId)
             .order(by: UploadQueue.Properties.creation.order(.ascending))
+        if batchSize > 0 { subSelect.limit(batchSize) }
 
-        if batchSize > 0 {
-            subSelect.limit(batchSize)
-        }
-
-        guard let rows = try? db.getRows(from: subSelect) else {
-            return []
-        }
-
-        guard !rows.isEmpty else {
-            return []
-        }
-
-        let ids = rows.map { $0[0].int64Value }
-
-        select.where(
-            //            UploadQueue.Properties.id.in(subSelect.asExpression())
-            UploadQueue.Properties.id.in(ids),
-        )
-        .order(by: [
-            UploadQueue.Properties.id.order(.ascending),
-        ])
-
-        do {
-            let objects: [UploadQueue] = try select.allObjects()
-            return objects
-        } catch {
+        guard let rows = try? db.getRows(from: subSelect), !rows.isEmpty else { return [] }
+        select.where(UploadQueue.Properties.id.in(rows.map { $0[0].int64Value }))
+            .order(by: [UploadQueue.Properties.id.order(.ascending)])
+        do { return try select.allObjects() } catch {
             Logger.database.errorFile("query pending upload error: \(error)")
             return []
         }
     }
 
-    /// 查询的指定队列ID集合, state != finish && failCount < UploadQueue.maxFailCount
-    /// - Parameters:
-    ///   - queueIds: 队列ID
-    ///   - queryRealObject: 是否需要查询关联的 realObject
-    /// - Returns: 队列信息， 已按ID进行ascending排序
     func pendingUploadList(queueIds: [UploadQueue.ID], queryRealObject: Bool = false) -> [UploadQueue] {
-        guard let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else {
-            return []
-        }
-
+        guard let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else { return [] }
         select.where(
             UploadQueue.Properties.id.in(queueIds)
                 && UploadQueue.Properties.state != UploadQueue.State.finish
                 && UploadQueue.Properties.failCount < UploadQueue.maxFailCount,
-        )
-        .order(by: [
-            UploadQueue.Properties.id.order(.ascending),
-        ])
+        ).order(by: [UploadQueue.Properties.id.order(.ascending)])
 
-        guard let objects = try? select.allObjects() as? [UploadQueue] else { return [] }
-
+        guard let objects: [UploadQueue] = try? select.allObjects() else { return [] }
         if queryRealObject {
-            queryUploadQueueRealObject(objects)
+            for item in objects {
+                if let table = Storage.syncableTable(named: item.tableName) {
+                    item.realObject = fetchRealObject(table, objectId: item.objectId)
+                }
+            }
         }
         return objects
     }
 
-    /// 查询上传队列关联的真实数据对象
-    /// - Parameter objects: 上传队列
-    private func queryUploadQueueRealObject(_ objects: [UploadQueue]) {
-        guard !objects.isEmpty else {
-            return
-        }
-
-        func getObject<T: Syncable & SyncQueryable>(_: T.Type, objectId: String) -> T? {
-            try? db.getObject(fromTable: T.tableName, where: T.SyncQuery.objectId == objectId)
-        }
-
-        for object in objects {
-            switch object.tableName {
-            case CloudModel.tableName:
-                object.realObject = getObject(CloudModel.self, objectId: object.objectId)
-            case ModelContextServer.tableName:
-                object.realObject = getObject(ModelContextServer.self, objectId: object.objectId)
-            case Conversation.tableName:
-                object.realObject = getObject(Conversation.self, objectId: object.objectId)
-            case Message.tableName:
-                object.realObject = getObject(Message.self, objectId: object.objectId)
-            case Attachment.tableName:
-                object.realObject = getObject(Attachment.self, objectId: object.objectId)
-            case ChatTemplateRecord.tableName:
-                object.realObject = getObject(ChatTemplateRecord.self, objectId: object.objectId)
-            case ConversationSummary.tableName:
-                object.realObject = getObject(ConversationSummary.self, objectId: object.objectId)
-            default: continue
-            }
-        }
-    }
-}
-
-package extension Storage {
-    private static var syncableTables: [any (Syncable & SyncQueryable).Type] {
-        [
-            CloudModel.self,
-            ModelContextServer.self,
-            Conversation.self,
-            Message.self,
-            Attachment.self,
-            ChatTemplateRecord.self,
-            ConversationSummary.self,
-        ]
+    private func fetchRealObject<T: Syncable>(_: T.Type, objectId: String) -> (any Syncable)? {
+        let object: T? = try? db.getObject(fromTable: T.tableName, where: SyncColumn.objectId == objectId)
+        return object
     }
 
-    /// 初始化上传队列，通常只在app升级数据迁移或者导入数据库需要执行
     func reinitializeUploadQueue() throws {
         let start = Date.now
         Logger.database.infoFile("[*] reinitializeUploadQueue begin")
-
-        try db.run(transaction: { [weak self] in
-            guard let self else { return }
-
-            try $0.delete(fromTable: UploadQueue.tableName)
-
-            let row = try $0.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
-            var startId = row[0].int64Value
-            for table in Storage.syncableTables {
-                guard try db.isTableExists(table.tableName) else {
-                    Logger.database.infoFile("[*] reinitializeUploadQueue skip missing table \(table.tableName)")
-                    continue
-                }
-                startId = try initializeMigrationUploadQueue(table: table, handle: $0, startId: startId + 1)
-            }
-
+        try db.run(transaction: { [self] handle in
+            try handle.delete(fromTable: UploadQueue.tableName)
+            try Storage.enqueueAllRows(for: Storage.syncableTables, db: db, handle: handle)
         })
-
-        let elapsed = Date.now.timeIntervalSince(start) * 1000.0
-        Logger.database.infoFile("[*] reinitializeUploadQueue end elapsed \(Int(elapsed))ms")
+        Logger.database.infoFile("[*] reinitializeUploadQueue end elapsed \(Int(Date.now.timeIntervalSince(start) * 1000.0))ms")
     }
 
-    /// Queues every row of the given tables for upload, after the entries already queued.
-    ///
-    /// A removed row is queued as a deletion. Each row keeps its record name, `objectId##tableName`,
-    /// so a record already in iCloud is saved over instead of being added a second time, and the
-    /// newest queue entry of an object replaces its older ones.
     func pendingUploadEnqueueAll(tables: [String]) throws {
-        try db.run(transaction: { [weak self] in
-            guard let self else { return }
-
-            let row = try $0.getRow(on: UploadQueue.Properties.id.max(), fromTable: UploadQueue.tableName)
-            var startId = row[0].int64Value
-            for table in Storage.syncableTables where tables.contains(table.tableName) {
-                guard try db.isTableExists(table.tableName) else { continue }
-                startId = try initializeMigrationUploadQueue(table: table, handle: $0, startId: startId + 1)
-            }
+        let matched = Storage.syncableTables.filter { tables.contains($0.tableName) }
+        try db.run(transaction: { [self] handle in
+            try Storage.enqueueAllRows(for: matched, db: db, handle: handle)
         })
-
         uploadQueueEnqueueHandler?()
     }
 
-    private func initializeMigrationUploadQueue<T: Syncable & SyncQueryable>(
-        table _: T.Type,
-        handle: Handle,
-        startId: Int64
-    ) throws -> Int64 {
+    static func enqueueAllRows(for tables: [any Syncable.Type], db: Database, handle: Handle? = nil) throws {
+        let currentMax = if let handle { try maxUploadQueueId(on: handle) } else { try maxUploadQueueId(on: db) }
+        var nextId = currentMax + 1
+        for table in tables where try db.isTableExists(table.tableName) {
+            nextId = try enqueueRows(of: table, db: db, handle: handle, startId: nextId)
+        }
+    }
+
+    private static func enqueueRows<T: Syncable>(of _: T.Type, db: Database, handle: Handle?, startId: Int64) throws -> Int64 {
         let batchSize = 500
+        var nextId = startId
         var lastObjectId: String?
         var lastCreation: Date?
-        var innerStartId = startId
-        var lastInsertedRowID = startId
 
         while true {
-            // Page by (creation, objectId) so rows sharing a creation time are
-            // each read exactly once, however many of them there are.
-            let objects: [T] = if let lastObjectId, let lastCreation {
-                try handle.getObjects(
-                    fromTable: T.tableName,
-                    where:
-                    T.SyncQuery.creation > lastCreation
-                        || (T.SyncQuery.creation == lastCreation && T.SyncQuery.objectId > lastObjectId),
-                    orderBy: [
-                        T.SyncQuery.creation.order(.ascending),
-                        T.SyncQuery.objectId.order(.ascending),
-                    ],
-                    limit: batchSize,
-                )
-            } else {
-                try handle.getObjects(
-                    fromTable: T.tableName,
-                    orderBy: [
-                        T.SyncQuery.creation.order(.ascending),
-                        T.SyncQuery.objectId.order(.ascending),
-                    ],
-                    limit: batchSize,
-                )
+            var finished = false
+            func processPage(_ pageHandle: Handle) throws {
+                // Page by (creation, objectId) so rows sharing a timestamp are read once.
+                let order: [any OrderingTermConvertible] = [SyncColumn.creation.order(.ascending), SyncColumn.objectId.order(.ascending)]
+                let condition: WCDBSwift.Expression? = if let lastObjectId, let lastCreation {
+                    SyncColumn.creation > lastCreation || (SyncColumn.creation == lastCreation && SyncColumn.objectId > lastObjectId)
+                } else {
+                    nil
+                }
+                let objects: [T] = try pageHandle.getObjects(fromTable: T.tableName, where: condition, orderBy: order, limit: batchSize)
+                guard !objects.isEmpty else {
+                    finished = true
+                    return
+                }
+                lastObjectId = objects.last?.objectId
+                lastCreation = objects.last?.creation
+                let queues = try objects.map { obj -> UploadQueue in
+                    let queue = try UploadQueue(source: obj, changes: obj.removed ? .delete : .insert)
+                    queue.id = nextId
+                    nextId += 1
+                    return queue
+                }
+                try pageHandle.insert(queues, intoTable: UploadQueue.tableName)
+                if objects.count < batchSize { finished = true }
             }
 
-            guard !objects.isEmpty else {
-                return lastInsertedRowID
-            }
-
-            lastObjectId = objects.last?.objectId
-            lastCreation = objects.last?.creation
-            var queues: [UploadQueue] = []
-            for object in objects {
-                let queue = try UploadQueue(source: object, changes: object.removed ? .delete : .insert)
-                queue.id = innerStartId
-                innerStartId += 1
-                queues.append(queue)
-            }
-
-            try handle.insert(queues, intoTable: UploadQueue.tableName)
-            lastInsertedRowID = handle.lastInsertedRowID
-
-            Logger.database.infoFile("[*] firstMigrationUploadQueue \(T.tableName)  -> batch \(queues.count)")
-            if objects.count < batchSize {
-                break
-            }
+            if let handle { try processPage(handle) } else { try db.run(transaction: processPage) }
+            if finished { break }
         }
-
-        return lastInsertedRowID
+        return nextId
     }
 }

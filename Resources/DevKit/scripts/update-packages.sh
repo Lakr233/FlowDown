@@ -2,38 +2,26 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-
-cd "$SCRIPT_DIR"
-
-while [[ ! -d .git ]] && [[ "$(pwd)" != "/" ]]; do
-    cd ..
-done
+cd "$(dirname "$0")/../../.."
 
 WORKSPACE="${WORKSPACE:-FlowDown.xcworkspace}"
 SCHEME="${SCHEME:-FlowDown}"
-WORKSPACE_RESOLVED="FlowDown.xcworkspace/xcshareddata/swiftpm/Package.resolved"
-PACKAGE_RESOLVED_FILES=(
-    Frameworks/*/Package.resolved
-)
 
-# Xcode re-resolves from the SourcePackages workspace state, not from scratch,
-# so dropping Package.resolved alone keeps every cached pin. Drop the state too.
-typeset -a source_packages
-for variable in CI_DERIVED_DATA_PATH DERIVED_DATA; do
-    derived="${(P)variable:-}"
-    [[ -n "$derived" ]] && source_packages+=("${derived}/SourcePackages")
-done
-source_packages+=(/private/tmp/flowdown-deriveddata/SourcePackages)
-source_packages+=("$HOME"/Library/Developer/Xcode/DerivedData/FlowDown-*/SourcePackages(N))
+# Xcode re-resolves from SourcePackages workspace state, so drop cached workspace-state.json too.
+typeset -a source_packages=(
+    "${CI_DERIVED_DATA_PATH:+${CI_DERIVED_DATA_PATH}/SourcePackages}"
+    "${DERIVED_DATA:+${DERIVED_DATA}/SourcePackages}"
+    /private/tmp/flowdown-deriveddata/SourcePackages
+    "$HOME"/Library/Developer/Xcode/DerivedData/FlowDown-*/SourcePackages(N)
+)
 for dir in "${(@u)source_packages}"; do
-    [[ -f "$dir/workspace-state.json" ]] || continue
+    [[ -n "$dir" && -f "$dir/workspace-state.json" ]] || continue
     echo "[+] clearing cached package state in $dir"
     rm -f "$dir/workspace-state.json"
 done
 
 echo "[+] upgrading workspace packages..."
-rm -f "$WORKSPACE_RESOLVED"
+rm -f "FlowDown.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 xcodebuild \
     -workspace "$WORKSPACE" \
     -scheme "$SCHEME" \
@@ -41,8 +29,8 @@ xcodebuild \
     -resolvePackageDependencies \
     | xcbeautify --is-ci --disable-colored-output --disable-logging
 
-for file in "${PACKAGE_RESOLVED_FILES[@]}"; do
-    package_path="$(dirname "$file")"
+for file in Frameworks/*/Package.resolved; do
+    package_path=$(dirname "$file")
     echo "[+] upgrading $package_path packages..."
     swift package --package-path "$package_path" update
 done

@@ -1,0 +1,75 @@
+import Foundation
+import WCDBSwift
+
+extension Storage {
+    /// Clears synced tables and account-bound sync state after sign-out or account switch.
+    func clearLocalData(tables: [String]) throws {
+        try db.run(transaction: { handle in
+            for table in tables {
+                try handle.delete(fromTable: table)
+            }
+            if !tables.isEmpty {
+                try handle.delete(fromTable: UploadQueue.tableName, where: UploadQueue.Properties.tableName.in(tables))
+            }
+            try handle.delete(fromTable: SyncMetadata.tableName)
+            try handle.delete(fromTable: SyncDeferredDeletion.tableName)
+            try self.resetUploadQueueSequence(on: handle)
+        })
+    }
+}
+
+package extension Storage {
+    func syncMetadataUpdate(_ metadatas: [SyncMetadata], handle: Handle? = nil) throws {
+        guard !metadatas.isEmpty else { return }
+        if let handle {
+            try handle.insertOrReplace(metadatas, intoTable: SyncMetadata.tableName)
+        } else {
+            try db.insertOrReplace(metadatas, intoTable: SyncMetadata.tableName)
+        }
+    }
+
+    func syncMetadataRemoveAll() throws {
+        try db.delete(fromTable: SyncMetadata.tableName)
+    }
+
+    func syncMetadataRemove(zoneName: String, ownerName: String, recordName: String) throws {
+        try db.delete(
+            fromTable: SyncMetadata.tableName,
+            where: SyncMetadata.Properties.recordName == recordName
+                && SyncMetadata.Properties.zoneName == zoneName
+                && SyncMetadata.Properties.ownerName == ownerName,
+        )
+    }
+
+    func findSyncMetadata(zoneName: String, ownerName: String, recordName: String) throws -> SyncMetadata? {
+        try db.getObject(
+            fromTable: SyncMetadata.tableName,
+            where: SyncMetadata.Properties.recordName == recordName
+                && SyncMetadata.Properties.zoneName == zoneName
+                && SyncMetadata.Properties.ownerName == ownerName,
+        )
+    }
+
+    func syncDeferredDeletionSave(_ deletions: [SyncDeferredDeletion]) throws {
+        guard !deletions.isEmpty else { return }
+        try db.insertOrReplace(deletions, intoTable: SyncDeferredDeletion.tableName)
+    }
+
+    func syncDeferredDeletionList(tables: [String]) throws -> [SyncDeferredDeletion] {
+        guard !tables.isEmpty else { return [] }
+        return try db.getObjects(
+            fromTable: SyncDeferredDeletion.tableName,
+            where: SyncDeferredDeletion.Properties.tableName.in(tables),
+        )
+    }
+
+    func syncDeferredDeletionRemove(recordNames: [String], handle: Handle? = nil) throws {
+        guard !recordNames.isEmpty else { return }
+        let condition = SyncDeferredDeletion.Properties.recordName.in(recordNames)
+        if let handle {
+            try handle.delete(fromTable: SyncDeferredDeletion.tableName, where: condition)
+        } else {
+            try db.delete(fromTable: SyncDeferredDeletion.tableName, where: condition)
+        }
+    }
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import plistlib
 import subprocess
 import sys
@@ -15,30 +16,26 @@ def log(message: str) -> None:
 
 
 def version_key(value: str) -> tuple:
-    parts = []
-    for segment in value.split('.'):
-        parts.append(int(segment) if segment.isdigit() else segment)
-    return tuple(parts)
+    return tuple(int(part) if part.isdigit() else part for part in value.split("."))
 
 
 def discover_xcodes() -> list[Path]:
     if not APPLICATIONS_DIR.is_dir():
         return []
-    bundles = []
-    for path in APPLICATIONS_DIR.iterdir():
+    bundles: list[Path] = []
+    for path in sorted(APPLICATIONS_DIR.iterdir(), key=lambda p: p.name):
         if not path.is_dir() or not path.name.startswith("Xcode") or path.suffix != ".app":
             continue
         if path.is_symlink():
             log(f"skipping {path} (symlink)")
-            continue
-        if "beta" in path.name.lower():
+        elif "beta" in path.name.lower():
             log(f"skipping {path} (beta build)")
-            continue
-        bundles.append(path)
-    return sorted(bundles, key=lambda p: p.name)
+        else:
+            bundles.append(path)
+    return bundles
 
 
-def read_metadata(bundle: Path):
+def read_metadata(bundle: Path) -> dict | None:
     plist_path = bundle / "Contents/Info.plist"
     if not plist_path.is_file():
         log(f"skipping {bundle} (no Info.plist)")
@@ -52,11 +49,9 @@ def read_metadata(bundle: Path):
 
     version = str(plist.get("CFBundleShortVersionString", "")).strip()
     build = str(plist.get("CFBundleVersion", "")).strip()
-
     if not version:
         log(f"skipping {bundle} (no version)")
         return None
-
     return {
         "path": bundle,
         "version": version,
@@ -65,19 +60,13 @@ def read_metadata(bundle: Path):
     }
 
 
-def select_newest(candidates):
-    return sorted(candidates, key=lambda item: item["sort_key"])[-1]
-
-
 def main() -> int:
-    import os
-
     bundles = discover_xcodes()
     if not bundles:
         print("[-] no Xcode installations found under /Applications", file=sys.stderr)
         return 1
 
-    candidates = [meta for meta in (read_metadata(bundle) for bundle in bundles) if meta]
+    candidates = [meta for bundle in bundles if (meta := read_metadata(bundle))]
     if not candidates:
         print("[-] no Xcode installations with readable versions found", file=sys.stderr)
         return 1
@@ -86,30 +75,23 @@ def main() -> int:
     if xcode_version:
         filtered = [c for c in candidates if c["version"].startswith(xcode_version)]
         if not filtered:
-            print(
-                f"[-] no Xcode matching version prefix '{xcode_version}' "
-                f"(available: {', '.join(c['version'] for c in candidates)})",
-                file=sys.stderr,
-            )
+            available = ", ".join(c["version"] for c in candidates)
+            print(f"[-] no Xcode matching version prefix '{xcode_version}' (available: {available})", file=sys.stderr)
             return 1
         log(f"filtering to Xcode versions matching '{xcode_version}' ({len(filtered)} found)")
         candidates = filtered
 
-    newest = select_newest(candidates)
-
-    xcode_path = newest["path"]
-    developer_dir = xcode_path / "Contents/Developer"
+    newest = max(candidates, key=lambda item: item["sort_key"])
+    developer_dir = newest["path"] / "Contents/Developer"
     if not developer_dir.is_dir():
-        print(f"[-] developer directory missing for {xcode_path}", file=sys.stderr)
+        print(f"[-] developer directory missing for {newest['path']}", file=sys.stderr)
         return 1
 
-    log(f"selecting Xcode {newest['version']} (build {newest['build']}) at {xcode_path}")
-
+    log(f"selecting Xcode {newest['version']} (build {newest['build']}) at {newest['path']}")
     subprocess.run(["sudo", "xcode-select", "-s", str(developer_dir)], check=True)
     selected = subprocess.run(["xcode-select", "-p"], check=True, capture_output=True, text=True)
     log(f"xcode-select set to {selected.stdout.strip()}")
     subprocess.run(["xcodebuild", "-version"], check=True)
-
     return 0
 
 

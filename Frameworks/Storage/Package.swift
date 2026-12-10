@@ -6,8 +6,8 @@ let package = Package(
     name: "Storage",
     platforms: [
         .macOS(.v14),
-        .iOS(.v16),
-        .macCatalyst(.v16),
+        .iOS(.v17),
+        .macCatalyst(.v17),
     ],
     products: [
         .library(name: "Storage", type: .dynamic, targets: ["Storage"]),

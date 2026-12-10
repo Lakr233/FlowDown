@@ -1,311 +1,196 @@
-//
-//  MockSyncEngine.swift
-//  Storage
-//
-//  Created by king on 2025/10/15.
-//
-
 import CloudKit
 import OrderedCollections
+import os
 
-@available(iOS 17, macCatalyst 17, macOS 14, tvOS 17, watchOS 10, *)
+package final class MockCloudContainer: CloudContainer {
+    private static let containers = OSAllocatedUnfairLock<[String: MockCloudContainer]>(initialState: [:])
+    private let accountStatusLock: OSAllocatedUnfairLock<CKAccountStatus>
+
+    package let containerIdentifier: String?
+    package let privateCloudDatabase: MockCloudDatabase
+
+    private init(unregisteredAccountStatus accountStatus: CKAccountStatus, containerIdentifier: String?, privateCloudDatabase: MockCloudDatabase) {
+        accountStatusLock = OSAllocatedUnfairLock(initialState: accountStatus)
+        self.containerIdentifier = containerIdentifier
+        self.privateCloudDatabase = privateCloudDatabase
+    }
+
+    package convenience init(accountStatus: CKAccountStatus = .available, containerIdentifier: String?, privateCloudDatabase: MockCloudDatabase) {
+        self.init(unregisteredAccountStatus: accountStatus, containerIdentifier: containerIdentifier, privateCloudDatabase: privateCloudDatabase)
+        if let containerIdentifier { Self.containers.withLock { $0[containerIdentifier] = self } }
+    }
+
+    package func accountStatus() async throws -> CKAccountStatus { accountStatusLock.withLock { $0 } }
+
+    package static func createContainer(identifier containerIdentifier: String) -> MockCloudContainer {
+        containers.withLock { map in
+            if let existing = map[containerIdentifier] { return existing }
+            let database = MockCloudDatabase()
+            let container = MockCloudContainer(unregisteredAccountStatus: .available, containerIdentifier: containerIdentifier, privateCloudDatabase: database)
+            database.set(container: container)
+            map[containerIdentifier] = container
+            return container
+        }
+    }
+
+    package static func == (lhs: MockCloudContainer, rhs: MockCloudContainer) -> Bool { lhs === rhs }
+    package func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+}
+
+package final class MockCloudDatabase: CloudDatabase {
+    private struct WeakContainer: @unchecked Sendable { weak var value: MockCloudContainer? }
+
+    private let records = OSAllocatedUnfairLock<[CKRecordZone.ID: [CKRecord.ID: CKRecord]]>(initialState: [:])
+    private let containerBox = OSAllocatedUnfairLock<WeakContainer>(initialState: WeakContainer())
+
+    package init() {}
+
+    package func set(container: MockCloudContainer) {
+        containerBox.withLock {
+            precondition($0.value == nil)
+            $0.value = container
+        }
+    }
+
+    private func requireAvailableAccount() async throws {
+        guard let container = containerBox.withLock({ $0.value }) else { return }
+        let status = try await container.accountStatus()
+        guard status == .available else {
+            throw status == .temporarilyUnavailable ? CKError(.accountTemporarilyUnavailable) : CKError(.notAuthenticated)
+        }
+    }
+
+    package func allRecordZones() async throws -> [CKRecordZone] {
+        try await requireAvailableAccount()
+        return records.withLock { $0.keys.map { CKRecordZone(zoneID: $0) } }
+    }
+
+    func applyZoneChanges(saving zonesToSave: [CKRecordZone], deleting zoneIDsToDelete: [CKRecordZone.ID]) async throws -> (
+        saved: [CKRecordZone], deleted: [CKRecordZone.ID], failedDeletes: [CKRecordZone.ID: CKError],
+    ) {
+        try await requireAvailableAccount()
+        return records.withLock { storage in
+            var deleted: [CKRecordZone.ID] = []
+            var failedDeletes: [CKRecordZone.ID: CKError] = [:]
+            for zone in zonesToSave { storage[zone.zoneID] = storage[zone.zoneID] ?? [:] }
+            for zoneID in zoneIDsToDelete {
+                guard storage[zoneID] != nil else {
+                    failedDeletes[zoneID] = CKError(.zoneNotFound)
+                    continue
+                }
+                storage[zoneID] = nil
+                deleted.append(zoneID)
+            }
+            return (zonesToSave, deleted, failedDeletes)
+        }
+    }
+
+    func applyRecordChanges(saving recordsToSave: [CKRecord], deleting recordIDsToDelete: [CKRecord.ID]) async throws -> (
+        saved: [CKRecord], failedSaves: [(record: CKRecord, error: CKError)],
+        deleted: [CKRecord.ID], failedDeletes: [CKRecord.ID: CKError],
+    ) {
+        try await requireAvailableAccount()
+        return records.withLock { storage in
+            var saved: [CKRecord] = []
+            var failedSaves: [(record: CKRecord, error: CKError)] = []
+            var deleted: [CKRecord.ID] = []
+            var failedDeletes: [CKRecord.ID: CKError] = [:]
+            let now = Date.now
+
+            for record in recordsToSave {
+                guard storage[record.recordID.zoneID] != nil else {
+                    failedSaves.append((record, CKError(.zoneNotFound)))
+                    continue
+                }
+                guard let copy = record.copy() as? CKRecord else { fatalError("Could not copy CKRecord.") }
+                if copy.creationDate == nil { copy[CKRecord.SystemFieldKey.creationDate] = now }
+                copy[CKRecord.SystemFieldKey.modificationDate] = now
+                storage[record.recordID.zoneID]?[record.recordID] = copy
+                saved.append(copy)
+            }
+            for recordID in recordIDsToDelete {
+                guard storage[recordID.zoneID] != nil else {
+                    failedDeletes[recordID] = CKError(.zoneNotFound)
+                    continue
+                }
+                storage[recordID.zoneID]?[recordID] = nil
+                deleted.append(recordID)
+            }
+            return (saved, failedSaves, deleted, failedDeletes)
+        }
+    }
+
+    package nonisolated static func == (lhs: MockCloudDatabase, rhs: MockCloudDatabase) -> Bool { lhs === rhs }
+    package nonisolated func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+}
+
 package final class MockSyncEngine: SyncEngineProtocol {
     package let database: MockCloudDatabase
     package let parentSyncEngine: SyncEngine
-    package let _state: LockIsolated<MockSyncEngineState>
-    package let _delegate: LockIsolated<(any SyncEngineDelegate)?>
-    package var automaticallySync: Bool {
-        get {
-            scheduleTask.withValue { task in
-                task != nil
-            }
-        }
-        set {
-            scheduleTask.withValue { task in
-                if !newValue {
-                    task?.cancel()
-                    task = nil
-                    return
-                }
+    package let state: MockSyncEngineState
+    package let delegate: (any SyncEngineDelegate)?
+    package var description: String { "\(type(of: self))" }
 
-                if task != nil {
-                    return
-                }
-
-                task = Task {
-                    while true {
-                        try await Task.sleep(nanoseconds: 10 * 1_000_000_000)
-                        try await self.autoFetchChanges()
-                        try await self.autoSendChanges()
-                    }
-                }
-            }
-        }
-    }
-
-    let scheduleTask: LockIsolated<Task<Void, Error>?> = .init(nil)
-
-    package var description: String {
-        "\(type(of: self))"
-    }
-
-    package var state: MockSyncEngineState {
-        _state.withValue(\.self)
-    }
-
-    package var delegate: (any SyncEngineDelegate)? {
-        _delegate.withValue(\.self)
-    }
-
-    package init(
-        database: MockCloudDatabase,
-        parentSyncEngine: SyncEngine,
-        state: MockSyncEngineState,
-        delegate: any SyncEngineDelegate
-    ) {
+    package init(database: MockCloudDatabase, parentSyncEngine: SyncEngine, state: MockSyncEngineState, delegate: any SyncEngineDelegate) {
         self.database = database
         self.parentSyncEngine = parentSyncEngine
-        _state = LockIsolated(state)
-        _delegate = LockIsolated(delegate)
-    }
-
-    private func processPendingDatabaseChanges(
-        reason: CKSyncEngine.SyncReason,
-        options _: CKSyncEngine.SendChangesOptions
-    ) async throws {
-        Logger.syncEngine.infoFile("Will Processing database changes by reason: \(reason)")
-        let pendingDatabaseChanges = state.pendingDatabaseChanges
-        guard !pendingDatabaseChanges.isEmpty else {
-            Logger.syncEngine.infoFile("Processing empty set of database changes.")
-            return
-        }
-
-        var recordZonesToSave: [CKRecordZone] = []
-        var recordZoneIDsToDelete: [CKRecordZone.ID] = []
-        for change in pendingDatabaseChanges {
-            switch change {
-            case let .saveZone(zone):
-                recordZonesToSave.append(zone)
-            case let .deleteZone(zoneId):
-                recordZoneIDsToDelete.append(zoneId)
-            default:
-                break
-            }
-        }
-
-        if recordZonesToSave.isEmpty, recordZoneIDsToDelete.isEmpty {
-            return
-        }
-
-        try Task.checkCancellation()
-
-        Logger.syncEngine.infoFile("will sent saveZone: \(recordZonesToSave) deleteZone: \(recordZoneIDsToDelete)")
-
-        let (saveResults, deleteResults) = try await database.modifyRecordZones(
-            saving: recordZonesToSave,
-            deleting: recordZoneIDsToDelete
-        )
-
-        if saveResults.isEmpty, deleteResults.isEmpty {
-            return
-        }
-
-        try Task.checkCancellation()
-
-        var savedZones: [CKRecordZone] = []
-        var failedZoneSaves: [(zone: CKRecordZone, error: CKError)] = []
-        var deletedZoneIDs: [CKRecordZone.ID] = []
-        var failedZoneDeletes: [CKRecordZone.ID: CKError] = [:]
-        for (zoneID, result) in saveResults {
-            switch result {
-            case let .success(zone):
-                savedZones.append(zone)
-            case let .failure(error as CKError):
-                guard let zone = recordZonesToSave.first(where: { $0.zoneID == zoneID })
-                else { fatalError("\(zoneID.debugDescription) not found in pending changes") }
-                failedZoneSaves.append((zone: zone, error: error))
-            case .failure:
-                fatalError("Mocks should only raise 'CKError' values.")
-            }
-        }
-        for (zoneID, result) in deleteResults {
-            switch result {
-            case .success:
-                deletedZoneIDs.append(zoneID)
-            case let .failure(error as CKError):
-                failedZoneDeletes[zoneID] = error
-            case .failure:
-                fatalError("Mocks should only raise 'CKError' values.")
-            }
-        }
-
-        state.remove(pendingDatabaseChanges: savedZones.map { .saveZone($0) })
-        state.remove(pendingDatabaseChanges: deletedZoneIDs.map { .deleteZone($0) })
-
-        let event = SyncEngine.Event.sentDatabaseChanges(
-            savedZones: savedZones,
-            failedZoneSaves: failedZoneSaves,
-            deletedZoneIDs: deletedZoneIDs,
-            failedZoneDeletes: failedZoneDeletes,
-        )
-
-        await parentSyncEngine.handleEvent(event, syncEngine: self)
-    }
-
-    private func processPendingRecordZoneChanges(
-        reason: CKSyncEngine.SyncReason,
-        options: CKSyncEngine.SendChangesOptions
-    ) async throws {
-        Logger.syncEngine.infoFile("Will Processing record zone changes by reason: \(reason)")
-        let pendingRecordZoneChanges = state.pendingRecordZoneChanges
-        guard !pendingRecordZoneChanges.isEmpty else {
-            Logger.syncEngine.infoFile("Processing empty set of record zone changes.")
-            return
-        }
-
-        guard let delegate else { return }
-
-        let batch = await delegate.nextRecordZoneChangeBatch(reason: reason, options: options, syncEngine: self)
-        guard let batch else {
-            Logger.syncEngine.infoFile("Processing empty batch of record zone changes.")
-            return
-        }
-
-        try Task.checkCancellation()
-
-        let (saveResults, deleteResults) = try await database.modifyRecords(
-            saving: batch.recordsToSave,
-            deleting: batch.recordIDsToDelete,
-            savePolicy: .ifServerRecordUnchanged,
-            atomically: batch.atomicByZone,
-        )
-
-        if saveResults.isEmpty, deleteResults.isEmpty {
-            return
-        }
-
-        try Task.checkCancellation()
-
-        var savedRecords: [CKRecord] = []
-        var failedRecordSaves: [(record: CKRecord, error: CKError)] = []
-        var deletedRecordIDs: [CKRecord.ID] = []
-        var failedRecordDeletes: [CKRecord.ID: CKError] = [:]
-        for (recordID, result) in saveResults {
-            switch result {
-            case let .success(record):
-                savedRecords.append(record)
-            case let .failure(error as CKError):
-                guard let record = batch.recordsToSave.first(where: { $0.recordID == recordID })
-                else { fatalError("\(recordID.debugDescription) not found in pending changes") }
-                failedRecordSaves.append((record: record, error: error))
-            case .failure:
-                fatalError("Mocks should only raise 'CKError' values.")
-            }
-        }
-        for (recordID, result) in deleteResults {
-            switch result {
-            case .success:
-                deletedRecordIDs.append(recordID)
-            case let .failure(error as CKError):
-                failedRecordDeletes[recordID] = error
-            case .failure:
-                fatalError("Mocks should only raise 'CKError' values.")
-            }
-        }
-
-        state.remove(
-            pendingRecordZoneChanges: savedRecords.compactMap {
-                guard let sentQueueId = $0.sentQueueId else {
-                    return nil
-                }
-
-                return .saveRecord(CKRecord.ID(recordName: sentQueueId, zoneID: $0.recordID.zoneID))
-            },
-        )
-
-        state.remove(
-            pendingRecordZoneChanges: deletedRecordIDs.map { .deleteRecord($0) },
-        )
-
-        let event = SyncEngine.Event.sentRecordZoneChanges(
-            savedRecords: savedRecords,
-            failedRecordSaves: failedRecordSaves,
-            deletedRecordIDs: deletedRecordIDs,
-            failedRecordDeletes: failedRecordDeletes,
-        )
-
-        await parentSyncEngine.handleEvent(event, syncEngine: self)
-    }
-
-    private func autoFetchChanges() async throws {}
-
-    private func autoSendChanges() async throws {
-        try await processPendingDatabaseChanges(reason: .scheduled, options: .init())
-        try await processPendingRecordZoneChanges(reason: .scheduled, options: .init())
+        self.state = state
+        self.delegate = delegate
     }
 
     package func cancelOperations() async {}
-
-    package func performingFetchChanges() async throws {
-        guard let delegate else {
-            try await performingFetchChanges(.init())
-            return
-        }
-
-        let options = await delegate.nextFetchChangesOptions(reason: .manual, options: .init(), syncEngine: self)
-        try await performingFetchChanges(options)
-    }
-
-    package func performingFetchChanges(_: CKSyncEngine.FetchChangesOptions) async throws {}
+    package func performingFetchChanges() async throws {}
 
     package func performingSendChanges() async throws {
-        try await performingSendChanges(.init())
-    }
+        var zonesToSave: [CKRecordZone] = []
+        var zoneIDsToDelete: [CKRecordZone.ID] = []
+        for change in state.pendingDatabaseChanges {
+            switch change {
+            case let .saveZone(zone): zonesToSave.append(zone)
+            case let .deleteZone(zoneID): zoneIDsToDelete.append(zoneID)
+            default: break
+            }
+        }
+        if !zonesToSave.isEmpty || !zoneIDsToDelete.isEmpty {
+            try Task.checkCancellation()
+            let result = try await database.applyZoneChanges(saving: zonesToSave, deleting: zoneIDsToDelete)
+            try Task.checkCancellation()
+            state.remove(pendingDatabaseChanges: result.saved.map { .saveZone($0) } + result.deleted.map { .deleteZone($0) })
+            await parentSyncEngine.handleEvent(
+                .sentDatabaseChanges(savedZones: result.saved, failedZoneSaves: [], deletedZoneIDs: result.deleted, failedZoneDeletes: result.failedDeletes),
+                syncEngine: self,
+            )
+        }
 
-    package func performingSendChanges(_ options: CKSyncEngine.SendChangesOptions) async throws {
-        try await processPendingDatabaseChanges(reason: .manual, options: options)
-        try await processPendingRecordZoneChanges(reason: .manual, options: options)
+        guard !state.pendingRecordZoneChanges.isEmpty, let delegate,
+              let batch = await delegate.nextRecordZoneChangeBatch(reason: .manual, options: .init(), syncEngine: self)
+        else { return }
+        try Task.checkCancellation()
+        let result = try await database.applyRecordChanges(saving: batch.recordsToSave, deleting: batch.recordIDsToDelete)
+        try Task.checkCancellation()
+        state.remove(pendingRecordZoneChanges: result.saved.compactMap { record in
+            record.sentQueueId.map { .saveRecord(CKRecord.ID(recordName: $0, zoneID: record.recordID.zoneID)) }
+        } + result.deleted.map { .deleteRecord($0) })
+        await parentSyncEngine.handleEvent(
+            .sentRecordZoneChanges(savedRecords: result.saved, failedRecordSaves: result.failedSaves, deletedRecordIDs: result.deleted, failedRecordDeletes: result.failedDeletes),
+            syncEngine: self,
+        )
     }
 }
 
-@available(iOS 17, macCatalyst 17, macOS 14, tvOS 17, watchOS 10, *)
 package final class MockSyncEngineState: CKSyncEngineStateProtocol {
-    package let _pendingRecordZoneChanges = LockIsolated<
-        OrderedSet<CKSyncEngine.PendingRecordZoneChange>,
-    >([])
-    package let _pendingDatabaseChanges = LockIsolated<
-        OrderedSet<CKSyncEngine.PendingDatabaseChange>,
-    >([])
-
-    package var pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange] {
-        _pendingRecordZoneChanges.withValue { Array($0) }
+    private struct Store: Sendable {
+        var recordZoneChanges: OrderedSet<CKSyncEngine.PendingRecordZoneChange> = []
+        var databaseChanges: OrderedSet<CKSyncEngine.PendingDatabaseChange> = []
     }
 
-    package var pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange] {
-        _pendingDatabaseChanges.withValue { Array($0) }
-    }
+    private let lock = OSAllocatedUnfairLock(initialState: Store())
 
-    package func add(pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange]) {
-        _pendingRecordZoneChanges.withValue {
-            $0.append(contentsOf: pendingRecordZoneChanges)
-        }
-    }
-
-    package func remove(pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange]) {
-        _pendingRecordZoneChanges.withValue {
-            $0.subtract(pendingRecordZoneChanges)
-        }
-    }
-
-    package func add(pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange]) {
-        _pendingDatabaseChanges.withValue {
-            $0.append(contentsOf: pendingDatabaseChanges)
-        }
-    }
-
-    package func remove(pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange]) {
-        _pendingDatabaseChanges.withValue {
-            $0.subtract(pendingDatabaseChanges)
-        }
-    }
+    package init() {}
+    package var pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange] { lock.withLock { Array($0.recordZoneChanges) } }
+    package var pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange] { lock.withLock { Array($0.databaseChanges) } }
+    package func add(pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange]) { lock.withLock { $0.recordZoneChanges.append(contentsOf: pendingRecordZoneChanges) } }
+    package func remove(pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange]) { lock.withLock { $0.recordZoneChanges.subtract(pendingRecordZoneChanges) } }
+    package func add(pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange]) { lock.withLock { $0.databaseChanges.append(contentsOf: pendingDatabaseChanges) } }
+    package func remove(pendingDatabaseChanges: [CKSyncEngine.PendingDatabaseChange]) { lock.withLock { $0.databaseChanges.subtract(pendingDatabaseChanges) } }
 }
