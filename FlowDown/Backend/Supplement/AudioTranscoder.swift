@@ -3,117 +3,38 @@ import CoreMedia
 import Foundation
 import UniformTypeIdentifiers
 
-enum AudioTranscoderError: Error {
+enum AudioTranscoderError: Error, LocalizedError {
     case assetNotSupported
     case exportFailed(String)
     case readerWriterFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .assetNotSupported: String(localized: "This audio asset is not supported.")
+        case .exportFailed: String(localized: "Failed to export the audio recording.")
+        case .readerWriterFailed: String(localized: "Failed to transcode the audio recording.")
+        }
+    }
 }
 
 enum AudioTranscoder {
     enum OutputFormat {
-        case mediumQualityM4A
-        case compressedQualityWAV
+        case mediumQualityM4A, compressedQualityWAV
 
-        var fileType: AVFileType {
-            switch self {
-            case .mediumQualityM4A:
-                .m4a
-            case .compressedQualityWAV:
-                .wav
-            }
-        }
-
-        var fileExtension: String {
-            switch self {
-            case .mediumQualityM4A:
-                "m4a"
-            case .compressedQualityWAV:
-                "wav"
-            }
-        }
-
-        var preferredExportPresets: [String] {
-            switch self {
-            case .mediumQualityM4A:
-                [
-                    AVAssetExportPresetAppleM4A,
-                    AVAssetExportPresetMediumQuality,
-                    AVAssetExportPresetPassthrough,
-                ]
-            case .compressedQualityWAV:
-                [
-                    AVAssetExportPresetPassthrough,
-                    AVAssetExportPresetMediumQuality,
-                ]
-            }
-        }
-
-        var optimizeForNetworkUse: Bool {
-            switch self {
-            case .mediumQualityM4A:
-                true
-            case .compressedQualityWAV:
-                false
-            }
-        }
+        var fileType: AVFileType { self == .mediumQualityM4A ? .m4a : .wav }
+        var fileExtension: String { self == .mediumQualityM4A ? "m4a" : "wav" }
+        var targetSampleRate: Double { self == .mediumQualityM4A ? 16000.0 : 8000.0 }
+        func targetChannelCount(from detected: Int) -> Int { self == .mediumQualityM4A ? max(1, min(detected > 0 ? detected : 1, 2)) : 1 }
 
         func readerOutputSettings(sampleRate: Double, channelCount: Int) -> [String: Any] {
-            [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: channelCount,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsNonInterleaved: false,
-            ]
+            [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: sampleRate, AVNumberOfChannelsKey: channelCount,
+             AVLinearPCMBitDepthKey: 16, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsFloatKey: false, AVLinearPCMIsNonInterleaved: false]
         }
 
         func writerOutputSettings(sampleRate: Double, channelCount: Int) -> [String: Any] {
-            switch self {
-            case .mediumQualityM4A:
-                [
-                    AVFormatIDKey: kAudioFormatMPEG4AAC,
-                    AVSampleRateKey: sampleRate,
-                    AVNumberOfChannelsKey: channelCount,
-                    AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
-                    AVEncoderBitRateKey: bitRate(for: channelCount),
-                ]
-            case .compressedQualityWAV:
-                readerOutputSettings(sampleRate: sampleRate, channelCount: channelCount)
-            }
-        }
-
-        /// Fixed by the profile; the source rate never affects it.
-        var targetSampleRate: Double {
-            switch self {
-            case .mediumQualityM4A:
-                16000.0
-            case .compressedQualityWAV:
-                8000.0
-            }
-        }
-
-        func targetChannelCount(from detected: Int) -> Int {
-            switch self {
-            case .mediumQualityM4A:
-                let source = detected > 0 ? detected : 1
-                return max(1, min(source, 2))
-            case .compressedQualityWAV:
-                return 1
-            }
-        }
-
-        private func bitRate(for channelCount: Int) -> Int {
-            let channels = max(channelCount, 1)
-            return max(64000 * channels, 64000)
-        }
-    }
-
-    private final class UncheckedSendableBox<T>: @unchecked Sendable {
-        let value: T
-        init(_ value: T) {
-            self.value = value
+            guard self == .mediumQualityM4A else { return readerOutputSettings(sampleRate: sampleRate, channelCount: channelCount) }
+            return [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: sampleRate, AVNumberOfChannelsKey: channelCount,
+                    AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue, AVEncoderBitRateKey: max(64000 * max(channelCount, 1), 64000)]
         }
     }
 
@@ -123,213 +44,122 @@ enum AudioTranscoder {
         let format: String
     }
 
-    static func transcode(
-        data: Data,
-        fileExtension: String?,
-        output: OutputFormat = .mediumQualityM4A,
-    ) async throws -> Result {
-        try await withWorkingDirectory { directory in
-            let sanitizedExtension = sanitizedInputExtension(fileExtension)
-            let inputURL = makeInputURL(in: directory, fileExtension: sanitizedExtension)
-            try data.write(to: inputURL, options: .atomic)
-
-            let sourceURL = try await resolveSourceURL(
-                for: data,
-                originalURL: inputURL,
-                providedExtension: sanitizedExtension,
-                workingDirectory: directory,
-            )
-
-            return try await transcode(sourceURL: sourceURL, output: output, workingDirectory: directory)
-        }
-    }
-
     static func transcode(url: URL, output: OutputFormat = .mediumQualityM4A) async throws -> Result {
-        let data = try Data(contentsOf: url)
-        let ext = url.pathExtension.isEmpty ? nil : url.pathExtension
-        return try await transcode(data: data, fileExtension: ext, output: output)
+        try await transcode(data: Data(contentsOf: url), fileExtension: url.pathExtension.isEmpty ? nil : url.pathExtension, output: output)
     }
 
-    private static func transcode(
-        sourceURL: URL,
-        output: OutputFormat,
-        workingDirectory: URL,
-    ) async throws -> Result {
+    static func transcode(data: Data, fileExtension: String?, output: OutputFormat = .mediumQualityM4A) async throws -> Result {
+        let directory = disposableResourcesDir.appendingPathComponent("AudioTranscoder", isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let provided = fileExtension?.nilIfEmpty?.lowercased()
+        let inputURL = provided.map { directory.appendingPathComponent("input").appendingPathExtension($0) } ?? directory.appendingPathComponent("input")
+        try data.write(to: inputURL, options: .atomic)
+        let sourceURL = try await resolveSourceURL(for: data, originalURL: inputURL, providedExtension: provided, workingDirectory: directory)
+
         let asset = AVURLAsset(url: sourceURL)
-        guard try await asset.load(.isExportable) else {
+        guard try await asset.load(.isExportable), let track = try await asset.loadTracks(withMediaType: .audio).first else {
             throw AudioTranscoderError.assetNotSupported
         }
-        let tracks = try await asset.loadTracks(withMediaType: .audio)
-        guard let track = tracks.first else {
-            throw AudioTranscoderError.assetNotSupported
-        }
-        let formatDescriptions = try await track.load(.formatDescriptions)
-        let detectedChannelCount = detectedChannelCount(from: formatDescriptions)
-        let sampleRate = output.targetSampleRate
-        let channelCount = output.targetChannelCount(from: detectedChannelCount)
+        let detectedChannels = (try await track.load(.formatDescriptions)).compactMap { desc -> Int? in
+            guard CMFormatDescriptionGetMediaType(desc) == kCMMediaType_Audio,
+                  let stream = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee
+            else { return nil }
+            let channels = Int(stream.mChannelsPerFrame)
+            return channels > 0 ? channels : nil
+        }.first ?? 0
 
-        if let exported = try await exportUsingAssetExportSession(
-            asset: asset,
-            output: output,
-            workingDirectory: workingDirectory,
-        ) {
-            return exported
-        }
-
+        if let exported = try await exportUsingAssetExportSession(asset: asset, output: output, workingDirectory: directory) { return exported }
         return try await exportUsingReaderWriter(
-            asset: asset,
-            track: track,
-            sampleRate: sampleRate,
-            channelCount: channelCount,
-            output: output,
-            workingDirectory: workingDirectory,
+            asset: asset, track: track, sampleRate: output.targetSampleRate,
+            channelCount: output.targetChannelCount(from: detectedChannels), output: output, workingDirectory: directory,
         )
     }
 
-    private static func exportUsingAssetExportSession(
-        asset: AVAsset,
-        output: OutputFormat,
-        workingDirectory: URL,
-    ) async throws -> Result? {
-        guard output != .compressedQualityWAV else {
-            return nil
-        }
+    private static func exportUsingAssetExportSession(asset: AVAsset, output: OutputFormat, workingDirectory: URL) async throws -> Result? {
+        guard output == .mediumQualityM4A else { return nil }
+        var visited: Set<String> = []
+        let presets = [AVAssetExportPresetAppleM4A, AVAssetExportPresetMediumQuality, AVAssetExportPresetPassthrough] + AVAssetExportSession.allExportPresets()
 
-        var visitedPresets: Set<String> = []
-        let presets = output.preferredExportPresets + AVAssetExportSession.allExportPresets()
-
-        for preset in presets where visitedPresets.insert(preset).inserted {
-            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else { continue }
-            guard session.supportedFileTypes.contains(output.fileType) else { continue }
-
-            let outputURL = workingDirectory
-                .appendingPathComponent("export")
-                .appendingPathExtension(output.fileExtension)
-            if FileManager.default.fileExists(atPath: outputURL.path) {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
-
+        for preset in presets where visited.insert(preset).inserted {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset), session.supportedFileTypes.contains(output.fileType) else { continue }
+            let outputURL = workingDirectory.appendingPathComponent("export").appendingPathExtension(output.fileExtension)
+            try? FileManager.default.removeItem(at: outputURL)
             session.outputFileType = output.fileType
             session.outputURL = outputURL
-            session.shouldOptimizeForNetworkUse = output.optimizeForNetworkUse
+            session.shouldOptimizeForNetworkUse = true
             session.audioTimePitchAlgorithm = .timeDomain
-
             do {
-                try await export(using: session)
-            } catch AudioTranscoderError.exportFailed {
-                continue
-            }
+                nonisolated(unsafe) let exportSession = session
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    exportSession.exportAsynchronously {
+                        switch exportSession.status {
+                        case .completed: cont.resume(returning: ())
+                        case .cancelled: cont.resume(throwing: AudioTranscoderError.exportFailed("Cancelled"))
+                        default: cont.resume(throwing: AudioTranscoderError.exportFailed(exportSession.error?.localizedDescription ?? "Unknown Error"))
+                        }
+                    }
+                }
+            } catch AudioTranscoderError.exportFailed { continue }
 
             let duration = try await loadDurationSeconds(of: asset)
-            let data = try await readExportedData(from: outputURL)
+            var lastError: Error?
+            var exportedData: Data?
+            for attempt in 0 ..< 20 {
+                do {
+                    exportedData = try Data(contentsOf: outputURL)
+                    break
+                } catch {
+                    lastError = error
+                    if attempt < 19 { try await Task.sleep(for: .milliseconds(50)) }
+                }
+            }
+            guard let data = exportedData else { throw lastError ?? AudioTranscoderError.exportFailed("Exported file was not created.") }
             try? FileManager.default.removeItem(at: outputURL)
-
             return Result(data: data, duration: duration, format: output.fileExtension)
         }
-
         return nil
     }
 
     private static func exportUsingReaderWriter(
-        asset: AVAsset,
-        track: AVAssetTrack,
-        sampleRate: Double,
-        channelCount: Int,
-        output: OutputFormat,
-        workingDirectory: URL,
+        asset: AVAsset, track: AVAssetTrack, sampleRate: Double, channelCount: Int, output: OutputFormat, workingDirectory: URL,
     ) async throws -> Result {
-        let reader = try AVAssetReader(asset: asset)
-        let readerOutput = AVAssetReaderTrackOutput(
-            track: track,
-            outputSettings: output.readerOutputSettings(sampleRate: sampleRate, channelCount: channelCount),
-        )
+        nonisolated(unsafe) let reader = try AVAssetReader(asset: asset)
+        nonisolated(unsafe) let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: output.readerOutputSettings(sampleRate: sampleRate, channelCount: channelCount))
         readerOutput.alwaysCopiesSampleData = false
-        guard reader.canAdd(readerOutput) else {
-            throw AudioTranscoderError.readerWriterFailed("Unable to add reader output")
-        }
+        guard reader.canAdd(readerOutput) else { throw AudioTranscoderError.readerWriterFailed("Unable to add reader output") }
         reader.add(readerOutput)
 
-        let outputURL = workingDirectory
-            .appendingPathComponent("writer")
-            .appendingPathExtension(output.fileExtension)
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try? FileManager.default.removeItem(at: outputURL)
-        }
-
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: output.fileType)
-        let writerInput = AVAssetWriterInput(
-            mediaType: .audio,
-            outputSettings: output.writerOutputSettings(sampleRate: sampleRate, channelCount: channelCount),
-        )
+        let outputURL = workingDirectory.appendingPathComponent("writer").appendingPathExtension(output.fileExtension)
+        try? FileManager.default.removeItem(at: outputURL)
+        nonisolated(unsafe) let writer = try AVAssetWriter(outputURL: outputURL, fileType: output.fileType)
+        nonisolated(unsafe) let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: output.writerOutputSettings(sampleRate: sampleRate, channelCount: channelCount))
         writerInput.expectsMediaDataInRealTime = false
-        guard writer.canAdd(writerInput) else {
-            throw AudioTranscoderError.readerWriterFailed("Unable to add writer input")
-        }
+        guard writer.canAdd(writerInput) else { throw AudioTranscoderError.readerWriterFailed("Unable to add writer input") }
         writer.add(writerInput)
 
-        let readerBox = UncheckedSendableBox(reader)
-        let readerOutputBox = UncheckedSendableBox(readerOutput)
-        let writerBox = UncheckedSendableBox(writer)
-        let writerInputBox = UncheckedSendableBox(writerInput)
-        let outputURLBox = UncheckedSendableBox(outputURL)
         let duration = try await loadDurationSeconds(of: asset)
-
-        return try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { cont in
             let queue = DispatchQueue(label: "AudioTranscoder.Writer")
-
-            func finish(with error: Error?) {
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    do {
-                        let data = try Data(contentsOf: outputURLBox.value)
-                        try? FileManager.default.removeItem(at: outputURLBox.value)
-                        continuation.resume(returning: Result(
-                            data: data,
-                            duration: duration,
-                            format: output.fileExtension,
-                        ))
-                    } catch {
-                        continuation.resume(
-                            throwing: AudioTranscoderError.readerWriterFailed(error.localizedDescription)
-                        )
-                    }
-                }
+            let finish: @Sendable (Error?) -> Void = { error in
+                if let error { return cont.resume(throwing: error) }
+                do {
+                    let data = try Data(contentsOf: outputURL)
+                    try? FileManager.default.removeItem(at: outputURL)
+                    cont.resume(returning: Result(data: data, duration: duration, format: output.fileExtension))
+                } catch { cont.resume(throwing: AudioTranscoderError.readerWriterFailed(error.localizedDescription)) }
             }
-
-            guard writerBox.value.startWriting() else {
-                finish(with: writerBox.value.error ?? AudioTranscoderError.readerWriterFailed("Failed to start writer"))
-                return
-            }
-            guard readerBox.value.startReading() else {
-                finish(with: readerBox.value.error ?? AudioTranscoderError.readerWriterFailed("Failed to start reader"))
-                return
-            }
-
-            writerBox.value.startSession(atSourceTime: .zero)
-
-            writerInputBox.value.requestMediaDataWhenReady(on: queue) {
-                while writerInputBox.value.isReadyForMoreMediaData {
-                    if let buffer = readerOutputBox.value.copyNextSampleBuffer() {
-                        if !writerInputBox.value.append(buffer) {
-                            finish(
-                                with: writerBox.value.error
-                                    ?? AudioTranscoderError.readerWriterFailed("Failed to append audio sample")
-                            )
-                            return
-                        }
+            guard writer.startWriting() else { return finish(writer.error ?? AudioTranscoderError.readerWriterFailed("Failed to start writer")) }
+            guard reader.startReading() else { return finish(reader.error ?? AudioTranscoderError.readerWriterFailed("Failed to start reader")) }
+            writer.startSession(atSourceTime: .zero)
+            writerInput.requestMediaDataWhenReady(on: queue) {
+                while writerInput.isReadyForMoreMediaData {
+                    if let buffer = readerOutput.copyNextSampleBuffer() {
+                        if !writerInput.append(buffer) { return finish(writer.error ?? AudioTranscoderError.readerWriterFailed("Failed to append audio sample")) }
                     } else {
-                        writerInputBox.value.markAsFinished()
-                        writerBox.value.finishWriting {
-                            if writerBox.value.status == .completed {
-                                finish(with: nil)
-                            } else {
-                                finish(
-                                    with: writerBox.value.error
-                                        ?? AudioTranscoderError.readerWriterFailed("Writer failed")
-                                )
-                            }
-                        }
+                        writerInput.markAsFinished()
+                        writer.finishWriting { finish(writer.status == .completed ? nil : (writer.error ?? AudioTranscoderError.readerWriterFailed("Writer failed"))) }
                         break
                     }
                 }
@@ -337,174 +167,26 @@ enum AudioTranscoder {
         }
     }
 
-    private static func withWorkingDirectory<R>(_ operation: (URL) async throws -> R) async throws -> R {
-        let root = disposableResourcesDir.appendingPathComponent("AudioTranscoder", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    private static func resolveSourceURL(for data: Data, originalURL: URL, providedExtension: String?, workingDirectory: URL) async throws -> URL {
+        func canDecode(_ url: URL) async -> Bool { (try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio).isEmpty) == false }
+        if await canDecode(originalURL) { return originalURL }
 
-        do {
-            let result = try await operation(directory)
-            try? FileManager.default.removeItem(at: directory)
-            return result
-        } catch {
-            try? FileManager.default.removeItem(at: directory)
-            throw error
+        var seen: Set<String> = []
+        let rawExtensions = (providedExtension.map { [$0] + (UTType(filenameExtension: $0)?.tags[.filenameExtension] ?? []) } ?? [])
+            + ["m4a", "aac", "mp3", "wav", "flac", "aiff", "aif", "caf", "ogg", "opus", "amr", "wma"]
+        for ext in rawExtensions {
+            guard let normalized = ext.nilIfEmpty?.lowercased(), seen.insert(normalized).inserted else { continue }
+            let candidateURL = workingDirectory.appendingPathComponent("input").appendingPathExtension(normalized)
+            guard candidateURL != originalURL else { continue }
+            try? FileManager.default.removeItem(at: candidateURL)
+            guard (try? data.write(to: candidateURL, options: .atomic)) != nil else { continue }
+            if await canDecode(candidateURL) { return candidateURL }
         }
-    }
-
-    private static func makeInputURL(in directory: URL, fileExtension: String?) -> URL {
-        var url = directory.appendingPathComponent("input")
-        if let fileExtension, !fileExtension.isEmpty {
-            url.appendPathExtension(fileExtension)
-        }
-        return url
-    }
-
-    private static func sanitizedInputExtension(_ fileExtension: String?) -> String? {
-        guard let fileExtension else { return nil }
-        let trimmed = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed.lowercased()
-    }
-
-    private static func resolveSourceURL(
-        for data: Data,
-        originalURL: URL,
-        providedExtension: String?,
-        workingDirectory: URL,
-    ) async throws -> URL {
-        if await canDecodeAudio(at: originalURL) {
-            return originalURL
-        }
-
-        for ext in candidateExtensions(including: providedExtension) {
-            let candidateURL = workingDirectory
-                .appendingPathComponent("input")
-                .appendingPathExtension(ext)
-
-            if candidateURL == originalURL {
-                continue
-            }
-
-            if FileManager.default.fileExists(atPath: candidateURL.path) {
-                try? FileManager.default.removeItem(at: candidateURL)
-            }
-
-            do {
-                try data.write(to: candidateURL, options: .atomic)
-            } catch {
-                continue
-            }
-
-            if await canDecodeAudio(at: candidateURL) {
-                return candidateURL
-            }
-        }
-
         throw AudioTranscoderError.assetNotSupported
     }
 
-    private static func candidateExtensions(including provided: String?) -> [String] {
-        var seen: Set<String> = []
-        var ordered: [String] = []
-
-        func register(_ ext: String) {
-            let normalized = ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !normalized.isEmpty, !seen.contains(normalized) else { return }
-            seen.insert(normalized)
-            ordered.append(normalized)
-        }
-
-        if let provided {
-            register(provided)
-            if let type = UTType(filenameExtension: provided) {
-                for ext in type.tags[.filenameExtension] ?? [] {
-                    register(ext)
-                }
-            }
-        }
-
-        for ext in ["m4a", "aac", "mp3", "wav", "flac", "aiff", "aif", "caf", "ogg", "opus", "amr", "wma"] {
-            register(ext)
-        }
-
-        return ordered
-    }
-
-    private static func canDecodeAudio(at url: URL) async -> Bool {
-        let asset = AVURLAsset(url: url)
-        do {
-            let tracks = try await asset.loadTracks(withMediaType: .audio)
-            return !tracks.isEmpty
-        } catch {
-            return false
-        }
-    }
-
     private static func loadDurationSeconds(of asset: AVAsset) async throws -> TimeInterval {
-        let duration = try await asset.load(.duration)
-        let seconds = CMTimeGetSeconds(duration)
+        let seconds = CMTimeGetSeconds(try await asset.load(.duration))
         return seconds.isFinite ? seconds : 0
-    }
-
-    private static func readExportedData(from url: URL) async throws -> Data {
-        let retries = 20
-        let delay: Duration = .milliseconds(50)
-        var lastError: Error?
-
-        for attempt in 0 ..< retries {
-            do {
-                return try Data(contentsOf: url)
-            } catch {
-                lastError = error
-                if attempt + 1 < retries {
-                    try await Task.sleep(for: delay)
-                }
-            }
-        }
-
-        throw lastError ?? AudioTranscoderError.exportFailed("Exported file was not created.")
-    }
-
-    private static func detectedChannelCount(from descriptions: [CMFormatDescription]) -> Int {
-        descriptions.compactMap { description -> Int? in
-            guard CMFormatDescriptionGetMediaType(description) == kCMMediaType_Audio,
-                  let stream = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
-            else {
-                return nil
-            }
-            let channels = Int(stream.mChannelsPerFrame)
-            return channels > 0 ? channels : nil
-        }.first ?? 0
-    }
-
-    private static func export(using session: AVAssetExportSession) async throws {
-        let sessionBox = UncheckedSendableBox(session)
-        try await withCheckedThrowingContinuation { continuation in
-            sessionBox.value.exportAsynchronously {
-                switch sessionBox.value.status {
-                case .completed:
-                    continuation.resume(returning: ())
-                case .cancelled:
-                    continuation.resume(throwing: AudioTranscoderError.exportFailed("Cancelled"))
-                default:
-                    let message = sessionBox.value.error?.localizedDescription ?? "Unknown Error"
-                    continuation.resume(throwing: AudioTranscoderError.exportFailed(message))
-                }
-            }
-        }
-    }
-}
-
-extension AudioTranscoderError: LocalizedError {
-    var errorDescription: String? {
-        switch self {
-        case .assetNotSupported:
-            String(localized: "This audio asset is not supported.")
-        case .exportFailed:
-            String(localized: "Failed to export the audio recording.")
-        case .readerWriterFailed:
-            String(localized: "Failed to transcode the audio recording.")
-        }
     }
 }

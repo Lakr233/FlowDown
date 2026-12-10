@@ -1,10 +1,3 @@
-//
-//  AppDelegate.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2024/12/31.
-//
-
 import AlertController
 import ChatClientKit
 import CloudKit
@@ -21,10 +14,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private var templateMenuCancellable: AnyCancellable?
     private var isPresentingExitConfirmation = false
 
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil,
-    ) -> Bool {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
 
         UITableView.appearance().backgroundColor = .clear
@@ -33,13 +23,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         UINavigationBar.appearance().tintColor = .accent
         UISwitch.appearance().onTintColor = .accent
         UIUserInterfaceStyle.subscribeToConfigurableItem()
-
         MLX.GPU.startMemoryPressureMonitoring()
         EditorBehavior.subscribeToConfigurableItem()
         MarkdownTheme.subscribeToConfigurableItem()
         MessageContentWidth.subscribeToConfigurableItem()
         TranslationSettings.subscribeToConfigurableItem()
-        ScrubberConfiguration.setup() // build access control rule
+        ScrubberConfiguration.setup()
         ModelManager.removeRetiredSettings()
         RetiredAudioSettings.remove()
         BrandingLabel.removeRetiredBrandingText()
@@ -49,60 +38,32 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         AlertControllerConfiguration.accentColor = .accent
         AlertControllerConfiguration.backgroundColor = .background
         AlertControllerConfiguration.separatorColor = SeparatorView.color
+        DefaultMessageSanitizerConfiguration.placeholderText = String(localized: "Continue if not finished")
 
-        DefaultMessageSanitizerConfiguration.placeholderText = String(
-            localized: "Continue if not finished",
-        )
-
-        templateMenuCancellable = ChatTemplateManager.shared.$templates
-            .sink { _ in
-                Task { @MainActor in
-                    UIMenuSystem.main.setNeedsRebuild()
-                }
-            }
-
-        application.registerForRemoteNotifications()
-
-        Task {
-            // Once after upgrading from a version with Sync Scope, groups that were kept out of iCloud sync in full.
-            await syncEngine.migrateSyncScopeIfNeeded()
-            if SyncEngine.isSyncEnabled {
-                try? await syncEngine.fetchChanges()
-            }
+        templateMenuCancellable = ChatTemplateManager.shared.$templates.sink { _ in
+            Task { @MainActor in UIMenuSystem.main.setNeedsRebuild() }
         }
-
+        application.registerForRemoteNotifications()
+        Task {
+            await syncEngine.migrateSyncScopeIfNeeded()
+            if SyncEngine.isSyncEnabled { try? await syncEngine.fetchChanges() }
+        }
         sdb.clearDeletedRecords()
         DatabaseShrinkScheduler.install()
-
         return true
     }
 
     func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken _: Data) {
-        guard !RecoveryMode.isActivated else { return }
-        logger.infoFile("Did register for remote notifications")
+        if !RecoveryMode.isActivated { logger.infoFile("Did register for remote notifications") }
     }
-
     func application(_: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        guard !RecoveryMode.isActivated else { return }
-        logger.errorFile("ERROR: Failed to register for notifications: \(error.localizedDescription)")
+        if !RecoveryMode.isActivated { logger.errorFile("ERROR: Failed to register for notifications: \(error.localizedDescription)") }
     }
 
-    func application(
-        _: UIApplication,
-        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
-        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
-    ) {
-        guard let notification = CKNotification(fromRemoteNotificationDictionary: userInfo) else {
-            completionHandler(.noData)
-            return
-        }
+    func application(_: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        guard let notification = CKNotification(fromRemoteNotificationDictionary: userInfo) else { return completionHandler(.noData) }
         logger.infoFile("Received cloudkit notification: \(notification)")
-
-        guard notification.containerIdentifier == CloudKitConfig.containerIdentifier else {
-            completionHandler(.noData)
-            return
-        }
-
+        guard notification.containerIdentifier == CloudKitConfig.containerIdentifier else { return completionHandler(.noData) }
         Task {
             do {
                 logger.infoFile("cloudkit notification fetchChanges")
@@ -116,45 +77,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     #if targetEnvironment(macCatalyst)
-        @objc func terminate(_: Any?) {
-            requestApplicationExit()
-        }
-
-        @objc override func performClose(_: Any?) {
-            requestApplicationExit()
-        }
+        @objc func terminate(_: Any?) { requestApplicationExit() }
+        @objc override func performClose(_: Any?) { requestApplicationExit() }
 
         func requestApplicationExit() {
-            guard ConversationSessionManager.shared.hasExecutingSessions else {
-                terminateApplication()
-            }
-            presentExitConfirmationIfNeeded()
-        }
-
-        private func presentExitConfirmationIfNeeded() {
+            guard ConversationSessionManager.shared.hasExecutingSessions else { terminateApplication() }
             guard !isPresentingExitConfirmation else { return }
-            guard let rootViewController = mainWindow?.rootViewController else {
-                terminateApplication()
-            }
-
+            guard let rootViewController = mainWindow?.rootViewController else { terminateApplication() }
             isPresentingExitConfirmation = true
-
-            let alert = AlertViewController(
-                title: "Exit",
-                message: "Exiting now will interrupt the running conversation.",
-            ) { [weak self] context in
+            let alert = AlertViewController(title: "Exit", message: "Exiting now will interrupt the running conversation.") { [weak self] context in
                 context.addAction(title: "Cancel") {
                     self?.isPresentingExitConfirmation = false
                     context.dispose()
                 }
                 context.addAction(title: "Exit", attribute: .accent) {
                     self?.isPresentingExitConfirmation = false
-                    context.dispose {
-                        terminateApplication()
-                    }
+                    context.dispose { terminateApplication() }
                 }
             }
-
             rootViewController.topMostController.present(alert, animated: true)
         }
     #endif

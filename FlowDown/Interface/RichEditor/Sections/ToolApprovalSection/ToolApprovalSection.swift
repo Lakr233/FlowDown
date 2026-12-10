@@ -1,112 +1,66 @@
-//
-//  ToolApprovalSection.swift
-//  FlowDown
-//
-
+import Foundation
 import UIKit
 
-/// A tool call waiting for the user, shown in place of the input: the
-/// tool, why the model made the call, what it will do, then Don’t Allow
-/// and Allow. Only the decision enters the conversation, on the call's row.
 final class ToolApprovalSection: EditorSectionView {
     var onDecision: ((ModelToolApprovalRequest, ModelToolApprovalDecision) -> Void)?
-
     private(set) var request: ModelToolApprovalRequest?
-    var isPresenting: Bool {
-        request != nil
-    }
+    var isPresenting: Bool { request != nil }
 
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
     private let sourceLabel = UILabel()
     private var detailViews: [UIView] = []
-    /// The text above the buttons; a request taller than half the window
-    /// scrolls from its start, under buttons that stay in place.
     private let textScroll = UIScrollView()
-    private let approveButton = UIButton(type: .system)
-    private let denyButton = UIButton(type: .system)
-
+    private lazy var approveButton = makeActionButton(title: String(localized: "Allow"), filled: true, decision: .approve)
+    private lazy var denyButton = makeActionButton(title: String(localized: "Don’t Allow"), filled: false, decision: .deny)
     private let inset: CGFloat = 14
     private let gap: CGFloat = 10
 
     override func initializeViews() {
         super.initializeViews()
         clipsToBounds = true
-
         iconView.contentMode = .scaleAspectFit
         iconView.tintColor = .accent
         iconView.preferredSymbolConfiguration = .init(textStyle: .headline)
-
-        titleLabel.font = .preferredFont(forTextStyle: .headline)
-        titleLabel.adjustsFontForContentSizeCategory = true
-        titleLabel.numberOfLines = 0
+        configureLabel(titleLabel, style: .headline, color: .label)
         titleLabel.accessibilityTraits.insert(.header)
-
-        sourceLabel.font = .preferredFont(forTextStyle: .subheadline)
-        sourceLabel.adjustsFontForContentSizeCategory = true
-        sourceLabel.textColor = .secondaryLabel
-        sourceLabel.numberOfLines = 0
-
-        var approveStyle = UIButton.Configuration.filled()
-        approveStyle.baseBackgroundColor = .accent
-        // White on the accent, as on any filled iOS button, in both
-        // appearances; semibold at the headline size, for Dynamic Type, to
-        // hold the lighter contrast. The configuration dims it when pressed.
-        approveStyle.baseForegroundColor = .white
-        approveStyle.cornerStyle = .medium
-        approveStyle.titleLineBreakMode = .byTruncatingTail
-        approveStyle.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            let size = UIFont.preferredFont(forTextStyle: .headline).pointSize
-            attributes.font = .systemFont(ofSize: size, weight: .semibold)
-            return attributes
-        }
-        approveButton.configuration = approveStyle
-        approveButton.setTitle(String(localized: "Allow"), for: .normal)
-
-        var denyStyle = UIButton.Configuration.gray()
-        denyStyle.baseForegroundColor = .label
-        denyStyle.cornerStyle = .medium
-        denyStyle.titleLineBreakMode = .byTruncatingTail
-        denyStyle.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = .preferredFont(forTextStyle: .headline)
-            return attributes
-        }
-        denyButton.configuration = denyStyle
-        denyButton.setTitle(String(localized: "Don’t Allow"), for: .normal)
-
-        approveButton.addAction(UIAction { [weak self] _ in self?.decide(.approve) }, for: .touchUpInside)
-        denyButton.addAction(UIAction { [weak self] _ in self?.decide(.deny) }, for: .touchUpInside)
-
+        configureLabel(sourceLabel, style: .subheadline, color: .secondaryLabel)
         textScroll.contentInsetAdjustmentBehavior = .never
-        textScroll.alwaysBounceVertical = false
-        for view in [iconView, titleLabel, sourceLabel] {
-            textScroll.addSubview(view)
-        }
-        for view in [textScroll, denyButton, approveButton] {
-            addSubview(view)
-        }
-
+        [iconView, titleLabel, sourceLabel].forEach(textScroll.addSubview)
+        [textScroll, denyButton, approveButton].forEach(addSubview)
         applyVisibility(false)
-
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
-            self.setNeedsLayout()
-        }
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in self.setNeedsLayout() }
     }
 
-    /// Shows `request`, or hides the card when it is nil.
     func show(_ request: ModelToolApprovalRequest?) {
         guard self.request != request else { return }
         self.request = request
-        if let request {
-            setText(of: request)
-        }
+        if let request { setText(of: request) }
         applyVisibility(isPresenting)
         heightPublisher.send(isPresenting ? layoutContent() : 0)
-        if isPresenting {
-            UIAccessibility.post(notification: .screenChanged, argument: titleLabel)
+        if isPresenting { UIAccessibility.post(notification: .screenChanged, argument: titleLabel) }
+    }
+
+    private func makeActionButton(title: String, filled: Bool, decision: ModelToolApprovalDecision) -> UIButton {
+        var style = filled ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+        if filled { style.baseBackgroundColor = .accent }
+        style.baseForegroundColor = filled ? .white : .label
+        style.cornerStyle = .medium
+        style.titleLineBreakMode = .byTruncatingTail
+        style.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+            var attrs = $0
+            let headline = UIFont.preferredFont(forTextStyle: .headline)
+            attrs.font = filled ? .systemFont(ofSize: headline.pointSize, weight: .semibold) : headline
+            return attrs
         }
+        let button = UIButton(type: .system)
+        button.configuration = style
+        button.setTitle(title, for: .normal)
+        button.addAction(UIAction { [weak self] _ in
+            guard let self, let request else { return }
+            onDecision?(request, decision)
+        }, for: .touchUpInside)
+        return button
     }
 
     private func applyVisibility(_ visible: Bool) {
@@ -120,17 +74,13 @@ final class ToolApprovalSection: EditorSectionView {
         titleLabel.text = request.toolName
         sourceLabel.text = request.source
         sourceLabel.isHidden = request.source == nil
-
         detailViews.forEach { $0.removeFromSuperview() }
         detailViews = []
-        if let reason = request.reason {
-            detailViews.append(makeLabel(reason, style: .body, color: .label))
-        }
+        if let reason = request.reason { detailViews.append(makeLabel(reason, style: .body, color: .label)) }
         if let summary = request.summary {
             detailViews.append(makeLabel(summary, style: .callout, color: .secondaryLabel))
         } else {
-            let rows = ToolArgumentLabel.rows(of: request.arguments, order: request.argumentOrder, title: request.toolName)
-            for row in rows {
+            for row in ToolArgumentLabel.rows(of: request.arguments, order: request.argumentOrder, title: request.toolName) {
                 if let label = row.label {
                     let header = makeLabel(label, style: .footnote, color: .secondaryLabel)
                     header.accessibilityTraits.insert(.header)
@@ -139,75 +89,153 @@ final class ToolApprovalSection: EditorSectionView {
                 detailViews.append(makeLabel(row.value, style: .callout, color: .label))
             }
         }
-        detailViews.forEach { textScroll.addSubview($0) }
+        detailViews.forEach(textScroll.addSubview)
         textScroll.contentOffset = .zero
+    }
+
+    private func configureLabel(_ label: UILabel, style: UIFont.TextStyle, color: UIColor) {
+        label.font = .preferredFont(forTextStyle: style)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = color
+        label.numberOfLines = 0
     }
 
     private func makeLabel(_ text: String, style: UIFont.TextStyle, color: UIColor) -> UILabel {
         let label = UILabel()
         label.text = text
-        label.font = .preferredFont(forTextStyle: style)
-        label.adjustsFontForContentSizeCategory = true
-        label.textColor = color
-        label.numberOfLines = 0
+        configureLabel(label, style: style, color: color)
         return label
-    }
-
-    private func decide(_ decision: ModelToolApprovalDecision) {
-        guard let request else { return }
-        onDecision?(request, decision)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard isPresenting else { return }
-        heightPublisher.send(layoutContent())
+        if isPresenting { heightPublisher.send(layoutContent()) }
     }
 
-    /// Places the content for the current width and returns the height it needs.
     private func layoutContent() -> CGFloat {
         let contentWidth = max(1, bounds.width - inset * 2)
-        func height(of view: UIView, width: CGFloat) -> CGFloat {
-            ceil(view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
-        }
-
+        let fitHeight: (UIView, CGFloat) -> CGFloat = { ceil($0.sizeThatFits(CGSize(width: $1, height: .greatestFiniteMagnitude)).height) }
         let iconSide = ceil(titleLabel.font.lineHeight)
         let titleX = iconSide + 8
         let titleWidth = max(1, contentWidth - titleX)
-        let titleHeight = max(iconSide, height(of: titleLabel, width: titleWidth))
         iconView.frame = CGRect(x: 0, y: 0, width: iconSide, height: iconSide)
-        titleLabel.frame = CGRect(x: titleX, y: 0, width: titleWidth, height: titleHeight)
+        titleLabel.frame = CGRect(x: titleX, y: 0, width: titleWidth, height: max(iconSide, fitHeight(titleLabel, titleWidth)))
         var bottom = titleLabel.frame.maxY
         if !sourceLabel.isHidden {
-            let sourceHeight = height(of: sourceLabel, width: titleWidth)
-            sourceLabel.frame = CGRect(x: titleX, y: bottom + 2, width: titleWidth, height: sourceHeight)
+            sourceLabel.frame = CGRect(x: titleX, y: bottom + 2, width: titleWidth, height: fitHeight(sourceLabel, titleWidth))
             bottom = sourceLabel.frame.maxY
         }
         for (index, detail) in detailViews.enumerated() {
-            let follows = index > 0 && detailViews[index - 1].accessibilityTraits.contains(.header)
-            let spacing: CGFloat = follows ? 2 : gap
-            detail.frame = CGRect(
-                x: 0,
-                y: bottom + spacing,
-                width: contentWidth,
-                height: height(of: detail, width: contentWidth),
-            )
+            let spacing: CGFloat = (index > 0 && detailViews[index - 1].accessibilityTraits.contains(.header)) ? 2 : gap
+            detail.frame = CGRect(x: 0, y: bottom + spacing, width: contentWidth, height: fitHeight(detail, contentWidth))
             bottom = detail.frame.maxY
         }
-
         textScroll.contentSize = CGSize(width: contentWidth, height: bottom)
-        let maximumTextHeight = (window?.bounds.height ?? .greatestFiniteMagnitude) / 2
-        textScroll.frame = CGRect(x: inset, y: inset, width: contentWidth, height: min(bottom, maximumTextHeight))
+        textScroll.frame = CGRect(x: inset, y: inset, width: contentWidth, height: min(bottom, (window?.bounds.height ?? .greatestFiniteMagnitude) / 2))
 
         let buttonHeight = max(44, ceil(UIFont.preferredFont(forTextStyle: .headline).lineHeight + 22))
         let buttonWidth = (contentWidth - gap) / 2
         let buttonY = textScroll.frame.maxY + inset
-        // Don’t Allow, then Allow, in reading order.
         let leading = CGRect(x: inset, y: buttonY, width: buttonWidth, height: buttonHeight)
         let trailing = CGRect(x: inset + buttonWidth + gap, y: buttonY, width: buttonWidth, height: buttonHeight)
-        let isRightToLeft = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        denyButton.frame = isRightToLeft ? trailing : leading
-        approveButton.frame = isRightToLeft ? leading : trailing
+        let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        denyButton.frame = isRTL ? trailing : leading
+        approveButton.frame = isRTL ? leading : trailing
         return buttonY + buttonHeight + inset
+    }
+}
+
+enum ToolArgumentLabel {
+    struct Row: Equatable {
+        let label: String?
+        let value: String
+    }
+
+    static func rows(of json: String, order: [String], title: String, bundle: Bundle = .main) -> [Row] {
+        guard !json.isEmpty else { return [] }
+        guard let decoded = (try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])) as? [String: Any] else {
+            return [Row(label: nil, value: json)]
+        }
+        let position = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return decoded
+            .filter { !($0.key == "reason" && ($0.value as? String) == title) }
+            .sorted { (position[$0.key] ?? .max, $0.key) < (position[$1.key] ?? .max, $1.key) }
+            .map { Row(label: text(for: $0.key, bundle: bundle), value: value($0.value, bundle: bundle)) }
+            .filter { !$0.value.isEmpty }
+    }
+
+    static func value(_ value: Any, bundle: Bundle = .main) -> String {
+        if let number = value as? NSNumber, number.isBool {
+            return number.boolValue ? String(localized: "Yes", bundle: bundle) : String(localized: "No", bundle: bundle)
+        }
+        return ToolCallDetail.text(of: value)
+    }
+
+    static func text(for key: String, bundle: Bundle = .main) -> String { known(key, bundle: bundle) ?? words(of: key) }
+
+    static func known(_ key: String, bundle: Bundle = .main) -> String? {
+        switch key {
+        case "start_date": String(localized: "Start Date", bundle: bundle)
+        case "end_date": String(localized: "End Date", bundle: bundle)
+        case "calendar_name": String(localized: "Calendar", bundle: bundle)
+        case "query": String(localized: "Search Query", bundle: bundle)
+        case "include_all_day", "include_all_day_events": String(localized: "Include All-Day Events", bundle: bundle)
+        case "ics_file": String(localized: "Event Data", bundle: bundle)
+        case "title": String(localized: "Title", bundle: bundle)
+        case "all_day": String(localized: "All Day", bundle: bundle)
+        case "location": String(localized: "Location", bundle: bundle)
+        case "notes": String(localized: "Notes", bundle: bundle)
+        case "url": String(localized: "URL", bundle: bundle)
+        case "alert_minutes": String(localized: "Alert (Minutes Before)", bundle: bundle)
+        case "event_id": String(localized: "Event ID", bundle: bundle)
+        case "span": String(localized: "Scope", bundle: bundle)
+        case "status": String(localized: "Status", bundle: bundle)
+        case "list_name": String(localized: "List", bundle: bundle)
+        case "due_date": String(localized: "Due Date", bundle: bundle)
+        case "alert_date": String(localized: "Alert Date", bundle: bundle)
+        case "priority": String(localized: "Priority", bundle: bundle)
+        case "reminder_id": String(localized: "Reminder ID", bundle: bundle)
+        case "completed": String(localized: "Completed", bundle: bundle)
+        case "due_start_date": String(localized: "Earliest Due Date", bundle: bundle)
+        case "due_end_date": String(localized: "Latest Due Date", bundle: bundle)
+        case "alert_start_date": String(localized: "Earliest Alert", bundle: bundle)
+        case "alert_end_date": String(localized: "Latest Alert", bundle: bundle)
+        case "completed_start_date": String(localized: "Earliest Completion Date", bundle: bundle)
+        case "completed_end_date": String(localized: "Latest Completion Date", bundle: bundle)
+        case "offset": String(localized: "Offset", bundle: bundle)
+        case "max_length": String(localized: "Max Length", bundle: bundle)
+        case "locale": String(localized: "Locale", bundle: bundle)
+        case "clear_notes": String(localized: "Clear Notes", bundle: bundle)
+        case "clear_due_date": String(localized: "Clear Due Date", bundle: bundle)
+        case "clear_priority": String(localized: "Clear Priority", bundle: bundle)
+        default: nil
+        }
+    }
+
+    static func words(of key: String) -> String {
+        let chars = Array(key)
+        let isAllCaps = !chars.contains { $0.isLowercase }
+        var words: [String] = []
+        var current = ""
+        for (index, char) in chars.enumerated() {
+            if char == "_" || char == "-" || char == "." || char.isWhitespace {
+                if !current.isEmpty { words.append(current) }
+                current = ""
+                continue
+            }
+            if !current.isEmpty, char.isUppercase {
+                let prev = chars[index - 1]
+                let next = index + 1 < chars.count ? chars[index + 1] : nil
+                if prev.isLowercase || prev.isNumber || (prev.isUppercase && next?.isLowercase == true) {
+                    words.append(current)
+                    current = ""
+                }
+            }
+            current.append(char)
+        }
+        if !current.isEmpty { words.append(current) }
+        guard !words.isEmpty else { return key }
+        let sentence = words.map { (!isAllCaps && $0.count > 1 && !$0.contains { $0.isLowercase }) ? $0 : $0.lowercased() }.joined(separator: " ")
+        return sentence.prefix(1).uppercased() + sentence.dropFirst()
     }
 }

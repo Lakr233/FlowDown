@@ -39,10 +39,8 @@
 		5097D6432EF3E36000850D3E /* ChatClientKit in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 5097D6412EF3E36000850D3E /* ChatClientKit */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		50A350BB2F20A00000B1F430 /* Litext in Frameworks */ = {isa = PBXBuildFile; productRef = 50A350BC2F20A00000B1F430 /* Litext */; };
 		50A350BD2F20A00000B1F430 /* LitextAnimation in Frameworks */ = {isa = PBXBuildFile; productRef = 50A350BE2F20A00000B1F430 /* LitextAnimation */; };
-		50AE757E2EF436FC00D2C845 /* Collections in Frameworks */ = {isa = PBXBuildFile; productRef = 50AE757D2EF436FC00D2C845 /* Collections */; };
 		50AE75802EF436FC00D2C845 /* OrderedCollections in Frameworks */ = {isa = PBXBuildFile; productRef = 50AE757F2EF436FC00D2C845 /* OrderedCollections */; };
 		50AE75822EF4370A00D2C845 /* OrderedCollections in Frameworks */ = {isa = PBXBuildFile; productRef = 50AE75812EF4370A00D2C845 /* OrderedCollections */; };
-		50AE75842EF4370E00D2C845 /* Collections in Frameworks */ = {isa = PBXBuildFile; productRef = 50AE75832EF4370E00D2C845 /* Collections */; };
 		50B492942D4F609E00F4D2B3 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 50B492932D4F609E00F4D2B3 /* ZIPFoundation */; };
 		50B4CDAC2D4794F90028EB33 /* Digger in Frameworks */ = {isa = PBXBuildFile; productRef = 50B4CDAB2D4794F90028EB33 /* Digger */; };
 		50B514782D23157A0092284C /* SnapKit in Frameworks */ = {isa = PBXBuildFile; productRef = 50B514772D23157A0092284C /* SnapKit */; };
@@ -229,7 +227,6 @@
 				50B4CDAC2D4794F90028EB33 /* Digger in Frameworks */,
 				50C9035B2D428DAD00E6E3A8 /* Storage in Frameworks */,
 				50F6E0002F00A0B500123456 /* FlowDownModelExchange in Frameworks */,
-				50AE757E2EF436FC00D2C845 /* Collections in Frameworks */,
 				505FC6192D4945E500F4CB17 /* SPIndicator in Frameworks */,
 				505742472E1B8B8100A26090 /* DpkgVersion in Frameworks */,
 				506373A12EC0D6E200C8A9FB /* AlignedCollectionViewFlowLayout in Frameworks */,
@@ -272,7 +269,6 @@
 			files = (
 				5097D63E2EF3E35C00850D3E /* Storage in Frameworks */,
 				5097D6422EF3E36000850D3E /* ChatClientKit in Frameworks */,
-				50AE75842EF4370E00D2C845 /* Collections in Frameworks */,
 				50AE75822EF4370A00D2C845 /* OrderedCollections in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -392,7 +388,6 @@
 				502272D12EB3DE3200AF9D28 /* UIEffectKit */,
 				506373A02EC0D6E200C8A9FB /* AlignedCollectionViewFlowLayout */,
 				506373A52EC0DC7900C8A9FB /* ColorfulX */,
-				50AE757D2EF436FC00D2C845 /* Collections */,
 				50AE757F2EF436FC00D2C845 /* OrderedCollections */,
 				509038612FB0EB8500110DDB /* iCalendarParser */,
 			);
@@ -442,7 +437,6 @@
 				5097D63D2EF3E35C00850D3E /* Storage */,
 				5097D6412EF3E36000850D3E /* ChatClientKit */,
 				50AE75812EF4370A00D2C845 /* OrderedCollections */,
-				50AE75832EF4370E00D2C845 /* Collections */,
 			);
 			productName = FlowDownUnitTests;
 			productReference = 50D757BA2EC10A4400AEC087 /* FlowDownUnitTests.xctest */;
@@ -1439,11 +1433,6 @@
 			package = 50A350BA2F20A00000B1F430 /* XCRemoteSwiftPackageReference "Litext" */;
 			productName = LitextAnimation;
 		};
-		50AE757D2EF436FC00D2C845 /* Collections */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 50AE757C2EF436FC00D2C845 /* XCRemoteSwiftPackageReference "swift-collections" */;
-			productName = Collections;
-		};
 		50AE757F2EF436FC00D2C845 /* OrderedCollections */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 50AE757C2EF436FC00D2C845 /* XCRemoteSwiftPackageReference "swift-collections" */;
@@ -1453,11 +1442,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 50AE757C2EF436FC00D2C845 /* XCRemoteSwiftPackageReference "swift-collections" */;
 			productName = OrderedCollections;
-		};
-		50AE75832EF4370E00D2C845 /* Collections */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 50AE757C2EF436FC00D2C845 /* XCRemoteSwiftPackageReference "swift-collections" */;
-			productName = Collections;
 		};
 		50B492932D4F609E00F4D2B3 /* ZIPFoundation */ = {
 			isa = XCSwiftPackageProductDependency;

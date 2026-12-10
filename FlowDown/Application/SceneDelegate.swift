@@ -1,12 +1,4 @@
-//
-//  SceneDelegate.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2024/12/31.
-//
-
 import Combine
-import ConfigurableKit
 import FlowDownModelExchange
 import Storage
 import UIKit
@@ -17,17 +9,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var cancellables = Set<AnyCancellable>()
     lazy var mainController = MainController()
 
-    func scene(
-        _ scene: UIScene,
-        willConnectTo _: UISceneSession,
-        options connectionOptions: UIScene.ConnectionOptions,
-    ) {
-        guard let windowScene = (scene as? UIWindowScene) else { return }
+    func scene(_ scene: UIScene, willConnectTo _: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
         #if targetEnvironment(macCatalyst)
-            if let titlebar = windowScene.titlebar {
-                titlebar.titleVisibility = .hidden
-                titlebar.toolbar = nil
-            }
+            windowScene.titlebar?.titleVisibility = .hidden
+            windowScene.titlebar?.toolbar = nil
             windowScene.sizeRestrictions?.minimumSize = CGSize(width: 650, height: 650)
         #endif
         let window = UIWindow(windowScene: windowScene)
@@ -35,51 +21,36 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             window.makeKeyAndVisible()
             self.window = window
         }
-
-        if RecoveryMode.isActivated {
+        guard !RecoveryMode.isActivated else {
             window.rootViewController = RecoveryModeViewController()
-        } else {
-            window.rootViewController = mainController
-
-            ModelExchangeCoordinator.shared.registerPresenter(mainController)
-            UIUserInterfaceStyle.reapplyConfiguredStyle()
-            #if targetEnvironment(macCatalyst)
-                confirmClosureWhileConversationsRun(in: windowScene)
-            #endif
-
-            for urlContext in connectionOptions.urlContexts {
-                handleIncomingURL(urlContext.url)
-            }
+            return
         }
+        window.rootViewController = mainController
+        ModelExchangeCoordinator.shared.registerPresenter(mainController)
+        UIUserInterfaceStyle.reapplyConfiguredStyle()
+        #if targetEnvironment(macCatalyst)
+            confirmClosureWhileConversationsRun(in: windowScene)
+        #endif
+        for urlContext in connectionOptions.urlContexts { handleIncomingURL(urlContext.url) }
     }
 
     func scene(_: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
-        guard !RecoveryMode.isActivated else { return }
-
-        for urlContext in contexts {
-            handleIncomingURL(urlContext.url)
-        }
+        if !RecoveryMode.isActivated { for urlContext in contexts { handleIncomingURL(urlContext.url) } }
     }
 
     func sceneWillEnterForeground(_: UIScene) {
-        guard !RecoveryMode.isActivated else { return }
-        UIUserInterfaceStyle.reapplyConfiguredStyle()
+        if !RecoveryMode.isActivated { UIUserInterfaceStyle.reapplyConfiguredStyle() }
     }
 
-    /// Pairs with `sceneWillResignActive`. A resign does not always reach the
-    /// background (Control Center, a system alert, Cmd+Tab on Mac), so the
-    /// restore must run on become-active, not on will-enter-foreground.
     func sceneDidBecomeActive(_: UIScene) {
-        guard !RecoveryMode.isActivated else { return }
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            LiveActivityService.shared.appDidEnterForeground()
+            if !RecoveryMode.isActivated { LiveActivityService.shared.appDidEnterForeground() }
         #endif
     }
 
     func sceneWillResignActive(_: UIScene) {
-        guard !RecoveryMode.isActivated else { return }
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            LiveActivityService.shared.appWillEnterBackground()
+            if !RecoveryMode.isActivated { LiveActivityService.shared.appWillEnterBackground() }
         #endif
     }
 
@@ -88,10 +59,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             guard !RecoveryMode.isActivated else { return }
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(200))
-                let remainingWindowScenes = UIApplication.shared.connectedScenes
-                    .compactMap { $0 as? UIWindowScene }
-                guard remainingWindowScenes.isEmpty else { return }
-                exit(0)
+                if UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).isEmpty { exit(0) }
             }
         #endif
     }
@@ -99,26 +67,17 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 #if targetEnvironment(macCatalyst)
     private extension SceneDelegate {
-        /// The window's close button and Dock > Quit go through AppKit and never
-        /// reach `AppDelegate.performClose(_:)` or `terminate(_:)`, so they skip
-        /// the exit confirmation those show. From macOS 27 the system shows the
-        /// scene's `closureConfirmation` on both paths, so keep it set while a
-        /// conversation runs.
         func confirmClosureWhileConversationsRun(in windowScene: UIWindowScene) {
             #if compiler(>=6.4)
                 guard #available(iOS 27.0, macCatalyst 27.0, *) else { return }
                 ConversationSessionManager.shared.executingSessionsPublisher
-                    .map { !$0.isEmpty }
-                    .removeDuplicates()
-                    .receive(on: DispatchQueue.main)
+                    .map { !$0.isEmpty }.removeDuplicates().receive(on: DispatchQueue.main)
                     .sink { [weak windowScene] isExecuting in
-                        windowScene?.closureConfirmation = isExecuting
-                            ? UISceneClosureConfirmation(
-                                title: String(localized: "Exit"),
-                                message: String(localized: "Exiting now will interrupt the running conversation."),
-                                actions: [],
-                            )
-                            : nil
+                        windowScene?.closureConfirmation = isExecuting ? UISceneClosureConfirmation(
+                            title: String(localized: "Exit"),
+                            message: String(localized: "Exiting now will interrupt the running conversation."),
+                            actions: [],
+                        ) : nil
                     }
                     .store(in: &cancellables)
             #endif
@@ -128,129 +87,82 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 private extension SceneDelegate {
     func handleIncomingURL(_ url: URL) {
-        switch url.scheme {
-        case "file":
-            switch url.pathExtension {
-            case "fdmodel", "plist":
-                importModel(from: url)
-            case "fdtemplate":
-                importTemplate(from: url)
-            case "fdmcp":
-                importMCPServer(from: url)
-            default: break
-            }
-        case "flowdown":
-            handleFlowDownURL(url)
-        default:
-            break
+        if url.scheme == "flowdown" { return handleFlowDownURL(url) }
+        guard url.scheme == "file" else { return }
+        switch url.pathExtension {
+        case "fdmodel", "plist": importModel(from: url)
+        case "fdtemplate": importTemplate(from: url)
+        case "fdmcp": importMCPServer(from: url)
+        default: break
         }
+    }
+
+    func withSecurityScopedURL<T>(_ url: URL, _ work: () throws -> T) rethrows -> T {
+        _ = url.startAccessingSecurityScopedResource()
+        defer { url.stopAccessingSecurityScopedResource() }
+        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        return try work()
     }
 
     func importModel(from url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
-        defer { url.stopAccessingSecurityScopedResource() }
-        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
         do {
-            let model = try ModelManager.shared.importCloudModel(at: url)
-            mainController.queueBootMessage(
-                text: "Successfully imported model \(model.auxiliaryIdentifier)",
-            )
+            let model = try withSecurityScopedURL(url) { try ModelManager.shared.importCloudModel(at: url) }
+            mainController.queueBootMessage(text: "Successfully imported model \(model.auxiliaryIdentifier)")
         } catch {
-            mainController.queueBootMessage(
-                text: "Failed to import model: \(error.localizedDescription)",
-            )
+            mainController.queueBootMessage(text: "Failed to import model: \(error.localizedDescription)")
         }
     }
 
-    func importTemplate(from url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
-        defer { url.stopAccessingSecurityScopedResource() }
-        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+    func importFileData(from url: URL, kind: String, onFailure: @escaping @MainActor (Error) -> Void, handle: @escaping @MainActor (Data) throws -> Void) {
         let fail: @MainActor (Error) -> Void = { error in
-            Logger.app.errorFile("failed to import template from URL: \(url), error: \(error)")
-            self.mainController.queueBootMessage(
-                text: "Failed to import template: \(error.localizedDescription)",
-            )
+            Logger.app.errorFile("failed to import \(kind) from URL: \(url), error: \(error)")
+            onFailure(error)
         }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try withSecurityScopedURL(url) { try Data(contentsOf: url) }
             Task { @MainActor in
-                do {
-                    let template = try ChatTemplateManager.shared.importTemplate(from: data)
-                    mainController.queueBootMessage(text: "Successfully imported \(template.name)")
-                } catch {
-                    fail(error)
-                }
+                do { try handle(data) } catch { fail(error) }
             }
-        } catch {
-            fail(error)
+        } catch { fail(error) }
+    }
+
+    func importTemplate(from url: URL) {
+        importFileData(from: url, kind: "template", onFailure: {
+            self.mainController.queueBootMessage(text: "Failed to import template: \($0.localizedDescription)")
+        }) { data in
+            let template = try ChatTemplateManager.shared.importTemplate(from: data)
+            self.mainController.queueBootMessage(text: "Successfully imported \(template.name)")
         }
     }
 
     func importMCPServer(from url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
-        defer { url.stopAccessingSecurityScopedResource() }
-        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
-        let fail: @MainActor (Error) -> Void = { error in
-            Logger.app.errorFile("failed to import MCP server from URL: \(url), error: \(error)")
-            self.mainController.queueBootMessage(
-                text: "Failed to import MCP server: \(error.localizedDescription)",
-            )
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            Task { @MainActor in
-                do {
-                    let server = try MCPService.shared.importServer(from: data)
-                    let serverName = if let serverUrl = URL(string: server.endpoint), let host = serverUrl.host {
-                        host
-                    } else if !server.name.isEmpty {
-                        server.name
-                    } else {
-                        String(localized: "MCP Server")
-                    }
-                    mainController.queueBootMessage(
-                        text: "Successfully imported MCP server \(serverName)",
-                    )
-                } catch {
-                    fail(error)
-                }
-            }
-        } catch {
-            fail(error)
+        importFileData(from: url, kind: "MCP server", onFailure: {
+            self.mainController.queueBootMessage(text: "Failed to import MCP server: \($0.localizedDescription)")
+        }) { data in
+            let server = try MCPService.shared.importServer(from: data)
+            let serverName = URL(string: server.endpoint)?.host ?? (server.name.isEmpty ? String(localized: "MCP Server") : server.name)
+            self.mainController.queueBootMessage(text: "Successfully imported MCP server \(serverName)")
         }
     }
 
     func handleFlowDownURL(_ url: URL) {
-        // OAuth redirects belong to the ASWebAuthenticationSession that
-        // started them; one reaching the app another way carries a code
-        // nobody is waiting for, so it must not be read or logged.
+        // OAuth redirects belong to ASWebAuthenticationSession; never read or log stray callbacks.
         guard url.host()?.lowercased() != MCPOAuthManager.callbackHost else { return }
         Logger.app.infoFile("handling incoming message: \(url)")
         if let handled = ModelExchangeAPI.resolveInputScheme(url) {
-            if handled == false {
-                mainController.queueBootMessage(
-                    text: "Model exchange request failed validation",
-                )
-            }
+            if !handled { mainController.queueBootMessage(text: "Model exchange request failed validation") }
             return
         }
-        guard url.host() == "new" else { return }
-        guard let message = Self.newConversationMessage(from: url) else { return }
+        guard url.host() == "new", let message = Self.newConversationMessage(from: url) else { return }
         mainController.queueNewConversation(text: message, shouldSend: !message.isEmpty)
     }
 }
 
 extension SceneDelegate {
-    /// Reads the message of a `flowdown://new/<message>` link.
-    ///
-    /// `pathComponents` is already decoded, so decoding it again drops a
-    /// message with a bare "%" and rewrites literal "%xx" text. Decode the
-    /// raw path once instead, which also keeps any "/" in the message.
+    /// Decodes the raw path of `flowdown://new/<message>` once so bare "%" and "/" survive intact.
     static func newConversationMessage(from url: URL) -> String? {
         guard url.pathComponents.count >= 2 else { return nil }
         let encodedMessage = String(url.path(percentEncoded: true).dropFirst())
-        let message = encodedMessage.removingPercentEncoding ?? encodedMessage
-        return message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (encodedMessage.removingPercentEncoding ?? encodedMessage).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

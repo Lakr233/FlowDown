@@ -4,131 +4,81 @@ import Foundation
 import Storage
 
 enum ModelSourceFilter: String, AppEnum, CaseIterable {
-    case all
-    case local
-    case cloud
-    case appleIntelligence
+    case all, local, cloud, appleIntelligence
 
-    static var typeDisplayRepresentation: TypeDisplayRepresentation {
-        TypeDisplayRepresentation(name: LocalizedStringResource("Model Source"))
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: LocalizedStringResource("Model Source"))
+    static let caseDisplayRepresentations: [ModelSourceFilter: DisplayRepresentation] = [
+        .all: DisplayRepresentation(title: LocalizedStringResource("All")),
+        .local: DisplayRepresentation(title: LocalizedStringResource("Local")),
+        .cloud: DisplayRepresentation(title: LocalizedStringResource("Cloud")),
+        .appleIntelligence: DisplayRepresentation(title: LocalizedStringResource("Apple Intelligence")),
+    ]
+}
+
+protocol ShortcutSearchableEntity: AppEntity {
+    func matches(_ term: String) -> Bool
+}
+
+protocol ShortcutEntityQuery: EntityStringQuery where Entity: ShortcutSearchableEntity, Result == [Entity] {
+    func loadEntities() async -> [Entity]
+}
+
+extension ShortcutEntityQuery {
+    func entities(for identifiers: [Entity.ID]) async throws -> [Entity] {
+        let ids = Set(identifiers)
+        return await loadEntities().filter { ids.contains($0.id) }
     }
 
-    static var caseDisplayRepresentations: [ModelSourceFilter: DisplayRepresentation] {
-        [
-            .all: DisplayRepresentation(title: LocalizedStringResource("All")),
-            .local: DisplayRepresentation(title: LocalizedStringResource("Local")),
-            .cloud: DisplayRepresentation(title: LocalizedStringResource("Cloud")),
-            .appleIntelligence: DisplayRepresentation(title: LocalizedStringResource("Apple Intelligence")),
-        ]
+    func entities(matching string: String) async throws -> [Entity] {
+        guard let term = string.nilIfEmpty else { return await loadEntities() }
+        return await loadEntities().filter { $0.matches(term) }
     }
+
+    func allEntities() async throws -> [Entity] { await loadEntities() }
 }
 
 enum ShortcutsEntities {
-    struct ConversationEntity: AppEntity, Identifiable {
-        static var typeDisplayRepresentation: TypeDisplayRepresentation {
-            .init(name: LocalizedStringResource("Conversation"))
-        }
-
-        static var defaultQuery: ConversationQuery {
-            .init()
-        }
+    struct ConversationEntity: AppEntity, ShortcutSearchableEntity, Identifiable {
+        static let typeDisplayRepresentation = TypeDisplayRepresentation(name: LocalizedStringResource("Conversation"))
+        static let defaultQuery = ConversationQuery()
 
         let id: Conversation.ID
         let title: String
 
         var displayRepresentation: DisplayRepresentation {
-            let sanitizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let titleValue = sanitizedTitle.isEmpty ? String(localized: "Untitled") : sanitizedTitle
-            return DisplayRepresentation(
-                title: LocalizedStringResource(stringLiteral: titleValue),
-                subtitle: LocalizedStringResource(stringLiteral: id),
-            )
-        }
-
-        init(id: Conversation.ID, title: String) {
-            self.id = id
-            self.title = title
-        }
-
-        init(conversation: Conversation) {
-            self.init(id: conversation.id, title: conversation.title)
+            DisplayRepresentation(title: LocalizedStringResource(stringLiteral: title.nilIfEmpty ?? String(localized: "Untitled")), subtitle: LocalizedStringResource(stringLiteral: id))
         }
 
         func matches(_ term: String) -> Bool {
-            let lowercasedTerm = term.lowercased()
-            if title.lowercased().contains(lowercasedTerm) { return true }
-            if id.lowercased().contains(lowercasedTerm) { return true }
-            return false
+            let lower = term.lowercased()
+            return title.lowercased().contains(lower) || id.lowercased().contains(lower)
         }
     }
 
-    struct ConversationQuery: EntityStringQuery {
-        static var findIntentDescription: IntentDescription? {
-            IntentDescription(
-                LocalizedStringResource("Browse and select any FlowDown conversation."),
-                categoryName: LocalizedStringResource("Conversations"),
-            )
-        }
+    struct ConversationQuery: EntityStringQuery, ShortcutEntityQuery {
+        typealias Entity = ConversationEntity
+        static let findIntentDescription: IntentDescription? = IntentDescription(LocalizedStringResource("Browse and select any FlowDown conversation."), categoryName: LocalizedStringResource("Conversations"))
 
-        func entities(for identifiers: [ConversationEntity.ID]) async throws -> [ConversationEntity] {
-            let available = await loadEntities()
-            let identifierSet = Set(identifiers)
-            return available.filter { identifierSet.contains($0.id) }
-        }
+        func suggestedEntities() async throws -> [ConversationEntity] { Array(await loadEntities().prefix(10)) }
 
-        func suggestedEntities() async throws -> [ConversationEntity] {
-            let available = await loadEntities()
-            return Array(available.prefix(10))
-        }
-
-        func entities(matching string: String) async throws -> [ConversationEntity] {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return try await allEntities() }
-
-            return await loadEntities().filter { entity in
-                entity.matches(trimmed)
-            }
-        }
-
-        func allEntities() async throws -> [ConversationEntity] {
-            await loadEntities()
-        }
-
-        private func loadEntities() async -> [ConversationEntity] {
+        func loadEntities() async -> [ConversationEntity] {
             guard AppEnvironment.isBootstrapped else { return [] }
-            return await MainActor.run {
-                sdb.conversationList().map { conv in
-                    ConversationEntity(
-                        id: conv.id,
-                        title: conv.title,
-                    )
-                }
-            }
+            return await MainActor.run { sdb.conversationList().map { ConversationEntity(conversation: $0) } }
         }
     }
 
-    struct ModelEntity: AppEntity, Identifiable, Equatable {
-        static var typeDisplayRepresentation: TypeDisplayRepresentation {
-            .init(name: LocalizedStringResource("Model"))
-        }
-
-        static var defaultQuery: ShortcutsEntities.ModelQuery {
-            .init()
-        }
+    struct ModelEntity: AppEntity, ShortcutSearchableEntity, Identifiable, Equatable {
+        static let typeDisplayRepresentation = TypeDisplayRepresentation(name: LocalizedStringResource("Model"))
+        static let defaultQuery = ShortcutsEntities.ModelQuery()
 
         enum Source: String, Hashable {
-            case local
-            case cloud
-            case apple
+            case local, cloud, apple
 
             var localizedDescription: LocalizedStringResource {
                 switch self {
-                case .local:
-                    LocalizedStringResource("Local")
-                case .cloud:
-                    LocalizedStringResource("Cloud")
-                case .apple:
-                    LocalizedStringResource("Apple Intelligence")
+                case .local: LocalizedStringResource("Local")
+                case .cloud: LocalizedStringResource("Cloud")
+                case .apple: LocalizedStringResource("Apple Intelligence")
                 }
             }
         }
@@ -136,172 +86,64 @@ enum ShortcutsEntities {
         let id: ModelManager.ModelIdentifier
         let displayName: String
         let source: Source
-        let searchKeywords: [String]
+        var searchKeywords: [String] = []
 
         var displayRepresentation: DisplayRepresentation {
-            DisplayRepresentation(
-                title: LocalizedStringResource(stringLiteral: displayName),
-                subtitle: source.localizedDescription,
-            )
-        }
-
-        init(
-            id: ModelManager.ModelIdentifier,
-            displayName: String,
-            source: Source,
-            searchKeywords: [String] = [],
-        ) {
-            self.id = id
-            self.displayName = displayName
-            self.source = source
-            self.searchKeywords = searchKeywords
+            DisplayRepresentation(title: LocalizedStringResource(stringLiteral: displayName), subtitle: source.localizedDescription)
         }
 
         func matches(_ term: String) -> Bool {
-            let lowercasedTerm = term.lowercased()
-            if displayName.lowercased().contains(lowercasedTerm) { return true }
-            if id.lowercased().contains(lowercasedTerm) { return true }
-            if searchKeywords.contains(where: { $0.contains(lowercasedTerm) }) { return true }
-            return false
+            let lower = term.lowercased()
+            return displayName.lowercased().contains(lower) || id.lowercased().contains(lower) || searchKeywords.contains { $0.contains(lower) }
         }
     }
 
-    struct ModelQuery: EntityStringQuery, EnumerableEntityQuery {
-        static var findIntentDescription: IntentDescription? {
-            IntentDescription(
-                LocalizedStringResource("Choose from the models available in FlowDown. Shortcuts time out after about 30 seconds, so pick a fast model without heavy reasoning."),
-                categoryName: LocalizedStringResource("Models"),
-            )
-        }
+    struct ModelQuery: EntityStringQuery, EnumerableEntityQuery, ShortcutEntityQuery {
+        typealias Entity = ModelEntity
+        static let findIntentDescription: IntentDescription? = IntentDescription(LocalizedStringResource("Choose from the models available in FlowDown. Shortcuts time out after about 30 seconds, so pick a fast model without heavy reasoning."), categoryName: LocalizedStringResource("Models"))
 
-        func entities(for identifiers: [ModelEntity.ID]) async throws -> [ModelEntity] {
-            let available = await loadEntities()
-            let identifierSet = Set(identifiers)
-            return available.filter { identifierSet.contains($0.id) }
-        }
-
-        func suggestedEntities() async throws -> [ModelEntity] {
-            await loadEntities()
-        }
-
-        func entities(matching string: String) async throws -> [ModelEntity] {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return try await allEntities() }
-
-            return await loadEntities().filter { entity in
-                entity.matches(trimmed)
-            }
-        }
-
-        func allEntities() async throws -> [ModelEntity] {
-            await loadEntities()
-        }
-
-        private func loadEntities() async -> [ModelEntity] {
-            await ShortcutsModelCatalog.availableModels()
-        }
+        func loadEntities() async -> [ModelEntity] { await ShortcutsModelCatalog.availableModels() }
     }
 
-    struct ChatTemplateEntity: AppEntity, Identifiable, Equatable {
-        static var typeDisplayRepresentation: TypeDisplayRepresentation {
-            .init(name: LocalizedStringResource("Chat Template"))
-        }
-
-        static var defaultQuery: ChatTemplateQuery {
-            .init()
-        }
+    struct ChatTemplateEntity: AppEntity, ShortcutSearchableEntity, Identifiable, Equatable {
+        static let typeDisplayRepresentation = TypeDisplayRepresentation(name: LocalizedStringResource("Chat Template"))
+        static let defaultQuery = ChatTemplateQuery()
 
         let id: ChatTemplate.ID
         let name: String
-        let promptPreview: String
+        var promptPreview: String = ""
 
         var displayRepresentation: DisplayRepresentation {
-            let sanitizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let titleValue = sanitizedName.isEmpty ? String(localized: "Template") : sanitizedName
-            let subtitleValue = promptPreview
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { !$0.isEmpty } ?? ""
-
-            if subtitleValue.isEmpty {
-                return DisplayRepresentation(
-                    title: LocalizedStringResource(stringLiteral: titleValue),
-                )
-            }
-            return DisplayRepresentation(
-                title: LocalizedStringResource(stringLiteral: titleValue),
-                subtitle: LocalizedStringResource(stringLiteral: String(subtitleValue.prefix(80))),
-            )
-        }
-
-        init(id: ChatTemplate.ID, name: String, promptPreview: String = "") {
-            self.id = id
-            self.name = name
-            self.promptPreview = promptPreview
-        }
-
-        init(template: ChatTemplate) {
-            self.init(
-                id: template.id,
-                name: template.name,
-                promptPreview: template.prompt,
-            )
+            let title = LocalizedStringResource(stringLiteral: name.nilIfEmpty ?? String(localized: "Template"))
+            let firstLine = promptPreview.components(separatedBy: .newlines).compactMap(\.nilIfEmpty).first
+            return firstLine.map { DisplayRepresentation(title: title, subtitle: LocalizedStringResource(stringLiteral: String($0.prefix(80)))) } ?? DisplayRepresentation(title: title)
         }
 
         func matches(_ term: String) -> Bool {
-            let lowercasedTerm = term.lowercased()
-            if name.lowercased().contains(lowercasedTerm) { return true }
-            if promptPreview.lowercased().contains(lowercasedTerm) { return true }
-            if id.uuidString.lowercased().contains(lowercasedTerm) { return true }
-            return false
+            let lower = term.lowercased()
+            return name.lowercased().contains(lower) || promptPreview.lowercased().contains(lower) || id.uuidString.lowercased().contains(lower)
         }
     }
 
-    struct ChatTemplateQuery: EntityStringQuery, EnumerableEntityQuery {
-        static var findIntentDescription: IntentDescription? {
-            IntentDescription(
-                LocalizedStringResource("Browse and select a saved chat template in FlowDown."),
-                categoryName: LocalizedStringResource("Conversations"),
-            )
-        }
+    struct ChatTemplateQuery: EntityStringQuery, EnumerableEntityQuery, ShortcutEntityQuery {
+        typealias Entity = ChatTemplateEntity
+        static let findIntentDescription: IntentDescription? = IntentDescription(LocalizedStringResource("Browse and select a saved chat template in FlowDown."), categoryName: LocalizedStringResource("Conversations"))
 
-        func entities(for identifiers: [ChatTemplateEntity.ID]) async throws -> [ChatTemplateEntity] {
-            let available = await loadEntities()
-            let identifierSet = Set(identifiers)
-            return available.filter { identifierSet.contains($0.id) }
-        }
-
-        func suggestedEntities() async throws -> [ChatTemplateEntity] {
-            await loadEntities()
-        }
-
-        func entities(matching string: String) async throws -> [ChatTemplateEntity] {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return try await allEntities() }
-
-            return await loadEntities().filter { entity in
-                entity.matches(trimmed)
-            }
-        }
-
-        func allEntities() async throws -> [ChatTemplateEntity] {
-            await loadEntities()
-        }
-
-        private func loadEntities() async -> [ChatTemplateEntity] {
+        func loadEntities() async -> [ChatTemplateEntity] {
             guard AppEnvironment.isBootstrapped else { return [] }
-            return await MainActor.run {
-                ChatTemplateManager.shared.templates.values.map { template in
-                    ChatTemplateEntity(template: template)
-                }
-            }
+            return await MainActor.run { ChatTemplateManager.shared.templates.values.map { ChatTemplateEntity(template: $0) } }
         }
     }
 }
 
-/// Shared catalog of models available to App Intents / Shortcuts, including local,
-/// cloud, on-device Apple Intelligence, and Apple Intelligence PCC when enabled
-/// and available.
+extension ShortcutsEntities.ConversationEntity {
+    init(conversation: Conversation) { self.init(id: conversation.id, title: conversation.title) }
+}
+
+extension ShortcutsEntities.ChatTemplateEntity {
+    init(template: ChatTemplate) { self.init(id: template.id, name: template.name, promptPreview: template.prompt) }
+}
+
 @MainActor
 enum ShortcutsModelCatalog {
     struct Snapshot {
@@ -316,16 +158,19 @@ enum ShortcutsModelCatalog {
         var isPrivateCloudComputeAvailable: Bool
         var modelNameResolver: (ModelManager.ModelIdentifier) -> String
 
+        var activeOnDeviceAppleIntelligenceID: ModelManager.ModelIdentifier? {
+            guard appleIntelligenceEnabled, isOnDeviceAppleIntelligenceAvailable, let id = onDeviceAppleIntelligenceIdentifier, !id.isEmpty else { return nil }
+            return id
+        }
+
+        var isPrivateCloudComputeReady: Bool { privateCloudComputeEnabled && isPrivateCloudComputeAvailable }
+
         static func live() -> Snapshot {
             let manager = ModelManager.shared
-            let onDeviceID: ModelManager.ModelIdentifier?
-            let onDeviceName: String?
-            if #available(iOS 26.0, macCatalyst 26.0, *) {
-                onDeviceID = AppleIntelligenceModel.shared.modelIdentifier
-                onDeviceName = AppleIntelligenceModel.shared.modelDisplayName
+            let onDevice: (ModelManager.ModelIdentifier?, String?) = if #available(iOS 26.0, macCatalyst 26.0, *) {
+                (AppleIntelligenceModel.shared.modelIdentifier, AppleIntelligenceModel.shared.modelDisplayName)
             } else {
-                onDeviceID = nil
-                onDeviceName = nil
+                (nil, nil)
             }
             return Snapshot(
                 localModels: manager.localModels.value,
@@ -333,8 +178,8 @@ enum ShortcutsModelCatalog {
                 defaultModelForConversation: ModelManager.ModelIdentifier.defaultModelForConversation,
                 appleIntelligenceEnabled: manager.appleIntelligenceEnabled,
                 isOnDeviceAppleIntelligenceAvailable: PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable,
-                onDeviceAppleIntelligenceIdentifier: onDeviceID,
-                onDeviceAppleIntelligenceDisplayName: onDeviceName,
+                onDeviceAppleIntelligenceIdentifier: onDevice.0,
+                onDeviceAppleIntelligenceDisplayName: onDevice.1,
                 privateCloudComputeEnabled: manager.privateCloudComputeEnabled,
                 isPrivateCloudComputeAvailable: PrivateCloudComputeCenter.shared.isAvailable,
                 modelNameResolver: { manager.modelName(identifier: $0) },
@@ -349,116 +194,45 @@ enum ShortcutsModelCatalog {
         return availableModels(from: snapshotProvider(), source: source)
     }
 
-    static func availableModels(
-        from snapshot: Snapshot,
-        source: ModelSourceFilter = .all,
-    ) -> [ShortcutsEntities.ModelEntity] {
+    static func availableModels(from snapshot: Snapshot, source: ModelSourceFilter = .all) -> [ShortcutsEntities.ModelEntity] {
         var entities: [ModelManager.ModelIdentifier: ShortcutsEntities.ModelEntity] = [:]
 
-        func normalizedKeywords(_ keywords: [String]) -> [String] {
-            keywords
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
+        func insert(_ id: ModelManager.ModelIdentifier, name: String, source: ShortcutsEntities.ModelEntity.Source, keywords: [String]) {
+            entities[id] = ShortcutsEntities.ModelEntity(id: id, displayName: name, source: source, searchKeywords: keywords.compactMap { $0.nilIfEmpty?.lowercased() })
         }
 
         if source == .all || source == .local {
-            for model in snapshot.localModels {
-                let identifier = model.id
-                guard !identifier.isEmpty, !model.model_identifier.isEmpty else { continue }
-                let name = snapshot.modelNameResolver(identifier)
-                let keywords = normalizedKeywords([
-                    model.model_identifier,
-                    identifier,
-                    name,
-                ])
-                entities[identifier] = ShortcutsEntities.ModelEntity(
-                    id: identifier,
-                    displayName: name,
-                    source: .local,
-                    searchKeywords: keywords,
-                )
+            for model in snapshot.localModels where !model.id.isEmpty && !model.model_identifier.isEmpty {
+                let name = snapshot.modelNameResolver(model.id)
+                insert(model.id, name: name, source: .local, keywords: [model.model_identifier, model.id, name])
             }
         }
-
         if source == .all || source == .cloud {
-            for model in snapshot.cloudModels {
-                let identifier = model.id
-                guard !identifier.isEmpty, !model.model_identifier.isEmpty else { continue }
-                if entities[identifier] != nil { continue }
-                let name = snapshot.modelNameResolver(identifier)
-                var keywords = [
-                    model.model_identifier,
-                    identifier,
-                    name,
-                    model.endpoint,
-                ]
-                if !model.name.isEmpty {
-                    keywords.append(model.name)
-                }
-                entities[identifier] = ShortcutsEntities.ModelEntity(
-                    id: identifier,
-                    displayName: name,
-                    source: .cloud,
-                    searchKeywords: normalizedKeywords(keywords),
-                )
+            for model in snapshot.cloudModels where !model.id.isEmpty && !model.model_identifier.isEmpty && entities[model.id] == nil {
+                let name = snapshot.modelNameResolver(model.id)
+                insert(model.id, name: name, source: .cloud, keywords: [model.model_identifier, model.id, name, model.endpoint, model.name])
             }
         }
-
         if source == .all || source == .appleIntelligence {
-            if snapshot.appleIntelligenceEnabled,
-               snapshot.isOnDeviceAppleIntelligenceAvailable,
-               let identifier = snapshot.onDeviceAppleIntelligenceIdentifier,
-               let displayName = snapshot.onDeviceAppleIntelligenceDisplayName,
-               !identifier.isEmpty
-            {
-                entities[identifier] = ShortcutsEntities.ModelEntity(
-                    id: identifier,
-                    displayName: displayName,
-                    source: .apple,
-                    searchKeywords: normalizedKeywords([
-                        displayName,
-                        identifier,
-                        "apple intelligence",
-                    ]),
-                )
+            if let id = snapshot.activeOnDeviceAppleIntelligenceID, let name = snapshot.onDeviceAppleIntelligenceDisplayName {
+                insert(id, name: name, source: .apple, keywords: [name, id, "apple intelligence"])
             }
-
-            if snapshot.privateCloudComputeEnabled,
-               snapshot.isPrivateCloudComputeAvailable
-            {
-                let identifier = PrivateCloudComputeCenter.modelIdentifier
-                let displayName = AppleIntelligenceModelNames.privateCloudComputeModel
-                entities[identifier] = ShortcutsEntities.ModelEntity(
-                    id: identifier,
-                    displayName: displayName,
-                    source: .apple,
-                    searchKeywords: normalizedKeywords([
-                        displayName,
-                        identifier,
-                        "apple intelligence",
-                        "private cloud compute",
-                        "pcc",
-                    ]),
-                )
+            if snapshot.isPrivateCloudComputeReady {
+                let id = PrivateCloudComputeCenter.modelIdentifier
+                let name = AppleIntelligenceModelNames.privateCloudComputeModel
+                insert(id, name: name, source: .apple, keywords: [name, id, "apple intelligence", "private cloud compute", "pcc"])
             }
         }
 
-        return entities.values.sorted { lhs, rhs in
-            lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-        }
+        return entities.values.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
     static func isModelAvailable(_ identifier: ModelManager.ModelIdentifier) -> Bool {
-        guard AppEnvironment.isBootstrapped, !identifier.isEmpty else { return false }
-        return isModelAvailable(identifier, in: snapshotProvider())
+        AppEnvironment.isBootstrapped && isModelAvailable(identifier, in: snapshotProvider())
     }
 
-    static func isModelAvailable(
-        _ identifier: ModelManager.ModelIdentifier,
-        in snapshot: Snapshot,
-    ) -> Bool {
-        guard !identifier.isEmpty else { return false }
-        return availableModels(from: snapshot, source: .all).contains { $0.id == identifier }
+    static func isModelAvailable(_ identifier: ModelManager.ModelIdentifier, in snapshot: Snapshot) -> Bool {
+        !identifier.isEmpty && availableModels(from: snapshot, source: .all).contains { $0.id == identifier }
     }
 
     static func defaultModelEntity() throws -> ShortcutsEntities.ModelEntity {
@@ -468,74 +242,28 @@ enum ShortcutsModelCatalog {
 
     static func defaultModelEntity(from snapshot: Snapshot) throws -> ShortcutsEntities.ModelEntity {
         let defaultID = snapshot.defaultModelForConversation
-        guard !defaultID.isEmpty,
-              let match = availableModels(from: snapshot, source: .all).first(where: { $0.id == defaultID })
-        else {
+        guard !defaultID.isEmpty, let match = availableModels(from: snapshot, source: .all).first(where: { $0.id == defaultID }) else {
             throw ShortcutError.modelUnavailable
         }
         return match
     }
 
-    static func resolveModelIdentifier(
-        explicit: ShortcutsEntities.ModelEntity?,
-        preferredFallback: ModelManager.ModelIdentifier? = nil,
-    ) throws -> ModelManager.ModelIdentifier {
+    static func resolveModelIdentifier(explicit: ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        return try resolveModelIdentifier(
-            explicit: explicit,
-            preferredFallback: preferredFallback,
-            in: snapshotProvider(),
-        )
+        return try resolveModelIdentifier(explicit: explicit, in: snapshotProvider())
     }
 
-    static func resolveModelIdentifier(
-        explicit: ShortcutsEntities.ModelEntity?,
-        preferredFallback: ModelManager.ModelIdentifier? = nil,
-        in snapshot: Snapshot,
-    ) throws -> ModelManager.ModelIdentifier {
+    static func resolveModelIdentifier(explicit: ShortcutsEntities.ModelEntity?, in snapshot: Snapshot) throws -> ModelManager.ModelIdentifier {
         if let explicit {
-            guard isModelAvailable(explicit.id, in: snapshot) else {
-                throw ShortcutError.modelUnavailable
-            }
+            guard isModelAvailable(explicit.id, in: snapshot) else { throw ShortcutError.modelUnavailable }
             return explicit.id
         }
-
-        if let preferredFallback,
-           !preferredFallback.isEmpty,
-           isModelAvailable(preferredFallback, in: snapshot)
-        {
-            return preferredFallback
-        }
-
-        let defaultConversationModel = snapshot.defaultModelForConversation
-        if !defaultConversationModel.isEmpty,
-           isModelAvailable(defaultConversationModel, in: snapshot)
-        {
-            return defaultConversationModel
-        }
-
-        if let firstCloud = snapshot.cloudModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty })?.id {
-            return firstCloud
-        }
-
-        if let firstLocal = snapshot.localModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty })?.id {
-            return firstLocal
-        }
-
-        if snapshot.appleIntelligenceEnabled,
-           snapshot.isOnDeviceAppleIntelligenceAvailable,
-           let onDeviceID = snapshot.onDeviceAppleIntelligenceIdentifier,
-           !onDeviceID.isEmpty
-        {
-            return onDeviceID
-        }
-
-        if snapshot.privateCloudComputeEnabled,
-           snapshot.isPrivateCloudComputeAvailable
-        {
-            return PrivateCloudComputeCenter.modelIdentifier
-        }
-
+        let defaultID = snapshot.defaultModelForConversation
+        if !defaultID.isEmpty, isModelAvailable(defaultID, in: snapshot) { return defaultID }
+        if let id = snapshot.cloudModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty })?.id { return id }
+        if let id = snapshot.localModels.first(where: { !$0.id.isEmpty && !$0.model_identifier.isEmpty })?.id { return id }
+        if let id = snapshot.activeOnDeviceAppleIntelligenceID { return id }
+        if snapshot.isPrivateCloudComputeReady { return PrivateCloudComputeCenter.modelIdentifier }
         throw ShortcutError.modelUnavailable
     }
 }

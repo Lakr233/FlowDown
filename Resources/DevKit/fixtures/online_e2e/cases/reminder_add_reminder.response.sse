@@ -158,7 +158,7 @@ data: {"id":"chatcmpl-d975059c6a834857bcbc77a474c2f971","object":"chat.completio
 
 data: {"id":"chatcmpl-d975059c6a834857bcbc77a474c2f971","object":"chat.completion.chunk","created":1780720280,"model":"accounts/fireworks/models/deepseek-v4-pro","choices":[{"index":0,"delta":{"content":"\n\n"},"finish_reason":null,"raw_output":null}],"usage":null}
 
-data: {"id":"chatcmpl-d975059c6a834857bcbc77a474c2f971","object":"chat.completion.chunk","created":1780720280,"model":"accounts/fireworks/models/deepseek-v4-pro","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2c8994261da54424aa7294f7","type":"function","function":{"name":"add_reminder","arguments":"{\"due_date\": \"2026-05-12T09:00:00Z\", \"list_name\": \"default\", \"notes\": \"2 liters from the corner store\", \"priority\": 5, \"title\": \"Buy oat milk\"}"},"name":null}]},"finish_reason":null,"raw_output":null}],"usage":null}
+data: {"id":"chatcmpl-d975059c6a834857bcbc77a474c2f971","object":"chat.completion.chunk","created":1780720280,"model":"accounts/fireworks/models/deepseek-v4-pro","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2c8994261da54424aa7294f7","type":"function","function":{"name":"add_reminder","arguments":"{\"due_date\": \"2026-05-12 09:00\", \"notes\": \"2 liters from the corner store\", \"priority\": \"medium\", \"title\": \"Buy oat milk\"}"},"name":null}]},"finish_reason":null,"raw_output":null}],"usage":null}
 
 data: {"id":"chatcmpl-d975059c6a834857bcbc77a474c2f971","object":"chat.completion.chunk","created":1780720280,"model":"accounts/fireworks/models/deepseek-v4-pro","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls","raw_output":null}],"usage":null}
 

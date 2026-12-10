@@ -1,10 +1,12 @@
-//
-//  Storage+SyncPayload.swift
-//  Storage
-//
-
-import Compression
 import Foundation
+
+package extension Date {
+    var millisecondsSince1970: Int64 { Int64((timeIntervalSince1970 * 1000.0).rounded()) }
+
+    init(millisecondsSince1970: Int64) {
+        self = Date(timeIntervalSince1970: TimeInterval(millisecondsSince1970) / 1000.0)
+    }
+}
 
 private enum SyncPayloadCoder {
     static let encoder: JSONEncoder = {
@@ -22,26 +24,20 @@ private enum SyncPayloadCoder {
     }()
 }
 
-// MARK: - Sync
-
 struct FlowDownPayloadHeader {
     static let CompressionThreshold: Int = 1024
     static let magic: [UInt8] = [0x46, 0x6C, 0x6F, 0x77, 0x44, 0x6F, 0x77, 0x6E] // "FlowDown"
     static let version: UInt8 = 1
 
     enum Algorithm: UInt8, CaseIterable {
-        case none = 0
-        case lzfse = 1
-        case zlib = 2
-        case lz4 = 3
-        case lzma = 4
+        case none = 0, lzfse = 1, zlib = 2, lz4 = 3, lzma = 4
 
-        var compressionAlgorithm: compression_algorithm? {
+        var compressionAlgorithm: NSData.CompressionAlgorithm? {
             switch self {
-            case .lzfse: COMPRESSION_LZFSE
-            case .zlib: COMPRESSION_ZLIB
-            case .lz4: COMPRESSION_LZ4
-            case .lzma: COMPRESSION_LZMA
+            case .lzfse: .lzfse
+            case .zlib: .zlib
+            case .lz4: .lz4
+            case .lzma: .lzma
             case .none: nil
             }
         }
@@ -49,100 +45,52 @@ struct FlowDownPayloadHeader {
 
     var compressionAlgorithm: Algorithm
 
-    /// 序列化为 Data
     func encode() -> Data {
-        var data = Data(FlowDownPayloadHeader.magic)
-        data.append(FlowDownPayloadHeader.version)
+        var data = Data(Self.magic)
+        data.append(Self.version)
         data.append(compressionAlgorithm.rawValue)
         return data
     }
 
-    /// 从 Data 解析 header
     static func decode(from data: Data) throws -> (header: FlowDownPayloadHeader, payloadOffset: Int) {
-        guard data.count >= 10 else {
-            throw NSError(
-                domain: "CompressionHeader",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Data too short"]
-            )
+        func headerError(_ code: Int, _ message: String) -> NSError {
+            NSError(domain: "CompressionHeader", code: code, userInfo: [NSLocalizedDescriptionKey: message])
         }
-
-        let magic = Array(data[0 ..< 8])
-        guard magic == FlowDownPayloadHeader.magic else {
-            throw NSError(
-                domain: "CompressionHeader",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid magic number"]
-            )
-        }
-
-        let version = data[8]
-        guard version == FlowDownPayloadHeader.version else {
-            throw NSError(
-                domain: "CompressionHeader",
-                code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "Unsupported version"]
-            )
-        }
-
-        let algorithmByte = data[9]
-        guard let alg = Algorithm(rawValue: algorithmByte) else {
-            throw NSError(
-                domain: "CompressionHeader",
-                code: -4,
-                userInfo: [NSLocalizedDescriptionKey: "Unknown algorithm"]
-            )
-        }
-
+        guard data.count >= 10 else { throw headerError(-1, "Data too short") }
+        guard Array(data[0 ..< 8]) == Self.magic else { throw headerError(-2, "Invalid magic number") }
+        guard data[8] == Self.version else { throw headerError(-3, "Unsupported version") }
+        guard let alg = Algorithm(rawValue: data[9]) else { throw headerError(-4, "Unknown algorithm") }
         return (FlowDownPayloadHeader(compressionAlgorithm: alg), 10)
     }
 }
 
 extension Storage {
     static func encodePayloadSyncable(_ value: some Codable) throws -> Data {
-        let plistData = try SyncPayloadCoder.encoder.encode(value)
-
-        var header = FlowDownPayloadHeader(compressionAlgorithm: FlowDownPayloadHeader.Algorithm.none)
-        if plistData.count >= FlowDownPayloadHeader.CompressionThreshold, let compressed = plistData.compressed(using: COMPRESSION_LZFSE) {
-            header.compressionAlgorithm = FlowDownPayloadHeader.Algorithm.lzfse
-            let headerData = header.encode()
-            var result = Data(headerData)
-            result.append(compressed)
-            return result
-        } else {
-            let headerData = header.encode()
-            var result = Data(headerData)
-            result.append(plistData)
-            return result
+        let jsonData = try SyncPayloadCoder.encoder.encode(value)
+        if jsonData.count >= FlowDownPayloadHeader.CompressionThreshold,
+           let compressed = try? (jsonData as NSData).compressed(using: .lzfse) as Data
+        {
+            return FlowDownPayloadHeader(compressionAlgorithm: .lzfse).encode() + compressed
         }
+        return FlowDownPayloadHeader(compressionAlgorithm: .none).encode() + jsonData
     }
 
     static func decodePayloadSyncable<T: Codable>(_: T.Type, _ data: Data) throws -> T {
         guard !data.isEmpty else {
-            throw NSError(
-                domain: "Storage.decodePayloadSyncable",
-                code: -100,
-                userInfo: [NSLocalizedDescriptionKey: "Empty data"]
-            )
+            throw NSError(domain: "Storage.decodePayloadSyncable", code: -100, userInfo: [NSLocalizedDescriptionKey: "Empty data"])
         }
-
         let (header, offset) = try FlowDownPayloadHeader.decode(from: data)
         let payload = data.subdata(in: offset ..< data.count)
-
-        let plistData: Data
+        let jsonData: Data
         if let alg = header.compressionAlgorithm.compressionAlgorithm {
-            guard let decompressed = payload.decompressed(using: alg) else {
-                throw NSError(
-                    domain: "Storage.decodePayloadSyncable",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "Decompression failed"]
-                )
+            do {
+                jsonData = try (payload as NSData).decompressed(using: alg) as Data
+            } catch {
+                throw NSError(domain: "Storage.decodePayloadSyncable", code: -2, userInfo: [NSLocalizedDescriptionKey: "Decompression failed"])
             }
-            plistData = decompressed
         } else {
-            plistData = payload
+            jsonData = payload
         }
-
-        return try SyncPayloadCoder.decoder.decode(T.self, from: plistData)
+        return try SyncPayloadCoder.decoder.decode(T.self, from: jsonData)
     }
 }

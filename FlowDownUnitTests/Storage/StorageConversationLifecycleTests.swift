@@ -1,11 +1,5 @@
-//
-//  StorageConversationLifecycleTests.swift
-//  FlowDownUnitTests
-//
-
 import Foundation
 @testable import Storage
-// Testing has an Attachment of its own
 import class Storage.Attachment
 import Testing
 
@@ -13,148 +7,140 @@ import Testing
 struct StorageConversationLifecycleTests {
     @Test
     func duplicateConversation_keepsCreationOrderSoDeleteAfterKeepsHistory() throws {
-        try withTemporaryStorage { storage in
-            let conversation = storage.conversationMake { $0.update(\.title, to: "Original") }
-            insertMessages([.user, .assistant, .user, .assistant], into: conversation.id, storage: storage)
-
-            let duplicateID = try #require(
-                storage.conversationDuplicate(identifier: conversation.id) { _ in },
-            )
-            let duplicate = storage.listMessages(within: duplicateID)
-
-            try #require(duplicate.count == 4)
-            #expect(Set(duplicate.map(\.creation)).count == duplicate.count)
-            #expect(duplicate.map(\.document) == ["Message 0", "Message 1", "Message 2", "Message 3"])
-
-            storage.deleteAfter(messageIdentifier: duplicate[1].id)
-
-            #expect(storage.listMessages(within: duplicateID).map(\.id) == [duplicate[0].id, duplicate[1].id])
+        try StorageUnitTestSupport.withStorage { storage in
+            let conv = storage.conversationMake { $0.update(\.title, to: "Original") }
+            insertMessages([.user, .assistant, .user, .assistant], into: conv.id, storage: storage)
+            let dupID = try #require(storage.conversationDuplicate(identifier: conv.id) { _ in })
+            let dup = storage.listMessages(within: dupID)
+            try #require(dup.count == 4)
+            #expect(Set(dup.map(\.creation)).count == dup.count && dup.map(\.document) == ["Message 0", "Message 1", "Message 2", "Message 3"])
+            storage.deleteAfter(messageIdentifier: dup[1].id)
+            #expect(storage.listMessages(within: dupID).map(\.id) == [dup[0].id, dup[1].id])
         }
     }
 
-    /// A copy of a removed row would be uploaded as an insert that nothing deletes later.
     @Test
     func duplicateConversation_copiesAndQueuesOnlyRowsInUse() throws {
-        try withTemporaryStorage { storage in
-            let conversation = storage.conversationMake { $0.update(\.title, to: "Original") }
-            let messages = insertMessages([.user, .assistant, .user, .assistant], into: conversation.id, storage: storage)
+        try StorageUnitTestSupport.withStorage { storage in
+            let conv = storage.conversationMake { $0.update(\.title, to: "Original") }
+            let msgs = insertMessages([.user, .assistant, .user, .assistant], into: conv.id, storage: storage)
+            func attach(_ name: String, to msg: Message) {
+                _ = storage.attachmentMake(with: msg.id) {
+                    $0.name = name
+                    $0.data = Data("\(name) data".utf8)
+                    $0.representedDocument = "\(name) document"
+                }
+            }
+            attach("removed", to: msgs[0])
+            try storage.attachmentsMarkDelete(messageIds: [msgs[0].id])
+            attach("kept", to: msgs[0])
+            attach("cascaded", to: msgs[1])
+            storage.delete(messageIdentifier: msgs[1].id)
+            attach("orphan", to: msgs[1])
 
-            // message 0 in use: one removed attachment, one in use
-            makeAttachment(named: "removed", for: messages[0], storage: storage)
-            try storage.attachmentsMarkDelete(messageIds: [messages[0].id])
-            makeAttachment(named: "kept", for: messages[0], storage: storage)
-            // message 1 removed: one attachment removed with it, one still marked in use
-            makeAttachment(named: "cascaded", for: messages[1], storage: storage)
-            storage.delete(messageIdentifier: messages[1].id)
-            makeAttachment(named: "orphan", for: messages[1], storage: storage)
-
-            let tables = [Conversation.tableName, Message.tableName, Attachment.tableName]
+            let tables = StorageUnitTestSupport.coreTables
             let queuedBefore = Set(storage.pendingUploadList(tables: tables).map(\.id))
+            let dupID = try #require(storage.conversationDuplicate(identifier: conv.id) { _ in })
+            let dup = storage.listMessages(within: dupID)
+            try #require(dup.count == 3)
+            #expect(dup.map(\.document) == ["Message 0", "Message 2", "Message 3"] && dup.map(\.role) == [.user, .user, .assistant])
+            #expect(dup.map(\.creation) == [msgs[0], msgs[2], msgs[3]].map(\.creation) && Set(dup.map(\.id)).isDisjoint(with: msgs.map(\.id)))
 
-            let duplicateID = try #require(
-                storage.conversationDuplicate(identifier: conversation.id) { _ in },
-            )
+            let copied = dup.flatMap { storage.attachment(for: $0.id) }
+            try #require(copied.count == 1)
+            #expect(copied[0].messageId == dup[0].id && copied[0].name == "kept" && copied[0].data == Data("kept data".utf8) && copied[0].representedDocument == "kept document")
 
-            let duplicate = storage.listMessages(within: duplicateID)
-            try #require(duplicate.count == 3)
-            #expect(duplicate.map(\.document) == ["Message 0", "Message 2", "Message 3"])
-            #expect(duplicate.map(\.role) == [.user, .user, .assistant])
-            #expect(duplicate.map(\.creation) == [messages[0], messages[2], messages[3]].map(\.creation))
-            #expect(Set(duplicate.map(\.id)).isDisjoint(with: messages.map(\.id)))
-
-            let copiedAttachments = duplicate.flatMap { storage.attachment(for: $0.id) }
-            try #require(copiedAttachments.count == 1)
-            #expect(copiedAttachments[0].messageId == duplicate[0].id)
-            #expect(copiedAttachments[0].name == "kept")
-            #expect(copiedAttachments[0].data == Data("kept data".utf8))
-            #expect(copiedAttachments[0].representedDocument == "kept document")
-
-            // everything queued by the duplication: inserts for the copies above and nothing else
             let queued = storage.pendingUploadList(tables: tables).filter { !queuedBefore.contains($0.id) }
-            #expect(queued.allSatisfy { $0.changes == .insert })
+            #expect(queued.allSatisfy { $0.changes == .insert } && queued.count == 5)
             #expect(Set(queued.map { "\($0.tableName) \($0.objectId)" }) == Set(
-                ["\(Conversation.tableName) \(duplicateID)"]
-                    + duplicate.map { "\(Message.tableName) \($0.id)" }
-                    + copiedAttachments.map { "\(Attachment.tableName) \($0.id)" },
+                ["\(Conversation.tableName) \(dupID)"] + dup.map { "\(Message.tableName) \($0.id)" } + copied.map { "\(Attachment.tableName) \($0.id)" },
             ))
-            #expect(queued.count == 5)
         }
     }
 
     @Test
     func deleteSupplementMessage_removesOnlyTheRowsDirectlyBefore() throws {
-        try withTemporaryStorage { storage in
-            let conversation = storage.conversationMake { $0.update(\.title, to: "Supplements") }
-            let ids = insertMessages(
-                [.user, .hint, .webSearch, .assistant, .user, .webSearch, .hint, .assistant],
-                into: conversation.id,
-                storage: storage,
-            ).map(\.id)
+        try StorageUnitTestSupport.withStorage { storage in
+            let conv = storage.conversationMake { $0.update(\.title, to: "Supplements") }
+            let ids = insertMessages([.user, .hint, .webSearch, .assistant, .user, .webSearch, .hint, .assistant], into: conv.id, storage: storage).map(\.id)
             let remaining = [ids[0], ids[1], ids[2], ids[3], ids[4], ids[7]]
-
             storage.deleteSupplementMessage(nextTo: ids[7])
-            #expect(storage.listMessages(within: conversation.id).map(\.id) == remaining)
-
+            #expect(storage.listMessages(within: conv.id).map(\.id) == remaining)
             storage.deleteSupplementMessage(nextTo: ids[4])
-            #expect(storage.listMessages(within: conversation.id).map(\.id) == remaining)
+            #expect(storage.listMessages(within: conv.id).map(\.id) == remaining)
         }
     }
 
     @Test
     func eraseAllData_removesConversationSummaries() throws {
-        try withTemporaryStorage { storage in
-            let conversation = storage.conversationMake { $0.update(\.title, to: "Summarized") }
-            let summary = ConversationSummary(deviceId: Storage.deviceId, conversationId: conversation.id)
+        try StorageUnitTestSupport.withStorage { storage in
+            let conv = storage.conversationMake { $0.update(\.title, to: "Summarized") }
+            let summary = ConversationSummary(deviceId: Storage.deviceId, conversationId: conv.id)
             try storage.insertOrUpdateSummary(summary)
             #expect(try storage.getRecentSummaries().count == 1)
-
             try storage.eraseAllData()
-
-            #expect(try storage.getRecentSummaries().isEmpty)
-            #expect(try storage.getSummary(forConversation: conversation.id) == nil)
-            let queues = storage.pendingUploadList(tables: [ConversationSummary.tableName])
-            #expect(queues.contains { $0.objectId == summary.id && $0.changes == .delete })
+            #expect(try storage.getRecentSummaries().isEmpty && storage.getSummary(forConversation: conv.id) == nil)
+            #expect(storage.pendingUploadList(tables: [ConversationSummary.tableName]).contains { $0.objectId == summary.id && $0.changes == .delete })
         }
     }
 }
 
-private extension StorageConversationLifecycleTests {
-    func withTemporaryStorage(_ body: (Storage) throws -> Void) throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("StorageConversationLifecycleTests", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let storage = try Storage.makeForTesting(databaseDir: directory)
-        try body(storage)
-    }
-
-    func makeAttachment(named name: String, for message: Message, storage: Storage) {
-        _ = storage.attachmentMake(with: message.id) {
-            $0.name = name
-            $0.data = Data("\(name) data".utf8)
-            $0.representedDocument = "\(name) document"
-        }
-    }
-
-    /// Inserts one message per role, one second apart, so the order is fixed.
-    @discardableResult
-    func insertMessages(
-        _ roles: [Message.Role],
-        into conversationID: Conversation.ID,
-        storage: Storage,
-    ) -> [Message] {
-        let base = Date(timeIntervalSince1970: 1_700_000_000)
-        let messages: [Message] = roles.enumerated().map { index, role in
-            let message = storage.makeMessage(with: conversationID, skipSave: true) {
-                $0.update(\.role, to: role)
-                $0.update(\.document, to: "Message \(index)")
+@Suite(.serialized)
+struct StorageDatabaseTransferTests {
+    @Test
+    func exportDatabase_includesModelContextServers() throws {
+        try StorageUnitTestSupport.withStorage { storage in
+            _ = storage.modelContextServerMake {
+                $0.update(\.name, to: "Example")
+                $0.update(\.endpoint, to: "https://example.com/mcp")
             }
-            message.creation = base.addingTimeInterval(TimeInterval(index))
-            return message
+            let exportDir = try storage.exportDatabase().get()
+            defer { try? FileManager.default.removeItem(at: exportDir) }
+            #expect(try Storage.makeForTesting(name: "Exported", databaseDir: exportDir).modelContextServerList().map(\.endpoint) == ["https://example.com/mcp"])
         }
-        storage.messagePut(messages: messages)
-        return messages
     }
+
+    @Test(arguments: [(498, 3), (500, 1)])
+    func reinitializeUploadQueue_creationTieAtPageBoundary_queuesEachRowOnce(firstCount: Int, secondCount: Int) throws {
+        try StorageUnitTestSupport.withStorage { storage in
+            let conv = storage.conversationMake { $0.update(\.title, to: "Shared Creation") }
+            let base = Date(timeIntervalSince1970: 1_700_000_000)
+            let creations = Array(repeating: base, count: firstCount) + Array(repeating: base.addingTimeInterval(1), count: secondCount)
+            let msgs = insertMessages(Array(repeating: .user, count: creations.count), creations: creations, into: conv.id, storage: storage)
+            try #require(storage.listMessages(within: conv.id).count == msgs.count)
+            try storage.reinitializeUploadQueue()
+            let lastID = try #require(storage.pendingUploadList(tables: [Message.tableName]).map(\.id).max())
+            let queued = storage.pendingUploadList(queueIds: Array(0 ... lastID)).filter { $0.tableName == Message.tableName }
+            #expect(queued.count == msgs.count && Set(queued.map(\.objectId)) == Set(msgs.map(\.id)))
+        }
+    }
+
+    @Test
+    func reopeningStorage_reschedulesUploadsLeftUploading() throws {
+        let dir = try StorageUnitTestSupport.makeTempDir("StorageDatabaseTransferTests")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storage = try Storage.makeForTesting(databaseDir: dir)
+        let conv = storage.conversationMake { $0.update(\.title, to: "Upload") }
+        _ = storage.makeMessage(with: conv.id) { $0.update(\.document, to: "Hello") }
+        let queued = storage.pendingUploadList(tables: [Message.tableName])
+        #expect(!queued.isEmpty)
+        try storage.pendingUploadChangeState(by: queued.map { ($0.id, .uploading) })
+        #expect(storage.pendingUploadList(tables: [Message.tableName]).isEmpty)
+        #expect(try Storage.makeForTesting(databaseDir: dir).pendingUploadList(tables: [Message.tableName]).map(\.id) == queued.map(\.id))
+    }
+}
+
+@discardableResult
+private func insertMessages(_ roles: [Message.Role], creations: [Date]? = nil, into convID: Conversation.ID, storage: Storage) -> [Message] {
+    let base = Date(timeIntervalSince1970: 1_700_000_000)
+    let messages: [Message] = roles.enumerated().map { index, role in
+        let msg = storage.makeMessage(with: convID, skipSave: true) {
+            $0.update(\.role, to: role)
+            $0.update(\.document, to: "Message \(index)")
+        }
+        msg.creation = creations?[index] ?? base.addingTimeInterval(TimeInterval(index))
+        return msg
+    }
+    storage.messagePut(messages: messages)
+    return messages
 }

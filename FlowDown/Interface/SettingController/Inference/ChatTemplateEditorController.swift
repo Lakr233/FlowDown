@@ -1,105 +1,56 @@
-//
-//  ChatTemplateEditorController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 6/28/25.
-//
-
-import AlertController
 import Combine
 import ConfigurableKit
 import UIKit
 
-class ChatTemplateEditorController: StackScrollController, UITextViewDelegate {
+class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     let templateIdentifier: ChatTemplate.ID
     private var template: ChatTemplate
+    var cancellables: Set<AnyCancellable> = []
 
     init(templateIdentifier: ChatTemplate.ID) {
         self.templateIdentifier = templateIdentifier
-        guard let template = ChatTemplateManager.shared.template(for: templateIdentifier) else {
-            fatalError("template not found")
-        }
+        guard let template = ChatTemplateManager.shared.template(for: templateIdentifier) else { fatalError("template not found") }
         self.template = template
-        super.init(nibName: nil, bundle: nil)
-        title = String(localized: "Edit Template")
+        super.init(title: "Edit Template")
     }
 
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError()
-    }
-
-    var cancellables: Set<AnyCancellable> = .init()
-
-    lazy var nameView = ConfigurableInfoView().setTapBlock { view in
-        let input = AlertInputViewController(
-            title: "Edit Name",
-            message: "The display name of this chat template.",
-            placeholder: "Enter template name",
-            text: self.template.name,
-        ) { output in
-            self.template = self.template.with { $0.name = output }
-            self.title = self.template.name
+    lazy var nameView = makeInfoRow(
+        icon: "rosette", title: "Name", description: "The display name of this chat template.", value: template.name,
+    ) { [weak self] view in
+        guard let self else { return }
+        view.parentViewController?.presentInputAlert(
+            title: "Edit Name", message: "The display name of this chat template.", placeholder: "Enter template name", text: template.name,
+        ) { [weak self] output in
+            guard let self else { return }
+            template = template.with { $0.name = output }
+            title = template.name
             view.configure(value: output)
         }
-        view.parentViewController?.present(input, animated: true)
     }
 
     lazy var textEditor = UITextView().with {
         $0.isSelectable = true
         $0.isEditable = true
         $0.isScrollEnabled = true
-        $0.textContainerInset = .init(inset: 12)
         $0.font = .preferredFont(forTextStyle: .body)
         $0.backgroundColor = .secondarySystemBackground
         $0.layer.cornerRadius = 8
         $0.textContainerInset = UIEdgeInsets(top: 8, left: 4, bottom: 8, right: 4)
         $0.contentInset = .zero
-        $0.snp.makeConstraints { make in
-            make.height.equalTo(200)
-        }
-    }
-
-    deinit {
-        cancellables.forEach { $0.cancel() }
-        cancellables.removeAll()
+        $0.snp.makeConstraints { $0.height.equalTo(200) }
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .background
-
-        let doneItem = UIBarButtonItem(
-            image: UIImage(systemName: "checkmark"),
-            style: .done,
-            target: self,
-            action: #selector(checkTapped),
-        )
+        let doneItem = UIBarButtonItem(image: UIImage(systemName: "checkmark"), style: .done, target: self, action: #selector(checkTapped))
         doneItem.title = String(localized: "Done")
         // Trailing, so the leading top of the bar stays free for a vertical bar.
-        let rewriteItem = UIBarButtonItem(
-            image: UIImage(systemName: "sparkles"),
-            style: .plain,
-            target: self,
-            action: #selector(sparklesTapped),
-        )
+        let rewriteItem = UIBarButtonItem(image: UIImage(systemName: "sparkles"), style: .plain, target: self, action: #selector(sparklesTapped))
         rewriteItem.title = String(localized: "Rewrite")
         navigationItem.rightBarButtonItems = [doneItem, rewriteItem]
         // Edits are saved only by Done; Back would leave without saving them.
         navigationItem.hidesBackButton = true
-
-        ChatTemplateManager.shared.$templates
-            .removeDuplicates()
-            .ensureMainThread()
-            .delay(for: .seconds(0.5), scheduler: DispatchQueue.main)
-            .sink { [weak self] templates in
-                guard let self, isVisible else { return }
-                guard templates[templateIdentifier] != nil else {
-                    navigationController?.popViewController(animated: true)
-                    return
-                }
-            }
-            .store(in: &cancellables)
+        observePopWhenRemoved(ChatTemplateManager.shared.$templates, contains: { [templateIdentifier] in $0[templateIdentifier] != nil }, storeIn: &cancellables)
     }
 
     @objc func checkTapped() {
@@ -109,45 +60,23 @@ class ChatTemplateEditorController: StackScrollController, UITextViewDelegate {
 
     @objc func sparklesTapped() {
         let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
-
         guard !defaultModel.isEmpty else {
-            let alert = AlertViewController(
-                title: "No Model Selected",
-                message: "Please select a model in the input bar first.",
-            ) { context in
-                context.allowSimpleDispose()
-                context.addAction(title: "OK") {
-                    context.dispose()
-                }
-            }
-            present(alert, animated: true)
+            presentSettingAlert(title: "No Model Selected", message: "Please select a model in the input bar first.", confirmAttribute: .normal, allowSimpleDispose: true)
             return
         }
-
         let modelName = ModelManager.shared.modelName(identifier: defaultModel)
-
-        let input = AlertInputViewController(
+        presentInputAlert(
             title: "Rewrite",
             message: "You can use \(modelName) to rewrite this template, e.g., 'Add more instructions to the template.', or 'Make it more concise.'...",
-            placeholder: "Enter instructions...",
-            text: "",
+            placeholder: "Enter instructions...", text: "",
         ) { [self] instructions in
             guard !instructions.isEmpty else { return }
-            Indicator.progress(
-                title: "Rewriting Template",
-                controller: self,
-            ) { completionHandler in
-                let result = await withCheckedContinuation { continuation in
-                    ChatTemplateManager.shared.rewriteTemplate(
-                        template: self.template,
-                        request: instructions,
-                        model: defaultModel,
-                    ) { result in
-                        continuation.resume(returning: result)
-                    }
+            Indicator.progress(title: "Rewriting Template", controller: self) { completion in
+                let result = await withCheckedContinuation { cont in
+                    ChatTemplateManager.shared.rewriteTemplate(template: self.template, request: instructions, model: defaultModel) { cont.resume(returning: $0) }
                 }
                 let newTemplate = try result.get()
-                await completionHandler {
+                await completion {
                     self.template = newTemplate
                     self.title = newTemplate.name
                     self.nameView.configure(value: newTemplate.name)
@@ -155,204 +84,90 @@ class ChatTemplateEditorController: StackScrollController, UITextViewDelegate {
                 }
             }
         }
-        present(input, animated: true)
     }
 
     @objc func deleteTapped() {
-        presentDeleteConfirmation(
-            title: "Delete Template",
-            message: "Are you sure you want to delete this template? This action cannot be undone.",
-        ) { [weak self] in
-            guard let self else { return }
-            ChatTemplateManager.shared.remove(for: templateIdentifier)
+        presentDeleteConfirmation(title: "Delete Template", message: "Are you sure you want to delete this template? This action cannot be undone.") { [weak self] in
+            if let self { ChatTemplateManager.shared.remove(for: templateIdentifier) }
         }
     }
 
     override func setupContentViews() {
         super.setupContentViews()
 
-        // MARK: - AVATAR
-
         let avatarContainer = UIView()
-        avatarContainer.snp.makeConstraints { make in
-            make.height.equalTo(64)
+        avatarContainer.snp.makeConstraints { $0.height.equalTo(64) }
+        let avatarView = UIImageView(image: UIImage(data: template.avatar) ?? UIImage()).with {
+            $0.layer.cornerRadius = 4
+            $0.contentMode = .scaleAspectFill
+            $0.isUserInteractionEnabled = true
+            $0.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(pickAvatarTapped(_:))))
         }
-        stackView.addArrangedSubviewWithMargin(avatarContainer)
-        stackView.addArrangedSubview(SeparatorView())
-
-        let avatarView = UIImageView()
-        avatarView.layer.cornerRadius = 4
-        avatarView.contentMode = .scaleAspectFill
-        avatarView.image = UIImage(data: template.avatar) ?? .init()
         avatarContainer.addSubview(avatarView)
-        avatarView.isUserInteractionEnabled = true
-        avatarView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(pickAvatarTapped(_:))))
-
         avatarView.snp.makeConstraints { make in
             make.width.height.equalTo(64)
             make.center.equalToSuperview()
         }
+        addRow(avatarContainer)
+        addRow(nameView)
 
-        // MARK: - NAME
-
-        nameView.configure(icon: .init(systemName: "rosette"))
-        nameView.configure(title: "Name")
-        nameView.configure(description: "The display name of this chat template.")
-        nameView.configure(value: template.name)
-        stackView.addArrangedSubviewWithMargin(nameView)
-        stackView.addArrangedSubview(SeparatorView())
-
-        // MARK: PROMPT
-
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionHeaderView()
-                .with(header: "Prompt"),
-        ) { $0.bottom /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
+        addHeader("Prompt")
         textEditor.text = template.prompt
         textEditor.delegate = self
-        stackView.addArrangedSubviewWithMargin(textEditor) {
+        addRow(textEditor) {
             $0.left -= 8
             $0.right -= 8
             $0.top -= 8
             $0.bottom -= 8
         }
-        stackView.addArrangedSubview(SeparatorView())
+        addFooter("The prompt serves as the initial instruction for the language model. It defines the character, behavior, and context for the conversation.")
 
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionFooterView()
-                .with(footer: "The prompt serves as the initial instruction for the language model. It defines the character, behavior, and context for the conversation."),
-        ) { $0.top /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
+        addHeader("Configuration")
+        let behaviorTitle: (Bool) -> String = { $0 ? String(localized: "Inherit") : String(localized: "Ignore") }
+        addInfoRow(
+            icon: "gear", title: "Application Prompt Behavior",
+            description: "Regarding whether the prompt from the application should be inherited or ignored when creating a new conversation from this template.",
+            value: behaviorTitle(template.inheritApplicationPrompt),
+            menu: { [weak self] view in
+                [(true, "arrow.down.circle"), (false, "xmark.circle")].map { inherit, icon in
+                    UIAction(title: behaviorTitle(inherit), image: UIImage(systemName: icon)) { [weak self] _ in
+                        guard let self else { return }
+                        template = template.with { $0.inheritApplicationPrompt = inherit }
+                        view.configure(value: behaviorTitle(inherit))
+                    }
+                }
+            },
+        )
 
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionHeaderView()
-                .with(header: "Configuration"),
-        ) { $0.bottom /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
-        let promptBehaviorView = ConfigurableInfoView()
-        promptBehaviorView.configure(icon: .init(systemName: "gear"))
-        promptBehaviorView.configure(title: "Application Prompt Behavior")
-        promptBehaviorView.configure(description: "Regarding whether the prompt from the application should be inherited or ignored when creating a new conversation from this template.")
-        let behaviorTitle = template.inheritApplicationPrompt
-            ? String(localized: "Inherit")
-            : String(localized: "Ignore")
-        promptBehaviorView.configure(value: behaviorTitle)
-        promptBehaviorView.use {
-            [
-                UIAction(
-                    title: String(localized: "Inherit"),
-                    image: UIImage(systemName: "arrow.down.circle"),
-                ) { _ in
-                    self.template = self.template.with { $0.inheritApplicationPrompt = true }
-                    promptBehaviorView.configure(value: String(localized: "Inherit"))
-                },
-                UIAction(
-                    title: String(localized: "Ignore"),
-                    image: UIImage(systemName: "xmark.circle"),
-                ) { _ in
-                    self.template = self.template.with { $0.inheritApplicationPrompt = false }
-                    promptBehaviorView.configure(value: String(localized: "Ignore"))
-                },
-            ]
-        }
-        stackView.addArrangedSubviewWithMargin(promptBehaviorView)
-        stackView.addArrangedSubview(SeparatorView())
-
-        stackView.addArrangedSubviewWithMargin(
-            ConfigurableSectionHeaderView()
-                .with(header: "Management"),
-        ) { $0.bottom /= 2 }
-        stackView.addArrangedSubview(SeparatorView())
-
-        let copyAction = ConfigurableActionView { @MainActor [weak self] _ in
+        addHeader("Management")
+        addActionRow(icon: "doc.on.doc", title: "Create Copy", description: "Create a duplicate of this template for further editing.") { [weak self] _ in
             guard let self else { return }
             var newTemplate = template
             newTemplate.id = UUID()
             newTemplate.name = template.name + " " + String(localized: "Copy")
             ChatTemplateManager.shared.addTemplate(newTemplate)
-            let editor = ChatTemplateEditorController(templateIdentifier: newTemplate.id)
-            navigationController?.pushViewController(editor, animated: true)
+            navigationController?.pushViewController(ChatTemplateEditorController(templateIdentifier: newTemplate.id), animated: true)
         }
-        copyAction.configure(icon: UIImage(systemName: "doc.on.doc"))
-        copyAction.configure(title: "Create Copy")
-        copyAction.configure(description: "Create a duplicate of this template for further editing.")
-        stackView.addArrangedSubviewWithMargin(copyAction)
-        stackView.addArrangedSubview(SeparatorView())
-
-        let exportOption = ConfigurableActionView { @MainActor [weak self] controller in
-            guard let self else { return }
-            guard let data = try? ChatTemplateManager.shared.exportTemplateData(template) else { return }
-            let fileName = "Export-\(template.name.sanitizedFileName)"
-            DisposableExporter(
-                data: data,
-                name: fileName,
-                pathExtension: "fdtemplate",
-                title: "Export Template",
-            ).run(anchor: controller.view)
+        addActionRow(icon: "square.and.arrow.up", title: "Export Template", description: "Export this chat template as a .fdtemplate file for sharing or backup.") { [weak self] controller in
+            guard let self, let data = try? ChatTemplateManager.shared.exportTemplateData(template) else { return }
+            DisposableExporter(data: data, name: "Export-\(template.name.sanitizedFileName)", pathExtension: "fdtemplate", title: "Export Template").run(anchor: controller.view)
         }
-        exportOption.configure(icon: UIImage(systemName: "square.and.arrow.up"))
-        exportOption.configure(title: "Export Template")
-        exportOption.configure(description: "Export this chat template as a .fdtemplate file for sharing or backup.")
-        stackView.addArrangedSubviewWithMargin(exportOption)
-        stackView.addArrangedSubview(SeparatorView())
+        addActionRow(icon: "trash", title: "Delete Template", description: "Delete this template permanently.", destructive: true) { [weak self] _ in self?.deleteTapped() }
 
-        let deleteAction = ConfigurableActionView { @MainActor [weak self] _ in
-            guard let self else { return }
-            deleteTapped()
-        }
-        deleteAction.configure(icon: UIImage(systemName: "trash"))
-        deleteAction.configure(title: "Delete Template")
-        deleteAction.configure(description: "Delete this template permanently.")
-        deleteAction.titleLabel.textColor = .systemRed
-        deleteAction.iconView.tintColor = .systemRed
-        deleteAction.descriptionLabel.textColor = .systemRed
-        deleteAction.imageView.tintColor = .systemRed
-        stackView.addArrangedSubviewWithMargin(deleteAction)
-        stackView.addArrangedSubview(SeparatorView())
-
-        stackView.addArrangedSubviewWithMargin(UIView())
-
-        let icon = UIImageView().with {
-            $0.image = UIImage(systemName: "text.bubble")
-            $0.tintColor = .label.withAlphaComponent(0.25)
-            $0.contentMode = .scaleAspectFit
-            $0.snp.makeConstraints { make in
-                make.width.height.equalTo(24)
-            }
-        }
-        stackView.addArrangedSubviewWithMargin(icon) { $0.bottom /= 2 }
-
-        let footer = UILabel().with {
-            $0.font = .rounded(
-                ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize,
-                weight: .regular,
-            )
-            $0.textColor = .label.withAlphaComponent(0.25)
-            $0.numberOfLines = 0
-            $0.text = templateIdentifier.uuidString
-            $0.textAlignment = .center
-        }
-        stackView.addArrangedSubviewWithMargin(footer) { $0.top /= 2 }
-        stackView.addArrangedSubviewWithMargin(UIView())
+        addIdentifierFooter(image: UIImage(systemName: "text.bubble"), identifier: templateIdentifier.uuidString)
     }
 
-    func textViewDidChange(_ textView: UITextView) {
-        template = template.with { $0.prompt = textView.text }
-    }
+    func textViewDidChange(_ textView: UITextView) { template = template.with { $0.prompt = textView.text } }
 
     @objc func pickAvatarTapped(_ sender: Any?) {
-        let gesture = sender as? UITapGestureRecognizer
-        guard let view = gesture?.view as? UIImageView else {
+        guard let view = (sender as? UITapGestureRecognizer)?.view as? UIImageView else {
             assertionFailure()
             return
         }
-        let picker = EmojiPickerViewController(sourceView: view) { emoji in
-            let data = emoji.emoji.textToImage(size: 64)?.pngData()
-            self.template = self.template.with { $0.avatar = data ?? .init() }
-            view.image = UIImage(data: data ?? .init()) ?? .init()
+        let picker = EmojiPickerViewController(sourceView: view) { [weak self] emoji in
+            let data = emoji.emoji.textToImage(size: 64)?.pngData() ?? Data()
+            if let self { template = template.with { $0.avatar = data } }
+            view.image = UIImage(data: data) ?? UIImage()
         }
         view.parentViewController?.present(picker, animated: true)
     }

@@ -1,148 +1,72 @@
-//
-//  ConversationSelectionView.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2/3/25.
-//
-
 import Combine
 import Foundation
+import SnapKit
 import Storage
 import UIKit
 
-private class GroundedTableView: UITableView {
-    @objc var allowsHeaderViewsToFloat: Bool {
-        false
-    }
-
-    @objc var allowsFooterViewsToFloat: Bool {
-        false
-    }
+private final class GroundedTableView: UITableView {
+    @objc var allowsHeaderViewsToFloat: Bool { false }
+    @objc var allowsFooterViewsToFloat: Bool { false }
 }
 
-class ConversationSelectionView: UIView {
+class ConversationSelectionView: UIView, UITableViewDelegate {
     let tableView: UITableView
-    let dataSource: DataSource
-
+    let dataSource: UITableViewDiffableDataSource<Date, Conversation.ID>
     var cancellables: Set<AnyCancellable> = []
-
-    /// The selection the list last scrolled to, so that a list update showing
-    /// the same selection again leaves the user's scroll position alone.
+    /// Last selection scrolled to, so list refreshes do not yank the user's scroll position.
     private var lastRevealedSelection: Conversation.ID?
 
-    typealias DataIdentifier = Conversation.ID
-    typealias SectionIdentifier = Date
-
-    typealias DataSource = UITableViewDiffableDataSource<SectionIdentifier, DataIdentifier>
-    typealias Snapshot = NSDiffableDataSourceSnapshot<SectionIdentifier, DataIdentifier>
-
     init() {
-        tableView = GroundedTableView(frame: .zero, style: .plain)
-        tableView.register(Cell.self, forCellReuseIdentifier: "Cell")
-
-        dataSource = .init(tableView: tableView) { tableView, indexPath, itemIdentifier in
-            tableView.separatorColor = .clear
-            let cell = tableView.dequeueReusableCell(withIdentifier: "Cell", for: indexPath) as! Cell
-            let conv = ConversationManager.shared.conversation(identifier: itemIdentifier)
-            cell.use(conv)
-            return cell
+        tableView = GroundedTableView(frame: .zero, style: .plain).with {
+            $0.register(Cell.self, forCellReuseIdentifier: "Cell")
+            $0.separatorStyle = .none
+            $0.selectionFollowsFocus = true
+            $0.backgroundColor = .clear
+            $0.showsVerticalScrollIndicator = false
+            $0.sectionHeaderTopPadding = 0
+            $0.sectionHeaderHeight = UITableView.automaticDimension
         }
-        dataSource.defaultRowAnimation = .fade
+        dataSource = .init(tableView: tableView) { tv, indexPath, id in
+            let cell = tv.dequeueReusableCell(withIdentifier: "Cell", for: indexPath) as! Cell
+            cell.use(ConversationManager.shared.conversation(identifier: id))
+            return cell
+        }.with { $0.defaultRowAnimation = .fade }
 
         super.init(frame: .zero)
-
-        isUserInteractionEnabled = true
-
-        addSubview(tableView)
-        tableView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-
         tableView.delegate = self
-        tableView.separatorStyle = .none
-        tableView.separatorInset = .zero
-        tableView.separatorColor = .clear
-        tableView.contentInset = .zero
-        tableView.allowsMultipleSelection = false
-        tableView.selectionFollowsFocus = true
-        tableView.backgroundColor = .clear
-        tableView.showsVerticalScrollIndicator = false
-        tableView.showsHorizontalScrollIndicator = false
-        tableView.sectionHeaderTopPadding = 0
-        tableView.sectionHeaderHeight = UITableView.automaticDimension
-
+        addSubview(tableView)
+        tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
         updateDataSource()
 
-        Publishers.CombineLatest(
-            ConversationManager.shared.conversations,
-            ChatSelection.shared.selection,
-        )
-        .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
-        .ensureMainThread()
-        .sink { [weak self] _, selection in
-            guard let self else { return }
-            updateDataSource()
-            let identifier = selection.identifier
-            let optionDescription: String = {
-                switch selection {
-                case .none:
-                    return "none"
-                case let .conversation(_, options):
-                    var components: [String] = []
-                    if options.contains(.collapseSidebar) { components.append("collapseSidebar") }
-                    if options.contains(.focusEditor) { components.append("focusEditor") }
-                    return components.isEmpty ? "none" : components.joined(separator: ",")
-                }
-            }()
-            Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil") options: \(optionDescription)")
-            let selectedIndexPath = Set(tableView.indexPathsForSelectedRows ?? [])
-            for index in selectedIndexPath {
-                tableView.deselectRow(at: index, animated: false)
-            }
-            if let identifier,
-               let indexPath = dataSource.indexPath(for: identifier)
-            {
-                let visible = tableView.indexPathsForVisibleRows?.contains(indexPath) ?? false
-                // Every list update runs this again for the same selection.
-                // Only a new selection is worth scrolling to, otherwise each
-                // update pulls the list back from wherever the user scrolled.
-                let shouldReveal = !visible && identifier != lastRevealedSelection
-                lastRevealedSelection = identifier
-                tableView.selectRow(
-                    at: indexPath,
-                    animated: false,
-                    scrollPosition: shouldReveal ? .middle : .none,
-                )
-            } else if dataSource.numberOfSections(in: tableView) > 0,
-                      dataSource.tableView(tableView, numberOfRowsInSection: 0) > 0
-            {
-                let indexPath = IndexPath(row: 0, section: 0)
-                let visible = tableView.indexPathsForVisibleRows?.contains(indexPath) ?? false
-                tableView.selectRow(
-                    at: indexPath,
-                    animated: false,
-                    scrollPosition: visible ? .none : .middle,
-                )
-                // The open conversation can leave the list without going
-                // through a local delete, for example when another device
-                // removes it. Move the chat to the row highlighted above, or
-                // it keeps showing and saving into a conversation that no
-                // longer appears anywhere.
-                if let replacement = ConversationSelectionView.replacementSelection(
-                    for: identifier,
-                    displayed: dataSource.snapshot().itemIdentifiers,
-                    isAvailable: { ConversationManager.shared.conversation(identifier: $0) != nil },
-                ) {
-                    ChatSelection.shared.select(replacement)
-                }
-            }
-        }
-        .store(in: &cancellables)
+        Publishers.CombineLatest(ConversationManager.shared.conversations, ChatSelection.shared.selection)
+            .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
+            .ensureMainThread()
+            .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
+            .store(in: &cancellables)
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError()
+    required init?(coder _: NSCoder) { fatalError() }
+
+    private func reconcileSelection(_ identifier: Conversation.ID?) {
+        updateDataSource()
+        Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
+        Set(tableView.indexPathsForSelectedRows ?? []).forEach { tableView.deselectRow(at: $0, animated: false) }
+        if let identifier, let indexPath = dataSource.indexPath(for: identifier) {
+            let visible = tableView.indexPathsForVisibleRows?.contains(indexPath) ?? false
+            let shouldReveal = !visible && identifier != lastRevealedSelection
+            lastRevealedSelection = identifier
+            tableView.selectRow(at: indexPath, animated: false, scrollPosition: shouldReveal ? .middle : .none)
+        } else if dataSource.numberOfSections(in: tableView) > 0, dataSource.tableView(tableView, numberOfRowsInSection: 0) > 0 {
+            let first = IndexPath(row: 0, section: 0)
+            let visible = tableView.indexPathsForVisibleRows?.contains(first) ?? false
+            tableView.selectRow(at: first, animated: false, scrollPosition: visible ? .none : .middle)
+            if let replacement = Self.replacementSelection(
+                for: identifier,
+                displayed: dataSource.snapshot().itemIdentifiers,
+                isAvailable: { ConversationManager.shared.conversation(identifier: $0) != nil },
+            ) { ChatSelection.shared.select(replacement) }
+        }
     }
 
     func updateDataSource() {
@@ -151,110 +75,164 @@ class ConversationSelectionView: UIView {
             _ = ConversationManager.shared.initialConversation()
             return
         }
-
-        var snapshot = Snapshot()
-
+        var snapshot = NSDiffableDataSourceSnapshot<Date, Conversation.ID>()
         let favorited = list.filter(\.isFavorite)
         if !favorited.isEmpty {
             let favoriteSection = Date(timeIntervalSince1970: -1)
             snapshot.appendSections([favoriteSection])
             snapshot.appendItems(favorited.map(\.id), toSection: favoriteSection)
         }
-
-        let calendar = Calendar.current
-
-        var conversationsByDate: [Date: [Conversation.ID]] = [:]
-        for item in list where !item.isFavorite {
-            let dateOnly = calendar.startOfDay(for: item.creation)
-            if conversationsByDate[dateOnly] == nil {
-                conversationsByDate[dateOnly] = []
-            }
-            conversationsByDate[dateOnly]?.append(item.id)
-        }
-
-        let sortedDates = conversationsByDate.keys.sorted(by: >)
-
+        let byDate = Dictionary(grouping: list.filter { !$0.isFavorite }) { Calendar.current.startOfDay(for: $0.creation) }
+        let sortedDates = byDate.keys.sorted(by: >)
         for date in sortedDates {
             snapshot.appendSections([date])
-            if let conversations = conversationsByDate[date] {
-                snapshot.appendItems(conversations, toSection: date)
-            }
+            if let items = byDate[date] { snapshot.appendItems(items.map(\.id), toSection: date) }
         }
-        let previousSections = dataSource.snapshot().sectionIdentifiers
-        if previousSections.count == 1, sortedDates.count > 1 {
-            // reload all!
-            snapshot.reloadSections(sortedDates)
-        }
-
+        if dataSource.snapshot().sectionIdentifiers.count == 1, sortedDates.count > 1 { snapshot.reloadSections(sortedDates) }
         dataSource.apply(snapshot, animatingDifferences: true)
 
         Task { @MainActor [self] in
             var snapshot = dataSource.snapshot()
-            let visibleRows = tableView.indexPathsForVisibleRows ?? []
-            let visibleItemIdentifiers = visibleRows
-                .map { dataSource.itemIdentifier(for: $0) }
-                .compactMap(\.self)
-            snapshot.reconfigureItems(visibleItemIdentifiers)
+            snapshot.reconfigureItems((tableView.indexPathsForVisibleRows ?? []).compactMap { dataSource.itemIdentifier(for: $0) })
             dataSource.apply(snapshot, animatingDifferences: true)
         }
     }
 
-    /// The conversation to open in place of a selection that has gone away.
-    ///
-    /// Returns nil when the selection should stay as it is: nothing is
-    /// selected, the selected conversation still exists, or there is no
-    /// existing conversation to fall back to. The fallback is the first row
-    /// on display, which is the one the list highlights in that case.
-    static func replacementSelection(
-        for selected: Conversation.ID?,
-        displayed: [Conversation.ID],
-        isAvailable: (Conversation.ID) -> Bool,
-    ) -> Conversation.ID? {
-        guard let selected, !isAvailable(selected) else { return nil }
-        guard let first = displayed.first, isAvailable(first) else { return nil }
+    static func replacementSelection(for selected: Conversation.ID?, displayed: [Conversation.ID], isAvailable: (Conversation.ID) -> Bool) -> Conversation.ID? {
+        guard let selected, !isAvailable(selected), let first = displayed.first, isAvailable(first) else { return nil }
         return first
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        // detect command + 1/2/3/4 ... 9 to select conversation
+        let items = dataSource.snapshot().itemIdentifiers
         var resolved = false
         for press in presses {
-            guard let key = press.key else { continue }
-            let keyCode = key.charactersIgnoringModifiers
-            guard keyCode.count == 1,
-                  key.modifierFlags.contains(.command),
-                  var digit = Int(keyCode)
+            guard let key = press.key, key.modifierFlags.contains(.command), key.charactersIgnoringModifiers.count == 1,
+                  let digit = Int(key.charactersIgnoringModifiers), items.indices.contains(digit - 1)
             else { continue }
-            digit -= 1
-            guard digit >= 0, digit < dataSource.snapshot().numberOfItems else {
-                continue
-            }
-
-            // now check which section we are in
-            let snapshot = dataSource.snapshot()
-            var sectionIndex: Int? = nil
-            var sectionItemIndex: Int? = nil
-            var currentCount = 0
-            for (index, section) in snapshot.sectionIdentifiers.enumerated() {
-                let count = snapshot.numberOfItems(inSection: section)
-                if currentCount + count > digit {
-                    sectionIndex = index
-                    sectionItemIndex = digit - currentCount
-                    break
-                }
-                currentCount += count
-            }
-            guard let sectionIndex, let sectionItemIndex else {
-                assertionFailure()
-                continue
-            }
-            let indexPath = IndexPath(item: sectionItemIndex, section: sectionIndex)
-            let identifier = dataSource.itemIdentifier(for: indexPath)
-            ChatSelection.shared.select(identifier)
+            ChatSelection.shared.select(items[digit - 1])
             resolved = true
         }
-        if !resolved {
-            super.pressesBegan(presses, with: event)
+        if !resolved { super.pressesBegan(presses, with: event) }
+    }
+
+    func tableView(_: UITableView, didSelectRowAt indexPath: IndexPath) {
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
+        Logger.ui.debugFile("ConversationSelectionView didSelectRowAt: \(id)")
+        ChatSelection.shared.select(id, options: [.collapseSidebar])
+    }
+
+    func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        let duplicate = UIContextualAction(style: .normal, title: nil) { _, _, done in
+            if let copyId = ConversationManager.shared.duplicateConversation(identifier: id) { ChatSelection.shared.select(copyId, options: [.collapseSidebar]) }
+            done(true)
+        }.with { $0.image = UIImage(systemName: "doc.on.doc") }
+        let delete = UIContextualAction(style: .destructive, title: nil) { [weak self] _, _, done in
+            guard let self else {
+                done(false)
+                return
+            }
+            let ids = dataSource.snapshot().itemIdentifiers
+            let index = ids.firstIndex(of: id)
+            let isSelected = tableView.indexPathForSelectedRow == indexPath
+            ConversationManager.shared.deleteConversation(identifier: id)
+            Task { @MainActor in
+                if isSelected, let index, let nextId = ids.dropFirst(index + 1).first ?? ids.prefix(index).last { ChatSelection.shared.select(nextId) }
+                done(true)
+            }
+        }.with { $0.image = UIImage(systemName: "trash") }
+        return UISwipeActionsConfiguration(actions: [delete, duplicate]).with { $0.performsFirstActionWithFullSwipe = true }
+    }
+
+    func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard let id = dataSource.itemIdentifier(for: indexPath), let conv = ConversationManager.shared.conversation(identifier: id) else { return nil }
+        let isFavorite = conv.isFavorite
+        let action = UIContextualAction(style: .normal, title: nil) { _, _, done in
+            ConversationManager.shared.editConversation(identifier: id) { $0.update(\.isFavorite, to: !isFavorite) }
+            done(true)
+        }.with {
+            $0.image = UIImage(systemName: isFavorite ? "star.slash" : "star")
+            $0.backgroundColor = .systemYellow
+        }
+        return UISwipeActionsConfiguration(actions: [action]).with { $0.performsFirstActionWithFullSwipe = true }
+    }
+
+    func tableView(_: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        let sections = dataSource.snapshot().sectionIdentifiers
+        guard sections.count > 1 else { return nil }
+        let header = UIView()
+        let label = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .caption1)
+            $0.textColor = .secondaryLabel
+            $0.text = sections[section].timeIntervalSince1970 < 0 ? String(localized: "Favorite") : Self.sectionDateFormatter.string(from: sections[section])
+        }
+        header.addSubview(label)
+        label.snp.makeConstraints { make in
+            make.left.right.equalToSuperview()
+            make.top.bottom.equalToSuperview().inset(8)
+        }
+        return header
+    }
+
+    private static let sectionDateFormatter = DateFormatter().with {
+        $0.dateStyle = .medium
+        $0.locale = .current
+    }
+
+    class Cell: UITableViewCell, UIContextMenuInteractionDelegate {
+        let iconView = UIImageView().with {
+            $0.contentMode = .scaleAspectFit
+            $0.image = UIImage(systemName: "doc.text")
+            $0.tintColor = .accent
+            $0.snp.makeConstraints { $0.width.height.equalTo(28) }
+        }
+        let titleLabel = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .body)
+            $0.textColor = .label
+        }
+        private var conversationIdentifier: Conversation.ID?
+
+        override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+            super.init(style: style, reuseIdentifier: reuseIdentifier)
+            backgroundColor = .clear
+            selectedBackgroundView = UIView().with {
+                $0.backgroundColor = .accent.withAlphaComponent(0.15)
+                $0.layer.cornerRadius = 12
+            }
+            let stack = UIStackView(arrangedSubviews: [iconView, titleLabel]).with {
+                $0.spacing = 12
+                $0.alignment = .center
+            }
+            contentView.addSubview(stack)
+            stack.snp.makeConstraints { $0.edges.equalToSuperview().inset(UIEdgeInsets(horizontal: 24, vertical: 16)) }
+            contentView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(didSelectCell)))
+            #if targetEnvironment(macCatalyst)
+                contentView.backgroundColor = .accent.withAlphaComponent(0.001)
+            #endif
+            contentView.addInteraction(UIContextMenuInteraction(delegate: self))
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) { fatalError() }
+
+        func use(_ conv: Conversation?) {
+            conversationIdentifier = conv?.id
+            titleLabel.text = conv?.title
+            iconView.image = conv?.interfaceImage ?? UIImage(systemName: "doc.text")
+        }
+
+        func contextMenuInteraction(_: UIContextMenuInteraction, configurationForMenuAtLocation _: CGPoint) -> UIContextMenuConfiguration? {
+            guard let id = conversationIdentifier else { return nil }
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                self.flatMap { ConversationManager.shared.menu(forConversation: id, view: $0) }
+            }
+        }
+
+        @objc func didSelectCell() {
+            guard let id = conversationIdentifier else { return }
+            Logger.ui.debugFile("did select conversation cell: \(id)")
+            ChatSelection.shared.select(id, options: [.collapseSidebar])
         }
     }
 }

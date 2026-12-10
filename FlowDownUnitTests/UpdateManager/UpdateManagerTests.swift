@@ -5,246 +5,121 @@ import Testing
 @Suite(.serialized)
 struct UpdateManagerTests {
     @Test
-    func `resolveCurrentChannel respects receipt presence and platform support`() {
+    func `resolveCurrentChannel and canCheckForUpdates respect receipt presence and platform support`() {
         let receiptURL = URL(fileURLWithPath: "/tmp/flowdown-receipt")
-        let bundleInfo = BundleInfoProviderStub(
-            infoDictionary: [:],
-            appStoreReceiptURL: receiptURL,
-        )
-
-        let appleChannel = UpdateManager.resolveCurrentChannel(
-            supportsGitHubDistribution: true,
-            bundleInfoProvider: bundleInfo,
-            receiptStateProvider: ReceiptStateProviderStub(existingPaths: [receiptURL.path]),
-        )
-        let githubChannel = UpdateManager.resolveCurrentChannel(
-            supportsGitHubDistribution: true,
-            bundleInfoProvider: bundleInfo,
-            receiptStateProvider: ReceiptStateProviderStub(existingPaths: []),
-        )
-        let unsupportedChannel = UpdateManager.resolveCurrentChannel(
-            supportsGitHubDistribution: false,
-            bundleInfoProvider: bundleInfo,
-            receiptStateProvider: ReceiptStateProviderStub(existingPaths: []),
-        )
-
-        #expect(appleChannel == .fromApple)
-        #expect(githubChannel == .fromGitHub)
-        #expect(unsupportedChannel == .fromApple)
+        let bundle = BundleInfoStub(infoDictionary: [:], appStoreReceiptURL: receiptURL)
+        #expect(UpdateManager.resolveCurrentChannel(supportsGitHubDistribution: true, bundleInfoProvider: bundle, receiptStateProvider: ReceiptStub([receiptURL.path])) == .fromApple)
+        #expect(UpdateManager.resolveCurrentChannel(supportsGitHubDistribution: true, bundleInfoProvider: bundle, receiptStateProvider: ReceiptStub([])) == .fromGitHub)
+        #expect(UpdateManager.resolveCurrentChannel(supportsGitHubDistribution: false, bundleInfoProvider: bundle, receiptStateProvider: ReceiptStub([])) == .fromApple)
+        #expect(makeManager(channel: .fromGitHub).canCheckForUpdates && !makeManager(channel: .fromApple).canCheckForUpdates)
     }
 
     @Test
-    func `canCheckForUpdates is enabled only for github builds`() {
-        let githubManager = makeManager(
-            currentChannel: .fromGitHub,
-            version: "1.2.0",
-            build: "3",
-        )
-        let appleManager = makeManager(
-            currentChannel: .fromApple,
-            version: "1.2.0",
-            build: "3",
-        )
+    func `newestPackage and updatePackage compare semantic versions and ignore older or equal releases`() throws {
+        let newest = try makeManager(version: "1.0.0", build: "1").newestPackage(from: [package("1.0.0.9", "1"), package("1.10.0.1", "2"), package("1.2.0.5", "3")])
+        #expect(newest?.tag == "1.10.0.1")
 
-        #expect(githubManager.canCheckForUpdates)
-        #expect(!appleManager.canCheckForUpdates)
-    }
-
-    @Test
-    func `newestPackage selects the highest available version`() throws {
-        let manager = makeManager(
-            currentChannel: .fromGitHub,
-            version: "1.0.0",
-            build: "1",
-        )
-
-        let package = try manager.newestPackage(from: [
-            .init(tag: "1.0.0.9", downloadURL: #require(URL(string: "https://example.com/1"))),
-            .init(tag: "1.10.0.1", downloadURL: #require(URL(string: "https://example.com/2"))),
-            .init(tag: "1.2.0.5", downloadURL: #require(URL(string: "https://example.com/3"))),
-        ])
-
-        #expect(package?.tag == "1.10.0.1")
-    }
-
-    @Test
-    func `updatePackage ignores older and equal versions while allowing newer releases`() throws {
-        let manager = makeManager(
-            currentChannel: .fromGitHub,
-            version: "1.2.0",
-            build: "3",
-        )
-
-        let older = try DistributionChannel.RemotePackage(
-            tag: "1.2.0.2",
-            downloadURL: #require(URL(string: "https://example.com/older")),
-        )
-        let equal = try DistributionChannel.RemotePackage(
-            tag: "1.2.0.3",
-            downloadURL: #require(URL(string: "https://example.com/equal")),
-        )
-        let newer = try DistributionChannel.RemotePackage(
-            tag: "1.2.0.4",
-            downloadURL: #require(URL(string: "https://example.com/newer")),
-        )
-
-        #expect(manager.updatePackage(from: older) == nil)
-        #expect(manager.updatePackage(from: equal) == nil)
+        let manager = makeManager(version: "1.2.0", build: "3")
+        let newer = try package("1.2.0.4", "newer")
+        #expect(try manager.updatePackage(from: package("1.2.0.2", "older")) == nil)
+        #expect(try manager.updatePackage(from: package("1.2.0.3", "equal")) == nil)
         #expect(manager.updatePackage(from: newer) == newer)
     }
 
     @Test
-    func `github release feed client parses the latest release payload`() async throws {
-        let payload = """
-        {
-          "tag_name": "2.0.0.1",
-          "body": "Release notes",
-          "html_url": "https://example.com/download",
-          "draft": false,
-          "prerelease": false
-        }
-        """
-        let responseURL = try #require(URL(string: "https://example.com"))
-        let session = try URLSessionStub(result: .success((
-            Data(payload.utf8),
-            #require(HTTPURLResponse(
-                url: responseURL,
-                statusCode: 200,
-                httpVersion: nil,
-                headerFields: nil,
-            )),
-        )))
+    func `github release feed client parses payload and filtering rejects draft prerelease and missing body`() async throws {
+        let payload = #"{"tag_name":"2.0.0.1","body":"Release notes","html_url":"https://example.com/download","draft":false,"prerelease":false}"#
+        let url = try #require(URL(string: "https://example.com"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
         let client = try GitHubReleaseFeedClient(
-            session: session,
+            session: URLSessionStub(result: .success((Data(payload.utf8), response))),
             latestReleaseURL: #require(URL(string: "https://example.com/releases/latest")),
         )
+        let latest = try await client.latestGitHubRelease()
+        #expect(latest == makeRelease("2.0.0.1", url: "https://example.com/download"))
 
-        let release = try await client.latestGitHubRelease()
+        let valid = try await DistributionChannel.fromGitHub.getRemoteVersion(
+            releaseFeedClient: ReleaseFeedStub(result: .success(makeRelease("2.0.0.1", url: "https://example.com/download"))),
+        )
+        #expect(try valid == [package("2.0.0.1", "download")])
 
-        #expect(release.tagName == "2.0.0.1")
-        #expect(release.body == "Release notes")
-        #expect(release.htmlURL == "https://example.com/download")
-        #expect(!release.draft)
-        #expect(!release.prerelease)
+        let rejected = [
+            makeRelease("2.0.0.2", body: "Draft build", url: "https://example.com/draft", draft: true),
+            makeRelease("2.0.0.3", body: "Prerelease build", url: "https://example.com/prerelease", prerelease: true),
+            makeRelease("2.0.0.4", body: nil, url: "https://example.com/missing-body"),
+        ]
+        for release in rejected {
+            await expectUpdateManagerError {
+                _ = try await DistributionChannel.fromGitHub.getRemoteVersion(releaseFeedClient: ReleaseFeedStub(result: .success(release)))
+            }
+        }
     }
 
     @Test
-    func `github release filtering rejects draft prerelease and invalid payloads`() async throws {
-        let validPackages = try await DistributionChannel.fromGitHub.getRemoteVersion(
-            releaseFeedClient: ReleaseFeedClientStub(result: .success(.init(
-                tagName: "2.0.0.1",
-                body: "Release notes",
-                htmlURL: "https://example.com/download",
-                draft: false,
-                prerelease: false,
-            ))),
-        )
-        #expect(try validPackages == [
-            .init(
-                tag: "2.0.0.1",
-                downloadURL: #require(URL(string: "https://example.com/download")),
-            ),
-        ])
+    func `fetchAvailableUpdate propagates failures and returns only newer releases`() async throws {
+        do {
+            let pkg = try await makeManager(releaseResult: .failure(URLError(.notConnectedToInternet))).fetchAvailableUpdate()
+            Issue.record("Expected failure, got \(String(describing: pkg)).")
+        } catch {
+            #expect((error as? URLError)?.code == .notConnectedToInternet)
+        }
 
-        await assertGitHubReleaseRejected(
-            release: .init(
-                tagName: "2.0.0.2",
-                body: "Draft build",
-                htmlURL: "https://example.com/draft",
-                draft: true,
-                prerelease: false,
-            ),
-        )
-        await assertGitHubReleaseRejected(
-            release: .init(
-                tagName: "2.0.0.3",
-                body: "Prerelease build",
-                htmlURL: "https://example.com/prerelease",
-                draft: false,
-                prerelease: true,
-            ),
-        )
-        await assertGitHubReleaseRejected(
-            release: .init(
-                tagName: "2.0.0.4",
-                body: nil,
-                htmlURL: "https://example.com/missing-body",
-                draft: false,
-                prerelease: false,
-            ),
-        )
+        await expectUpdateManagerError {
+            _ = try await makeManager(releaseResult: .success(makeRelease("9.0.0.1", body: nil, url: "https://example.com/missing-body"))).fetchAvailableUpdate()
+        }
+        let newer = try await makeManager(releaseResult: .success(makeRelease("1.2.0.4", url: "https://example.com/newer"))).fetchAvailableUpdate()
+        #expect(newer?.tag == "1.2.0.4")
+        let current = try await makeManager(releaseResult: .success(makeRelease("1.2.0.3", url: "https://example.com/current"))).fetchAvailableUpdate()
+        #expect(current == nil)
     }
 }
 
 private extension UpdateManagerTests {
-    func makeManager(
-        currentChannel: DistributionChannel,
-        version: String,
-        build: String,
-    ) -> UpdateManager {
+    func package(_ tag: String, _ path: String) throws -> DistributionChannel.RemotePackage {
+        try .init(tag: tag, downloadURL: #require(URL(string: "https://example.com/\(path)")))
+    }
+
+    func makeRelease(_ tag: String, body: String? = "Release notes", url: String = "https://example.com/unused", draft: Bool = false, prerelease: Bool = false) -> GitHubRelease {
+        GitHubRelease(tagName: tag, body: body, htmlURL: url, draft: draft, prerelease: prerelease)
+    }
+
+    func makeManager(channel: DistributionChannel = .fromGitHub, version: String = "1.2.0", build: String = "3", releaseResult: Result<GitHubRelease, Error>? = nil) -> UpdateManager {
         UpdateManager(
-            currentChannel: currentChannel,
-            bundleInfoProvider: BundleInfoProviderStub(
-                infoDictionary: [
-                    "CFBundleShortVersionString": version,
-                    "CFBundleVersion": build,
-                ],
-                appStoreReceiptURL: nil,
-            ),
-            receiptStateProvider: ReceiptStateProviderStub(existingPaths: []),
-            releaseFeedClient: ReleaseFeedClientStub(result: .success(.init(
-                tagName: "0.0.0.0",
-                body: "Unused",
-                htmlURL: "https://example.com/unused",
-                draft: false,
-                prerelease: false,
-            ))),
+            currentChannel: channel,
+            bundleInfoProvider: BundleInfoStub(infoDictionary: ["CFBundleShortVersionString": version, "CFBundleVersion": build], appStoreReceiptURL: nil),
+            receiptStateProvider: ReceiptStub([]),
+            releaseFeedClient: ReleaseFeedStub(result: releaseResult ?? .success(makeRelease("0.0.0.0", body: "Unused"))),
         )
     }
 
-    func assertGitHubReleaseRejected(release: GitHubRelease) async {
+    func expectUpdateManagerError(_ work: () async throws -> Void) async {
         do {
-            _ = try await DistributionChannel.fromGitHub.getRemoteVersion(
-                releaseFeedClient: ReleaseFeedClientStub(result: .success(release)),
-            )
-            Issue.record("Expected release \(release.tagName) to be rejected.")
+            try await work()
+            Issue.record("Expected UpdateManagerError.")
         } catch {
             let nsError = error as NSError
-            #expect(nsError.domain == "UpdateManagerError")
-            #expect(nsError.code == 1)
+            #expect(nsError.domain == "UpdateManagerError" && nsError.code == 1)
         }
     }
 
-    struct BundleInfoProviderStub: BundleInfoProviding {
+    struct BundleInfoStub: BundleInfoProviding {
         let infoDictionary: [String: Any]?
         let appStoreReceiptURL: URL?
     }
 
-    struct ReceiptStateProviderStub: ReceiptStateProviding {
+    struct ReceiptStub: ReceiptStateProviding {
         let existingPaths: Set<String>
-
-        init(existingPaths: [String]) {
-            self.existingPaths = Set(existingPaths)
-        }
-
-        func fileExists(atPath path: String) -> Bool {
-            existingPaths.contains(path)
-        }
+        init(_ paths: [String]) { existingPaths = Set(paths) }
+        func fileExists(atPath path: String) -> Bool { existingPaths.contains(path) }
     }
 
     struct URLSessionStub: URLSessioning {
         let result: Result<(Data, URLResponse), Error>
-
-        func data(from _: URL) async throws -> (Data, URLResponse) {
-            try result.get()
-        }
+        func data(from _: URL) async throws -> (Data, URLResponse) { try result.get() }
     }
 
-    struct ReleaseFeedClientStub: ReleaseFeedClient {
+    struct ReleaseFeedStub: ReleaseFeedClient {
         let result: Result<GitHubRelease, Error>
-
-        func latestGitHubRelease() async throws -> GitHubRelease {
-            try result.get()
-        }
+        func latestGitHubRelease() async throws -> GitHubRelease { try result.get() }
     }
 }

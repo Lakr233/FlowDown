@@ -1,137 +1,343 @@
 // Copyright (c) 2026 OwnGoal Studio. MIT; see LICENSE beside this file.
-// Ported from Apelin (Interface/Onboarding/WelcomeFlow.swift, adapted from
-// Irisin's welcome navigation). FlowDown's pages, its completion record and
-// its Mac container differ.
-//
-//  WelcomeFlow.swift
-//  FlowDown
-//
+// Ported from Apelin (Interface/Onboarding/WelcomeFlow.swift, WelcomeActionBar.swift,
+// WelcomeCautionController.swift; adapted from Irisin's welcome navigation).
 
 import AlertController
+import CloudKit
+import CoreText
+import os
 import SnapKit
+import Storage
 import UIKit
 
-/// The onboarding pages in one navigation stack inside a form sheet:
-/// Welcome, Choose a Model, iCloud Sync where it can be turned on, Before You
-/// Start. Only Get Started on the last page records the welcome as seen.
 @MainActor
 final class WelcomeFlow {
     static let preferredSize = CGSize(width: 520, height: 620)
-
-    private weak var navigation: UINavigationController?
-    /// The controller that was presented: the navigation controller, or on
-    /// Mac the alert container around it.
-    private weak var container: UIViewController?
-    private var finished = false
-    /// Next on Choose a Model waits for the iCloud account check.
-    private var decidingSync = false
-    private let onFinish: () -> Void
-
-    private init(onFinish: @escaping () -> Void) {
-        self.onFinish = onFinish
+    static let titleFont: UIFont = .systemFont(ofSize: 32, weight: .bold)
+    static var groupedBackground: UIColor {
+        UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0x11 / 255, green: 0x11 / 255, blue: 0x11 / 255, alpha: 1) : .systemGroupedBackground }
     }
 
-    static func present(from presenter: UIViewController, onFinish: @escaping () -> Void = {}) {
-        let flow = WelcomeFlow(onFinish: onFinish)
-        // The pages hold the flow; the flow holds only weak references back.
-        let welcome = WelcomePageViewController {
-            flow.showModels()
-        }
+    private weak var navigation: UINavigationController?
+    private weak var container: UIViewController?
+    private var finished = false
+    private var decidingSync = false
+
+    static func present(from presenter: UIViewController) {
+        let flow = WelcomeFlow()
+        let welcome = WelcomePageViewController { flow.push(WelcomeModelPage(flow: flow)) }
         welcome.navigationItem.largeTitleDisplayMode = .never
-
-        let navigation = WelcomeNavigationController(rootViewController: welcome)
-        navigation.isModalInPresentation = true
-        navigation.navigationBar.prefersLargeTitles = true
-        // the size of the other page titles, so Before You Start fits on
-        // one line at any text size
-        navigation.navigationBar.largeTitleTextAttributes = [.font: WelcomeStyle.titleFont]
-        navigation.view.backgroundColor = WelcomeStyle.background
-        navigation.view.tintColor = WelcomeStyle.accent
-        navigation.navigationBar.tintColor = WelcomeStyle.accent
-        flow.navigation = navigation
-
+        let nav = WelcomeNavigationController(rootViewController: welcome).with {
+            $0.isModalInPresentation = true
+            $0.navigationBar.prefersLargeTitles = true
+            $0.navigationBar.largeTitleTextAttributes = [.font: titleFont]
+            $0.view.backgroundColor = .systemBackground
+            $0.view.tintColor = .accent
+            $0.navigationBar.tintColor = .accent
+        }
+        flow.navigation = nav
         #if targetEnvironment(macCatalyst)
-            let container = AlertBaseController(
-                rootViewController: navigation,
-                preferredWidth: preferredSize.width,
-                preferredHeight: preferredSize.height,
-            )
-            container.shouldDismissWhenTappedAround = false
-            container.shouldDismissWhenEscapeKeyPressed = false
-            container.isModalInPresentation = true
+            let container = AlertBaseController(rootViewController: nav, preferredWidth: preferredSize.width, preferredHeight: preferredSize.height).with {
+                $0.shouldDismissWhenTappedAround = false
+                $0.shouldDismissWhenEscapeKeyPressed = false
+                $0.isModalInPresentation = true
+            }
         #else
-            let container: UIViewController = navigation
-            navigation.modalTransitionStyle = .coverVertical
-            navigation.modalPresentationStyle = .formSheet
-            navigation.preferredContentSize = preferredSize
+            let container: UIViewController = nav
+            nav.modalTransitionStyle = .coverVertical
+            nav.modalPresentationStyle = .formSheet
+            nav.preferredContentSize = preferredSize
         #endif
         flow.container = container
         presenter.present(container, animated: true)
     }
 
-    func showModels() {
-        push(WelcomeModelPage(flow: self))
-    }
-
-    /// iCloud Sync where sync can be turned on; otherwise straight to
-    /// Before You Start.
     func showSync() {
         guard !decidingSync else { return }
         decidingSync = true
         Task {
             let offered = await WelcomeSyncPage.isOffered()
             decidingSync = false
-            if offered {
-                push(WelcomeSyncPage(flow: self))
-            } else {
-                showCaution()
-            }
+            if offered { push(WelcomeSyncPage(flow: self)) } else { showCaution() }
         }
     }
 
-    /// Before You Start; `page` leaves the stack, so Back skips it.
-    func showCaution(replacing page: UIViewController? = nil) {
-        push(WelcomeNoticePage.caution(flow: self), replacing: page)
-    }
-
-    private func push(_ page: UIViewController, replacing old: UIViewController? = nil) {
-        guard let navigation else { return }
-        let animated = !UIAccessibility.isReduceMotionEnabled
-        // The welcome page hides the bar. Show it before the push, so the
-        // next page lays out under it from the start instead of sliding its
-        // first rows beneath it.
-        navigation.setNavigationBarHidden(false, animated: animated)
-        if let old {
-            let stack = navigation.viewControllers.filter { $0 !== old } + [page]
-            navigation.setViewControllers(stack, animated: animated)
-        } else {
-            navigation.pushViewController(page, animated: animated)
-        }
-    }
+    func showCaution(replacing page: UIViewController? = nil) { push(WelcomeNoticePage(flow: self), replacing: page) }
 
     func finish() {
         guard !finished else { return }
         finished = true
         WelcomeExperience.discardBlankPendingCloudModel()
         WelcomeExperience.markPresented()
-        onFinish()
         container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+    }
+
+    private func push(_ page: UIViewController, replacing old: UIViewController? = nil) {
+        guard let navigation else { return }
+        let animated = !UIAccessibility.isReduceMotionEnabled
+        // Show the bar before pushing so the next page lays out under it from the start.
+        navigation.setNavigationBarHidden(false, animated: animated)
+        if let old { navigation.setViewControllers(navigation.viewControllers.filter { $0 !== old } + [page], animated: animated) }
+        else { navigation.pushViewController(page, animated: animated) }
     }
 }
 
-/// Keeps the title row horizontal on iPhone Duo's outer display, as
-/// Settings does: a sheet's bar otherwise stands vertically over the
-/// trailing edge, beside the page's own action bar.
+/// Keeps the title row horizontal on iPhone Duo's outer display, as Settings does.
 final class WelcomeNavigationController: UINavigationController {
     #if compiler(>=6.4.2) && !targetEnvironment(macCatalyst)
         @available(iOS 27.1, *)
-        override var preferredVerticalBarBehavior: UIVerticalBarBehavior {
-            .disabled
-        }
+        override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }
 
         @available(iOS 27.1, *)
-        override var childForPreferredVerticalBarBehavior: UIViewController? {
-            nil
-        }
+        override var childForPreferredVerticalBarBehavior: UIViewController? { nil }
     #endif
+}
+
+final class WelcomeActionBar: UIView {
+    init(title: String, secondaryTitle: String? = nil, action: @escaping () -> Void, secondaryAction: @escaping () -> Void = {}) {
+        super.init(frame: .zero)
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
+        let rule = UIView().with { $0.backgroundColor = .separator }
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .large
+        config.baseBackgroundColor = .accent
+        config.baseForegroundColor = .white
+        config.title = title
+        let button = UIButton(type: .system).with {
+            $0.layer.cornerRadius = 12
+            $0.clipsToBounds = true
+            $0.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+            $0.configuration = config
+            $0.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        }
+        [blur, rule, button].forEach(addSubview)
+        blur.snp.makeConstraints { $0.edges.equalToSuperview() }
+        rule.snp.makeConstraints { make in
+            make.top.leading.trailing.equalToSuperview()
+            make.height.equalTo(0.5)
+        }
+        #if targetEnvironment(macCatalyst)
+            let (topOffset, hInset, singleBottom): (CGFloat, CGFloat, CGFloat) = (16, 16, 16)
+            let bottomTarget: ConstraintRelatableTarget = self
+        #else
+            let (topOffset, hInset, singleBottom): (CGFloat, CGFloat, CGFloat) = (12, 24, 28)
+            let bottomTarget: ConstraintRelatableTarget = safeAreaLayoutGuide
+        #endif
+        button.snp.makeConstraints { make in
+            make.top.equalTo(rule.snp.bottom).offset(topOffset)
+            make.leading.trailing.equalToSuperview().inset(hInset)
+            make.height.greaterThanOrEqualTo(48)
+        }
+        if let secondaryTitle {
+            var plain = UIButton.Configuration.plain()
+            plain.baseForegroundColor = .accent
+            plain.title = secondaryTitle
+            plain.titleTextAttributesTransformer = .init {
+                var attrs = $0
+                attrs.font = .preferredFont(forTextStyle: .body)
+                return attrs
+            }
+            let secondary = UIButton(configuration: plain).with { $0.addAction(UIAction { _ in secondaryAction() }, for: .touchUpInside) }
+            addSubview(secondary)
+            secondary.snp.makeConstraints { make in
+                make.top.equalTo(button.snp.bottom).offset(4)
+                make.height.greaterThanOrEqualTo(44)
+                make.leading.trailing.equalToSuperview().inset(hInset)
+                make.bottom.equalTo(bottomTarget).inset(16)
+            }
+        } else { button.snp.makeConstraints { $0.bottom.equalTo(bottomTarget).inset(singleBottom) } }
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { nil }
+}
+
+extension UIViewController {
+    func installWelcomeScrollPage(body: UIView, actionBar: UIView, insets: UIEdgeInsets? = nil, useSafeAreaOnIOS: Bool = false) {
+        let scroll = UIScrollView().with { $0.alwaysBounceVertical = true }
+        let content = UIView()
+        [scroll, actionBar].forEach(view.addSubview)
+        scroll.addSubview(content)
+        content.addSubview(body)
+        scroll.snp.makeConstraints { make in
+            #if targetEnvironment(macCatalyst)
+                if useSafeAreaOnIOS { make.edges.equalToSuperview() } else {
+                    make.top.leading.trailing.equalToSuperview()
+                    make.bottom.equalTo(actionBar.snp.top)
+                }
+            #else
+                if useSafeAreaOnIOS { make.top.leading.trailing.equalTo(view.safeAreaLayoutGuide) } else { make.top.leading.trailing.equalToSuperview() }
+                make.bottom.equalTo(actionBar.snp.top)
+            #endif
+        }
+        content.snp.makeConstraints { make in
+            make.edges.equalToSuperview()
+            make.width.equalTo(scroll)
+        }
+        body.snp.makeConstraints { make in
+            if let insets { make.edges.equalToSuperview().inset(insets) } else {
+                make.top.equalToSuperview().inset(16)
+                make.bottom.equalToSuperview().inset(24)
+                make.leading.trailing.equalTo(view.layoutMarginsGuide)
+            }
+        }
+        actionBar.snp.makeConstraints { $0.leading.trailing.bottom.equalToSuperview() }
+    }
+}
+
+final class WelcomeNoticePage: UIViewController {
+    /// Sections 15 and 16 of LICENSE, word for word and never translated.
+    static let disclaimer = [
+        "15. Disclaimer of Warranty.",
+        "THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY APPLICABLE LAW.  EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM \"AS IS\" WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM IS WITH YOU.  SHOULD THE PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF ALL NECESSARY SERVICING, REPAIR OR CORRECTION.",
+        "16. Limitation of Liability.",
+        "IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MODIFIES AND/OR CONVEYS THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS), EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.",
+    ]
+
+    private let flow: WelcomeFlow
+
+    init(flow: WelcomeFlow) {
+        self.flow = flow
+        super.init(nibName: nil, bundle: nil)
+        title = String(localized: "Before You Start")
+        navigationItem.largeTitleDisplayMode = .always
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = WelcomeFlow.groupedBackground
+        let body = UILabel().with {
+            $0.text = String(localized: "AI can make mistakes. Check important information before you rely on it.")
+            $0.numberOfLines = 0
+            $0.adjustsFontForContentSizeCategory = true
+            $0.font = .preferredFont(forTextStyle: .body)
+            $0.textColor = .label
+        }
+        let noteAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.preferredFont(forTextStyle: .footnote),
+            .foregroundColor: UIColor.secondaryLabel,
+            // English in every language, otherwise German line-height sizing truncates the end.
+            NSAttributedString.Key(kCTLanguageAttributeName as String): "en",
+        ]
+        let notes = Self.disclaimer.map { text in
+            UILabel().with {
+                $0.numberOfLines = 0
+                $0.adjustsFontForContentSizeCategory = true
+                $0.attributedText = NSAttributedString(string: text, attributes: noteAttrs)
+                $0.accessibilityLanguage = "en"
+            }
+        }
+        let stack = UIStackView(arrangedSubviews: [body] + notes).with {
+            $0.axis = .vertical
+            $0.alignment = .leading
+            $0.spacing = 14
+            $0.setCustomSpacing(24, after: body)
+        }
+        installWelcomeScrollPage(body: stack, actionBar: WelcomeActionBar(title: String(localized: "Get Started")) { [weak self] in self?.flow.finish() })
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(false, animated: animated)
+    }
+}
+
+final class WelcomeSyncPage: UIViewController {
+    private let flow: WelcomeFlow
+
+    init(flow: WelcomeFlow) {
+        self.flow = flow
+        super.init(nibName: nil, bundle: nil)
+        navigationItem.largeTitleDisplayMode = .never
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { nil }
+
+    #if DEBUG
+        static let fixtureKey = "FLOWDOWN_SYNC_FIXTURE"
+    #endif
+
+    static func offersSync(supported: Bool, enabled: Bool, accountStatus: CKAccountStatus?) -> Bool { supported && !enabled && accountStatus == .available }
+
+    static func isOffered(timeout: Duration = .seconds(2)) async -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        #if DEBUG
+            if let fixture = env[fixtureKey] { return offersSync(supported: true, enabled: SyncEngine.isSyncEnabled, accountStatus: fixture == "available" ? .available : nil) }
+        #endif
+        guard SyncEngine.isCloudSyncSupported, !SyncEngine.isSyncEnabled, env["XCTestConfigurationFilePath"] == nil else { return false }
+        let status = await accountStatus(timeout: timeout)
+        return offersSync(supported: SyncEngine.isCloudSyncSupported, enabled: SyncEngine.isSyncEnabled, accountStatus: status)
+    }
+
+    /// Unstructured tasks race the non-cancellable CloudKit call against the timeout.
+    private static func accountStatus(timeout: Duration) async -> CKAccountStatus? {
+        await withCheckedContinuation { continuation in
+            let pending = OSAllocatedUnfairLock<CheckedContinuation<CKAccountStatus?, Never>?>(initialState: continuation)
+            let resume: @Sendable (CKAccountStatus?) -> Void = { status in
+                pending.withLock { value in
+                    defer { value = nil }
+                    return value
+                }?.resume(returning: status)
+            }
+            Task { resume(try? await CKContainer(identifier: CloudKitConfig.containerIdentifier).accountStatus()) }
+            Task {
+                try? await Task.sleep(for: timeout)
+                resume(nil)
+            }
+        }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = WelcomeFlow.groupedBackground
+        let titleLabel = UILabel().with {
+            $0.text = String(localized: "iCloud Sync")
+            $0.font = WelcomeFlow.titleFont
+            $0.textColor = .label
+            $0.textAlignment = .center
+            $0.adjustsFontSizeToFitWidth = true
+            $0.minimumScaleFactor = 0.7
+            $0.accessibilityTraits = .header
+        }
+        let messageLabel = UILabel().with {
+            $0.text = String(localized: "Keep your chats in sync across your iPhone, iPad, and Mac.")
+            $0.font = .preferredFont(forTextStyle: .body)
+            $0.adjustsFontForContentSizeCategory = true
+            $0.textColor = .secondaryLabel
+            $0.textAlignment = .center
+            $0.numberOfLines = 0
+        }
+        let bar = WelcomeActionBar(
+            title: String(localized: "Enable iCloud Sync"), secondaryTitle: String(localized: "Not Now"),
+            action: { [weak self] in self?.enableSync() }, secondaryAction: { [weak self] in self?.flow.showCaution() },
+        )
+        let textStack = UIStackView(arrangedSubviews: [titleLabel, messageLabel]).with {
+            $0.axis = .vertical
+            $0.spacing = 12
+        }
+        [textStack, bar].forEach(view.addSubview)
+        textStack.snp.makeConstraints { make in
+            make.top.equalTo(view.safeAreaLayoutGuide).offset(24)
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide).inset(32)
+        }
+        bar.snp.makeConstraints { $0.leading.trailing.bottom.equalToSuperview() }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(false, animated: animated)
+    }
+
+    private func enableSync() {
+        SyncEngine.setSyncEnabled(true)
+        Task {
+            try? await syncEngine.stopSyncIfNeeded()
+            try? await syncEngine.reloadDataForcefully()
+        }
+        flow.showCaution(replacing: self)
+    }
 }

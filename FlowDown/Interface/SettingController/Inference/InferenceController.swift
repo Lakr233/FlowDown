@@ -1,48 +1,19 @@
-//
-//  InferenceController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2/2/25.
-//
-
-import AlertController
 import ChatClientKit
 import ConfigurableKit
 import UIKit
 
 extension SettingController.SettingContent {
-    class InferenceController: StackScrollController {
-        init() {
-            super.init(nibName: nil, bundle: nil)
-            title = String(localized: "Inference")
-        }
+    class InferenceController: SettingPageController {
+        init() { super.init(title: "Inference") }
 
-        @available(*, unavailable)
-        required init?(coder _: NSCoder) {
-            fatalError()
-        }
+        private let appleIntelligenceToggle = makeAIToggle(key: ModelManager.appleIntelligenceEnabledKey, icon: "apple.intelligence", title: AppleIntelligenceModelNames.local)
+        private let privateCloudComputeToggle = makeAIToggle(key: ModelManager.privateCloudComputeEnabledKey, icon: "icloud", title: AppleIntelligenceModelNames.privateCloudCompute)
 
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            view.backgroundColor = .background
-        }
-
-        private let appleIntelligenceToggle = ConfigurableBooleanBlockView(storage: .init(
-            key: ModelManager.appleIntelligenceEnabledKey,
-            defaultValue: true,
-            storage: UserDefaultKeyValueStorage(suite: .standard),
-        )).with {
-            $0.configure(icon: UIImage(systemName: "apple.intelligence"))
-            $0.configure(title: AppleIntelligenceModelNames.local)
-        }
-
-        private let privateCloudComputeToggle = ConfigurableBooleanBlockView(storage: .init(
-            key: ModelManager.privateCloudComputeEnabledKey,
-            defaultValue: true,
-            storage: UserDefaultKeyValueStorage(suite: .standard),
-        )).with {
-            $0.configure(icon: UIImage(systemName: "icloud"))
-            $0.configure(title: AppleIntelligenceModelNames.privateCloudCompute)
+        private static func makeAIToggle(key: String, icon: String, title: String) -> ConfigurableBooleanBlockView {
+            ConfigurableBooleanBlockView(storage: .init(key: key, defaultValue: true, storage: UserDefaultKeyValueStorage(suite: .standard))).with {
+                $0.configure(icon: UIImage(systemName: icon))
+                $0.configure(title: title)
+            }
         }
 
         override func setupContentViews() {
@@ -50,57 +21,16 @@ extension SettingController.SettingContent {
 
             defer { updateDefaultModelinfoFile() }
 
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Parameters",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
+            addHeader("Parameters")
+            addRows([ModelManager.defaultPromptConfigurableObject, ModelManager.extraPromptConfigurableObject, ModelManager.includeDynamicSystemInfo])
+            addFooter("The above parameters will be applied to all conversations.")
 
-            stackView.addArrangedSubviewWithMargin(ModelManager.defaultPromptConfigurableObject.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(ModelManager.extraPromptConfigurableObject.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(ModelManager.includeDynamicSystemInfo.createView())
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "The above parameters will be applied to all conversations.",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Apple Intelligence Models: one switch per model, which decides
-            // whether the model menu lists it. The text under a switch
-            // describes the model, then says why it can't run on a new line.
             if #available(iOS 26.0, macCatalyst 26.0, *) {
-                stackView.addArrangedSubviewWithMargin(
-                    ConfigurableSectionHeaderView().with(
-                        header: "Apple Intelligence Models",
-                    ),
-                ) { $0.bottom /= 2 }
-                stackView.addArrangedSubview(SeparatorView())
-
-                stackView.addArrangedSubviewWithMargin(appleIntelligenceToggle)
-                stackView.addArrangedSubview(SeparatorView())
-
-                stackView.addArrangedSubviewWithMargin(privateCloudComputeToggle)
-                stackView.addArrangedSubview(SeparatorView())
-
-                stackView.addArrangedSubviewWithMargin(
-                    ConfigurableSectionFooterView().with(
-                        footer: .init(AppleIntelligenceModelDescriptions.sectionFooter(
-                            isEntitled: PrivateCloudComputeCenter.shared.isEntitled,
-                        )),
-                    ),
-                ) { $0.top /= 2 }
-                stackView.addArrangedSubview(SeparatorView())
-
+                addHeader("Apple Intelligence Models")
+                addRow(appleIntelligenceToggle)
+                addRow(privateCloudComputeToggle)
+                addFooter(.init(AppleIntelligenceModelDescriptions.sectionFooter(isEntitled: PrivateCloudComputeCenter.shared.isEntitled)))
                 updateAppleIntelligenceModels()
-
                 appleIntelligenceToggle.onUpdated = { [weak self] isOn in
                     ModelManager.shared.appleIntelligenceEnabled = isOn
                     self?.updateDefaultModelinfoFile()
@@ -120,38 +50,24 @@ extension SettingController.SettingContent {
 
         func updateAppleIntelligenceModels() {
             if #available(iOS 26.0, macCatalyst 26.0, *) {
-                let localReason = PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable
-                    ? nil
-                    : AppleIntelligenceModel.shared.availabilityDescription.map { String(localized: $0) }
-                appleIntelligenceToggle.configure(description: .init(AppleIntelligenceModelDescriptions.text(
-                    description: AppleIntelligenceModelDescriptions.local,
-                    unavailableReason: localReason,
-                )))
+                let localReason = PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable ? nil : AppleIntelligenceModel.shared.availabilityDescription.map { String(localized: $0) }
+                appleIntelligenceToggle.configure(description: .init(AppleIntelligenceModelDescriptions.text(description: AppleIntelligenceModelDescriptions.local, unavailableReason: localReason)))
             }
             privateCloudComputeToggle.configure(description: .init(AppleIntelligenceModelDescriptions.text(
-                description: AppleIntelligenceModelDescriptions.privateCloudCompute,
-                unavailableReason: PrivateCloudComputeCenter.shared.switchReasonText,
+                description: AppleIntelligenceModelDescriptions.privateCloudCompute, unavailableReason: PrivateCloudComputeCenter.shared.switchReasonText,
             )))
-            // Without the entitlement (the Developer ID Mac build) the model
-            // can never run here, so the switch shows off and can't be used;
-            // the section footer says why. The stored preference is left as
-            // it is.
+            // Without the entitlement (Developer ID Mac builds) keep the switch off and disabled without altering stored preference.
             let isEntitled = PrivateCloudComputeCenter.shared.isEntitled
             privateCloudComputeToggle.switchView.isEnabled = isEntitled
-            if !isEntitled {
-                privateCloudComputeToggle.switchView.setOn(false, animated: false)
-            }
+            if !isEntitled { privateCloudComputeToggle.switchView.setOn(false, animated: false) }
         }
 
-        func updateDefaultModelinfoFile() {
-            ModelManager.shared.checkDefaultModels()
-        }
+        func updateDefaultModelinfoFile() { ModelManager.shared.checkDefaultModels() }
     }
 }
 
-private class ConfigurableBooleanBlockView: ConfigurableToggleView {
+private final class ConfigurableBooleanBlockView: ConfigurableToggleView {
     var onUpdated: ((Bool) -> Void)?
-
     override func valueChanged() {
         super.valueChanged()
         onUpdated?(boolValue)

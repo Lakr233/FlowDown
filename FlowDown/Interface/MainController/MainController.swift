@@ -1,16 +1,21 @@
-//
-//  MainController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2024/12/31.
-//
-
 import AlertController
 import Combine
 import Storage
 import UIKit
 
-class MainController: UIViewController {
+class MainController: UIViewController, UIGestureRecognizerDelegate {
+    static let catalystTitleBarHeight: CGFloat = 32
+    static let drawerLayoutMaximumWidth: CGFloat = 500
+    static let sidebarCollapsedKey = "SidebarCollapsed"
+    static let relaxedLayoutSpacing: CGFloat = 20
+    static let minimumChatWidth: CGFloat = 300
+
+    enum SidebarPresentation { case drawer, overlay, persistent }
+    struct SidebarFoldSplit: Equatable {
+        let sidebarWidth: CGFloat
+        let chatSpacing: CGFloat
+    }
+
     let textureBackground = UIImageView().with {
         $0.image = .backgroundTexture
         $0.contentMode = .scaleAspectFill
@@ -20,91 +25,99 @@ class MainController: UIViewController {
             $0.isHidden = true
         #else
             $0.alpha = 0.2
-            let vfx = UIBlurEffect(style: .regular)
-            let vfxView = UIVisualEffectView(effect: vfx)
+            let vfxView = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
             $0.addSubview(vfxView)
-            vfxView.snp.makeConstraints { make in
-                make.edges.equalToSuperview()
-            }
+            vfxView.snp.makeConstraints { $0.edges.equalToSuperview() }
         #endif
     }
-
     let sidebarLayoutView = SafeInputView()
     let sidebarDragger = SidebarDraggerView()
     let contentView = SafeInputView()
     let contentShadowView = UIView()
     let gestureLayoutGuide = UILayoutGuide()
+    let chatView = ChatView()
+    let sidebar = Sidebar()
 
     var hasScheduledWelcome = false
+    var appliedSidebarFoldSplit: SidebarFoldSplit?
+    var bootAlertMessageQueue: [String] = []
+    var cancellables = Set<AnyCancellable>()
+    var firstTouchLocation: CGPoint?
+    var lastTouchBegin = Date(timeIntervalSince1970: 0)
+    var touchesMoved = false
+    let horizontalThreshold: CGFloat = 32
 
-    /// Height of the window title bar area that Catalyst lets us draw under.
-    /// Touches inside it move the window unless something else claims them.
-    static let catalystTitleBarHeight: CGFloat = 32
+    private var sidebarLayoutTick: CADisplayLink?
+    private var sidebarPresentation: SidebarPresentation?
+    private var isAdaptingSidebarToLayout = false
+    private var previousFrame: CGRect = .zero
 
-    var allowSidebarPersistence: Bool {
-        Self.allowsSidebarPersistence(
-            horizontalSizeClass: traitCollection.horizontalSizeClass,
-            size: view.bounds.size,
-        )
+    static var storedSidebarCollapsed: Bool? { UserDefaults.standard.object(forKey: sidebarCollapsedKey) as? Bool }
+    static func usesDrawerLayout(width: CGFloat) -> Bool { width < drawerLayoutMaximumWidth }
+    static func allowsSidebarPersistence(horizontalSizeClass: UIUserInterfaceSizeClass, size: CGSize) -> Bool {
+        horizontalSizeClass == .regular && !usesDrawerLayout(width: size.width) && (size.width > size.height || size.width > 800)
     }
 
-    /// Below this width the sidebar is a drawer over the chat.
-    static let drawerLayoutMaximumWidth: CGFloat = 500
-
-    /// Whether a window this wide shows the sidebar as a drawer over the chat.
-    ///
-    /// This reads the window rather than the device: an iPhone that unfolds
-    /// into a large display keeps the phone idiom but has the room of an iPad.
-    static func usesDrawerLayout(width: CGFloat) -> Bool {
-        width < drawerLayoutMaximumWidth
+    var allowSidebarPersistence: Bool { Self.allowsSidebarPersistence(horizontalSizeClass: traitCollection.horizontalSizeClass, size: view.bounds.size) }
+    var resolvedSidebarWidth: CGFloat { min(sidebarWidth, max(0, view.bounds.width - Self.minimumChatWidth)) }
+    var sidebarBottomInset: CGFloat { FloatingChrome.bottomRowInset(of: view, margin: Self.relaxedLayoutSpacing) - view.safeAreaInsets.bottom }
+    var allowsContentInteraction: Bool {
+        #if targetEnvironment(macCatalyst)
+            true
+        #else
+            isSidebarCollapsed || allowSidebarPersistence
+        #endif
+    }
+    var currentSidebarPresentation: SidebarPresentation {
+        if Self.usesDrawerLayout(width: view.bounds.width) { return .drawer }
+        return allowSidebarPersistence ? .persistent : .overlay
     }
 
-    /// Whether the open sidebar can stay on screen next to the chat.
-    ///
-    /// This reads the window rather than the device, because a narrow window
-    /// in Slide Over or Split View still reports a landscape device, a device
-    /// laid flat reports no orientation at all, and a foldable iPhone keeps the
-    /// phone idiom on its large display. It is never true below the width where
-    /// `updateViewConstraints` switches to the drawer layout, since a drawer
-    /// that persists can no longer be dismissed by selecting a conversation or
-    /// tapping the chat.
-    static func allowsSidebarPersistence(
-        horizontalSizeClass: UIUserInterfaceSizeClass,
-        size: CGSize,
-    ) -> Bool {
-        guard horizontalSizeClass == .regular,
-              !usesDrawerLayout(width: size.width)
-        else { return false }
-        return size.width > size.height || size.width > 800
-    }
+    var sidebarWidth: CGFloat = 256 { didSet { if oldValue != sidebarWidth { scheduleSidebarLayout() } } }
 
-    var sidebarWidth: CGFloat = 256 {
+    var isSidebarCollapsed: Bool {
         didSet {
-            guard oldValue != sidebarWidth else { return }
-            scheduleSidebarLayout()
+            guard oldValue != isSidebarCollapsed, !isAdaptingSidebarToLayout else { return }
+            if sidebarPresentation != .drawer { UserDefaults.standard.set(isSidebarCollapsed, forKey: Self.sidebarCollapsedKey) }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            updateViewConstraints()
+            contentView.contentView.isUserInteractionEnabled = allowsContentInteraction
+            #if !targetEnvironment(macCatalyst)
+                if allowSidebarPersistence {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(0.25))
+                        self?.sidebarDragger.showDragger()
+                        try? await Task.sleep(for: .seconds(0.25))
+                        self?.sidebarDragger.hideDragger()
+                    }
+                }
+            #endif
         }
     }
 
-    /// The sidebar width after reserving the room the chat needs.
-    var resolvedSidebarWidth: CGFloat {
-        min(sidebarWidth, max(0, view.bounds.width - Self.minimumChatWidth))
+    init() {
+        #if targetEnvironment(macCatalyst)
+            isSidebarCollapsed = Self.storedSidebarCollapsed ?? false
+        #else
+            isSidebarCollapsed = Self.storedSidebarCollapsed ?? true
+        #endif
+        super.init(nibName: nil, bundle: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(resetGestures), name: UIApplication.willResignActiveNotification, object: nil)
+        sidebarDragger.$currentValue.removeDuplicates().map { CGFloat($0) }.ensureMainThread()
+            .assign(to: \.sidebarWidth, on: self).store(in: &chatView.cancellables)
+        sidebarDragger.onSuggestCollapse = { [weak self] in self?.suggestSidebar(collapsed: true) ?? false }
+        sidebarDragger.onSuggestExpand = { [weak self] in self?.suggestSidebar(collapsed: false) ?? false }
+    }
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    private func suggestSidebar(collapsed: Bool) -> Bool {
+        guard isSidebarCollapsed != collapsed else { return false }
+        view.doWithAnimation { self.isSidebarCollapsed = collapsed }
+        return true
     }
 
-    /// The fold split the last relaxed layout used, `nil` without a fold.
-    var appliedSidebarFoldSplit: SidebarFoldSplit?
-
-    private var sidebarLayoutTick: CADisplayLink?
-
-    /// Applies a new width once per displayed frame instead of once per change.
-    ///
-    /// A drag hands us a new width faster than one animated layout pass takes,
-    /// and laying out on every single one starves the run loop of the commit
-    /// that would present the result. Nothing reaches the screen, so no
-    /// animation ever reaches its end to be reclaimed, and every following pass
-    /// walks a longer list of them: a measured drag climbed from 200 live
-    /// animations at 9ms to 23,000 at 38ms, with the sidebar frozen on screen
-    /// the whole time. The display link only fires when the render loop
-    /// actually runs, which is exactly the pace the animation can be shown at.
+    // Coalesce continuous drags onto CADisplayLink so animated layouts never outrun run-loop commits.
     func scheduleSidebarLayout() {
         guard sidebarLayoutTick == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(applySidebarLayout))
@@ -115,182 +128,37 @@ class MainController: UIViewController {
     @objc private func applySidebarLayout() {
         sidebarLayoutTick?.invalidate()
         sidebarLayoutTick = nil
-        view.doWithAnimation(duration: 0.2) {
-            self.updateViewConstraints()
-        }
-    }
-
-    static let sidebarCollapsedKey = "SidebarCollapsed"
-
-    /// How the sidebar sits next to the chat at the current window size.
-    enum SidebarPresentation {
-        /// A drawer over the chat, below `drawerLayoutMaximumWidth`.
-        case drawer
-        /// Beside the chat, but covering it while open.
-        case overlay
-        /// Beside the chat, with both panes live.
-        case persistent
-    }
-
-    /// The presentation the last layout pass used, `nil` before the first one.
-    private var sidebarPresentation: SidebarPresentation?
-
-    /// Set while the layout itself opens or closes the sidebar for a new
-    /// window size. That is not a choice the user made, so it is not saved.
-    private var isAdaptingSidebarToLayout = false
-
-    var isSidebarCollapsed: Bool {
-        didSet {
-            guard oldValue != isSidebarCollapsed else { return }
-            // A layout adapting to a new window size is not something the
-            // user did, so it neither saves, buzzes nor flashes the dragger.
-            // It lays out on its own right after.
-            guard !isAdaptingSidebarToLayout else { return }
-            // Opening and closing the drawer is navigation, not a preference:
-            // saving it would overwrite the state the user left the sidebar in
-            // on a wider layout, such as the inner display of a foldable.
-            if sidebarPresentation != .drawer {
-                UserDefaults.standard.set(isSidebarCollapsed, forKey: Self.sidebarCollapsedKey)
-            }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            updateViewConstraints()
-            contentView.contentView.isUserInteractionEnabled = allowsContentInteraction
-            #if !targetEnvironment(macCatalyst)
-                if allowSidebarPersistence {
-                    Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(0.25))
-                        await MainActor.run {
-                            self?.sidebarDragger.showDragger()
-                        }
-                        try? await Task.sleep(for: .seconds(0.25))
-                        await MainActor.run {
-                            self?.sidebarDragger.hideDragger()
-                        }
-                    }
-                }
-            #endif
-        }
-    }
-
-    let chatView = ChatView().with {
-        $0.translatesAutoresizingMaskIntoConstraints = false
-    }
-
-    let sidebar = Sidebar().with {
-        $0.translatesAutoresizingMaskIntoConstraints = false
-    }
-
-    var bootAlertMessageQueue: [String] = []
-    var cancellables: Set<AnyCancellable> = []
-
-    static var storedSidebarCollapsed: Bool? {
-        UserDefaults.standard.object(forKey: sidebarCollapsedKey) as? Bool
-    }
-
-    init() {
-        // The last state the user left the sidebar in wins. Where the window
-        // turns out to need the drawer, the first layout pass closes it again
-        // without saving, see `adaptSidebar(to:)`.
-        #if targetEnvironment(macCatalyst)
-            isSidebarCollapsed = Self.storedSidebarCollapsed ?? false
-        #else
-            isSidebarCollapsed = Self.storedSidebarCollapsed ?? true
-        #endif
-
-        super.init(nibName: nil, bundle: nil)
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(resetGestures),
-            name: UIApplication.willResignActiveNotification,
-            object: nil,
-        )
-
-        sidebarDragger.$currentValue
-            .removeDuplicates()
-            .map { CGFloat($0) }
-            .ensureMainThread()
-            .assign(to: \.sidebarWidth, on: self)
-            .store(in: &chatView.cancellables)
-
-        sidebarDragger.onSuggestCollapse = { [weak self] in
-            guard let self else { return false }
-            if isSidebarCollapsed { return false }
-            view.doWithAnimation { self.isSidebarCollapsed = true }
-            return true
-        }
-
-        sidebarDragger.onSuggestExpand = { [weak self] in
-            guard let self else { return false }
-            if !isSidebarCollapsed { return false }
-            view.doWithAnimation { self.isSidebarCollapsed = false }
-            return true
-        }
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError()
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
+        view.doWithAnimation(duration: 0.2) { self.updateViewConstraints() }
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-
         #if targetEnvironment(macCatalyst)
             view.backgroundColor = .clear
         #else
             view.backgroundColor = .background
         #endif
-
         view.addLayoutGuide(gestureLayoutGuide)
-        view.addSubview(textureBackground)
-        view.addSubview(sidebarLayoutView)
-        view.addSubview(contentShadowView)
-        view.addSubview(contentView)
-        view.addSubview(sidebarDragger)
-
+        [textureBackground, sidebarLayoutView, contentShadowView, contentView, sidebarDragger].forEach(view.addSubview)
         sidebarLayoutView.contentView.addSubview(sidebar)
         contentView.contentView.addSubview(chatView)
-
         #if !targetEnvironment(macCatalyst)
-            let edgePanGesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
-            edgePanGesture.edges = .left
-            edgePanGesture.delegate = self
-            view.addGestureRecognizer(edgePanGesture)
-
-            // Persistence also reads the horizontal size class, which can
-            // change without the frame change `viewWillLayoutSubviews` watches.
+            let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+            edgePan.edges = .left
+            edgePan.delegate = self
+            view.addGestureRecognizer(edgePan)
             _ = registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (controller: MainController, _: UITraitCollection) in
                 controller.view.setNeedsUpdateConstraints()
                 controller.view.setNeedsLayout()
             }
-
             installFoldObserver()
         #endif
-
         setupViews()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         scheduleWelcomeIfNeeded()
-    }
-
-    /// Whether the chat side accepts input.
-    ///
-    /// On iPhone and on a compact iPad the open sidebar behaves like a drawer,
-    /// so a tap anywhere on the chat dismisses it rather than reaching the chat.
-    /// A window on the Mac has both panes on screen at once and always live.
-    var allowsContentInteraction: Bool {
-        #if targetEnvironment(macCatalyst)
-            true
-        #else
-            isSidebarCollapsed || allowSidebarPersistence
-        #endif
     }
 
     override func updateViewConstraints() {
@@ -304,59 +172,27 @@ class MainController: UIViewController {
         #if targetEnvironment(macCatalyst)
             setupLayoutAsCatalyst()
         #else
-            switch presentation {
-            case .drawer:
-                setupLayoutAsCompactStyle()
-            case .overlay, .persistent:
-                setupLayoutAsRelaxedStyle()
-            }
+            applyIOSSidebarLayout(isDrawer: presentation == .drawer)
         #endif
     }
 
-    /// The presentation the current window size calls for.
-    var currentSidebarPresentation: SidebarPresentation {
-        if Self.usesDrawerLayout(width: view.bounds.width) { return .drawer }
-        if allowSidebarPersistence { return .persistent }
-        return .overlay
-    }
-
-    /// Opens or closes the sidebar when the window changes how it can show it.
-    ///
-    /// Entering the drawer closes the sidebar, so the chat is visible and live
-    /// on a phone at launch and after a foldable closes onto its outer display.
-    /// Returning to a layout that keeps the sidebar beside the chat restores the
-    /// state the user saved there. Neither change is saved, see `isSidebarCollapsed`.
     private func adaptSidebar(to presentation: SidebarPresentation) {
-        // A view that was never laid out has no meaningful size yet.
         guard view.bounds.width > 0 else { return }
         let previous = sidebarPresentation
         sidebarPresentation = presentation
         guard previous != presentation else { return }
-
         var collapsed = isSidebarCollapsed
-        switch presentation {
-        case .drawer:
-            collapsed = true
-        case .persistent:
-            if previous != nil, collapsed, Self.storedSidebarCollapsed == false {
-                collapsed = false
-            }
-        case .overlay:
-            break
-        }
+        if presentation == .drawer { collapsed = true }
+        else if presentation == .persistent, previous != nil, collapsed, Self.storedSidebarCollapsed == false { collapsed = false }
         guard collapsed != isSidebarCollapsed else { return }
-
         isAdaptingSidebarToLayout = true
         isSidebarCollapsed = collapsed
         isAdaptingSidebarToLayout = false
         contentView.contentView.isUserInteractionEnabled = allowsContentInteraction
     }
 
-    private var previousFrame: CGRect = .zero
-
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
-
         if previousFrame != view.frame {
             previousFrame = view.frame
             updateViewConstraints()
@@ -364,8 +200,6 @@ class MainController: UIViewController {
     }
 
     #if !targetEnvironment(macCatalyst)
-        /// The sidebar column's bottom follows the safe area
-        /// (`sidebarBottomInset`), which can change without the frame.
         override func viewSafeAreaInsetsDidChange() {
             super.viewSafeAreaInsetsDidChange()
             view.setNeedsUpdateConstraints()
@@ -377,90 +211,247 @@ class MainController: UIViewController {
         updateShadowPath()
         contentView.contentView.isUserInteractionEnabled = allowsContentInteraction
         #if !targetEnvironment(macCatalyst)
-            relayoutIfFoldMoved()
+            if currentSidebarPresentation == .persistent, sidebarSplitAtFold() != appliedSidebarFoldSplit { scheduleSidebarLayout() }
         #endif
     }
 
     func updateShadowPath() {
-        switch contentView.layer.cornerCurve {
-        case .continuous:
-            contentShadowView.layer.shadowPath = UIBezierPath.continuousRoundedRect(
-                view.convert(contentView.frame, to: contentShadowView),
-                cornerRadius: contentView.layer.cornerRadius,
-            ).cgPath
-        case .circular:
-            fallthrough
-        default:
-            contentShadowView.layer.shadowPath = UIBezierPath(
-                roundedRect: view.convert(contentView.frame, to: contentShadowView),
-                cornerRadius: contentView.layer.cornerRadius,
-            ).cgPath
+        let rect = view.convert(contentView.frame, to: contentShadowView)
+        let radius = contentView.layer.cornerRadius
+        contentShadowView.layer.shadowPath = (contentView.layer.cornerCurve == .continuous
+            ? UIBezierPath.continuousRoundedRect(rect, cornerRadius: radius)
+            : UIBezierPath(roundedRect: rect, cornerRadius: radius)).cgPath
+    }
+
+    private func setupViews() {
+        textureBackground.snp.makeConstraints { $0.edges.equalToSuperview() }
+        #if targetEnvironment(macCatalyst)
+            sidebarLayoutView.clipsToBounds = true
+        #else
+            sidebarLayoutView.clipsToBounds = false
+        #endif
+        for layer in [contentView.layer, contentShadowView.layer] {
+            layer.cornerRadius = 12
+            layer.cornerCurve = .continuous
+        }
+        contentView.layer.masksToBounds = true
+        contentView.backgroundColor = .background
+        contentShadowView.snp.makeConstraints { $0.edges.equalTo(contentView) }
+        sidebarDragger.snp.makeConstraints { make in
+            make.right.equalTo(contentView.snp.left)
+            make.top.bottom.equalToSuperview()
+            make.width.equalTo(SidebarDraggerView.interactiveWidth)
+        }
+        contentView.hideKeyboardWhenTappedAround()
+        chatView.onCreateNewChat = { [weak self] in self?.requestNewChat() }
+        chatView.onSuggestNewChat = { ChatSelection.shared.select($0, options: [.collapseSidebar, .focusEditor]) }
+        chatView.snp.makeConstraints { $0.edges.equalToSuperview() }
+        sidebar.snp.makeConstraints { $0.edges.equalToSuperview() }
+        sidebar.conversationSelectionView.tableView.gestureRecognizers?
+            .compactMap { $0 as? UIPanGestureRecognizer }.forEach { $0.cancelsTouchesInView = false }
+        #if !targetEnvironment(macCatalyst)
+            contentView.keyboardLayoutGuide.usesBottomSafeArea = false
+            sidebarLayoutView.keyboardLayoutGuide.usesBottomSafeArea = false
+            contentView.contentView.snp.remakeConstraints { make in
+                make.left.right.top.equalToSuperview()
+                make.bottom.equalTo(contentView.keyboardLayoutGuide.snp.top)
+            }
+            chatView.escapeButton.addAction(UIAction { [weak self] _ in
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                self?.view.doWithAnimation { self?.isSidebarCollapsed.toggle() }
+            }, for: .touchUpInside)
+        #endif
+        ChatSelection.shared.selection.receive(on: DispatchQueue.main).sink { [weak self] selection in
+            guard let self else { return }
+            switch selection {
+            case .none: load(nil)
+            case let .conversation(identifier, options):
+                load(identifier)
+                if options.contains(.collapseSidebar), !allowSidebarPersistence, !isSidebarCollapsed {
+                    view.doWithAnimation { self.isSidebarCollapsed = true }
+                }
+                if options.contains(.focusEditor) { Task { @MainActor in self.chatView.focusEditor() } }
+            }
+        }.store(in: &cancellables)
+    }
+
+    func load(_ conv: Conversation.ID?) {
+        Logger.ui.debugFile("load called with conversation: \(conv ?? "-1")")
+        chatView.prepareForReuse()
+        guard let identifier = conv else { return }
+        chatView.use(conversation: identifier)
+        ConversationSessionManager.shared.session(for: identifier).updateModels()
+    }
+
+    // MARK: - Layout & Foldable Display Split
+
+    private func setShadowVisible(_ visible: Bool) {
+        let layer = contentShadowView.layer
+        layer.shadowOffset = .zero
+        layer.shadowColor = (visible ? UIColor.black : UIColor.clear).cgColor
+        layer.shadowRadius = visible ? 8 : 0
+        guard visible else {
+            layer.shadowOpacity = 0
+            return
+        }
+        #if targetEnvironment(macCatalyst)
+            if #available(macOS 26, macCatalyst 26, *) { layer.shadowOpacity = 0.05 }
+        #else
+            layer.shadowOpacity = 0.1
+        #endif
+    }
+
+    func setupLayoutAsCatalyst() {
+        sidebarDragger.isHidden = false
+        sidebar.alpha = isSidebarCollapsed ? 0 : 1
+        chatView.title.icon.alpha = isSidebarCollapsed ? 0 : 1
+        contentView.layer.cornerRadius = isSidebarCollapsed ? 0 : 10
+        contentView.layer.cornerCurve = .continuous
+        sidebarLayoutView.snp.remakeConstraints { make in
+            make.left.bottom.top.equalTo(view.safeAreaLayoutGuide).inset(16)
+            make.width.equalTo(resolvedSidebarWidth)
+        }
+        sidebarDragger.snp.remakeConstraints { make in
+            if isSidebarCollapsed {
+                make.left.equalTo(view.safeAreaLayoutGuide)
+                make.top.equalToSuperview().offset(Self.catalystTitleBarHeight)
+                make.bottom.equalToSuperview()
+            } else {
+                make.right.equalTo(contentView.snp.left)
+                make.top.bottom.equalToSuperview()
+            }
+            make.width.equalTo(SidebarDraggerView.interactiveWidth)
+        }
+        contentView.snp.remakeConstraints { make in
+            if isSidebarCollapsed { make.edges.equalToSuperview() }
+            else {
+                make.left.equalTo(sidebarLayoutView.snp.right).offset(16)
+                make.top.bottom.right.equalToSuperview().inset(10)
+            }
+        }
+        chatView.setupTitleLayout(64)
+        setShadowVisible(true)
+    }
+
+    func applyIOSSidebarLayout(isDrawer: Bool) {
+        let foldSplit = (!isDrawer && allowSidebarPersistence) ? sidebarSplitAtFold() : nil
+        appliedSidebarFoldSplit = foldSplit
+        let width = foldSplit?.sidebarWidth ?? resolvedSidebarWidth
+        sidebarDragger.isHidden = isDrawer || (foldSplit != nil && !isSidebarCollapsed)
+        sidebarLayoutView.snp.remakeConstraints { make in
+            make.top.equalTo(view.safeAreaLayoutGuide).inset(20)
+            make.bottom.equalTo(view.safeAreaLayoutGuide).inset(sidebarBottomInset)
+            if isSidebarCollapsed {
+                make.left.equalToSuperview().offset(-50)
+                if isDrawer { make.width.equalTo(view.snp.width).offset(-40) } else { make.width.equalTo(width) }
+            } else {
+                make.left.equalTo(view.safeAreaLayoutGuide).inset(Self.relaxedLayoutSpacing)
+                if isDrawer { make.right.equalTo(view.safeAreaLayoutGuide).inset(60) } else { make.width.equalTo(width) }
+            }
+        }
+        gestureLayoutGuide.snp.remakeConstraints { make in
+            make.top.bottom.equalToSuperview()
+            make.width.equalTo(0)
+            if isSidebarCollapsed { make.left.equalToSuperview() } else { make.left.equalTo(sidebarLayoutView.snp.right) }
+        }
+        if isSidebarCollapsed {
+            contentView.layer.cornerRadius = isDrawer ? 0 : 8
+            contentView.snp.remakeConstraints { make in
+                make.top.bottom.width.equalToSuperview()
+                make.left.equalTo(gestureLayoutGuide.snp.right)
+            }
+            setShadowVisible(false)
+        } else if !isDrawer && allowSidebarPersistence {
+            contentView.layer.cornerRadius = 0
+            contentView.snp.remakeConstraints { make in
+                make.left.equalTo(gestureLayoutGuide.snp.right).offset(foldSplit?.chatSpacing ?? Self.relaxedLayoutSpacing)
+                make.right.top.bottom.equalToSuperview()
+            }
+            setShadowVisible(false)
+        } else {
+            contentView.layer.cornerRadius = 28
+            contentView.snp.remakeConstraints { make in
+                make.left.equalTo(gestureLayoutGuide.snp.right).offset(20)
+                make.width.equalToSuperview()
+                make.top.bottom.equalTo(sidebarLayoutView)
+            }
+            setShadowVisible(true)
         }
     }
 
-    var firstTouchLocation: CGPoint?
-    var lastTouchBegin: Date = .init(timeIntervalSince1970: 0)
-    var touchesMoved = false
+    static func sidebarSplit(fold: CGRect, sidebarMinX: CGFloat, minimumWidth: CGFloat, maximumWidth: CGFloat) -> SidebarFoldSplit? {
+        let width = fold.minX - relaxedLayoutSpacing - sidebarMinX
+        guard width >= minimumWidth, width <= maximumWidth else { return nil }
+        return SidebarFoldSplit(sidebarWidth: width, chatSpacing: fold.maxX - (sidebarMinX + width))
+    }
 
-    let horizontalThreshold: CGFloat = 32
+    func sidebarSplitAtFold() -> SidebarFoldSplit? {
+        guard let fold = activeVerticalDivision() else { return nil }
+        return Self.sidebarSplit(
+            fold: fold, sidebarMinX: view.safeAreaInsets.left + Self.relaxedLayoutSpacing,
+            minimumWidth: CGFloat(sidebarDragger.allowedMinimalValue),
+            maximumWidth: min(CGFloat(sidebarDragger.allowedMaximalValue), view.bounds.width - Self.minimumChatWidth),
+        )
+    }
+
+    private func activeVerticalDivision() -> CGRect? {
+        #if FLOWDOWN_HAS_RESERVED_REGIONS && !targetEnvironment(macCatalyst)
+            if #available(iOS 27.1, *), view.window != nil {
+                let content = view.bounds
+                for region in view.reservedRegions(kind: .division) {
+                    let frame: CGRect = region.frame
+                    // Compare edges explicitly: zero-width fold lines fail CGRect.intersects.
+                    guard region.isActive, frame.height >= frame.width,
+                          frame.maxY > content.minY, frame.minY < content.maxY,
+                          frame.minX > content.minX, frame.maxX < content.maxX else { continue }
+                    return frame
+                }
+            }
+        #endif
+        return nil
+    }
+
+    func installFoldObserver() {
+        #if FLOWDOWN_HAS_RESERVED_REGIONS && !targetEnvironment(macCatalyst)
+            if #available(iOS 27.1, *) {
+                view.addInteraction(UIHingeInteraction { @Sendable [weak self] _, _ in
+                    Task { @MainActor [weak self] in if let self, view.window != nil { scheduleSidebarLayout() } }
+                })
+            }
+        #endif
+    }
+
+    // MARK: - Touch, Gesture & Catalyst Window Drag
+
+    private func scheduleGestureReset() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(resetGestures), object: nil)
+        perform(#selector(resetGestures), with: nil, afterDelay: 0.25)
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
         guard presentedViewController == nil else { return }
         firstTouchLocation = touches.first?.location(in: view)
         touchesMoved = false
-
         #if targetEnvironment(macCatalyst)
-            var shouldZoomWindow = false
-            defer {
-                if shouldZoomWindow { performZoom() }
-            }
-            if isTouchingHandlerBarArea(touches) {
-                if Date().timeIntervalSince(lastTouchBegin) < 0.25 {
-                    shouldZoomWindow = true
-                }
-            }
+            let shouldZoom = isTouchingHandlerBarArea(touches) && Date().timeIntervalSince(lastTouchBegin) < 0.25
+            defer { if shouldZoom { performZoom() } }
         #endif
         lastTouchBegin = .init()
-
-        NSObject.cancelPreviousPerformRequests(
-            withTarget: self,
-            selector: #selector(resetGestures),
-            object: nil,
-        )
-        perform(#selector(resetGestures), with: nil, afterDelay: 0.25)
+        scheduleGestureReset()
     }
 
     func isTouchingHandlerBarArea(_ touches: Set<UITouch>) -> Bool {
         #if targetEnvironment(macCatalyst)
-            if presentedViewController == nil,
-               touches.count == 1,
-               let touch = touches.first,
-               let window = view.window
-            {
-                // The dragger owns its whole strip, including the part that
-                // overlaps the title bar. Otherwise grabbing the separator near
-                // the top of the window moves the window instead of resizing.
-                // A resize already under way keeps ownership even once the
-                // pointer leaves the strip, which it does constantly.
-                if sidebarDragger.isDragging { return false }
-                if !sidebarDragger.isHidden,
-                   sidebarDragger.frame.contains(touch.location(in: view))
-                {
-                    return false
-                }
-                if false
-                    || touch.location(in: window).y < Self.catalystTitleBarHeight
-                    || chatView.title.bounds.contains(touch.location(in: chatView))
-                    || sidebar.brandingLabel.bounds.contains(
-                        touch.location(in: sidebar.brandingLabel),
-                    )
-                {
-                    return true
-                }
-            }
+            guard presentedViewController == nil, touches.count == 1,
+                  let touch = touches.first, let window = view.window, !sidebarDragger.isDragging,
+                  sidebarDragger.isHidden || !sidebarDragger.frame.contains(touch.location(in: view)) else { return false }
+            return touch.location(in: window).y < Self.catalystTitleBarHeight
+                || chatView.title.bounds.contains(touch.location(in: chatView))
+                || sidebar.brandingLabel.bounds.contains(touch.location(in: sidebar.brandingLabel))
+        #else
+            return false
         #endif
-        return false
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -470,42 +461,24 @@ class MainController: UIViewController {
                 return
             }
         #endif
-
         super.touchesMoved(touches, with: event)
-
-        NSObject.cancelPreviousPerformRequests(
-            withTarget: self,
-            selector: #selector(resetGestures),
-            object: nil,
-        )
-        perform(#selector(resetGestures), with: nil, afterDelay: 0.25)
+        scheduleGestureReset()
         guard presentedViewController == nil else { return }
         #if !targetEnvironment(macCatalyst)
-            guard let touch = touches.first else { return }
-            let currentLocation = touch.location(in: view)
-            guard let firstTouchLocation else { return }
-            let offsetX = currentLocation.x - firstTouchLocation.x
+            guard let touch = touches.first, let firstTouchLocation else { return }
+            let offsetX = touch.location(in: view).x - firstTouchLocation.x
             guard abs(offsetX) > horizontalThreshold else { return }
             touchesMoved = true
             view.endEditing(true)
-            if updateGestureStatus(withOffset: offsetX) {
-                self.firstTouchLocation = touch.location(in: view)
-            }
+            if updateGestureStatus(withOffset: offsetX) { self.firstTouchLocation = touch.location(in: view) }
         #endif
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
-        // Tapping the chat only dismisses the sidebar where it acts as a
-        // drawer. A window on the Mac keeps both panes, so a click there has to
-        // reach the chat instead of hiding a sidebar the user asked to see.
         #if !targetEnvironment(macCatalyst)
-            if presentedViewController == nil,
-               let touch = touches.first,
-               !isSidebarCollapsed,
-               !touchesMoved,
-               contentView.frame.contains(touch.location(in: view)),
-               !allowSidebarPersistence
+            if presentedViewController == nil, let touch = touches.first, !isSidebarCollapsed, !touchesMoved,
+               !allowSidebarPersistence, contentView.frame.contains(touch.location(in: view))
             {
                 view.doWithAnimation { self.isSidebarCollapsed = true }
             }
@@ -516,127 +489,132 @@ class MainController: UIViewController {
     @objc func resetGestures() {
         firstTouchLocation = nil
         touchesMoved = false
-        updateLayoutGuideToOriginalStatus()
+        updateLayoutGuide(withOffset: 0)
     }
 
-    @objc func requestNewChat() {
-        let conv = ConversationManager.shared.createNewConversation()
-        sidebar.newChatDidCreated(conv.id)
+    func updateGestureStatus(withOffset offset: CGFloat) -> Bool {
+        updateLayoutGuide(withOffset: offset)
+        let shouldToggle = isSidebarCollapsed ? offset > 100 : offset < -100
+        if shouldToggle { view.doWithAnimation { self.isSidebarCollapsed.toggle() } }
+        return shouldToggle
     }
 
-    @objc func openSettings() {
-        sidebar.settingButton.buttonAction()
+    @objc func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard isSidebarCollapsed else { return }
+        let translation = gesture.translation(in: view)
+        let progress = max(0, min(translation.x / 100, 1.0))
+        switch gesture.state {
+        case .began, .changed: updateLayoutGuide(withOffset: max(0, translation.x))
+        case .ended where progress > 0.5 || gesture.velocity(in: view).x > 300: view.doWithAnimation { self.isSidebarCollapsed = false }
+        case .ended, .cancelled, .failed: updateLayoutGuide(withOffset: 0)
+        default: break
+        }
     }
+
+    private func updateLayoutGuide(withOffset offset: CGFloat) {
+        #if !targetEnvironment(macCatalyst)
+            let clamped = offset > 0 ? offset * 0.1 : offset
+            view.doWithAnimation { [self] in
+                if isSidebarCollapsed { gestureLayoutGuide.snp.updateConstraints { $0.width.equalTo(max(0, offset)) } }
+                else { gestureLayoutGuide.snp.updateConstraints { $0.left.equalTo(sidebarLayoutView.snp.right).offset(clamped) } }
+            }
+        #endif
+    }
+
+    #if targetEnvironment(macCatalyst)
+        private var sharedNSApplication: NSObject? {
+            (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject
+        }
+        private func dispatchTouchAsWindowMovement() {
+            guard let event = sharedNSApplication?.value(forKey: "currentEvent") as? NSObject,
+                  let nsWindow = event.value(forKey: "window") as? NSObject else { return }
+            nsWindow.perform(NSSelectorFromString("performWindowDragWithEvent:"), with: event)
+        }
+        private func performZoom() {
+            guard let app = sharedNSApplication, app.responds(to: NSSelectorFromString("windows")),
+                  let windows = app.value(forKey: "windows") as? [NSObject] else { return }
+            assert(!windows.isEmpty, "No windows found in shared application")
+            let sel = NSSelectorFromString("performZoom:")
+            windows.filter { $0.responds(to: sel) }.forEach { $0.perform(sel, with: nil) }
+        }
+    #endif
+
+    // MARK: - Actions & Boot
+
+    @objc func requestNewChat() { sidebar.newChatDidCreated(ConversationManager.shared.createNewConversation().id) }
+    @objc func openSettings() { sidebar.settingButton.buttonAction() }
+    @objc func openSidebar() { view.doWithAnimation { self.isSidebarCollapsed = false } }
+    @objc func searchConversationsFromMenu(_: Any? = nil) { sidebar.searchButton.delegate?.searchButtonDidTap() }
 
     func sendMessageToCurrentConversation(_ message: String) {
         Logger.app.infoFile("attempting to send message: \(message)")
-
-        guard let currentConversationID = chatView.conversationIdentifier else {
-            // showErrorAlert(title: "Error", message: "No conversation available to send message.")
+        guard let conversationID = chatView.conversationIdentifier else { return }
+        guard sdb.conversationWith(identifier: conversationID) != nil else {
+            showErrorAlert(title: "Conversation Missing", message: "The selected conversation could not be found. Please choose another conversation or create a new one.")
             return
         }
-        Logger.app.debugFile("current conversation ID: \(currentConversationID)")
-
-        guard sdb.conversationWith(identifier: currentConversationID) != nil else {
-            Logger.app.errorFile("conversation missing from database: id \(currentConversationID)")
-            showErrorAlert(
-                title: "Conversation Missing",
-                message: "The selected conversation could not be found. Please choose another conversation or create a new one.",
-            )
-            return
-        }
-
-        // retrieve session
-        let session = ConversationSessionManager.shared.session(for: currentConversationID)
-        Logger.app.debugFile("session created/retrieved for conversation")
-
+        let session = ConversationSessionManager.shared.session(for: conversationID)
         let modelID = ModelManager.ModelIdentifier.defaultModelForConversation
         guard !modelID.isEmpty else {
-            Logger.app.errorFile("no default model configured")
-            showErrorAlert(
-                title: "No Model Available",
-                message: "Please add some models to use. You can choose to download models, or use cloud model from well known service providers.",
-            ) {
+            showErrorAlert(title: "No Model Available", message: "Please add some models to use. You can choose to download models, or use cloud model from well known service providers.") {
                 let setting = SettingController()
                 SettingController.setNextEntryPage(.modelManagement)
                 self.present(setting, animated: true)
             }
             return
         }
-        Logger.app.infoFile("using model: \(modelID)")
-
-        // check if ui was loaded
-        guard chatView.currentMessageListView != nil else {
+        guard chatView.currentMessageListView != nil else { return }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showErrorAlert(title: "Error", message: "Empty message.")
             return
         }
-
-        // verify message
-        let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedMessage.isEmpty else {
-            showErrorAlert(
-                title: "Error",
-                message: "Empty message.",
-            )
-            return
-        }
-        Logger.app.debugFile("message content: '\(trimmedMessage)'")
-
-        let editorObject = RichEditorView.Object(text: trimmedMessage)
-        session.doInfere(
-            modelID: modelID,
-            inputObject: editorObject,
-        ) {
+        session.doInfere(modelID: modelID, inputObject: RichEditorView.Object(text: trimmed)) {
             Logger.app.infoFile("message sent and AI response triggered successfully via URL scheme")
         }
     }
 
-    private func showErrorAlert(
-        title: String.LocalizationValue,
-        message: String.LocalizationValue,
-        completion: @escaping () -> Void = {},
-    ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let alert = AlertViewController(
-                title: title,
-                message: message,
-            ) { context in
-                context.allowSimpleDispose()
-                context.addAction(title: "OK") {
-                    context.dispose(completion)
-                }
-            }
-            present(alert, animated: true)
+    private func showErrorAlert(title: String.LocalizationValue, message: String.LocalizationValue, completion: @escaping @MainActor () -> Void = {}) {
+        Task { @MainActor [weak self] in self?.presentSimpleAlert(title: title, message: message, confirmAttribute: .normal, onConfirm: completion) }
+    }
+
+    func queueBootMessage(text: String.LocalizationValue) {
+        bootAlertMessageQueue.append(String(localized: text))
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(presentNextBootMessage), object: nil)
+        perform(#selector(presentNextBootMessage), with: nil, afterDelay: 0.5)
+    }
+
+    @objc func presentNextBootMessage() {
+        let text = bootAlertMessageQueue.joined(separator: "\n")
+        bootAlertMessageQueue.removeAll()
+        var host: UIViewController = self
+        while let child = host.presentedViewController { host = child }
+        host.presentSimpleAlert(title: "External Resources", message: "\(text)")
+    }
+
+    func queueNewConversation(text: String, shouldSend: Bool = false) {
+        Task { @MainActor in
+            let conversation = ConversationManager.shared.createNewConversation(autoSelect: true)
+            guard shouldSend else { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if self.chatView.conversationIdentifier == conversation.id { self.sendMessageToCurrentConversation(text) }
         }
     }
 
-    @objc func openSidebar() {
-        view.doWithAnimation { self.isSidebarCollapsed = false }
+    func scheduleWelcomeIfNeeded() {
+        WelcomeExperience.discardBlankPendingCloudModelAtLaunch()
+        guard !hasScheduledWelcome, WelcomeExperience.shouldPresentAtLaunch(hasExistingModel: { WelcomeExperience.hasExistingModel }) else { return }
+        hasScheduledWelcome = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            if let self, WelcomeExperience.shouldPresent, presentedViewController == nil { WelcomeFlow.present(from: self) }
+        }
     }
 
-    @objc func searchConversationsFromMenu(_: Any? = nil) {
-        sidebar.searchButton.delegate?.searchButtonDidTap()
-    }
-}
-
-extension MainController: UIGestureRecognizerDelegate {
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
-    ) -> Bool {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
         gestureRecognizer is UIScreenEdgePanGestureRecognizer
     }
-
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if let edgePan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer {
-            return isSidebarCollapsed && edgePan.edges == .left
-        }
-        return true
-    }
-}
-
-extension MainController: NewChatButton.Delegate {
-    func newChatDidCreated(_ identifier: Conversation.ID) {
-        sidebar.newChatDidCreated(identifier)
+        guard let edgePan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer else { return true }
+        return isSidebarCollapsed && edgePan.edges == .left
     }
 }

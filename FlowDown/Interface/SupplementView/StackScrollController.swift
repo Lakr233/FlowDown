@@ -1,10 +1,3 @@
-//
-//  StackScrollController.swift
-//  ConfigurableKit
-//
-//  Created by 秋星桥 on 2025/1/4.
-//
-
 import UIKit
 
 open class StackScrollController: UIViewController {
@@ -18,15 +11,7 @@ open class StackScrollController: UIViewController {
     /// Pages hosted in `FadeBarNavigationController` (or on Mac Catalyst) keep
     /// their existing manual layout untouched.
     private var usesSystemNavigationBar = false
-    /// Where `FloatingChrome.usesSystemScrollEdge` (never, today) the scroll
-    /// view runs up under the bar (to the top of the view) so that what scrolls passes through the system's soft
-    /// scroll edge effect instead of being cut off at the bar's bottom. The
-    /// safe area's top becomes a content inset, so the page rests exactly
-    /// where it did when the scroll view started below the bar.
-    private let scrollsUnderTopBar = FloatingChrome.usesSystemScrollEdge
-    private var appliedTopInset: CGFloat = 0
     private var appliedBottomInset: CGFloat = 0
-    /// How much of the view the software keyboard covers, in points.
     private var keyboardOverlap: CGFloat = 0
 
     private var resolvesSystemNavigationBar: Bool {
@@ -40,106 +25,61 @@ open class StackScrollController: UIViewController {
 
     override open func viewDidLoad() {
         super.viewDidLoad()
+        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardFrameWillChange(_:)), name: name, object: nil)
+        }
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(keyboardFrameWillChange(_:)),
-            name: UIResponder.keyboardWillChangeFrameNotification,
-            object: nil,
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(keyboardFrameWillChange(_:)),
-            name: UIResponder.keyboardWillHideNotification,
-            object: nil,
-        )
+        usesSystemNavigationBar = resolvesSystemNavigationBar
 
         view.backgroundColor = .background
-
         stackView.axis = .vertical
-        stackView.spacing = 0
         stackView.distribution = .equalSpacing
+        scrollView.clipsToBounds = true
+        scrollView.alwaysBounceVertical = true
+        scrollView.contentInsetAdjustmentBehavior = usesSystemNavigationBar ? .automatic : .never
+        scrollView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 32, right: 0)
 
         view.addSubview(scrollView)
         scrollView.addSubview(contentView)
         contentView.addSubview(stackView)
 
-        usesSystemNavigationBar = resolvesSystemNavigationBar
-
-        scrollView.clipsToBounds = true
-        scrollView.alwaysBounceVertical = true
-        scrollView.contentInsetAdjustmentBehavior = usesSystemNavigationBar ? .automatic : .never
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-
-        scrollView.contentInset = .init(top: 0, left: 0, bottom: 32, right: 0)
-
         scrollView.snp.makeConstraints { make in
-            if usesSystemNavigationBar || scrollsUnderTopBar {
+            if usesSystemNavigationBar {
                 make.top.equalToSuperview()
             } else {
                 make.top.equalTo(view.safeAreaLayoutGuide.snp.top)
             }
-            // Side insets can differ on iPhone Duo, where the status area
-            // and system bars can stand along one edge.
-            make.leading.equalTo(view.safeAreaLayoutGuide.snp.leading)
-            make.trailing.equalTo(view.safeAreaLayoutGuide.snp.trailing)
-            // The scroll view runs to the bottom of the view so rows scroll
-            // under the home indicator instead of being cut off at a hard
-            // line above it. The bottom safe area becomes a content inset.
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalToSuperview()
         }
-
         contentView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-            make.width.equalToSuperview()
-            // As tall as the safe area, which is what the scroll view spanned
-            // when it stopped at both safe edges, so short pages scroll no
-            // further than before.
+            make.edges.width.equalToSuperview()
             make.height.greaterThanOrEqualTo(view.safeAreaLayoutGuide)
         }
-
         if usesSystemNavigationBar {
             setContentScrollView(scrollView)
-        } else if scrollsUnderTopBar {
-            setContentScrollView(scrollView, for: .top)
-            FloatingChrome.configureTopEdge(of: scrollView)
-            updateTopInset()
         }
-
         stackView.snp.makeConstraints { make in
             make.top.leading.trailing.equalToSuperview()
             make.bottom.lessThanOrEqualToSuperview()
         }
 
         view.hideKeyboardWhenTappedAround()
-
         setupContentViews()
-        stackView
-            .subviews
-            .compactMap { view -> SeparatorView? in
-                if view is SeparatorView {
-                    return view as? SeparatorView
-                }
-                return nil
-            }.forEach {
-                $0.translatesAutoresizingMaskIntoConstraints = false
-                NSLayoutConstraint.activate([
-                    $0.heightAnchor.constraint(equalToConstant: 1),
-                    $0.widthAnchor.constraint(equalTo: stackView.widthAnchor),
-                ])
+
+        for case let separator as SeparatorView in stackView.subviews {
+            separator.snp.makeConstraints { make in
+                make.height.equalTo(1)
+                make.width.equalTo(stackView)
             }
+        }
     }
 
     override open func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
-        updateTopInset()
         updateBottomInset()
     }
 
-    /// Keeps the last row clear of the home indicator at the end of the page,
-    /// or of the keyboard while it is up.
     private func updateBottomInset() {
         let bottomInset = if usesSystemNavigationBar {
             // UIKit's automatic inset adjustment already accounts for the
@@ -155,28 +95,13 @@ open class StackScrollController: UIViewController {
         scrollView.verticalScrollIndicatorInsets.bottom += delta
     }
 
-    /// Keeps the content inset's top equal to the safe area's (the bar's
-    /// height), moving the offset with it so the content stays where it is
-    /// on screen.
-    private func updateTopInset() {
-        guard !usesSystemNavigationBar, scrollsUnderTopBar else { return }
-        let topInset = view.safeAreaInsets.top
-        let delta = topInset - appliedTopInset
-        guard delta != 0 else { return }
-        appliedTopInset = topInset
-        let offset = scrollView.contentOffset.y - delta
-        scrollView.contentInset.top += delta
-        scrollView.contentOffset.y = offset
-    }
-
     @objc private func keyboardFrameWillChange(_ notification: Notification) {
         var overlap: CGFloat = 0
         if notification.name != UIResponder.keyboardWillHideNotification,
            let screen = view.window?.windowScene?.screen,
            let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
         {
-            let keyboardFrame = view.convert(endFrame, from: screen.coordinateSpace)
-            let covered = view.bounds.intersection(keyboardFrame)
+            let covered = view.bounds.intersection(view.convert(endFrame, from: screen.coordinateSpace))
             overlap = covered.isNull ? 0 : covered.height
         }
         guard overlap != keyboardOverlap else { return }
@@ -184,22 +109,79 @@ open class StackScrollController: UIViewController {
         updateBottomInset()
         guard overlap > 0, let responder = firstResponder(in: scrollView) else { return }
         scrollView.layoutIfNeeded()
-        // A field taller than the space above the keyboard keeps its top in
-        // view, so its first line is not pushed under the navigation bar.
         let inset = scrollView.adjustedContentInset
-        let visibleHeight = scrollView.bounds.height - inset.top - inset.bottom
         var target = responder.convert(responder.bounds, to: scrollView)
-        target.size.height = min(target.height, max(visibleHeight, 0))
+        target.size.height = min(target.height, max(scrollView.bounds.height - inset.top - inset.bottom, 0))
         scrollView.scrollRectToVisible(target, animated: true)
     }
 
     private func firstResponder(in view: UIView) -> UIView? {
-        if view.isFirstResponder { return view }
-        for subview in view.subviews {
-            if let found = firstResponder(in: subview) { return found }
-        }
-        return nil
+        view.isFirstResponder ? view : view.subviews.lazy.compactMap(firstResponder(in:)).first
     }
 
-    open func setupContentViews() { /* stub */ }
+    open func setupContentViews() {}
+}
+
+open class SeparatorView: UIView {
+    public static let color: UIColor = .gray.withAlphaComponent(0.1)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = Self.color
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable) public required init?(coder _: NSCoder) { fatalError() }
+}
+
+@usableFromInline
+let defaultMargin = UIEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+
+class AutoLayoutMarginView: UIView {
+    var viewInsets: UIEdgeInsets {
+        didSet { view.snp.updateConstraints { $0.edges.equalToSuperview().inset(viewInsets) } }
+    }
+
+    var view: UIView { subviews.first! }
+
+    init(_ view: UIView, insets: UIEdgeInsets = defaultMargin) {
+        viewInsets = insets
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        addSubview(view)
+        view.snp.makeConstraints { $0.edges.equalToSuperview().inset(insets) }
+    }
+
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+}
+
+extension UIStackView {
+    @discardableResult
+    func addArrangedSubviewWithMargin(_ view: UIView, adjustMargin: (inout UIEdgeInsets) -> Void = { _ in }) -> UIView {
+        var margin = defaultMargin
+        adjustMargin(&margin)
+        let wrapped = AutoLayoutMarginView(view, insets: margin)
+        addArrangedSubview(wrapped)
+        return wrapped
+    }
+}
+
+class SafeInputView: UIView {
+    var contentView = UIView()
+
+    init() {
+        super.init(frame: .zero)
+        addSubview(contentView)
+        contentView.snp.makeConstraints { make in
+            #if targetEnvironment(macCatalyst)
+                make.left.right.equalTo(safeAreaLayoutGuide)
+                make.top.equalToSuperview()
+            #else
+                make.left.top.right.equalTo(safeAreaLayoutGuide)
+            #endif
+            make.bottom.equalTo(keyboardLayoutGuide.snp.top)
+        }
+    }
+
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 }

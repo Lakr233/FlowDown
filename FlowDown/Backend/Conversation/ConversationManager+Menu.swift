@@ -1,14 +1,37 @@
-//
-//  ConversationManager+Menu.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2/5/25.
-//
-
 import AlertController
+import ChatClientKit
 import Foundation
 import Storage
 import UIKit
+
+extension UIViewController {
+    func presentNotice(title: String.LocalizationValue, message: String.LocalizationValue, accent: Bool = true) {
+        let alert = AlertViewController(title: title, message: message) { context in
+            context.allowSimpleDispose()
+            if accent {
+                context.addAction(title: "OK", attribute: .accent) { context.dispose() }
+            } else {
+                context.addAction(title: "OK") { context.dispose() }
+            }
+        }
+        present(alert, animated: true)
+    }
+
+    func presentConfirmation(
+        title: String.LocalizationValue,
+        message: String.LocalizationValue,
+        cancelTitle: String.LocalizationValue = "Cancel",
+        confirmTitle: String.LocalizationValue,
+        onConfirm: @escaping () -> Void,
+    ) {
+        let alert = AlertViewController(title: title, message: message) { context in
+            context.allowSimpleDispose()
+            context.addAction(title: cancelTitle) { context.dispose() }
+            context.addAction(title: confirmTitle, attribute: .accent) { context.dispose { onConfirm() } }
+        }
+        present(alert, animated: true)
+    }
+}
 
 private let dateFormatter = DateFormatter().with {
     $0.locale = .current
@@ -17,441 +40,309 @@ private let dateFormatter = DateFormatter().with {
 }
 
 extension ConversationManager {
-    func menu(
-        forConversation identifier: Conversation.ID?,
-        view: UIView,
-    ) -> UIMenu? {
-        guard let controller = view.parentViewController else { return nil }
-        guard let conv = conversation(identifier: identifier) else { return nil }
+    enum ExportFormat: String { case plainText, markdown }
 
+    static let markdownOutputGuidelines: String = [
+        "- Do not output any additional text, such as 'Okay' or 'Continue', before the Markdown content.",
+        "- Please ensure the output is in Markdown format, including appropriate headings and bullet points.",
+        "- Do not output any code blocks or unnecessary formatting.",
+        "- Please ensure the output is concise and focused on the key points of the conversation.",
+        "**DO NOT START THE OUTPUT WITH ``` NOR ENDING WITH IT**",
+    ].joined(separator: "\n")
+
+    func exportConversation(identifier: Conversation.ID, exportFormat: ExportFormat, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let conversation = ConversationManager.shared.conversation(identifier: identifier) else {
+            assertionFailure()
+            return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
+        }
+        func joined(_ parts: [String], sep: String) -> String { parts.compactMap(\.nilIfEmpty).joined(separator: sep) }
+        let messages = ConversationSessionManager.shared.session(for: identifier).messages.map { m in
+            let role = m.role.rawValue.capitalized
+            let date = m.creation.formatted(date: .abbreviated, time: .omitted)
+            return exportFormat == .plainText
+                ? joined([role, date, m.reasoningContent, m.document], sep: "\n")
+                : joined(["## \(role) - \(date)", m.reasoningContent.isEmpty ? "" : " > \(m.reasoningContent)", m.document], sep: "\n\n")
+        }
+        let header = String(localized: "Exported Conversation - \(conversation.title)")
+        completion(.success(joined([header] + messages, sep: exportFormat == .plainText ? "\n\n" : "\n\n---\n\n")))
+    }
+
+    func compressConversation(
+        identifier: Conversation.ID,
+        model: ModelManager.ModelIdentifier,
+        onConversationCreated: @escaping (Conversation.ID) -> Void,
+        completion: @escaping (Result<Conversation.ID, Error>) -> Void,
+    ) {
+        guard let source = conversation(identifier: identifier) else {
+            assertionFailure()
+            return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
+        }
+        exportConversation(identifier: identifier, exportFormat: .markdown) { result in
+            guard case let .success(text) = result else {
+                if case let .failure(error) = result { completion(.failure(error)) }
+                return
+            }
+            let title = source.title
+            let conv = ConversationManager.shared.createNewConversation {
+                $0.update(\.title, to: title)
+                $0.update(\.icon, to: "🗜️".textToImage(size: 64)?.pngData() ?? .init())
+                $0.update(\.shouldAutoRename, to: true)
+            }
+            let sess = ConversationSessionManager.shared.session(for: conv.id)
+            sess.appendNewMessage(role: .hint) { $0.update(\.document, to: String(localized: "This conversation is created by compressing \"\(title)\".")) }
+            sess.save()
+            sess.notifyMessagesDidChange()
+
+            let messageBody: [ChatRequestBody.Message] = [
+                .system(content: .text(
+                    String(localized: """
+                    You are a professional conversation summarization assistant. Please compress and summarize the previous conversation according to the following requirements:
+
+                    1. Retain the core information and important conclusions of the conversation; remove irrelevant, repetitive, or redundant content.
+                    2. Maintain the original logical order and context to ensure the compressed content is easy to understand.
+                    3. Clearly list any to-do items, decisions, conclusions, or key issues mentioned in the conversation.
+                    4. Preserve necessary contextual information to avoid loss or misunderstanding due to compression.
+                    5. Use concise and accurate language; do not add information that was not mentioned or make subjective assumptions.
+                    6. If the conversation covers multiple topics, organize them into separate sections or bullet points.
+                    7. Output the summary in structured Markdown format, including titles and bullet points for easy reference.
+
+                    Please compress and summarize the content of the "Previous Conversation" according to the above requirements.
+                    """) + ConversationManager.markdownOutputGuidelines,
+                )),
+                .user(content: .text(String(localized: "Please summarize the following conversation:"))),
+                .user(content: .text(text), name: String(localized: "Previous Conversation")),
+            ]
+
+            Task.detached {
+                await MainActor.run { onConversationCreated(conv.id) }
+                do {
+                    let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody)
+                    let mess = sess.appendNewMessage(role: .assistant)
+                    var compressed = ""
+                    for try await chunk in stream {
+                        switch chunk {
+                        case let .text(value):
+                            compressed += value
+                            mess.update(\.document, to: compressed)
+                        case let .reasoning(value): mess.update(\.reasoningContent, to: mess.reasoningContent + value)
+                        case .tool, .image: break
+                        }
+                        sess.notifyMessagesDidChange()
+                        sess.save()
+                    }
+                    sess.notifyMessagesDidChange()
+                    sess.save()
+                    await MainActor.run { completion(.success(conv.id)) }
+                } catch {
+                    await MainActor.run {
+                        sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
+                        sess.notifyMessagesDidChange()
+                        sess.save()
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    func menu(forConversation identifier: Conversation.ID?, view: UIView) -> UIMenu? {
+        guard let controller = view.parentViewController, let conv = conversation(identifier: identifier) else { return nil }
         let session = ConversationSessionManager.shared.session(for: conv.id)
-        let convHasEmptyContent = session.messages
-            .filter { [.user, .assistant].contains($0.role) }
-            .isEmpty
+        let isEmpty = !session.messages.contains { $0.role == .user || $0.role == .assistant }
 
-        let mainMenu = UIMenu(
-            title: [
-                dateFormatter.string(from: conv.creation),
-            ].joined(separator: " "),
-            options: [.displayInline],
-            children: [
-                UIAction(
-                    title: String(localized: "Rename"),
-                    image: UIImage(systemName: "pencil.tip.crop.circle.badge.arrow.forward"),
-                ) { _ in
-                    let alert = AlertInputViewController(
-                        title: "Rename",
-                        message: "Set a new title for the conversation. Leave empty to keep unchanged. This will disable auto-renaming.",
-                        placeholder: "Title",
-                        text: conv.title,
-                    ) { text in
-                        guard !text.isEmpty else { return }
-                        ConversationManager.shared.editConversation(identifier: conv.id) {
-                            $0.update(\.title, to: text)
-                            $0.update(\.shouldAutoRename, to: false)
-                        }
-                    }
-                    controller.present(alert, animated: true)
-                },
-                UIAction(
-                    title: String(localized: "Pick New Icon"),
-                    image: UIImage(systemName: "person.crop.circle.badge.plus"),
-                ) { _ in
-                    let picker = EmojiPickerViewController(sourceView: view) { emoji in
-                        ConversationManager.shared.editConversation(identifier: conv.id) {
-                            let icon = emoji.emoji.textToImage(size: 128)?.pngData() ?? .init()
-                            $0.update(\.icon, to: icon)
-                            $0.update(\.shouldAutoRename, to: false)
-                        }
-                    }
-                    controller.present(picker, animated: true)
-                },
-            ],
-        )
-
-        let exportDocumentMenu = UIMenu(
-            title: String(localized: "Export Document"),
-            image: UIImage(systemName: "doc"),
-            children: [
-                UIAction(
-                    title: String(localized: "Export Plain Text"),
-                    image: UIImage(systemName: "doc.plaintext"),
-                ) { _ in
-                    ConversationManager.shared.exportConversation(
-                        identifier: conv.id,
-                        exportFormat: .plainText
-                    ) { result in
-                        switch result {
-                        case let .success(content):
-                            DisposableExporter(
-                                data: Data(content.utf8),
-                                name: "Exported-\(Int(Date().timeIntervalSince1970))",
-                                pathExtension: "txt",
-                                title: "Export Plain Text",
-                            ).run(anchor: view, mode: .file)
-                        case .failure:
-                            Indicator.present(
-                                title: "Export Failed",
-                                preset: .error,
-                                referencingView: view,
-                            )
-                        }
-                    }
-                },
-                UIAction(
-                    title: String(localized: "Export Markdown"),
-                    image: UIImage(systemName: "doc.richtext"),
-                ) { _ in
-                    ConversationManager.shared.exportConversation(
-                        identifier: conv.id,
-                        exportFormat: .markdown
-                    ) { result in
-                        switch result {
-                        case let .success(content):
-                            DisposableExporter(
-                                data: Data(content.utf8),
-                                name: "Exported-\(Int(Date().timeIntervalSince1970))",
-                                pathExtension: "md",
-                                title: "Export Markdown",
-                            ).run(anchor: view, mode: .file)
-                        case .failure:
-                            Indicator.present(
-                                title: "Export Failed",
-                                preset: .error,
-                                referencingView: view,
-                            )
-                        }
-                    }
-                },
-            ],
-        )
-
-        let saveImageMenu = UIMenu(
-            title: String(localized: "Save Image"),
-            image: UIImage(systemName: "text.below.photo"),
-            children: ConversationCaptureView.LayoutPreset.allCases.map { preset in
-                UIAction(
-                    title: preset.displayName,
-                    image: UIImage(systemName: "text.below.photo"),
-                ) { _ in
-                    let captureView = ConversationCaptureView(session: session, preset: preset)
-                    Indicator.progress(
-                        title: "Rendering Content",
-                        controller: controller,
-                    ) { completion in
-                        let image = await withCheckedContinuation { continuation in
-                            Task { @MainActor in
-                                captureView.capture(controller: controller) { image in
-                                    continuation.resume(returning: image)
-                                }
-                            }
-                        }
-
-                        guard let image, let png = image.pngData() else { throw NSError() }
-                        let exporter = DisposableExporter(
-                            data: png,
-                            name: "Exported-\(Int(Date().timeIntervalSince1970))-\(Int(preset.rawValue))"
-                                .sanitizedFileName,
-                            pathExtension: "png",
-                            title: "Export Image",
-                        )
-                        await completion { exporter.run(anchor: view) }
-                    }
-                }
-            },
-        )
-
-        let savePictureMenu = UIMenu(
-            options: [.displayInline],
-            children: [
-                saveImageMenu,
-                exportDocumentMenu,
-            ],
-        )
-
-        let metadataModel = session.models.auxiliary ?? session.models.chat
-        let metadataModelSupportsTools = metadataModel
-            .map { ModelManager.shared.modelCapabilities(identifier: $0).contains(.tool) }
-            ?? false
-        let automationMenu = UIMenu(
-            title: String(localized: "Automation"),
-            options: [.displayInline],
-            children: [
-                UIAction(
-                    title: String(localized: "Generate New Title"),
-                    image: UIImage(systemName: "arrow.clockwise"),
-                    attributes: metadataModelSupportsTools ? [] : [.disabled],
-                ) { _ in
-                    Indicator.progress(
-                        title: "Generating New Title",
-                        controller: controller,
-                    ) { completion in
-                        let sessionManager = ConversationSessionManager.shared
-                        let session = sessionManager.session(for: conv.id)
-                        let metadata = await session.generateConversationMetadata()
-                        await completion {
-                            if let metadata {
-                                ConversationManager.shared.applyMetadata(
-                                    metadata,
-                                    to: conv.id,
-                                    isAutomatic: false,
-                                )
-                            } else {
-                                Indicator.present(
-                                    title: "Unable to generate title",
-                                    preset: .error,
-                                    referencingView: view,
-                                )
-                            }
-                        }
-                    }
-                },
-            ].compactMap(\.self),
-        )
-
-        let managementGroup: [UIMenuElement] = [
-            UIAction(
-                title: conv.isFavorite
-                    ? String(localized: "Unfavorite")
-                    : String(localized: "Favorite"),
-                image: UIImage(systemName: conv.isFavorite ? "star.slash" : "star"),
-            ) { _ in
-                ConversationManager.shared.editConversation(identifier: conv.id) {
-                    $0.update(\.isFavorite, to: !conv.isFavorite)
-                }
-            },
-            { () -> UIMenu? in
-                if !convHasEmptyContent {
-                    return savePictureMenu
-                } else {
-                    return nil
-                }
-            }(),
-            { () -> UIMenu? in
-                if convHasEmptyContent {
-                    return nil
-                } else {
-                    return UIMenu(options: [.displayInline], children: [
-                        UIAction(
-                            title: String(localized: "Compress to New Chat"),
-                            image: UIImage(systemName: "arrow.down.doc"),
-                        ) { _ in
-                            let model = session.models.chat
-                            let name = ModelManager.shared.modelName(identifier: model)
-                            guard let model, !name.isEmpty else {
-                                let alert = AlertViewController(
-                                    title: "Model Not Available",
-                                    message: "Please select a model to generate chat template.",
-                                ) { context in
-                                    context.allowSimpleDispose()
-                                    context.addAction(title: "OK", attribute: .accent) {
-                                        context.dispose()
-                                    }
-                                }
-                                controller.present(alert, animated: true)
-                                return
-                            }
-                            let alert = AlertViewController(
-                                title: "Compress to New Chat",
-                                message: "This will use \(name) compress the current conversation into a short summary and create a new chat with it. The original conversation will remain unchanged.",
-                            ) { context in
-                                context.allowSimpleDispose()
-                                context.addAction(title: "Cancel") {
-                                    context.dispose()
-                                }
-                                context.addAction(title: "Compress", attribute: .accent) {
-                                    context.dispose {
-                                        Indicator.progress(
-                                            title: "Compressing",
-                                            controller: controller,
-                                        ) { completion in
-                                            let result = await withCheckedContinuation { continuation in
-                                                ConversationManager.shared.compressConversation(
-                                                    identifier: conv.id,
-                                                    model: model,
-                                                ) { convId in
-                                                    ChatSelection.shared.select(convId, options: [.collapseSidebar])
-                                                } completion: { result in
-                                                    continuation.resume(returning: result)
-                                                }
-                                            }
-
-                                            switch result {
-                                            case .success:
-                                                await completion {
-                                                    Indicator.present(
-                                                        title: "Conversation Compressed",
-                                                        preset: .done,
-                                                        referencingView: view,
-                                                    )
-                                                }
-                                            case let .failure(failure):
-                                                throw failure
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            controller.present(alert, animated: true)
-                        },
-                        UIAction(
-                            title: String(localized: "Generate Chat Template"),
-                            image: UIImage(systemName: "wind"),
-                            attributes: ChatTemplateManager.modelSupportsToolCalls(session.models.chat)
-                                ? []
-                                : [.disabled],
-                        ) { _ in
-                            let model = session.models.chat
-                            let name = ModelManager.shared.modelName(identifier: model)
-                            guard let model, !name.isEmpty else {
-                                let alert = AlertViewController(
-                                    title: "Model Not Available",
-                                    message: "Please select a model to generate chat template.",
-                                ) { context in
-                                    context.allowSimpleDispose()
-                                    context.addAction(title: "OK", attribute: .accent) {
-                                        context.dispose()
-                                    }
-                                }
-                                controller.present(alert, animated: true)
-                                return
-                            }
-                            let alert = AlertViewController(
-                                title: "Generate Chat Template",
-                                message: "This will extract your requests from the current conversation using \(name) and save it as a template for later use. This may take some time.",
-                            ) { context in
-                                context.allowSimpleDispose()
-                                context.addAction(title: "Cancel") {
-                                    context.dispose()
-                                }
-                                context.addAction(title: "Generate", attribute: .accent) {
-                                    context.dispose {
-                                        Indicator.progress(
-                                            title: "Generating Template",
-                                            controller: controller,
-                                        ) { completion in
-                                            let result = await withCheckedContinuation { continuation in
-                                                ChatTemplateManager.shared.createTemplateFromConversation(
-                                                    conv,
-                                                    model: model
-                                                ) { result in
-                                                    continuation.resume(returning: result)
-                                                }
-                                            }
-
-                                            let template = try result.get()
-                                            await completion {
-                                                ChatTemplateManager.shared.addTemplate(template)
-                                                let alert = AlertViewController(
-                                                    title: "Template Generated",
-                                                    message: "Template \(template.name) has been successfully generated and saved.",
-                                                ) { context in
-                                                    context.allowSimpleDispose()
-                                                    context.addAction(title: "OK") {
-                                                        context.dispose()
-                                                    }
-                                                    context.addAction(title: "Edit", attribute: .accent) {
-                                                        context.dispose {
-                                                            let setting = SettingController()
-                                                            SettingController.setNextEntryPage(
-                                                                .chatTemplateEditor(templateIdentifier: template.id)
-                                                            )
-                                                            controller.present(setting, animated: true)
-                                                        }
-                                                    }
-                                                }
-                                                controller.present(alert, animated: true)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            controller.present(alert, animated: true)
-                        },
-                        UIAction(
-                            title: String(localized: "Duplicate"),
-                            image: UIImage(systemName: "doc.on.doc"),
-                        ) { _ in
-                            if let id = ConversationManager.shared.duplicateConversation(identifier: conv.id) {
-                                ChatSelection.shared.select(id, options: [.collapseSidebar])
-                            }
-                        },
-                    ])
-                }
-            }(),
-            { () -> UIMenuElement? in
-                if convHasEmptyContent {
-                    return UIAction(
-                        title: String(localized: "Delete"),
-                        image: UIImage(systemName: "trash"),
-                        attributes: .destructive,
-                    ) { _ in
-                        ConversationManager.shared.deleteConversation(identifier: conv.id)
-                        if let first = ConversationManager.shared.conversations.value.values.first?.id {
-                            ChatSelection.shared.select(first)
-                        }
-                    }
-                } else {
-                    return UIMenu(
-                        title: String(localized: "Delete"),
-                        options: [.displayInline],
-                        children: [
-                            { () -> UIAction? in
-                                if !conv.icon.isEmpty {
-                                    UIAction(
-                                        title: String(localized: "Delete Icon"),
-                                        image: UIImage(systemName: "trash"),
-                                        attributes: .destructive,
-                                    ) { _ in
-                                        ConversationManager.shared.editConversation(identifier: conv.id) {
-                                            $0.update(\.icon, to: .init())
-                                        }
-                                    }
-                                } else { nil }
-                            }(),
-                            UIAction(
-                                title: String(localized: "Delete Conversation"),
-                                image: UIImage(systemName: "trash"),
-                                attributes: .destructive,
-                            ) { _ in
-                                ConversationManager.shared.deleteConversation(identifier: conv.id)
-                                if let first = ConversationManager.shared.conversations.value.values.first?.id {
-                                    ChatSelection.shared.select(first)
-                                }
-                            },
-                        ].compactMap(\.self),
-                    )
-                }
-            }(),
-        ].compactMap(\.self)
-
-        let management = UIMenu(
-            title: String(localized: "Other"),
-            image: UIImage(systemName: "ellipsis.circle"),
-            options: managementGroup.count <= 3 ? .displayInline : [],
-            children: managementGroup,
-        )
-
-        var finalChildren: [UIMenuElement] = []
-
-        if session.currentTask != nil {
-            finalChildren.append(
-                UIMenu(options: [.displayInline], children: [
-                    UIAction(
-                        title: String(localized: "Terminate"),
-                        image: UIImage(systemName: "stop.circle"),
-                        attributes: [.destructive],
-                    ) { _ in
-                        session.cancelCurrentTask {}
-                    },
-                ]),
-            )
+        func confirmWithModel(title: String.LocalizationValue, message: (String) -> String.LocalizationValue, confirmTitle: String.LocalizationValue, onConfirm: @escaping (ModelManager.ModelIdentifier) -> Void) {
+            let model = session.models.chat
+            let name = ModelManager.shared.modelName(identifier: model)
+            guard let model, !name.isEmpty else {
+                return controller.presentNotice(title: "Model Not Available", message: "Please select a model to generate chat template.")
+            }
+            controller.presentConfirmation(title: title, message: message(name), confirmTitle: confirmTitle) { onConfirm(model) }
         }
 
-        finalChildren.append(mainMenu)
-        if !convHasEmptyContent { finalChildren.append(automationMenu) }
-        if !management.children.isEmpty { finalChildren.append(management) }
+        func deleteAndSelectFirst() {
+            ConversationManager.shared.deleteConversation(identifier: conv.id)
+            if let first = ConversationManager.shared.conversations.value.values.first?.id { ChatSelection.shared.select(first) }
+        }
 
+        let mainMenu = UIMenu(title: dateFormatter.string(from: conv.creation), options: [.displayInline], children: [
+            UIAction(title: String(localized: "Rename"), image: UIImage(systemName: "pencil.tip.crop.circle.badge.arrow.forward")) { _ in
+                let alert = AlertInputViewController(title: "Rename", message: "Set a new title for the conversation. Leave empty to keep unchanged. This will disable auto-renaming.", placeholder: "Title", text: conv.title) { text in
+                    guard !text.isEmpty else { return }
+                    ConversationManager.shared.editConversation(identifier: conv.id) {
+                        $0.update(\.title, to: text)
+                        $0.update(\.shouldAutoRename, to: false)
+                    }
+                }
+                controller.present(alert, animated: true)
+            },
+            UIAction(title: String(localized: "Pick New Icon"), image: UIImage(systemName: "person.crop.circle.badge.plus")) { _ in
+                controller.present(EmojiPickerViewController(sourceView: view) { emoji in
+                    ConversationManager.shared.editConversation(identifier: conv.id) {
+                        $0.update(\.icon, to: emoji.emoji.textToImage(size: 128)?.pngData() ?? .init())
+                        $0.update(\.shouldAutoRename, to: false)
+                    }
+                }, animated: true)
+            },
+        ])
+
+        let exportSpecs: [(String, String.LocalizationValue, String, ExportFormat, String)] = [
+            (String(localized: "Export Plain Text"), "Export Plain Text", "doc.plaintext", .plainText, "txt"),
+            (String(localized: "Export Markdown"), "Export Markdown", "doc.richtext", .markdown, "md"),
+        ]
+        let exportDocumentMenu = UIMenu(title: String(localized: "Export Document"), image: UIImage(systemName: "doc"), children: exportSpecs.map { title, exportTitle, icon, format, ext in
+            UIAction(title: title, image: UIImage(systemName: icon)) { _ in
+                ConversationManager.shared.exportConversation(identifier: conv.id, exportFormat: format) { result in
+                    if case let .success(content) = result {
+                        DisposableExporter(data: Data(content.utf8), name: "Exported-\(Int(Date().timeIntervalSince1970))", pathExtension: ext, title: exportTitle).run(anchor: view, mode: .file)
+                    } else { Indicator.present(title: "Export Failed", preset: .error, referencingView: view) }
+                }
+            }
+        })
+
+        let saveImageMenu = UIMenu(title: String(localized: "Save Image"), image: UIImage(systemName: "text.below.photo"), children: ConversationCaptureView.LayoutPreset.allCases.map { preset in
+            UIAction(title: preset.displayName, image: UIImage(systemName: "text.below.photo")) { _ in
+                let captureView = ConversationCaptureView(session: session, preset: preset)
+                Indicator.progress(title: "Rendering Content", controller: controller) { completion in
+                    let image = await withCheckedContinuation { cont in Task { @MainActor in captureView.capture(controller: controller) { cont.resume(returning: $0) } } }
+                    guard let png = image?.pngData() else { throw NSError() }
+                    let exporter = DisposableExporter(data: png, name: "Exported-\(Int(Date().timeIntervalSince1970))-\(Int(preset.rawValue))".sanitizedFileName, pathExtension: "png", title: "Export Image")
+                    await completion { exporter.run(anchor: view) }
+                }
+            }
+        })
+
+        let canGenerateTitle = (session.models.auxiliary ?? session.models.chat).map { ModelManager.shared.modelCapabilities(identifier: $0).contains(.tool) } ?? false
+        let automationMenu = UIMenu(title: String(localized: "Automation"), options: [.displayInline], children: [
+            UIAction(title: String(localized: "Generate New Title"), image: UIImage(systemName: "arrow.clockwise"), attributes: canGenerateTitle ? [] : [.disabled]) { _ in
+                Indicator.progress(title: "Generating New Title", controller: controller) { completion in
+                    let metadata = await ConversationSessionManager.shared.session(for: conv.id).generateConversationMetadata()
+                    await completion {
+                        if let metadata { ConversationManager.shared.applyMetadata(metadata, to: conv.id, isAutomatic: false) }
+                        else { Indicator.present(title: "Unable to generate title", preset: .error, referencingView: view) }
+                    }
+                }
+            },
+        ])
+
+        var managementGroup: [UIMenuElement] = [
+            UIAction(title: conv.isFavorite ? String(localized: "Unfavorite") : String(localized: "Favorite"), image: UIImage(systemName: conv.isFavorite ? "star.slash" : "star")) { _ in
+                ConversationManager.shared.editConversation(identifier: conv.id) { $0.update(\.isFavorite, to: !conv.isFavorite) }
+            },
+        ]
+
+        if !isEmpty {
+            managementGroup.append(UIMenu(options: [.displayInline], children: [saveImageMenu, exportDocumentMenu]))
+            managementGroup.append(UIMenu(options: [.displayInline], children: [
+                UIAction(title: String(localized: "Compress to New Chat"), image: UIImage(systemName: "arrow.down.doc")) { _ in
+                    confirmWithModel(title: "Compress to New Chat", message: { "This will use \($0) compress the current conversation into a short summary and create a new chat with it. The original conversation will remain unchanged." }, confirmTitle: "Compress") { model in
+                        Indicator.progress(title: "Compressing", controller: controller) { completion in
+                            let result = await withCheckedContinuation { cont in
+                                ConversationManager.shared.compressConversation(identifier: conv.id, model: model) { ChatSelection.shared.select($0, options: [.collapseSidebar]) } completion: { cont.resume(returning: $0) }
+                            }
+                            _ = try result.get()
+                            await completion { Indicator.present(title: "Conversation Compressed", preset: .done, referencingView: view) }
+                        }
+                    }
+                },
+                UIAction(title: String(localized: "Generate Chat Template"), image: UIImage(systemName: "wind"), attributes: ChatTemplateManager.modelSupportsToolCalls(session.models.chat) ? [] : [.disabled]) { _ in
+                    confirmWithModel(title: "Generate Chat Template", message: { "This will extract your requests from the current conversation using \($0) and save it as a template for later use. This may take some time." }, confirmTitle: "Generate") { model in
+                        Indicator.progress(title: "Generating Template", controller: controller) { completion in
+                            let result = await withCheckedContinuation { cont in ChatTemplateManager.shared.createTemplateFromConversation(conv, model: model) { cont.resume(returning: $0) } }
+                            let template = try result.get()
+                            await completion {
+                                ChatTemplateManager.shared.addTemplate(template)
+                                controller.presentConfirmation(title: "Template Generated", message: "Template \(template.name) has been successfully generated and saved.", cancelTitle: "OK", confirmTitle: "Edit") {
+                                    let setting = SettingController()
+                                    SettingController.setNextEntryPage(.chatTemplateEditor(templateIdentifier: template.id))
+                                    controller.present(setting, animated: true)
+                                }
+                            }
+                        }
+                    }
+                },
+                UIAction(title: String(localized: "Duplicate"), image: UIImage(systemName: "doc.on.doc")) { _ in
+                    if let id = ConversationManager.shared.duplicateConversation(identifier: conv.id) { ChatSelection.shared.select(id, options: [.collapseSidebar]) }
+                },
+            ]))
+        }
+
+        if isEmpty {
+            managementGroup.append(UIAction(title: String(localized: "Delete"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in deleteAndSelectFirst() })
+        } else {
+            var deleteChildren: [UIMenuElement] = []
+            if !conv.icon.isEmpty {
+                deleteChildren.append(UIAction(title: String(localized: "Delete Icon"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                    ConversationManager.shared.editConversation(identifier: conv.id) { $0.update(\.icon, to: .init()) }
+                })
+            }
+            deleteChildren.append(UIAction(title: String(localized: "Delete Conversation"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in deleteAndSelectFirst() })
+            managementGroup.append(UIMenu(title: String(localized: "Delete"), options: [.displayInline], children: deleteChildren))
+        }
+
+        let management = UIMenu(title: String(localized: "Other"), image: UIImage(systemName: "ellipsis.circle"), options: managementGroup.count <= 3 ? .displayInline : [], children: managementGroup)
+        var finalChildren: [UIMenuElement] = []
+        if session.currentTask != nil {
+            finalChildren.append(UIMenu(options: [.displayInline], children: [
+                UIAction(title: String(localized: "Terminate"), image: UIImage(systemName: "stop.circle"), attributes: [.destructive]) { _ in session.cancelCurrentTask {} },
+            ]))
+        }
+        finalChildren.append(mainMenu)
+        if !isEmpty { finalChildren.append(automationMenu) }
+        if !management.children.isEmpty { finalChildren.append(management) }
         return UIMenu(options: [.displayInline], children: finalChildren)
+    }
+}
+
+enum RewriteAction: String, CaseIterable, Hashable {
+    case summarize, moreDetails, makeProfessional, makeFriendly, listKeyPointes, drawTable
+
+    private var descriptor: (title: String, icon: String, prompt: String) {
+        switch self {
+        case .summarize: (String(localized: "Summarize"), "text.quote", String(localized: "Please summarize the following content in a concise and clear manner."))
+        case .moreDetails: (String(localized: "Add More Details"), "plus.square", String(localized: "Please add more details and expand on the following content to provide additional information and context."))
+        case .makeProfessional: (String(localized: "Make Professional"), "person.crop.circle.badge.checkmark", String(localized: "Please rewrite the following content in a more professional tone, using formal language and appropriate terminology."))
+        case .makeFriendly: (String(localized: "Make Friendly"), "person.crop.circle.badge.questionmark", String(localized: "Please rewrite the following content in a more friendly and approachable tone, making it easy to understand and engaging."))
+        case .listKeyPointes: (String(localized: "List Key Points"), "list.bullet", String(localized: "Please list the key points from the following content in bullet points or a numbered list for clarity."))
+        case .drawTable: (String(localized: "Draw Table"), "tablecells", String(localized: "Please organize the following content into a table, clearly labeling each column and row for easy reference."))
+        }
+    }
+
+    var title: String { descriptor.title }
+    var icon: UIImage? { UIImage(systemName: descriptor.icon) }
+    var prompt: String { descriptor.prompt }
+
+    func send(to session: ConversationSession, message: Message.ID, bindView: MessageListView) {
+        guard let model = session.models.chat else {
+            bindView.parentViewController?.presentNotice(title: "Model Not Available", message: "Please select a model to rewrite this message.")
+            return
+        }
+        guard let controller = bindView.parentViewController, let message = session.message(for: message) else { return assertionFailure() }
+        let messageBody: [ChatRequestBody.Message] = [
+            .system(content: .text(prompt + ConversationManager.markdownOutputGuidelines)),
+            .user(content: .text(String(localized: "Please rewrite accordingly"))),
+            .user(content: .text(message.document), name: String(localized: "Original Message")),
+        ]
+        Indicator.progress(title: "Rewriting Message", controller: controller) { completionHandler in
+            let original = message.document
+            let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody, failsOnCollectedErrors: true)
+            var rewritten = ""
+            do {
+                for try await resp in stream {
+                    if case let .text(value) = resp {
+                        rewritten += value
+                        message.update(\.document, to: rewritten)
+                    }
+                    session.notifyMessagesDidChange(scrolling: false)
+                }
+                guard rewritten.nilIfEmpty != nil else { throw NSError.localized(String(localized: "No response from model."), domain: "Inference Service") }
+            } catch {
+                message.update(\.document, to: original)
+                session.notifyMessagesDidChange(scrolling: false)
+                session.save()
+                throw error
+            }
+            session.save()
+            await completionHandler { session.notifyMessagesDidChange(scrolling: false) }
+        }
     }
 }

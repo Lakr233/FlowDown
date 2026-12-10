@@ -1,43 +1,25 @@
-//
-//  SearchContentController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 7/9/25.
-//
-
 import GameController
 import SnapKit
 import Storage
 import UIKit
 
-class SearchContentController: UIViewController {
-    static let searchRowHeight: CGFloat = 52
-    static let dividerHeight: CGFloat = 0.5
-    static let tableVerticalPadding: CGFloat = 6
-    static let estimatedRowHeight: CGFloat = 54
-    static let compactStatusHeight: CGFloat = 96
+class SearchContentController: UIViewController, UITextFieldDelegate, UITableViewDelegate, UITableViewDataSource, KeyboardNavigationDelegate {
     static let maxFloatingPanelHeight: CGFloat = 472
-
-    private var callback: ConversationSearchController.SearchCallback
-    private var hasDeliveredCallback = false
 
     let isFloatingPanel: Bool
     var onPreferredHeightChange: ((CGFloat) -> Void)?
-
-    private let recentConversationsProvider: () -> [ConversationSearchResult]
-    private let searchConversationsProvider: (String) -> [ConversationSearchResult]
-
-    let searchHeaderView = UIView()
-    let searchIconView = UIImageView()
     let searchField = SpotlightSearchField()
     let clearButton = UIButton(type: .system)
-    let dividerView = UIView()
-
     let tableView = UITableView(frame: .zero, style: .plain)
     let statusView = UIView()
     let statusTitleLabel = UILabel()
     let statusSubtitleLabel = UILabel()
 
+    private let callback: ConversationSearchController.SearchCallback
+    private let recentConversationsProvider: () -> [ConversationSearchResult]
+    private let searchConversationsProvider: (String) -> [ConversationSearchResult]
+    private let searchQueue = DispatchQueue(label: "SearchContentController.searchQueue", qos: .userInitiated)
+    private var hasDeliveredCallback = false
     private var currentSearchToken = UUID()
     private var keyboardObserverTokens: [NSObjectProtocol] = []
 
@@ -52,18 +34,12 @@ class SearchContentController: UIViewController {
     }
 
     var focusedIndexPath: IndexPath? {
-        didSet {
-            Logger.ui.debugFile("highlightedIndex updated: \(String(describing: focusedIndexPath))")
-        }
+        didSet { Logger.ui.debugFile("highlightedIndex updated: \(String(describing: focusedIndexPath))") }
     }
 
-    var currentQueryText: String {
-        searchField.text ?? ""
-    }
-
-    var trimmedQueryText: String {
-        currentQueryText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    var currentQueryText: String { searchField.text ?? "" }
+    var trimmedQueryText: String { currentQueryText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var preferredPanelHeight: CGFloat { searchResults.isEmpty ? 148.5 : min(Self.maxFloatingPanelHeight, 64.5 + CGFloat(searchResults.count) * 54) }
 
     var showsShortcutBadges: Bool {
         #if targetEnvironment(macCatalyst)
@@ -73,25 +49,11 @@ class SearchContentController: UIViewController {
         #endif
     }
 
-    var preferredPanelHeight: CGFloat {
-        let headerHeight = Self.searchRowHeight + Self.dividerHeight
-        if searchResults.isEmpty {
-            return headerHeight + Self.compactStatusHeight
-        }
-        let rowsHeight = Self.tableVerticalPadding * 2
-            + CGFloat(searchResults.count) * Self.estimatedRowHeight
-        return min(Self.maxFloatingPanelHeight, headerHeight + rowsHeight)
-    }
-
     init(
         callback: @escaping ConversationSearchController.SearchCallback,
         isFloatingPanel: Bool = false,
-        recentConversationsProvider: @escaping () -> [ConversationSearchResult] = {
-            ConversationManager.shared.recentConversations()
-        },
-        searchConversationsProvider: @escaping (String) -> [ConversationSearchResult] = { query in
-            ConversationManager.shared.searchConversations(query: query)
-        },
+        recentConversationsProvider: @escaping () -> [ConversationSearchResult] = { ConversationManager.shared.recentConversations() },
+        searchConversationsProvider: @escaping (String) -> [ConversationSearchResult] = { ConversationManager.shared.searchConversations(query: $0) },
     ) {
         self.callback = callback
         self.isFloatingPanel = isFloatingPanel
@@ -101,28 +63,21 @@ class SearchContentController: UIViewController {
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    deinit {
-        for token in keyboardObserverTokens {
-            NotificationCenter.default.removeObserver(token)
-        }
-    }
+    deinit { keyboardObserverTokens.forEach(NotificationCenter.default.removeObserver) }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-
         view.backgroundColor = isFloatingPanel ? .clear : .background
-
-        setupSearchHeader()
-        setupTableView()
-        setupStatusView()
-        observeHardwareKeyboardChanges()
-
-        updateClearButtonVisibility()
-        loadRecentConversations()
+        setupViews()
+        keyboardObserverTokens = [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.tableView.reloadData() }
+            }
+        }
+        clearButton.isHidden = currentQueryText.isEmpty
+        searchResults = recentConversationsProvider()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -132,174 +87,104 @@ class SearchContentController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if !searchField.isFirstResponder {
-            searchField.becomeFirstResponder()
-        }
+        if !searchField.isFirstResponder { searchField.becomeFirstResponder() }
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        var commands = super.keyCommands ?? []
-
-        let escape = UIKeyCommand(
-            input: UIKeyCommand.inputEscape,
-            modifierFlags: [],
-            action: #selector(handleEscapeKeyCommand),
-        )
-        escape.wantsPriorityOverSystemBehavior = true
-        commands.append(escape)
-
-        for number in 1 ... 9 {
-            let shortcut = UIKeyCommand(
-                input: String(number),
-                modifierFlags: [.command],
-                action: #selector(handleShortcutKeyCommand(_:)),
-            )
-            shortcut.wantsPriorityOverSystemBehavior = true
-            commands.append(shortcut)
-        }
-
-        return commands
-    }
-
-    @objc private func handleEscapeKeyCommand() {
-        didPressEscape()
+        (super.keyCommands ?? []) + UIKeyCommand.searchShortcuts(escape: #selector(didPressEscape), number: #selector(handleShortcutKeyCommand(_:)))
     }
 
     @objc private func handleShortcutKeyCommand(_ command: UIKeyCommand) {
-        guard let input = command.input, let number = Int(input), (1 ... 9).contains(number) else {
-            return
-        }
-        didPressCommandNumber(number)
+        if let number = command.shortcutDigit { didPressCommandNumber(number) }
     }
 
-    private func setupSearchHeader() {
-        searchHeaderView.backgroundColor = .clear
-        view.addSubview(searchHeaderView)
-
-        let topOffset: CGFloat = isFloatingPanel ? 0 : 8
-        searchHeaderView.snp.makeConstraints { make in
-            make.top.equalTo(view.safeAreaLayoutGuide.snp.top).offset(topOffset)
-            make.left.right.equalToSuperview()
-            make.height.equalTo(Self.searchRowHeight)
+    private func setupViews() {
+        let icon = UIImageView(image: UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))).with {
+            $0.tintColor = .secondaryLabel
+            $0.contentMode = .scaleAspectFit
         }
-
-        let iconConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        searchIconView.image = UIImage(systemName: "magnifyingglass", withConfiguration: iconConfig)
-        searchIconView.tintColor = .secondaryLabel
-        searchIconView.contentMode = .scaleAspectFit
-        searchHeaderView.addSubview(searchIconView)
-        searchIconView.snp.makeConstraints { make in
-            make.left.equalToSuperview().offset(16)
-            make.centerY.equalToSuperview()
-            make.width.height.equalTo(20)
+        clearButton.with {
+            $0.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)), for: .normal)
+            $0.tintColor = .tertiaryLabel
+            $0.addTarget(self, action: #selector(clearButtonTapped), for: .touchUpInside)
         }
-
-        let clearConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)
-        clearButton.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: clearConfig), for: .normal)
-        clearButton.tintColor = .tertiaryLabel
-        clearButton.addTarget(self, action: #selector(clearButtonTapped), for: .touchUpInside)
-        clearButton.isHidden = true
-        searchHeaderView.addSubview(clearButton)
-        clearButton.snp.makeConstraints { make in
-            make.right.equalToSuperview().offset(-10)
-            make.centerY.equalToSuperview()
-            make.width.height.equalTo(32)
+        searchField.with {
+            $0.font = .systemFont(ofSize: 16)
+            $0.attributedPlaceholder = NSAttributedString(string: String(localized: "Search conversations..."), attributes: [.foregroundColor: UIColor.tertiaryLabel])
+            $0.returnKeyType = .go
+            $0.autocorrectionType = .no
+            $0.autocapitalizationType = .none
+            $0.spellCheckingType = .no
+            $0.delegate = self
+            $0.keyboardNavigationDelegate = self
+            $0.addTarget(self, action: #selector(searchFieldTextDidChange), for: .editingChanged)
         }
-
-        searchField.borderStyle = .none
-        searchField.backgroundColor = .clear
-        searchField.font = .systemFont(ofSize: 16, weight: .regular)
-        searchField.textColor = .label
-        searchField.attributedPlaceholder = NSAttributedString(
-            string: String(localized: "Search conversations..."),
-            attributes: [.foregroundColor: UIColor.tertiaryLabel],
-        )
-        searchField.returnKeyType = .go
-        searchField.autocorrectionType = .no
-        searchField.autocapitalizationType = .none
-        searchField.spellCheckingType = .no
-        searchField.clearButtonMode = .never
-        searchField.delegate = self
-        searchField.keyboardNavigationDelegate = self
-        searchField.addTarget(self, action: #selector(searchFieldTextDidChange), for: .editingChanged)
-        searchHeaderView.addSubview(searchField)
-        searchField.snp.makeConstraints { make in
-            make.left.equalTo(searchIconView.snp.right).offset(10)
-            make.right.equalTo(clearButton.snp.left).offset(-6)
-            make.top.bottom.equalToSuperview()
+        let header = UIStackView(arrangedSubviews: [icon, searchField, clearButton]).with {
+            $0.alignment = .center
+            $0.spacing = 10
+            $0.setCustomSpacing(6, after: searchField)
+            $0.isLayoutMarginsRelativeArrangement = true
+            $0.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 10)
         }
-
-        dividerView.backgroundColor = .separator
-        view.addSubview(dividerView)
-        dividerView.snp.makeConstraints { make in
-            make.top.equalTo(searchHeaderView.snp.bottom)
-            make.left.right.equalToSuperview()
-            make.height.equalTo(Self.dividerHeight)
+        let divider = UIView().with { $0.backgroundColor = .separator }
+        tableView.with {
+            $0.keyboardDismissMode = isFloatingPanel ? .none : .interactive
+            $0.delegate = self
+            $0.dataSource = self
+            $0.register(SearchResultCell.self, forCellReuseIdentifier: SearchResultCell.reuseIdentifier)
+            $0.backgroundColor = .clear
+            $0.separatorStyle = .none
+            $0.rowHeight = UITableView.automaticDimension
+            $0.estimatedRowHeight = 54
+            $0.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: 6))
+            $0.tableFooterView = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: 6))
+            $0.contentInsetAdjustmentBehavior = .never
         }
-    }
+        statusView.isUserInteractionEnabled = false
+        statusTitleLabel.with {
+            $0.font = .systemFont(ofSize: 14, weight: .medium)
+            $0.textColor = .secondaryLabel
+            $0.textAlignment = .center
+        }
+        statusSubtitleLabel.with {
+            $0.font = .systemFont(ofSize: 12.5)
+            $0.textColor = .tertiaryLabel
+            $0.textAlignment = .center
+            $0.numberOfLines = 2
+        }
+        let statusStack = UIStackView(arrangedSubviews: [statusTitleLabel, statusSubtitleLabel]).with {
+            $0.axis = .vertical
+            $0.spacing = 4
+            $0.alignment = .center
+        }
+        statusView.addSubview(statusStack)
+        [header, divider, tableView, statusView].forEach(view.addSubview)
 
-    private func setupTableView() {
-        tableView.keyboardDismissMode = isFloatingPanel ? .none : .interactive
-        tableView.delegate = self
-        tableView.dataSource = self
-        tableView.register(SearchResultCell.self, forCellReuseIdentifier: SearchResultCell.reuseIdentifier)
-        tableView.backgroundColor = .clear
-        tableView.separatorStyle = .none
-        tableView.showsHorizontalScrollIndicator = false
-        tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = Self.estimatedRowHeight
-        tableView.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: Self.tableVerticalPadding))
-        tableView.tableFooterView = UIView(frame: CGRect(x: 0, y: 0, width: 0, height: Self.tableVerticalPadding))
-        tableView.contentInsetAdjustmentBehavior = .never
-
-        view.addSubview(tableView)
+        icon.snp.makeConstraints { $0.size.equalTo(20) }
+        clearButton.snp.makeConstraints { $0.size.equalTo(32) }
+        searchField.snp.makeConstraints { $0.height.equalTo(header) }
+        header.snp.makeConstraints { make in
+            make.top.equalTo(view.safeAreaLayoutGuide).offset(isFloatingPanel ? 0 : 8)
+            make.horizontalEdges.equalToSuperview()
+            make.height.equalTo(52)
+        }
+        divider.snp.makeConstraints { make in
+            make.top.equalTo(header.snp.bottom)
+            make.horizontalEdges.equalToSuperview()
+            make.height.equalTo(0.5)
+        }
         tableView.snp.makeConstraints { make in
-            make.top.equalTo(dividerView.snp.bottom)
-            make.left.right.equalToSuperview()
-            if isFloatingPanel {
-                make.bottom.equalToSuperview()
-            } else {
-                make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
-            }
+            make.top.equalTo(divider.snp.bottom)
+            make.horizontalEdges.equalToSuperview()
+            if isFloatingPanel { make.bottom.equalToSuperview() } else { make.bottom.equalTo(view.keyboardLayoutGuide.snp.top) }
         }
-    }
-
-    private func observeHardwareKeyboardChanges() {
-        let reloadVisible: @Sendable (Notification) -> Void = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.tableView.reloadData()
-            }
+        statusView.snp.makeConstraints { $0.edges.equalTo(tableView) }
+        statusStack.snp.makeConstraints { make in
+            make.center.equalToSuperview()
+            make.left.greaterThanOrEqualToSuperview().offset(24)
+            make.right.lessThanOrEqualToSuperview().offset(-24)
+            make.width.lessThanOrEqualTo(320)
         }
-        keyboardObserverTokens.append(
-            NotificationCenter.default.addObserver(
-                forName: .GCKeyboardDidConnect,
-                object: nil,
-                queue: .main,
-                using: reloadVisible,
-            ),
-        )
-        keyboardObserverTokens.append(
-            NotificationCenter.default.addObserver(
-                forName: .GCKeyboardDidDisconnect,
-                object: nil,
-                queue: .main,
-                using: reloadVisible,
-            ),
-        )
-    }
-
-    private let searchQueue = DispatchQueue(
-        label: "SearchContentController.searchQueue",
-        qos: .userInitiated,
-    )
-
-    func loadRecentConversations() {
-        NSObject.cancelPreviousPerformRequests(
-            withTarget: self,
-            selector: #selector(performSearch(query:)),
-            object: nil,
-        )
-        searchResults = recentConversationsProvider()
     }
 
     @objc func performSearch(query: String) {
@@ -309,78 +194,244 @@ class SearchContentController: UIViewController {
         searchQueue.async { [weak self] in
             let results = provider(query)
             Task { @MainActor [weak self] in
-                guard let self, self.currentSearchToken == token else { return }
-                self.searchResults = results
+                guard let self, currentSearchToken == token else { return }
+                searchResults = results
             }
         }
     }
 
-    /// Synchronously applies a query string (used for immediate search updates
-    /// and deterministic verification/testing).
     func applyQueryImmediately(_ query: String) {
         searchField.text = query
-        updateClearButtonVisibility()
-        NSObject.cancelPreviousPerformRequests(
-            withTarget: self,
-            selector: #selector(performSearch(query:)),
-            object: nil,
-        )
+        clearButton.isHidden = currentQueryText.isEmpty
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(performSearch(query:)), object: nil)
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            searchResults = recentConversationsProvider()
-        } else {
-            searchResults = searchConversationsProvider(trimmed)
-        }
+        searchResults = trimmed.isEmpty ? recentConversationsProvider() : searchConversationsProvider(trimmed)
     }
 
-    func handleEnterKey() {
+    @objc func searchFieldTextDidChange() {
+        clearButton.isHidden = currentQueryText.isEmpty
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(performSearch(query:)), object: nil)
+        let trimmed = trimmedQueryText
+        if trimmed.isEmpty { searchResults = recentConversationsProvider() } else { perform(#selector(performSearch(query:)), with: trimmed, afterDelay: 0.06) }
+    }
+
+    @objc func clearButtonTapped() {
+        applyQueryImmediately("")
+        searchField.becomeFirstResponder()
+    }
+
+    func textFieldShouldReturn(_: UITextField) -> Bool {
+        if !searchResults.isEmpty { selectRow(focusedIndexPath?.row ?? 0) }
+        return false
+    }
+
+    private func updateStatusView() {
+        let empty = searchResults.isEmpty
+        tableView.isHidden = empty
+        statusView.isHidden = !empty
+        guard empty else { return }
+        let hasQuery = !trimmedQueryText.isEmpty
+        statusTitleLabel.text = hasQuery ? String(localized: "No Results") : String(localized: "No conversations found.")
+        statusSubtitleLabel.text = hasQuery ? String(localized: "Check the spelling or try a new search.") : nil
+        statusSubtitleLabel.isHidden = !hasQuery
+    }
+
+    func didPressUpArrow() { moveHighlight(by: -1) }
+    func didPressDownArrow() { moveHighlight(by: 1) }
+    @objc func didPressEscape() { dismissPanel(selecting: nil) }
+    func didPressCommandNumber(_ number: Int) { selectRow(number - 1) }
+
+    private func moveHighlight(by delta: Int) {
         guard !searchResults.isEmpty else { return }
-        let targetIndexPath = focusedIndexPath ?? IndexPath(row: 0, section: 0)
-        selectResultAndDismiss(at: targetIndexPath)
+        let row = focusedIndexPath.map { min(max($0.row + delta, 0), searchResults.count - 1) } ?? (delta < 0 ? searchResults.count - 1 : 0)
+        updateHighlightedIndex(IndexPath(row: row, section: 0), scrollToVisible: true)
     }
 
-    func updateHighlightedIndex(_ newIndex: IndexPath, scrollToVisible: Bool = true) {
-        guard newIndex.row >= 0, newIndex.row < searchResults.count else { return }
-        let previousIndex = focusedIndexPath
+    private func updateHighlightedIndex(_ newIndex: IndexPath, scrollToVisible: Bool) {
+        guard searchResults.indices.contains(newIndex.row) else { return }
+        let changed = focusedIndexPath != newIndex
         focusedIndexPath = newIndex
-
-        if previousIndex != newIndex {
-            let cells = tableView.visibleCells.compactMap { $0 as? SearchResultCell }
-            for visibleCell in cells {
-                let shouldHighlight = tableView.indexPath(for: visibleCell) == newIndex
-                visibleCell.updateHighlightState(shouldHighlight)
+        if changed {
+            tableView.visibleCells.compactMap { $0 as? SearchResultCell }.forEach {
+                $0.updateHighlightState(tableView.indexPath(for: $0) == newIndex)
             }
         }
-
-        if scrollToVisible {
-            tableView.scrollToRow(at: newIndex, at: .none, animated: false)
-        }
+        if scrollToVisible { tableView.scrollToRow(at: newIndex, at: .none, animated: false) }
     }
 
-    func selectResultAndDismiss(at indexPath: IndexPath) {
-        guard indexPath.row >= 0, indexPath.row < searchResults.count else { return }
-
-        let result = searchResults[indexPath.row]
-        let conversationId = result.conversation.id
-        Logger.ui.debugFile("selectResultAndDismiss called for conversation: \(conversationId)")
-        dismissPanel(selecting: conversationId)
+    private func selectRow(_ row: Int) {
+        guard searchResults.indices.contains(row) else { return }
+        let id = searchResults[row].conversation.id
+        Logger.ui.debugFile("selectResultAndDismiss called for conversation: \(id)")
+        dismissPanel(selecting: id)
     }
 
     func dismissPanel(selecting conversationId: Conversation.ID?) {
+        notifyCallbackIfNeeded(conversationId)
         let presenter = parent ?? self
-        deliverResult(conversationId)
-        if presenter.presentingViewController != nil {
-            presenter.dismiss(animated: !isFloatingPanel)
-        }
+        if presenter.presentingViewController != nil { presenter.dismiss(animated: !isFloatingPanel) }
     }
 
-    func notifyDismissedWithoutSelectionIfNeeded() {
-        deliverResult(nil)
-    }
+    func notifyDismissedWithoutSelectionIfNeeded() { notifyCallbackIfNeeded(nil) }
 
-    private func deliverResult(_ conversationId: Conversation.ID?) {
+    private func notifyCallbackIfNeeded(_ conversationId: Conversation.ID?) {
         guard !hasDeliveredCallback else { return }
         hasDeliveredCallback = true
         callback(conversationId)
+    }
+
+    func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int { searchResults.count }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: false)
+        focusedIndexPath = indexPath
+        selectRow(indexPath.row)
+    }
+
+    func tableView(_: UITableView, didUpdateFocusIn context: UITableViewFocusUpdateContext, with _: UIFocusAnimationCoordinator) {
+        if let next = context.nextFocusedIndexPath { updateHighlightedIndex(next, scrollToVisible: false) }
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard let cell = tableView.dequeueReusableCell(withIdentifier: SearchResultCell.reuseIdentifier, for: indexPath) as? SearchResultCell else {
+            assertionFailure()
+            return UITableViewCell()
+        }
+        cell.configure(
+            with: searchResults[indexPath.row], searchTerm: trimmedQueryText, isHighlighted: focusedIndexPath == indexPath,
+            shortcutNumber: (showsShortcutBadges && indexPath.row < 9) ? (indexPath.row + 1) : nil, showsRelativeDate: !showsShortcutBadges,
+        )
+        cell.onHover = { [weak self, weak cell] in
+            guard let self, let cell, let path = tableView.indexPath(for: cell) else { return }
+            updateHighlightedIndex(path, scrollToVisible: false)
+        }
+        return cell
+    }
+
+    class SearchResultCell: UITableViewCell {
+        static let reuseIdentifier = "SearchResultCell"
+
+        let pillView = UIView()
+        let iconView = UIImageView()
+        let titleLabel = UILabel()
+        let subtitleLabel = UILabel()
+        let trailingLabel = UILabel()
+        var onHover: (() -> Void)?
+        private var lastHoverLocation: CGPoint?
+        private static let highlightFillColor = UIColor { UIColor.label.withAlphaComponent($0.userInterfaceStyle == .dark ? 0.11 : 0.075) }
+
+        override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+            super.init(style: style, reuseIdentifier: reuseIdentifier)
+            backgroundColor = .clear
+            selectionStyle = .none
+            pillView.with {
+                $0.layer.cornerRadius = 10
+                $0.layer.cornerCurve = .continuous
+                $0.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:))))
+            }
+            iconView.with {
+                $0.contentMode = .scaleAspectFit
+                $0.layer.cornerRadius = 6
+                $0.layer.cornerCurve = .continuous
+                $0.clipsToBounds = true
+            }
+            let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel]).with {
+                $0.axis = .vertical
+                $0.spacing = 2
+            }
+            for view in [titleLabel, subtitleLabel, textStack] as [UIView] {
+                view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            }
+            trailingLabel.with {
+                $0.textColor = .tertiaryLabel
+                $0.textAlignment = .right
+                $0.setContentHuggingPriority(.required, for: .horizontal)
+                $0.setContentCompressionResistancePriority(.required, for: .horizontal)
+            }
+            let rowStack = UIStackView(arrangedSubviews: [iconView, textStack, trailingLabel]).with {
+                $0.spacing = 11
+                $0.alignment = .center
+            }
+            contentView.addSubview(pillView)
+            pillView.addSubview(rowStack)
+            pillView.snp.makeConstraints { make in
+                make.edges.equalToSuperview().inset(UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8))
+                make.height.greaterThanOrEqualTo(50)
+            }
+            iconView.snp.makeConstraints { $0.width.height.equalTo(28) }
+            rowStack.snp.makeConstraints { $0.edges.equalToSuperview().inset(UIEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)) }
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func prepareForReuse() {
+            super.prepareForReuse()
+            pillView.backgroundColor = .clear
+            onHover = nil
+            lastHoverLocation = nil
+        }
+
+        func configure(with result: ConversationSearchResult, searchTerm: String, isHighlighted: Bool = false, shortcutNumber: Int? = nil, showsRelativeDate: Bool = false) {
+            iconView.image = result.conversation.interfaceImage
+            applyText(result.conversation.title, to: titleLabel, font: .systemFont(ofSize: 14.5, weight: .semibold), color: .label, highlight: result.matchType == .title ? searchTerm : nil)
+
+            let preview = result.messagePreview.flatMap { ConversationManager.collapsedSingleLinePreview(from: $0) }
+            subtitleLabel.isHidden = preview == nil
+            if let preview {
+                applyText(preview, to: subtitleLabel, font: .systemFont(ofSize: 12.5), color: .secondaryLabel, highlight: result.matchType == .message ? searchTerm : nil, highlightFont: .systemFont(ofSize: 12.5, weight: .medium))
+            } else { subtitleLabel.text = nil }
+            if let n = shortcutNumber, (1 ... 9).contains(n) {
+                trailingLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+                trailingLabel.text = "⌘\(n)"
+            } else {
+                trailingLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+                trailingLabel.text = showsRelativeDate ? Self.formatDate(result.conversation.creation) : nil
+            }
+            trailingLabel.isHidden = trailingLabel.text == nil
+            updateHighlightState(isHighlighted, animated: false)
+        }
+
+        func updateHighlightState(_ isHighlighted: Bool, animated: Bool = true) {
+            let target = isHighlighted ? Self.highlightFillColor : .clear
+            guard pillView.backgroundColor != target else { return }
+            guard animated else {
+                pillView.backgroundColor = target
+                return
+            }
+            UIView.animate(withDuration: 0.08, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) { self.pillView.backgroundColor = target }
+        }
+
+        private func applyText(_ text: String, to label: UILabel, font: UIFont, color: UIColor, highlight: String?, highlightFont: UIFont? = nil) {
+            if let highlight, !highlight.isEmpty {
+                var attrs: [NSAttributedString.Key: Any] = [.backgroundColor: UIColor.accent.withAlphaComponent(0.20), .foregroundColor: UIColor.label]
+                if let highlightFont { attrs[.font] = highlightFont }
+                label.attributedText = NSAttributedString.highlightedString(text: text, searchTerm: highlight, baseAttributes: [.font: font, .foregroundColor: color], highlightAttributes: attrs)
+            } else {
+                label.font = font
+                label.textColor = color
+                label.text = text
+            }
+        }
+
+        @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+            let loc = gesture.location(in: pillView)
+            guard gesture.state == .began || (gesture.state == .changed && lastHoverLocation != loc) else {
+                if gesture.state != .changed { lastHoverLocation = nil }
+                return
+            }
+            lastHoverLocation = loc
+            onHover?()
+        }
+
+        private static func formatDate(_ date: Date) -> String {
+            let cal = Calendar.current
+            if cal.isDateInYesterday(date) { return String(localized: "Yesterday") }
+            let days = cal.dateComponents([.day], from: date, to: Date()).day ?? -1
+            let template = cal.isDateInToday(date) ? "jm" : ((0 ..< 7).contains(days) ? "EEE" : "Md")
+            let formatter = DateFormatter().with { $0.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: .current) }
+            return formatter.string(from: date)
+        }
     }
 }

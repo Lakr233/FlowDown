@@ -1,46 +1,30 @@
-//
-//  ErrorMessageView.swift
-//  FlowDown
-//
-
 import UIKit
 
-/// A failed turn in the transcript: the error's description on one red,
-/// bold line with a chevron after it, laid out as a summary's title is
-/// (`ActivitySummaryView`). Tapping it opens the details in a popover
-/// (`ErrorDetailController`); the description is cut at the end to fit.
 final class ErrorMessageView: MessageListRowView {
-    /// Called with the view the details point at and the part of it to point
-    /// at (`detailsAnchor`).
+    static let chevronSpacing: CGFloat = 4
+    static let minimumAnchorWidth: CGFloat = 120
     var onOpenDetails: ((UIView, CGRect) -> Void)?
 
-    private let button = UIControl()
-    private let label = UILabel()
-    private let chevronView = UIImageView()
-    /// Between the description and the chevron.
-    static let chevronSpacing: CGFloat = 4
-    /// The narrowest the details' anchor gets, so the popover's arrow sits
-    /// well clear of its rounded corners even for a short description.
-    static let minimumAnchorWidth: CGFloat = 120
+    private let button = UIControl().with {
+        $0.isAccessibilityElement = true
+        $0.accessibilityTraits = .button
+        $0.accessibilityHint = String(localized: "View Details")
+    }
+    private let label = UILabel.chatLabel(color: .systemRed).with {
+        $0.lineBreakMode = .byTruncatingTail
+        $0.isAccessibilityElement = false
+        $0.isUserInteractionEnabled = false
+    }
+    private let chevronView = UIImageView().with {
+        $0.tintColor = .systemRed
+        $0.tintAdjustmentMode = .normal
+        $0.contentMode = .center
+        $0.isAccessibilityElement = false
+        $0.isUserInteractionEnabled = false
+    }
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        label.numberOfLines = 1
-        label.lineBreakMode = .byTruncatingTail
-        label.textColor = .systemRed
-        label.isAccessibilityElement = false
-        chevronView.tintColor = .systemRed
-        // stays red while the details popover dims the window's tint
-        chevronView.tintAdjustmentMode = .normal
-        chevronView.contentMode = .center
-        chevronView.isAccessibilityElement = false
-        button.addSubview(label)
-        button.addSubview(chevronView)
-        label.isUserInteractionEnabled = false
-        chevronView.isUserInteractionEnabled = false
-        button.isAccessibilityElement = true
-        button.accessibilityTraits = .button
-        button.accessibilityHint = String(localized: "View Details")
+    override func setup() {
+        [label, chevronView].forEach(button.addSubview)
         button.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             layoutIfNeeded()
@@ -50,59 +34,30 @@ final class ErrorMessageView: MessageListRowView {
         themeDidUpdate()
     }
 
-    @available(*, unavailable)
-    @MainActor required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
     func show(_ description: String) {
-        // one line: the details hold the rest
         let line = Self.line(of: description)
         label.text = line
         button.accessibilityLabel = line
         setNeedsLayout()
     }
 
-    /// The description on one line, its runs of white space folded into
-    /// single spaces.
-    static func line(of description: String) -> String {
-        description
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-    }
-
+    static func line(of description: String) -> String { description.singleLine }
     static func font(from body: UIFont) -> UIFont {
-        guard let descriptor = body.fontDescriptor.withSymbolicTraits(.traitBold) else { return body }
-        return UIFont(descriptor: descriptor, size: body.pointSize)
+        body.fontDescriptor.withSymbolicTraits(.traitBold).map { UIFont(descriptor: $0, size: body.pointSize) } ?? body
     }
-
-    static func height(font body: UIFont) -> CGFloat {
-        ActivitySummaryView.headerHeight(font: font(from: body))
-    }
+    static func height(font body: UIFont) -> CGFloat { ActivitySummaryView.headerHeight(font: font(from: body)) }
 
     override func themeDidUpdate() {
-        super.themeDidUpdate()
         let font = Self.font(from: theme.fonts.body)
         guard label.font != font else { return }
         label.font = font
-        let configuration = UIImage.SymbolConfiguration(
-            pointSize: font.pointSize,
-            weight: .heavy,
-            scale: .small,
-        )
-        chevronView.image = UIImage(systemName: "chevron.forward", withConfiguration: configuration)
+        chevronView.image = UIImage(systemName: "chevron.forward", withConfiguration: UIImage.SymbolConfiguration(pointSize: font.pointSize, weight: .heavy, scale: .small))
     }
 
-    /// The description and the chevron, in this view's coordinates, made
-    /// `minimumAnchorWidth` wide from where the text starts when narrower.
     var detailsAnchor: CGRect {
-        let line = label.frame.union(chevronView.frame)
-        var anchor = button.convert(line, to: self)
+        var anchor = button.convert(label.frame.union(chevronView.frame), to: self)
         if anchor.width < Self.minimumAnchorWidth {
-            if effectiveUserInterfaceLayoutDirection == .rightToLeft {
-                anchor.origin.x = anchor.maxX - Self.minimumAnchorWidth
-            }
+            if laysOutRightToLeft { anchor.origin.x = anchor.maxX - Self.minimumAnchorWidth }
             anchor.size.width = Self.minimumAnchorWidth
         }
         return anchor
@@ -117,23 +72,104 @@ final class ErrorMessageView: MessageListRowView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let bounds = contentView.bounds
         let height = Self.height(font: theme.fonts.body)
         let chevronSize = chevronView.image?.size ?? .zero
-        let textRoom = max(0, bounds.width - chevronSize.width - Self.chevronSpacing)
-        let textWidth = min(ceil(label.intrinsicContentSize.width), textRoom)
+        let textWidth = min(ceil(label.intrinsicContentSize.width), max(0, contentView.bounds.width - chevronSize.width - Self.chevronSpacing))
         let width = textWidth + Self.chevronSpacing + chevronSize.width
-        let rightToLeft = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        // the tap target is the line, not the empty width after it
-        button.frame = CGRect(
-            x: rightToLeft ? bounds.width - width : 0,
-            y: 0,
-            width: width,
-            height: height,
-        )
-        let textX = rightToLeft ? width - textWidth : 0
-        label.frame = CGRect(x: textX, y: 0, width: textWidth, height: height)
-        let chevronX = rightToLeft ? 0 : textWidth + Self.chevronSpacing
-        chevronView.frame = CGRect(x: chevronX, y: 0, width: chevronSize.width, height: height)
+        button.frame = contentView.directionalFrame(CGRect(x: 0, y: 0, width: width, height: height))
+        label.frame = button.directionalFrame(CGRect(x: 0, y: 0, width: textWidth, height: height))
+        chevronView.frame = button.directionalFrame(CGRect(x: textWidth + Self.chevronSpacing, y: 0, width: chevronSize.width, height: height))
     }
+}
+
+final class ErrorDetailController: UIViewController, UIPopoverPresentationControllerDelegate {
+    static let width: CGFloat = 300
+    static let maximumTextHeight: CGFloat = 220
+    static let padding: CGFloat = 16
+    static let headerHeight: CGFloat = 30
+    static let spacing: CGFloat = 8
+    static var textFont: UIFont { .preferredFont(forTextStyle: .footnote) }
+
+    let details: String
+    private let titleLabel = UILabel.chatLabel(text: String(localized: "Error"), font: .preferredFont(forTextStyle: .headline), color: .systemRed, dynamicType: true)
+    private let copyButton = UIButton(configuration: .plain())
+    private let textView = UITextView().with {
+        $0.textColor = .label
+        $0.backgroundColor = .clear
+        $0.isEditable = false
+        $0.isSelectable = true
+        $0.textContainerInset = .zero
+        $0.textContainer.lineFragmentPadding = 0
+        $0.alwaysBounceVertical = false
+    }
+    private var revertCopyButton: DispatchWorkItem?
+
+    init(details: String, sourceView: UIView, sourceRect: CGRect? = nil) {
+        self.details = details
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .popover
+        if let popover = popoverPresentationController {
+            popover.delegate = self
+            popover.sourceView = sourceView
+            popover.sourceRect = sourceRect ?? sourceView.bounds
+            popover.permittedArrowDirections = [.up, .down]
+        }
+        preferredContentSize = Self.contentSize(for: details, width: Self.width)
+    }
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    static func contentSize(for details: String, width: CGFloat) -> CGSize {
+        let bounding = NSAttributedString(string: details, attributes: [.font: textFont]).boundingRect(
+            with: CGSize(width: width - padding * 2, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil,
+        )
+        return CGSize(width: width, height: padding * 2 + headerHeight + spacing + min(ceil(bounding.height), maximumTextHeight))
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        showCopyButton(copied: false)
+        copyButton.addAction(UIAction { [weak self] _ in self?.copyDetails() }, for: .touchUpInside)
+        textView.text = details
+        textView.font = Self.textFont
+        [titleLabel, copyButton, textView].forEach(view.addSubview)
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        let bounds = view.bounds.inset(by: view.safeAreaInsets)
+        let p = Self.padding
+        let width = bounds.width - p * 2
+        let buttonWidth = min(copyButton.sizeThatFits(CGSize(width: width, height: Self.headerHeight)).width, width / 2)
+        copyButton.frame = CGRect(x: bounds.maxX - p - buttonWidth + 8, y: bounds.minY + p, width: buttonWidth, height: Self.headerHeight)
+        titleLabel.frame = CGRect(x: bounds.minX + p, y: bounds.minY + p, width: max(0, copyButton.frame.minX - bounds.minX - p - Self.spacing), height: Self.headerHeight)
+        let textTop = titleLabel.frame.maxY + Self.spacing
+        textView.frame = CGRect(x: bounds.minX + p, y: textTop, width: width, height: max(0, bounds.maxY - p - textTop))
+        textView.isScrollEnabled = textView.contentSize.height > textView.bounds.height + 1
+    }
+
+    private func showCopyButton(copied: Bool) {
+        var config = UIButton.Configuration.plain()
+        config.image = UIImage(systemName: copied ? "checkmark" : "doc.on.doc")
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(font: titleLabel.font, scale: .small)
+        config.buttonSize = .small
+        config.contentInsets = .init(top: 4, leading: 8, bottom: 4, trailing: 8)
+        copyButton.configuration = config
+        copyButton.accessibilityLabel = String(localized: "Copy")
+        view.setNeedsLayout()
+    }
+
+    private func copyDetails() {
+        UIPasteboard.general.string = details
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showCopyButton(copied: true)
+        UIAccessibility.post(notification: .announcement, argument: String(localized: "Copied"))
+        revertCopyButton?.cancel()
+        let revert = DispatchWorkItem { [weak self] in self?.showCopyButton(copied: false) }
+        revertCopyButton = revert
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: revert)
+    }
+
+    func adaptivePresentationStyle(for _: UIPresentationController) -> UIModalPresentationStyle { .none }
+    func adaptivePresentationStyle(for _: UIPresentationController, traitCollection _: UITraitCollection) -> UIModalPresentationStyle { .none }
 }

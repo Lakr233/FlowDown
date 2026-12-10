@@ -2,7 +2,7 @@
   "max_completion_tokens": 256,
   "messages": [
     {
-      "content": "Use the add_reminder tool exactly once to schedule a reminder titled \"Buy oat milk\" with notes \"2 liters from the corner store\" and a due date of 2026-05-12T09:00:00Z. Use the default Reminders list (pass an empty list_name) and priority 5. Then stop.",
+      "content": "Use the add_reminder tool exactly once to schedule a reminder titled \"Buy oat milk\" with notes \"2 liters from the corner store\", due_date \"2026-05-12 09:00\", and priority \"medium\". Omit list_name so it uses the default list. Then stop.",
       "role": "user"
     }
   ],
@@ -12,42 +12,48 @@
   "tools": [
     {
       "function": {
-        "description": "Creates a new reminder in the user's system Reminders. Provide a title and any optional fields. Convert all dates to ISO 8601 UTC (yyyy-MM-dd'T'HH:mm:ss'Z') yourself; do not ask the user.\nPriority follows EKReminder convention: 0 = no priority, 1 = high, 5 = medium, 9 = low.\nPass an empty string for optional text fields and an empty string for due_date when not set. Pass 0 for priority when not set. Pass an empty list_name to use the default Reminders list.",
+        "description": "Create a reminder. Dates accept local YYYY-MM-DD (all-day due date), local YYYY-MM-DD HH:mm, or ISO 8601.\nOmit optional fields you do not need.",
         "name": "add_reminder",
         "parameters": {
           "additionalProperties": false,
           "properties": {
+            "alert_date": {
+              "description": "Alarm date and time. Accepts YYYY-MM-DD HH:mm (local time), YYYY-MM-DD, or ISO 8601.",
+              "type": "string"
+            },
             "due_date": {
-              "description": "Due date in ISO 8601 UTC (yyyy-MM-dd'T'HH:mm:ss'Z'). Pass empty string for no due date.",
+              "description": "Due date or time. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
               "type": "string"
             },
             "list_name": {
-              "description": "Name of the Reminders list (calendar) to add to. Pass empty string for the default list.",
+              "description": "Reminders list to add to (case-insensitive). Defaults to the user's default list.",
               "type": "string"
             },
             "notes": {
-              "description": "Free-form notes for the reminder. Pass empty string for none.",
+              "description": "Optional notes.",
               "type": "string"
             },
             "priority": {
-              "description": "EKReminder priority (0 = none, 1 = high, 5 = medium, 9 = low).",
-              "type": "integer"
+              "description": "Priority level: \"none\", \"low\", \"medium\", or \"high\".",
+              "enum": [
+                "none",
+                "low",
+                "medium",
+                "high"
+              ],
+              "type": "string"
             },
             "title": {
-              "description": "Title of the reminder. Required and must be non-empty.",
+              "description": "Reminder title, non-empty.",
               "type": "string"
             }
           },
           "required": [
-            "title",
-            "notes",
-            "due_date",
-            "priority",
-            "list_name"
+            "title"
           ],
           "type": "object"
         },
-        "strict": true
+        "strict": false
       },
       "type": "function"
     }

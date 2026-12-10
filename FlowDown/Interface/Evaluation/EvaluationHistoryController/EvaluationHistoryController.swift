@@ -1,46 +1,26 @@
-//
-//  EvaluationHistoryController.swift
-//  FlowDown
-//
-//  Created by qaq on 18/12/2025.
-//
-
 import AlertController
 import ConfigurableKit
 import Logger
 import SnapKit
 import UIKit
-import UniformTypeIdentifiers
 
-class EvaluationHistoryController: UIViewController {
-    private enum Section: Hashable {
-        case main
-    }
-
+class EvaluationHistoryController: UIViewController, UITableViewDelegate, UIDocumentPickerDelegate {
     private var sessions: [EvaluationSession] = []
 
-    private var documentPickerImportHandler: (([URL]) -> Void)?
+    private lazy var tableView = UITableView(frame: .zero, style: .plain).with {
+        $0.backgroundColor = .clear
+        $0.separatorInset = .zero
+        $0.delegate = self
+        $0.register(HistoryCell.self, forCellReuseIdentifier: "EvaluationHistoryCell")
+    }
 
-    private lazy var tableView: UITableView = {
-        let tv = UITableView(frame: .zero, style: .plain)
-        tv.backgroundColor = .clear
-        tv.separatorStyle = .singleLine
-        tv.separatorInset = .zero
-        tv.delegate = self
-        tv.register(HistoryCell.self, forCellReuseIdentifier: HistoryCell.reuseIdentifier)
-        return tv
-    }()
-
-    private lazy var dataSource: UITableViewDiffableDataSource<Section, UUID> = .init(tableView: tableView) { [weak self] tableView, indexPath, itemIdentifier in
-        guard let self else { return UITableViewCell() }
-        guard let cell = tableView.dequeueReusableCell(withIdentifier: HistoryCell.reuseIdentifier, for: indexPath) as? HistoryCell else {
-            return UITableViewCell()
-        }
-        guard let session = session(for: itemIdentifier) else {
+    private lazy var dataSource = UITableViewDiffableDataSource<Int, UUID>(tableView: tableView) { [weak self] tv, indexPath, id in
+        guard let self, let cell = tv.dequeueReusableCell(withIdentifier: "EvaluationHistoryCell", for: indexPath) as? HistoryCell else { return UITableViewCell() }
+        if let session = sessions.first(where: { $0.id == id }) {
+            cell.load(session: session, modelTitle: EvaluationUI.modelTitle(for: session.modelIdentifier))
+        } else {
             cell.prepareForReuse()
-            return cell
         }
-        cell.load(session: session, modelTitle: modelTitle(for: session.modelIdentifier))
         return cell
     }
 
@@ -48,13 +28,13 @@ class EvaluationHistoryController: UIViewController {
         super.viewDidLoad()
         title = String(localized: "Evaluation History")
         view.backgroundColor = .systemBackground
-
         navigationItem.rightBarButtonItems = [
-            deleteAllBarButtonItem,
-            importBarButtonItem,
+            EvaluationUI.barButton(symbol: "trash", title: String(localized: "Delete All"), tintColor: .systemRed, target: self, action: #selector(deleteAllTapped)),
+            // A symbol lets the item join a vertical bar, the title labels it in the overflow menu.
+            EvaluationUI.barButton(symbol: "square.and.arrow.down", title: String(localized: "Import"), target: self, action: #selector(importTapped)),
         ]
-
-        setupView()
+        view.addSubview(tableView)
+        tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
         loadData(animated: false)
     }
 
@@ -63,307 +43,126 @@ class EvaluationHistoryController: UIViewController {
         loadData(animated: false)
     }
 
-    private lazy var deleteAllBarButtonItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(
-            image: UIImage(systemName: "trash"),
-            style: .plain,
-            target: self,
-            action: #selector(deleteAllTapped),
-        )
-        item.title = String(localized: "Delete All")
-        item.tintColor = .systemRed
-        return item
-    }()
-
-    private lazy var importBarButtonItem: UIBarButtonItem = {
-        // A symbol lets the item join a vertical bar, the title labels it in
-        // the overflow menu.
-        let item = UIBarButtonItem(
-            image: UIImage(systemName: "square.and.arrow.down"),
-            style: .plain,
-            target: self,
-            action: #selector(importTapped),
-        )
-        item.title = String(localized: "Import")
-        return item
-    }()
-
-    @objc private func importTapped() {
-        presentSessionImportPicker(from: self)
-    }
+    @objc private func importTapped() { EvaluationUI.presentDocumentPicker(utTypeIdentifier: "wiki.qaq.fder", delegate: self, from: self) }
 
     @objc private func deleteAllTapped() {
-        let alert = AlertViewController(
-            title: "Delete All Evaluation Sessions",
-            message: "Are you sure you want to delete all evaluation sessions?",
-        ) { [weak self] context in
-            context.addAction(title: "Cancel") {
-                context.dispose()
-            }
+        present(AlertViewController(title: "Delete All Evaluation Sessions", message: "Are you sure you want to delete all evaluation sessions?") { [weak self] context in
+            context.addAction(title: "Cancel") { context.dispose() }
             context.addAction(title: "Erase All", attribute: .accent) {
-                context.dispose {
+                context.dispose { [weak self] in
                     guard let self else { return }
                     do {
                         try EvaluationSessionManager.shared.deleteAll()
-                        self.sessions.removeAll()
-                        self.applySnapshot(animated: true)
-                        Indicator.present(
-                            title: "Deleted",
-                            referencingView: self.view,
-                        )
+                        sessions.removeAll()
+                        applySnapshot(animated: true)
+                        Indicator.present(title: "Deleted", referencingView: view)
                     } catch {
                         Logger.app.errorFile("failed to delete all evaluation sessions: \(error)")
-                        let errorAlert = AlertViewController(
-                            title: "Error",
-                            message: .init(error.localizedDescription),
-                        ) { context in
-                            context.allowSimpleDispose()
-                            context.addAction(title: "OK", attribute: .accent) {
-                                context.dispose()
-                            }
-                        }
-                        self.present(errorAlert, animated: true)
+                        EvaluationUI.presentOKAlert(title: "Error", message: .init(error.localizedDescription), from: self)
                     }
                 }
             }
-        }
-        present(alert, animated: true)
-    }
-
-    private func setupView() {
-        view.addSubview(tableView)
-        tableView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
+        }, animated: true)
     }
 
     private func loadData(animated: Bool) {
         do {
             sessions = try EvaluationSessionManager.shared.listSessions()
             applySnapshot(animated: animated, reloadItems: true)
-        } catch {
-            Logger.app.errorFile("failed to load sessions: \(error)")
-        }
+        } catch { Logger.app.errorFile("failed to load sessions: \(error)") }
     }
 
     private func applySnapshot(animated: Bool, reloadItems: Bool = false) {
-        var snapshot = NSDiffableDataSourceSnapshot<Section, UUID>()
-        snapshot.appendSections([.main])
+        var snapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
+        snapshot.appendSections([0])
         let ids = sessions.map(\.id)
-        snapshot.appendItems(ids, toSection: .main)
-        if reloadItems {
-            snapshot.reloadItems(ids)
-        }
+        snapshot.appendItems(ids, toSection: 0)
+        if reloadItems { snapshot.reloadItems(ids) }
         dataSource.apply(snapshot, animatingDifferences: animated)
     }
 
-    private func session(for id: UUID) -> EvaluationSession? {
-        sessions.first(where: { $0.id == id })
+    private nonisolated static func decodeSessions(from data: Data) throws -> [EvaluationSession] {
+        let json = EvaluationUI.makeISO8601JSONDecoder()
+        if let list = try? json.decode([EvaluationSession].self, from: data) { return list }
+        if let one = try? json.decode(EvaluationSession.self, from: data) { return [one] }
+        let plist = PropertyListDecoder()
+        if let list = try? plist.decode([EvaluationSession].self, from: data) { return list }
+        return [try plist.decode(EvaluationSession.self, from: data)]
     }
 
-    private func modelTitle(for identifier: ModelManager.ModelIdentifier) -> String {
-        if let localModel = ModelManager.shared.localModel(identifier: identifier) {
-            return localModel.model_identifier
-        }
-        if let cloudModel = ModelManager.shared.cloudModel(identifier: identifier) {
-            return cloudModel.modelFullName
-        }
-        return identifier
-    }
-}
-
-extension EvaluationHistoryController: UITableViewDelegate {
-    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        tableView.deselectRow(at: indexPath, animated: true)
-    }
-
-    func tableView(
-        _: UITableView,
-        trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
-    ) -> UISwipeActionsConfiguration? {
-        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        let delete = UIContextualAction(
-            style: .destructive,
-            title: String(localized: "Delete"),
-        ) { [weak self] _, _, completion in
-            guard let self else { completion(false); return }
-            do {
-                try EvaluationSessionManager.shared.delete(id: id)
-                sessions.removeAll(where: { $0.id == id })
-                applySnapshot(animated: true)
-                completion(true)
-            } catch {
-                completion(false)
+    func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        EvaluationUI.runImport(title: "Importing", urls: urls, from: self, decode: { data in
+            let decoded = try Self.decodeSessions(from: data)
+            for session in decoded { _ = try EvaluationSessionManager.shared.save(session) }
+            return decoded
+        }) { [weak self] _, failures in
+            guard let self else { return }
+            loadData(animated: true)
+            if let first = failures.first {
+                EvaluationUI.presentOKAlert(title: "Import Failed", message: .init(first.localizedDescription), from: self)
+            } else {
+                Indicator.present(title: "Completed", preset: .done, referencingView: view)
             }
         }
-        delete.image = UIImage(systemName: "trash")
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) { tableView.deselectRow(at: indexPath, animated: true) }
+
+    func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        let delete = UIContextualAction(style: .destructive, title: String(localized: "Delete")) { [weak self] _, _, done in
+            guard let self else {
+                done(false)
+                return
+            }
+            do {
+                try EvaluationSessionManager.shared.delete(id: id)
+                sessions.removeAll { $0.id == id }
+                applySnapshot(animated: true)
+                done(true)
+            } catch { done(false) }
+        }.with { $0.image = UIImage(systemName: "trash") }
         return UISwipeActionsConfiguration(actions: [delete])
     }
 }
 
-private extension EvaluationHistoryController {
-    func presentSessionImportPicker(from controller: UIViewController) {
-        // Keep this type strictly conforming to `public.data`.
-        let fderType = UTType(exportedAs: "wiki.qaq.fder", conformingTo: .data)
-        let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: [fderType],
-            asCopy: true,
-        )
-        picker.allowsMultipleSelection = true
-        picker.delegate = self
-        documentPickerImportHandler = { [weak self] urls in
-            guard let self else {
-                self?.documentPickerImportHandler = nil
-                return
-            }
-            documentPickerImportHandler = nil
-            performSessionImport(urls: urls)
-        }
-        controller.present(picker, animated: true)
+private final class HistoryCell: UITableViewCell {
+    private var session: EvaluationSession?
+    private lazy var pageView = ConfigurablePageView { [weak self] in self?.session.map { EvaluationStatusController(session: $0) } }
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        clipsToBounds = true
+        let wrapper = AutoLayoutMarginView(pageView)
+        contentView.addSubview(wrapper)
+        wrapper.snp.makeConstraints { $0.edges.equalToSuperview() }
+        pageView.descriptionLabel.numberOfLines = 1
     }
 
-    func performSessionImport(urls: [URL]) {
-        guard !urls.isEmpty else { return }
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        Indicator.progress(
-            title: "Importing",
-            controller: self,
-        ) { completionHandler in
-            var imported: [EvaluationSession] = []
-            var failure: [Error] = []
-
-            for url in urls {
-                do {
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-                    let data = try Data(contentsOf: url)
-
-                    let jsonDecoder: JSONDecoder = {
-                        let decoder = JSONDecoder()
-                        decoder.dateDecodingStrategy = .iso8601
-                        return decoder
-                    }()
-
-                    if let sessions = try? jsonDecoder.decode([EvaluationSession].self, from: data) {
-                        for session in sessions {
-                            _ = try EvaluationSessionManager.shared.save(session)
-                            imported.append(session)
-                        }
-                        continue
-                    }
-                    if let session = try? jsonDecoder.decode(EvaluationSession.self, from: data) {
-                        _ = try EvaluationSessionManager.shared.save(session)
-                        imported.append(session)
-                        continue
-                    }
-
-                    let plistDecoder = PropertyListDecoder()
-                    if let sessions = try? plistDecoder.decode([EvaluationSession].self, from: data) {
-                        for session in sessions {
-                            _ = try EvaluationSessionManager.shared.save(session)
-                            imported.append(session)
-                        }
-                    } else {
-                        let session = try plistDecoder.decode(EvaluationSession.self, from: data)
-                        _ = try EvaluationSessionManager.shared.save(session)
-                        imported.append(session)
-                    }
-                } catch {
-                    failure.append(error)
-                }
-            }
-
-            if imported.isEmpty, let first = failure.first {
-                throw first
-            }
-
-            await completionHandler {
-                self.loadData(animated: true)
-
-                if let firstError = failure.first {
-                    let alert = AlertViewController(
-                        title: "Import Failed",
-                        message: .init(firstError.localizedDescription),
-                    ) { context in
-                        context.allowSimpleDispose()
-                        context.addAction(title: "OK", attribute: .accent) {
-                            context.dispose()
-                        }
-                    }
-                    self.present(alert, animated: true)
-                } else {
-                    Indicator.present(
-                        title: "Completed",
-                        preset: .done,
-                        referencingView: self.view,
-                    )
-                }
-            }
-        }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        session = nil
     }
 
-    final class HistoryCell: UITableViewCell {
-        static let reuseIdentifier = "EvaluationHistoryCell"
-
-        private var session: EvaluationSession?
-
-        private lazy var pageView = ConfigurablePageView { [weak self] in
-            guard let session = self?.session else { return nil }
-            return EvaluationStatusController(session: session)
-        }
-
-        override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-            super.init(style: style, reuseIdentifier: reuseIdentifier)
-            selectionStyle = .none
-            backgroundColor = .clear
-            clipsToBounds = true
-
-            let wrappingView = AutoLayoutMarginView(pageView)
-            contentView.addSubview(wrappingView)
-            wrappingView.snp.makeConstraints { make in
-                make.edges.equalToSuperview()
-            }
-
-            pageView.isUserInteractionEnabled = true
-            pageView.descriptionLabel.numberOfLines = 1
-            pageView.descriptionLabel.lineBreakMode = .byTruncatingTail
-        }
-
-        @available(*, unavailable)
-        required init?(coder _: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override func prepareForReuse() {
-            super.prepareForReuse()
-            session = nil
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            preservesSuperviewLayoutMargins = false
-            separatorInset = .zero
-            layoutMargins = .zero
-        }
-
-        func load(session: EvaluationSession, modelTitle: String) {
-            self.session = session
-            pageView.configure(icon: .init(systemName: "chart.bar.xaxis"))
-            pageView.configure(title: modelTitle)
-
-            let cases = session.allCases
-            let total = cases.count
-            let succeeded = cases.count(where: { $0.results.last?.outcome == .pass })
-            let failed = cases.count(where: { $0.results.last?.outcome == .fail })
-            let key: String.LocalizationValue = "\(succeeded) succeeded, \(failed) failed, \(total) tests"
-            pageView.configure(description: String(localized: key))
-        }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        preservesSuperviewLayoutMargins = false
+        separatorInset = .zero
+        layoutMargins = .zero
     }
-}
 
-extension EvaluationHistoryController: UIDocumentPickerDelegate {
-    func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        documentPickerImportHandler?(urls)
+    func load(session: EvaluationSession, modelTitle: String) {
+        self.session = session
+        pageView.configure(icon: .init(systemName: "chart.bar.xaxis"))
+        pageView.configure(title: modelTitle)
+        let cases = session.allCases
+        let succeeded = cases.count { $0.results.last?.outcome == .pass }
+        let failed = cases.count { $0.results.last?.outcome == .fail }
+        pageView.configure(description: String(localized: "\(succeeded) succeeded, \(failed) failed, \(cases.count) tests"))
     }
 }

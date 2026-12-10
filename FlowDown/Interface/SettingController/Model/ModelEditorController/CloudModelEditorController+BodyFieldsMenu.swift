@@ -4,253 +4,91 @@ import UIKit
 
 extension CloudModelEditorController {
     static func isEmptyJsonObject(_ jsonString: String) -> Bool {
-        guard
-            let data = jsonString.data(using: .utf8),
-            let jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
+        guard let data = jsonString.data(using: .utf8),
+              let jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         return jsonObject.isEmpty
     }
 
     static func prettyPrintedJson(from raw: String) -> String? {
-        guard
-            let data = raw.data(using: .utf8),
-            let jsonObject = try? JSONSerialization.jsonObject(with: data)
-        else { return nil }
-        guard JSONSerialization.isValidJSONObject(jsonObject),
-              let formattedData = try? JSONSerialization.data(
-                  withJSONObject: jsonObject,
-                  options: [.prettyPrinted, .sortedKeys],
-              ) else { return nil }
-        return String(data: formattedData, encoding: .utf8)
+        guard let data = raw.data(using: .utf8),
+              let jsonObject = try? JSONSerialization.jsonObject(with: data),
+              JSONSerialization.isValidJSONObject(jsonObject),
+              let formatted = try? JSONSerialization.data(withJSONObject: jsonObject, options: [.prettyPrinted, .sortedKeys]) else { return nil }
+        return String(data: formatted, encoding: .utf8)
     }
 
-    /// Provider routing reads `provider.order`, so the list goes inside `provider`.
-    /// An existing order is kept as is.
+    /// Provider routing reads `provider.order`, so the list goes inside `provider` while preserving an existing order.
     static func addProviderOrder(to dictionary: inout [String: Any]) {
         var provider = dictionary["provider"] as? [String: Any] ?? [:]
         if provider["order"] == nil { provider["order"] = [String]() }
         dictionary["provider"] = provider
     }
-}
 
-extension CloudModelEditorController {
     func buildExtraBodyEditorMenu(controller: JsonEditorController) -> UIMenu {
-        .init(children: [UIDeferredMenuElement.uncached { comp in
-            comp(Self.buildBodyFieldsMenuElements(
-                dictionary: controller.currentDictionary,
-                apply: { update in
-                    controller.updateValue(update)
-                },
-            ))
-        }])
+        deferredMenu { Self.buildBodyFieldsMenuElements(dictionary: controller.currentDictionary) { controller.updateValue($0) } }
     }
 
     static func buildBodyFieldsMenuElements(
-        dictionary: [String: Any],
-        apply: @escaping (@escaping (inout [String: Any]) -> Void) -> Void,
+        dictionary: [String: Any], apply: @escaping (@escaping (inout [String: Any]) -> Void) -> Void,
     ) -> [UIMenuElement] {
-        [
-            buildReasoningMenu(dictionary: dictionary, apply: apply),
-            buildSamplingMenu(dictionary: dictionary, apply: apply),
-            buildProviderMenu(dictionary: dictionary, apply: apply),
-            buildModalitiesMenu(dictionary: dictionary, apply: apply),
-        ]
-    }
+        func action(
+            _ title: String, subtitle: String? = nil, active: Bool = false,
+            attributes: UIMenuElement.Attributes = [], mutate: @escaping (inout [String: Any]) -> Void,
+        ) -> UIAction {
+            UIAction(title: title, subtitle: subtitle, attributes: attributes, state: active ? .on : .off) { _ in apply(mutate) }
+        }
 
-    private static func buildReasoningMenu(
-        dictionary: [String: Any],
-        apply: @escaping (@escaping (inout [String: Any]) -> Void) -> Void,
-    ) -> UIMenu {
-        let isDisabled = BodyFieldsPreset.isReasoningDisabled(in: dictionary)
-        let hasReasoning = BodyFieldsPreset.hasAnyReasoningKey(in: dictionary)
         let activeEffort = BodyFieldsPreset.activeReasoningEffort(in: dictionary)
         let activeBudget = BodyFieldsPreset.activeReasoningBudget(in: dictionary)
         let activeBudgetPreset = BodyFieldsPreset.activeReasoningBudgetPreset(in: dictionary)
         let activeFormat = BodyFieldsPreset.activeReasoningFormat(in: dictionary)
 
-        var offAndClearActions: [UIMenuElement] = [
-            UIAction(
-                title: String(localized: "Disable Reasoning"),
-                state: isDisabled ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.toggleDisableReasoning(in: &$0) }
-            },
+        var offAndClear: [UIMenuElement] = [
+            action(String(localized: "Disable Reasoning"), active: BodyFieldsPreset.isReasoningDisabled(in: dictionary)) { BodyFieldsPreset.toggleDisableReasoning(in: &$0) },
         ]
-
-        if hasReasoning {
-            offAndClearActions.append(
-                UIAction(
-                    title: String(localized: "Clear Reasoning"),
-                    attributes: [.destructive],
-                ) { _ in
-                    apply { BodyFieldsPreset.clearReasoning(in: &$0) }
-                },
-            )
+        if BodyFieldsPreset.hasAnyReasoningKey(in: dictionary) {
+            offAndClear.append(action(String(localized: "Clear Reasoning"), attributes: [.destructive]) { BodyFieldsPreset.clearReasoning(in: &$0) })
         }
 
-        let offAndClearSection = UIMenu(
-            options: [.displayInline],
-            children: offAndClearActions,
-        )
+        let reasoningMenu = UIMenu(title: String(localized: "Reasoning"), image: UIImage(systemName: "brain.head.profile"), children: [
+            inlineMenu(offAndClear),
+            inlineMenu([
+                UIMenu(title: String(localized: "Effort"), subtitle: activeEffort?.localizedTitle, children: BodyFieldsPreset.ReasoningEffort.allCases.map { effort in
+                    action(effort.localizedTitle, active: activeEffort == effort) { BodyFieldsPreset.setReasoningEffort(effort, in: &$0) }
+                }),
+                UIMenu(title: String(localized: "Budget"), subtitle: activeBudget.map { String(localized: "\($0) Tokens") }, children: BodyFieldsPreset.ReasoningBudget.allCases.map { budget in
+                    action(budget.localizedTitle, active: activeBudgetPreset == budget) { BodyFieldsPreset.setReasoningBudget(budget, in: &$0) }
+                }),
+            ]),
+            inlineMenu([
+                UIMenu(title: String(localized: "Parameter Format"), subtitle: activeFormat?.rawValue, children: BodyFieldsPreset.ReasoningFormat.allCases.map { format in
+                    action(format.rawValue, subtitle: format.localizedSubtitle, active: activeFormat == format) { BodyFieldsPreset.setReasoningFormat(format, in: &$0) }
+                }),
+            ]),
+        ])
 
-        let effortActions = BodyFieldsPreset.ReasoningEffort.allCases.map { effort in
-            UIAction(
-                title: effort.localizedTitle,
-                state: activeEffort == effort ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.setReasoningEffort(effort, in: &$0) }
+        let samplingActions: ([BodyFieldsPreset.SamplingParameter]) -> [UIAction] = { params in
+            params.map { param in
+                action(param.rawValue, active: BodyFieldsPreset.isSamplingParameterActive(param, in: dictionary)) { BodyFieldsPreset.toggleSamplingParameter(param, in: &$0) }
             }
         }
+        let samplingMenu = UIMenu(title: String(localized: "Sampling"), image: UIImage(systemName: "slider.horizontal.3"), children: [
+            inlineMenu(samplingActions(BodyFieldsPreset.SamplingParameter.coreCases)),
+            UIMenu(title: String(localized: "Advanced"), children: samplingActions(BodyFieldsPreset.SamplingParameter.advancedCases)),
+        ])
 
-        let effortMenu = UIMenu(
-            title: String(localized: "Effort"),
-            subtitle: activeEffort?.localizedTitle,
-            children: effortActions,
-        )
+        let providerMenu = UIMenu(title: String(localized: "Provider"), image: UIImage(systemName: "server.rack"), children: BodyFieldsPreset.ProviderOption.allCases.map { option in
+            action(option.localizedTitle, active: BodyFieldsPreset.isProviderOptionActive(option, in: dictionary)) { BodyFieldsPreset.toggleProviderOption(option, in: &$0) }
+        })
 
-        let budgetActions = BodyFieldsPreset.ReasoningBudget.allCases.map { budget in
-            UIAction(
-                title: budget.localizedTitle,
-                state: activeBudgetPreset == budget ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.setReasoningBudget(budget, in: &$0) }
-            }
-        }
-
-        let budgetSubtitle = activeBudget.map { String(localized: "\($0) Tokens") }
-        let budgetMenu = UIMenu(
-            title: String(localized: "Budget"),
-            subtitle: budgetSubtitle,
-            children: budgetActions,
-        )
-
-        let effortAndBudgetSection = UIMenu(
-            options: [.displayInline],
-            children: [effortMenu, budgetMenu],
-        )
-
-        let formatActions = BodyFieldsPreset.ReasoningFormat.allCases.map { format in
-            UIAction(
-                title: format.rawValue,
-                subtitle: format.localizedSubtitle,
-                state: activeFormat == format ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.setReasoningFormat(format, in: &$0) }
-            }
-        }
-
-        let formatMenu = UIMenu(
-            title: String(localized: "Parameter Format"),
-            subtitle: activeFormat?.rawValue,
-            children: formatActions,
-        )
-
-        let formatSection = UIMenu(
-            options: [.displayInline],
-            children: [formatMenu],
-        )
-
-        return UIMenu(
-            title: String(localized: "Reasoning"),
-            image: UIImage(systemName: "brain.head.profile"),
-            children: [offAndClearSection, effortAndBudgetSection, formatSection],
-        )
-    }
-
-    private static func buildSamplingMenu(
-        dictionary: [String: Any],
-        apply: @escaping (@escaping (inout [String: Any]) -> Void) -> Void,
-    ) -> UIMenu {
-        let coreActions = BodyFieldsPreset.SamplingParameter.coreCases.map { parameter in
-            UIAction(
-                title: parameter.rawValue,
-                state: BodyFieldsPreset.isSamplingParameterActive(parameter, in: dictionary) ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.toggleSamplingParameter(parameter, in: &$0) }
-            }
-        }
-
-        let coreSection = UIMenu(
-            options: [.displayInline],
-            children: coreActions,
-        )
-
-        let advancedActions = BodyFieldsPreset.SamplingParameter.advancedCases.map { parameter in
-            UIAction(
-                title: parameter.rawValue,
-                state: BodyFieldsPreset.isSamplingParameterActive(parameter, in: dictionary) ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.toggleSamplingParameter(parameter, in: &$0) }
-            }
-        }
-
-        let advancedMenu = UIMenu(
-            title: String(localized: "Advanced"),
-            children: advancedActions,
-        )
-
-        return UIMenu(
-            title: String(localized: "Sampling"),
-            image: UIImage(systemName: "slider.horizontal.3"),
-            children: [coreSection, advancedMenu],
-        )
-    }
-
-    private static func buildProviderMenu(
-        dictionary: [String: Any],
-        apply: @escaping (@escaping (inout [String: Any]) -> Void) -> Void,
-    ) -> UIMenu {
-        let actions = BodyFieldsPreset.ProviderOption.allCases.map { option in
-            UIAction(
-                title: option.localizedTitle,
-                state: BodyFieldsPreset.isProviderOptionActive(option, in: dictionary) ? .on : .off,
-            ) { _ in
-                apply { BodyFieldsPreset.toggleProviderOption(option, in: &$0) }
-            }
-        }
-
-        return UIMenu(
-            title: String(localized: "Provider"),
-            image: UIImage(systemName: "server.rack"),
-            children: actions,
-        )
-    }
-
-    private static func buildModalitiesMenu(
-        dictionary: [String: Any],
-        apply: @escaping (@escaping (inout [String: Any]) -> Void) -> Void,
-    ) -> UIMenu {
-        let sections = BodyFieldsPreset.ModalityDirection.allCases.map { direction in
-            let actions = BodyFieldsPreset.ModalityValue.allCases.map { modality in
-                UIAction(
-                    title: modality.localizedTitle,
-                    state: BodyFieldsPreset.isModalityActive(
-                        direction: direction,
-                        modality: modality,
-                        in: dictionary,
-                    ) ? .on : .off,
-                ) { _ in
-                    apply {
-                        BodyFieldsPreset.toggleModality(
-                            direction: direction,
-                            modality: modality,
-                            in: &$0,
-                        )
-                    }
+        let modalitiesMenu = UIMenu(title: String(localized: "Modalities"), image: UIImage(systemName: "rectangle.stack"), children: BodyFieldsPreset.ModalityDirection.allCases.map { dir in
+            UIMenu(title: dir.localizedTitle, options: [.displayInline], children: BodyFieldsPreset.ModalityValue.allCases.map { mod in
+                action(mod.localizedTitle, active: BodyFieldsPreset.isModalityActive(direction: dir, modality: mod, in: dictionary)) {
+                    BodyFieldsPreset.toggleModality(direction: dir, modality: mod, in: &$0)
                 }
-            }
+            })
+        })
 
-            return UIMenu(
-                title: direction.localizedTitle,
-                options: [.displayInline],
-                children: actions,
-            )
-        }
-
-        return UIMenu(
-            title: String(localized: "Modalities"),
-            image: UIImage(systemName: "rectangle.stack"),
-            children: sections,
-        )
+        return [reasoningMenu, samplingMenu, providerMenu, modalitiesMenu]
     }
 }

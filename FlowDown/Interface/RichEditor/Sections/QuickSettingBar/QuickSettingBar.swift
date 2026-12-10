@@ -1,125 +1,83 @@
-//
-//  QuickSettingBar.swift
-//  RichEditor
-//
-//  Created by 秋星桥 on 2025/1/16.
-//
-
 import UIKit
 
 class QuickSettingBar: EditorSectionView {
-    let scrollView = UIScrollView()
+    private enum PendingScroll { case reveal, restore }
 
-    let modelPicker = BlockButton(text: "", icon: "asterisk")
+    private static let terminateHiddenScale = CGAffineTransform(scaleX: 0.92, y: 0.92)
+    private static let defaultModelIcon = UIImage(named: "asterisk")?.withRenderingMode(.alwaysTemplate)
 
-    let toolsToggle = ToggleBlockButton(
-        text: NSLocalizedString("Tools", comment: ""),
-        icon: "tools",
-    )
-
-    let terminateButton = BlockButton(
-        text: NSLocalizedString("Terminate", comment: ""),
-        icon: "stop.circle",
-    )
-
-    /// Drives the row's layout. The button's `isHidden` only follows it once the
-    /// disappear animation has finished.
-    var isTerminateVisible = false
-    var terminateAction: () -> Void = {}
-    var terminateTransitionID = 0
-    var needsTerminateReveal = false
-    /// Set when the button hides so the row returns to its leading edge.
-    var needsTerminateRestore = false
-
-    /// User preference for the tools toggle, shared across conversations and launches.
-    /// Models without tool call support turn the toggle off without clearing this value.
     static let toolsEnabledKey = "wiki.qaq.RichEditor.QuickSettingBar.toolsEnabled"
     static var toolsEnabledValue: Bool {
         get { UserDefaults.standard.bool(forKey: toolsEnabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: toolsEnabledKey) }
     }
 
-    lazy var buttons: [BlockButton] = [
-        modelPicker,
-        toolsToggle,
-        terminateButton,
-    ]
-    var modelIdentifier: String = ""
-    var modelSupportsToolCall = false {
-        didSet { toolsToggle.strikeThrough = !modelSupportsToolCall }
-    }
+    let scrollView = UIScrollView()
+    let modelPicker = BlockButton(text: "", icon: "asterisk")
+    let toolsToggle = BlockButton(text: NSLocalizedString("Tools", comment: ""), icon: "tools", isToggle: true)
+    let terminateButton = BlockButton(text: NSLocalizedString("Terminate", comment: ""), icon: nil)
+    lazy var buttons: [BlockButton] = [modelPicker, toolsToggle, terminateButton]
 
-    var computedHight: CGFloat {
-        if isOpen {
-            buttons.filter { !$0.isHidden }.map(\.intrinsicContentSize.height).max() ?? 0
-        } else {
-            0
-        }
-    }
+    var isTerminateVisible = false
+    var terminateAction: () -> Void = {}
+    private var terminateTransitionID = 0
+    private var pendingScroll: PendingScroll?
+    var modelIdentifier = ""
+    var modelSupportsToolCall = false { didSet { toolsToggle.strikeThrough = !modelSupportsToolCall } }
 
     var isOpen = true {
         didSet {
-            heightPublisher.send(computedHight)
+            heightPublisher.send(computedHeight)
             doWithAnimation { self.setNeedsLayout() }
         }
     }
 
-    weak var delegate: Delegate?
+    private var computedHeight: CGFloat { isOpen ? (buttons.filter { !$0.isHidden }.map(\.intrinsicContentSize.height).max() ?? 0) : 0 }
+    private var editor: RichEditorView? { ancestor(of: RichEditorView.self) }
 
     override func initializeViews() {
         super.initializeViews()
-
         scrollView.clipsToBounds = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = true
-        scrollView.alwaysBounceVertical = false
         addSubview(scrollView)
+        buttons.forEach(scrollView.addSubview)
 
-        for button in buttons {
-            scrollView.addSubview(button)
-            if let button = button as? ToggleBlockButton {
-                button.onValueChanged = { [weak self] in
-                    self?.delegate?.quickSettingBarOnValueChagned()
-                }
-            }
+        toolsToggle.onValueChanged = { [weak self] in self?.editor?.handleToolsToggleChanged() }
+        terminateButton.iconView.image = UIImage(systemName: "stop.circle")?.withRenderingMode(.alwaysTemplate)
+        terminateButton.isAccessibilityElement = true
+        terminateButton.accessibilityLabel = NSLocalizedString("Terminate", comment: "")
+        terminateButton.accessibilityTraits = .button
+        terminateButton.isHidden = true
+        terminateButton.actionBlock = { [weak self] in
+            guard let self, isTerminateVisible, terminateButton.isEnabled else { return }
+            setTerminateInteractive(false)
+            terminateAction()
         }
 
-        configureTerminateButton()
         setModelName(nil)
-
         modelPicker.showsMenuAsPrimaryAction = true
-        modelPicker.menu = UIMenu(children: [
-            UIDeferredMenuElement.uncached { [weak self] completion in
-                guard let self else {
-                    completion([])
-                    return
-                }
-                scrollToBeforeModelItem()
-                let elements = delegate?.quickSettingBarBuildModelSelectionMenu() ?? []
-                completion(elements)
-            },
-        ])
-        modelPicker.actionBlock = {}
+        modelPicker.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] completion in
+            guard let self else {
+                completion([])
+                return
+            }
+            scrollView.doWithAnimation { self.scrollView.contentOffset.x = 0 }
+            completion(editor?.delegate?.onRichEditorBuildModelSelectionMenu { [weak self] in self?.editor?.updateModelinfoFile() } ?? [])
+        }])
 
         var requestReload: ((Bool) -> Void)!
         requestReload = { [weak self] input in
             Self.toolsEnabledValue = input
             self?.toolsToggle.isOn = input
-            self?.toolsToggle.menu = .init(children: [UIDeferredMenuElement.uncached { [weak self] provider in
-                let isEnabled = self?.toolsToggle.isOn ?? false
-                let elements = self?.delegate?.quickSettingBarBuildAlternativeToolsMenu(
-                    isEnabled: isEnabled,
-                    requestReload: requestReload,
-                ) ?? []
-                provider(elements)
+            self?.toolsToggle.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] provider in
+                provider(self?.editor?.delegate?.onRichEditorBuildAlternativeToolsMenu(isEnabled: self?.toolsToggle.isOn ?? false, requestReload: requestReload) ?? [])
             }])
         }
         requestReload(Self.toolsEnabledValue)
         toolsToggle.showsMenuAsPrimaryAction = true
-        toolsToggle.actionBlock = {}
-
-        heightPublisher.send(computedHight)
+        heightPublisher.send(computedHeight)
         updateToolCallAvailability(false)
     }
 
@@ -127,56 +85,41 @@ class QuickSettingBar: EditorSectionView {
         super.layoutSubviews()
         alpha = isOpen ? 1 : 0
         if isOpen { layoutButtons() }
-
-        // Set once per pass: the centering is part of the terminate animation.
-        let contentSizeWidth = scrollView.contentSize.width
-        scrollView.frame = contentSizeWidth < bounds.width
-            ? .init(
-                x: (bounds.width - contentSizeWidth) / 2,
-                y: 0,
-                width: contentSizeWidth,
-                height: bounds.height,
-            )
+        let contentWidth = scrollView.contentSize.width
+        scrollView.frame = contentWidth < bounds.width
+            ? CGRect(x: (bounds.width - contentWidth) / 2, y: 0, width: contentWidth, height: bounds.height)
             : bounds
         if isOpen { updateScrollOffsetAfterLayout() }
     }
 
     private func layoutButtons() {
-        // The terminate button's transform belongs to its own animation.
-        for button in buttons where button !== terminateButton {
-            button.transform = .identity
+        for button in buttons where button !== terminateButton { button.transform = .identity }
+        let visible = buttons.filter { $0 === terminateButton ? isTerminateVisible : !$0.isHidden }
+        var x = horizontalAdjustment
+        for button in visible {
+            let size = button.intrinsicContentSize
+            assert(size.width > 0 && size.height > 0)
+            place(button, x: x, size: size)
+            x += size.width + 10
         }
-        let visibleButtons = buttons.filter {
-            $0 === terminateButton ? isTerminateVisible : !$0.isHidden
-        }
-        let sizes = visibleButtons.map(\.intrinsicContentSize)
-
-        var anchorX: CGFloat = horizontalAdjustment
-        for (index, button) in visibleButtons.enumerated() {
-            let size = sizes[index]
-            assert(size.width > 0)
-            assert(size.height > 0)
-            place(button, x: anchorX, size: size)
-            anchorX += size.width + 10
-        }
-
-        let lastOne = visibleButtons.isEmpty ? 0 : anchorX - 10
-        let contentSizeWidth = lastOne + horizontalAdjustment
-        scrollView.contentSize = .init(width: contentSizeWidth, height: height)
+        scrollView.contentSize = CGSize(width: (visible.isEmpty ? 0 : x - 10) + horizontalAdjustment, height: height)
     }
 
-    private static let defaultModelIcon = UIImage(named: "asterisk")?
-        .withRenderingMode(.alwaysTemplate)
+    private func place(_ button: BlockButton, x: CGFloat, size: CGSize) {
+        let center = CGPoint(x: x + size.width / 2, y: size.height / 2)
+        let isFirst = button.bounds.isEmpty
+        UIView.performWithoutAnimation {
+            button.bounds = CGRect(origin: .zero, size: size)
+            if isFirst { button.center = center }
+            button.layoutIfNeeded()
+        }
+        if !isFirst { button.center = center }
+    }
 
-    /// Shows the model's name, with `icon` in place of the default one.
     func setModelName(_ name: String?, icon: UIImage? = nil) {
         defer { setNeedsLayout() }
         modelPicker.iconView.image = icon?.withRenderingMode(.alwaysTemplate) ?? Self.defaultModelIcon
-        guard let name, !name.isEmpty else {
-            modelPicker.textLabel.text = NSLocalizedString("No Model", comment: "")
-            return
-        }
-        modelPicker.textLabel.text = name
+        modelPicker.textLabel.text = (name?.isEmpty == false) ? name : NSLocalizedString("No Model", comment: "")
     }
 
     func updateToolCallAvailability(_ availability: Bool) {
@@ -184,30 +127,94 @@ class QuickSettingBar: EditorSectionView {
         toolsToggle.isOn = availability && Self.toolsEnabledValue
     }
 
-    func scrollToBeforeModelItem() {
-        scrollView.doWithAnimation { [self] in
-            scrollView.contentOffset.x = 0
-        }
-    }
-
     func scrollToAfterModelItem() {
         scrollView.doWithAnimation { [self] in
-            var requiredOffset = modelPicker.frame.maxX + 10
-            requiredOffset = min(requiredOffset, scrollView.contentSize.width - scrollView.frame.width)
-            requiredOffset = max(0, requiredOffset)
-            scrollView.contentOffset.x = requiredOffset
+            scrollView.contentOffset.x = max(0, min(modelPicker.frame.maxX + 10, scrollView.contentSize.width - scrollView.frame.width))
         }
     }
 
-    func setModelIdentifier(_ modelIdentifier: String?) {
-        self.modelIdentifier = modelIdentifier ?? ""
+    func setTerminateVisible(_ visible: Bool, animated: Bool = true) {
+        let changed = visible != isTerminateVisible
+        guard changed || !animated else { return }
+        terminateTransitionID += 1
+        let transitionID = terminateTransitionID
+
+        guard animated, isOpen, window != nil, bounds.width > 0 else {
+            isTerminateVisible = visible
+            setTerminateInteractive(visible)
+            pendingScroll = visible ? (changed ? .reveal : nil) : .restore
+            buttons.forEach { $0.layer.removeAllAnimations() }
+            scrollView.layer.removeAllAnimations()
+            UIView.performWithoutAnimation {
+                terminateButton.transform = .identity
+                terminateButton.alpha = 1
+                terminateButton.isHidden = !visible
+                setNeedsLayout()
+                layoutIfNeeded()
+            }
+            return
+        }
+
+        layoutIfNeeded()
+        isTerminateVisible = visible
+        setTerminateInteractive(visible)
+        pendingScroll = visible ? .reveal : .restore
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        if visible, terminateButton.isHidden {
+            let previous = buttons.last { $0 !== terminateButton && !$0.isHidden }
+            let x = previous.map { $0.center.x + $0.bounds.width / 2 + 10 } ?? horizontalAdjustment
+            UIView.performWithoutAnimation {
+                terminateButton.transform = .identity
+                place(terminateButton, x: x, size: terminateButton.intrinsicContentSize)
+                terminateButton.alpha = 0
+                terminateButton.transform = reduceMotion ? .identity : Self.terminateHiddenScale
+                terminateButton.isHidden = false
+            }
+        }
+        if reduceMotion {
+            UIView.performWithoutAnimation {
+                terminateButton.transform = .identity
+                setNeedsLayout()
+                layoutIfNeeded()
+            }
+        }
+
+        let options: UIView.AnimationOptions = [.beginFromCurrentState, .allowUserInteraction]
+        let animations = { [self] in
+            terminateButton.alpha = visible ? 1 : 0
+            if !reduceMotion {
+                terminateButton.transform = visible ? .identity : Self.terminateHiddenScale
+                setNeedsLayout()
+                layoutIfNeeded()
+            }
+        }
+        let completion: (Bool) -> Void = { [weak self] _ in
+            guard let self, transitionID == terminateTransitionID, !isTerminateVisible else { return }
+            terminateButton.isHidden = true
+            terminateButton.transform = .identity
+        }
+        if reduceMotion {
+            UIView.animate(withDuration: 0.15, delay: 0, options: options.union(.curveLinear), animations: animations, completion: completion)
+        } else {
+            UIView.animate(springDuration: visible ? 0.38 : 0.3, bounce: 0, initialSpringVelocity: 0, delay: 0, options: options, animations: animations, completion: completion)
+        }
     }
 
-    func hide() {
-        isOpen = false
+    private func updateScrollOffsetAfterLayout() {
+        let pending = pendingScroll
+        pendingScroll = nil
+        guard !(scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating) else { return }
+        let maxOffset = max(0, scrollView.contentSize.width - scrollView.bounds.width)
+        let target: CGFloat = switch pending {
+        case .reveal: maxOffset
+        case .restore: 0
+        case nil: min(max(scrollView.contentOffset.x, 0), maxOffset)
+        }
+        if scrollView.contentOffset.x != target { scrollView.contentOffset.x = target }
     }
 
-    func show() {
-        isOpen = true
+    private func setTerminateInteractive(_ interactive: Bool) {
+        terminateButton.isEnabled = interactive
+        terminateButton.isUserInteractionEnabled = interactive
     }
 }

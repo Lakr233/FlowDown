@@ -1,42 +1,71 @@
-//
-//  ModelManager+Cloud.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 1/28/25.
-//
-
-import CommonCrypto
 import Foundation
 import Storage
 
-extension CloudModel {
-    var modelDisplayName: String {
-        // Use custom name if available
-        if !name.isEmpty {
-            return name
-        }
-        return scopelessModelName
+protocol ModelDescribing {
+    var model_identifier: String { get }
+    var capabilities: Set<ModelCapabilities> { get }
+    var inferenceHost: String { get }
+}
+
+extension ModelDescribing {
+    var scopeIdentifier: String {
+        model_identifier.contains("/") ? (model_identifier.components(separatedBy: "/").first ?? "") : ""
     }
 
-    var modelFullName: String {
-        let host = URL(string: endpoint)?.host
-        return [
-            model_identifier,
-            host,
-        ].compactMap(\.self).joined(separator: "@")
+    var auxiliaryIdentifier: String {
+        "@\(inferenceHost)\(scopeIdentifier.isEmpty ? "" : "@\(scopeIdentifier)")"
+    }
+
+    var tags: [String] {
+        ([auxiliaryIdentifier] + ModelCapabilities.allCases.filter { capabilities.contains($0) }.map { String(localized: $0.title) }).filter { !$0.isEmpty }
+    }
+
+    var scopelessModelName: String {
+        var ret = model_identifier
+        if !scopeIdentifier.isEmpty, ret.hasPrefix(scopeIdentifier + "/") { ret.removeFirst(scopeIdentifier.count + 1) }
+        return ret.isEmpty ? String(localized: "Not Configured") : ret
+    }
+}
+
+extension LocalModel: ModelDescribing {
+    var inferenceHost: String { "localhost" }
+}
+
+extension CloudModel: ModelDescribing {
+    var inferenceHost: String { URL(string: endpoint)?.host ?? "" }
+    var modelDisplayName: String { name.isEmpty ? scopelessModelName : name }
+    var modelFullName: String { [model_identifier, URL(string: endpoint)?.host].compactMap(\.self).joined(separator: "@") }
+}
+
+extension CloudModel.ResponseFormat {
+    var defaultModelListEndpoint: String { self == .chatCompletions ? "$INFERENCE_ENDPOINT$/../../models" : "$INFERENCE_ENDPOINT$/../models" }
+    var localizedTitle: String { self == .chatCompletions ? String(localized: "Completions Format") : String(localized: "Responses Format") }
+    var localizedDescription: String {
+        self == .chatCompletions
+            ? String(localized: "Use OpenAI-compatible chat completions.") + " (POST /v1/chat/completions)"
+            : String(localized: "Use OpenAI-compatible chat response format.") + " (POST /v1/responses)"
+    }
+
+    static func inferredFormat(fromEndpoint endpoint: String) -> CloudModel.ResponseFormat? {
+        var normalized = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let index = normalized.firstIndex(of: "#") { normalized = String(normalized[..<index]) }
+        if let index = normalized.firstIndex(of: "?") { normalized = String(normalized[..<index]) }
+        normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        while normalized.last == "/" { normalized.removeLast() }
+        guard !normalized.isEmpty else { return nil }
+        return allCases.first { format in
+            (format == .chatCompletions ? ["/v1/chat/completions", "/chat/completions"] : ["/v1/responses", "/responses"]).contains { normalized.hasSuffix($0) }
+        }
     }
 }
 
 extension ModelManager {
     func scanCloudModels() -> [CloudModel] {
-        let models: [CloudModel] = sdb.cloudModelList()
+        let models = sdb.cloudModelList()
         for model in models where model.id.isEmpty {
-            // Ensure all models have a valid ID
             model.update(\.objectId, to: UUID().uuidString)
             sdb.cloudModelRemove(identifier: "")
-            sdb.cloudModelEdit(identifier: model.objectId) {
-                $0.update(\.objectId, to: model.objectId)
-            }
+            sdb.cloudModelEdit(identifier: model.objectId) { $0.update(\.objectId, to: model.objectId) }
             return scanCloudModels()
         }
         return models
@@ -44,15 +73,13 @@ extension ModelManager {
 
     func newCloudModel() -> CloudModel {
         let object = CloudModel(deviceId: Storage.deviceId)
-        try? sdb.cloudModelPut(object)
-        defer { cloudModels.send(scanCloudModels()) }
+        insertCloudModel(object)
         return object
     }
 
     func newCloudModel(profile: CloudModel) -> CloudModel {
         profile.update(\.objectId, to: UUID().uuidString)
-        try? sdb.cloudModelPut(profile)
-        defer { cloudModels.send(scanCloudModels()) }
+        insertCloudModel(profile)
         return profile
     }
 
@@ -61,10 +88,7 @@ extension ModelManager {
         cloudModels.send(scanCloudModels())
     }
 
-    func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? {
-        guard let identifier else { return nil }
-        return sdb.cloudModel(with: identifier)
-    }
+    func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? { identifier.flatMap { sdb.cloudModel(with: $0) } }
 
     func removeCloudModel(identifier: CloudModelIdentifier) {
         sdb.cloudModelRemove(identifier: identifier)
@@ -78,109 +102,58 @@ extension ModelManager {
     }
 
     func fetchModelList(identifier: CloudModelIdentifier?, block: @escaping ([String]) -> Void) {
-        guard let model = cloudModel(identifier: identifier) else {
-            block([])
-            return
+        guard let model = cloudModel(identifier: identifier) else { return block([]) }
+        var endpoint = model.model_list_endpoint
+        if endpoint.contains("$INFERENCE_ENDPOINT$") {
+            guard !model.endpoint.isEmpty else { return block([]) }
+            endpoint = endpoint.replacingOccurrences(of: "$INFERENCE_ENDPOINT$", with: model.endpoint)
         }
-        let endpoint = model.endpoint
-        var model_list_endpoint = model.model_list_endpoint
-        if model_list_endpoint.contains("$INFERENCE_ENDPOINT$") {
-            if model.endpoint.isEmpty {
-                block([])
-                return
-            }
-            model_list_endpoint = model_list_endpoint.replacingOccurrences(of: "$INFERENCE_ENDPOINT$", with: endpoint)
-        }
-        guard !model_list_endpoint.isEmpty, let url = URL(string: model_list_endpoint)?.standardized else {
-            block([])
-            return
-        }
+        guard !endpoint.isEmpty, let url = URL(string: endpoint)?.standardized else { return block([]) }
+
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
         if !model.token.isEmpty { request.setValue("Bearer \(model.token)", forHTTPHeaderField: "Authorization") }
-        // model.headers can override default headers including Authorization
-        for (key, value) in model.headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        let deliver: ([String]) -> Void = { input in
-            Task { @MainActor in
-                block(input)
-            }
-        }
+        for (key, value) in model.headers { request.setValue(value, forHTTPHeaderField: key) }
+
+        let deliver: ([String]) -> Void = { input in Task { @MainActor in block(input) } }
         URLSession.shared.dataTask(with: request) { data, response, error in
-            guard error == nil else {
-                Logger.network.errorFile("[fetchModelList] request error: \(error!.localizedDescription)")
+            if let error {
+                Logger.network.errorFile("[fetchModelList] request error: \(error.localizedDescription)")
                 return deliver([])
             }
-            if let http = response as? HTTPURLResponse {
-                if http.statusCode != 200 {
-                    Logger.network.errorFile(
-                        "[fetchModelList] non-200 status: \(http.statusCode) for URL: \(url.absoluteString)"
-                    )
-                }
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                Logger.network.errorFile("[fetchModelList] non-200 status: \(http.statusCode) for URL: \(url.absoluteString)")
             }
             guard let data else { return deliver([]) }
-            guard let json = try? JSONSerialization.jsonObject(with: data, options: []) else {
-                if let str = String(data: data, encoding: .utf8) {
-                    Logger.network.errorFile("[fetchModelList] non-JSON response: \(str.prefix(256))...")
-                }
+            guard let json = try? JSONSerialization.jsonObject(with: data) else {
+                if let str = String(data: data, encoding: .utf8) { Logger.network.errorFile("[fetchModelList] non-JSON response: \(str.prefix(256))...") }
                 return deliver([])
             }
-            let value = self.scrubModel(fromDic: json).sorted()
-            deliver(value)
+            deliver(self.scrubModel(fromDic: json).sorted())
         }.resume()
     }
 
     private func scrubModel(fromDic dic: Any) -> [String] {
-        // Common OpenAI-style: { data: [{id: ""}, ...] }
+        func extract(_ value: Any, keys: [String]) -> [String]? {
+            if let strings = value as? [String] { return strings }
+            return (value as? [[String: Any]])?.compactMap { item in keys.lazy.compactMap { item[$0] as? String }.first }
+        }
         if let dict = dic as? [String: Any] {
-            if let data = dict["data"] as? [[String: Any]] {
-                return data.compactMap { $0["id"] as? String }
+            for (field, keys) in [("data", ["id"]), ("models", ["id", "name", "model"]), ("items", ["id", "name"])] {
+                if let value = dict[field], let result = extract(value, keys: keys) { return result }
             }
-            if let data = dict["data"] as? [String] {
-                return data
-            }
-            // Some providers: { models: [ { id/name/model: "..." } ] }
-            if let models = dict["models"] as? [[String: Any]] {
-                return models.compactMap { item in
-                    (item["id"] as? String)
-                        ?? (item["name"] as? String)
-                        ?? (item["model"] as? String)
-                }
-            }
-            if let models = dict["models"] as? [String] {
-                return models
-            }
-            // Generic container: { items: [...] }
-            if let items = dict["items"] as? [[String: Any]] {
-                return items.compactMap { $0["id"] as? String ?? $0["name"] as? String }
-            }
+            return []
         }
-        // Direct arrays
-        if let array = dic as? [[String: Any]] {
-            return array.compactMap { $0["id"] as? String ?? $0["name"] as? String }
-        }
-        if let array = dic as? [String] {
-            return array
-        }
-        return []
+        return extract(dic, keys: ["id", "name"]) ?? []
     }
 
     func importCloudModel(at url: URL) throws -> CloudModel {
-        let decoder = PropertyListDecoder()
-        let data = try Data(contentsOf: url)
-        let model = try decoder.decode(CloudModel.self, from: data)
-
-        // Imported model configurations must be treated as a new local object.
-        // Otherwise, an exported file can collide with an existing (or soft-deleted) row and
-        // end up being ignored by diffing logic, showing a "success" toast with no visible data.
+        let model = try PropertyListDecoder().decode(CloudModel.self, from: Data(contentsOf: url))
+        let now = dateProvider()
         model.update(\.deviceId, to: Storage.deviceId)
         model.update(\.objectId, to: UUID().uuidString)
         model.update(\.removed, to: false)
-
-        let now = dateProvider()
         model.update(\.creation, to: now)
         model.update(\.modified, to: now)
-
         insertCloudModel(model)
         return model
     }

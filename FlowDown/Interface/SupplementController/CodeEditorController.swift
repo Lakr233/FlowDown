@@ -1,83 +1,302 @@
-//
-//  CodeEditorController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2/24/25.
-//
-
+import AlertController
 import RunestoneEditor
+import Storage
 import UIKit
+import WebKit
+
+extension UIViewController {
+    @objc func dismissOrPop() {
+        if let nav = navigationController, nav.viewControllers.first !== self { nav.popViewController(animated: true) }
+        else { dismiss(animated: true) }
+    }
+
+    func presentOKAlert(title: String.LocalizationValue, message: String.LocalizationValue) {
+        let alert = AlertViewController(title: title, message: message) { context in
+            context.allowSimpleDispose()
+            context.addAction(title: "OK", attribute: .accent) { context.dispose() }
+        }
+        present(alert, animated: true)
+    }
+}
 
 class CodeEditorController: UIViewController {
     let textView = RunestoneEditorView.new()
-
-    lazy var doneBarButtonItem: UIBarButtonItem = .init(
-        barButtonSystemItem: .done,
-        target: self,
-        action: #selector(done),
-    )
-    lazy var cancelBarButtonItem: UIBarButtonItem = .init(
-        barButtonSystemItem: .cancel,
-        target: self,
-        action: #selector(dispose),
-    )
+    private var collector: ((String) -> Void)?
+    lazy var doneBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(done))
+    lazy var cancelBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(dismissOrPop))
 
     init(language: String? = nil, text: String) {
         super.init(nibName: nil, bundle: nil)
-
         textView.clipsToBounds = true
         textView.alwaysBounceVertical = true
         textView.isEditable = true
         textView.text = text
         textView.apply(theme: TomorrowTheme())
-
         navigationItem.rightBarButtonItems = [doneBarButtonItem]
-
-        if let language,
-           let languageObject = TreeSitterLanguage.language(withIdentifier: language)
-        {
-            textView.applyAsync(language: languageObject, text: text) {}
-        } else if let languageObject = TreeSitterLanguage.language(withIdentifier: "markdown") {
-            textView.applyAsync(language: languageObject, text: text) {}
-        }
+        let resolved = language.flatMap(TreeSitterLanguage.language(withIdentifier:)) ?? TreeSitterLanguage.language(withIdentifier: "markdown")
+        if let resolved { textView.applyAsync(language: resolved, text: text) {} }
     }
 
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError()
-    }
-
-    private var collector: ((String) -> Void)?
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-
         view.backgroundColor = .background
-
         view.addSubview(textView)
-        textView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
+        textView.snp.makeConstraints { $0.edges.equalToSuperview() }
         textView.textContainerInset.bottom = 400
     }
 
     @objc func done() {
-        if let collector { collector(textView.text) }
-        dispose()
-    }
-
-    @objc func dispose() {
-        if navigationController?.viewControllers.count == 1 {
-            dismiss(animated: true)
-        } else {
-            navigationController?.popViewController(animated: true)
-        }
+        collector?(textView.text)
+        dismissOrPop()
     }
 
     func collectEditedContent(_ block: @escaping (String) -> Void) {
-        assert(collector == nil)
-        assert(textView.isEditable)
+        assert(collector == nil && textView.isEditable)
         collector = block
         navigationItem.leftBarButtonItems = [cancelBarButtonItem]
+    }
+}
+
+class JsonEditorController: CodeEditorController, TextViewDelegate {
+    var onTextDidChange: ((String) -> Void)?
+    private let initialText: String
+    private var didCommitEdit = false
+
+    var secondaryMenuBuilder: ((JsonEditorController) -> UIMenu)? {
+        didSet {
+            navigationItem.rightBarButtonItems = secondaryMenuBuilder.map {
+                [doneBarButtonItem, UIBarButtonItem(systemItem: .add, menu: $0(self))]
+            } ?? [doneBarButtonItem]
+        }
+    }
+
+    var currentDictionary: [String: Any] { (try? Self.applying({ _ in }, to: textView.text)) ?? [:] }
+
+    init(text: String) {
+        initialText = text
+        super.init(language: "json", text: text)
+    }
+
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        textView.editorDelegate = self
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        let isClosing = isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true
+        if isClosing, !didCommitEdit { onTextDidChange?(initialText) }
+    }
+
+    func set(dic: [String: Any]) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: dic, options: [.prettyPrinted, .sortedKeys])
+            guard let text = String(data: data, encoding: .utf8) else { throw NSError() }
+            textView.text = text
+            onTextDidChange?(textView.text)
+        } catch {
+            presentOKAlert(title: "Error", message: .init(error.localizedDescription))
+        }
+    }
+
+    override func done() {
+        if textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textView.text = "{}"
+            onTextDidChange?(textView.text)
+        } else {
+            guard parseObject() != nil else { return }
+            Logger.ui.infoFile("JsonEditorController done with valid JSON object")
+        }
+        didCommitEdit = true
+        super.done()
+    }
+
+    func updateValue(_ callback: (_ temporaryDictionary: inout [String: Any]) -> Void) {
+        if let dict = parseObject(callback) { set(dic: dict) }
+    }
+
+    private func parseObject(_ callback: (_ temporaryDictionary: inout [String: Any]) -> Void = { _ in }) -> [String: Any]? {
+        do {
+            return try Self.applying(callback, to: textView.text)
+        } catch {
+            presentOKAlert(title: "Error", message: .init(String(localized: "Unable to parse JSON: \(error.localizedDescription)")))
+            return nil
+        }
+    }
+
+    static func applying(_ callback: (_ temporaryDictionary: inout [String: Any]) -> Void, to text: String) throws -> [String: Any] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var dict: [String: Any] = [:]
+        if !trimmed.isEmpty {
+            guard let object = try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] else {
+                throw NSError(
+                    domain: "JSONValidation", code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: String(localized: "JSON must be an object (dictionary), not an array or primitive.")],
+                )
+            }
+            dict = object
+        }
+        callback(&dict)
+        return dict
+    }
+
+    func textViewDidChange(_ textView: TextView) { onTextDidChange?(textView.text) }
+}
+
+class JsonStringMapEditorController: CodeEditorController {
+    init(text: String) { super.init(language: "json", text: text) }
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    override func done() {
+        if textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textView.text = "{}"
+            super.done()
+            return
+        }
+        guard let data = textView.text.data(using: .utf8) else {
+            presentOKAlert(title: "Error", message: "Unable to decode text into data.")
+            return
+        }
+        do {
+            let object = try JSONDecoder().decode([String: String].self, from: data)
+            Logger.ui.infoFile("JsonStringMapEditorController done with object: \(object)")
+        } catch {
+            presentOKAlert(title: "Error", message: "Unable to decode string key value map from text: \(error.localizedDescription)")
+            return
+        }
+        super.done()
+    }
+}
+
+class HTMLPreviewController: UIViewController {
+    private let content: String
+    let indicator = UIActivityIndicatorView(style: .medium)
+    var webView: WKWebView?
+
+    init(content: String) {
+        self.content = content
+        super.init(nibName: nil, bundle: nil)
+        title = String(localized: "Preview")
+    }
+
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .background
+        view.addSubview(indicator)
+        indicator.snp.makeConstraints { $0.center.equalToSuperview() }
+        indicator.startAnimating()
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        view.addSubview(webView)
+        webView.snp.makeConstraints { $0.edges.equalToSuperview() }
+        webView.loadHTMLString(content, baseURL: nil)
+        webView.alpha = 0
+        self.webView = webView
+        navigationItem.rightBarButtonItems = [UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(dismissOrPop))]
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        UIView.animate(withDuration: 0.3) {
+            self.webView?.alpha = 1
+            self.indicator.alpha = 0
+        } completion: { _ in self.indicator.removeFromSuperview() }
+    }
+}
+
+#if targetEnvironment(macCatalyst)
+    typealias ContentHolderController = AlertBaseController
+#else
+    typealias ContentHolderController = FadeBarNavigationController
+#endif
+
+class TextEditorController: ContentHolderController {
+    let rootController = TextEditorContentController()
+
+    init(text: String, readOnly: Bool = false, onSave: ((String) -> Void)? = nil) {
+        #if targetEnvironment(macCatalyst)
+            super.init(rootViewController: UINavigationController(rootViewController: rootController), preferredWidth: 555, preferredHeight: 555)
+        #else
+            super.init(rootViewController: rootController)
+            modalTransitionStyle = .coverVertical
+            modalPresentationStyle = .formSheet
+            preferredContentSize = CGSize(width: 555, height: 555 - navigationBar.frame.height)
+            isModalInPresentation = true
+        #endif
+        rootController.text = text
+        if let onSave { rootController.callback = onSave }
+        if readOnly {
+            rootController.title = String(localized: "Text Viewer")
+            #if targetEnvironment(macCatalyst)
+                shouldDismissWhenTappedAround = true
+                shouldDismissWhenEscapeKeyPressed = true
+            #endif
+        }
+    }
+
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    #if !targetEnvironment(macCatalyst)
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .white
+        }
+    #endif
+}
+
+class TextEditorContentController: UIViewController {
+    var text = ""
+    var callback: (String) -> Void = { _ in }
+    let textView = UITextView()
+
+    init() {
+        super.init(nibName: nil, bundle: nil)
+        title = String(localized: "Text Editor")
+    }
+
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .background
+        textView.showsHorizontalScrollIndicator = false
+        textView.textColor = .label
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .init(inset: 10)
+        textView.textContainer.lineBreakMode = .byTruncatingTail
+        textView.textContainer.lineFragmentPadding = .zero
+        textView.font = .preferredFont(forTextStyle: .body)
+        textView.clipsToBounds = true
+        view.addSubview(textView)
+        textView.snp.makeConstraints { make in
+            make.top.leading.right.equalToSuperview()
+            make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
+        }
+        assert(navigationController != nil)
+        navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak self] _ in self?.done() })
+        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.dismissOrPop() })
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        textView.text = text
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        textView.becomeFirstResponder()
+    }
+
+    open func done() {
+        callback(textView.text)
+        dismissOrPop()
     }
 }

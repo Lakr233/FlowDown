@@ -1,37 +1,17 @@
-//
-//  SettingController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2025/1/2.
-//
-
 import AlertController
 import UIKit
 
 #if targetEnvironment(macCatalyst)
     class SettingController: AlertBaseController {
         override open var keyCommands: [UIKeyCommand]? {
-            [
-                UIKeyCommand(
-                    title: NSLocalizedString("Back", comment: ""),
-                    action: #selector(escapePressed), // escape
-                    input: "\u{1b}",
-                    modifierFlags: [],
-                    propertyList: nil,
-                ),
-            ]
+            [UIKeyCommand(title: NSLocalizedString("Back", comment: ""), action: #selector(escapePressed), input: "\u{1b}", modifierFlags: [], propertyList: nil)]
         }
 
-        var content: NavigationController! = .init()
+        var content: NavigationController!
 
         override convenience init() {
             let nav = NavigationController()
-            self.init(
-                rootViewController: nav,
-                preferredWidth: 600,
-                preferredHeight: 600,
-            )
-
+            self.init(rootViewController: nav, preferredWidth: 600, preferredHeight: 600)
             content = nav
             shouldDismissWhenTappedAround = false
             shouldDismissWhenEscapeKeyPressed = true
@@ -44,11 +24,7 @@ import UIKit
 
         @objc override func escapePressed() {
             guard presentedViewController == nil else { return }
-            if content.viewControllers.count > 1 {
-                content.popViewController(animated: true)
-            } else {
-                dismiss(animated: true)
-            }
+            if content.viewControllers.count > 1 { content.popViewController(animated: true) } else { dismiss(animated: true) }
         }
 
         class NavigationController: UINavigationController {
@@ -60,9 +36,7 @@ import UIKit
             }
 
             @available(*, unavailable)
-            required init?(coder _: NSCoder) {
-                fatalError()
-            }
+            required init?(coder _: NSCoder) { fatalError() }
 
             override func viewDidLoad() {
                 super.viewDidLoad()
@@ -73,9 +47,7 @@ import UIKit
                 super.viewWillAppear(animated)
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(100))
-                    UIView.animate(withDuration: 0.25) {
-                        self.view.alpha = 1
-                    }
+                    UIView.animate(withDuration: 0.25) { self.view.alpha = 1 }
                 }
             }
         }
@@ -91,36 +63,21 @@ import UIKit
         }
 
         @available(*, unavailable)
-        required init?(coder _: NSCoder) {
-            fatalError()
-        }
+        required init?(coder _: NSCoder) { fatalError() }
     }
 #endif
 
 extension SettingController {
     enum EntryPage {
-        case general
-        case inference
         case chatTemplateEditor(templateIdentifier: ChatTemplate.ID)
         case modelManagement
-        case modelEditor(model: ModelManager.ModelIdentifier)
         case tools
-        case dataControl
-        case permissionList
-        case contactUs
     }
 
     private static var nextEntryPage: EntryPage?
-
-    static func setNextEntryPage(_ page: EntryPage) {
-        nextEntryPage = page
-    }
-
+    static func setNextEntryPage(_ page: EntryPage) { nextEntryPage = page }
     static func getNextEntryPage() -> EntryPage? {
-        if let ret = nextEntryPage {
-            nextEntryPage = nil
-            return ret
-        }
-        return nil
+        defer { nextEntryPage = nil }
+        return nextEntryPage
     }
 }

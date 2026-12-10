@@ -1,369 +1,215 @@
-//
-//  MCPOAuthHTTPClient.swift
-//  FlowDown
-//
-
 import Foundation
 import MCP
 
-/// The network half of MCP authorization: RFC 9728/8414 discovery, RFC 7591
-/// dynamic registration and RFC 6749 token requests with RFC 8707 resource
-/// indicators. The SDK keeps its versions of these internal, so FlowDown
-/// carries its own; URL construction reuses the SDK's public helpers.
+struct MCPOAuthDiscovery: Equatable {
+    var endpoint, resource, issuer, authorizationEndpoint, tokenEndpoint: URL
+    var registrationEndpoint: URL?
+    var scopes: [String]?
+}
+
 struct MCPOAuthHTTPClient {
-    let session: URLSession
-    private let discovery = DefaultOAuthMetadataDiscovery()
-
-    init(session: URLSession) {
-        self.session = session
-    }
-
-    // MARK: - Discovery
-
-    func canonicalResource(for endpoint: URL) throws -> URL {
-        do {
-            return try discovery.canonicalResourceURI(from: endpoint)
-        } catch {
-            throw MCPOAuthError.insecureEndpoint
-        }
-    }
-
-    func discover(endpoint: URL, resourceMetadataURL: URL? = nil) async throws -> MCPOAuthDiscovery {
-        let canonical = try canonicalResource(for: endpoint)
-
-        var candidates: [URL] = []
-        if let resourceMetadataURL, Self.isSecure(resourceMetadataURL) {
-            candidates.append(resourceMetadataURL)
-        }
-        candidates.append(contentsOf: discovery.protectedResourceMetadataURLs(for: endpoint))
-
-        var resourceMetadata: MCPOAuthProtectedResourceMetadata?
-        for url in candidates {
-            if let metadata: MCPOAuthProtectedResourceMetadata = try await fetchJSON(url) {
-                resourceMetadata = metadata
-                break
-            }
-        }
-        guard let resourceMetadata else {
-            throw MCPOAuthError.discoveryFailed("no protected resource metadata")
-        }
-
-        var resource = canonical
-        if let advertised = resourceMetadata.resource, let advertisedURL = URL(string: advertised) {
-            // A metadata document for some other resource must not redirect
-            // our tokens there (RFC 9728 §3.3).
-            guard discovery.protectedResourceMatches(resource: advertisedURL, endpoint: canonical) else {
-                throw MCPOAuthError.discoveryFailed("metadata is for a different resource")
-            }
-            resource = advertisedURL
-        }
-
-        guard let issuerString = resourceMetadata.authorizationServers?.first,
-              let issuer = URL(string: issuerString),
-              Self.isSecure(issuer)
-        else {
-            throw MCPOAuthError.discoveryFailed("no authorization server")
-        }
-
-        var serverMetadata: MCPOAuthServerMetadata?
-        for url in discovery.authorizationServerMetadataURLs(for: issuer) {
-            if let metadata: MCPOAuthServerMetadata = try await fetchJSON(url) {
-                serverMetadata = metadata
-                break
-            }
-        }
-        guard let serverMetadata else {
-            throw MCPOAuthError.discoveryFailed("no authorization server metadata")
-        }
-        if let advertisedIssuer = serverMetadata.issuer,
-           Self.trimmed(advertisedIssuer) != Self.trimmed(issuer.absoluteString)
-        {
-            throw MCPOAuthError.discoveryFailed("issuer mismatch")
-        }
-        guard let authorizationEndpoint = serverMetadata.authorizationEndpoint.flatMap(URL.init(string:)),
-              let tokenEndpoint = serverMetadata.tokenEndpoint.flatMap(URL.init(string:)),
-              Self.isSecure(authorizationEndpoint), Self.isSecure(tokenEndpoint)
-        else {
-            throw MCPOAuthError.discoveryFailed("missing or insecure endpoints")
-        }
-        // MCP requires S256 and requires refusing servers that do not say so.
-        guard serverMetadata.codeChallengeMethodsSupported?.contains("S256") == true else {
-            throw MCPOAuthError.pkceUnsupported
-        }
-        let registrationEndpoint = serverMetadata.registrationEndpoint
-            .flatMap(URL.init(string:))
-            .flatMap { Self.isSecure($0) ? $0 : nil }
-
-        return MCPOAuthDiscovery(
-            endpoint: endpoint,
-            resource: resource,
-            issuer: issuer,
-            authorizationEndpoint: authorizationEndpoint,
-            tokenEndpoint: tokenEndpoint,
-            registrationEndpoint: registrationEndpoint,
-            scopes: resourceMetadata.scopesSupported,
-        )
-    }
-
-    // MARK: - Dynamic Client Registration
-
-    func register(
-        at registrationEndpoint: URL,
-        discovery: MCPOAuthDiscovery,
-        redirectURI: URL,
-        clientName: String,
-    ) async throws -> MCPOAuthClientRecord {
-        var request = URLRequest(url: registrationEndpoint)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let body: [String: Any] = [
-            "client_name": clientName,
-            "redirect_uris": [redirectURI.absoluteString],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200 ..< 300).contains(status) else {
-            throw MCPOAuthError.registrationFailed(Self.describeError(data, status: status))
-        }
-        struct Registration: Decodable {
-            var client_id: String
-            var client_secret: String?
-            var token_endpoint_auth_method: String?
-        }
-        guard let registration = try? JSONDecoder().decode(Registration.self, from: data),
-              !registration.client_id.isEmpty
-        else {
-            throw MCPOAuthError.registrationFailed("invalid response")
-        }
-        let method = registration.token_endpoint_auth_method
-            ?? (registration.client_secret == nil ? "none" : "client_secret_basic")
-        return MCPOAuthClientRecord(
-            clientID: registration.client_id,
-            clientSecret: registration.client_secret,
-            tokenEndpointAuthMethod: method,
-            source: .dynamic,
-            issuer: discovery.issuer.absoluteString,
-            endpoint: discovery.endpoint.absoluteString,
-        )
-    }
-
-    // MARK: - Token Endpoint
-
-    func exchangeCode(
-        _ code: String,
-        verifier: String,
-        redirectURI: URL,
-        discovery: MCPOAuthDiscovery,
-        client: MCPOAuthClientRecord,
-    ) async throws -> MCPOAuthTokenRecord {
-        let response = try await tokenRequest(
-            tokenEndpoint: discovery.tokenEndpoint,
-            parameters: [
-                "grant_type": "authorization_code",
-                "code": code,
-                "code_verifier": verifier,
-                "redirect_uri": redirectURI.absoluteString,
-                "resource": discovery.resource.absoluteString,
-            ],
-            client: client,
-        )
-        return makeRecord(
-            response,
-            endpoint: discovery.endpoint,
-            resource: discovery.resource.absoluteString,
-            issuer: discovery.issuer.absoluteString,
-            tokenEndpoint: discovery.tokenEndpoint,
-            clientID: client.clientID,
-            previous: nil,
-        )
-    }
-
-    func refresh(
-        _ record: MCPOAuthTokenRecord,
-        endpoint: URL,
-        client: MCPOAuthClientRecord,
-    ) async throws -> MCPOAuthTokenRecord {
-        guard let refreshToken = record.refreshToken,
-              let tokenEndpoint = record.tokenEndpoint.flatMap(URL.init(string:)),
-              Self.isSecure(tokenEndpoint)
-        else {
-            throw MCPOAuthError.tokenRequestFailed("no refresh token")
-        }
-        var parameters = [
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "resource": record.resource,
-        ]
-        if !record.scopes.isEmpty {
-            parameters["scope"] = record.scopes.joined(separator: " ")
-        }
-        let response = try await tokenRequest(
-            tokenEndpoint: tokenEndpoint,
-            parameters: parameters,
-            client: client,
-        )
-        return makeRecord(
-            response,
-            endpoint: endpoint,
-            resource: record.resource,
-            issuer: record.issuer,
-            tokenEndpoint: tokenEndpoint,
-            clientID: client.clientID,
-            previous: record,
-        )
-    }
-
-    /// Thrown by the token endpoint for a grant it rejected outright
-    /// (`invalid_grant`, `invalid_client`, …), as opposed to a transport
-    /// failure that may pass.
     struct TokenRejected: Swift.Error, LocalizedError {
         let status: Int
         let message: String
-
-        var errorDescription: String? {
-            MCPOAuthError.tokenRequestFailed(message).errorDescription
-        }
+        var errorDescription: String? { MCPOAuthError.tokenRequestFailed(message).errorDescription }
     }
 
-    private func tokenRequest(
-        tokenEndpoint: URL,
-        parameters: [String: String],
-        client: MCPOAuthClientRecord,
-    ) async throws -> MCPOAuthTokenResponse {
-        var parameters = parameters
-        var request = URLRequest(url: tokenEndpoint)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+    private struct ProtectedResourceMetadata: Decodable {
+        var resource: String?
+        var authorizationServers, scopesSupported: [String]?
+    }
+    private struct ServerMetadata: Decodable {
+        var issuer, authorizationEndpoint, tokenEndpoint, registrationEndpoint: String?
+        var codeChallengeMethodsSupported: [String]?
+    }
+    private struct TokenResponse: Decodable {
+        var accessToken: String
+        var tokenType, refreshToken, scope: String?
+        var expiresIn: Double?
+    }
+    private struct Registration: Decodable {
+        var clientId: String
+        var clientSecret, tokenEndpointAuthMethod: String?
+    }
+    private struct ErrorBody: Decodable {
+        var error, errorDescription: String?
+    }
 
+    private static let snakeCaseDecoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }()
+
+    let session: URLSession
+    private let discovery = DefaultOAuthMetadataDiscovery()
+    init(session: URLSession) { self.session = session }
+
+    func discover(endpoint: URL, resourceMetadataURL: URL? = nil) async throws -> MCPOAuthDiscovery {
+        let canonical: URL
+        do { canonical = try discovery.canonicalResourceURI(from: endpoint) } catch { throw MCPOAuthError.insecureEndpoint }
+
+        var candidates = discovery.protectedResourceMetadataURLs(for: endpoint)
+        if let resourceMetadataURL, Self.isSecure(resourceMetadataURL) { candidates.insert(resourceMetadataURL, at: 0) }
+        guard let resourceMeta: ProtectedResourceMetadata = try await fetchFirstJSON(candidates) else {
+            throw MCPOAuthError.discoveryFailed("no protected resource metadata")
+        }
+        var resource = canonical
+        if let advertised = resourceMeta.resource.flatMap(URL.init(string:)) {
+            // RFC 9728 §3.3: refuse metadata pointing at another resource.
+            guard discovery.protectedResourceMatches(resource: advertised, endpoint: canonical) else {
+                throw MCPOAuthError.discoveryFailed("metadata is for a different resource")
+            }
+            resource = advertised
+        }
+        guard let issuer = resourceMeta.authorizationServers?.first.flatMap(URL.init(string:)), Self.isSecure(issuer) else {
+            throw MCPOAuthError.discoveryFailed("no authorization server")
+        }
+        guard let serverMeta: ServerMetadata = try await fetchFirstJSON(discovery.authorizationServerMetadataURLs(for: issuer)) else {
+            throw MCPOAuthError.discoveryFailed("no authorization server metadata")
+        }
+        if let advertised = serverMeta.issuer, Self.trimmed(advertised) != Self.trimmed(issuer.absoluteString) {
+            throw MCPOAuthError.discoveryFailed("issuer mismatch")
+        }
+        guard let authEndpoint = serverMeta.authorizationEndpoint.flatMap(URL.init(string:)),
+              let tokenEndpoint = serverMeta.tokenEndpoint.flatMap(URL.init(string:)),
+              Self.isSecure(authEndpoint), Self.isSecure(tokenEndpoint)
+        else { throw MCPOAuthError.discoveryFailed("missing or insecure endpoints") }
+        guard serverMeta.codeChallengeMethodsSupported?.contains("S256") == true else { throw MCPOAuthError.pkceUnsupported }
+
+        return MCPOAuthDiscovery(
+            endpoint: endpoint, resource: resource, issuer: issuer, authorizationEndpoint: authEndpoint, tokenEndpoint: tokenEndpoint,
+            registrationEndpoint: serverMeta.registrationEndpoint.flatMap(URL.init(string:)).flatMap { Self.isSecure($0) ? $0 : nil },
+            scopes: resourceMeta.scopesSupported,
+        )
+    }
+
+    func register(at registrationEndpoint: URL, discovery: MCPOAuthDiscovery, redirectURI: URL, clientName: String) async throws -> MCPOAuthClientRecord {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "client_name": clientName, "redirect_uris": [redirectURI.absoluteString],
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"], "token_endpoint_auth_method": "none",
+        ] as [String: Any])
+        let (data, status) = try await post(registrationEndpoint, contentType: "application/json", body: body)
+        guard (200 ..< 300).contains(status) else { throw MCPOAuthError.registrationFailed(Self.describeError(data, status: status)) }
+        guard let reg = try? Self.snakeCaseDecoder.decode(Registration.self, from: data), !reg.clientId.isEmpty else {
+            throw MCPOAuthError.registrationFailed("invalid response")
+        }
+        return MCPOAuthClientRecord(
+            clientID: reg.clientId, clientSecret: reg.clientSecret,
+            tokenEndpointAuthMethod: reg.tokenEndpointAuthMethod ?? (reg.clientSecret == nil ? "none" : "client_secret_basic"),
+            source: .dynamic, issuer: discovery.issuer.absoluteString, endpoint: discovery.endpoint.absoluteString,
+        )
+    }
+
+    func exchangeCode(_ code: String, verifier: String, redirectURI: URL, discovery: MCPOAuthDiscovery, client: MCPOAuthClientRecord) async throws -> MCPOAuthTokenRecord {
+        try await requestTokenRecord(
+            tokenEndpoint: discovery.tokenEndpoint,
+            parameters: [
+                "grant_type": "authorization_code", "code": code, "code_verifier": verifier,
+                "redirect_uri": redirectURI.absoluteString, "resource": discovery.resource.absoluteString,
+            ],
+            endpoint: discovery.endpoint, resource: discovery.resource.absoluteString,
+            issuer: discovery.issuer.absoluteString, client: client, previous: nil,
+        )
+    }
+
+    func refresh(_ record: MCPOAuthTokenRecord, endpoint: URL, client: MCPOAuthClientRecord) async throws -> MCPOAuthTokenRecord {
+        guard let refreshToken = record.refreshToken, let tokenEndpoint = record.tokenEndpoint.flatMap(URL.init(string:)), Self.isSecure(tokenEndpoint) else {
+            throw MCPOAuthError.tokenRequestFailed("no refresh token")
+        }
+        var parameters = ["grant_type": "refresh_token", "refresh_token": refreshToken, "resource": record.resource]
+        if !record.scopes.isEmpty { parameters["scope"] = record.scopes.joined(separator: " ") }
+        return try await requestTokenRecord(
+            tokenEndpoint: tokenEndpoint, parameters: parameters, endpoint: endpoint,
+            resource: record.resource, issuer: record.issuer, client: client, previous: record,
+        )
+    }
+
+    private func requestTokenRecord(
+        tokenEndpoint: URL, parameters: [String: String], endpoint: URL, resource: String,
+        issuer: String?, client: MCPOAuthClientRecord, previous: MCPOAuthTokenRecord?,
+    ) async throws -> MCPOAuthTokenRecord {
+        var parameters = parameters
+        var authHeader: String?
         switch (client.tokenEndpointAuthMethod, client.clientSecret) {
         case let ("client_secret_post", secret?):
             parameters["client_id"] = client.clientID
             parameters["client_secret"] = secret
         case let (_, secret?) where client.tokenEndpointAuthMethod != "none":
-            // RFC 6749 §2.3.1: both parts are form-encoded before Basic.
             let credentials = "\(Self.formEncode(client.clientID)):\(Self.formEncode(secret))"
-            request.setValue(
-                "Basic \(Data(credentials.utf8).base64EncodedString())",
-                forHTTPHeaderField: "Authorization",
-            )
+            authHeader = "Basic \(Data(credentials.utf8).base64EncodedString())"
         default:
             parameters["client_id"] = client.clientID
         }
-        request.httpBody = Data(Self.formBody(parameters).utf8)
-
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, status) = try await post(
+            tokenEndpoint, contentType: "application/x-www-form-urlencoded",
+            body: Data(Self.formBody(parameters).utf8), authorization: authHeader,
+        )
         guard (200 ..< 300).contains(status) else {
             let message = Self.describeError(data, status: status)
-            if (400 ..< 500).contains(status) {
-                throw TokenRejected(status: status, message: message)
-            }
+            if (400 ..< 500).contains(status) { throw TokenRejected(status: status, message: message) }
             throw MCPOAuthError.tokenRequestFailed(message)
         }
-        guard let token = try? JSONDecoder().decode(MCPOAuthTokenResponse.self, from: data),
-              !token.accessToken.isEmpty
-        else {
+        guard let token = try? Self.snakeCaseDecoder.decode(TokenResponse.self, from: data), !token.accessToken.isEmpty else {
             throw MCPOAuthError.tokenRequestFailed("invalid response")
         }
         if let type = token.tokenType, type.lowercased() != "bearer" {
             throw MCPOAuthError.tokenRequestFailed("unsupported token type \(type)")
         }
-        return token
-    }
-
-    private func makeRecord(
-        _ response: MCPOAuthTokenResponse,
-        endpoint: URL,
-        resource: String,
-        issuer: String?,
-        tokenEndpoint: URL,
-        clientID: String,
-        previous: MCPOAuthTokenRecord?,
-    ) -> MCPOAuthTokenRecord {
-        MCPOAuthTokenRecord(
-            endpoint: endpoint.absoluteString,
-            resource: resource,
-            issuer: issuer,
-            accessToken: response.accessToken,
-            // A refresh response may omit the refresh token, which means the
-            // old one stays valid (RFC 6749 §6).
-            refreshToken: response.refreshToken ?? previous?.refreshToken,
-            expiresAt: response.expiresIn.map { Date.now.addingTimeInterval($0) },
-            scopes: response.scope.map { $0.split(separator: " ").map(String.init) } ?? previous?.scopes ?? [],
-            clientID: clientID,
-            tokenEndpoint: tokenEndpoint.absoluteString,
+        return MCPOAuthTokenRecord(
+            endpoint: endpoint.absoluteString, resource: resource, issuer: issuer, accessToken: token.accessToken,
+            refreshToken: token.refreshToken ?? previous?.refreshToken,
+            expiresAt: token.expiresIn.map { Date.now.addingTimeInterval($0) },
+            scopes: token.scope.map { $0.split(separator: " ").map(String.init) } ?? previous?.scopes ?? [],
+            clientID: client.clientID, tokenEndpoint: tokenEndpoint.absoluteString,
         )
     }
 
-    // MARK: - Helpers
-
-    private func fetchJSON<T: Decodable>(_ url: URL) async throws -> T? {
+    private func post(_ url: URL, contentType: String, body: Data, authorization: String? = nil) async throws -> (Data, Int) {
         var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch {
-            return nil
-        }
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
+        if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
+        request.httpBody = body
+        let (data, response) = try await session.data(for: request)
+        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
-    /// HTTPS, or plain HTTP to a loopback host for local development.
+    private func fetchFirstJSON<T: Decodable>(_ urls: [URL]) async throws -> T? {
+        for url in urls {
+            var request = URLRequest(url: url)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            do {
+                let (data, response) = try await session.data(for: request)
+                if (response as? HTTPURLResponse)?.statusCode == 200,
+                   let decoded = try? Self.snakeCaseDecoder.decode(T.self, from: data)
+                { return decoded }
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
+            } catch { continue }
+        }
+        return nil
+    }
+
     static func isSecure(_ url: URL) -> Bool {
         switch url.scheme?.lowercased() {
-        case "https":
-            return url.host?.isEmpty == false
-        case "http":
-            let host = url.host?.lowercased() ?? ""
-            return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
-        default:
-            return false
+        case "https": url.host?.isEmpty == false
+        case "http": ["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host?.lowercased() ?? "")
+        default: false
         }
     }
 
-    private static func trimmed(_ string: String) -> String {
-        string.hasSuffix("/") ? String(string.dropLast()) : string
-    }
-
-    private static let formAllowed: CharacterSet = {
-        var set = CharacterSet.alphanumerics
-        set.insert(charactersIn: "-._~")
-        return set
-    }()
-
-    static func formEncode(_ string: String) -> String {
-        string.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? string
-    }
-
+    private static func trimmed(_ string: String) -> String { string.hasSuffix("/") ? String(string.dropLast()) : string }
+    private static let formAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+    static func formEncode(_ string: String) -> String { string.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? string }
     static func formBody(_ parameters: [String: String]) -> String {
-        parameters
-            .sorted { $0.key < $1.key }
-            .map { "\(formEncode($0.key))=\(formEncode($0.value))" }
-            .joined(separator: "&")
+        parameters.sorted { $0.key < $1.key }.map { "\(formEncode($0.key))=\(formEncode($0.value))" }.joined(separator: "&")
     }
 
     static func describeError(_ data: Data, status: Int) -> String {
-        struct ErrorBody: Decodable {
-            var error: String?
-            var error_description: String?
-        }
-        if let body = try? JSONDecoder().decode(ErrorBody.self, from: data), let error = body.error {
-            if let description = body.error_description, !description.isEmpty {
-                return "\(error): \(description)"
-            }
-            return error
+        if let body = try? snakeCaseDecoder.decode(ErrorBody.self, from: data), let error = body.error {
+            return body.errorDescription?.nilIfEmpty.map { "\(error): \($0)" } ?? error
         }
         return "HTTP \(status)"
     }

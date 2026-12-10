@@ -1,111 +1,67 @@
-//
-//  DataMaintenanceTests.swift
-//  FlowDownUnitTests
-//
-
 import Combine
 @testable import FlowDown
 import Foundation
 import Storage
 import Testing
 
-/// The file and settings work behind Clean Up and Reset on the Maintenance page.
 @Suite(.serialized)
 struct DataMaintenanceTests {
     @Test
     func removeContents_removesEverythingInsideAndKeepsTheDirectory() throws {
-        let directory = try Self.makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("file.txt")
-        let nested = directory.appendingPathComponent("nested/deeper", isDirectory: true)
-        try Data("file".utf8).write(to: file)
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        try Data("nested".utf8).write(to: nested.appendingPathComponent("item.bin"))
-
-        DataMaintenance.removeContents(of: directory)
-
-        #expect(FileManager.default.fileExists(atPath: directory.path))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+        let dir = try StorageUnitTestSupport.makeTempDir("DataMaintenanceTests")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try StorageUnitTestSupport.writeFiles(["file.txt": Data("file".utf8), "nested/deeper/item.bin": Data("nested".utf8)], in: dir)
+        DataMaintenance.removeContents(of: dir)
+        #expect(try FileManager.default.fileExists(atPath: dir.path) && FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
     }
 
     @Test
     func removeContents_keepsTheListedItemsAndSymbolicLinks() throws {
-        let directory = try Self.makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let kept = directory.appendingPathComponent("kept", isDirectory: true)
-        try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
-        try Data("kept".utf8).write(to: kept.appendingPathComponent("payload.asset"))
-        let target = try Self.makeDirectory()
-        defer { try? FileManager.default.removeItem(at: target) }
-        try Data("target".utf8).write(to: target.appendingPathComponent("outside.txt"))
-        let link = directory.appendingPathComponent("link")
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
-        try Data("removed".utf8).write(to: directory.appendingPathComponent("removed.txt"))
-
-        DataMaintenance.removeContents(of: directory, keeping: [kept])
-
-        let names = try Set(FileManager.default.contentsOfDirectory(atPath: directory.path))
-        #expect(names == ["kept", "link"])
-        #expect(FileManager.default.fileExists(atPath: kept.appendingPathComponent("payload.asset").path))
-        #expect(FileManager.default.fileExists(atPath: target.appendingPathComponent("outside.txt").path))
+        let (dir, target) = try (StorageUnitTestSupport.makeTempDir("DataMaintenanceTests"), StorageUnitTestSupport.makeTempDir("DataMaintenanceTests"))
+        defer { for url in [dir, target] { try? FileManager.default.removeItem(at: url) } }
+        try StorageUnitTestSupport.writeFiles(["kept/payload.asset": Data("kept".utf8), "removed.txt": Data("removed".utf8)], in: dir)
+        try StorageUnitTestSupport.writeFiles(["outside.txt": Data("target".utf8)], in: target)
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("link"), withDestinationURL: target)
+        let kept = dir.appendingPathComponent("kept", isDirectory: true)
+        DataMaintenance.removeContents(of: dir, keeping: [kept])
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: dir.path)) == ["kept", "link"])
+        #expect(FileManager.default.fileExists(atPath: kept.appendingPathComponent("payload.asset").path) && FileManager.default.fileExists(atPath: target.appendingPathComponent("outside.txt").path))
     }
 
     @Test
     func cleanUp_keepsThePayloadsTheSyncEngineIsSending() {
-        let temporary = FileManager.default.temporaryDirectory.standardizedFileURL
-        #expect(SyncEngine.temporaryDirectory.deletingLastPathComponent().standardizedFileURL == temporary)
+        #expect(SyncEngine.temporaryDirectory.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL)
     }
 
     @Test
     func removeAppFiles_keepsPreferencesAndTheDatabaseUntilItCloses() throws {
-        let root = try Self.makeDirectory()
+        let root = try StorageUnitTestSupport.makeTempDir("DataMaintenanceTests")
         defer { try? FileManager.default.removeItem(at: root) }
-        let documents = root.appendingPathComponent("Documents", isDirectory: true)
-        let library = root.appendingPathComponent("Library", isDirectory: true)
-        let temporary = root.appendingPathComponent("tmp", isDirectory: true)
-        let database = documents.appendingPathComponent("Objects.db", isDirectory: true)
-        let models = documents.appendingPathComponent("Models.Local/model/content", isDirectory: true)
-        let preferences = library.appendingPathComponent("Preferences", isDirectory: true)
-        let caches = library.appendingPathComponent("Caches", isDirectory: true)
-        let support = library.appendingPathComponent("Application Support/FlowDown/EvaluationSessions", isDirectory: true)
-        for directory in [database, models, preferences, caches, support, temporary] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        }
-        try Data("db".utf8).write(to: database.appendingPathComponent("database.db"))
-        try Data("weights".utf8).write(to: models.appendingPathComponent("weights.safetensors"))
-        try Data("plist".utf8).write(to: preferences.appendingPathComponent("wiki.qaq.flow.plist"))
-        try Data("cache".utf8).write(to: caches.appendingPathComponent("image.png"))
-        try Data("session".utf8).write(to: support.appendingPathComponent("session.json"))
-        try Data("temp".utf8).write(to: temporary.appendingPathComponent("export.zip"))
-
-        DataMaintenance.removeAppFiles(
-            documents: [documents],
-            library: [library],
-            temporary: temporary,
-            keeping: [database],
-        )
-
-        #expect(try FileManager.default.contentsOfDirectory(atPath: documents.path) == ["Objects.db"])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: library.path) == ["Preferences"])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty)
-        #expect(FileManager.default.fileExists(atPath: database.appendingPathComponent("database.db").path))
+        try StorageUnitTestSupport.writeFiles([
+            "Documents/Objects.db/database.db": Data("db".utf8),
+            "Documents/Models.Local/model/content/weights.safetensors": Data("weights".utf8),
+            "Library/Preferences/wiki.qaq.flow.plist": Data("plist".utf8),
+            "Library/Caches/image.png": Data("cache".utf8),
+            "Library/Application Support/FlowDown/EvaluationSessions/session.json": Data("session".utf8),
+            "tmp/export.zip": Data("temp".utf8),
+        ], in: root)
+        let (docs, lib, tmp) = (root.appendingPathComponent("Documents", isDirectory: true), root.appendingPathComponent("Library", isDirectory: true), root.appendingPathComponent("tmp", isDirectory: true))
+        let db = docs.appendingPathComponent("Objects.db", isDirectory: true)
+        DataMaintenance.removeAppFiles(documents: [docs], library: [lib], temporary: tmp, keeping: [db])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: docs.path) == ["Objects.db"] && FileManager.default.contentsOfDirectory(atPath: lib.path) == ["Preferences"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: tmp.path).isEmpty && FileManager.default.fileExists(atPath: db.appendingPathComponent("database.db").path))
     }
 
     @Test
     func resetSettings_removesEveryValueOfTheDomain() throws {
-        let suiteName = "DataMaintenanceTests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set(true, forKey: SyncEngine.syncEnabledDefaultsKey)
-        defaults.set("value", forKey: "wiki.qaq.some.setting")
-        defaults.set(Data("drafts".utf8), forKey: "wiki.qaq.conversation.editor.objects")
-
-        DataMaintenance.resetSettings(defaults: defaults, domain: suiteName)
-
-        #expect(defaults.persistentDomain(forName: suiteName)?.isEmpty ?? true)
-        #expect(defaults.object(forKey: SyncEngine.syncEnabledDefaultsKey) == nil)
-        #expect(defaults.object(forKey: "wiki.qaq.some.setting") == nil)
-        #expect(defaults.object(forKey: "wiki.qaq.conversation.editor.objects") == nil)
+        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("DataMaintenanceTests")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = [SyncEngine.syncEnabledDefaultsKey, "wiki.qaq.some.setting", "wiki.qaq.conversation.editor.objects"]
+        defaults.set(true, forKey: keys[0])
+        defaults.set("value", forKey: keys[1])
+        defaults.set(Data("drafts".utf8), forKey: keys[2])
+        DataMaintenance.resetSettings(defaults: defaults, domain: suite)
+        #expect((defaults.persistentDomain(forName: suite)?.isEmpty ?? true) && keys.allSatisfy { defaults.object(forKey: $0) == nil })
     }
 
     @Test
@@ -114,28 +70,14 @@ struct DataMaintenanceTests {
         let manager = ConversationManager.shared
         let saved = manager.temporaryEditorObjects
         defer { manager.temporaryEditorObjects = saved }
-        let identifier = "DataMaintenanceTests.\(UUID().uuidString)"
+        let id = "DataMaintenanceTests.\(UUID().uuidString)"
         var draft = RichEditorView.Object()
         draft.text = "unsent"
-        manager.setRichEditorObject(identifier: identifier, draft)
+        manager.setRichEditorObject(identifier: id, draft)
         var notified = false
-        let subscription = ConversationManager.removeAllEditorObjectsPublisher.sink { notified = true }
-        defer { subscription.cancel() }
-
+        let sub = ConversationManager.removeAllEditorObjectsPublisher.sink { notified = true }
+        defer { sub.cancel() }
         manager.removeAllEditorObjects()
-
-        #expect(manager.getRichEditorObject(identifier: identifier) == nil)
-        #expect(manager.temporaryEditorObjects.isEmpty)
-        #expect(notified)
-    }
-}
-
-private extension DataMaintenanceTests {
-    static func makeDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("DataMaintenanceTests", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
+        #expect(manager.getRichEditorObject(identifier: id) == nil && manager.temporaryEditorObjects.isEmpty && notified)
     }
 }

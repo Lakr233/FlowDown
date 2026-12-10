@@ -1,10 +1,3 @@
-//
-//  main.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2024/12/31.
-//
-
 import ConfigurableKit
 @_exported import Foundation
 @_exported import Logger
@@ -16,28 +9,14 @@ import Storage
 
 let logger = Logger.app
 _ = LogStore.shared
-
-let disposableResourcesDir = FileManager.default
-    .temporaryDirectory
-    .appendingPathComponent("DisposableResources")
+let disposableResourcesDir = FileManager.default.temporaryDirectory.appendingPathComponent("DisposableResources")
 
 private func boot() throws -> Never {
-    #if DEBUG
-        if let locale = ProcessInfo.processInfo.environment["FLOWDOWN_HARNESS_LOCALE"], !locale.isEmpty {
-            UserDefaults.standard.set([locale], forKey: "AppleLanguages")
-        }
-    #endif
     #if !targetEnvironment(simulator)
-        // refuse to run unsandboxed
-        let sandboxTestDir = URL(fileURLWithPath: "/tmp/sandbox.test.\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: sandboxTestDir.path, contents: nil, attributes: nil)
-        if FileManager.default.fileExists(atPath: sandboxTestDir.path) {
-            fatalError("this app should not run outside of sandbox which may cause trouble.")
-        }
+        RecoveryMode.assertSandboxed()
     #endif
 
-    let environment = try AppEnvironment.Container.live()
-    AppEnvironment.bootstrap(environment)
+    AppEnvironment.bootstrap(try AppEnvironment.Container.live())
 
     #if DEBUG
         logger.infoFile("running in DEBUG mode")
@@ -68,13 +47,7 @@ private func boot() throws -> Never {
 
     _ = ChatSelection.shared
 
-    _ = UIApplicationMain(
-        CommandLine.argc,
-        CommandLine.unsafeArgv,
-        nil,
-        NSStringFromClass(AppDelegate.self),
-    )
-
+    _ = UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))
     fatalError("UIApplicationMain returned unexpectedly.")
 }
 

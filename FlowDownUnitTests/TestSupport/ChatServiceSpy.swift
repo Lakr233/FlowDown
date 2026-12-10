@@ -3,7 +3,6 @@ import Foundation
 
 final class ChatServiceSpy: ChatService, @unchecked Sendable {
     let errorCollector = ErrorCollector.new()
-
     var chatHandler: @Sendable (ChatRequestBody) async throws -> ChatResponse
     var streamHandler: @Sendable (ChatRequestBody) async throws -> AnyAsyncSequence<ChatResponseChunk>
     private(set) var receivedBodies: [ChatRequestBody] = []
@@ -13,11 +12,7 @@ final class ChatServiceSpy: ChatService, @unchecked Sendable {
             ChatResponse(reasoning: "", text: "", images: [], tools: [])
         },
         streamHandler: @escaping @Sendable (ChatRequestBody) async throws -> AnyAsyncSequence<ChatResponseChunk> = { _ in
-            AnyAsyncSequence(
-                AsyncStream { continuation in
-                    continuation.finish()
-                },
-            )
+            AnyAsyncSequence(AsyncStream { $0.finish() })
         },
     ) {
         self.chatHandler = chatHandler
@@ -35,13 +30,9 @@ final class ChatServiceSpy: ChatService, @unchecked Sendable {
     }
 }
 
-func makeResponseStream(
-    _ chunks: [ChatResponseChunk],
-) -> AsyncThrowingStream<ChatResponseChunk, Error> {
+func makeResponseStream(_ chunks: [ChatResponseChunk]) -> AsyncThrowingStream<ChatResponseChunk, Error> {
     AsyncThrowingStream { continuation in
-        for chunk in chunks {
-            continuation.yield(chunk)
-        }
+        chunks.forEach { continuation.yield($0) }
         continuation.finish()
     }
 }
