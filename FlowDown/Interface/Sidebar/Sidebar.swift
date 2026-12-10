@@ -1,195 +1,166 @@
-//
-//  Sidebar.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 1/21/25.
-//
-
+import Combine
+import GlyphixTextFx
 import SnapKit
 import Storage
 import UIKit
 
-class Sidebar: UIView {
-    let brandingLabel = SidebarBrandingLabel()
+class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delegate {
+    let brandingLabel = BrandingLabel().with {
+        $0.font = .preferredFont(forTextStyle: .title3).bold
+        #if DEBUG
+            $0.text? += " 🐦"
+            $0.sizeToFit()
+        #endif
+    }
     let newChatButton = NewChatButton()
     let searchButton = SearchControllerOpenButton()
     let settingButton = SettingButton()
     let conversationSelectionView = ConversationSelectionView()
     let syncIndicator = SidebarSyncLabel()
-
+    private let spacing: CGFloat = 16
     #if !targetEnvironment(macCatalyst)
-        /// The soft edge under the header: from the top of the screen to
-        /// 16 pt below the new-chat button, clear of the first row at rest. The list runs up under it instead of stopping hard
-        /// below the header. Absent where `FloatingChrome.usesSystemScrollEdge`
-        /// (never, today): there the list's own scroll edge effect is the
-        /// edge (`topEdgeElements`).
-        let topEdgeBlur: ProgressiveBlurView? = FloatingChrome.usesSystemScrollEdge ? nil : ProgressiveBlurView()
-        /// Where `FloatingChrome.usesSystemScrollEdge`: holds the branding
-        /// label and the new-chat button, so the system runs the list's soft
-        /// top edge under them.
-        private let topEdgeElements: FloatingChromeElementContainer? =
-            FloatingChrome.usesSystemScrollEdge ? FloatingChromeElementContainer() : nil
+        let topEdgeBlur = ProgressiveBlurView()
         private var listTopConstraint: Constraint?
-        private let spacing: CGFloat = 16
     #endif
 
     init() {
         super.init(frame: .zero)
-
-        let spacing: CGFloat = 16
-
+        #if targetEnvironment(macCatalyst)
+            let (newChatView, newChatSize): (UIView, CGFloat) = (newChatButton, 32)
+        #else
+            let (newChatView, newChatSize) = (newChatButton.wrappedInFloatingButtonSurface(), FloatingChrome.buttonSize)
+        #endif
+        addSubview(conversationSelectionView)
         #if !targetEnvironment(macCatalyst)
-            // Under the header: the list, then the soft edge over it.
-            addSubview(conversationSelectionView)
-            if let topEdgeBlur {
-                addSubview(topEdgeBlur)
-            }
+            addSubview(topEdgeBlur)
         #endif
-
-        #if targetEnvironment(macCatalyst)
-            addSubview(brandingLabel)
-            addSubview(newChatButton)
-        #else
-            let newChatButtonSurface = newChatButton.wrappedInFloatingButtonSurface()
-            if let topEdgeElements {
-                addSubview(topEdgeElements)
-                topEdgeElements.addSubview(brandingLabel)
-                topEdgeElements.addSubview(newChatButtonSurface)
-            } else {
-                addSubview(brandingLabel)
-                addSubview(newChatButtonSurface)
-            }
-        #endif
-        addSubview(settingButton)
-        addSubview(searchButton)
-        addSubview(syncIndicator)
-
+        [brandingLabel, newChatView, settingButton, searchButton, syncIndicator].forEach(addSubview)
         newChatButton.delegate = self
-        #if targetEnvironment(macCatalyst)
-            brandingLabel.snp.makeConstraints { make in
-                make.left.top.equalToSuperview()
-                make.right.equalTo(newChatButton).offset(-spacing)
-            }
-            newChatButton.snp.makeConstraints { make in
-                make.right.equalToSuperview()
-                make.width.height.equalTo(32)
-                make.centerY.equalTo(brandingLabel.snp.centerY)
-            }
-        #else
-            // The floating button keeps the old 32 pt button's centre line
-            // and trailing edge; the branding row grows to its 44 pt.
-            newChatButtonSurface.snp.makeConstraints { make in
-                make.right.equalToSuperview()
-                make.width.height.equalTo(FloatingChrome.buttonSize)
-                make.centerY.equalTo(brandingLabel.snp.centerY)
-            }
-            // The header row's frame, in the sidebar: the container changes
-            // nothing about where the label and the button stand.
-            topEdgeElements?.snp.makeConstraints { make in
-                make.left.top.right.equalToSuperview()
-                make.bottom.greaterThanOrEqualTo(brandingLabel)
-                make.bottom.greaterThanOrEqualTo(newChatButtonSurface)
-                make.bottom.equalTo(newChatButtonSurface).priority(.high)
-            }
-            brandingLabel.snp.makeConstraints { make in
-                make.left.top.equalToSuperview()
-                make.right.equalTo(newChatButtonSurface.snp.left).offset(-spacing)
-            }
-        #endif
-
-        settingButton.snp.makeConstraints { make in
-            make.left.bottom.equalToSuperview()
-            make.width.height.equalTo(32)
-        }
-        searchButton.snp.makeConstraints { make in
-            make.width.height.equalTo(32)
-            make.right.bottom.equalToSuperview()
-        }
-
         searchButton.delegate = self
 
-        #if targetEnvironment(macCatalyst)
-            addSubview(conversationSelectionView)
-            conversationSelectionView.snp.makeConstraints { make in
-                make.top.equalTo(brandingLabel.snp.bottom).offset(spacing)
-                make.bottom.equalTo(settingButton.snp.top).offset(-spacing)
-                make.left.right.equalToSuperview()
-            }
-        #else
-            conversationSelectionView.tableView.contentInsetAdjustmentBehavior = .never
-            FloatingChrome.configureTopEdge(of: conversationSelectionView.tableView)
-            if let topEdgeElements {
-                FloatingChrome.addTopEdgeElements(in: topEdgeElements, over: conversationSelectionView.tableView)
-            }
-            conversationSelectionView.snp.makeConstraints { make in
-                listTopConstraint = make.top.equalToSuperview().constraint
-                make.bottom.equalTo(settingButton.snp.top).offset(-spacing)
-                make.left.right.equalToSuperview()
-            }
-        #endif
-
+        brandingLabel.snp.makeConstraints { make in
+            make.left.top.equalToSuperview()
+            make.right.equalTo(newChatView.snp.left).offset(-spacing)
+        }
+        newChatView.snp.makeConstraints { make in
+            make.right.equalToSuperview()
+            make.size.equalTo(newChatSize)
+            make.centerY.equalTo(brandingLabel)
+        }
+        settingButton.snp.makeConstraints { make in
+            make.left.bottom.equalToSuperview()
+            make.size.equalTo(32)
+        }
+        searchButton.snp.makeConstraints { make in
+            make.right.bottom.equalToSuperview()
+            make.size.equalTo(32)
+        }
         syncIndicator.snp.makeConstraints { make in
             make.bottom.equalToSuperview()
             make.left.equalTo(settingButton.snp.right).offset(8)
             make.right.equalTo(searchButton.snp.left).offset(-8)
             make.height.equalTo(32)
         }
+        #if !targetEnvironment(macCatalyst)
+            conversationSelectionView.tableView.contentInsetAdjustmentBehavior = .never
+            FloatingChrome.configureTopEdge(of: conversationSelectionView.tableView)
+        #endif
+        conversationSelectionView.snp.makeConstraints { make in
+            #if targetEnvironment(macCatalyst)
+                make.top.equalTo(brandingLabel.snp.bottom).offset(spacing)
+            #else
+                listTopConstraint = make.top.equalToSuperview().constraint
+            #endif
+            make.bottom.equalTo(settingButton.snp.top).offset(-spacing)
+            make.left.right.equalToSuperview()
+        }
     }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError()
-    }
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
     #if !targetEnvironment(macCatalyst)
         override func layoutSubviews() {
             super.layoutSubviews()
-            // The header is one level down with `topEdgeElements`; its frames
-            // are read below, so it is laid out first.
-            topEdgeElements?.layoutIfNeeded()
-
-            // The list and the edge reach up to the top of the screen, past
-            // the column's own top inset (the column does not clip them).
             let overshoot = max(0, window.map { convert(bounds.origin, to: $0).y } ?? 0)
-            let headerBottom = brandingLabel.frame.maxY
             let buttonBottom = newChatButton.convert(newChatButton.bounds, to: self).maxY
-
             if listTopConstraint?.layoutConstraints.first?.constant != -overshoot {
                 listTopConstraint?.update(offset: -overshoot)
                 setNeedsLayout()
             }
-
-            // The first row rests where it always did, below the header.
             let tableView = conversationSelectionView.tableView
-            let topInset = overshoot + headerBottom + spacing
+            let topInset = overshoot + brandingLabel.frame.maxY + spacing
             if tableView.contentInset.top != topInset {
                 let atTop = tableView.contentOffset.y <= -tableView.adjustedContentInset.top + 1
                 tableView.contentInset.top = topInset
                 tableView.verticalScrollIndicatorInsets.top = topInset
-                if atTop {
-                    tableView.contentOffset.y = -topInset
-                }
+                if atTop { tableView.contentOffset.y = -topInset }
             }
-
-            guard let topEdgeBlur else { return }
-
-            // The column sits inset from the screen's sides; the edge spans
-            // the whole width so no unblurred strip shows beside it (the
-            // part to the right lies under the chat card).
-            var leading: CGFloat = 0
-            var trailing: CGFloat = 0
-            if let window {
-                let frameInWindow = convert(bounds, to: window)
-                leading = max(0, frameInWindow.minX)
-                trailing = max(0, window.bounds.width - frameInWindow.maxX)
-            }
-
+            let frameInWindow = window.map { convert(bounds, to: $0) }
+            let leading = max(0, frameInWindow?.minX ?? 0)
+            let trailing = max(0, (window?.bounds.width ?? 0) - (frameInWindow?.maxX ?? 0))
             topEdgeBlur.layoutAsBarEdge(CGRect(
-                x: -leading,
-                y: -overshoot,
-                width: leading + bounds.width + trailing,
+                x: -leading, y: -overshoot, width: leading + bounds.width + trailing,
                 height: FloatingChrome.pageEdgeHeight(controlBottom: overshoot + buttonBottom),
             ))
         }
     #endif
+
+    func newChatDidCreated(_ identifier: Conversation.ID) {
+        ChatSelection.shared.select(identifier, options: [.collapseSidebar, .focusEditor])
+    }
+
+    func searchButtonDidTap() {
+        if let existing = parentViewController?.presentedViewController as? ConversationSearchController {
+            existing.contentController.searchField.becomeFirstResponder()
+            return
+        }
+        let controller = ConversationSearchController { id in
+            if let id { ChatSelection.shared.select(id, options: [.collapseSidebar]) }
+        }
+        parentViewController?.present(controller, animated: !controller.usesFloatingPanel)
+    }
+}
+
+class SidebarSyncLabel: UIView {
+    private static let formatter = RelativeDateTimeFormatter().with { $0.unitsStyle = .short }
+    let textLabel = GlyphixTextLabel().with {
+        $0.font = .preferredFont(forTextStyle: .caption1)
+        $0.textColor = .secondaryLabel
+        $0.alpha = 0.5
+        $0.isBlurEffectEnabled = true
+        $0.textAlignment = .center
+        $0.clipsToBounds = true
+    }
+    var cancellables = Set<AnyCancellable>()
+
+    init() {
+        super.init(frame: .zero)
+        addSubview(textLabel)
+        textLabel.snp.makeConstraints { $0.edges.equalToSuperview() }
+        for delay in [0.1, 1.0] {
+            NotificationCenter.default.publisher(for: SyncEngine.SyncStatusChanged)
+                .delay(for: .seconds(delay), scheduler: DispatchQueue.main)
+                .sink { [weak self] _ in self?.updateSyncStatus() }
+                .store(in: &cancellables)
+        }
+    }
+    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    func updateSyncStatus() {
+        if SyncEngine.isSynchronizing {
+            textLabel.text = String(localized: "Syncing with iCloud")
+        } else if let date = SyncEngine.LastSyncDate,
+                  // Offset by -1s so RelativeDateTimeFormatter never shows "in 0 sec".
+                  let dateText = Self.formatter.string(for: date.addingTimeInterval(-1))
+        {
+            textLabel.text = String(localized: "Last synced \(dateText)")
+        }
+        scheduleTextDismissal()
+    }
+
+    func scheduleTextDismissal() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(dismissText), object: nil)
+        perform(#selector(dismissText), with: nil, afterDelay: 3.0)
+    }
+
+    @objc func dismissText() { textLabel.text = "" }
 }

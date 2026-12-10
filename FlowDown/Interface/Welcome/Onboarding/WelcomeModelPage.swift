@@ -1,11 +1,5 @@
 // Copyright (c) 2026 OwnGoal Studio. MIT; see LICENSE beside this file.
-// Layout ported from Irisin's WelcomeRepositoriesController (grey notice over
-// an inset grouped list), through Apelin's WelcomeListPage. The rows are
-// FlowDown's.
-//
-//  WelcomeModelPage.swift
-//  FlowDown
-//
+// Layout ported from Irisin's WelcomeRepositoriesController through Apelin's WelcomeListPage.
 
 import ChatClientKit
 import Combine
@@ -13,54 +7,48 @@ import SnapKit
 import Storage
 import UIKit
 
-/// Choose a Model: the two Apple Intelligence switches from Settings >
-/// Inference where they exist, then a cloud service everywhere and a local
-/// download where MLX runs. Those two rows open the same pages Settings does,
-/// inside the welcome; a row that already has a model shows a checkmark. Next
-/// is always available.
-final class WelcomeModelPage: WelcomeListPage {
-    nonisolated enum Section: Hashable {
-        /// No rows: the introduction over the list.
-        case notice
-        case appleIntelligence
-        case other
-    }
+final class WelcomeModelPage: UIViewController, UITableViewDelegate {
+    nonisolated enum Section: Hashable { case notice, appleIntelligence, other }
+    nonisolated enum Row: Hashable { case appleIntelligence, privateCloudCompute, cloudModel, localModel }
 
-    nonisolated enum Row: Hashable {
-        case appleIntelligence
-        case privateCloudCompute
-        case cloudModel
-        case localModel
-    }
+    private let flow: WelcomeFlow
+    private let tableView = UITableView(frame: .zero, style: .insetGrouped)
+    private var cancellables: Set<AnyCancellable> = []
 
-    private lazy var dataSource = UITableViewDiffableDataSource<Section, Row>(
-        tableView: tableView,
-    ) { [unowned self] tableView, indexPath, row in
-        let cell = tableView.dequeueReusableCell(withIdentifier: "model", for: indexPath)
+    private lazy var dataSource = UITableViewDiffableDataSource<Section, Row>(tableView: tableView) { [unowned self] tv, indexPath, row in
+        let cell = tv.dequeueReusableCell(withIdentifier: "model", for: indexPath)
         configure(cell, for: row)
         return cell
     }
+    private lazy var appleIntelligenceSwitch = makeSwitch { ModelManager.shared.appleIntelligenceEnabled = $0 }
+    private lazy var privateCloudComputeSwitch = makeSwitch { ModelManager.shared.privateCloudComputeEnabled = $0 }
 
-    /// The switches in Settings > Inference, on the same stored values.
-    private lazy var appleIntelligenceSwitch = makeSwitch { isOn in
-        ModelManager.shared.appleIntelligenceEnabled = isOn
-    }
-
-    private lazy var privateCloudComputeSwitch = makeSwitch { isOn in
-        ModelManager.shared.privateCloudComputeEnabled = isOn
-    }
-
-    private var cancellables: Set<AnyCancellable> = []
-
-    override init(flow: WelcomeFlow) {
-        super.init(flow: flow)
+    init(flow: WelcomeFlow) {
+        self.flow = flow
+        super.init(nibName: nil, bundle: nil)
         title = String(localized: "Choose a Model")
+        navigationItem.largeTitleDisplayMode = .never
     }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("Use init(flow:)") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "model")
-        tableView.dataSource = dataSource
+        view.backgroundColor = WelcomeFlow.groupedBackground
+        tableView.with {
+            $0.backgroundColor = WelcomeFlow.groupedBackground
+            $0.delegate = self
+            $0.register(UITableViewCell.self, forCellReuseIdentifier: "model")
+            $0.dataSource = dataSource
+        }
+        let actionBar = WelcomeActionBar(title: String(localized: "Next")) { [weak self] in self?.flow.showSync() }
+        [tableView, actionBar].forEach(view.addSubview)
+        tableView.snp.makeConstraints { make in
+            make.top.leading.trailing.equalToSuperview()
+            make.bottom.equalTo(actionBar.snp.top)
+        }
+        actionBar.snp.makeConstraints { $0.leading.trailing.bottom.equalToSuperview() }
 
         var snapshot = NSDiffableDataSourceSnapshot<Section, Row>()
         snapshot.appendSections([.notice])
@@ -72,10 +60,6 @@ final class WelcomeModelPage: WelcomeListPage {
         snapshot.appendItems([.cloudModel, .localModel], toSection: .other)
         dataSource.apply(snapshot, animatingDifferences: false)
 
-        next { [weak self] in
-            self?.flow.showSync()
-        }
-
         ModelManager.shared.modelChangedPublisher
             .ensureMainThread()
             .sink { [weak self] _ in self?.reconfigureRows() }
@@ -84,81 +68,58 @@ final class WelcomeModelPage: WelcomeListPage {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        navigationController?.setNavigationBarHidden(false, animated: animated)
         reconfigureRows()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // Back from the cloud model editor: a model left blank goes away.
-        // Not before the page is back, so a swipe back the user cancels
-        // keeps the editor's model.
+        // Only after returning so a cancelled swipe back preserves the editor's model.
         WelcomeExperience.discardBlankPendingCloudModel()
     }
 
-    // MARK: - Rows
-
-    /// Why the on-device model can't run, as Settings says it, or nil.
-    private static var appleIntelligenceReason: String? {
-        guard #available(iOS 26.0, macCatalyst 26.0, *),
-              !PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable
-        else { return nil }
-        return AppleIntelligenceModel.shared.availabilityDescription.map { String(localized: $0) }
+    static func footerReason(local: String?, privateCloudCompute: String?) -> String? {
+        [local, privateCloudCompute].compactMap(\.self).first { !$0.isEmpty }
     }
 
     private func configure(_ cell: UITableViewCell, for row: Row) {
         var content = cell.defaultContentConfiguration()
-        content.textProperties.color = WelcomeStyle.titleColor
-        cell.tintColor = WelcomeStyle.accent
+        content.textProperties.color = .label
+        cell.tintColor = .accent
         cell.selectionStyle = .default
         cell.accessoryView = nil
         cell.accessoryType = .none
+
         switch row {
-        case .appleIntelligence:
-            content.text = AppleIntelligenceModelNames.local
-            update(
-                appleIntelligenceSwitch,
-                isOn: ModelManager.shared.appleIntelligenceEnabled,
-                isAvailable: PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable,
-            )
-            cell.accessoryView = appleIntelligenceSwitch
-            cell.selectionStyle = .none
-        case .privateCloudCompute:
-            content.text = AppleIntelligenceModelNames.privateCloudCompute
-            update(
-                privateCloudComputeSwitch,
-                isOn: ModelManager.shared.privateCloudComputeEnabled,
-                isAvailable: PrivateCloudComputeCenter.shared.isAvailable,
-            )
-            cell.accessoryView = privateCloudComputeSwitch
+        case .appleIntelligence, .privateCloudCompute:
+            let isLocal = row == .appleIntelligence
+            let toggle = isLocal ? appleIntelligenceSwitch : privateCloudComputeSwitch
+            let available = isLocal ? PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable : PrivateCloudComputeCenter.shared.isAvailable
+            let isOn = isLocal ? ModelManager.shared.appleIntelligenceEnabled : ModelManager.shared.privateCloudComputeEnabled
+            content.text = isLocal ? AppleIntelligenceModelNames.local : AppleIntelligenceModelNames.privateCloudCompute
+            toggle.isEnabled = available
+            toggle.setOn(available && isOn, animated: false)
+            cell.accessoryView = toggle
             cell.selectionStyle = .none
         case .cloudModel:
             content.text = String(localized: "Connect a Cloud Service")
-            let isDone = ModelManager.shared.cloudModels.value.contains { !$0.model_identifier.isEmpty }
-            cell.accessoryType = isDone ? .checkmark : .disclosureIndicator
+            cell.accessoryType = ModelManager.shared.cloudModels.value.contains { !$0.model_identifier.isEmpty } ? .checkmark : .disclosureIndicator
         case .localModel:
             content.text = String(localized: "Download a Local Model")
-            let isDone = !ModelManager.shared.localModels.value.isEmpty
-            cell.accessoryType = isDone ? .checkmark : .disclosureIndicator
+            cell.accessoryType = !ModelManager.shared.localModels.value.isEmpty ? .checkmark : .disclosureIndicator
         }
         cell.contentConfiguration = content
     }
 
     private func makeSwitch(_ onChange: @escaping (Bool) -> Void) -> UISwitch {
-        let view = UISwitch()
-        view.onTintColor = WelcomeStyle.accent
-        view.addAction(UIAction { [weak view] _ in
-            guard let view else { return }
-            onChange(view.isOn)
-            ModelManager.shared.checkDefaultModels()
-        }, for: .valueChanged)
-        return view
-    }
-
-    /// A model that can't run here shows its switch off and greyed out, as
-    /// Settings does without the entitlement. The stored value is kept.
-    private func update(_ view: UISwitch, isOn: Bool, isAvailable: Bool) {
-        view.isEnabled = isAvailable
-        view.setOn(isAvailable && isOn, animated: false)
+        UISwitch().with { view in
+            view.onTintColor = .accent
+            view.addAction(UIAction { [weak view] _ in
+                guard let view else { return }
+                onChange(view.isOn)
+                ModelManager.shared.checkDefaultModels()
+            }, for: .valueChanged)
+        }
     }
 
     private func reconfigureRows() {
@@ -168,91 +129,59 @@ final class WelcomeModelPage: WelcomeListPage {
         dataSource.apply(snapshot, animatingDifferences: false)
     }
 
-    // MARK: - Actions
-
-    private func downloadLocalModel() {
-        push(HubModelDownloadController())
+    private func headerFooter(_ configuration: UIListContentConfiguration, text: String) -> UIView {
+        var config = configuration
+        config.text = text
+        return UITableViewHeaderFooterView().with { $0.contentConfiguration = config }
     }
 
-    /// The same as Settings' Add Model, Empty Model: a blank cloud model,
-    /// then its editor. The welcome remembers the model, and removes it if it
-    /// is still blank when this page shows again or the welcome ends.
-    private func connectCloudService() {
-        WelcomeExperience.discardBlankPendingCloudModel()
-        let profile = CloudModel(deviceId: Storage.deviceId)
-        let model = ModelManager.shared.newCloudModel(profile: profile)
-        WelcomeExperience.setPendingCloudModel(model.id)
-        push(CloudModelEditorController(identifier: model.id))
-    }
-
-    /// Settings' own pages, pushed without the onboarding's large titles.
-    private func push(_ controller: UIViewController) {
-        controller.navigationItem.largeTitleDisplayMode = .never
-        navigationController?.pushViewController(
-            controller,
-            animated: !UIAccessibility.isReduceMotionEnabled,
-        )
-    }
-
-    // MARK: - Table View
-
-    @objc func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        let target: UIViewController
         switch dataSource.itemIdentifier(for: indexPath) {
         case .localModel:
-            downloadLocalModel()
+            target = HubModelDownloadController()
         case .cloudModel:
-            connectCloudService()
+            WelcomeExperience.discardBlankPendingCloudModel()
+            let model = ModelManager.shared.newCloudModel(profile: CloudModel(deviceId: Storage.deviceId))
+            WelcomeExperience.setPendingCloudModel(model.id)
+            target = CloudModelEditorController(identifier: model.id)
         case .appleIntelligence, .privateCloudCompute, nil:
-            break
+            return
         }
+        target.navigationItem.largeTitleDisplayMode = .never
+        navigationController?.pushViewController(target, animated: !UIAccessibility.isReduceMotionEnabled)
     }
 
-    @objc func tableView(_: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+    func tableView(_: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         switch dataSource.sectionIdentifier(for: section) {
         case .notice:
-            var configuration = UIListContentConfiguration.groupedHeader()
-            configuration.textProperties.font = WelcomeStyle.subtitleFont
-            configuration.textProperties.color = WelcomeStyle.detailColor
-            configuration.textProperties.transform = .none
-            return text(
-                configuration,
-                String(localized: "Pick a model to start chatting, or add one later in Settings."),
-            )
-        case .appleIntelligence:
-            return text(.groupedHeader(), String(localized: "Apple Intelligence"))
-        case .other:
-            return text(.groupedHeader(), String(localized: "Other Models"))
-        case nil:
-            return nil
+            var config = UIListContentConfiguration.groupedHeader()
+            config.textProperties.font = .preferredFont(forTextStyle: .body)
+            config.textProperties.color = .secondaryLabel
+            config.textProperties.transform = .none
+            return headerFooter(config, text: String(localized: "Pick a model to start chatting, or add one later in Settings."))
+        case .appleIntelligence: return headerFooter(.groupedHeader(), text: String(localized: "Apple Intelligence"))
+        case .other: return headerFooter(.groupedHeader(), text: String(localized: "Other Models"))
+        case nil: return nil
         }
     }
 
-    /// The introduction has no rows; its section adds no footer space
-    /// between it and the list.
-    @objc func tableView(_: UITableView, heightForFooterInSection section: Int) -> CGFloat {
-        dataSource.sectionIdentifier(for: section) == .notice
-            ? .leastNormalMagnitude
-            : UITableView.automaticDimension
+    func tableView(_: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        dataSource.sectionIdentifier(for: section) == .notice ? .leastNormalMagnitude : UITableView.automaticDimension
     }
 
-    /// One reason, in Settings' words: the on-device model's, or Private
-    /// Cloud Compute's where only that one can't run.
-    static func footerReason(local: String?, privateCloudCompute: String?) -> String? {
-        [local, privateCloudCompute].compactMap(\.self).first { !$0.isEmpty }
-    }
-
-    /// Only a model that can't run here has a footer: why.
-    @objc func tableView(_: UITableView, viewForFooterInSection section: Int) -> UIView? {
+    func tableView(_: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        let localReason: String? = {
+            guard #available(iOS 26.0, macCatalyst 26.0, *), !PrivateCloudComputeCenter.shared.isOnDeviceModelAvailable else { return nil }
+            return AppleIntelligenceModel.shared.availabilityDescription.map { String(localized: $0) }
+        }()
         guard dataSource.sectionIdentifier(for: section) == .appleIntelligence,
-              let reason = Self.footerReason(
-                  local: Self.appleIntelligenceReason,
-                  privateCloudCompute: PrivateCloudComputeCenter.shared.unavailableText,
-              )
+              let reason = Self.footerReason(local: localReason, privateCloudCompute: PrivateCloudComputeCenter.shared.unavailableText)
         else { return nil }
-        var configuration = UIListContentConfiguration.groupedFooter()
-        configuration.textProperties.font = WelcomeStyle.detailFont
-        configuration.textProperties.color = WelcomeStyle.detailColor
-        return text(configuration, reason)
+        var config = UIListContentConfiguration.groupedFooter()
+        config.textProperties.font = .preferredFont(forTextStyle: .footnote)
+        config.textProperties.color = .secondaryLabel
+        return headerFooter(config, text: reason)
     }
 }

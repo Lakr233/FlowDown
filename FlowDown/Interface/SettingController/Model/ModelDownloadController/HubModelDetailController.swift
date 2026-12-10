@@ -1,71 +1,43 @@
-//
-//  HubModelDetailController.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 1/28/25.
-//
-
-import AlertController
 import ConfigurableKit
 import MarkdownParser
 import MarkdownView
 import UIEffectKit
 import UIKit
 
-class HubModelDetailController: StackScrollController {
+class HubModelDetailController: SettingPageController {
     let model: HubModelDownloadController.RemoteModel
-    init(model: HubModelDownloadController.RemoteModel) {
-        self.model = model
-        super.init(nibName: nil, bundle: nil)
-        title = String(localized: "Model Detail")
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError()
-    }
-
     let card = ModelCardView()
     let markdownContainerView = UIView()
     let indicator = UIActivityIndicatorView(style: .medium)
+    let downloadButtonIndicator = UIActivityIndicatorView(style: .medium)
     var task: Task<Void, Error>?
+
+    private var requiresUpdateHeight = false
+    private var requiresMatchingWidth: CGFloat = 0
+    var downloadSize: UInt64? { didSet { updateBarItems() } }
+
+    init(model: HubModelDownloadController.RemoteModel) {
+        self.model = model
+        super.init(title: "Model Detail")
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-
-        let url = URL(string: "https://huggingface.co/")!
-            .appendingPathComponent(model.id)
-            .appendingPathComponent("resolve/main")
-            .appendingPathComponent("README.md")
-
         markdownContainerView.clipsToBounds = true
-
-        let task = Task.detached { [weak self] in
-            assert(!Thread.isMainThread)
+        let url = URL(string: "https://huggingface.co/")!.appendingPathComponent(model.id).appendingPathComponent("resolve/main/README.md")
+        task = Task.detached { [weak self] in
             let data = try await URLSession.shared.data(from: url).0
-            assert(!Thread.isMainThread)
             guard let markdown = String(data: data, encoding: .utf8) else { return }
-            // remove embedded yaml tags
-            let yamlBlockPattern = #"(?m)(?s)^(?:---)(.*?)(?:---|\.\.\.)"#
-            let sanitizedMarkdown = markdown.replacingOccurrences(
-                of: yamlBlockPattern,
-                with: "",
-                options: .regularExpression,
-            )
-
-            await MainActor.run { [weak self] in
-                self?.setMarkdownContent(sanitizedMarkdown)
-            }
+            let sanitized = markdown.replacingOccurrences(of: #"(?m)(?s)^(?:---)(.*?)(?:---|\.\.\.)"#, with: "", options: .regularExpression)
+            await MainActor.run { [weak self] in self?.setMarkdownContent(sanitized) }
         }
-        self.task = task
     }
 
     @MainActor
     func setMarkdownContent(_ markdown: String) {
-        let result = MarkdownParser().parse(markdown)
         var theme = MarkdownTheme()
         theme.align(to: UIFont.preferredFont(forTextStyle: .subheadline).pointSize)
-        let package = MarkdownContent(repairing: result, theme: theme)
+        let package = MarkdownContent(repairing: MarkdownParser().parse(markdown), theme: theme)
         let markdownView = MarkdownTextView().with {
             $0.theme = theme
             $0.trackedScrollView = scrollView
@@ -73,75 +45,48 @@ class HubModelDetailController: StackScrollController {
             $0.alpha = 0
         }
         markdownContainerView.addSubview(markdownView)
-        markdownView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
+        markdownView.snp.makeConstraints { $0.edges.equalToSuperview() }
         view.doWithAnimation { [self] in
             requiresUpdateHeight = true
             view.setNeedsLayout()
             view.layoutIfNeeded()
         } completion: { [self] in
             indicator.stopAnimating()
-            UIView.animate(withDuration: 0.3) {
-                markdownView.alpha = 1
-            }
+            UIView.animate(withDuration: 0.3) { markdownView.alpha = 1 }
             markdownView.setNeedsLayout()
         }
     }
 
-    private var requiresUpdateHeight: Bool = false
-    private var requiresMatchingWidth: CGFloat = 0
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
-        let markdownView = markdownContainerView.subviews.first as? MarkdownTextView
-        guard let markdownView else { return }
-        let layoutWidth = markdownContainerView.bounds.width
-        if requiresUpdateHeight || layoutWidth != requiresMatchingWidth {
-            let size = markdownView.boundingSize(for: markdownContainerView.bounds.width)
-            markdownView.snp.remakeConstraints { make in
-                make.edges.equalToSuperview()
-                make.height.equalTo(size.height).priority(.required)
-            }
-            requiresUpdateHeight = false
-            requiresMatchingWidth = layoutWidth
+        guard let markdownView = markdownContainerView.subviews.first as? MarkdownTextView else { return }
+        let width = markdownContainerView.bounds.width
+        guard requiresUpdateHeight || width != requiresMatchingWidth else { return }
+        markdownView.snp.remakeConstraints { make in
+            make.edges.equalToSuperview()
+            make.height.equalTo(markdownView.boundingSize(for: width).height).priority(.required)
         }
+        requiresUpdateHeight = false
+        requiresMatchingWidth = width
     }
 
     override func setupContentViews() {
         super.setupContentViews()
-
         view.addSubview(indicator)
         indicator.startAnimating()
 
         card.icon.image = .modelLocal
         card.label.text = model.id
-        stackView.addArrangedSubviewWithMargin(card)
-        card.snp.makeConstraints { make in
-            make.height.equalTo(128)
-        }
+        addRow(card)
+        card.snp.makeConstraints { $0.height.equalTo(128) }
+        addRow(markdownContainerView)
 
-        stackView.addArrangedSubview(SeparatorView())
-        stackView.addArrangedSubviewWithMargin(markdownContainerView)
-        stackView.addArrangedSubview(SeparatorView())
-
-        let openHuggingFace = ConfigurableActionView { _ in
-            guard let url = URL(string: "https://huggingface.co/\(self.model.id)") else {
-                return
-            }
-            UIApplication.shared.open(url)
+        let modelID = model.id
+        addActionRow(icon: "safari", title: "Open in Hugging Face", description: "\(modelID)") { _ in
+            if let url = URL(string: "https://huggingface.co/\(modelID)") { UIApplication.shared.open(url) }
         }
-        openHuggingFace.configure(icon: UIImage(systemName: "safari"))
-        openHuggingFace.configure(title: "Open in Hugging Face")
-        openHuggingFace.configure(description: "\(model.id)")
-        stackView.addArrangedSubviewWithMargin(openHuggingFace)
-        stackView.addArrangedSubview(SeparatorView())
-
-        indicator.snp.makeConstraints { make in
-            make.center.equalTo(markdownContainerView)
-        }
-        markdownContainerView.snp.makeConstraints { make in
-            make.height.greaterThanOrEqualTo(200).priority(.high)
-        }
+        indicator.snp.makeConstraints { $0.center.equalTo(markdownContainerView) }
+        markdownContainerView.snp.makeConstraints { $0.height.greaterThanOrEqualTo(200).priority(.high) }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -149,50 +94,21 @@ class HubModelDetailController: StackScrollController {
         updateBarItems()
     }
 
-    let downloadButtonIndicator = UIActivityIndicatorView(style: .medium)
-    var downloadSize: UInt64? {
-        didSet { updateBarItems() }
-    }
-
     func updateBarItems() {
         if ModelManager.shared.localModelExists(repoIdentifier: model.id) {
-            navigationItem.rightBarButtonItem = .init(
-                image: .init(systemName: "checkmark"),
-                style: .done,
-                target: self,
-                action: #selector(download),
-            )
-            navigationItem.rightBarButtonItem?.title = String(localized: "Done")
+            let item = UIBarButtonItem(image: UIImage(systemName: "checkmark"), style: .done, target: self, action: #selector(download))
+            item.title = String(localized: "Done")
+            navigationItem.rightBarButtonItem = item
+        } else if let downloadSize {
+            let title = downloadSize > 0
+                ? String(localized: "Download (\(ByteCountFormatter.string(fromByteCount: Int64(downloadSize), countStyle: .file)))")
+                : String(localized: "Download (Unknown Size)")
+            navigationItem.rightBarButtonItem = UIBarButtonItem(title: title, style: .plain, target: self, action: #selector(download))
         } else {
-            if let downloadSize {
-                if downloadSize > 0 {
-                    let byteText = ByteCountFormatter.string(
-                        fromByteCount: Int64(downloadSize),
-                        countStyle: .file,
-                    )
-                    navigationItem.rightBarButtonItem = .init(
-                        title: String(localized: "Download (\(byteText))"),
-                        style: .plain,
-                        target: self,
-                        action: #selector(download),
-                    )
-                } else {
-                    navigationItem.rightBarButtonItem = .init(
-                        title: String(localized: "Download (Unknown Size)"),
-                        style: .plain,
-                        target: self,
-                        action: #selector(download),
-                    )
-                }
-            } else {
-                // Only attach spinner to the nav bar while animating
-                navigationItem.rightBarButtonItem = nil
-                downloadButtonIndicator.startAnimating()
-                navigationItem.rightBarButtonItem = .init(customView: downloadButtonIndicator)
-                Task.detached { [weak self] in
-                    await self?.checkDownloadSize()
-                }
-            }
+            navigationItem.rightBarButtonItem = nil
+            downloadButtonIndicator.startAnimating()
+            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: downloadButtonIndicator)
+            Task.detached { [weak self] in await self?.checkDownloadSize() }
         }
     }
 
@@ -207,112 +123,33 @@ class HubModelDetailController: StackScrollController {
     }
 
     @objc func download() {
-        let model = model
-        let downloadController = HubModelDownloadProgressController(model: model)
-        downloadController.onDismiss = { [weak self] in
-            self?.updateBarItems()
-        }
-
         if ModelManager.shared.localModelExists(repoIdentifier: model.id) {
             navigationController?.popViewController()
             return
         }
+        let downloadController = HubModelDownloadProgressController(model: model)
+        downloadController.onDismiss = { [weak self] in self?.updateBarItems() }
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(downloadSize ?? 128 * 1024 * 1024 * 1024), countStyle: .file)
+        let isVerified = model.id.lowercased().hasPrefix("mlx-community/")
+        let title: String.LocalizationValue = isVerified ? "Download Model" : "Unverified Model"
+        let message: String.LocalizationValue = isVerified
+            ? """
+            We are not responsible for the model you are about to download. If we are unable to load this model, the app may crash. Do you want to continue?
 
-        let sizeText = ByteCountFormatter.string(
-            fromByteCount: Int64(downloadSize ?? 128 * 1024 * 1024 * 1024),
-            countStyle: .file
-        )
+            Estimated download size: \(sizeText)
+            """
+            : """
+            Even if you download this model, it may not work or even crash the app. Do you still want to download this model?
 
-        if model.id.lowercased().hasPrefix("mlx-community/") {
-            presentDownloadWarning(
-                title: "Download Model",
-                message: """
-                We are not responsible for the model you are about to download. If we are unable to load this model, the app may crash. Do you want to continue?
-
-                Estimated download size: \(sizeText)
-                """,
-                downloadController: downloadController,
-            )
-        } else {
-            presentDownloadWarning(
-                title: "Unverified Model",
-                message: """
-                Even if you download this model, it may not work or even crash the app. Do you still want to download this model?
-
-                Estimated download size: \(sizeText)
-                """,
-                downloadController: downloadController,
-            )
-        }
+            Estimated download size: \(sizeText)
+            """
+        presentSettingAlert(title: title, message: message, confirmTitle: "Download", cancelTitle: "Cancel", allowSimpleDispose: true, onConfirm: { [weak self] in
+            self?.present(downloadController, animated: true)
+        })
     }
 
-    private func presentDownloadWarning(
-        title: String.LocalizationValue,
-        message: String.LocalizationValue,
-        downloadController: UIViewController,
-    ) {
-        let alert = AlertViewController(title: title, message: message) { [weak self] context in
-            context.allowSimpleDispose()
-            context.addAction(title: "Cancel") {
-                context.dispose()
-            }
-            context.addAction(title: "Download", attribute: .accent) { [weak self] in
-                context.dispose { [weak self] in
-                    self?.present(downloadController, animated: true)
-                }
-            }
-        }
-        present(alert, animated: true)
-    }
-}
-
-extension HubModelDetailController {
     class ModelCardView: UIView {
-        let shimmerView = ShimmerGridPointsView(frame: .zero)
-
-        let background = UIView().with {
-            $0.backgroundColor = .accent
-        }
-
-        let icon = UIImageView().with {
-            $0.image = .modelLocal
-            $0.contentMode = .scaleAspectFit
-            $0.tintColor = .white
-        }
-
-        let label = UILabel().with {
-            $0.text = String(localized: "Model Card")
-            $0.font = .preferredFont(forTextStyle: .body)
-            $0.textColor = .white
-            $0.numberOfLines = 0
-        }
-
-        let stackView = UIStackView().with {
-            $0.axis = .vertical
-            $0.spacing = 16
-            $0.alignment = .center
-            $0.distribution = .fill
-        }
-
-        init() {
-            super.init(frame: .zero)
-
-            clipsToBounds = true
-            layer.cornerRadius = 16
-            layer.cornerCurve = .continuous
-
-            backgroundColor = .black
-
-            addSubview(background)
-            background.snp.makeConstraints { make in
-                make.edges.equalToSuperview()
-            }
-
-            addSubview(shimmerView)
-            shimmerView.snp.makeConstraints { make in
-                make.edges.equalToSuperview()
-            }
-
+        let shimmerView = ShimmerGridPointsView(frame: .zero).with {
             var cfg = ShimmerGridPointsView.Configuration()
             cfg.spacing = 32.0
             cfg.baseColor = .init(0.99523, 1.0, 0.94)
@@ -324,24 +161,45 @@ extension HubModelDetailController {
             cfg.enableWiggle = false
             cfg.enableEDR = false
             cfg.radiusRange = 3.5 ... 6.5
-            shimmerView.configuration = cfg
-            shimmerView.alpha = 0.25
+            $0.configuration = cfg
+            $0.alpha = 0.25
+        }
+        let background = UIView().with { $0.backgroundColor = .accent }
+        let icon = UIImageView(image: .modelLocal).with {
+            $0.contentMode = .scaleAspectFit
+            $0.tintColor = .white
+        }
+        let label = UILabel().with {
+            $0.text = String(localized: "Model Card")
+            $0.font = .preferredFont(forTextStyle: .body)
+            $0.textColor = .white
+            $0.numberOfLines = 0
+        }
 
-            addSubview(stackView)
-            stackView.snp.makeConstraints { make in
+        init() {
+            super.init(frame: .zero)
+            clipsToBounds = true
+            layer.cornerRadius = 16
+            layer.cornerCurve = .continuous
+            backgroundColor = .black
+
+            let stack = UIStackView(arrangedSubviews: [icon, label]).with {
+                $0.axis = .vertical
+                $0.spacing = 16
+                $0.alignment = .center
+            }
+            addSubviews([background, shimmerView, stack])
+            background.snp.makeConstraints { $0.edges.equalToSuperview() }
+            shimmerView.snp.makeConstraints { $0.edges.equalToSuperview() }
+            stack.snp.makeConstraints { make in
                 make.left.right.equalToSuperview().inset(16)
                 make.center.equalToSuperview()
                 make.top.greaterThanOrEqualToSuperview().inset(16)
                 make.bottom.lessThanOrEqualToSuperview().inset(16)
             }
-
-            stackView.addArrangedSubview(icon)
-            stackView.addArrangedSubview(label)
         }
 
         @available(*, unavailable)
-        required init?(coder _: NSCoder) {
-            fatalError()
-        }
+        required init?(coder _: NSCoder) { fatalError() }
     }
 }

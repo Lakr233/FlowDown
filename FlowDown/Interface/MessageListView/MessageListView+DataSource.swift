@@ -1,42 +1,24 @@
-//
-//  Created by ktiays on 2025/2/11.
-//  Copyright (c) 2025 ktiays. All rights reserved.
-//
-
+import Foundation
 import Storage
 import UIKit
 
 extension MessageListView {
     enum Entry: Identifiable, Hashable {
-        /// A user message: its attachments over its text.
         case userContent(Message.ID, MessageRepresentation, Attachments)
-        /// Thoughts, tool calls and web searches folded into one line.
         case activity(ActivitySummary)
         case aiContent(Message.ID, MessageRepresentation)
-        /// A failed turn: its error's description on one red line, which
-        /// opens the details (`ReplyErrorDocument`).
         case error(Message.ID, MessageRepresentation, String)
         case hint(String, String)
         case activityReporting(String)
 
         var id: String {
             switch self {
-            case let .userContent(_, message, _):
-                "UserContent.\(message.id)"
-            case let .activity(summary):
-                summary.id
-            case let .aiContent(_, message):
-                "AiContent.\(message.id)"
-            case let .error(_, message, _):
-                "Error.\(message.id)"
-            case let .hint(id, _):
-                "Hint.\(id)"
-            case .activityReporting:
-                // Stable identity: the loading indicator is a single row whose
-                // text changes while streaming. Deriving the id from the content
-                // would remove/insert the row (with fade animations) on every
-                // update instead of reconfiguring it in place.
-                "ActivityReporting"
+            case let .userContent(_, message, _): "UserContent.\(message.id)"
+            case let .activity(summary): summary.id
+            case let .aiContent(_, message): "AiContent.\(message.id)"
+            case let .error(_, message, _): "Error.\(message.id)"
+            case let .hint(id, _): "Hint.\(id)"
+            case .activityReporting: "ActivityReporting"
             }
         }
     }
@@ -46,116 +28,65 @@ extension MessageListView {
         var createAt: Date
         var role: Message.Role
         var content: String
-        /// Whether this is the reply still being written.
-        var isStreaming: Bool
-        /// How many earlier versions are saved on this assistant reply.
-        var previousVersionCount: Int
-
+        var isStreaming = false
+        var previousVersionCount = 0
         init(from message: Message) {
             id = message.objectId
             createAt = message.creation
             role = message.role
             content = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
-            isStreaming = false
-            previousVersionCount = 0
         }
     }
 
     struct Attachments: Identifiable, Hashable {
         typealias Item = AttachmentsBar.Item
-
         var items: [Item]
-        var id: String {
-            items.reduce(into: .init()) { result, item in
-                result += item.id.uuidString
-            }
-        }
+        var id: String { items.map(\.id.uuidString).joined() }
     }
 
-    // MARK: - Convert Messages to Entries
-
-    /// What `ConversationSession` puts in a reply that has reasoning but no
-    /// text: "Thinking finished…" when a round ends (or is cut off) without
-    /// text, "Empty message." when such a reply is loaded or edited empty.
-    /// Saved replies keep the language the app ran in when they were written,
-    /// so every shipped translation counts, not just the current one.
     static let emptyReplyPlaceholders: Set<String> = {
         let keys = ["Empty message.", "Thinking finished without output any content."]
-        var placeholders = Set(keys)
-        for key in keys {
-            placeholders.insert(Bundle.main.localizedString(forKey: key, value: key, table: nil))
+        let bundles = [Bundle.main] + Bundle.main.localizations.compactMap {
+            Bundle.main.path(forResource: $0, ofType: "lproj").flatMap(Bundle.init(path:))
         }
-        for localization in Bundle.main.localizations {
-            guard let path = Bundle.main.path(forResource: localization, ofType: "lproj"),
-                  let bundle = Bundle(path: path)
-            else { continue }
-            for key in keys {
-                placeholders.insert(bundle.localizedString(forKey: key, value: key, table: nil))
-            }
-        }
-        return placeholders
+        return Set(keys + bundles.flatMap { bundle in keys.map { bundle.localizedString(forKey: $0, value: $0, table: nil) } })
     }()
 
-    /// Whether a reply that thought carries only the session's placeholder in
-    /// place of text. The mark the session leaves before a tool call is exact;
-    /// rows without it (no call, cut off, or saved by older versions) match by
-    /// text.
     private func isEmptyReplyPlaceholder(_ content: String, of message: Message) -> Bool {
         session.documentIsPlaceholder(message) || Self.emptyReplyPlaceholders.contains(content)
     }
 
-    /// Converts messages to entries. While the session is executing, its last
-    /// assistant reply is the one still being written and is marked streaming.
-    /// `showsSteps`: summaries list every step under their title
-    /// (`InlineActivityStepsSetting`); without it they are as they always were.
     func entries(from messages: [Message], isExecuting: Bool, showsSteps: Bool = false) -> [Entry] {
-        let streamingMessageID = isExecuting
-            ? messages.last(where: { $0.role == .assistant })?.objectId
-            : nil
+        let streamingMessageID = isExecuting ? messages.last(where: { $0.role == .assistant })?.objectId : nil
         var entries: [Entry] = []
         var latestDay: Date?
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm"
-        let dayKeyFormatter = DateFormatter()
-        dayKeyFormatter.dateFormat = "yyyy-MM-dd"
+        let dateFormatter = DateFormatter().with { $0.dateFormat = "yyyy-MM-dd HH:mm" }
 
         func checkAddDateHint(_ date: Date) {
-            func addDateHint(_ date: Date) {
-                latestDay = date
-                let hint = dateFormatter.string(from: date)
-                let dayKey = dayKeyFormatter.string(from: date)
-                entries.append(.hint("date.\(dayKey)", hint))
-            }
-            if let latestDay {
-                if !Calendar.current.isDate(date, inSameDayAs: latestDay) {
-                    addDateHint(date)
-                }
-            } else {
-                addDateHint(date)
-            }
+            guard latestDay.map({ !Calendar.current.isDate(date, inSameDayAs: $0) }) ?? true else { return }
+            latestDay = date
+            let hint = dateFormatter.string(from: date)
+            entries.append(.hint("date.\(hint.prefix(10))", hint))
         }
 
         var summary: ActivitySummary?
-        /// The newest call in `summary`, whose reason its banner keeps once
-        /// the call is done.
         var newestCall: Message?
+        func decodeReason(for message: Message) -> String? {
+            toolReasons.reason(for: message) { session.decodeToolRequestFromToolMessage($0)?.args }
+        }
         func fold(_ step: ActivitySummary.Step, of message: Message, thinkingDuration: TimeInterval = 0) {
             if summary == nil {
                 checkAddDateHint(message.creation)
-                summary = .init(startingWith: message.objectId)
-                if showsSteps {
-                    summary?.showsSteps = true
-                }
+                var created = ActivitySummary(startingWith: message.objectId)
+                created.showsSteps = showsSteps
+                summary = created
             }
             summary?.steps.append(step)
             summary?.thinkingDuration += thinkingDuration
         }
         func endSummary() {
             guard var finished = summary else { return }
-            if !finished.isRunning {
-                finished.settleSearches()
-            }
+            if !finished.isRunning { finished.settleSearches() }
             entries.append(.activity(finished))
             summary = nil
             newestCall = nil
@@ -163,120 +94,246 @@ extension MessageListView {
 
         for message in messages {
             switch message.role {
-            // MARK: - User Message
-
             case .user:
                 endSummary()
-                let attachmentItems: [Attachments.Item] = session.attachments(for: message.objectId).compactMap {
-                    guard let uuid = UUID(uuidString: $0.id) else {
-                        return nil
-                    }
-                    guard let type = RichEditorView.Object.Attachment.AttachmentType(rawValue: $0.type) else {
-                        return nil
-                    }
-                    return .init(
-                        id: uuid,
-                        type: type,
-                        name: $0.name,
-                        previewImage: $0.previewImageData,
-                        imageRepresentation: $0.imageRepresentation,
-                        textRepresentation: $0.representedDocument,
-                        storageSuffix: $0.storageSuffix,
-                    )
-                }
-                if !attachmentItems.isEmpty || !message.document.isEmpty {
+                let items = session.attachments(for: message.objectId).compactMap { UUID(uuidString: $0.id) != nil ? $0.editorAttachment : nil }
+                if !items.isEmpty || !message.document.isEmpty {
                     checkAddDateHint(message.creation)
-                    entries.append(.userContent(
-                        message.objectId,
-                        .init(from: message),
-                        .init(items: attachmentItems),
-                    ))
+                    entries.append(.userContent(message.objectId, .init(from: message), .init(items: items)))
                 }
                 assert(message.reasoningContent.isEmpty)
-
-            // MARK: - Assistant Message
-
             case .assistant:
-                let reasoningContent = message.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                var messageContent = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
-                // The session fills a reply that only thought with a placeholder,
-                // so replays never send an empty turn. In the summary that reply
-                // has no text, and the thought folds in with the steps around it.
-                if !reasoningContent.isEmpty, isEmptyReplyPlaceholder(messageContent, of: message) {
-                    messageContent = ""
-                }
-                if !reasoningContent.isEmpty {
-                    fold(
-                        .thought(message.objectId, text: reasoningContent),
-                        of: message,
-                        thinkingDuration: message.thinkingDuration,
-                    )
-                }
-                if !messageContent.isEmpty {
+                let reasoning = message.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                var content = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reasoning.isEmpty, isEmptyReplyPlaceholder(content, of: message) { content = "" }
+                if !reasoning.isEmpty { fold(.thought(message.objectId, text: reasoning), of: message, thinkingDuration: message.thinkingDuration) }
+                if !content.isEmpty {
                     endSummary()
                     checkAddDateHint(message.creation)
-                    var representation = MessageRepresentation(from: message)
-                    representation.isStreaming = message.objectId == streamingMessageID
-                    representation.previousVersionCount = session.previousVersions(of: message).count
-                    if let description = ReplyErrorDocument.description(
-                        in: messageContent,
-                        isStreaming: representation.isStreaming,
-                    ) {
-                        entries.append(.error(message.objectId, representation, description))
+                    var rep = MessageRepresentation(from: message)
+                    rep.isStreaming = message.objectId == streamingMessageID
+                    rep.previousVersionCount = session.previousVersions(of: message).count
+                    if let description = ReplyErrorDocument.description(in: content, isStreaming: rep.isStreaming) {
+                        entries.append(.error(message.objectId, rep, description))
                     } else {
-                        entries.append(.aiContent(message.objectId, representation))
+                        entries.append(.aiContent(message.objectId, rep))
                     }
                 }
-
-            // MARK: - Web Search
-
             case .webSearch:
                 fold(.webSearch(message.objectId, status: message.webSearchStatus, isInterrupted: false), of: message)
-
-            // MARK: - Activity Reporting
-
             case .hint:
                 endSummary()
                 checkAddDateHint(message.creation)
                 entries.append(.hint("message.\(message.objectId)", message.document))
-
-            // MARK: - Tool Call Status
-
             case .toolHint:
                 fold(.tool(message.objectId, status: message.toolStatus), of: message)
                 newestCall = message
                 if showsSteps {
-                    // Every call is listed with its reason, decoded once per row.
-                    if let reason = toolReasons.reason(for: message, decode: {
-                        session.decodeToolRequestFromToolMessage($0)?.args
-                    }) {
-                        summary?.reasons[message.objectId] = reason
-                    }
+                    if let reason = decodeReason(for: message) { summary?.reasons[message.objectId] = reason }
                 } else if message.toolStatus.state == ToolCallState.running,
-                   let arguments = session.decodeToolRequestFromToolMessage(message)?.args,
-                   let reason = ModelToolReason.reason(in: arguments)
+                          let args = session.decodeToolRequestFromToolMessage(message)?.args,
+                          let reason = ModelToolReason.reason(in: args)
                 {
                     summary?.reasons[message.objectId] = reason
                 }
-
-            // MARK: - Drop Unrelated
-
-            default:
-                break
+            default: break
             }
         }
-        // While the session runs, the summary nothing has come after is the
-        // one the turn is still at work on. Its newest call's line stays up
-        // once the call is done, so its reason is kept too, decoded once.
-        if isExecuting, !showsSteps, let call = newestCall, summary?.reasons[call.objectId] == nil,
-           let reason = toolReasons.reason(for: call, decode: {
-               session.decodeToolRequestFromToolMessage($0)?.args
-           })
-        {
+        if isExecuting, !showsSteps, let call = newestCall, summary?.reasons[call.objectId] == nil, let reason = decodeReason(for: call) {
             summary?.reasons[call.objectId] = reason
         }
         summary?.isRunning = isExecuting
         endSummary()
         return entries
+    }
+
+    struct ActivitySummary: Identifiable, Hashable {
+        enum Step: Hashable {
+            case thought(Message.ID, text: String)
+            case tool(Message.ID, status: Message.ToolStatus)
+            case webSearch(Message.ID, status: Message.WebSearchStatus, isInterrupted: Bool)
+            var id: String {
+                switch self {
+                case let .thought(messageID, _): "Thought.\(messageID)"
+                case let .tool(messageID, status): "Tool.\(messageID).\(status.id)"
+                case let .webSearch(messageID, _, _): "WebSearch.\(messageID)"
+                }
+            }
+        }
+        struct InlineStep: Hashable {
+            enum Kind: Hashable { case thought, call }
+            let id: String
+            let kind: Kind
+            let text: String
+        }
+
+        let id: String
+        var steps: [Step] = []
+        var thinkingDuration: TimeInterval = 0
+        var isRunning = false
+        var reasons: [Message.ID: String] = [:]
+        var showsSteps = false
+        init(startingWith messageID: Message.ID) { id = "Activity.\(messageID)" }
+
+        var tools: Int { steps.count { if case .thought = $0 { false } else { true } } }
+        var runningTools: Int {
+            steps.count {
+                switch $0 {
+                case let .tool(_, status): status.state == 0
+                case let .webSearch(_, status, _): status.isUnfinished
+                case .thought: false
+                }
+            }
+        }
+        var hasThoughts: Bool { steps.contains { if case .thought = $0 { true } else { false } } }
+        var seconds: Int {
+            let value = Int(thinkingDuration.rounded())
+            return hasThoughts ? max(1, value) : value
+        }
+
+        var banner: String? {
+            guard isRunning, !showsSteps else { return nil }
+            for step in steps.reversed() {
+                switch step {
+                case let .thought(_, text): if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+                case let .tool(messageID, status): return reasons[messageID] ?? status.name
+                case let .webSearch(_, status, _): return status.statusText()
+                }
+            }
+            return nil
+        }
+
+        var inlineSteps: [InlineStep] {
+            guard showsSteps else { return [] }
+            return steps.map { step in
+                switch step {
+                case let .thought(_, text): InlineStep(id: step.id, kind: .thought, text: text)
+                case let .tool(messageID, status): InlineStep(id: "Tool.\(messageID)", kind: .call, text: (reasons[messageID] ?? status.name).singleLine)
+                case let .webSearch(_, status, isInterrupted): InlineStep(id: step.id, kind: .call, text: status.traceLine(isInterrupted: isInterrupted).singleLine)
+                }
+            }
+        }
+
+        mutating func settleSearches() {
+            steps = steps.map { step in
+                guard case let .webSearch(messageID, status, _) = step, status.isUnfinished else { return step }
+                return .webSearch(messageID, status: status, isInterrupted: true)
+            }
+        }
+
+        var title: String {
+            if isRunning {
+                let running = runningTools
+                guard running > 0 else { return String(localized: "Thinking…") }
+                return running == 1 ? String(localized: "Executing tool…") : String(localized: "Executing \(running) tools…")
+            }
+            let seconds = seconds
+            let tools = tools
+            if seconds <= 0 { return tools == 1 ? String(localized: "Called 1 tool") : String(localized: "Called \(tools) tools") }
+            if tools <= 0 { return seconds == 1 ? String(localized: "Thought for 1 second") : String(localized: "Thought for \(seconds) seconds") }
+            if seconds == 1 {
+                return tools == 1 ? String(localized: "Thought for 1 second and called 1 tool") : String(localized: "Thought for 1 second and called \(tools) tools")
+            }
+            return tools == 1 ? String(localized: "Thought for \(seconds) seconds and called 1 tool") : String(localized: "Thought for \(seconds) seconds and called \(tools) tools")
+        }
+    }
+
+    final class ToolReasonCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var records: [Message.ID: (metadataSize: Int, reason: String?)] = [:]
+        private let capacity = 512
+
+        func reason(for message: Message, decode: (Message) -> String?) -> String? {
+            let size = message.metadata?.count ?? 0
+            if let record = lock.withLock({ records[message.objectId] }), record.metadataSize == size { return record.reason }
+            let reason = decode(message).flatMap(ModelToolReason.reason(in:))
+            lock.withLock {
+                if records.count >= capacity { records.removeAll() }
+                records[message.objectId] = (size, reason)
+            }
+            return reason
+        }
+    }
+
+    struct InlineThoughtThrottle {
+        static let interval: TimeInterval = 0.2
+        private var shown: [String: (text: String, time: TimeInterval)] = [:]
+
+        mutating func apply(to entries: inout [Entry], now: TimeInterval) -> TimeInterval? {
+            var wait: TimeInterval?
+            var seen: Set<String> = []
+            for index in entries.indices {
+                guard case var .activity(summary) = entries[index], summary.showsSteps, summary.isRunning else { continue }
+                var held = false
+                for stepIndex in summary.steps.indices {
+                    let step = summary.steps[stepIndex]
+                    guard case let .thought(messageID, text) = step else { continue }
+                    seen.insert(step.id)
+                    guard let last = shown[step.id], last.text != text else {
+                        if shown[step.id] == nil { shown[step.id] = (text, now) }
+                        continue
+                    }
+                    let elapsed = now - last.time
+                    if elapsed < Self.interval, text.hasPrefix(last.text) {
+                        summary.steps[stepIndex] = .thought(messageID, text: last.text)
+                        held = true
+                        wait = min(wait ?? (Self.interval - elapsed), Self.interval - elapsed)
+                    } else {
+                        shown[step.id] = (text, now)
+                    }
+                }
+                if held { entries[index] = .activity(summary) }
+            }
+            shown = shown.filter { seen.contains($0.key) }
+            return wait
+        }
+    }
+
+    struct InlineStepsUpstream {
+        struct Snapshot {
+            let entries: [Entry]
+            let scrolling: Bool
+            let isLoading: String?
+        }
+        private var throttle = InlineThoughtThrottle()
+        private(set) var last: Snapshot?
+
+        mutating func receive(_ snapshot: Snapshot, now: TimeInterval) -> (entries: [Entry], wait: TimeInterval?) {
+            last = snapshot
+            var entries = snapshot.entries
+            let wait = throttle.apply(to: &entries, now: now)
+            return (entries, wait)
+        }
+        mutating func flush(now: TimeInterval) -> (snapshot: Snapshot, entries: [Entry], wait: TimeInterval?)? {
+            guard let last else { return nil }
+            let shown = receive(last, now: now)
+            return (last, shown.entries, shown.wait)
+        }
+        mutating func clear() { last = nil }
+        mutating func reset() { self = .init() }
+    }
+}
+
+extension Message.WebSearchStatus {
+    var isUnfinished: Bool { (0 ..< 1).contains(proccessProgress) }
+
+    func traceLine(isInterrupted: Bool = false) -> String {
+        let status = statusText(isInterrupted: isInterrupted)
+        guard !queries.isEmpty else { return status }
+        let queryList = ListFormatter.localizedString(byJoining: queries)
+        return String(localized: "\(queryList): \(status)", comment: "A web search step on one line: its queries, then what the search is at or how it ended.")
+    }
+
+    func statusText(isInterrupted: Bool = false) -> String {
+        if proccessProgress < 0 { return String(localized: "Failed to search") }
+        if numberOfResults > 0 { return String(localized: "Browsed \(numberOfResults) website(s)") }
+        if isInterrupted { return String(localized: "Tool call was interrupted.") }
+        if proccessProgress >= 1 { return String(localized: "Search completed with no results") }
+        if proccessProgress > 0, numberOfWebsites > 0 { return String(localized: "Searched \(numberOfWebsites) website(s), fetching them") + "..." }
+        if queries.indices.contains(currentQuery) {
+            let keyword = queries[currentQuery]
+            return String(localized: "Browsing \(keyword)") + "..."
+        }
+        return String(localized: "Determining search keywords") + "..."
     }
 }

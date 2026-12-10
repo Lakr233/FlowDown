@@ -1,30 +1,20 @@
-//
-//  LogViewerController.swift
-//  FlowDown
-//
-
 import Storage
 import UIKit
 
 final class LogViewerController: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating {
     private let tableView = UITableView(frame: .zero, style: .plain)
-    private let searchController = UISearchController(searchResultsController: nil)
-
+    private var searchController: UISearchController!
     private var allLines: [LogLine] = []
     private var filteredLines: [LogLine] = []
-
     private var selectedLevels: Set<LogLevel> = [.debug, .info, .error]
     private var selectedCategories: Set<String> = []
     private var allCategories: Set<String> = []
 
     private var isSearching: Bool {
-        let text = searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return searchController.isActive && !text.isEmpty
+        searchController.isActive && !(searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
-    private var displayLines: [LogLine] {
-        isSearching ? filteredLines : allLines
-    }
+    private var displayLines: [LogLine] { isSearching ? filteredLines : allLines }
 
     struct LogLine {
         let timestamp: String
@@ -33,42 +23,21 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         let message: String
         let fullText: String
 
-        init?(from line: String) {
-            guard !line.isEmpty else { return nil }
-
-            // Try to parse format: "2025-10-30T12:34:56.789Z [DEBUG] [Category] message"
-            let components = line.components(separatedBy: " ")
-
-            // Check if it's a properly formatted log line
-            if components.count >= 4,
-               components[0].contains("T"), // Timestamp contains 'T'
-               components[1].hasPrefix("["), components[1].hasSuffix("]"), // Level in brackets
-               components[2].hasPrefix("["), components[2].hasSuffix("]")
-            { // Category in brackets
-                timestamp = components[0]
-
-                // Extract level
-                let levelStr = components[1].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                if let parsedLevel = LogLevel(rawValue: levelStr) {
-                    level = parsedLevel
-                } else {
-                    level = .info // Default to info if level is unknown
-                }
-
-                // Extract category
-                category = components[2].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-
-                // Rest is message
-                message = components.dropFirst(3).joined(separator: " ")
-                fullText = line
+        init(from line: String) {
+            let parts = line.components(separatedBy: " ")
+            let brackets = CharacterSet(charactersIn: "[]")
+            if parts.count >= 4, parts[0].contains("T"), parts[1].hasPrefix("["), parts[1].hasSuffix("]"), parts[2].hasPrefix("["), parts[2].hasSuffix("]") {
+                timestamp = parts[0]
+                level = LogLevel(rawValue: parts[1].trimmingCharacters(in: brackets)) ?? .info
+                category = parts[2].trimmingCharacters(in: brackets)
+                message = parts.dropFirst(3).joined(separator: " ")
             } else {
-                // Fallback: treat as unformatted log line
                 timestamp = ""
                 level = .info
                 category = "System"
                 message = line
-                fullText = line
             }
+            fullText = line
         }
     }
 
@@ -77,309 +46,128 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         title = String(localized: "Logs")
         view.backgroundColor = .systemBackground
 
-        setupSearchController()
-        setupMenuButton()
-        setupTableView()
-        reload()
-    }
-
-    private func setupSearchController() {
-        searchController.searchResultsUpdater = self
-        searchController.obscuresBackgroundDuringPresentation = false
-        searchController.searchBar.placeholder = String(localized: "Search logs...")
-        searchController.searchBar.autocapitalizationType = .none
-        searchController.searchBar.autocorrectionType = .no
-        navigationItem.searchController = searchController
-        navigationItem.hidesSearchBarWhenScrolling = false
+        searchController = attachSearchController(placeholder: "Search logs...", resultsUpdater: self, stacked: false)
         definesPresentationContext = true
-    }
 
-    private func setupMenuButton() {
-        // A plain item rather than a custom view, so it keeps its symbol and
-        // title in a vertical bar and in the overflow menu.
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: String(localized: "More Actions"),
-            image: UIImage(systemName: "ellipsis"),
-            menu: createMenu(),
-        )
-    }
+        // Plain item so it keeps its symbol and title in a vertical bar and overflow menu.
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: String(localized: "More Actions"), image: UIImage(systemName: "ellipsis"), menu: createMenu())
 
-    private func createMenu() -> UIMenu {
-        // Level filter submenu
-        let levelActions = [LogLevel.debug, .info, .error].map { level in
-            UIAction(
-                title: level.rawValue,
-                image: selectedLevels.contains(level) ? UIImage(systemName: "checkmark") : nil,
-                handler: { [weak self] _ in
-                    self?.toggleLevel(level)
-                },
-            )
-        }
-        let levelMenu = UIMenu(
-            title: String(localized: "Filter by Level"),
-            image: UIImage(systemName: "slider.horizontal.3"),
-            children: levelActions,
-        )
-
-        // Category filter submenu
-        var categoryActions: [UIAction] = []
-        if !allCategories.isEmpty {
-            categoryActions.append(UIAction(
-                title: String(localized: "All Categories"),
-                image: selectedCategories.isEmpty ? UIImage(systemName: "checkmark") : nil,
-                handler: { [weak self] _ in
-                    self?.selectedCategories.removeAll()
-                    self?.applyFilters()
-                    self?.updateMenu()
-                },
-            ))
-            categoryActions.append(contentsOf: allCategories.sorted().map { category in
-                UIAction(
-                    title: category,
-                    image: selectedCategories.contains(category) ? UIImage(systemName: "checkmark") : nil,
-                    handler: { [weak self] _ in
-                        self?.toggleCategory(category)
-                    },
-                )
-            })
-        }
-        let categoryMenu = UIMenu(
-            title: String(localized: "Filter by Category"),
-            image: UIImage(systemName: "tag"),
-            children: categoryActions.isEmpty
-                ? [UIAction(title: String(localized: "No categories"), handler: { _ in })]
-                : categoryActions,
-        )
-
-        // Actions
-        let refreshAction = UIAction(
-            title: String(localized: "Refresh"),
-            image: UIImage(systemName: "arrow.clockwise"),
-            handler: { [weak self] _ in
-                self?.reload()
-            },
-        )
-
-        let shareAction = UIAction(
-            title: String(localized: "Share"),
-            image: UIImage(systemName: "square.and.arrow.up"),
-            handler: { [weak self] _ in
-                self?.shareLog()
-            },
-        )
-
-        let clearAction = UIAction(
-            title: String(localized: "Clear"),
-            image: UIImage(systemName: "trash"),
-            attributes: .destructive,
-            handler: { [weak self] _ in
-                self?.clearLog()
-            },
-        )
-
-        return UIMenu(children: [
-            levelMenu,
-            categoryMenu,
-            UIMenu(options: .displayInline, children: [refreshAction]),
-            UIMenu(options: .displayInline, children: [shareAction, clearAction]),
-        ])
-    }
-
-    private func setupTableView() {
         tableView.dataSource = self
         tableView.delegate = self
         tableView.estimatedRowHeight = 60
         tableView.rowHeight = UITableView.automaticDimension
         tableView.separatorStyle = .singleLine
         tableView.backgroundColor = .systemBackground
-        tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
-        tableView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
+        tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
+        reload()
+    }
+
+    private func createMenu() -> UIMenu {
+        let check = UIImage(systemName: "checkmark")
+        let levelMenu = UIMenu(title: String(localized: "Filter by Level"), image: UIImage(systemName: "slider.horizontal.3"), children: [LogLevel.debug, .info, .error].map { level in
+            UIAction(title: level.rawValue, image: selectedLevels.contains(level) ? check : nil) { [weak self] _ in
+                if let self { toggle(level, in: \.selectedLevels) }
+            }
+        })
+
+        var catActions: [UIAction] = []
+        if !allCategories.isEmpty {
+            catActions.append(menuAction("All Categories", icon: selectedCategories.isEmpty ? "checkmark" : nil) { [weak self] in
+                self?.selectedCategories.removeAll()
+                self?.reload()
+            })
+            catActions += allCategories.sorted().map { category in
+                UIAction(title: category, image: selectedCategories.contains(category) ? check : nil) { [weak self] _ in
+                    if let self { toggle(category, in: \.selectedCategories) }
+                }
+            }
         }
+        let catMenu = UIMenu(
+            title: String(localized: "Filter by Category"), image: UIImage(systemName: "tag"),
+            children: catActions.isEmpty ? [menuAction("No categories") {}] : catActions,
+        )
+
+        return UIMenu(children: [
+            levelMenu,
+            catMenu,
+            inlineMenu([menuAction("Refresh", icon: "arrow.clockwise") { [weak self] in self?.reload() }]),
+            inlineMenu([
+                menuAction("Share", icon: "square.and.arrow.up") { [weak self] in self?.shareLog() },
+                menuAction("Clear", icon: "trash", attributes: .destructive) { [weak self] in self?.clearLog() },
+            ]),
+        ])
     }
 
-    private func toggleLevel(_ level: LogLevel) {
-        if selectedLevels.contains(level) {
-            selectedLevels.remove(level)
-        } else {
-            selectedLevels.insert(level)
-        }
-        applyFilters()
-        updateMenu()
+    private func toggle<T: Hashable>(_ value: T, in keyPath: ReferenceWritableKeyPath<LogViewerController, Set<T>>) {
+        if self[keyPath: keyPath].remove(value) == nil { self[keyPath: keyPath].insert(value) }
+        reload()
     }
 
-    private func toggleCategory(_ category: String) {
-        if selectedCategories.contains(category) {
-            selectedCategories.remove(category)
-        } else {
-            selectedCategories.insert(category)
-        }
-        applyFilters()
-        updateMenu()
-    }
-
-    private func updateMenu() {
-        navigationItem.rightBarButtonItem?.menu = createMenu()
-    }
-
-    private func applyFilters() {
-        allLines = parseLogLines()
+    private func reload() {
+        let lines = LogStore.shared.readTail().split(separator: "\n", omittingEmptySubsequences: true).map { LogLine(from: String($0)) }
+        allCategories = Set(lines.map(\.category))
+        allLines = lines.filter { selectedLevels.contains($0.level) && (selectedCategories.isEmpty || selectedCategories.contains($0.category)) }
         tableView.reloadData()
-        scrollToBottom()
-    }
-
-    private func parseLogLines() -> [LogLine] {
-        let text = LogStore.shared.readTail()
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-
-        var parsedLines: [LogLine] = []
-        var categories = Set<String>()
-
-        for line in lines {
-            guard let logLine = LogLine(from: line) else {
-                // Log parsing failure for debugging
-                print("[LogViewer] Failed to parse line: \(line.prefix(100))")
-                continue
-            }
-            categories.insert(logLine.category)
-
-            // Apply level filter
-            guard selectedLevels.contains(logLine.level) else { continue }
-
-            // Apply category filter
-            if !selectedCategories.isEmpty, !selectedCategories.contains(logLine.category) {
-                continue
-            }
-
-            parsedLines.append(logLine)
-        }
-
-        allCategories = categories
-        print("[LogViewer] Parsed \(parsedLines.count) lines from \(lines.count) total lines")
-        return parsedLines
-    }
-
-    @objc private func reload() {
-        applyFilters()
-        updateMenu()
-    }
-
-    @objc private func shareLog() {
-        let text = LogStore.shared.readTail(maxBytes: 512 * 1024)
-        let exporter = DisposableExporter(data: Data(text.utf8), pathExtension: "txt")
-        if let menuItem = navigationItem.rightBarButtonItem {
-            exporter.run(anchor: menuItem, presenter: self, mode: .text)
-        } else {
-            exporter.run(anchor: view, mode: .text)
+        navigationItem.rightBarButtonItem?.menu = createMenu()
+        guard !displayLines.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !displayLines.isEmpty else { return }
+            tableView.scrollToRow(at: IndexPath(row: displayLines.count - 1, section: 0), at: .bottom, animated: false)
         }
     }
 
-    @objc private func clearLog() {
+    private func shareLog() {
+        DisposableExporter(data: Data(LogStore.shared.readTail(maxBytes: 512 * 1024).utf8), pathExtension: "txt")
+            .run(anchor: navigationItem.rightBarButtonItem, fallback: view, presenter: self, mode: .text)
+    }
+
+    private func clearLog() {
         LogStore.shared.clear()
         reload()
     }
 
-    private func scrollToBottom() {
-        guard !displayLines.isEmpty else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let indexPath = IndexPath(row: displayLines.count - 1, section: 0)
-            tableView.scrollToRow(at: indexPath, at: .bottom, animated: false)
-        }
-    }
-
-    // MARK: - UISearchResultsUpdating
-
     func updateSearchResults(for searchController: UISearchController) {
-        guard let searchText = searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !searchText.isEmpty
-        else {
-            filteredLines = []
-            tableView.reloadData()
-            return
-        }
-
-        let lowercasedSearch = searchText.lowercased()
-        filteredLines = allLines.filter { line in
-            line.fullText.lowercased().contains(lowercasedSearch)
-        }
+        let query = searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        filteredLines = query.isEmpty ? [] : allLines.filter { $0.fullText.lowercased().contains(query) }
         tableView.reloadData()
     }
 
-    // MARK: - UITableViewDataSource & Delegate
-
-    func numberOfSections(in _: UITableView) -> Int {
-        1
-    }
-
-    func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int {
-        displayLines.count
-    }
+    func numberOfSections(in _: UITableView) -> Int { 1 }
+    func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int { displayLines.count }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let id = "LogCell"
-        let cell = tableView.dequeueReusableCell(withIdentifier: id)
-            ?? UITableViewCell(style: .subtitle, reuseIdentifier: id)
-
+        let cell = tableView.dequeueReusableCell(withIdentifier: "LogCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "LogCell")
         let logLine = displayLines[indexPath.row]
-
-        // Configure main text
-        cell.textLabel?.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        cell.textLabel?.numberOfLines = 0
-        cell.textLabel?.text = logLine.message
-
-        // Configure detail text (timestamp + category)
-        cell.detailTextLabel?.font = .monospacedSystemFont(ofSize: 9, weight: .regular)
-        cell.detailTextLabel?.numberOfLines = 2
-        // The timestamp on its own line, the category below it.
-        cell.detailTextLabel?.text = [logLine.timestamp, logLine.category]
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-
-        // Color coding by level
-        switch logLine.level {
-        case .debug:
-            cell.textLabel?.textColor = .systemGray
-            cell.detailTextLabel?.textColor = .systemGray2
-            cell.backgroundColor = .systemBackground
-        case .info:
-            cell.textLabel?.textColor = .label
-            cell.detailTextLabel?.textColor = .secondaryLabel
-            cell.backgroundColor = .systemBackground
-        case .error:
-            cell.textLabel?.textColor = .systemRed
-            cell.detailTextLabel?.textColor = .systemRed.withAlphaComponent(0.7)
-            cell.backgroundColor = .systemRed.withAlphaComponent(0.05)
+        let style: (UIColor, UIColor, UIColor) = switch logLine.level {
+        case .debug: (.systemGray, .systemGray2, .systemBackground)
+        case .info: (.label, .secondaryLabel, .systemBackground)
+        case .error: (.systemRed, .systemRed.withAlphaComponent(0.7), .systemRed.withAlphaComponent(0.05))
         }
-
+        cell.textLabel?.with {
+            $0.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            $0.numberOfLines = 0
+            $0.text = logLine.message
+            $0.textColor = style.0
+        }
+        cell.detailTextLabel?.with {
+            $0.font = .monospacedSystemFont(ofSize: 9, weight: .regular)
+            $0.numberOfLines = 2
+            $0.text = [logLine.timestamp, logLine.category].filter { !$0.isEmpty }.joined(separator: "\n")
+            $0.textColor = style.1
+        }
+        cell.backgroundColor = style.2
         cell.selectionStyle = .none
         return cell
     }
 
-    func tableView(
-        _: UITableView,
-        contextMenuConfigurationForRowAt indexPath: IndexPath,
-        point _: CGPoint
-    ) -> UIContextMenuConfiguration? {
+    func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
         let logLine = displayLines[indexPath.row]
-
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            let copyAction = UIAction(
-                title: String(localized: "Copy"),
-                image: UIImage(systemName: "doc.on.doc"),
-            ) { _ in
-                UIPasteboard.general.string = logLine.fullText
-            }
-
-            let copyMessageAction = UIAction(
-                title: String(localized: "Copy Message"),
-                image: UIImage(systemName: "text.quote"),
-            ) { _ in
-                UIPasteboard.general.string = logLine.message
-            }
-
-            return UIMenu(children: [copyAction, copyMessageAction])
+            UIMenu(children: [
+                menuAction("Copy", icon: "doc.on.doc") { UIPasteboard.general.string = logLine.fullText },
+                menuAction("Copy Message", icon: "text.quote") { UIPasteboard.general.string = logLine.message },
+            ])
         }
     }
 }

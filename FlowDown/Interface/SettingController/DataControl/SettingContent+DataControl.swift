@@ -1,259 +1,216 @@
-//
-//  SettingContent+DataControl.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 1/24/25.
-//
-
 import AlertController
-import Combine
 import ConfigurableKit
 import Storage
 import UIKit
 import UniformTypeIdentifiers
 
 extension SettingController.SettingContent {
-    class DataControlController: StackScrollController {
+    class DataControlController: SettingPageController {
         var documentPickerImportHandler: (([URL]) -> Void)?
 
-        init() {
-            super.init(nibName: nil, bundle: nil)
-            title = String(localized: "Data Control")
-        }
-
-        @available(*, unavailable)
-        required init?(coder _: NSCoder) {
-            fatalError()
-        }
-
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            view.backgroundColor = .background
-        }
+        init() { super.init(title: "Data Control") }
 
         override func setupContentViews() {
             super.setupContentViews()
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "iCloud Sync",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
+            addSeparator()
+            addHeader("iCloud Sync")
 
             if SyncEngine.isCloudSyncSupported {
-                let syncToggle = ConfigurableToggleActionView()
-                syncToggle.configure(icon: UIImage(systemName: "icloud"))
-                syncToggle.configure(title: "Enable iCloud Sync")
-                syncToggle.configure(
+                let syncToggle = addToggleRow(
+                    icon: "icloud", title: "Enable iCloud Sync",
                     description: "Enable iCloud sync to keep data consistent across your devices. Turning off does not delete existing data.",
+                    isOn: SyncEngine.isSyncEnabled,
                 )
-                syncToggle.boolValue = SyncEngine.isSyncEnabled
-                syncToggle.actionBlock = { [weak self] value in
+                syncToggle.actionBlock = { [weak self, weak syncToggle] value in
                     guard let self else { return }
                     if value {
                         SyncEngine.setSyncEnabled(true)
-                        // After re‑enabling, force reload full state before continuing
                         Task {
                             try? await syncEngine.stopSyncIfNeeded()
                             try? await syncEngine.reloadDataForcefully()
                         }
                     } else {
-                        presentSyncDisableAlert { confirmed in
-                            if confirmed {
+                        presentSettingAlert(
+                            title: "Disable iCloud Sync",
+                            message: "Turning off sync only pauses future updates. Existing data stays in place. Re‑enable later to fetch and resume syncing.",
+                            confirmTitle: "Disable", cancelTitle: "Keep Enabled",
+                            onCancel: { syncToggle?.boolValue = true },
+                            onConfirm: {
                                 SyncEngine.setSyncEnabled(false)
-                                Task { await self.pauseSync() }
-                                syncToggle.boolValue = false
-                            } else {
-                                syncToggle.boolValue = true
-                            }
-                        }
+                                Task { try? await syncEngine.stopSyncIfNeeded() }
+                                syncToggle?.boolValue = false
+                            },
+                        )
                     }
                 }
-                stackView.addArrangedSubviewWithMargin(syncToggle)
-                stackView.addArrangedSubview(SeparatorView())
-
-                stackView.addArrangedSubviewWithMargin(
-                    ConfigurableSectionFooterView().with(
-                        footer: "When sync is off, no new changes are shared. Existing data remains intact. Re‑enable sync to fetch the latest state before resuming.",
-                    ),
-                ) { $0.top /= 2 }
-                stackView.addArrangedSubview(SeparatorView())
+                addFooter("When sync is off, no new changes are shared. Existing data remains intact. Re‑enable sync to fetch the latest state before resuming.")
             } else {
-                let unavailableLabel = ConfigurableObject(
-                    icon: "icloud.slash",
-                    title: "iCloud Sync",
-                    explain: "Not available on this iOS version.",
-                    ephemeralAnnotation: .action { _ in },
-                ).createView()
-                unavailableLabel.isUserInteractionEnabled = false
-                stackView.addArrangedSubviewWithMargin(unavailableLabel)
-                stackView.addArrangedSubview(SeparatorView())
+                let unavailable = ConfigurableObject(icon: "icloud.slash", title: "iCloud Sync", explain: "Not available on this iOS version.", ephemeralAnnotation: .action { _ in }).createView()
+                unavailable.isUserInteractionEnabled = false
+                addRow(unavailable)
             }
 
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionHeaderView().with(
-                    header: "Database",
-                ),
-            ) { $0.bottom /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            let importDatabase = ConfigurableObject(
-                icon: "square.and.arrow.down",
-                title: "Import Database",
-                explain: "Replace all local data with a previous database export.",
+            addHeader("Database")
+            addRow(ConfigurableObject(
+                icon: "square.and.arrow.down", title: "Import Database", explain: "Replace all local data with a previous database export.",
                 ephemeralAnnotation: .action { [weak self] controller in
-                    self?.presentImportConfirmation(from: controller)
+                    controller.presentSettingAlert(
+                        title: "Import Database",
+                        message: "Importing a database backup will replace all current conversations and cloud model settings. This action cannot be undone.",
+                        confirmTitle: "Import", cancelTitle: "Cancel", allowSimpleDispose: true,
+                        onConfirm: { [weak self, weak controller] in
+                            self?.documentPickerImportHandler = { [weak self, weak controller] urls in
+                                if let url = urls.first, let controller { self?.performDatabaseImport(from: url, controller: controller) }
+                            }
+                            if let self, let controller { controller.presentFilePicker(types: [UTType.zip], delegate: self, asCopy: true, multiple: false) }
+                        },
+                    )
                 },
-            ).createView()
-            stackView.addArrangedSubviewWithMargin(importDatabase)
-            stackView.addArrangedSubview(SeparatorView())
+            ).createView())
 
-            var exportDatabaseReader: UIView?
-            let exportDatabase = ConfigurableObject(
-                icon: "square.and.arrow.up",
-                title: "Export Database",
-                explain: "Export the database file.",
+            var exportAnchor: UIView?
+            let exportRow = ConfigurableObject(
+                icon: "square.and.arrow.up", title: "Export Database", explain: "Export the database file.",
                 ephemeralAnnotation: .action { controller in
-                    Indicator.progress(
-                        title: "Exporting...",
-                        controller: controller,
-                    ) { progressCompletion in
-                        let result = sdb.exportZipFile()
-                        let url = try result.get()
-                        await progressCompletion {
-                            DisposableExporter(deletableItem: url, title: "Export Database")
-                                .run(anchor: exportDatabaseReader ?? controller.view)
-                        }
+                    Indicator.progress(title: "Exporting...", controller: controller) { completion in
+                        let url = try sdb.exportZipFile().get()
+                        await completion { DisposableExporter(deletableItem: url, title: "Export Database").run(anchor: exportAnchor ?? controller.view) }
                     }
                 },
             ).createView()
+            exportAnchor = exportRow
+            addRow(exportRow)
+            addFooter("Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).")
 
-            exportDatabaseReader = exportDatabase
-            stackView.addArrangedSubviewWithMargin(exportDatabase)
-            stackView.addArrangedSubview(SeparatorView())
-
-            stackView.addArrangedSubviewWithMargin(
-                ConfigurableSectionFooterView().with(
-                    footer: "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).",
-                ),
-            ) { $0.top /= 2 }
-            stackView.addArrangedSubview(SeparatorView())
-
-            // Only when an open set a database aside.
             if !DatabaseRecovery.main.candidates().isEmpty {
-                let recoverDatabase = ConfigurableObject(
-                    icon: "clock.arrow.circlepath",
-                    title: "Try Recovering Database",
+                addRow(ConfigurableObject(
+                    icon: "clock.arrow.circlepath", title: "Try Recovering Database",
                     explain: "Recover a database that FlowDown set aside because it couldn't open it.",
-                    ephemeralAnnotation: .action { [weak self] _ in
-                        guard let self else { return }
-                        let controller = SettingController.SettingContent.DatabaseRecoveryController()
-                        navigationController?.pushViewController(controller, animated: true)
-                    },
-                ).createView()
-                stackView.addArrangedSubviewWithMargin(recoverDatabase)
-                stackView.addArrangedSubview(SeparatorView())
+                    ephemeralAnnotation: .page { DatabaseRecoveryController() },
+                ).createView())
             }
-
-            let maintenance = ConfigurableObject(
-                icon: "wrench.and.screwdriver",
-                title: "Maintenance",
-                explain: "Clean the cache, delete data, or reset the app.",
-                ephemeralAnnotation: .action { [weak self] _ in
-                    guard let self else { return }
-                    let controller = SettingController.SettingContent.MaintenanceController()
-                    navigationController?.pushViewController(controller, animated: true)
-                },
-            ).createView()
-            stackView.addArrangedSubviewWithMargin(maintenance)
-            stackView.addArrangedSubview(SeparatorView())
-        }
-
-        private func presentSyncDisableAlert(confirmHandler: @escaping (Bool) -> Void) {
-            let alert = AlertViewController(
-                title: "Disable iCloud Sync",
-                message: "Turning off sync only pauses future updates. Existing data stays in place. Re‑enable later to fetch and resume syncing.",
-            ) { context in
-                context.addAction(title: "Keep Enabled") {
-                    context.dispose { confirmHandler(false) }
-                }
-                context.addAction(title: "Disable", attribute: .accent) {
-                    context.dispose { confirmHandler(true) }
-                }
-            }
-            present(alert, animated: true)
-        }
-
-        private func resumeSyncIfNeeded() {
-            Task {
-                try? await syncEngine.resumeSyncIfNeeded()
-            }
-        }
-
-        private func pauseSync() async {
-            try? await syncEngine.stopSyncIfNeeded()
-        }
-
-        private func presentImportConfirmation(from controller: UIViewController) {
-            let alert = AlertViewController(
-                title: "Import Database",
-                message: "Importing a database backup will replace all current conversations and cloud model settings. This action cannot be undone.",
-            ) { [weak self] context in
-                context.allowSimpleDispose()
-                context.addAction(title: "Cancel") {
-                    context.dispose()
-                }
-                context.addAction(title: "Import", attribute: .accent) {
-                    context.dispose { self?.presentImportPicker(from: controller) }
-                }
-            }
-            controller.present(alert, animated: true)
-        }
-
-        private func presentImportPicker(from controller: UIViewController) {
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.zip], asCopy: true)
-            picker.allowsMultipleSelection = false
-            picker.delegate = self
-            documentPickerImportHandler = { [weak self, weak controller] urls in
-                guard let url = urls.first, let controller else { return }
-                self?.performDatabaseImport(from: url, controller: controller)
-            }
-            controller.present(picker, animated: true)
+            addRow(ConfigurableObject(
+                icon: "wrench.and.screwdriver", title: "Maintenance", explain: "Clean the cache, delete data, or reset the app.",
+                ephemeralAnnotation: .page { MaintenanceController() },
+            ).createView())
         }
 
         private func performDatabaseImport(from url: URL, controller: UIViewController) {
-            Indicator.progress(
-                title: "Importing...",
-                controller: controller,
-            ) { progressCompletion in
-                let securityScoped = url.startAccessingSecurityScopedResource()
-                defer { if securityScoped { url.stopAccessingSecurityScopedResource() } }
-
-                // 停止同步
+            Indicator.progress(title: "Importing...", controller: controller) { completion in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 try? await syncEngine.stopSyncIfNeeded()
-
-                let result = await withCheckedContinuation { continuation in
-                    sdb.importDatabase(from: url) { result in
-                        continuation.resume(returning: result)
-                    }
-                }
-
+                let result = await withCheckedContinuation { cont in sdb.importDatabase(from: url) { cont.resume(returning: $0) } }
                 try result.get()
-                await progressCompletion { [weak self] in
-                    let alert = AlertViewController(
-                        title: "Import Complete",
-                        message: "FlowDown will restart to apply the imported database.",
-                    ) { context in
-                        context.allowSimpleDispose()
-                        context.addAction(title: "OK", attribute: .accent) {
+                await completion { [weak self] in
+                    controller.presentSettingAlert(
+                        title: "Import Complete", message: "FlowDown will restart to apply the imported database.", allowSimpleDispose: true,
+                        onConfirm: {
                             SyncEngine.resetCachedState()
-                            context.dispose { terminateApplication() }
+                            terminateApplication()
+                        },
+                    )
+                    self?.documentPickerImportHandler = nil
+                }
+            }
+        }
+    }
+
+    class MaintenanceController: SettingPageController {
+        init() { super.init(title: "Maintenance") }
+
+        override func setupContentViews() {
+            super.setupContentViews()
+            addSeparator()
+            addRows([
+                ConfigurableObject(icon: "sparkles", title: "Clean Up", explain: "Clear the cache, temporary files, and unsent drafts.", ephemeralAnnotation: .action { controller in
+                    controller.presentSettingAlert(
+                        title: "Clean Up", message: "Your conversations and settings won't be affected.", confirmTitle: "Clean Up", cancelTitle: "Cancel",
+                        onConfirm: {
+                            DataMaintenance.cleanUp()
+                            Indicator.present(title: "Cleaned", referencingView: controller.view)
+                        },
+                    )
+                }),
+                ConfigurableObject(icon: "trash", title: "Erase All Data", explain: "Delete all conversations, models, and other data, but keep settings.", ephemeralAnnotation: .action { controller in
+                    controller.presentSettingAlert(
+                        title: "Erase All Data?", message: "This can't be undone. If iCloud Sync is on, the data is also deleted on your other devices.",
+                        confirmTitle: "Erase All", cancelTitle: "Cancel",
+                        onConfirm: {
+                            Indicator.progress(title: "Deleting...", controller: controller) { completion in
+                                try await DataMaintenance.eraseAllData()
+                                await completion { Indicator.present(title: "Deleted", referencingView: controller.view) }
+                            }
+                        },
+                    )
+                }),
+                ConfigurableObject(icon: "arrow.counterclockwise", title: "Reset", explain: "Delete all data and restore default settings, like a fresh install.", ephemeralAnnotation: .action { controller in
+                    let canDeleteICloudData = SyncEngine.isCloudSyncSupported && SyncEngine.isSyncEnabled
+                    let alert = AlertViewController(
+                        title: "Reset Everything?",
+                        message: "All data on this device is deleted and settings return to their defaults. This can't be undone. The app will close afterward.",
+                    ) { context in
+                        let addCancel = { context.addAction(title: "Cancel") { context.dispose() } }
+                        // Two buttons sit side by side with Cancel first; three stack with Cancel last.
+                        if !canDeleteICloudData { addCancel() }
+                        context.addAction(title: "Reset", attribute: .accent) { context.dispose { await DataMaintenance.reset() } }
+                        if canDeleteICloudData {
+                            context.addAction(title: "Reset and Delete iCloud Data", attribute: .accent) {
+                                context.dispose {
+                                    Indicator.progress(title: "Deleting...", controller: controller) { completion in
+                                        try await DataMaintenance.deleteICloudData()
+                                        await completion { await DataMaintenance.reset() }
+                                    }
+                                }
+                            }
+                            addCancel()
                         }
                     }
                     controller.present(alert, animated: true)
-                    self?.documentPickerImportHandler = nil
+                }),
+            ])
+        }
+    }
+
+    class DatabaseRecoveryController: SettingPageController {
+        init() { super.init(title: "Try Recovering Database") }
+
+        override func setupContentViews() {
+            super.setupContentViews()
+            addSeparator()
+            let candidates = DatabaseRecovery.main.candidates()
+            for candidate in candidates {
+                let date = candidate.date.formatted(date: .abbreviated, time: .shortened)
+                let size = ByteCountFormatter.string(fromByteCount: candidate.size, countStyle: .file)
+                addRow(ConfigurableObject(
+                    icon: "cylinder.split.1x2", title: "\(date)", explain: "\(size)",
+                    ephemeralAnnotation: .action { [weak self] controller in self?.check(candidate, from: controller) },
+                ).createView())
+            }
+            addFooter(candidates.isEmpty
+                ? "No database to recover."
+                : "When FlowDown can't open its database, it sets the database aside and starts with an empty one. Recovering a database replaces the current data, which is kept aside on this device, not deleted.")
+        }
+
+        private func check(_ candidate: DatabaseRecovery.Candidate, from controller: UIViewController) {
+            Indicator.progress(title: "Checking...", controller: controller) { completion in
+                let result = Result { try DatabaseRecovery.main.probe(candidate) }
+                await completion {
+                    switch result {
+                    case .success:
+                        controller.presentSettingAlert(
+                            title: "Recover This Database?",
+                            message: "It replaces the current data, which is kept aside on this device, not deleted. The app will close afterward. Open it again to finish.",
+                            confirmTitle: "Recover", cancelTitle: "Cancel",
+                            onConfirm: { Indicator.progress(title: "Recovering...", controller: controller) { _ in await DataMaintenance.recoverDatabase(from: candidate) } },
+                        )
+                    case .failure:
+                        controller.presentSettingAlert(
+                            title: "Unable to Open This Database",
+                            message: "This database is damaged or isn't a FlowDown database. Nothing was changed.",
+                            allowSimpleDispose: true,
+                        )
+                    }
                 }
             }
         }
@@ -266,7 +223,5 @@ extension SettingController.SettingContent.DataControlController: UIDocumentPick
         documentPickerImportHandler = nil
     }
 
-    func documentPickerWasCancelled(_: UIDocumentPickerViewController) {
-        documentPickerImportHandler = nil
-    }
+    func documentPickerWasCancelled(_: UIDocumentPickerViewController) { documentPickerImportHandler = nil }
 }
