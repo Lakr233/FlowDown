@@ -1,16 +1,7 @@
-//
-//  ModelToolArguments.swift
-//  FlowDown
-//
-
 import Foundation
 
-/// A call's arguments as a tool reads them: the JSON object the model
-/// wrote, with the `reason` FlowDown asks every call for already taken off.
 struct ModelToolArguments: @unchecked Sendable {
-    /// The arguments as JSON text, as the tool would have received them.
     let json: String
-    /// The decoded object; nil when the model wrote anything but an object.
     let object: [String: Any]?
 
     init(json: String) {
@@ -20,72 +11,62 @@ struct ModelToolArguments: @unchecked Sendable {
 
     init(object: [String: Any]) {
         self.object = object
-        if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-           let encoded = String(data: data, encoding: .utf8)
-        {
-            json = encoded
-        } else {
-            json = "{}"
-        }
+        json = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
 
-    subscript(key: String) -> Any? {
-        object?[key]
+    subscript(key: String) -> Any? { object?[key] }
+    func hasKey(_ key: String) -> Bool { object?[key].map { !($0 is NSNull) } ?? false }
+    func string(_ key: String) -> String? { hasKey(key) ? object?[key] as? String : nil }
+    func optionalString(_ key: String) -> String? { string(key) }
+    func nonEmptyString(_ key: String) -> String? { string(key)?.nilIfEmpty }
+    func optionalInt(_ key: String) -> Int? { hasKey(key) ? object?[key].flatMap(Self.extractInt) : nil }
+    func optionalBool(_ key: String) -> Bool? { (object?[key] as? NSNumber).flatMap { $0.isBool ? $0.boolValue : nil } }
+
+    static func extractInt(_ value: Any) -> Int? {
+        if let number = value as? NSNumber, number.isBool { return nil }
+        if let intValue = value as? Int { return intValue }
+        if let d = value as? Double, d.isFinite, d.rounded() == d, d >= Double(Int.min), d <= Double(Int.max) { return Int(d) }
+        return nil
     }
 
-    /// Whether `key` is present with a non-null value.
-    func hasKey(_ key: String) -> Bool {
-        guard let value = object?[key] else { return false }
-        return !(value is NSNull)
+    func requireObject() throws {
+        guard object != nil else { throw ModelToolError.invalidArguments(String(localized: "Invalid input parameters")) }
     }
 
-    /// The string under `key`, nil when it is missing, null, or not a string.
-    func string(_ key: String) -> String? {
-        guard let value = object?[key], !(value is NSNull) else { return nil }
-        return value as? String
-    }
-
-    /// The string under `key` (preserving an explicit empty string `""`),
-    /// nil when the key is omitted, null, or not a string.
-    func optionalString(_ key: String) -> String? {
-        string(key)
-    }
-
-    /// The string under `key` with surrounding white space removed, nil
-    /// when that leaves it empty.
-    func nonEmptyString(_ key: String) -> String? {
-        guard let value = string(key)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty
-        else { return nil }
+    func requireNonEmpty(_ key: String, error: @autoclosure () -> String) throws -> String {
+        guard let value = nonEmptyString(key) else { throw ModelToolError.invalidArguments(error()) }
         return value
     }
 
-    /// The integer under `key`, rejecting JSON booleans and non-integral floats.
-    func optionalInt(_ key: String) -> Int? {
-        guard let value = object?[key], !(value is NSNull) else { return nil }
-        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-            return nil
-        }
-        if let intValue = value as? Int {
-            return intValue
-        }
-        if let doubleValue = value as? Double,
-           doubleValue.isFinite,
-           doubleValue.rounded() == doubleValue,
-           doubleValue >= Double(Int.min),
-           doubleValue <= Double(Int.max)
-        {
-            return Int(doubleValue)
-        }
-        return nil
+    func presentNonEmpty(_ key: String, error: @autoclosure () -> String) throws -> String? {
+        hasKey(key) ? try requireNonEmpty(key, error: error()) : nil
     }
 
-    /// The JSON boolean under `key`, rejecting numbers and strings.
-    func optionalBool(_ key: String) -> Bool? {
-        guard let value = object?[key], !(value is NSNull) else { return nil }
-        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-            return number.boolValue
+    func presentBool(_ key: String, error: @autoclosure () -> String) throws -> Bool? {
+        guard hasKey(key) else { return nil }
+        guard let value = optionalBool(key) else { throw ModelToolError.invalidArguments(error()) }
+        return value
+    }
+
+    func presentInt(_ key: String, min: Int? = nil, error: @autoclosure () -> String) throws -> Int? {
+        guard hasKey(key) else { return nil }
+        guard let value = optionalInt(key), min.map({ value >= $0 }) ?? true else { throw ModelToolError.invalidArguments(error()) }
+        return value
+    }
+
+    func presentDate(_ key: String, calendar: Calendar) throws -> ModelToolDateParser.ParsedDate? {
+        guard hasKey(key) else { return nil }
+        guard let raw = nonEmptyString(key), let parsed = ModelToolDateParser.parse(raw, calendar: calendar) else {
+            throw ModelToolDateParser.invalidDateError(field: key)
         }
-        return nil
+        return parsed
+    }
+
+    func fieldUpdate<T: Equatable>(_ key: String, error: @autoclosure () -> String, parse: (String) throws -> T) throws -> ModelToolFieldUpdate<T> {
+        guard hasKey(key) else { return .unchanged }
+        guard let raw = string(key) else { throw ModelToolError.invalidArguments(error()) }
+        guard raw.nilIfEmpty != nil else { return .clear }
+        return try .set(parse(raw))
     }
 }

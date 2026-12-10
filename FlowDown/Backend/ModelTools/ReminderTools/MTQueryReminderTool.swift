@@ -1,185 +1,12 @@
-//
-//  MTQueryReminderTool.swift
-//  FlowDown
-//
-//  Created by XZB-1248 on 5/10/26.
-//
-
 import ChatClientKit
 import ConfigurableKit
 import EventKit
 import Foundation
 
-final class MTQueryReminderTool: ConfigurableModelTool, @unchecked Sendable {
-    var interfaceName: String {
-        String(localized: "Query Reminders")
-    }
-
-    var argumentOrder: [String] {
-        [
-            "status",
-            "list_name",
-            "query",
-            "due_start_date",
-            "due_end_date",
-            "alert_start_date",
-            "alert_end_date",
-            "completed_start_date",
-            "completed_end_date",
-        ]
-    }
-
-    var definition: ChatRequestBody.Tool {
-        .function(
-            name: "query_reminders",
-            description: """
-            Query reminders by completion status, list name, text search, and optional date ranges over due date, alarm time, and completion date.
-            Results always include the list of available Reminders lists and reminder IDs for updating or deleting reminders.
-            Omit any filter you do not need. Active date ranges are ANDed (max 365 days each) and accept local YYYY-MM-DD, YYYY-MM-DD HH:mm, or ISO 8601.
-            """,
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "status": [
-                        "type": "string",
-                        "enum": ["incomplete", "completed", "all"],
-                        "description": "Which reminders to return (default: \"incomplete\").",
-                    ],
-                    "list_name": [
-                        "type": "string",
-                        "description": "Filter to one Reminders list by name (case-insensitive). Omit to search all lists.",
-                    ],
-                    "query": [
-                        "type": "string",
-                        "description": "Case-insensitive text filter matching title or notes.",
-                    ],
-                    "due_start_date": [
-                        "type": "string",
-                        "description": "Due date lower bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
-                    ],
-                    "due_end_date": [
-                        "type": "string",
-                        "description": "Due date upper bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
-                    ],
-                    "alert_start_date": [
-                        "type": "string",
-                        "description": "Alarm time lower bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
-                    ],
-                    "alert_end_date": [
-                        "type": "string",
-                        "description": "Alarm time upper bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
-                    ],
-                    "completed_start_date": [
-                        "type": "string",
-                        "description": "Completion date lower bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
-                    ],
-                    "completed_end_date": [
-                        "type": "string",
-                        "description": "Completion date upper bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601.",
-                    ],
-                ],
-                "required": [],
-                "additionalProperties": false,
-            ],
-            strict: false,
-        )
-    }
-
-    static var controlObject: ConfigurableObject {
-        .init(
-            icon: "checklist",
-            title: "Query Reminders",
-            explain: "Allows LLM to read your reminders.",
-            key: "wiki.qaq.ModelTools.QueryReminderTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var access: ModelToolAccess {
-        .privateData
-    }
-
-    var group: ModelToolGroup? {
-        .reminders
-    }
-
-    func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
-        guard arguments.object != nil else {
-            throw ModelToolError.invalidArguments(String(localized: "Invalid input parameters"))
-        }
-
-        let status = try Self.parseStatus(arguments.nonEmptyString("status"))
-        let listName = arguments.nonEmptyString("list_name") ?? ""
-        let query = arguments.nonEmptyString("query")
-
-        let dueRange = try Self.parseRange(
-            prefix: "due",
-            startString: arguments.optionalString("due_start_date") ?? "",
-            endString: arguments.optionalString("due_end_date") ?? "",
-        )
-        let alertRange = try Self.parseRange(
-            prefix: "alert",
-            startString: arguments.optionalString("alert_start_date") ?? "",
-            endString: arguments.optionalString("alert_end_date") ?? "",
-        )
-        let completedRange = try Self.parseRange(
-            prefix: "completed",
-            startString: arguments.optionalString("completed_start_date") ?? "",
-            endString: arguments.optionalString("completed_end_date") ?? "",
-        )
-
-        try await ReminderToolsShared.requireAccess()
-
-        let eventStore = EKEventStore()
-        let calendars: [EKCalendar]? = if listName.isEmpty {
-            nil
-        } else {
-            try [ReminderToolsShared.resolveCalendarRequiringName(
-                named: listName,
-                eventStore: eventStore,
-            )]
-        }
-        let catalog = ReminderToolsShared.listSummaries(in: eventStore)
-
-        let result = await fetchReminders(
-            eventStore: eventStore,
-            calendars: calendars,
-            status: status,
-            query: query,
-            due: dueRange,
-            alert: alertRange,
-            completed: completedRange,
-            catalog: catalog,
-        )
-        return ModelToolOutput(text: result)
-    }
-
-    static func parseStatus(_ raw: String?) throws -> String {
-        guard let raw, !raw.isEmpty else { return "incomplete" }
-        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["incomplete", "completed", "all"].contains(normalized) else {
-            throw ModelToolError.invalidArguments(
-                String(localized: "Invalid status. Use \"incomplete\", \"completed\", or \"all\"."),
-            )
-        }
-        return normalized
-    }
-
-    static func matchesQuery(_ query: String?, title: String?, notes: String?) -> Bool {
-        guard let trimmed = query?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return true
-        }
-        return [title, notes].contains { field in
-            guard let field, !field.isEmpty else { return false }
-            return field.localizedCaseInsensitiveContains(trimmed)
-        }
-    }
-
+final class MTQueryReminderTool: ReminderModelTool, @unchecked Sendable {
     struct DateRange {
         let start: Date?
         let end: Date?
-
         var isActive: Bool { start != nil || end != nil }
 
         func contains(_ date: Date) -> Bool {
@@ -189,128 +16,81 @@ final class MTQueryReminderTool: ConfigurableModelTool, @unchecked Sendable {
         }
     }
 
-    static func parseRange(
-        prefix: String,
-        startString: String,
-        endString: String,
-        calendar: Calendar = .current,
-    ) throws -> DateRange {
-        let trimmedStart = startString.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedEnd = endString.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let start: Date?
-        if trimmedStart.isEmpty {
-            start = nil
-        } else {
-            guard let parsed = ModelToolDateParser.localDayStart(from: trimmedStart, calendar: calendar) else {
-                throw ModelToolDateParser.invalidDateError(field: "\(prefix)_start_date")
-            }
-            start = parsed
-        }
-
-        let end: Date?
-        if trimmedEnd.isEmpty {
-            end = nil
-        } else {
-            guard let parsed = ModelToolDateParser.localDayInclusiveEnd(from: trimmedEnd, calendar: calendar) else {
-                throw ModelToolDateParser.invalidDateError(field: "\(prefix)_end_date")
-            }
-            end = parsed
-        }
-
-        if let start, let end {
-            if end < start {
-                throw ModelToolError.invalidArguments(
-                    "\(prefix): " + String(localized: "start_date must be on or before end_date."),
-                )
-            }
-            let days = calendar.dateComponents([.day], from: start, to: end).day ?? 0
-            if days > 365 {
-                throw ModelToolError.invalidArguments(
-                    "\(prefix): " + String(localized: "Date range cannot exceed 365 days"),
-                )
-            }
-        }
-
-        return DateRange(start: start, end: end)
+    var toolName: String { "query_reminders" }
+    var toolDescription: String {
+        "Query reminders by completion status, list name, text search, and optional date ranges over due date, alarm time, and completion date.\nResults always include the list of available Reminders lists and reminder IDs for updating or deleting reminders.\nOmit any filter you do not need. Active date ranges are ANDed (max 365 days each) and accept local YYYY-MM-DD, YYYY-MM-DD HH:mm, or ISO 8601."
+    }
+    var parameters: [ModelToolParameter] {
+        [
+            .choices("status", ["incomplete", "completed", "all"], "Which reminders to return (default: \"incomplete\")."),
+            .str("list_name", "Filter to one Reminders list by name (case-insensitive). Omit to search all lists."),
+            .str("query", "Case-insensitive text filter matching title or notes."),
+            .str("due_start_date", "Due date lower bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("due_end_date", "Due date upper bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("alert_start_date", "Alarm time lower bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("alert_end_date", "Alarm time upper bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("completed_start_date", "Completion date lower bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("completed_end_date", "Completion date upper bound. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+        ]
+    }
+    static var controlObject: ConfigurableObject {
+        toggleObject("checklist", "Query Reminders", "Allows LLM to read your reminders.", "wiki.qaq.ModelTools.QueryReminderTool.enabled")
     }
 
-    /// The matching reminders, formatted for the model.
-    private func fetchReminders(
-        eventStore: EKEventStore,
-        calendars: [EKCalendar]?,
-        status: String,
-        query: String?,
-        due: DateRange,
-        alert: DateRange,
-        completed: DateRange,
-        catalog: [ReminderToolsShared.ReminderListSummary],
-    ) async -> String {
-        let predicate: NSPredicate
-        switch status {
-        case "completed":
-            predicate = eventStore.predicateForCompletedReminders(
-                withCompletionDateStarting: nil,
-                ending: nil,
-                calendars: calendars,
-            )
-        case "all":
-            predicate = eventStore.predicateForReminders(in: calendars)
-        default:
-            predicate = eventStore.predicateForIncompleteReminders(
-                withDueDateStarting: nil,
-                ending: nil,
-                calendars: calendars,
-            )
+    func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
+        try arguments.requireObject()
+        let status = arguments.nonEmptyString("status")?.lowercased() ?? "incomplete"
+        guard ["incomplete", "completed", "all"].contains(status) else {
+            throw ModelToolError.invalidArguments(String(localized: "Invalid status. Use \"incomplete\", \"completed\", or \"all\"."))
         }
+        let listName = arguments.nonEmptyString("list_name") ?? ""
+        let query = arguments.nonEmptyString("query")
+        let due = try Self.parseRange(prefix: "due", startString: arguments.string("due_start_date") ?? "", endString: arguments.string("due_end_date") ?? "")
+        let alert = try Self.parseRange(prefix: "alert", startString: arguments.string("alert_start_date") ?? "", endString: arguments.string("alert_end_date") ?? "")
+        let completed = try Self.parseRange(prefix: "completed", startString: arguments.string("completed_start_date") ?? "", endString: arguments.string("completed_end_date") ?? "")
 
-        return await withCheckedContinuation { continuation in
+        try await ReminderToolsShared.requireAccess()
+        let eventStore = EKEventStore()
+        let calendars = try listName.isEmpty ? nil : [ReminderToolsShared.resolveCalendarRequiringName(named: listName, eventStore: eventStore)]
+        let catalog = ReminderToolsShared.listSummaries(in: eventStore)
+        let predicate: NSPredicate = switch status {
+        case "completed": eventStore.predicateForCompletedReminders(withCompletionDateStarting: nil, ending: nil, calendars: calendars)
+        case "all": eventStore.predicateForReminders(in: calendars)
+        default: eventStore.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars)
+        }
+        let text = await withCheckedContinuation { continuation in
             eventStore.fetchReminders(matching: predicate) { reminders in
-                let filtered = Self.applyFilters(
-                    reminders ?? [],
-                    query: query,
-                    due: due,
-                    alert: alert,
-                    completed: completed,
-                )
+                let filtered = (reminders ?? []).filter { reminder in
+                    Self.matchesQuery(query, title: reminder.title, notes: reminder.notes)
+                        && (!due.isActive || (ReminderToolsShared.dueDate(of: reminder).map(due.contains) ?? false))
+                        && (!alert.isActive || (reminder.alarms ?? []).compactMap(\.absoluteDate).contains(where: alert.contains))
+                        && (!completed.isActive || (reminder.completionDate.map(completed.contains) ?? false))
+                }
                 continuation.resume(returning: ReminderToolsShared.formatReminders(filtered, catalog: catalog))
             }
         }
+        return ModelToolOutput(text: text)
     }
 
-    static func applyDateFilters(
-        _ reminders: [EKReminder],
-        due: DateRange,
-        alert: DateRange,
-        completed: DateRange,
-    ) -> [EKReminder] {
-        applyFilters(reminders, query: nil, due: due, alert: alert, completed: completed)
+    static func matchesQuery(_ query: String?, title: String?, notes: String?) -> Bool {
+        EventKitToolsShared.matchesQuery(query, fields: [title, notes])
     }
 
-    static func applyFilters(
-        _ reminders: [EKReminder],
-        query: String?,
-        due: DateRange,
-        alert: DateRange,
-        completed: DateRange,
-    ) -> [EKReminder] {
-        reminders.filter { reminder in
-            if !matchesQuery(query, title: reminder.title, notes: reminder.notes) {
-                return false
-            }
-            if due.isActive {
-                guard let date = ReminderToolsShared.dueDate(of: reminder),
-                      due.contains(date)
-                else { return false }
-            }
-            if alert.isActive {
-                let alarmDates = (reminder.alarms ?? []).compactMap(\.absoluteDate)
-                guard alarmDates.contains(where: alert.contains) else { return false }
-            }
-            if completed.isActive {
-                guard let date = reminder.completionDate, completed.contains(date) else { return false }
-            }
-            return true
+    static func parseRange(prefix: String, startString: String, endString: String, calendar: Calendar = .current) throws -> DateRange {
+        let start = try startString.nilIfEmpty.map { raw -> Date in
+            guard let date = ModelToolDateParser.localDayStart(from: raw, calendar: calendar) else { throw ModelToolDateParser.invalidDateError(field: "\(prefix)_start_date") }
+            return date
         }
+        let end = try endString.nilIfEmpty.map { raw -> Date in
+            guard let date = ModelToolDateParser.localDayInclusiveEnd(from: raw, calendar: calendar) else { throw ModelToolDateParser.invalidDateError(field: "\(prefix)_end_date") }
+            return date
+        }
+        if let start, let end {
+            if end < start { throw ModelToolError.invalidArguments("\(prefix): " + String(localized: "start_date must be on or before end_date.")) }
+            if (calendar.dateComponents([.day], from: start, to: end).day ?? 0) > 365 {
+                throw ModelToolError.invalidArguments("\(prefix): " + String(localized: "Date range cannot exceed 365 days"))
+            }
+        }
+        return DateRange(start: start, end: end)
     }
 }

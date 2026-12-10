@@ -1,127 +1,162 @@
-//
-//  ModelTool.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2/27/25.
-//
-
 import ChatClientKit
 import ConfigurableKit
 import Foundation
 import Storage
 import UIKit
 
-/// What a tool reaches. While Require Confirmation is on, a call to a tool
-/// that reaches the user's private data or an MCP server waits for the
-/// user; any other call runs at once.
-enum ModelToolAccess: Sendable, Equatable {
-    /// The web, or data the app keeps itself.
-    case general
-    /// Data the system guards for the user: calendar, reminders, location.
-    case privateData
-    /// A tool from an MCP server, which reaches whatever the server does.
-    case external
+enum ModelToolAccess: Sendable, Equatable { case general, privateData, external }
+enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
+
+struct ModelToolContext: @unchecked Sendable {
+    let session: ConversationSession?
+    let row: Message?
+    static let headless = ModelToolContext(session: nil, row: nil)
 }
 
-/// Built-in tools that the settings and the tools menu switch together.
-enum ModelToolGroup: Sendable, Equatable {
-    case calendar
-    case reminders
+enum ModelToolError {
+    static func failure(_ message: String) -> NSError { NSError(domain: String(localized: "Tool"), code: -1, userInfo: [NSLocalizedDescriptionKey: message]) }
+    static func invalidArguments(_ message: String) -> NSError { NSError(domain: String(localized: "Tool"), code: 400, userInfo: [NSLocalizedDescriptionKey: message]) }
 }
 
-/// A function the model can call. A tool only reads its arguments and does
-/// its work: asking the user, showing the call and reporting the result to
-/// the model belong to the conversation that runs it.
+struct ModelToolDenial: Error {}
+
+struct ModelToolOutput: Sendable {
+    struct Attachment: Sendable {
+        let name: String
+        let data: Data
+        let mimeType: String?
+    }
+    var text: String
+    var images: [Attachment] = []
+    var audio: [Attachment] = []
+    private static let textLimit = 64 * 1024
+
+    var truncatedText: String {
+        text.count > Self.textLimit
+            ? "\(String(text.prefix(Self.textLimit)))...\n[truncated output due to length exceeding \(Self.textLimit) characters]"
+            : text
+    }
+
+    var modelText: String {
+        let truncated = truncatedText
+        return truncated.nilIfEmpty == nil ? String(localized: "Tool executed successfully with no output") : truncated
+    }
+}
+
+enum ModelToolFieldUpdate<Value: Equatable>: Equatable {
+    case unchanged, clear, set(Value)
+
+    func apply(to target: inout Value?) {
+        switch self {
+        case .unchanged: break
+        case .clear: target = nil
+        case let .set(value): target = value
+        }
+    }
+
+    func appendDescription(to lines: inout [String], cleared: () -> String, set: (Value) -> String) {
+        switch self {
+        case .unchanged: break
+        case .clear: lines.append(cleared())
+        case let .set(value): lines.append(set(value))
+        }
+    }
+}
+
+struct ModelToolParameter: Sendable {
+    let name, type, description: String
+    var enumValues: [String]? = nil
+    var required = false
+
+    static func str(_ name: String, _ description: String, required: Bool = false) -> Self { .init(name: name, type: "string", description: description, required: required) }
+    static func bool(_ name: String, _ description: String) -> Self { .init(name: name, type: "boolean", description: description) }
+    static func int(_ name: String, _ description: String) -> Self { .init(name: name, type: "integer", description: description) }
+    static func choices(_ name: String, _ values: [String], _ description: String) -> Self { .init(name: name, type: "string", description: description, enumValues: values) }
+
+    var schema: AnyCodingValue {
+        var dict: [String: AnyCodingValue] = ["type": .string(type), "description": .string(description)]
+        if let enumValues { dict["enum"] = .array(enumValues.map(AnyCodingValue.string)) }
+        return .object(dict)
+    }
+}
+
 protocol ModelTool: AnyObject, Sendable {
-    /// The function as the tool declares it, before FlowDown adds `reason`.
     var definition: ChatRequestBody.Tool { get }
     var interfaceName: String { get }
     var interfaceIcon: String { get }
     var access: ModelToolAccess { get }
-    /// The kind of row a call leaves in the conversation.
     var transcriptRole: Message.Role { get }
-
-    /// What the approval card says the call will do, in the user's words,
-    /// such as the event it adds. Nil shows the arguments by name.
-    func approvalSummary(for arguments: ModelToolArguments) async -> String?
-
-    /// The arguments in the order the schema declares them, for the approval
-    /// card; empty when the tool cannot tell, and the card follows the order
-    /// the model sent them in.
     var argumentOrder: [String] { get }
-
-    func execute(
-        _ arguments: ModelToolArguments,
-        context: ModelToolContext,
-    ) async throws -> ModelToolOutput
+    func approvalSummary(for arguments: ModelToolArguments) async -> String?
+    func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput
 }
 
 extension ModelTool {
     var functionName: String {
-        switch definition {
-        case let .function(name, _, _, _): name
-        }
+        switch definition { case let .function(name, _, _, _): name }
     }
-
-    var access: ModelToolAccess {
-        .general
-    }
-
-    var transcriptRole: Message.Role {
-        .toolHint
-    }
-
-    func approvalSummary(for _: ModelToolArguments) async -> String? {
-        nil
-    }
-
-    /// A built-in tool's schema is strict, so its `required` lists every
-    /// parameter, written in the order they are declared. A list that leaves
-    /// one out says nothing about the order.
-    var argumentOrder: [String] {
-        guard case let .function(_, _, parameters, _) = definition,
-              case let .object(properties)? = parameters?["properties"],
-              case let .array(required)? = parameters?["required"]
-        else { return [] }
-        let keys = required.compactMap { value -> String? in
-            if case let .string(key) = value { return key }
-            return nil
-        }
-        return Set(keys) == Set(properties.keys) && keys.count == properties.count ? keys : []
-    }
+    var access: ModelToolAccess { .general }
+    var transcriptRole: Message.Role { .toolHint }
+    var argumentOrder: [String] { [] }
+    func approvalSummary(for _: ModelToolArguments) async -> String? { nil }
 }
 
-/// A built-in tool: the registry lists it and a conversation offers it
-/// while it is enabled.
-protocol BuiltInModelTool: ModelTool {
+protocol ConfigurableModelTool: ModelTool {
+    static var controlObject: ConfigurableObject { get }
     var group: ModelToolGroup? { get }
     var isEnabled: Bool { get set }
-}
-
-extension BuiltInModelTool {
-    var group: ModelToolGroup? {
-        nil
-    }
-}
-
-/// A built-in tool, switched on and off in settings by its control object.
-protocol ConfigurableModelTool: BuiltInModelTool {
-    static var controlObject: ConfigurableObject { get }
+    var toolName: String { get }
+    var toolDescription: String { get }
+    var parameters: [ModelToolParameter] { get }
 }
 
 extension ConfigurableModelTool {
-    var interfaceIcon: String {
-        Self.controlObject.icon
+    var group: ModelToolGroup? { nil }
+    var interfaceName: String { String(localized: Self.controlObject.title) }
+    var interfaceIcon: String { Self.controlObject.icon }
+    var argumentOrder: [String] { parameters.map(\.name) }
+    var definition: ChatRequestBody.Tool {
+        .function(
+            name: toolName, description: toolDescription,
+            parameters: [
+                "type": .string("object"),
+                "properties": .object(Dictionary(uniqueKeysWithValues: parameters.map { ($0.name, $0.schema) })),
+                "required": .array(parameters.filter(\.required).map { .string($0.name) }),
+                "additionalProperties": .bool(false),
+            ],
+            strict: false,
+        )
     }
-
     var isEnabled: Bool {
         get { ConfigurableKit.value(forKey: Self.controlObject.key) ?? true }
         set { ConfigurableKit.set(value: newValue, forKey: Self.controlObject.key) }
     }
+    func createConfigurableObjectView() -> UIView { MainActor.assumeIsolated { Self.controlObject.createView() } }
+    static func toggleObject(_ icon: String, _ title: String.LocalizationValue, _ explain: String.LocalizationValue, _ key: String) -> ConfigurableObject {
+        .init(icon: icon, title: title, explain: explain, key: key, defaultValue: true, annotation: .toggle)
+    }
+}
 
-    func createConfigurableObjectView() -> UIView {
-        MainActor.assumeIsolated {
-            Self.controlObject.createView()
+protocol CalendarModelTool: ConfigurableModelTool {}
+extension CalendarModelTool {
+    var access: ModelToolAccess { .privateData }
+    var group: ModelToolGroup? { .calendar }
+}
+
+protocol ReminderModelTool: ConfigurableModelTool {}
+extension ReminderModelTool {
+    var access: ModelToolAccess { .privateData }
+    var group: ModelToolGroup? { .reminders }
+}
+
+enum AttachmentDataParser {
+    static func decodeData(from dataString: String) -> Data? {
+        if dataString.hasPrefix("data:") {
+            if let range = dataString.range(of: ";base64,") { return Data(base64Encoded: String(dataString[range.upperBound...])) }
+            guard let comma = dataString.firstIndex(of: ",") else { return nil }
+            let payload = String(dataString[dataString.index(after: comma)...])
+            return Data(base64Encoded: payload) ?? Data(payload.utf8)
         }
+        return Data(base64Encoded: dataString, options: .ignoreUnknownCharacters) ?? Data(dataString.utf8)
     }
 }

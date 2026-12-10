@@ -1,35 +1,22 @@
-//
-//  ModelToolSet.swift
-//  FlowDown
-//
-
 import ChatClientKit
+import ConfigurableKit
 import Foundation
 
-/// The tools one inference offers, fixed when its request is built. Calls
-/// resolve against what the model was given, not against whatever is
-/// enabled by the time they arrive.
 struct ModelToolSet: @unchecked Sendable {
-    /// A call matched to its tool.
     struct Call {
         let tool: any ModelTool
         let arguments: ModelToolArguments
-        /// The reason the call gave, nil when it gave none.
         let reason: String?
-        /// The order to show the arguments in: the tool's, then the model's.
         let argumentOrder: [String]
     }
 
     private struct Entry {
         let tool: any ModelTool
-        /// The definition the model was given.
         let definition: ChatRequestBody.Tool
-        /// FlowDown added `reason` to it, so calls carry one to take off.
         let carriesReason: Bool
     }
 
     private let entries: [Entry]
-
     static let empty = ModelToolSet(tools: [])
 
     init(tools: [any ModelTool]) {
@@ -39,40 +26,145 @@ struct ModelToolSet: @unchecked Sendable {
         }
     }
 
-    var isEmpty: Bool {
-        entries.isEmpty
-    }
-
-    /// The definitions to send, nil when there is nothing to offer.
-    var definitions: [ChatRequestBody.Tool]? {
-        entries.isEmpty ? nil : entries.map(\.definition)
-    }
-
-    func contains(where predicate: (any ModelTool) -> Bool) -> Bool {
-        entries.contains { predicate($0.tool) }
-    }
-
-    /// The definition the model was given for `name`.
-    func definition(named name: String) -> ChatRequestBody.Tool? {
-        entry(named: name)?.definition
-    }
-
-    /// The call's tool and the arguments it reads, nil when no offered tool
-    /// has the call's name.
+    var isEmpty: Bool { entries.isEmpty }
+    var definitions: [ChatRequestBody.Tool]? { entries.isEmpty ? nil : entries.map(\.definition) }
+    func definition(named name: String) -> ChatRequestBody.Tool? { entry(named: name)?.definition }
     func resolve(_ request: ToolRequest) -> Call? {
         guard let entry = entry(named: request.name) else { return nil }
         let split = entry.carriesReason ? ModelToolReason.split(request.args) : (arguments: request.args, reason: nil)
         return Call(
-            tool: entry.tool,
-            arguments: .init(json: split.arguments),
-            reason: split.reason,
+            tool: entry.tool, arguments: .init(json: split.arguments), reason: split.reason,
             argumentOrder: ModelToolArgumentOrder.order(schema: entry.tool.argumentOrder, arguments: request.args),
         )
     }
-
-    /// An exact match first; models sometimes change the case of a name.
     private func entry(named name: String) -> Entry? {
-        entries.first { $0.tool.functionName == name }
-            ?? entries.first { $0.tool.functionName.lowercased() == name.lowercased() }
+        entries.first { $0.tool.functionName == name } ?? entries.first { $0.tool.functionName.lowercased() == name.lowercased() }
+    }
+}
+
+enum ModelToolReason {
+    static let key = "reason"
+
+    private static let parameter: AnyCodingValue = .object([
+        "type": .string("string"),
+        "description": .string("A few words on why you are making this call, shown to the user, e.g. \"Check tomorrow's schedule\". Write it in the user's language."),
+    ])
+
+    static func adding(to definition: ChatRequestBody.Tool) -> ChatRequestBody.Tool? {
+        guard case let .function(name, description, parameters, strict) = definition else { return nil }
+        var schema = parameters ?? ["type": .string("object"), "properties": .object([:]), "additionalProperties": .bool(false)]
+        var properties: [String: AnyCodingValue] = if case let .object(existing)? = schema["properties"] { existing } else { [:] }
+        guard properties[key] == nil else { return nil }
+        properties[key] = parameter
+        schema["properties"] = .object(properties)
+        let required: [AnyCodingValue] = if case let .array(existing)? = schema["required"] { existing } else { [] }
+        schema["required"] = .array(required + [.string(key)])
+        return .function(name: name, description: description, parameters: schema, strict: strict)
+    }
+
+    static func split(_ json: String) -> (arguments: String, reason: String?) {
+        guard var object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+              let value = object.removeValue(forKey: key)
+        else { return (json, nil) }
+        let arguments = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? json
+        return (arguments, (value as? String)?.nilIfEmpty)
+    }
+
+    static func reason(in json: String) -> String? {
+        (((try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any])?[key] as? String)?.nilIfEmpty
+    }
+}
+
+enum ModelToolAuthorization {
+    private static let requiresConfirmationKey = "wiki.qaq.ModelTools.RequiresConfirmation"
+    static let legacySkipConfirmationKey = "ModelToolsManager.skipConfirmation"
+
+    static var requiresConfirmation: Bool {
+        get { ConfigurableKit.value(forKey: requiresConfirmationKey) ?? true }
+        set { ConfigurableKit.set(value: newValue, forKey: requiresConfirmationKey) }
+    }
+
+    static let configurableObject = ConfigurableObject(
+        icon: "hand.raised", title: "Require Confirmation",
+        explain: "Asks before tools use your calendar, reminders, or location, and before tools from MCP servers run.",
+        key: requiresConfirmationKey, defaultValue: true, annotation: .toggle,
+    )
+
+    static func needsApproval(_ tool: any ModelTool) -> Bool { requiresConfirmation && tool.access != .general }
+
+    static func migrateLegacySetting(_ defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: legacySkipConfirmationKey) != nil else { return }
+        if defaults.bool(forKey: legacySkipConfirmationKey) { requiresConfirmation = false }
+        defaults.removeObject(forKey: legacySkipConfirmationKey)
+    }
+}
+
+enum ModelToolArgumentOrder {
+    static func order(schema: [String], arguments json: String) -> [String] {
+        var seen = Set(schema)
+        return schema + keys(in: json).filter { seen.insert($0).inserted }
+    }
+
+    static func keys(in json: String) -> [String] {
+        var scanner = Scanner(bytes: Array(json.utf8))
+        guard scanner.take(UInt8(ascii: "{")) else { return [] }
+        if scanner.take(UInt8(ascii: "}")) { return [] }
+        var keys: [String] = []
+        repeat {
+            guard let key = scanner.string(), scanner.take(UInt8(ascii: ":")), scanner.skipValue() else { return [] }
+            if !keys.contains(key) { keys.append(key) }
+        } while scanner.take(UInt8(ascii: ","))
+        return scanner.take(UInt8(ascii: "}")) ? keys : []
+    }
+
+    private struct Scanner {
+        let bytes: [UInt8]
+        var index = 0
+
+        mutating func take(_ byte: UInt8) -> Bool {
+            skipWhitespace()
+            guard index < bytes.count, bytes[index] == byte else { return false }
+            index += 1
+            return true
+        }
+        mutating func string() -> String? {
+            skipWhitespace()
+            let start = index
+            guard skipString() else { return nil }
+            return (try? JSONSerialization.jsonObject(with: Data(bytes[start ..< index]), options: [.fragmentsAllowed])) as? String
+        }
+        mutating func skipValue() -> Bool {
+            skipWhitespace()
+            var depth = 0
+            while index < bytes.count {
+                switch bytes[index] {
+                case UInt8(ascii: "\""): guard skipString() else { return false }
+                case UInt8(ascii: "{"), UInt8(ascii: "["):
+                    depth += 1
+                    index += 1
+                case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                    if depth == 0 { return true }
+                    depth -= 1
+                    index += 1
+                case UInt8(ascii: ",") where depth == 0: return true
+                default: index += 1
+                }
+            }
+            return depth == 0
+        }
+        private mutating func skipString() -> Bool {
+            guard index < bytes.count, bytes[index] == UInt8(ascii: "\"") else { return false }
+            index += 1
+            while index < bytes.count {
+                let byte = bytes[index]
+                index += byte == UInt8(ascii: "\\") ? 2 : 1
+                if byte == UInt8(ascii: "\"") { return true }
+            }
+            return false
+        }
+        private mutating func skipWhitespace() {
+            while index < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[index]) { index += 1 }
+        }
     }
 }

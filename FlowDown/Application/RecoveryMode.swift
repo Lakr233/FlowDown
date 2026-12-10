@@ -1,55 +1,35 @@
-//
-//  RecoveryMode.swift
-//  FlowDown
-//
-//  Created by qaq on 9/12/2025.
-//
-
 import Foundation
-import SwiftUI
 import UIKit
 
 enum RecoveryMode {
-    static var isActivated: Bool {
-        error != nil
-    }
-
+    static var isActivated: Bool { error != nil }
     private(set) static var error: Error?
 
+    static func assertSandboxed() {
+        let probe = "/tmp/sandbox.test.\(UUID().uuidString)"
+        FileManager.default.createFile(atPath: probe, contents: nil, attributes: nil)
+        if FileManager.default.fileExists(atPath: probe) {
+            fatalError("this app should not run outside of sandbox which may cause trouble.")
+        }
+    }
+
     static func launch(with error: Error) -> Never {
-        self.error = error // When user defaults exist, the window group may not be used.
+        self.error = error
         UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, nil)
         fatalError()
     }
 
     static func resetApplication() -> Never {
         debugPrint("\(#file) \(#function) \(self)")
-
-        do {
-            // make sure sandbox is enabled otherwise panic the app
-            let sandboxTestDir = URL(fileURLWithPath: "/tmp/sandbox.test.\(UUID().uuidString)")
-            FileManager.default.createFile(atPath: sandboxTestDir.path, contents: nil, attributes: nil)
-            if FileManager.default.fileExists(atPath: sandboxTestDir.path) {
-                fatalError("this app should not run outside of sandbox which may cause trouble.")
-            }
-        }
-
-        let domain = Bundle.main.bundleIdentifier!
+        assertSandboxed()
         UserDefaults.resetStandardUserDefaults()
-        UserDefaults.standard.removePersistentDomain(forName: domain)
+        UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier!)
         UserDefaults.standard.synchronize()
-        debugPrint(Array(UserDefaults.standard.dictionaryRepresentation().keys).count)
-
-        let directories: [FileManager.SearchPathDirectory] = [
-            .documentDirectory,
-            .libraryDirectory,
-            .cachesDirectory,
-            .trashDirectory,
-        ]
-        for dir in directories.flatMap({ FileManager.default.urls(for: $0, in: .userDomainMask) }) {
+        for dir in ([.documentDirectory, .libraryDirectory, .cachesDirectory, .trashDirectory] as [FileManager.SearchPathDirectory])
+            .flatMap({ FileManager.default.urls(for: $0, in: .userDomainMask) })
+        {
             try? FileManager.default.removeItem(at: dir)
         }
-
         terminateApplication()
     }
 }
@@ -58,85 +38,63 @@ class RecoveryModeViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-
-        let powerButton = UIImageView()
-        powerButton.image = .init(systemName: "power.circle.fill")
-        powerButton.tintColor = .gray.withAlphaComponent(0.025)
-        powerButton.contentMode = .scaleAspectFit
+        let powerButton = UIImageView(image: UIImage(systemName: "power.circle.fill")).with {
+            $0.tintColor = .gray.withAlphaComponent(0.025)
+            $0.contentMode = .scaleAspectFit
+        }
         view.addSubview(powerButton)
-        powerButton.snp.makeConstraints { x in
-            x.height.lessThanOrEqualTo(500)
-            x.height.lessThanOrEqualToSuperview().inset(50)
-            x.width.lessThanOrEqualTo(500)
-            x.width.lessThanOrEqualToSuperview().inset(50)
-            x.center.equalToSuperview()
+        powerButton.snp.makeConstraints { make in
+            make.width.height.lessThanOrEqualTo(500)
+            make.width.height.lessThanOrEqualToSuperview().inset(50)
+            make.center.equalToSuperview()
         }
 
-        let recoverText =
-            """
-            There seems to be a problem with the application. You can reset or restart it.
-            Il semble y avoir un problème avec l'application. Vous pouvez la réinitialiser ou la redémarrer.
-            Es scheint ein Problem mit der Anwendung zu geben. Sie können sie zurücksetzen oder neu starten.
-            Parece que hay un problema con la aplicación. Puedes restablecerla o reiniciarla.
-            アプリケーションに問題が発生したようです。リセットまたは再起動を選択できます。
-            应用程序似乎出了问题。您可以选择重置或重新启动。
+        let recoverText = """
+        There seems to be a problem with the application. You can reset or restart it.
+        Il semble y avoir un problème avec l'application. Vous pouvez la réinitialiser ou la redémarrer.
+        Es scheint ein Problem mit der Anwendung zu geben. Sie können sie zurücksetzen oder neu starten.
+        Parece que hay un problema con la aplicación. Puedes restablecerla o reiniciarla.
+        アプリケーションに問題が発生したようです。リセットまたは再起動を選択できます。
+        应用程序似乎出了问题。您可以选择重置或重新启动。
 
-            \(RecoveryMode.error?.localizedDescription ?? "")
-            """
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        \(RecoveryMode.error?.localizedDescription ?? "")
+        """.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let label = UILabel()
-        label.numberOfLines = 0
-        label.backgroundColor = .clear
-        label.attributedText = .init(string: recoverText, attributes: [
-            .paragraphStyle: {
-                let style = NSMutableParagraphStyle()
-                style.alignment = .center
-                style.lineSpacing = 2
-                style.paragraphSpacing = 8
-                return style
-            }(),
-            .font: UIFont.preferredFont(forTextStyle: .footnote),
-        ])
+        let style = NSMutableParagraphStyle().with {
+            $0.alignment = .center
+            $0.lineSpacing = 2
+            $0.paragraphSpacing = 8
+        }
+        let label = UILabel().with {
+            $0.numberOfLines = 0
+            $0.backgroundColor = .clear
+            $0.attributedText = NSAttributedString(string: recoverText, attributes: [.paragraphStyle: style, .font: UIFont.preferredFont(forTextStyle: .footnote)])
+        }
         view.addSubview(label)
-        label.snp.makeConstraints { x in
-            x.center.equalToSuperview()
-            x.width.lessThanOrEqualTo(350)
-            x.width.lessThanOrEqualToSuperview().inset(50)
-            x.height.lessThanOrEqualToSuperview().inset(50)
+        label.snp.makeConstraints { make in
+            make.center.equalToSuperview()
+            make.width.lessThanOrEqualTo(350)
+            make.width.height.lessThanOrEqualToSuperview().inset(50)
         }
 
-        let resetButton = UIButton()
-        resetButton.setImage(.init(systemName: "trash.fill"), for: .normal)
-        resetButton.tintColor = .systemRed
-        resetButton.addTarget(self, action: #selector(resetApplication), for: .touchUpInside)
-        view.addSubview(resetButton)
-        resetButton.snp.makeConstraints { x in
-            x.left.equalTo(label.snp.left)
-            x.top.equalTo(label.snp.bottom).offset(50)
-            x.width.equalTo(50)
-            x.height.equalTo(50)
-        }
-
-        let rebootButton = UIButton()
-        rebootButton.setImage(.init(systemName: "stop.fill"), for: .normal)
-        rebootButton.tintColor = .systemBlue
-        rebootButton.addTarget(self, action: #selector(terminate), for: .touchUpInside)
-        view.addSubview(rebootButton)
-        rebootButton.snp.makeConstraints { x in
-            x.right.equalTo(label.snp.right)
-            x.top.equalTo(label.snp.bottom).offset(50)
-            x.width.equalTo(50)
-            x.height.equalTo(50)
+        for (symbol, tint, action, alignRight) in [
+            ("trash.fill", UIColor.systemRed, #selector(resetApplication), false),
+            ("stop.fill", UIColor.systemBlue, #selector(terminate), true),
+        ] {
+            let button = UIButton().with {
+                $0.setImage(UIImage(systemName: symbol), for: .normal)
+                $0.tintColor = tint
+                $0.addTarget(self, action: action, for: .touchUpInside)
+            }
+            view.addSubview(button)
+            button.snp.makeConstraints { make in
+                if alignRight { make.right.equalTo(label.snp.right) } else { make.left.equalTo(label.snp.left) }
+                make.top.equalTo(label.snp.bottom).offset(50)
+                make.width.height.equalTo(50)
+            }
         }
     }
 
-    @objc
-    func resetApplication() {
-        RecoveryMode.resetApplication()
-    }
-
-    @objc func terminate() {
-        terminateApplication()
-    }
+    @objc func resetApplication() { RecoveryMode.resetApplication() }
+    @objc func terminate() { terminateApplication() }
 }

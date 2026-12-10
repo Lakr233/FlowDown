@@ -1,49 +1,31 @@
-//
-//  AppGroup.swift
-//  FlowDown
-//
-//  Created by qaq on 13/12/2025.
-//
-
 import Foundation
 
 enum AppGroup {
     private static let identifier = "group.wiki.qaq"
 
-    private static var containerURL: URL? {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: identifier,
-        )
+    private static func path(_ components: String...) -> URL? {
+        guard let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)?.appendingPathComponent("FlowDown") else { return nil }
+        return components.reduce(root) { $0.appendingPathComponent($1) }
     }
 
-    private static var flowDownDirectoryURL: URL? {
-        containerURL?.appendingPathComponent("FlowDown")
+    static var sharedCloudModelsURL: URL? { path("Models", "Cloud") }
+    static var sharedAdditionalPromptURL: URL? { path("Prompts", "Additional.txt") }
+    static var sharedPrivateCloudComputeEnabledURL: URL? { path("Models", "PrivateCloudComputeEnabled.txt") }
+    static var sharedStructuredTranslationEnabledURL: URL? { path("Translation", "StructuredTranslationEnabled.txt") }
+
+    static func readText(from url: URL?) -> String {
+        guard let url, let data = try? Data(contentsOf: url) else { return "" }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static var sharedCloudModelsURL: URL? {
-        flowDownDirectoryURL?
-            .appendingPathComponent("Models")
-            .appendingPathComponent("Cloud")
+    static func readBool(from url: URL?, default defaultValue: Bool) -> Bool {
+        guard let url, let data = try? Data(contentsOf: url) else { return defaultValue }
+        let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return defaultValue ? !(value == "0" || value == "false") : (value == "1" || value == "true")
     }
 
-    /// The app writes this file and FlowDownTranslationProvider, which links this source file, reads it.
-    static var sharedAdditionalPromptURL: URL? {
-        flowDownDirectoryURL?
-            .appendingPathComponent("Prompts")
-            .appendingPathComponent("Additional.txt")
-    }
-
-    /// The app writes this file and FlowDownTranslationProvider, which links this source file, reads it.
-    static var sharedPrivateCloudComputeEnabledURL: URL? {
-        flowDownDirectoryURL?
-            .appendingPathComponent("Models")
-            .appendingPathComponent("PrivateCloudComputeEnabled.txt")
-    }
-
-    /// The app writes this file and FlowDownTranslationProvider, which links this source file, reads it.
-    static var sharedStructuredTranslationEnabledURL: URL? {
-        flowDownDirectoryURL?
-            .appendingPathComponent("Translation")
-            .appendingPathComponent("StructuredTranslationEnabled.txt")
+    static func writeBool(_ value: Bool, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data((value ? "1" : "0").utf8).write(to: url, options: .atomic)
     }
 }

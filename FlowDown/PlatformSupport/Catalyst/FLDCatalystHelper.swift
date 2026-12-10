@@ -1,149 +1,64 @@
-//
-//  Created by ktiays on 2025/2/28.
-//  Copyright (c) 2025 ktiays. All rights reserved.
-//
-
 #if targetEnvironment(macCatalyst)
-
     import ObjectiveC
     import UIKit
 
     final class FLDCatalystHelper {
         static let shared = FLDCatalystHelper()
-
         private init() {}
 
         func install() {
-            guard let appDelegateClass = NSClassFromString("UINSApplicationDelegate") else {
-                return
-            }
-
             let selector = sel_registerName("didCreateUIScene:transitionContext:")
-            guard let method = class_getInstanceMethod(appDelegateClass, selector) else {
-                return
-            }
-
+            guard let appDelegateClass = NSClassFromString("UINSApplicationDelegate"),
+                  let method = class_getInstanceMethod(appDelegateClass, selector)
+            else { return }
             let originalIMP = method_getImplementation(method)
-
             let block: @convention(block) (AnyObject, UIScene, AnyObject) -> Void = { _self, scene, context in
                 typealias OriginalFunction = @convention(c) (AnyObject, Selector, UIScene, AnyObject) -> Void
-                let originalFunc = unsafeBitCast(originalIMP, to: OriginalFunction.self)
-                originalFunc(_self, selector, scene, context)
-
+                unsafeBitCast(originalIMP, to: OriginalFunction.self)(_self, selector, scene, context)
                 FLDCatalystHelper.applyVisualEffectView(to: scene)
             }
+            method_setImplementation(method, imp_implementationWithBlock(block as Any))
+        }
 
-            let newIMP = imp_implementationWithBlock(block as Any)
-            method_setImplementation(method, newIMP)
+        private static func call(_ target: NSObject, _ selectorName: String, with argument: Any? = nil) -> AnyObject? {
+            let selector = NSSelectorFromString(selectorName)
+            guard target.responds(to: selector) else { return nil }
+            return (argument == nil ? target.perform(selector) : target.perform(selector, with: argument))?.takeUnretainedValue()
         }
 
         private static func applyVisualEffectView(to scene: UIScene) {
-            guard let windowScene = scene as? UIWindowScene,
-                  let uiWindow = windowScene.keyWindow
-            else {
-                return
+            guard let uiWindow = (scene as? UIWindowScene)?.keyWindow,
+                  let nsAppClass = NSClassFromString("NSApplication") as? NSObject.Type,
+                  let application = nsAppClass.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject,
+                  let delegate = call(application, "delegate") as? NSObject,
+                  let windowProxy = call(delegate, "hostWindowForUIWindow:", with: uiWindow) as? NSObject,
+                  let nsWindow = call(windowProxy, "attachedWindow") as? NSObject,
+                  let nsWindowClass = NSClassFromString("UINSWindow"), nsWindow.isKind(of: nsWindowClass),
+                  let contentView = call(nsWindow, "contentView") as? NSObject,
+                  let themeFrame = call(contentView, "superview") as? NSObject,
+                  let themeFrameClass = NSClassFromString("NSThemeFrame"), themeFrame.isKind(of: themeFrameClass),
+                  let sceneView = (call(contentView, "subviews") as? [AnyObject])?.first,
+                  let effectViewClass = (NSClassFromString("NSGlassEffectView") ?? NSClassFromString("NSVisualEffectView")) as? NSObject.Type,
+                  let constraintClass = NSClassFromString("NSLayoutConstraint") as? NSObject.Type
+            else { return }
+
+            let effectView = effectViewClass.init()
+            for (key, value) in [("material", 7), ("blendingMode", 0), ("style", 0)] where effectView.responds(to: NSSelectorFromString(key)) {
+                effectView.setValue(value, forKey: key)
             }
+            _ = call(contentView, "addSubview:", with: effectView)
+            _ = call(contentView, "addSubview:", with: sceneView)
+            effectView.setValue(false, forKey: "translatesAutoresizingMaskIntoConstraints")
 
-            guard let nsApplicationClass = NSClassFromString("NSApplication") as? NSObject.Type,
-                  let application = nsApplicationClass.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject,
-                  let delegate = application.perform(NSSelectorFromString("delegate"))?.takeUnretainedValue() as? NSObject
-            else {
-                return
-            }
-
-            let hostWindowSelector = sel_registerName("hostWindowForUIWindow:")
-            guard delegate.responds(to: hostWindowSelector),
-                  let windowProxy = delegate.perform(hostWindowSelector, with: uiWindow)?.takeUnretainedValue() as? NSObject
-            else {
-                return
-            }
-
-            let attachedWindowSelector = NSSelectorFromString("attachedWindow")
-            guard windowProxy.responds(to: attachedWindowSelector),
-                  let nsWindow = windowProxy.perform(attachedWindowSelector)?.takeUnretainedValue() as? NSObject
-            else {
-                return
-            }
-
-            guard let nsWindowClass = NSClassFromString("UINSWindow"),
-                  nsWindow.isKind(of: nsWindowClass)
-            else {
-                return
-            }
-
-            let contentViewSelector = NSSelectorFromString("contentView")
-            guard nsWindow.responds(to: contentViewSelector),
-                  let contentView = nsWindow.perform(contentViewSelector)?.takeUnretainedValue() as? NSObject
-            else {
-                return
-            }
-
-            let superviewSelector = NSSelectorFromString("superview")
-            guard contentView.responds(to: superviewSelector),
-                  let themeFrame = contentView.perform(superviewSelector)?.takeUnretainedValue() as? NSObject,
-                  let themeFrameClass = NSClassFromString("NSThemeFrame"),
-                  themeFrame.isKind(of: themeFrameClass)
-            else {
-                return
-            }
-
-            let subviewsSelector = NSSelectorFromString("subviews")
-            guard contentView.responds(to: subviewsSelector),
-                  let subviews = contentView.perform(subviewsSelector)?.takeUnretainedValue() as? [AnyObject],
-                  let sceneView = subviews.first
-            else {
-                return
-            }
-
-            guard let effectViewClass = (NSClassFromString("NSGlassEffectView")
-                ?? NSClassFromString("NSVisualEffectView")) as? NSObject.Type
-            else {
-                return
-            }
-
-            let visualEffectView = effectViewClass.init()
-
-            if visualEffectView.responds(to: NSSelectorFromString("material")) {
-                // NSVisualEffectMaterialSidebar = 7
-                visualEffectView.setValue(7, forKey: "material")
-            }
-            if visualEffectView.responds(to: NSSelectorFromString("blendingMode")) {
-                // NSVisualEffectBlendingModeBehindWindow = 0
-                visualEffectView.setValue(0, forKey: "blendingMode")
-            }
-            if visualEffectView.responds(to: NSSelectorFromString("style")) {
-                // NSGlassEffectView.Style.regular = 0
-                visualEffectView.setValue(0, forKey: "style")
-            }
-
-            let addSubviewSelector = sel_registerName("addSubview:")
-            _ = contentView.perform(addSubviewSelector, with: visualEffectView)
-            _ = contentView.perform(addSubviewSelector, with: sceneView)
-
-            visualEffectView.setValue(false, forKey: "translatesAutoresizingMaskIntoConstraints")
-
-            guard let nsLayoutConstraintClass = NSClassFromString("NSLayoutConstraint") as? NSObject.Type else {
-                return
-            }
-
-            let constraintEqualToAnchorSelector = sel_registerName("constraintEqualToAnchor:")
             let anchorKeys = ["topAnchor", "leadingAnchor", "trailingAnchor", "bottomAnchor"]
             let constraints = anchorKeys.compactMap { key -> NSObject? in
-                guard let anchor = visualEffectView.value(forKey: key) as? NSObject,
+                guard let anchor = effectView.value(forKey: key) as? NSObject,
                       let contentAnchor = contentView.value(forKey: key) as? NSObject
-                else {
-                    return nil
-                }
-                let constraint = anchor.perform(constraintEqualToAnchorSelector, with: contentAnchor)
-                return constraint?.takeUnretainedValue() as? NSObject
+                else { return nil }
+                return call(anchor, "constraintEqualToAnchor:", with: contentAnchor) as? NSObject
             }
-            guard constraints.count == anchorKeys.count else {
-                return
-            }
-
-            let activateConstraintsSelector = sel_registerName("activateConstraints:")
-            _ = nsLayoutConstraintClass.perform(activateConstraintsSelector, with: constraints)
+            guard constraints.count == anchorKeys.count else { return }
+            _ = constraintClass.perform(sel_registerName("activateConstraints:"), with: constraints)
         }
     }
-
 #endif

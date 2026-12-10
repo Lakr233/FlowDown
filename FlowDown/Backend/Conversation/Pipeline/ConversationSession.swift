@@ -1,149 +1,156 @@
-//
-//  Created by ktiays on 2025/2/12.
-//  Copyright (c) 2025 ktiays. All rights reserved.
-//
-
 import Combine
 import Foundation
 import Storage
 
-#if DEBUG
-    extension ConversationSession {
-        static var allowedInit: Conversation.ID?
+final class ConversationSessionManager {
+    typealias Session = ConversationSession
+    static let shared = ConversationSessionManager()
+
+    private var sessions: [Conversation.ID: Session] = [:]
+    private var pendingRefresh: Set<Conversation.ID> = []
+    private let logger = Logger(subsystem: "wiki.qaq.flowdown", category: "ConversationSessionManager")
+    let executingSessionsPublisher = CurrentValueSubject<Set<Conversation.ID>, Never>([])
+    private(set) var streamingSessionTextCount = 0
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        NotificationCenter.default.publisher(for: SyncEngine.MessageChanged)
+            .ensureMainThread()
+            .sink { [weak self] in self?.handleMessageChanged($0) }
+            .store(in: &cancellables)
+        ModelManager.shared.modelChangedPublisher
+            .ensureMainThread()
+            .map { ModelManager.ModelIdentifier.defaultModelForConversation }
+            .prepend(ModelManager.ModelIdentifier.defaultModelForConversation)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.sessions.values.forEach { $0.updateModels() } }
+            .store(in: &cancellables)
     }
+
+    func session(for conversationID: Conversation.ID) -> Session {
+        if let cached = sessions[conversationID] { return cached }
+        #if DEBUG
+            ConversationSession.allowedInit = conversationID
+        #endif
+        let newSession = Session(id: conversationID)
+        sessions[conversationID] = newSession
+        return newSession
+    }
+
+    func cachedSession(for conversationID: Conversation.ID) -> Session? { sessions[conversationID] }
+    func isSessionExecuting(_ sessionID: Conversation.ID) -> Bool { executingSessionsPublisher.value.contains(sessionID) }
+    var hasExecutingSessions: Bool { !executingSessionsPublisher.value.isEmpty }
+
+    func invalidateSession(for conversationID: Conversation.ID) {
+        sessions.removeValue(forKey: conversationID)
+        pendingRefresh.remove(conversationID)
+        markSessionCompleted(conversationID)
+    }
+
+    private func handleMessageChanged(_ notification: Notification) {
+        guard let info = notification.userInfo?[SyncEngine.MessageNotificationKey] as? MessageNotificationInfo else {
+            logger.infoFile("MessageChanged without detail; refreshing all cached sessions")
+            sessions.values.forEach(refreshSafely)
+            return
+        }
+        for cid in Set(info.modifications.keys).union(info.deletions.keys) {
+            if let session = sessions[cid] { refreshSafely(session) }
+        }
+    }
+
+    private func refreshSafely(_ session: Session) {
+        if let task = session.currentTask, !task.isCancelled {
+            logger.debugFile("Defer refresh for session \(String(describing: session.id)) due to active task")
+            pendingRefresh.insert(session.id)
+            return
+        }
+        session.refreshContentsFromDatabase()
+    }
+
+    func resolvePendingRefresh(for sessionID: Conversation.ID) {
+        guard pendingRefresh.remove(sessionID) != nil, let session = sessions[sessionID] else { return }
+        logger.infoFile("Executing pending refresh for session \(String(describing: sessionID))")
+        session.refreshContentsFromDatabase()
+    }
+
+    func markSessionExecuting(_ sessionID: Conversation.ID) {
+        executingSessionsPublisher.value.insert(sessionID)
+        Task { @MainActor in refreshLiveActivity() }
+    }
+
+    func markSessionCompleted(_ sessionID: Conversation.ID) {
+        executingSessionsPublisher.value.remove(sessionID)
+        Task { @MainActor in
+            if executingSessionsPublisher.value.isEmpty { streamingSessionTextCount = 0 }
+            refreshLiveActivity()
+        }
+    }
+
+    @MainActor
+    func countIncomingTokens(_ count: Int) {
+        guard count > 0 else { return }
+        streamingSessionTextCount += count
+        refreshLiveActivity()
+    }
+
+    @MainActor
+    func refreshLiveActivity() {
+        #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
+            LiveActivityService.shared.update(conversationCount: executingSessionsPublisher.value.count, streamingSessionTextCount: streamingSessionTextCount)
+        #endif
+    }
+}
+
+#if DEBUG
+    extension ConversationSession { static var allowedInit: Conversation.ID? }
 #endif
 
-/// An object that coordinates the messages of a conversation.
 final class ConversationSession: Identifiable {
+    static let visualInputUnsupportedTitle: String.LocalizationValue = "The selected model does not support image inputs."
+    static let visualInputUnsupportedMessage: String.LocalizationValue = "Switch to a model with visual capability to send images."
+    static var visualInputUnsupportedHintText: String {
+        joinedSentences(String(localized: visualInputUnsupportedTitle), String(localized: visualInputUnsupportedMessage))
+    }
+    static func joinedSentences(_ first: String, _ second: String) -> String {
+        first + ((first.last.map { "。！？".contains($0) } ?? false) ? "" : " ") + second
+    }
+    static func requiresVisualInput(_ attachment: RichEditorView.Object.Attachment) -> Bool {
+        attachment.type == .image && attachment.textRepresentation.nilIfEmpty == nil
+    }
+    static func hasImagesRequiringVisualInput(_ attachments: [RichEditorView.Object.Attachment], modelCapabilities: Set<ModelCapabilities>) -> Bool {
+        !modelCapabilities.contains(.visual) && attachments.contains(where: requiresVisualInput)
+    }
+
+    class Models {
+        var chat: ModelManager.ModelIdentifier?
+        var auxiliary: ModelManager.ModelIdentifier? { chat }
+    }
+
     let id: Conversation.ID
+    let models = Models()
+    let activityText = CurrentValueSubject<String?, Never>(nil)
+    let toolApprovalGate = ModelToolApprovalGate()
+    var mcpAuthorizationHintsShown: Set<String> = []
+    var currentTask: Task<Void, Never>?
+    var linkedContents: [Int: URL] = [:]
 
     private(set) var messages: [Message] = []
     private(set) var attachments: [Message.ID: [Attachment]] = [:]
     private var thinkingDurationTimer: [Message.ID: Timer] = [:]
-
-    private lazy var messagesSubject: CurrentValueSubject<
-        ([Message], Bool),
-        Never,
-    > = .init((messages, false))
-    var messagesDidChange: AnyPublisher<([Message], Bool), Never> {
-        messagesSubject.eraseToAnyPublisher()
-    }
-
+    private lazy var messagesSubject: CurrentValueSubject<([Message], Bool), Never> = .init((messages, false))
     private lazy var userDidSendMessageSubject = PassthroughSubject<Message, Never>()
-    var userDidSendMessage: AnyPublisher<Message, Never> {
-        userDidSendMessageSubject.eraseToAnyPublisher()
-    }
+    var messagesDidChange: AnyPublisher<([Message], Bool), Never> { messagesSubject.eraseToAnyPublisher() }
+    var userDidSendMessage: AnyPublisher<Message, Never> { userDidSendMessageSubject.eraseToAnyPublisher() }
 
-    // MARK: - Activity Indicator
-
-    /// The loading indicator's text: non-nil shows the indicator row (empty
-    /// string = plain dots), nil hides it. Only written on the main queue.
-    let activityText = CurrentValueSubject<String?, Never>(nil)
-
-    /// The tool call waiting for the user, which the composer shows in place
-    /// of the input while this conversation is on screen.
-    let toolApprovalGate = ModelToolApprovalGate()
-
-    /// Sign-in prompts already shown in this conversation, so a server that
-    /// needs sign-in is mentioned once rather than on every turn. In memory
-    /// only.
-    var mcpAuthorizationHintsShown: Set<String> = []
-
-    // Main-queue-confined; every mutation funnels through DispatchQueue.main
-    // so state transitions keep the order their call sites issued them in —
-    // an unstructured Task per call would not guarantee that.
     private var activityRoundActive = false
     private var activityLastProgressAt: Date = .distantPast
     private var activitySilenceTimer: Timer?
     private static let activitySilenceInterval: TimeInterval = 2
 
-    /// Shows the indicator with `text` until other activity replaces it.
-    func showActivity(_ text: String = "") {
-        DispatchQueue.main.async {
-            self.activityRoundActive = true
-            self.stopActivitySilenceTimer()
-            if self.activityText.value != text { self.activityText.send(text) }
-        }
-    }
-
-    /// Reports visible progress (a rendered token, an inserted row): hides the
-    /// indicator, but re-shows it if the stream then stays silent for a while.
-    func recordVisibleProgress() {
-        DispatchQueue.main.async {
-            self.activityRoundActive = true
-            self.activityLastProgressAt = .now
-            if self.activityText.value != nil { self.activityText.send(nil) }
-            self.startActivitySilenceTimerIfNeeded()
-        }
-    }
-
-    /// Hides the indicator without arming the silence fallback — for phases
-    /// whose progress is visible elsewhere (tool status row, dialogs).
-    func hideActivity() {
-        DispatchQueue.main.async {
-            self.stopActivitySilenceTimer()
-            if self.activityText.value != nil { self.activityText.send(nil) }
-        }
-    }
-
-    /// Ends the round: hides the indicator and disables the silence fallback.
-    func endActivity() {
-        DispatchQueue.main.async {
-            self.activityRoundActive = false
-            self.stopActivitySilenceTimer()
-            if self.activityText.value != nil { self.activityText.send(nil) }
-        }
-    }
-
-    private func startActivitySilenceTimerIfNeeded() {
-        guard activitySilenceTimer == nil else { return }
-        // One repeating probe instead of a timer per token: streaming can
-        // deliver dozens of updates a second.
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            guard activityRoundActive else { return }
-            guard Date.now.timeIntervalSince(activityLastProgressAt) >= Self.activitySilenceInterval else { return }
-            stopActivitySilenceTimer()
-            if activityText.value == nil { activityText.send("") }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        activitySilenceTimer = timer
-    }
-
-    private func stopActivitySilenceTimer() {
-        activitySilenceTimer?.invalidate()
-        activitySilenceTimer = nil
-    }
-
     var shouldAutoRename: Bool {
         get { ConversationManager.shared.conversation(identifier: id)?.shouldAutoRename ?? false }
-        set {
-            ConversationManager.shared.editConversation(identifier: id) { conv in
-                conv.update(\.shouldAutoRename, to: newValue)
-            }
-        }
-    }
-
-    var currentTask: Task<Void, Never>?
-
-    /// temporary storage for web search results
-    /// it can be discarded after closing the app
-    /// becase the [^1] ref will be replaced with the real url like [^1](https://example.com)
-    var linkedContents: [Int: URL] = [:]
-
-    deinit {
-        currentTask?.cancel()
-        currentTask = nil
-        thinkingDurationTimer.values.forEach { $0.invalidate() }
-        // The last reference can drop on any thread (a cancel poller ends on a
-        // cooperative one), and the manager's execution state is main-confined.
-        let id = id
-        DispatchQueue.main.async {
-            ConversationSessionManager.shared.markSessionCompleted(id)
-        }
+        set { ConversationManager.shared.editConversation(identifier: id) { $0.update(\.shouldAutoRename, to: newValue) } }
     }
 
     init(id: Conversation.ID) {
@@ -152,45 +159,63 @@ final class ConversationSession: Identifiable {
             assert(Self.allowedInit == id)
             Self.allowedInit = nil
         #endif
-
         refreshContentsFromDatabase(sanitizeInterrupted: true)
         updateModels()
     }
 
-    class Models {
-        var chat: ModelManager.ModelIdentifier?
-        /// Auxiliary tasks (titles, icons, search keywords)
-        /// always run on the conversation's chat model.
-        var auxiliary: ModelManager.ModelIdentifier? {
-            chat
+    deinit {
+        currentTask?.cancel()
+        currentTask = nil
+        thinkingDurationTimer.values.forEach { $0.invalidate() }
+        let id = id
+        DispatchQueue.main.async { ConversationSessionManager.shared.markSessionCompleted(id) }
+    }
+
+    private func setActivity(text: String?, roundActive: Bool? = nil, armSilence: Bool = false) {
+        DispatchQueue.main.async {
+            if let roundActive { self.activityRoundActive = roundActive }
+            if armSilence {
+                self.activityLastProgressAt = .now
+                self.startActivitySilenceTimerIfNeeded()
+            } else {
+                self.activitySilenceTimer?.invalidate()
+                self.activitySilenceTimer = nil
+            }
+            if self.activityText.value != text { self.activityText.send(text) }
         }
     }
 
-    let models = Models()
+    func showActivity(_ text: String = "") { setActivity(text: text, roundActive: true) }
+    func recordVisibleProgress() { setActivity(text: nil, roundActive: true, armSilence: true) }
+    func hideActivity() { setActivity(text: nil) }
+    func endActivity() { setActivity(text: nil, roundActive: false) }
+
+    private func startActivitySilenceTimerIfNeeded() {
+        guard activitySilenceTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            guard activityRoundActive, Date.now.timeIntervalSince(activityLastProgressAt) >= Self.activitySilenceInterval else { return }
+            activitySilenceTimer?.invalidate()
+            activitySilenceTimer = nil
+            if activityText.value == nil { activityText.send("") }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        activitySilenceTimer = timer
+    }
 
     func prepareSystemPrompt() {
-        let modelManager = ModelManager.shared
-        var prompt = modelManager.defaultPrompt.createPrompt()
-        let extra = modelManager.additionalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !extra.isEmpty {
-            prompt += "\n" + extra
-        }
-        appendNewMessage(role: .system) {
-            $0.update(\.document, to: prompt)
-        }
+        let mm = ModelManager.shared
+        var prompt = mm.defaultPrompt.createPrompt()
+        if let extra = mm.additionalPrompt.nilIfEmpty { prompt += "\n" + extra }
+        appendNewMessage(role: .system) { $0.update(\.document, to: prompt) }
     }
 
-    /// Appends a new message to the conversation.
     @discardableResult
     func appendNewMessage(role: Message.Role, _ block: Storage.MessageMakeInitDataBlock? = nil) -> Message {
         let message = sdb.makeMessage(with: id) {
-            if let block {
-                block($0)
-            }
-
+            block?($0)
             $0.update(\.role, to: role)
         }
-
         messages.append(message)
         if role == .user { userDidSendMessageSubject.send(message) }
         return message
@@ -208,57 +233,38 @@ final class ConversationSession: Identifiable {
 
     func addAttachments(_ attachments: [RichEditorView.Object.Attachment], to message: Message) {
         let messageID = message.objectId
-        let mapped = attachments.map { attachment in
-            // Skip the insert here; attachmentsUpdate below writes them in one batch.
-            sdb.attachmentMake(with: messageID, skipSave: true) {
-                self.updateAttachment($0, using: attachment)
-            }
-        }
-
+        let mapped = attachments.map { obj in sdb.attachmentMake(with: messageID, skipSave: true) { self.updateAttachment($0, using: obj) } }
         sdb.attachmentsUpdate(mapped)
-
-        var current = self.attachments[messageID] ?? []
-        current.append(contentsOf: mapped)
-        self.attachments[message.objectId] = current
+        self.attachments[messageID, default: []].append(contentsOf: mapped)
     }
 
     func updateAttachments(_ attachments: [RichEditorView.Object.Attachment], for message: Message) {
-        let currentAttachments = self.attachments[message.objectId] ?? []
+        let current = self.attachments[message.objectId] ?? []
         for attachment in attachments {
-            guard
-                let current = currentAttachments.first(where: {
-                    $0.objectId == attachment.id.uuidString
-                })
-            else {
-                // If the attachment is not found, ignore it.
-                continue
-            }
-            updateAttachment(current, using: attachment)
+            if let existing = current.first(where: { $0.objectId == attachment.id.uuidString }) { updateAttachment(existing, using: attachment) }
         }
-        sdb.attachmentsUpdate(currentAttachments)
+        sdb.attachmentsUpdate(current)
     }
 
-    func notifyMessagesDidChange(scrolling: Bool = true) {
-        messagesSubject.send((messages, scrolling))
+    func noteImagesRequiringVisualInput(_ attachments: [RichEditorView.Object.Attachment], modelCapabilities: Set<ModelCapabilities>) async {
+        guard Self.hasImagesRequiringVisualInput(attachments, modelCapabilities: modelCapabilities) else { return }
+        Logger.app.infoFile("skipping \(attachments.filter(Self.requiresVisualInput).count) image attachment(s): model does not support visual input")
+        appendNewMessage(role: .hint) { $0.update(\.document, to: Self.visualInputUnsupportedHintText) }
+        await requestUpdate()
     }
 
-    /// - Parameter sanitizeInterrupted: Marks tool calls still recorded as
-    ///   running as failed. Only the initial restore passes true: a running
-    ///   state found there can only be a leftover from a terminated app.
+    func notifyMessagesDidChange(scrolling: Bool = true) { messagesSubject.send((messages, scrolling)) }
+
     func refreshContentsFromDatabase(sanitizeInterrupted: Bool = false) {
-        // Load historical messages from the database.
         assert(Thread.isMainThread, "refreshContentsFromDatabase must be called on main thread for UI coherence")
         attachments.removeAll()
         messages = sdb.listMessages(within: id)
         linkedContents.removeAll()
-        var interruptedMessages: [Message] = []
+        var interrupted: [Message] = []
         for message in messages {
-            let id = message.objectId
-            let attachments = sdb.attachment(for: id)
-            if !attachments.isEmpty { self.attachments[id] = attachments }
-            if !message.reasoningContent.isEmpty,
-               message.document.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
+            let list = sdb.attachment(for: message.objectId)
+            if !list.isEmpty { attachments[message.objectId] = list }
+            if !message.reasoningContent.isEmpty, message.document.nilIfEmpty == nil {
                 message.update(\.document, to: String(localized: "Empty message."))
             }
             if sanitizeInterrupted, message.role == .toolHint, message.toolStatus.state == 0 {
@@ -266,31 +272,25 @@ final class ConversationSession: Identifiable {
                 status.state = 2
                 status.message = String(localized: "Tool call was interrupted.")
                 message.update(\.toolStatus, to: status)
-                interruptedMessages.append(message)
+                interrupted.append(message)
             }
         }
-        if !interruptedMessages.isEmpty {
-            sdb.messagePut(messages: interruptedMessages)
-        }
+        if !interrupted.isEmpty { sdb.messagePut(messages: interrupted) }
         #if DEBUG
             assert(messages.allSatisfy { $0.conversationId == id })
         #endif
         notifyMessagesDidChange()
     }
 
-    @inlinable
-    func save() {
-        sdb.messagePut(messages: messages)
-    }
+    @inlinable func save() { sdb.messagePut(messages: messages) }
+    @inlinable func message(for id: Message.ID) -> Message? { messages.first { $0.objectId == id } }
+    @inlinable func attachments(for messageID: Message.ID) -> [Attachment] { attachments[messageID] ?? [] }
+    func stopThinking(for id: Message.ID) { thinkingDurationTimer.removeValue(forKey: id)?.invalidate() }
+    func updateModels() { models.chat = .defaultModelForConversation }
 
-    @inlinable
-    func message(for id: Message.ID) -> Message? {
-        messages.first { $0.objectId == id }
-    }
-
-    @inlinable
-    func attachments(for messageID: Message.ID) -> [Attachment] {
-        attachments[messageID] ?? []
+    func stopThinkingForAll() {
+        thinkingDurationTimer.values.forEach { $0.invalidate() }
+        thinkingDurationTimer.removeAll()
     }
 
     func delete(messageIdentifier: Message.ID) {
@@ -301,14 +301,11 @@ final class ConversationSession: Identifiable {
         }
     }
 
-    /// Drops a message created moments ago. It owns no supplement rows, so the
-    /// rows before it (such as this turn's web search) stay.
     func discard(messageIdentifier: Message.ID) {
         sdb.delete(messageIdentifier: messageIdentifier)
         messages.removeAll { $0.objectId == messageIdentifier }
         attachments[messageIdentifier] = nil
-        thinkingDurationTimer[messageIdentifier]?.invalidate()
-        thinkingDurationTimer[messageIdentifier] = nil
+        stopThinking(for: messageIdentifier)
     }
 
     func deleteCurrentAndAfter(messageIdentifier: Message.ID, completion: @escaping () -> Void = {}) {
@@ -327,35 +324,23 @@ final class ConversationSession: Identifiable {
 
     func update(messageIdentifier: Message.ID, content: String) {
         cancelCurrentTask { [self] in
-            guard let message = self.message(for: messageIdentifier) else {
-                return
-            }
-            message.update(\.document, to: content)
-            // we have => representation.isThinking = messageContent.isEmpty .......
-            if message.document.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                message.update(\.document, to: String(localized: "Empty message."))
-            }
+            guard let message = self.message(for: messageIdentifier) else { return }
+            message.update(\.document, to: content.nilIfEmpty == nil ? String(localized: "Empty message.") : content)
             sdb.messagePut(messages: [message])
             notifyMessagesDidChange()
         }
     }
 
     func update(messageIdentifier: Message.ID, reasoningContent: String) {
-        guard let message = self.message(for: messageIdentifier) else {
-            return
-        }
+        guard let message = self.message(for: messageIdentifier) else { return }
         message.update(\.reasoningContent, to: reasoningContent)
         sdb.messagePut(messages: [message])
         notifyMessagesDidChange()
     }
 
-    /// Starts a timer to calculate the thinking duration of the message.
     func startThinking(for id: Message.ID) {
-        if thinkingDurationTimer[id] != nil { return }
-        guard let message = messages.first(where: { $0.objectId == id }) else {
-            assertionFailure()
-            return
-        }
+        guard thinkingDurationTimer[id] == nil else { return }
+        guard let message = messages.first(where: { $0.objectId == id }) else { return assertionFailure() }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             message.update(\.thinkingDuration, to: message.thinkingDuration + 1)
@@ -365,85 +350,26 @@ final class ConversationSession: Identifiable {
         thinkingDurationTimer[id] = timer
     }
 
-    func stopThinkingForAll() {
-        for value in thinkingDurationTimer.values {
-            value.invalidate()
-        }
-        thinkingDurationTimer.removeAll()
-    }
-
-    func stopThinking(for id: Message.ID) {
-        thinkingDurationTimer[id]?.invalidate()
-        thinkingDurationTimer.removeValue(forKey: id)
-    }
-
-    /// Every conversation chats on the global default. `Conversation.modelId`
-    /// is kept for devices that have not upgraded and is not read here.
-    func updateModels() {
-        models.chat = .defaultModelForConversation
-    }
-
     func nearestUserMessage(beforeOrEqual messageIdentifier: Message.ID) -> Message? {
-        guard let message = self.message(for: messageIdentifier) else {
-            return nil
-        }
-
-        // Rows that only carry a tool's or the model's attachments sit
-        // between the prompt and its answer; retrying them would resend
-        // their placeholder text instead of the user's question.
-        return messages.last {
-            // `!(b < a)` rather than `a <= b`: see Date+BackDeployedComparison.swift.
-            !(message.creation < $0.creation) && $0.role == .user && !isAttachmentHolder($0)
-        }
+        guard let message = self.message(for: messageIdentifier) else { return nil }
+        return messages.last { !(message.creation < $0.creation) && $0.role == .user && !isAttachmentHolder($0) }
     }
 
     func retry(byClearAfter messageIdentifier: Message.ID) {
-        guard let nearestUserMessage = nearestUserMessage(beforeOrEqual: messageIdentifier) else {
-            assertionFailure()
-            return
-        }
-
-        let messageContent = nearestUserMessage.document
-        let messageAttachments = attachments(for: nearestUserMessage.objectId)
-
+        guard let nearest = nearestUserMessage(beforeOrEqual: messageIdentifier), let modelID = models.chat else { return assertionFailure() }
         var editorObject = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
-        editorObject.text = messageContent
-
-        editorObject.attachments = messageAttachments.compactMap {
-            attachment -> RichEditorView.Object.Attachment? in
-            guard let type = RichEditorView
-                .Object
-                .Attachment
-                .AttachmentType(rawValue: attachment.type)
-            else { return nil }
-
-            return RichEditorView.Object.Attachment(
-                id: UUID(uuidString: attachment.id) ?? UUID(),
-                type: type,
-                name: attachment.name,
-                previewImage: attachment.previewImageData,
-                imageRepresentation: attachment.imageRepresentation,
-                textRepresentation: attachment.representedDocument,
-                storageSuffix: attachment.storageSuffix,
-            )
+        editorObject.text = nearest.document
+        editorObject.attachments = attachments(for: nearest.objectId).compactMap(\.editorAttachment)
+        let carriedVersions = capturedPreviousVersionsForRetry(triggeredBy: messageIdentifier, nearestUserMessage: nearest)
+        deleteCurrentAndAfter(messageIdentifier: nearest.objectId) {
+            self.doInfere(modelID: modelID, inputObject: editorObject, carriedPreviousVersions: carriedVersions) {}
         }
+    }
+}
 
-        guard let modelID = models.chat else {
-            assertionFailure()
-            return
-        }
-
-        let carriedVersions = capturedPreviousVersionsForRetry(
-            triggeredBy: messageIdentifier,
-            nearestUserMessage: nearestUserMessage,
-        )
-
-        deleteCurrentAndAfter(messageIdentifier: nearestUserMessage.objectId) {
-            self.doInfere(
-                modelID: modelID,
-                inputObject: editorObject,
-                carriedPreviousVersions: carriedVersions,
-            ) {}
-        }
+extension Attachment {
+    var editorAttachment: RichEditorView.Object.Attachment? {
+        guard let type = RichEditorView.Object.Attachment.AttachmentType(rawValue: type) else { return nil }
+        return .init(id: UUID(uuidString: id) ?? UUID(), type: type, name: name, previewImage: previewImageData, imageRepresentation: imageRepresentation, textRepresentation: representedDocument, storageSuffix: storageSuffix)
     }
 }
