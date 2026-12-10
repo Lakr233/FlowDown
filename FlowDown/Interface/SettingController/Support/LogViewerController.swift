@@ -99,7 +99,7 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         // title in a vertical bar and in the overflow menu.
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: String(localized: "More Actions"),
-            image: UIImage(systemName: "ellipsis.circle"),
+            image: UIImage(systemName: "ellipsis"),
             menu: createMenu(),
         )
     }

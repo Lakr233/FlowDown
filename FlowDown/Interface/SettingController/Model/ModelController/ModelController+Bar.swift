@@ -14,18 +14,34 @@ import UniformTypeIdentifiers
 
 extension SettingController.SettingContent.ModelController {
     private func createCloudModelMenuItems() -> [UIMenuElement] {
-        [
+        let emptyModelAction = UIAction(
+            title: String(localized: "Empty Model"),
+            image: .init(systemName: "square.dashed"),
+        ) { [weak self] _ in
+            guard let self else { return }
+            let profile = CloudModel(deviceId: Storage.deviceId)
+            _ = ModelManager.shared.newCloudModel(profile: profile)
+            let controller = CloudModelEditorController(identifier: profile.id)
+            navigationController?.pushViewController(controller, animated: true)
+        }
+
+        let presetActions = CloudModelProviderPreset.all.map { preset in
             UIAction(
-                title: String(localized: "Empty Model"),
-                image: .init(systemName: "square.dashed"),
+                title: preset.name,
+                image: .init(systemName: "cloud"),
             ) { [weak self] _ in
                 guard let self else { return }
-                let profile = CloudModel(deviceId: Storage.deviceId)
+                let profile = preset.makeCloudModel(deviceId: Storage.deviceId)
                 _ = ModelManager.shared.newCloudModel(profile: profile)
-                let controller = CloudModelEditorController(identifier: profile.id)
+                let controller = CloudModelEditorController(
+                    identifier: profile.id,
+                    presentAuthorizationOnAppear: true,
+                )
                 navigationController?.pushViewController(controller, animated: true)
-            },
-        ]
+            }
+        }
+
+        return [emptyModelAction] + presetActions
     }
 
     private func createLocalModelMenuItems() -> [UIMenuElement] {

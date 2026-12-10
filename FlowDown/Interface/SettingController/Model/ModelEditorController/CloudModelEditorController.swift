@@ -15,18 +15,21 @@ class CloudModelEditorController: StackScrollController {
     let identifier: CloudModel.ID
 
     var cancellables: Set<AnyCancellable> = .init()
+    private var shouldPresentAuthorizationOnAppear: Bool
+    weak var tokenInfoView: ConfigurableInfoView?
     weak var responseFormatInfoView: ConfigurableInfoView?
     let serverModelListLoader = ServerModelListLoader()
     /// Holds the model actions; exports started from it anchor their share sheet here.
     let actionsBarItem = UIBarButtonItem(
-        image: UIImage(systemName: "ellipsis.circle"),
+        image: UIImage(systemName: "ellipsis"),
         style: .plain,
         target: nil,
         action: nil,
     )
 
-    init(identifier: CloudModel.ID) {
+    init(identifier: CloudModel.ID, presentAuthorizationOnAppear: Bool = false) {
         self.identifier = identifier
+        shouldPresentAuthorizationOnAppear = presentAuthorizationOnAppear
         super.init(nibName: nil, bundle: nil)
         title = String(localized: "Edit Model")
     }
@@ -62,6 +65,16 @@ class CloudModelEditorController: StackScrollController {
         // Prefetch so the Model Identifier menu usually has the server list on first open.
         if let model = ModelManager.shared.cloudModel(identifier: identifier) {
             _ = serverModelListLoader.load(.init(model: model))
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if shouldPresentAuthorizationOnAppear {
+            shouldPresentAuthorizationOnAppear = false
+            if let tokenInfoView {
+                presentAuthorizationEditor(for: tokenInfoView)
+            }
         }
     }
 

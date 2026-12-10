@@ -257,7 +257,7 @@ extension SettingController.SettingContent {
             }
             return UIBarButtonItem(
                 title: String(localized: "Filter Options"),
-                image: .init(systemName: "line.3.horizontal.decrease.circle"),
+                image: .init(systemName: "line.3.horizontal.decrease"),
                 menu: UIMenu(title: String(localized: "Filter Options"), children: [deferredMenu]),
             )
         }()
@@ -336,11 +336,8 @@ extension SettingController.SettingContent {
         }
 
         func updateFilterIcon() {
-            if showCloudModels, showLocalModels {
-                filterBarItem.image = .init(systemName: "line.3.horizontal.decrease.circle")
-            } else {
-                filterBarItem.image = .init(systemName: "line.3.horizontal.decrease.circle.fill")
-            }
+            filterBarItem.image = .init(systemName: "line.3.horizontal.decrease")
+            filterBarItem.tintColor = (showCloudModels && showLocalModels) ? nil : .accent
         }
     }
 }

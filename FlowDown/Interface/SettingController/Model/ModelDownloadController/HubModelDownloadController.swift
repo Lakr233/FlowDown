@@ -96,7 +96,7 @@ class HubModelDownloadController: UIViewController {
         }
         let filterItem = UIBarButtonItem(
             title: String(localized: "Filter Options"),
-            image: .init(systemName: "line.3.horizontal.decrease.circle"),
+            image: .init(systemName: "line.3.horizontal.decrease"),
             menu: UIMenu(children: [deferredMenu]),
         )
 

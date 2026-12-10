@@ -45,7 +45,7 @@ class LocalModelEditorController: StackScrollController {
 
     /// Holds the model actions; exports started from it anchor their share sheet here.
     private let actionsBarItem = UIBarButtonItem(
-        image: UIImage(systemName: "ellipsis.circle"),
+        image: UIImage(systemName: "ellipsis"),
         style: .plain,
         target: nil,
         action: nil,

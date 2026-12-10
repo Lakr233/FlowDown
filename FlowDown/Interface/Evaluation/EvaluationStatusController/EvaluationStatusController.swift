@@ -94,7 +94,7 @@ final class EvaluationStatusController: UIViewController {
         return item
     }()
 
-    private lazy var filterBarItem: UIBarButtonItem = {
+    lazy var filterBarItem: UIBarButtonItem = {
         let deferredMenu = UIDeferredMenuElement.uncached { [weak self] completion in
             guard let self else {
                 completion([])
@@ -104,7 +104,7 @@ final class EvaluationStatusController: UIViewController {
         }
         let item = UIBarButtonItem(
             title: String(localized: "Filter Options"),
-            image: .init(systemName: "line.3.horizontal.decrease.circle"),
+            image: .init(systemName: "line.3.horizontal.decrease"),
             menu: UIMenu(title: String(localized: "Filter Options"), children: [deferredMenu]),
         )
         item.accessibilityLabel = String(localized: "Filter Options")
@@ -221,18 +221,19 @@ final class EvaluationStatusController: UIViewController {
         }
     }
 
-    private func applyOutcomeFilter(_ filter: EvaluationManifest.Suite.Case.Result.Outcome?) {
+    func applyOutcomeFilter(_ filter: EvaluationManifest.Suite.Case.Result.Outcome?) {
         outcomeFilter = filter
         statusView.setOutcomeFilter(filter)
         updateFilterIcon()
     }
 
-    private func updateFilterIcon() {
+    func updateFilterIcon() {
+        filterBarItem.image = .init(systemName: "line.3.horizontal.decrease")
         switch outcomeFilter {
         case nil:
-            filterBarItem.image = .init(systemName: "line.3.horizontal.decrease.circle")
+            filterBarItem.tintColor = nil
         case .some:
-            filterBarItem.image = .init(systemName: "line.3.horizontal.decrease.circle.fill")
+            filterBarItem.tintColor = .accent
         }
     }
 

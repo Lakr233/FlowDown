@@ -114,7 +114,7 @@ final class EvaluationCaseDetailController: StackScrollController {
 
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: String(localized: "Actions"),
-            image: UIImage(systemName: "ellipsis.circle"),
+            image: UIImage(systemName: "ellipsis"),
             menu: menu,
         )
         navigationItem.rightBarButtonItem?.accessibilityLabel = String(localized: "Actions")
