@@ -65,7 +65,8 @@ class HubModelDownloadController: UIViewController {
         tableView.dataSource = dataSource
         tableView.register(Cell.self, forCellReuseIdentifier: "cell")
         tableView.snp.makeConstraints { make in
-            make.left.top.right.equalTo(view.safeAreaLayoutGuide)
+            make.top.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
         }
 
