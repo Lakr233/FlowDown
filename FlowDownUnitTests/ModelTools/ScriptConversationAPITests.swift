@@ -639,7 +639,7 @@ struct ScriptConversationAPIStorageTests {
 
     @Test
     @MainActor
-    func `one FlowDown Script run searches, reads and lists around the current conversation and still reaches Objective-C`() async throws {
+    func `one flowdown_script run searches, reads and lists around the current conversation and still reaches Objective-C`() async throws {
         let unique = UUID().uuidString
         try await ConvTest.withSession(title: "Current \(unique)") { current, session in
             let neighbour = sdb.conversationMake { $0.update(\.title, to: "Pricing \(unique)") }

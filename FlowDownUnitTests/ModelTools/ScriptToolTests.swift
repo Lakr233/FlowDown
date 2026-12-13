@@ -1,4 +1,5 @@
 @testable import ChatClientKit
+import Combine
 import ConfigurableKit
 @testable import FlowDown
 import Foundation
@@ -448,6 +449,50 @@ private final class LenientDefaultTool: ConfigurableModelTool, @unchecked Sendab
     func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput { .init(text: "") }
 }
 
+/// What Advanced Features (`flowdown_script`) shows the user, in every language the app ships.
+private enum ScriptToolText {
+    static let names = [
+        ("en", "Advanced Features"), ("de", "Erweiterte Funktionen"), ("es", "Funciones avanzadas"), ("fr", "Fonctionnalités avancées"),
+        ("ja", "高度な機能"), ("ko", "고급 기능"), ("zh-Hans", "复杂功能"), ("zh-Hant", "複雜功能"),
+    ]
+    static let englishExplain = "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time."
+    /// "Script" in each language; none of them may reach the user.
+    static let scriptWords = ["script", "脚本", "腳本", "skript", "スクリプト", "스크립트", "guion", "guión"]
+
+    /// Every string the user can meet: the Settings row and Tools menu, the Authorization footer, the approval card,
+    /// the trace's labels, and the errors a run can end with in the chat, including those the conversation functions throw.
+    static var userVisible: [String.LocalizationValue] {
+        [
+            MTFlowDownScriptTool.controlObject.title, MTFlowDownScriptTool.controlObject.explain,
+            "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Advanced Features always asks.",
+            "Time limit: \(10) seconds", "View Details", "Model’s Reason", "Details", "Timeout (Seconds)", "Result", "Allow", "Don’t Allow",
+            "Nothing to run was provided.", "timeout must be an integer.",
+            "Did not finish within \(10) seconds and was stopped.", "Did not finish within \(10) seconds and could not be stopped. It may still be running.",
+            "Conversation not found. It may have been deleted.", "limit must be an integer.", "offset must be an integer 0 or greater.", "maxLength must be an integer.",
+            "Invalid mode. Use \"last_reply\", \"all\", or \"paged\".", "\("favoritesOnly") must be a boolean.", "\("mode") must be a string.",
+            "The options of \("listConversations") must be an object with any of: \("limit, includeCurrent, favoritesOnly").",
+            "\("listConversations") has no option \"\("max")\". Use any of: \("limit, includeCurrent, favoritesOnly").",
+            "searchConversations needs a query string, such as searchConversations('price').",
+            "readConversation needs a conversation id or link, such as readConversation(list[0].id).",
+        ]
+    }
+
+    static func bundle(_ language: String) throws -> Bundle {
+        try #require(Bundle.main.path(forResource: language, ofType: "lproj").flatMap(Bundle.init(path:)), "\(language)")
+    }
+
+    static func mentionsScript(_ text: String) -> Bool {
+        scriptWords.contains { text.localizedCaseInsensitiveContains($0) }
+    }
+
+    static func request(code: String, reason: String?, summary: String?) -> ModelToolApprovalRequest {
+        ModelToolApprovalRequest(
+            id: UUID(), toolName: String(localized: "Advanced Features"), icon: "curlybraces", source: nil, reason: reason,
+            summary: summary, arguments: #"{"script":"x","timeout":999}"#, argumentOrder: MTFlowDownScriptTool().argumentOrder, code: code,
+        )
+    }
+}
+
 /// Set from a host function on the script's thread and read by the test.
 private final class ScriptFlag: @unchecked Sendable {
     private let lock = NSLock()
@@ -462,15 +507,15 @@ struct ScriptToolTests {
     func `flowdown_script contract approval toggle and arguments`() async throws {
         let tool = MTFlowDownScriptTool()
         #expect(tool.functionName == "flowdown_script" && tool.access == .code && tool.argumentOrder == ["script", "timeout"] && tool.interfaceIcon == "curlybraces")
-        #expect(tool.interfaceName == String(localized: "FlowDown Script") && tool.toolDescription.contains("setValue_forKey_"))
+        #expect(tool.interfaceName == String(localized: "Advanced Features") && tool.interfaceName == "Advanced Features" && tool.toolDescription.contains("setValue_forKey_"))
         for function in ["FlowDown.listConversations(", "FlowDown.searchConversations(", "FlowDown.readConversation(", "console.log", "ObjC.use("] {
             #expect(tool.toolDescription.contains(function), "\(function)")
         }
         #expect(tool.toolDescription.contains(ConversationToolsShared.linkInstruction) && tool.toolDescription.contains("FlowDown.listConversations({limit: 1})[0]"))
         #expect(ModelToolsManager.shared.configurableTools.contains { $0.functionName == "flowdown_script" })
-        for (language, name) in [("zh-Hans", "复杂功能"), ("zh-Hant", "複雜功能"), ("en", "FlowDown Script"), ("de", "FlowDown Script"), ("es", "FlowDown Script"), ("fr", "FlowDown Script"), ("ja", "FlowDown Script"), ("ko", "FlowDown Script")] {
-            let bundle = try #require(Bundle.main.path(forResource: language, ofType: "lproj").flatMap(Bundle.init(path:)), "\(language)")
-            #expect(bundle.localizedString(forKey: "FlowDown Script", value: "missing", table: nil) == name, "\(language)")
+        for (language, name) in ScriptToolText.names {
+            let bundle = try ScriptToolText.bundle(language)
+            #expect(String(localized: MTFlowDownScriptTool.controlObject.title, bundle: bundle) == name, "\(language)")
         }
 
         let saved = tool.isEnabled
@@ -489,7 +534,7 @@ struct ScriptToolTests {
 
         let script = "var screen = ObjC.use('UIScreen').mainScreen();\nscreen.brightness()"
         let rows = ToolArgumentLabel.rows(of: #"{"script":"var screen = ObjC.use('UIScreen').mainScreen();\nscreen.brightness()","timeout":5}"#, order: tool.argumentOrder, title: tool.interfaceName)
-        #expect(rows == [.init(label: String(localized: "Script"), value: script), .init(label: String(localized: "Timeout (Seconds)"), value: "5")])
+        #expect(rows == [.init(label: String(localized: "Details"), value: script), .init(label: String(localized: "Timeout (Seconds)"), value: "5")])
 
         let clamped = ModelToolArguments(object: ["script": "ObjC.use('UIScreen')", "timeout": 999])
         #expect(await tool.approvalSummary(for: clamped) == String(localized: "Time limit: \(60) seconds") && tool.approvalCode(for: clamped) == "ObjC.use('UIScreen')")
@@ -549,8 +594,8 @@ struct ScriptToolTests {
         #expect(MTFlowDownScriptTool.controlObject.key == "wiki.qaq.ModelTools.FlowDownScriptTool.enabled" && !MTFlowDownScriptTool.isEnabledByDefault)
         #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "flowdown_script" })
         #expect(try !settingsRowIsOn(script) && menu[script.interfaceName] == .off)
-        // The conversation features live inside FlowDown Script, so nothing else offers them.
-        #expect(menu[String(localized: "FlowDown Script")] == .off && menu.keys.filter { $0.localizedCaseInsensitiveContains("conversation") }.isEmpty)
+        // The conversation features live inside Advanced Features, so nothing else offers them.
+        #expect(menu[String(localized: "Advanced Features")] == .off && menu.keys.filter { $0.localizedCaseInsensitiveContains("conversation") }.isEmpty)
 
         let others = manager.tools.filter { $0.functionName != "flowdown_script" }
         #expect(Set(manager.enabledTools.map(\.functionName)) == Set(others.map(\.functionName)))
@@ -589,7 +634,7 @@ struct ScriptToolTests {
             _ = try await tool.execute(ModelToolArguments(object: ["script": "while (true) {}", "timeout": 1]), context: .headless)
             Issue.record("expected a timeout")
         } catch {
-            #expect(error.localizedDescription == String(localized: "The script did not finish within \(1) seconds and was stopped."))
+            #expect(error.localizedDescription == String(localized: "Did not finish within \(1) seconds and was stopped."))
         }
 
         // A script stuck in a call the time limit cannot interrupt is not reported as stopped.
@@ -598,7 +643,7 @@ struct ScriptToolTests {
             _ = try MTFlowDownScriptTool.output(for: unstopped, timeout: 3)
             Issue.record("expected a timeout")
         } catch {
-            let expected = String(localized: "The script did not finish within \(3) seconds and could not be stopped. It may still be running.")
+            let expected = String(localized: "Did not finish within \(3) seconds and could not be stopped. It may still be running.")
             #expect(error.localizedDescription == "\(expected)\n\nConsole output:\nstep")
         }
     }
@@ -612,21 +657,167 @@ struct ScriptToolTests {
     }
 
     @Test @MainActor
-    func `the approval card shows the script first in a monospaced font and the reason last`() throws {
+    func `the approval card shows the reason and time limit and keeps the code behind View Details`() throws {
         let card = ToolApprovalSection()
         card.frame = CGRect(x: 0, y: 0, width: 393, height: 800)
-        let request = ModelToolApprovalRequest(
-            id: UUID(), toolName: "Script", icon: "curlybraces", source: nil, reason: "Check the brightness",
-            summary: String(localized: "Time limit: \(60) seconds"), arguments: #"{"script":"x","timeout":999}"#, code: "ObjC.use('UIScreen')\u{202E}",
-        )
-        card.show(request)
+        let name = String(localized: "Advanced Features")
+        let limit = String(localized: "Time limit: \(60) seconds")
+        card.show(ScriptToolText.request(code: "ObjC.use('UIScreen')\u{202E}", reason: "Check the brightness", summary: limit))
         card.layoutIfNeeded()
         let scroll = try #require(card.subviews.compactMap { $0 as? UIScrollView }.first)
-        let labels = scroll.subviews.compactMap { $0 as? UILabel }.filter { !$0.isHidden }
-        #expect(labels.map(\.text) == ["Script", #"ObjC.use('UIScreen')\u{202E}"#, String(localized: "Time limit: \(60) seconds"), String(localized: "Model’s Reason"), "Check the brightness"])
-        let font = try #require(labels[1].attributedText?.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
-        #expect(font.fontDescriptor.symbolicTraits.contains(.traitMonoSpace))
-        #expect(labels[1].frame.minY < labels[4].frame.minY && labels[4].textColor == .secondaryLabel && !labels.contains { $0.text?.contains("999") == true })
+        func labels() -> [UILabel] { scroll.subviews.compactMap { $0 as? UILabel }.filter { !$0.isHidden } }
+        let collapsedHeight = card.heightPublisher.value
+
+        #expect(!card.showsCode && labels().map(\.text) == [name, String(localized: "Model’s Reason"), "Check the brightness", limit])
+        let timeLimit = try #require(labels().last)
+        let details = try #require(scroll.subviews.compactMap { $0 as? UIButton }.first)
+        #expect(details.configuration?.title == String(localized: "View Details") && details.frame.minY >= timeLimit.frame.maxY && details.frame.minX == 0)
+        #expect(details.frame.width < scroll.bounds.width && details.frame.maxY == scroll.contentSize.height && labels()[2].textColor == .label)
+
+        details.sendActions(for: .touchUpInside)
+        card.layoutIfNeeded()
+        let expanded = labels()
+        #expect(card.showsCode && details.superview == nil && !scroll.subviews.contains { $0 is UIButton })
+        #expect(expanded.map(\.text) == [name, String(localized: "Model’s Reason"), "Check the brightness", limit, #"ObjC.use('UIScreen')\u{202E}"#])
+        let font = try #require(expanded[4].attributedText?.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        #expect(font.fontDescriptor.symbolicTraits.contains(.traitMonoSpace) && expanded[4].frame.minY > timeLimit.frame.maxY && expanded[4].frame.width == scroll.bounds.width)
+        // The card now ends at the code: one short line can be shorter than View Details was.
+        #expect(card.heightPublisher.value != collapsedHeight && scroll.contentSize.height == expanded[4].frame.maxY && scroll.frame.height == scroll.contentSize.height)
+        #expect(!expanded.contains { $0.text?.contains("999") == true })
+        details.sendActions(for: .touchUpInside)
+        #expect(labels().count == expanded.count)
+
+        // Every new request starts with its code hidden, and a card without code has no View Details.
+        card.show(ScriptToolText.request(code: "1", reason: nil, summary: limit))
+        #expect(!card.showsCode && labels().map(\.text) == [name, limit] && scroll.subviews.contains { $0 is UIButton })
+        card.show(ModelToolApprovalRequest(id: UUID(), toolName: "Add to Calendar", icon: "calendar", source: nil, reason: "Save it", summary: "Event: Dentist", arguments: "{}"))
+        #expect(!scroll.subviews.contains { $0 is UIButton } && labels().map(\.text) == ["Add to Calendar", "Save it", "Event: Dentist"])
+    }
+
+    @Test(arguments: [CGSize(width: 320, height: 568), CGSize(width: 440, height: 956), CGSize(width: 820, height: 1180), CGSize(width: 1280, height: 800)])
+    @MainActor
+    func `the approval card fits narrow and wide windows collapsed and expanded and long code scrolls`(size: CGSize) throws {
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let card = ToolApprovalSection()
+        host.view.addSubview(card)
+        card.frame = CGRect(x: 16, y: 0, width: size.width - 32, height: 0)
+        let code = (1 ... 300).map { "var line\($0) = FlowDown.listConversations({limit: \($0 % 50 + 1)}).map(function (item) { return item.title; });" }.joined(separator: "\n")
+        let reason = "Find the price we agreed on in the conversation next door, then compare it with this month's numbers"
+        card.show(ScriptToolText.request(code: code, reason: reason, summary: String(localized: "Time limit: \(10) seconds")))
+        card.layoutIfNeeded()
+        let scroll = try #require(card.subviews.compactMap { $0 as? UIScrollView }.first)
+        let actions = card.subviews.compactMap { $0 as? UIButton }
+        let details = try #require(scroll.subviews.compactMap { $0 as? UIButton }.first)
+        let collapsed = card.heightPublisher.value
+        #expect(actions.count == 2 && scroll.frame.height == scroll.contentSize.height, "\(size)")
+        #expect(details.frame.minX == 0 && details.frame.maxX <= scroll.bounds.width && details.frame.maxY == scroll.contentSize.height, "\(size)")
+        for action in actions {
+            #expect(action.frame.minY >= scroll.frame.maxY && action.frame.maxY < collapsed && action.frame.maxX <= card.bounds.width, "\(size)")
+        }
+
+        details.sendActions(for: .touchUpInside)
+        card.layoutIfNeeded()
+        let expanded = card.heightPublisher.value
+        let codeLabel = try #require(scroll.subviews.compactMap { $0 as? UILabel }.last)
+        #expect(card.showsCode && codeLabel.attributedText?.string == code && codeLabel.frame.width == scroll.bounds.width, "\(size)")
+        // The card stops at half the window and the code scrolls inside it, with the buttons still below.
+        #expect(expanded > collapsed && scroll.frame.height <= size.height / 2 && scroll.contentSize.height > scroll.frame.height, "\(size)")
+        for action in actions {
+            #expect(action.frame.minY >= scroll.frame.maxY && action.frame.maxY < expanded && action.frame.maxX <= card.bounds.width, "\(size)")
+        }
+    }
+
+    @Test
+    func `nothing the user sees of Advanced Features says script in any language`() throws {
+        for (language, name) in ScriptToolText.names {
+            let bundle = try ScriptToolText.bundle(language)
+            let explain = String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: bundle)
+            #expect(String(localized: MTFlowDownScriptTool.controlObject.title, bundle: bundle) == name, "\(language)")
+            #expect(explain.contains(language.hasPrefix("zh") ? "浮望" : "FlowDown") && (language == "en" || explain != ScriptToolText.englishExplain), "\(language)")
+            for value in ScriptToolText.userVisible {
+                let text = String(localized: value, bundle: bundle)
+                #expect(!ScriptToolText.mentionsScript(text), "\(language): \(text)")
+            }
+        }
+        let english = try ScriptToolText.bundle("en")
+        let chinese = try ScriptToolText.bundle("zh-Hans")
+        #expect(String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: english) == ScriptToolText.englishExplain)
+        #expect(String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: chinese) == "允许大语言模型以浮望的身份和权限，按约定的方式读写应用内的数据。每次使用前都会先问你。")
+        #expect(String(localized: "Nothing to run was provided.", bundle: chinese) == "没有提供要运行的内容。")
+        #expect(String(localized: "Did not finish within \(5) seconds and was stopped.", bundle: chinese) == "未在 5 秒内完成，已停止运行。")
+        #expect(String(localized: "View Details", bundle: chinese) == "查看详情" && String(localized: "Details", bundle: chinese) == "详情")
+
+        // What the code puts on screen, from the same strings.
+        var shown: [String] = [MTFlowDownScriptTool().interfaceName, String(localized: MTFlowDownScriptTool.controlObject.explain)]
+        for arguments in [ModelToolArguments(object: ["script": ""]), ModelToolArguments(object: [:]), ModelToolArguments(object: ["script": "1", "timeout": "soon"])] {
+            do {
+                _ = try MTFlowDownScriptTool.parse(arguments)
+                Issue.record("expected \(arguments.json) to be refused")
+            } catch { shown.append(error.localizedDescription) }
+        }
+        for halted in [true, false] {
+            do {
+                _ = try MTFlowDownScriptTool.output(for: ScriptOutcome(status: .timedOut, text: "", console: "", halted: halted), timeout: 3)
+            } catch { shown.append(error.localizedDescription) }
+        }
+        let calls: [() throws -> Any] = [{ try ScriptConversationAPI.parseList(["all"]) }, { try ScriptConversationAPI.parseSearch([]) }, { try ScriptConversationAPI.parseRead([]) }]
+        for call in calls {
+            do { _ = try call() } catch { shown.append(error.localizedDescription) }
+        }
+        // The card gets the arguments without the reason; the trace keeps it.
+        shown += ToolArgumentLabel.rows(of: #"{"script":"return 1","timeout":5}"#, order: MTFlowDownScriptTool().argumentOrder, title: MTFlowDownScriptTool().interfaceName).compactMap(\.label)
+        shown += ToolCallDetail(arguments: #"{"reason":"Find the price","script":"return 1","timeout":5}"#, result: "Result: 1", title: MTFlowDownScriptTool().interfaceName).sections.compactMap(\.name)
+        #expect(shown.count == 16 && !shown.contains { $0.isEmpty })
+        for text in shown { #expect(!ScriptToolText.mentionsScript(text), "\(text)") }
+    }
+
+    @Test
+    func `a run that fails never says script in what the chat and the trace show`() async throws {
+        let tool = MTFlowDownScriptTool()
+        // Each run fails a different way and none of the code says script, so nothing the run reports may either.
+        let runs: [(code: String, timeout: Int?, expected: String)] = [
+            ("var a = 1;\nthrow new Error('boom')", nil, "Error: boom (line 2)"),
+            ("var = ;", nil, "SyntaxError"),
+            ("if (true) {", nil, "SyntaxError"),
+            ("ObjC.classes.NSObject.new().retain()", nil, "retain is not allowed: memory cannot be managed by hand here"),
+            ("ObjC.classes.UIScreen.mainScreen().bounds()", nil, "bounds returns a struct (CGRect), which cannot be used here"),
+            ("ObjC.classes.UIView.new().setFrame_(null)", nil, "Argument 1 of setFrame: is a struct (CGRect), which cannot be passed here"),
+            ("ObjC.classes.NSMutableArray.new().addObject_({$handle: 987654})", nil, "Argument 1 of addObject: is not an object received in this run"),
+            ("ObjC.classes.NSObject.new().hidden = true", nil, "Properties cannot be set on Objective-C objects"),
+            ("FlowDown.readConversation()", nil, String(localized: "readConversation needs a conversation id or link, such as readConversation(list[0].id).")),
+            ("console.log('working'); while (true) {}", 1, String(localized: "Did not finish within \(1) seconds and was stopped.")),
+        ]
+        for run in runs {
+            var arguments: [String: Any] = ["script": run.code]
+            if let timeout = run.timeout { arguments["timeout"] = timeout }
+            do {
+                let output = try await tool.execute(ModelToolArguments(object: arguments), context: .headless)
+                Issue.record("expected \(run.code) to fail, got \(output.text)")
+            } catch {
+                let text = error.localizedDescription
+                #expect(text.contains(run.expected) && !ScriptToolText.mentionsScript(text), "\(run.code): \(text)")
+            }
+        }
+        // A host call made after the run was stopped ends with this, though the time limit's message replaces it.
+        #expect(!ScriptToolText.mentionsScript(ScriptConversationAPI.stoppedError.localizedDescription))
+    }
+
+    @Test @MainActor
+    func `the trace of a run labels the reason, the code and the time limit in words`() {
+        let arguments = #"{"reason":"Find the price","script":"var next = 1;\nreturn next","timeout":5}"#
+        let detail = ToolCallDetail(arguments: arguments, result: "Result: 39", title: String(localized: "Advanced Features"))
+        #expect(detail.sections.map(\.name) == [String(localized: "Model’s Reason"), String(localized: "Timeout (Seconds)"), String(localized: "Details"), String(localized: "Result")])
+        #expect(detail.sections.map(\.key) == ["reason", "timeout", "script", nil] && detail.sections.map(\.value) == ["Find the price", "5", "var next = 1;\nreturn next", "Result: 39"])
+        // The line under the step still leads with the reason and falls back to the code.
+        let status = Message.ToolStatus(name: String(localized: "Advanced Features"), state: 1, message: "Result: 39")
+        #expect(TraceStep(.tool("call", status: status), arguments: arguments).subtitle == "Find the price")
+        #expect(TraceStep(.tool("call", status: status), arguments: #"{"script":"return 39"}"#).subtitle == "return 39")
+        // Other tools keep their keys as sent.
+        #expect(ToolCallDetail(arguments: #"{"reason":"Check","query":"launch"}"#, result: "", title: "Search").sections.map(\.name) == [String(localized: "Model’s Reason"), "query"])
     }
 }
 

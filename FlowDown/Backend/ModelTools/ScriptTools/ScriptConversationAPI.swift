@@ -2,7 +2,7 @@ import Foundation
 import ScriptRuntime
 import Storage
 
-/// The `FlowDown` global a FlowDown Script reads saved conversations through.
+/// The `FlowDown` global a `flowdown_script` run reads saved conversations through.
 /// Every function runs on the script's own thread, never the main thread, reads through
 /// `ConversationToolsShared`, and returns plain values the script receives as JavaScript objects and arrays,
 /// so one run can list, search and read. Bad arguments come back as thrown errors.
@@ -139,7 +139,7 @@ final class ScriptConversationAPI: @unchecked Sendable {
 
     static var notFoundError: NSError { failure(String(localized: "Conversation not found. It may have been deleted.")) }
     /// Never reaches the script: the run is over, and the bridge reports it as stopped.
-    static var stoppedError: NSError { failure("The script was stopped") }
+    static var stoppedError: NSError { failure("The run was stopped") }
 
     /// The options object a function takes after its positional arguments; unknown names are refused so a typo does not pass silently.
     struct Options {

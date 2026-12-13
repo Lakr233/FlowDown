@@ -89,11 +89,11 @@ static NSString *FDDescriptionOnMain(id object) {
         NSString *text = [object description];
         if (text && FDIsKind(text, NSString.class)) return [text copy];
     } @catch (NSException *exception) {
-        return [NSString stringWithFormat:@"<%s: description raised %@>", object_getClassName(object), exception.name];
+        return [NSString stringWithFormat:@"<%s: describing it raised %@>", object_getClassName(object), exception.name];
     } @catch (id thrown) {
-        return [NSString stringWithFormat:@"<%s: description raised %s>", object_getClassName(object), object_getClassName(thrown)];
+        return [NSString stringWithFormat:@"<%s: describing it raised %s>", object_getClassName(object), object_getClassName(thrown)];
     } @catch (...) {
-        return [NSString stringWithFormat:@"<%s: description raised a non-Objective-C exception>", object_getClassName(object)];
+        return [NSString stringWithFormat:@"<%s: describing it raised a non-Objective-C exception>", object_getClassName(object)];
     }
     return [NSString stringWithFormat:@"<%s>", object_getClassName(object)];
 }
@@ -181,12 +181,12 @@ static char const FDArgumentTypes[] = "@#:*^cCsSiIlLqQfdB";
 static NSString *FDSignatureProblem(NSMethodSignature *signature, NSString *selector) {
     const char *result = FDUnqualified(signature.methodReturnType);
     if (!FDTypeIn(result, FDReturnTypes)) {
-        return [NSString stringWithFormat:@"%@ returns %@, which scripts cannot use", selector, FDTypeDescription(result)];
+        return [NSString stringWithFormat:@"%@ returns %@, which cannot be used here", selector, FDTypeDescription(result)];
     }
     for (NSUInteger index = 2; index < signature.numberOfArguments; index++) {
         const char *type = FDUnqualified([signature getArgumentTypeAtIndex:index]);
         if (!FDTypeIn(type, FDArgumentTypes)) {
-            return [NSString stringWithFormat:@"Argument %lu of %@ is %@, which scripts cannot pass", (unsigned long)(index - 1),
+            return [NSString stringWithFormat:@"Argument %lu of %@ is %@, which cannot be passed here", (unsigned long)(index - 1),
                                               selector, FDTypeDescription(type)];
         }
     }
@@ -373,7 +373,7 @@ static BOOL FDBlocksApp(NSString *selector) {
 
 static NSString *FDRefusal(NSString *selector) {
     if ([FDMemorySelectors() containsObject:selector]) {
-        return [NSString stringWithFormat:@"%@ is not allowed: scripts cannot manage memory by hand", selector];
+        return [NSString stringWithFormat:@"%@ is not allowed: memory cannot be managed by hand here", selector];
     }
     if (FDIsVariadic(selector)) {
         return [NSString stringWithFormat:@"%@ is variadic, and variadic methods are not supported", selector];
@@ -628,7 +628,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     if (context.exception || !exports.isObject) {
         NSString *message = context.exception ? [context.exception toString] : nil;
         context.exception = nil;
-        return message ?: @"The script runtime could not start";
+        return message ?: @"The runtime could not start";
     }
     _wrap = exports[@"wrap"];
     _describe = exports[@"describe"];
@@ -669,7 +669,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 }
 
 - (JSValue *)wrap:(id)object {
-    if (_objects.count >= FDHandleLimit) return [self fail:@"The script holds too many Objective-C objects"];
+    if (_objects.count >= FDHandleLimit) return [self fail:@"Too many Objective-C objects are held in this run"];
     [_objects addObject:object];
     return [_wrap callWithArguments:@[ @(_objects.count - 1) ]];
 }
@@ -705,7 +705,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
         return nil;
     }
     if ([self stopped]) {
-        *problem = @"was not converted because the script was stopped";
+        *problem = @"was not converted because the run was stopped";
         return nil;
     }
     if (value.isUndefined || value.isNull) return nil;
@@ -727,7 +727,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
             return nil;
         }
         id object = [self objectForHandle:handle];
-        if (!object) *problem = @"is not an object this script received";
+        if (!object) *problem = @"is not an object received in this run";
         return object;
     }
     if (value.isDate) return [value toDate];
@@ -924,7 +924,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 // MARK: Natives
 
 - (JSValue *)findClassNamed:(NSString *)name {
-    if ([self stopped]) return [self fail:@"The script was stopped"];
+    if ([self stopped]) return [self fail:@"The run was stopped"];
     Class cls = name.length ? NSClassFromString(name) : Nil;
     if (!cls) return [JSValue valueWithNullInContext:_context];
     return [self wrap:cls];
@@ -937,7 +937,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 /// Runs a host function on this thread with the script's arguments as plain
 /// Foundation values and hands its result back as plain JavaScript values.
 - (JSValue *)callGlobal:(NSString *)space function:(NSString *)name arguments:(JSValue *)arguments {
-    if ([self stopped]) return [self fail:@"The script was stopped"];
+    if ([self stopped]) return [self fail:@"The run was stopped"];
     FDScriptHostFunction function = _globals[space][name];
     if (!function) return [self fail:[NSString stringWithFormat:@"%@.%@ is not a function", space, name]];
     NSUInteger count = 0;
@@ -958,7 +958,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
         raised = [NSString stringWithFormat:@"%@.%@ raised a non-Objective-C exception", space, name];
     }
     if (raised) return [self fail:raised];
-    if ([self stopped]) return [self fail:@"The script was stopped"];
+    if ([self stopped]) return [self fail:@"The run was stopped"];
     if (FDIsKind(result, NSError.class)) {
         NSString *message = [(NSError *)result localizedDescription];
         return [self fail:message.length ? message : [NSString stringWithFormat:@"%@.%@ failed", space, name]];
@@ -970,9 +970,9 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 - (JSValue *)inspect:(JSValue *)handle aspect:(int)aspect {
     // Reading $value or a description waits on the main thread, which the
     // time limit does not count, so a loop of them is stopped here.
-    if ([self stopped]) return [self fail:@"The script was stopped"];
+    if ([self stopped]) return [self fail:@"The run was stopped"];
     id object = [self objectForHandle:handle];
-    if (!object) return [self fail:@"Not an object this script received"];
+    if (!object) return [self fail:@"Not an object received in this run"];
     switch (aspect) {
     case 1: return [JSValue valueWithObject:@(object_getClassName(object)) inContext:_context];
     case 2: return [JSValue valueWithBool:object_isClass(object) inContext:_context];
@@ -1002,9 +1002,9 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 }
 
 - (JSValue *)send:(NSString *)selectorName to:(JSValue *)handle arguments:(JSValue *)arguments {
-    if ([self stopped]) return [self fail:@"The script was stopped"];
+    if ([self stopped]) return [self fail:@"The run was stopped"];
     id target = [self objectForHandle:handle];
-    if (!target) return [self fail:@"Not an object this script received"];
+    if (!target) return [self fail:@"Not an object received in this run"];
     if (selectorName.length == 0) return [self fail:@"A method name is required"];
     NSString *refusal = FDRefusal(selectorName);
     if (refusal) return [self fail:refusal];
@@ -1222,7 +1222,7 @@ static NSString *FDPreludeSource(void) {
     @"        };\n"
     @"      },\n"
     @"      set: function () {\n"
-    @"        throw new TypeError('Objective-C objects take no JavaScript properties; call a setter such as setHidden_(true)');\n"
+    @"        throw new TypeError('Properties cannot be set on Objective-C objects; call a setter such as setHidden_(true)');\n"
     @"      },\n"
     @"      has: function (target, key) {\n"
     @"        return key === '$handle' || key === '$class' || key === '$isClass' || key === '$value';\n"

@@ -22,7 +22,7 @@ static double const FDWatchdogSlice = 0.05;
 /// interrupted is waited for before the outcome is reported without it.
 static NSTimeInterval const FDTimeoutGrace = 2;
 static NSTimeInterval const FDCancelGrace = 0.5;
-static NSString *const FDScriptName = @"flowdown_script.js";
+static NSString *const FDScriptName = @"flowdown.js";
 
 // MARK: - Interruption
 
@@ -221,7 +221,7 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
     @autoreleasepool {
         JSVirtualMachine *machine = [[JSVirtualMachine alloc] init];
         JSContext *context = [[JSContext alloc] initWithVirtualMachine:machine];
-        context.name = @"flowdown_script";
+        context.name = @"flowdown";
         // The limit only reliably covers code compiled after it is set, so it
         // goes on before the context runs anything.
         FDSetExecutionTimeLimit setLimit = FDExecutionTimeLimit();
@@ -278,7 +278,9 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
 /// The error and, where the script raised it, the line it was raised on.
 - (NSString *)messageFor:(JSValue *)exception {
     JSContext *context = exception.context;
-    NSString *message = [exception toString] ?: @"The script failed";
+    NSString *message = [exception toString] ?: @"The run failed";
+    // JavaScriptCore reports unfinished code as "Unexpected end of script", and the user reads this text too.
+    message = [message stringByReplacingOccurrencesOfString:@"end of script" withString:@"end of input"];
     NSString *line = nil;
     if (exception.isObject) {
         JSValue *stack = exception[@"stack"];

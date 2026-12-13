@@ -89,7 +89,7 @@ protocol ModelTool: AnyObject, Sendable {
     var transcriptRole: Message.Role { get }
     var argumentOrder: [String] { get }
     func approvalSummary(for arguments: ModelToolArguments) async -> String?
-    /// Code the approval card shows first, in a monospaced font with invisible characters revealed.
+    /// Code the approval card shows once the user taps View Details, in a monospaced font with invisible characters revealed.
     func approvalCode(for arguments: ModelToolArguments) -> String?
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput
 }
