@@ -16,7 +16,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// to an Objective-C object the script reached is sent on the main thread.
 @interface FDScriptBridge : NSObject
 
-@property (class, nonatomic, readonly) NSSet<NSString *> *refusedSelectors;
+/// Why a script may not send `selector`, or nil when it may.
++ (nullable NSString *)refusalForSelector:(NSString *)selector;
 
 - (instancetype)initWithContext:(JSContext *)context host:(id<FDScriptBridgeHost>)host NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;

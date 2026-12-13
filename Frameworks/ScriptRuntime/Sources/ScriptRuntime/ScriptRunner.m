@@ -56,10 +56,6 @@ static NSString *FDClip(NSString *text, NSUInteger limit) {
 
 // MARK: - Outcome
 
-@interface FDScriptOutcome ()
-- (instancetype)initWithStatus:(FDScriptStatus)status text:(NSString *)text console:(NSString *)console halted:(BOOL)halted;
-@end
-
 @implementation FDScriptOutcome
 
 - (instancetype)initWithStatus:(FDScriptStatus)status text:(NSString *)text console:(NSString *)console halted:(BOOL)halted {
@@ -110,8 +106,8 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
     return FDExecutionTimeLimit() != NULL;
 }
 
-+ (NSSet<NSString *> *)refusedSelectors {
-    return FDScriptBridge.refusedSelectors;
++ (NSString *)refusalForSelector:(NSString *)selector {
+    return [FDScriptBridge refusalForSelector:selector];
 }
 
 - (instancetype)initWithSource:(NSString *)source timeout:(NSTimeInterval)timeout {

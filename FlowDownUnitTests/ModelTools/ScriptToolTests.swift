@@ -4,6 +4,7 @@ import Foundation
 import ScriptRuntime
 import Storage
 import Testing
+import UIKit
 
 private enum ScriptTest {
     static func run(_ source: String, timeout: TimeInterval = 5) async -> ScriptOutcome {
@@ -25,6 +26,22 @@ private enum ScriptTest {
     static func strings(_ json: String?) -> [String] {
         (json.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String]) ?? []
     }
+
+    /// Runs each call in a function of its own and returns what each threw, or "sent".
+    static func attempts(_ calls: [String], prelude: String = "") async -> [String] {
+        let body = calls.map { "attempt(function () { \($0); })" }.joined(separator: ",\n")
+        let script = "function attempt(f) { try { f(); return 'sent'; } catch (e) { return e.message; } }\nvar C = ObjC.classes;\n\(prelude)\n[\(body)]"
+        return strings(await value(script))
+    }
+
+    // BOOL is a signed char on Intel, so a BOOL result comes back there as 0 or 1.
+    #if arch(x86_64)
+        static let boolType = "number"
+        static let yes = "1"
+    #else
+        static let boolType = "boolean"
+        static let yes = "true"
+    #endif
 }
 
 struct ScriptRunnerTests {
@@ -50,7 +67,7 @@ struct ScriptRunnerTests {
         [list.count(), list.objectAtIndex_(0), list.componentsJoinedByString_('-'), list.$value, dict.objectForKey_('answer'),
          dict.objectForKey_('nested').$value, view.isHidden(), view.$class, ObjC.classes.NSThread.isMainThread()]
         """
-        #expect(await ScriptTest.value(script) == #"[3,"z","z-a-b",["z","a","b"],42,[1,"two",{"three":3}],true,"UIView",true]"#)
+        #expect(await ScriptTest.value(script) == #"[3,"z","z-a-b",["z","a","b"],42,[1,"two",{"three":3}],\#(ScriptTest.yes),"UIView",\#(ScriptTest.yes)]"#)
     }
 
     @Test
@@ -66,7 +83,7 @@ struct ScriptRunnerTests {
          d instanceof Date, d.getTime(), ObjC.classes.NSDictionary.dictionary().objectForKey_('nope'), kind, allocated.initWithString_('hey')]
         """
         let values = await ScriptTest.value(script)
-        #expect(values == #"["string","flow","number",1.5,"boolean",true,false,true,0,null,["object",false],"hey"]"#)
+        #expect(values == #"["string","flow","number",1.5,"\#(ScriptTest.boolType)",\#(ScriptTest.yes),false,true,0,null,["object",false],"hey"]"#)
         #expect(await ScriptTest.value("var b = ObjC.classes.UIScreen.mainScreen().brightness(); typeof b === 'number' && b >= 0 && b <= 1") == "true")
         #expect(await ScriptTest.value("var x = 6;\nreturn x * 7;") == "42")
         #expect(await ScriptTest.value("ObjC.classes.NSData.dataWithBytes_length_(null, 0).length()") == "0")
@@ -77,7 +94,7 @@ struct ScriptRunnerTests {
         #expect(await ScriptTest.error("ObjC.classes.NSObject.new().fdNoSuchMethod()").contains("Instance of NSObject does not respond to fdNoSuchMethod"))
         #expect(await ScriptTest.error("ObjC.classes.NSObject.fdNoSuch_(1)").contains("Class NSObject does not respond to fdNoSuch:"))
         #expect(await ScriptTest.error("var a = ObjC.classes.NSArray.array();\na.objectAtIndex_(5);").contains("objectAtIndex: raised NSRangeException"))
-        #expect(await ScriptTest.error("ObjC.classes.NSException.raise_format_('FDScriptTestException', 'boom')").contains("FDScriptTestException: boom"))
+        #expect(await ScriptTest.error("ObjC.classes.NSException.exceptionWithName_reason_userInfo_('FDScriptTestException', 'boom', null).raise()").contains("FDScriptTestException: boom"))
         #expect(await ScriptTest.value("try { ObjC.classes.NSArray.array().objectAtIndex_(5); 'no' } catch (e) { e.message.indexOf('NSRangeException') >= 0 }") == "true")
         let thrown = await ScriptTest.error("var a = 1;\nnull.foo;")
         #expect(thrown.contains("TypeError") && thrown.contains("(line 2)"))
@@ -104,7 +121,158 @@ struct ScriptRunnerTests {
         """
         let messages = ScriptTest.strings(await ScriptTest.value(script))
         #expect(messages.count == 8 && messages.allSatisfy { $0.contains("is not allowed") })
-        #expect(ScriptRunner.refusedSelectors.isSuperset(of: ["retain", "release", "autorelease", "dealloc", "retainCount", "_tryRetain"]))
+        for name in ["retain", "release", "autorelease", "dealloc", "retainCount", "_tryRetain"] {
+            #expect(ScriptRunner.refusal(forSelector: name)?.contains("is not allowed") == true)
+        }
+        #expect(ScriptRunner.refusal(forSelector: "count") == nil && ScriptRunner.refusal(forSelector: "setDateFormat:") == nil)
+    }
+
+    @Test
+    func `variadic methods are refused even when the argument count matches`() async {
+        let messages = await ScriptTest.attempts([
+            "C.NSString.stringWithFormat_('%@')",
+            "C.NSString.alloc().initWithFormat_('%@')",
+            "C.NSArray.arrayWithObjects_('x')",
+            "C.NSSet.setWithObjects_('x')",
+            "C.NSDictionary.dictionaryWithObjectsAndKeys_('v')",
+            "C.NSPredicate.predicateWithFormat_('a == %@')",
+            "C.NSExpression.expressionWithFormat_('%@')",
+            "C.NSException.raise_format_('FDScriptTestException', 'boom')",
+            "C.NSObject.new().performSelector_withObject_('stringWithFormat:', '%@')",
+        ])
+        #expect(messages.count == 9)
+        for message in messages { #expect(message.contains("variadic methods are not supported"), "\(message)") }
+        // Strings come back as JavaScript strings, so their variadic methods are checked by name.
+        for selector in [
+            "appendFormat:", "stringByAppendingFormat:", "localizedStringWithFormat:", "initWithFormat:locale:", "initWithFormat:arguments:",
+            "predicateWithFormat:arguments:", "orderedSetWithObjects:", "initWithObjectsAndKeys:", "encodeValuesOfObjCTypes:",
+            "initWithTitle:message:delegate:cancelButtonTitle:otherButtonTitles:", "handleFailureInMethod:object:file:lineNumber:description:",
+        ] {
+            #expect(ScriptRunner.refusal(forSelector: selector)?.contains("variadic") == true, "\(selector)")
+        }
+        for selector in [
+            "predicateWithFormat:argumentArray:", "setDateFormat:", "constraintsWithVisualFormat:options:metrics:views:",
+            "dataWithPropertyList:format:options:error:", "initWithObjects:forKeys:", "dictionaryWithObjects:forKeys:",
+        ] {
+            #expect(ScriptRunner.refusal(forSelector: selector) == nil, "\(selector)")
+        }
+        let allowed = "[C.NSPredicate.predicateWithFormat_argumentArray_('SELF == %@', ['x']).evaluateWithObject_('x'), "
+            + "(function () { var f = C.NSDateFormatter.new(); f.setDateFormat_('yyyy'); return f.dateFormat(); })(), C.NSString.stringWithString_('ok')]"
+        #expect(await ScriptTest.value("var C = ObjC.classes; \(allowed)") == #"[\#(ScriptTest.yes),"yyyy","ok"]"#)
+    }
+
+    @Test
+    func `calls that would block the main thread are refused`() async {
+        // Each would return at once if it were let through, so a missing rule fails here instead of hanging.
+        let messages = await ScriptTest.attempts([
+            "C.NSRunLoop.mainRunLoop().runUntilDate_(soon)",
+            "C.NSRunLoop.mainRunLoop().runMode_beforeDate_('kCFRunLoopDefaultMode', soon)",
+            "C.NSRunLoop.mainRunLoop().acceptInputForMode_beforeDate_('kCFRunLoopDefaultMode', soon)",
+            "C.NSObject.new().run()",
+            "C.NSCondition.new().waitUntilDate_(soon)",
+            "C.NSObject.new().wait()",
+            "C.NSOperationQueue.new().waitUntilAllOperationsAreFinished()",
+            "C.NSLock.new().lock()",
+            "C.NSConditionLock.alloc().initWithCondition_(1).lockWhenCondition_(1)",
+            "C.NSThread.sleepForTimeInterval_(0.01)",
+            "C.NSData.dataWithContentsOfURL_(C.NSURL.fileURLWithPath_('/fd-missing'))",
+            "C.NSString.stringWithContentsOfURL_encoding_error_(C.NSURL.fileURLWithPath_('/fd-missing'), 4, null)",
+            "C.NSObject.new().valueForKey_('run')",
+            "C.NSObject.new().performSelector_('run')",
+        ], prelude: "var soon = C.NSDate.dateWithTimeIntervalSinceNow_(0.01);")
+        #expect(messages.count == 14)
+        for message in messages { #expect(message.contains("would block the app"), "\(message)") }
+    }
+
+    @Test
+    func `oversized arrays and objects are refused before they are walked`() async {
+        let clock = ContinuousClock()
+        let started = clock.now
+        let messages = await ScriptTest.attempts([
+            "list.addObject_(new Array(4294967295))",
+            "list.addObject_(sparse)",
+            "list.addObject_(many)",
+            "list.addObject_(wide)",
+            "list.addObject_([new Array(6000), new Array(6000)])",
+            "list.addObject_(new Uint8Array(4))",
+            "list.addObject_(new Map())",
+            "list.addObject_(new Array(5000))",
+        ], prelude: """
+        var list = C.NSMutableArray.array();
+        var sparse = []; sparse[100000000] = 1;
+        var many = []; for (var i = 0; i < 20000; i++) many.push(i);
+        var wide = {}; for (var j = 0; j < 20000; j++) wide['k' + j] = j;
+        """)
+        #expect(clock.now - started < .seconds(3))
+        #expect(messages.count == 8)
+        for message in messages.prefix(5) { #expect(message.contains("is too large or too deeply nested"), "\(message)") }
+        for message in messages.dropFirst(5).prefix(2) { #expect(message.contains("is not an array or a plain object"), "\(message)") }
+        #expect(messages.last == "sent")
+    }
+
+    @Test
+    func `refused names stay refused through keys key paths predicates and selector arguments`() async {
+        let refused = await ScriptTest.attempts([
+            "C.NSDictionary.dictionary().valueForKey_('@release')",
+            "holder.valueForKeyPath_('@unionOfObjects.release')",
+            "o.dictionaryWithValuesForKeys_(['retainCount'])",
+            "o.dictionaryWithValuesForKeys_(C.NSArray.arrayWithObject_('retainCount'))",
+            "o.setValuesForKeysWithDictionary_({ release: 1 })",
+            "o.valueForKey_('tryRetain')",
+            "C.NSSortDescriptor.sortDescriptorWithKey_ascending_('release', true)",
+            "C.NSPredicate.predicateWithFormat_argumentArray_('release == 1', [])",
+            "C.NSPredicate.predicateWithFormat_argumentArray_('%K == 1', ['release'])",
+            "C.NSExpression.expressionForKeyPath_('retainCount')",
+            "C.NSPredicate.predicateWithFormat_argumentArray_(\"FUNCTION(SELF, 'description') == 'x'\", [])",
+        ], prelude: "var o = C.NSObject.new(); var holder = C.NSArray.arrayWithObject_(o);")
+        #expect(refused.count == 11)
+        for message in refused { #expect(message.contains("is not allowed"), "\(message)") }
+
+        let owned = await ScriptTest.attempts([
+            "o.performSelector_('init')",
+            "C.NSString.performSelector_('alloc')",
+            "o.performSelector_('copy')",
+            "C.NSObject.performSelector_('new')",
+            "o.performSelector_withObject_('mutableCopyWithZone:', null)",
+        ], prelude: "var o = C.NSObject.new();")
+        #expect(owned.count == 5)
+        for message in owned { #expect(message.contains("cannot be passed as a selector"), "\(message)") }
+
+        let allowed = """
+        var C = ObjC.classes, o = C.NSObject.new(), d = C.NSMutableDictionary.dictionary();
+        d.setValue_forKey_('release', 'k');
+        d.setObject_forKey_('x', 'run');
+        [o.respondsToSelector_('init'), o.respondsToSelector_('release'), d.objectForKey_('k'), d.objectForKey_('run'), o.performSelector_('description').length > 0]
+        """
+        #expect(await ScriptTest.value(allowed) == #"[\#(ScriptTest.yes),\#(ScriptTest.yes),"release","x",true]"#)
+    }
+
+    @Test
+    func `numbers outside an argument's type are refused instead of wrapping`() async {
+        let messages = await ScriptTest.attempts([
+            "empty.objectAtIndex_(-1)",
+            "empty.objectAtIndex_(1.5)",
+            "N.numberWithUnsignedChar_(256)",
+            "N.numberWithInt_(2147483648)",
+            "N.numberWithInteger_(NaN)",
+            "N.numberWithFloat_(1e39)",
+        ], prelude: "var N = C.NSNumber, empty = C.NSArray.array();")
+        #expect(messages == [
+            "Argument 1 of objectAtIndex: must be a whole number from 0 to 18446744073709551615",
+            "Argument 1 of objectAtIndex: must be a whole number from 0 to 18446744073709551615",
+            "Argument 1 of numberWithUnsignedChar: must be a whole number from 0 to 255",
+            "Argument 1 of numberWithInt: must be a whole number from -2147483648 to 2147483647",
+            "Argument 1 of numberWithInteger: must be a whole number from -9223372036854775808 to 9223372036854775807",
+            "Argument 1 of numberWithFloat: is too large for a float",
+        ])
+        let script = """
+        var N = ObjC.classes.NSNumber, notFound = ObjC.classes.NSArray.array().indexOfObject_('x');
+        [N.numberWithUnsignedChar_(255), N.numberWithShort_(-32768), N.numberWithChar_(-128), N.numberWithLongLong_(-9007199254740992),
+         N.numberWithInteger_(notFound) === notFound, N.numberWithUnsignedInteger_(notFound) === notFound, N.numberWithInt_(true)]
+        """
+        // Negative chars and shorts keep their sign through NSInvocation.
+        let numbers = await ScriptTest.value(script)
+        #expect(numbers == "[255,-32768,-128,-9007199254740992,true,true,1]")
     }
 
     @Test
@@ -134,6 +302,8 @@ struct ScriptRunnerTests {
         #expect(swallowed.status == .timedOut && swallowed.halted)
         let calling = await ScriptTest.run("var D = ObjC.classes.NSDate; while (true) { try { D.timeIntervalSinceReferenceDate(); } catch (e) {} }", timeout: 1)
         #expect(calling.status == .timedOut && calling.halted)
+        let inspecting = await ScriptTest.run("var a = ObjC.classes.NSArray.arrayWithObject_(1); while (true) { try { a.$value; String(a); } catch (e) {} }", timeout: 1)
+        #expect(inspecting.status == .timedOut && inspecting.halted)
 
         let runner = ScriptRunner(source: "while (true) {}", timeout: 30)
         let cancelStarted = clock.now
@@ -148,7 +318,7 @@ struct ScriptRunnerTests {
 
 struct ScriptToolTests {
     @Test
-    func `use_script contract approval toggle and arguments`() throws {
+    func `use_script contract approval toggle and arguments`() async throws {
         let tool = MTScriptTool()
         #expect(tool.functionName == "use_script" && tool.access == .code && tool.argumentOrder == ["script", "timeout"] && tool.interfaceIcon == "curlybraces")
         #expect(tool.interfaceName == String(localized: "Script") && tool.toolDescription.contains("setValue_forKey_"))
@@ -171,6 +341,11 @@ struct ScriptToolTests {
         let script = "var screen = ObjC.use('UIScreen').mainScreen();\nscreen.brightness()"
         let rows = ToolArgumentLabel.rows(of: #"{"script":"var screen = ObjC.use('UIScreen').mainScreen();\nscreen.brightness()","timeout":5}"#, order: tool.argumentOrder, title: tool.interfaceName)
         #expect(rows == [.init(label: String(localized: "Script"), value: script), .init(label: String(localized: "Timeout (Seconds)"), value: "5")])
+
+        let clamped = ModelToolArguments(object: ["script": "ObjC.use('UIScreen')", "timeout": 999])
+        #expect(await tool.approvalSummary(for: clamped) == String(localized: "Time limit: \(60) seconds") && tool.approvalCode(for: clamped) == "ObjC.use('UIScreen')")
+        #expect(await tool.approvalSummary(for: ModelToolArguments(object: ["script": ""])) == nil && tool.approvalCode(for: ModelToolArguments(object: [:])) == nil)
+        #expect(tool.toolDescription.contains("files, settings and the network") && !tool.toolDescription.contains("There is no file"))
 
         #expect(try MTScriptTool.parse(ModelToolArguments(object: ["script": "1"])) == .init(script: "1", timeout: 10))
         #expect(try MTScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 999])).timeout == 60)
@@ -198,6 +373,42 @@ struct ScriptToolTests {
         } catch {
             #expect(error.localizedDescription == String(localized: "The script did not finish within \(1) seconds and was stopped."))
         }
+
+        // A script stuck in a call the time limit cannot interrupt is not reported as stopped.
+        let unstopped = ScriptOutcome(status: .timedOut, text: "", console: "step\n", halted: false)
+        do {
+            _ = try MTScriptTool.output(for: unstopped, timeout: 3)
+            Issue.record("expected a timeout")
+        } catch {
+            let expected = String(localized: "The script did not finish within \(3) seconds and could not be stopped. It may still be running.")
+            #expect(error.localizedDescription == "\(expected)\n\nConsole output:\nstep")
+        }
+    }
+
+    @Test
+    func `hidden characters in a script are written out as escapes`() {
+        let revealed = ToolApprovalCode.reveal("a\u{202E}b\u{200B}c\u{3164}d\u{FE0F}\u{00A0}e\r\n\tf 字")
+        #expect(revealed.text == #"a\u{202E}b\u{200B}c\u{3164}d\u{FE0F}\u{00A0}e\u{000D}"# + "\n\tf 字")
+        #expect(revealed.escapes.count == 6 && revealed.escapes.first == NSRange(location: 1, length: 8))
+        #expect(ToolApprovalCode.reveal("ObjC.use('UIScreen')") == .init(text: "ObjC.use('UIScreen')", escapes: []))
+    }
+
+    @Test @MainActor
+    func `the approval card shows the script first in a monospaced font and the reason last`() throws {
+        let card = ToolApprovalSection()
+        card.frame = CGRect(x: 0, y: 0, width: 393, height: 800)
+        let request = ModelToolApprovalRequest(
+            id: UUID(), toolName: "Script", icon: "curlybraces", source: nil, reason: "Check the brightness",
+            summary: String(localized: "Time limit: \(60) seconds"), arguments: #"{"script":"x","timeout":999}"#, code: "ObjC.use('UIScreen')\u{202E}",
+        )
+        card.show(request)
+        card.layoutIfNeeded()
+        let scroll = try #require(card.subviews.compactMap { $0 as? UIScrollView }.first)
+        let labels = scroll.subviews.compactMap { $0 as? UILabel }.filter { !$0.isHidden }
+        #expect(labels.map(\.text) == ["Script", #"ObjC.use('UIScreen')\u{202E}"#, String(localized: "Time limit: \(60) seconds"), String(localized: "Model’s Reason"), "Check the brightness"])
+        let font = try #require(labels[1].attributedText?.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        #expect(font.fontDescriptor.symbolicTraits.contains(.traitMonoSpace))
+        #expect(labels[1].frame.minY < labels[4].frame.minY && labels[4].textColor == .secondaryLabel && !labels.contains { $0.text?.contains("999") == true })
     }
 }
 

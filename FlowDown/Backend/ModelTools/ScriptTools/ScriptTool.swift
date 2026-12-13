@@ -19,10 +19,10 @@ final class MTScriptTool: ConfigurableModelTool, @unchecked Sendable {
     var toolDescription: String {
         """
         Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may deny it.
-        Globals: ObjC, console.log, print. There is no file, network, process or timer API.
+        Globals: ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
         Classes: ObjC.use('UIScreen') or ObjC.classes.UIScreen. Methods are called by name: an underscore stands for a colon (dict.setValue_forKey_(1, 'k')), a bare name takes one colon per argument (array.objectAtIndex(0)), and a quoted selector is used as written (dict['setValue:forKey:'](1, 'k')).
         Strings, numbers, booleans and dates come back as JavaScript values and nil as null; other objects stay wrapped: $value converts a collection, $class names the class, $isClass tells a class from an instance. JavaScript arrays and objects are converted where an object is expected.
-        Not supported: struct arguments or return values (frame, bounds), pointer arguments other than null, blocks, variadic methods. retain, release, autorelease and dealloc are refused.
+        Refused with an error: struct arguments or return values (frame, bounds); pointer arguments other than null; blocks; variadic methods (stringWithFormat:, arrayWithObjects:, appendFormat:); retain, release, autorelease and dealloc; and calls that would block the app (run loops, wait, lock and sleep methods, synchronous URL loading such as dataWithContentsOfURL:). Integer arguments must be whole numbers that fit the parameter's type.
         Each call runs on the main thread. A bad call can crash the app, so prefer read-only calls.
         Example: ObjC.use('UIScreen').mainScreen().brightness()
         """
@@ -35,6 +35,16 @@ final class MTScriptTool: ConfigurableModelTool, @unchecked Sendable {
     }
     static var controlObject: ConfigurableObject {
         toggleObject("curlybraces", "Script", "Allows LLM to run scripts that call into the app. Asks every time. May crash the app.", "wiki.qaq.ModelTools.ScriptTool.enabled")
+    }
+
+    /// The card shows the script itself and the time limit that will apply, after clamping.
+    func approvalSummary(for arguments: ModelToolArguments) async -> String? {
+        guard let request = try? Self.parse(arguments) else { return nil }
+        return String(localized: "Time limit: \(request.timeout) seconds")
+    }
+
+    func approvalCode(for arguments: ModelToolArguments) -> String? {
+        try? Self.parse(arguments).script
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
@@ -72,7 +82,10 @@ final class MTScriptTool: ConfigurableModelTool, @unchecked Sendable {
         case .failed:
             throw ModelToolError.failure([outcome.text, printed].compactMap(\.self).joined(separator: "\n\n"))
         case .timedOut:
-            let message = String(localized: "The script did not finish within \(timeout) seconds and was stopped.")
+            // Not halted: the script is stuck in a call the time limit cannot interrupt.
+            let message = outcome.halted
+                ? String(localized: "The script did not finish within \(timeout) seconds and was stopped.")
+                : String(localized: "The script did not finish within \(timeout) seconds and could not be stopped. It may still be running.")
             throw ModelToolError.failure([message, printed].compactMap(\.self).joined(separator: "\n\n"))
         case .cancelled:
             throw CancellationError()

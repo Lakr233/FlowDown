@@ -1,10 +1,14 @@
 #import "ScriptBridge.h"
 
+#import <float.h>
+#import <limits.h>
 #import <objc/runtime.h>
 
 #if !__has_feature(objc_arc)
 #error ScriptRuntime must be compiled with ARC
 #endif
+
+_Static_assert(sizeof(long) == sizeof(long long), "ScriptRuntime assumes 64-bit long");
 
 /// Objects one run may hold before calls start failing: a loop that keeps
 /// asking for objects must not take the app's memory with it.
@@ -28,6 +32,17 @@ static void FDOnMain(dispatch_block_t block) {
     } else {
         dispatch_sync(dispatch_get_main_queue(), block);
     }
+}
+
+/// Hands the caller's reference to the main thread and clears it, so that if
+/// it is the last one a view is deallocated there and not on the script thread.
+static void FDReleaseOnMain(id __strong *reference) {
+    if (!*reference) return;
+    CFTypeRef owned = (__bridge_retained CFTypeRef)*reference;
+    *reference = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CFRelease(owned);
+    });
 }
 
 // MARK: - Runtime helpers
@@ -75,6 +90,10 @@ static NSString *FDDescriptionOnMain(id object) {
         if (text && FDIsKind(text, NSString.class)) return [text copy];
     } @catch (NSException *exception) {
         return [NSString stringWithFormat:@"<%s: description raised %@>", object_getClassName(object), exception.name];
+    } @catch (id thrown) {
+        return [NSString stringWithFormat:@"<%s: description raised %s>", object_getClassName(object), object_getClassName(thrown)];
+    } @catch (...) {
+        return [NSString stringWithFormat:@"<%s: description raised a non-Objective-C exception>", object_getClassName(object)];
     }
     return [NSString stringWithFormat:@"<%s>", object_getClassName(object)];
 }
@@ -174,6 +193,51 @@ static NSString *FDSignatureProblem(NSMethodSignature *signature, NSString *sele
     return nil;
 }
 
+#if defined(__arm64__) || defined(__aarch64__)
+/// x0–x7. Arguments past them go on the stack at their natural size, where
+/// the callee reads exactly that size.
+static const NSUInteger FDIntegerArgumentRegisters = 8;
+#else
+/// Every stack slot is eight bytes, so widening never moves an argument.
+static const NSUInteger FDIntegerArgumentRegisters = NSUIntegerMax;
+#endif
+
+/// The caller has to sign-extend a char or short argument to 32 bits, but
+/// NSInvocation copies only its own one or two bytes into the register, so
+/// -1 would arrive as 255. Those arguments are sent as ints instead, which
+/// fills the same register and leaves every other argument where it was.
+/// Returns the signature to invoke with and adds the widened argument
+/// positions (counted from 0) to `widened`; the signature is unchanged when
+/// nothing needs widening, and nil when the widened one cannot be made.
+static NSMethodSignature *FDWidenedSignature(NSMethodSignature *signature, NSMutableIndexSet *widened) {
+    NSMutableString *types = [NSMutableString stringWithUTF8String:signature.methodReturnType];
+    NSUInteger integerPosition = 0;
+    for (NSUInteger index = 0; index < signature.numberOfArguments; index++) {
+        const char *type = [signature getArgumentTypeAtIndex:index];
+        const char *bare = FDUnqualified(type);
+        if (bare[0] == 'f' || bare[0] == 'd') {
+            [types appendFormat:@"%s", type];
+            continue;
+        }
+        if (index >= 2 && integerPosition < FDIntegerArgumentRegisters && (bare[0] == 'c' || bare[0] == 's')) {
+            [widened addIndex:index - 2];
+            [types appendString:@"i"];
+        } else {
+            [types appendFormat:@"%s", type];
+        }
+        integerPosition++;
+    }
+    if (widened.count == 0) return signature;
+    @try {
+        NSMethodSignature *result = [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+        if (result.numberOfArguments == signature.numberOfArguments) return result;
+    } @catch (id thrown) {
+    } @catch (...) {
+    }
+    [widened removeAllIndexes];
+    return nil;
+}
+
 /// The signature the object reports or, where it reports none, the one the
 /// runtime describes. Sent on the main thread.
 static NSMethodSignature *FDSignatureOnMain(id target, SEL selector) {
@@ -182,7 +246,8 @@ static NSMethodSignature *FDSignatureOnMain(id target, SEL selector) {
         @try {
             NSMethodSignature *signature = [target methodSignatureForSelector:selector];
             if (signature) return signature;
-        } @catch (NSException *exception) {
+        } @catch (id thrown) {
+        } @catch (...) {
         }
     }
     Method method = class_getInstanceMethod(cls, selector);
@@ -190,7 +255,9 @@ static NSMethodSignature *FDSignatureOnMain(id target, SEL selector) {
     if (!types) return nil;
     @try {
         return [NSMethodSignature signatureWithObjCTypes:types];
-    } @catch (NSException *exception) {
+    } @catch (id thrown) {
+        return nil;
+    } @catch (...) {
         return nil;
     }
 }
@@ -218,6 +285,12 @@ typedef union {
 
 // MARK: - Refusals
 
+// Some messages are refused by name before anything is sent, and the same
+// names are refused wherever they reach a method indirectly: as a selector
+// argument (performSelector:), as a key-value coding key, or inside a
+// predicate or expression format. These lists are a guard against the common
+// cases, not a sandbox.
+
 static NSSet<NSString *> *FDMemorySelectors(void) {
     static NSSet *selectors;
     static dispatch_once_t once;
@@ -230,34 +303,199 @@ static NSSet<NSString *> *FDMemorySelectors(void) {
     return selectors;
 }
 
-static NSSet<NSString *> *FDBlockingSelectors(void) {
-    static NSSet *selectors;
+/// Whether `part` starts with `word` as a whole word, after any leading
+/// underscores: `lockWhenCondition` and `lock` start with "lock", `locked`
+/// does not.
+static BOOL FDStartsWithWord(NSString *part, NSString *word) {
+    NSUInteger start = 0;
+    while (start < part.length && [part characterAtIndex:start] == '_') start++;
+    if (part.length - start < word.length) return NO;
+    if ([part compare:word options:0 range:NSMakeRange(start, word.length)] != NSOrderedSame) return NO;
+    if (part.length - start == word.length) return YES;
+    unichar next = [part characterAtIndex:start + word.length];
+    return next < 'a' || next > 'z';
+}
+
+/// Parts of a selector that take a format string and read their values as C
+/// variadic arguments, which an invocation cannot supply. Lowercased.
+static NSSet<NSString *> *FDFormatParts(void) {
+    static NSSet *parts;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        selectors = [NSSet setWithArray:@[ @"sleepForTimeInterval:", @"sleepUntilDate:" ]];
+        parts = [NSSet setWithArray:@[
+            @"stringwithformat", @"localizedstringwithformat", @"initwithformat", @"appendformat", @"stringbyappendingformat",
+            @"predicatewithformat", @"expressionwithformat", @"localizedattributedstringwithformat", @"initwithvalidatedformat",
+            @"stringwithvalidatedformat", @"localizedstringwithvalidatedformat", @"deferredlocalizedintentsstringwithformat",
+        ]];
     });
-    return selectors;
+    return parts;
+}
+
+/// The runtime does not record whether a method is variadic, so the variadic
+/// methods of Foundation and UIKit are known by name. Their `va_list` twins
+/// (`initWithFormat:arguments:`) are refused with them; the variants that
+/// take an array (`predicateWithFormat:argumentArray:`) are not.
+static BOOL FDIsVariadic(NSString *selector) {
+    NSString *lower = selector.lowercaseString;
+    if ([lower hasPrefix:@"raise:format:"]) return YES;
+    if ([lower hasPrefix:@"handlefailurein"] && [lower containsString:@"description:"]) return YES;
+    BOOL takesArray = [lower containsString:@"argumentarray:"];
+    NSArray<NSString *> *parts = [lower componentsSeparatedByString:@":"];
+    for (NSString *part in parts) {
+        if (!takesArray && [FDFormatParts() containsObject:part]) return YES;
+        if ([part hasSuffix:@"otherbuttontitles"]) return YES;
+        if ([part isEqualToString:@"encodevaluesofobjctypes"] || [part isEqualToString:@"decodevaluesofobjctypes"]) return YES;
+    }
+    NSString *last = parts.count > 1 ? parts[parts.count - 2] : parts.lastObject;
+    return [last hasSuffix:@"withobjects"] || [last hasSuffix:@"objectsandkeys"];
+}
+
+/// Every message is sent on the main thread and a time limit cannot interrupt
+/// a message in progress, so anything that waits there is refused: run loops,
+/// waits, locks, sleeps and synchronous URL loading.
+static BOOL FDBlocksApp(NSString *selector) {
+    NSArray<NSString *> *parts = [selector componentsSeparatedByString:@":"];
+    NSString *first = parts.firstObject;
+    if ([first isEqualToString:@"run"] || [first isEqualToString:@"runUntilDate"] || [first isEqualToString:@"runMode"] ||
+        [first isEqualToString:@"acceptInputForMode"] || FDStartsWithWord(first, @"runModal")) {
+        return YES;
+    }
+    for (NSString *part in parts) {
+        if (FDStartsWithWord(part, @"wait") || FDStartsWithWord(part, @"sleep") || FDStartsWithWord(part, @"lock")) return YES;
+        NSString *lower = part.lowercaseString;
+        if ([lower containsString:@"contentsofurl"] || [lower hasPrefix:@"sendsynchronousrequest"] || [lower hasPrefix:@"readdata"] ||
+            [lower hasPrefix:@"readtoendoffile"] || [lower isEqualToString:@"availabledata"]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static NSString *FDRefusal(NSString *selector) {
     if ([FDMemorySelectors() containsObject:selector]) {
         return [NSString stringWithFormat:@"%@ is not allowed: scripts cannot manage memory by hand", selector];
     }
-    if ([FDBlockingSelectors() containsObject:selector]) {
+    if (FDIsVariadic(selector)) {
+        return [NSString stringWithFormat:@"%@ is variadic, and variadic methods are not supported", selector];
+    }
+    if (FDBlocksApp(selector)) {
         return [NSString stringWithFormat:@"%@ is not allowed: it would block the app", selector];
     }
     return nil;
 }
 
-/// Key-value coding reaches methods by name, so a key passed to it is held to
-/// the same rule as a selector.
-static NSString *FDKeyRefusal(NSString *selector, id argument) {
-    BOOL keyed = [selector rangeOfString:@"ValueFor" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [selector hasPrefix:@"setValue:"];
-    if (!keyed || !FDIsKind(argument, NSString.class)) return nil;
-    for (NSString *part in [(NSString *)argument componentsSeparatedByString:@"."]) {
-        NSString *refusal = FDRefusal(part);
+/// Selector arguments that only ask about a method rather than send it.
+static NSSet<NSString *> *FDIntrospectionSelectors(void) {
+    static NSSet *selectors;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        selectors = [NSSet setWithArray:@[
+            @"respondsToSelector:", @"instancesRespondToSelector:", @"methodSignatureForSelector:",
+            @"instanceMethodSignatureForSelector:", @"methodForSelector:", @"instanceMethodForSelector:",
+        ]];
+    });
+    return selectors;
+}
+
+/// A selector handed to a method that sends it (performSelector: and the
+/// like). Methods whose result the caller owns are refused too: sent that
+/// way, their result is neither balanced nor, for alloc, safe to use.
+static NSString *FDSelectorArgumentRefusal(NSString *receiving, NSString *name) {
+    if ([FDIntrospectionSelectors() containsObject:receiving]) return nil;
+    NSString *refusal = FDRefusal(name);
+    if (refusal) return refusal;
+    if (FDReturnsOwned(name)) {
+        return [NSString stringWithFormat:@"%@ cannot be passed as a selector; call it directly so the object it returns is owned correctly", name];
+    }
+    return nil;
+}
+
+/// A name key-value coding may turn into a message: as written, without the
+/// `@` a collection forwards past, and with the `_` prefix it also tries.
+static NSString *FDNameRefusal(NSString *name) {
+    NSString *part = name;
+    while ([part hasPrefix:@"@"] || [part hasPrefix:@"$"]) part = [part substringFromIndex:1];
+    if (part.length == 0) return nil;
+    return FDRefusal(part) ?: FDRefusal([@"_" stringByAppendingString:part]);
+}
+
+static NSString *FDKeyPathRefusal(NSString *path) {
+    for (NSString *part in [path componentsSeparatedByString:@"."]) {
+        NSString *refusal = FDNameRefusal(part);
         if (refusal) return refusal;
+    }
+    return nil;
+}
+
+/// Whether argument `index` of a selector split at its colons names keys or
+/// key paths: valueForKey:, setValue:forKey(Path):, dictionaryWithValuesForKeys:,
+/// setValuesForKeysWithDictionary:, sort descriptor keys, observed key paths.
+static BOOL FDNamesKeys(NSArray<NSString *> *parts, NSUInteger index) {
+    if (index >= parts.count) return NO;
+    NSString *part = parts[index].lowercaseString;
+    if ([part hasSuffix:@"valueforkey"] || [part hasSuffix:@"valueforkeypath"] || [part hasSuffix:@"valuesforkeys"] ||
+        [part hasSuffix:@"keypath"] || [part hasSuffix:@"keypaths"] || [part hasSuffix:@"withkey"] ||
+        [part hasSuffix:@"forkeyswithdictionary"]) {
+        return YES;
+    }
+    return [part isEqualToString:@"forkey"] && [parts.firstObject.lowercaseString hasSuffix:@"value"];
+}
+
+/// Predicates and expressions evaluate key paths, and FUNCTION() sends any
+/// selector, so their format strings are held to the same names.
+static BOOL FDTakesFormats(NSArray<NSString *> *parts) {
+    NSString *first = parts.firstObject.lowercaseString;
+    return [first hasPrefix:@"predicatewith"] || [first hasPrefix:@"expressionfor"] || [first hasPrefix:@"expressionwith"];
+}
+
+static NSString *FDFormatRefusal(NSString *format) {
+    static NSCharacterSet *separators;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableCharacterSet *kept = [NSMutableCharacterSet alphanumericCharacterSet];
+        [kept addCharactersInString:@"_:@$"];
+        separators = [kept invertedSet];
+    });
+    for (NSString *token in [format componentsSeparatedByCharactersInSet:separators]) {
+        if (token.length == 0) continue;
+        if ([token caseInsensitiveCompare:@"FUNCTION"] == NSOrderedSame) {
+            return @"FUNCTION is not allowed: a predicate or expression cannot send messages by name";
+        }
+        NSString *refusal = FDNameRefusal(token);
+        if (refusal) return refusal;
+    }
+    return nil;
+}
+
+/// A key, a key path, or a collection of them (a dictionary's keys). Runs on
+/// the main thread, where the collections a script holds are touched.
+static NSString *FDKeysRefusalOnMain(id keys, BOOL nested) {
+    if (!keys) return nil;
+    if (FDIsKind(keys, NSString.class)) return FDKeyPathRefusal(keys);
+    if (nested) return nil;
+    id collection = FDIsKind(keys, NSDictionary.class) ? [(NSDictionary *)keys allKeys] : keys;
+    if (!(FDIsKind(collection, NSArray.class) || FDIsKind(collection, NSSet.class) || FDIsKind(collection, NSOrderedSet.class))) return nil;
+    NSUInteger seen = 0;
+    for (id key in collection) {
+        if (++seen > FDConversionCountLimit) return @"Too many keys to check";
+        NSString *refusal = FDKeysRefusalOnMain(key, YES);
+        if (refusal) return refusal;
+    }
+    return nil;
+}
+
+/// A format string, or the strings of an argument array that %K substitutes.
+static NSString *FDFormatsRefusalOnMain(id argument) {
+    if (!argument) return nil;
+    if (FDIsKind(argument, NSString.class)) return FDFormatRefusal(argument);
+    if (!FDIsKind(argument, NSArray.class)) return nil;
+    NSUInteger seen = 0;
+    for (id item in (NSArray *)argument) {
+        if (++seen > FDConversionCountLimit) return @"Too many arguments to check";
+        if (FDIsKind(item, NSString.class)) {
+            NSString *refusal = FDFormatRefusal(item);
+            if (refusal) return refusal;
+        }
     }
     return nil;
 }
@@ -269,11 +507,12 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
     __weak id<FDScriptBridgeHost> _host;
     JSValue *_wrap;
     JSValue *_describe;
+    JSValue *_objectPrototype;
     NSMutableArray *_objects;
 }
 
-+ (NSSet<NSString *> *)refusedSelectors {
-    return [FDMemorySelectors() setByAddingObjectsFromSet:FDBlockingSelectors()];
++ (NSString *)refusalForSelector:(NSString *)selector {
+    return FDRefusal(selector);
 }
 
 - (instancetype)initWithContext:(JSContext *)context host:(id<FDScriptBridgeHost>)host {
@@ -290,18 +529,35 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
     JSContext *context = _context;
     __weak FDScriptBridge *weakSelf = self;
     JSValue *natives = [JSValue valueWithNewObjectInContext:context];
+    // Each call drains its own pool, so a long loop of calls does not pile up
+    // the values it made until the script ends.
     natives[@"findClass"] = ^JSValue *(NSString *name) {
-        return [weakSelf findClassNamed:name];
+        JSValue *result;
+        @autoreleasepool {
+            result = [weakSelf findClassNamed:name];
+        }
+        return result;
     };
     natives[@"send"] = ^JSValue *(JSValue *handle, NSString *selector, JSValue *arguments) {
-        return [weakSelf send:selector to:handle arguments:arguments];
+        JSValue *result;
+        @autoreleasepool {
+            result = [weakSelf send:selector to:handle arguments:arguments];
+        }
+        return result;
     };
     natives[@"inspect"] = ^JSValue *(JSValue *handle, int aspect) {
-        return [weakSelf inspect:handle aspect:aspect];
+        JSValue *result;
+        @autoreleasepool {
+            result = [weakSelf inspect:handle aspect:aspect];
+        }
+        return result;
     };
     natives[@"emit"] = ^(NSString *line) {
-        [weakSelf emit:line];
+        @autoreleasepool {
+            [weakSelf emit:line];
+        }
     };
+    _objectPrototype = context[@"Object"][@"prototype"];
     JSValue *setup = [context evaluateScript:FDPreludeSource() withSourceURL:[NSURL URLWithString:@"prelude.js"]];
     JSValue *exports = context.exception ? nil : [setup callWithArguments:@[ context.globalObject, natives ]];
     if (context.exception || !exports.isObject) {
@@ -323,15 +579,12 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
 - (void)invalidate {
     _wrap = nil;
     _describe = nil;
+    _objectPrototype = nil;
     _context = nil;
-    NSArray *objects = [_objects copy];
-    [_objects removeAllObjects];
     // The last reference to a view must go on the main thread.
-    if (objects.count) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            (void)objects.count;
-        });
-    }
+    id objects = _objects;
+    _objects = [NSMutableArray array];
+    if ([objects count]) FDReleaseOnMain(&objects);
 }
 
 // MARK: Helpers
@@ -372,8 +625,20 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
 }
 
 /// A value from the script as Objective-C receives it. Wrapped objects are
-/// unwrapped and arrays and plain objects become collections.
+/// unwrapped, and arrays and plain objects become collections. Every value
+/// counts against the budget, holes and scalars included, and a collection's
+/// size is checked before it is walked: the walk is native code, which the
+/// time limit cannot interrupt.
 - (id)objectFromValue:(JSValue *)value depth:(NSUInteger)depth count:(NSUInteger *)count problem:(NSString **)problem {
+    *count += 1;
+    if (*count > FDConversionCountLimit) {
+        *problem = @"is too large or too deeply nested to convert";
+        return nil;
+    }
+    if ([self stopped]) {
+        *problem = @"was not converted because the script was stopped";
+        return nil;
+    }
     if (value.isUndefined || value.isNull) return nil;
     if (value.isBoolean) return @([value toBool]);
     if (value.isNumber) return FDNumber([value toDouble]);
@@ -382,8 +647,7 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
         *problem = @"cannot be converted to an Objective-C object";
         return nil;
     }
-    *count += 1;
-    if (depth >= FDConversionDepthLimit || *count > FDConversionCountLimit) {
+    if (depth >= FDConversionDepthLimit) {
         *problem = @"is too large or too deeply nested to convert";
         return nil;
     }
@@ -404,19 +668,41 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
         *problem = @"is a function, which cannot be passed to Objective-C";
         return nil;
     }
+    NSUInteger room = FDConversionCountLimit - *count;
     if (value.isArray) {
-        uint32_t length = [value[@"length"] toUInt32];
-        NSMutableArray *array = [NSMutableArray array];
-        for (uint32_t index = 0; index < length; index++) {
+        double length = [value[@"length"] toDouble];
+        if (!(length >= 0) || length > (double)room) {
+            *problem = @"is too large or too deeply nested to convert";
+            return nil;
+        }
+        NSUInteger total = (NSUInteger)length;
+        NSMutableArray *array = [NSMutableArray arrayWithCapacity:total];
+        for (NSUInteger index = 0; index < total; index++) {
             id element = [self objectFromValue:[value valueAtIndex:index] depth:depth + 1 count:count problem:problem];
             if (*problem) return nil;
             [array addObject:element ?: NSNull.null];
         }
         return array;
     }
-    NSMutableDictionary *dictionary = [NSMutableDictionary dictionary];
+    // Only object literals and objects without a prototype: anything else
+    // (typed arrays, String objects, maps, class instances) is not a
+    // dictionary, and some have more properties than their source shows.
+    JSValueRef prototype = JSObjectGetPrototype(context, object);
+    BOOL plain = (JSValueIsNull(context, prototype) ||
+                  (_objectPrototype && JSValueIsStrictEqual(context, prototype, _objectPrototype.JSValueRef))) &&
+                 JSValueGetTypedArrayType(context, value.JSValueRef, NULL) == kJSTypedArrayTypeNone;
+    if (!plain) {
+        *problem = @"is not an array or a plain object, so it cannot be converted";
+        return nil;
+    }
     JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(context, object);
     size_t total = JSPropertyNameArrayGetCount(names);
+    if (total > room) {
+        JSPropertyNameArrayRelease(names);
+        *problem = @"is too large or too deeply nested to convert";
+        return nil;
+    }
+    NSMutableDictionary *dictionary = [NSMutableDictionary dictionaryWithCapacity:total];
     for (size_t index = 0; index < total && !*problem; index++) {
         NSString *key = CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, JSPropertyNameArrayGetNameAtIndex(names, index)));
         id element = [self objectFromValue:value[key] depth:depth + 1 count:count problem:problem];
@@ -453,11 +739,6 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
             [self fail:problem(issue)];
             return NO;
         }
-        NSString *refusal = FDKeyRefusal(selector, object);
-        if (refusal) {
-            [self fail:refusal];
-            return NO;
-        }
         if (object) [holds addObject:object];
         slot->asPointer = (__bridge void *)object;
         return YES;
@@ -479,7 +760,7 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
             [self fail:problem(@"must be a selector name or null")];
             return NO;
         }
-        NSString *refusal = FDRefusal(name);
+        NSString *refusal = FDSelectorArgumentRefusal(selector, name);
         if (refusal) {
             [self fail:refusal];
             return NO;
@@ -511,21 +792,58 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
         [self fail:problem(@"must be a number or a boolean")];
         return NO;
     }
-    double number = [value toDouble];
+    double number = value.isBoolean ? ([value toBool] ? 1 : 0) : [value toDouble];
     switch (type[0]) {
-    case 'B': slot->asBool = [value toBool]; break;
+    case 'B': slot->asBool = [value toBool]; return YES;
+    case 'd': slot->asDouble = number; return YES;
+    case 'f':
+        if (isfinite(number) && fabs(number) > FLT_MAX) {
+            [self fail:problem(@"is too large for a float")];
+            return NO;
+        }
+        slot->asFloat = (float)number;
+        return YES;
+    default: break;
+    }
+    // Converting a double outside an integer type's range is undefined, so
+    // the value is checked first. The top of a 64-bit range has no double;
+    // its nearest one (2^63 or 2^64, which is what NSNotFound or
+    // NSUIntegerMax reads as in JavaScript) stands for it.
+    double low = 0, high = 0;
+    switch (type[0]) {
+    case 'c': low = CHAR_MIN; high = CHAR_MAX; break;
+    case 'C': high = UCHAR_MAX; break;
+    case 's': low = SHRT_MIN; high = SHRT_MAX; break;
+    case 'S': high = USHRT_MAX; break;
+    case 'i': low = INT_MIN; high = INT_MAX; break;
+    case 'I': high = UINT_MAX; break;
+    case 'l':
+    case 'q': low = -0x1p63; high = 0x1p63; break;
+    default: high = 0x1p64; break;
+    }
+    if (!(number == floor(number) && number >= low && number <= high)) {
+        NSString *range;
+        switch (type[0]) {
+        case 'l':
+        case 'q': range = [NSString stringWithFormat:@"%lld to %lld", LLONG_MIN, LLONG_MAX]; break;
+        case 'L':
+        case 'Q': range = [NSString stringWithFormat:@"0 to %llu", ULLONG_MAX]; break;
+        default: range = [NSString stringWithFormat:@"%.0f to %.0f", low, high]; break;
+        }
+        [self fail:problem([@"must be a whole number from " stringByAppendingString:range])];
+        return NO;
+    }
+    switch (type[0]) {
     case 'c': slot->asChar = (char)number; break;
     case 'C': slot->asUnsignedChar = (unsigned char)number; break;
     case 's': slot->asShort = (short)number; break;
     case 'S': slot->asUnsignedShort = (unsigned short)number; break;
     case 'i': slot->asInt = (int)number; break;
     case 'I': slot->asUnsignedInt = (unsigned int)number; break;
-    case 'l': slot->asLong = (long)number; break;
-    case 'L': slot->asUnsignedLong = (unsigned long)number; break;
-    case 'q': slot->asLongLong = (long long)number; break;
-    case 'Q': slot->asUnsignedLongLong = (unsigned long long)number; break;
-    case 'f': slot->asFloat = (float)number; break;
-    default: slot->asDouble = number; break;
+    case 'l': slot->asLong = number >= 0x1p63 ? LONG_MAX : (long)number; break;
+    case 'q': slot->asLongLong = number >= 0x1p63 ? LLONG_MAX : (long long)number; break;
+    case 'L': slot->asUnsignedLong = number >= 0x1p64 ? ULONG_MAX : (unsigned long)number; break;
+    default: slot->asUnsignedLongLong = number >= 0x1p64 ? ULLONG_MAX : (unsigned long long)number; break;
     }
     return YES;
 }
@@ -544,6 +862,9 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
 }
 
 - (JSValue *)inspect:(JSValue *)handle aspect:(int)aspect {
+    // Reading $value or a description waits on the main thread, which the
+    // time limit does not count, so a loop of them is stopped here.
+    if ([self stopped]) return [self fail:@"The script was stopped"];
     id object = [self objectForHandle:handle];
     if (!object) return [self fail:@"Not an object this script received"];
     switch (aspect) {
@@ -555,7 +876,9 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
             NSUInteger budget = FDConversionCountLimit;
             @try {
                 plain = FDPlainOnMain(object, 0, &budget);
-            } @catch (NSException *exception) {
+            } @catch (id thrown) {
+                plain = nil;
+            } @catch (...) {
                 plain = nil;
             }
         });
@@ -602,14 +925,34 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
         return [self fail:message];
     }
 
-    NSMutableArray *holds = [NSMutableArray array];
-    NSMutableData *storage = [NSMutableData dataWithLength:MAX(expected, 1) * sizeof(FDSlot)];
+    // Both stay alive until the main thread is done with the invocation:
+    // the slots live in `storage` and the arguments are owned by `holds`.
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableArray *holds = [NSMutableArray array];
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *storage = [NSMutableData dataWithLength:MAX(expected, 1) * sizeof(FDSlot)];
     FDSlot *slots = storage.mutableBytes;
     for (NSUInteger index = 0; index < expected; index++) {
         const char *type = [signature getArgumentTypeAtIndex:index + 2];
         if (![self fill:&slots[index] type:type value:[arguments valueAtIndex:index] position:index + 1 selector:selectorName holds:holds]) {
             return [self undefined];
         }
+    }
+    // A char or short argument is sent as an int; see FDWidenedSignature.
+    NSMutableIndexSet *widened = [NSMutableIndexSet indexSet];
+    NSMethodSignature *invoked = FDWidenedSignature(signature, widened);
+    if (!invoked) return [self fail:[NSString stringWithFormat:@"The arguments of %@ could not be prepared", selectorName]];
+    for (NSUInteger index = widened.firstIndex; index != NSNotFound; index = [widened indexGreaterThanIndex:index]) {
+        BOOL isChar = FDUnqualified([signature getArgumentTypeAtIndex:index + 2])[0] == 'c';
+        int wide = isChar ? (int)(signed char)slots[index].asChar : (int)slots[index].asShort;
+        slots[index].asInt = wide;
+    }
+    // Keys and formats are checked on the main thread, where any collection
+    // the script holds is touched.
+    NSArray<NSString *> *parts = [selectorName componentsSeparatedByString:@":"];
+    BOOL takesFormats = FDTakesFormats(parts);
+    NSMutableIndexSet *keyArguments = [NSMutableIndexSet indexSet];
+    for (NSUInteger index = 0; index < expected; index++) {
+        if (FDUnqualified([signature getArgumentTypeAtIndex:index + 2])[0] != '@') continue;
+        if (FDNamesKeys(parts, index) || takesFormats) [keyArguments addIndex:index];
     }
 
     const char *resultType = FDUnqualified(signature.methodReturnType);
@@ -624,7 +967,26 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
     __block FDSlot result = {0};
     FDOnMain(^{
         @autoreleasepool {
-            NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+            if (keyArguments.count) {
+                __block NSString *keyRefusal = nil;
+                @try {
+                    [keyArguments enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
+                        id argument = (__bridge id)slots[index].asPointer;
+                        keyRefusal = (FDNamesKeys(parts, index) ? FDKeysRefusalOnMain(argument, NO) : nil)
+                                         ?: (takesFormats ? FDFormatsRefusalOnMain(argument) : nil);
+                        *stop = keyRefusal != nil;
+                    }];
+                } @catch (id thrown) {
+                    keyRefusal = [NSString stringWithFormat:@"The keys passed to %@ could not be checked", selectorName];
+                } @catch (...) {
+                    keyRefusal = [NSString stringWithFormat:@"The keys passed to %@ could not be checked", selectorName];
+                }
+                if (keyRefusal) {
+                    raised = keyRefusal;
+                    return;
+                }
+            }
+            NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:invoked];
             invocation.target = target;
             invocation.selector = selector;
             for (NSUInteger index = 0; index < expected; index++) {
@@ -633,46 +995,59 @@ static NSString *FDKeyRefusal(NSString *selector, id argument) {
             if (consumesReceiver) (void)CFBridgingRetain(target);
             @try {
                 [invocation invoke];
+                switch (resultType[0]) {
+                case '@':
+                case '#': {
+                    void *raw = NULL;
+                    [invocation getReturnValue:&raw];
+                    resultObject = owned && resultType[0] == '@' ? CFBridgingRelease(raw) : (__bridge id)raw;
+                    // Copy strings here: a mutable one may change once the main thread moves on.
+                    if (!placeholder && resultObject && FDIsKind(resultObject, NSString.class)) resultObject = [resultObject copy];
+                    break;
+                }
+                case '*': {
+                    const char *raw = NULL;
+                    [invocation getReturnValue:&raw];
+                    if (raw) resultText = [NSString stringWithUTF8String:raw] ?: @"";
+                    break;
+                }
+                case ':': {
+                    SEL raw = NULL;
+                    [invocation getReturnValue:&raw];
+                    if (raw) resultText = NSStringFromSelector(raw);
+                    break;
+                }
+                case 'v': break;
+                default:
+                    if (signature.methodReturnLength <= sizeof(result)) [invocation getReturnValue:&result];
+                    break;
+                }
             } @catch (NSException *exception) {
                 raised = [NSString stringWithFormat:@"%@ raised %@: %@", selectorName, exception.name, exception.reason ?: @""];
-                return;
-            }
-            switch (resultType[0]) {
-            case '@':
-            case '#': {
-                void *raw = NULL;
-                [invocation getReturnValue:&raw];
-                resultObject = owned && resultType[0] == '@' ? CFBridgingRelease(raw) : (__bridge id)raw;
-                // Copy strings here: a mutable one may change once the main thread moves on.
-                if (!placeholder && resultObject && FDIsKind(resultObject, NSString.class)) resultObject = [resultObject copy];
-                break;
-            }
-            case '*': {
-                const char *raw = NULL;
-                [invocation getReturnValue:&raw];
-                if (raw) resultText = [NSString stringWithUTF8String:raw] ?: @"";
-                break;
-            }
-            case ':': {
-                SEL raw = NULL;
-                [invocation getReturnValue:&raw];
-                if (raw) resultText = NSStringFromSelector(raw);
-                break;
-            }
-            case 'v': break;
-            default:
-                if (signature.methodReturnLength <= sizeof(result)) [invocation getReturnValue:&result];
-                break;
+            } @catch (id thrown) {
+                raised = [NSString stringWithFormat:@"%@ raised an instance of %s", selectorName, object_getClassName(thrown)];
+            } @catch (...) {
+                raised = [NSString stringWithFormat:@"%@ raised a non-Objective-C exception", selectorName];
             }
         }
     });
-    if (raised) return [self fail:raised];
+    if (raised) {
+        FDReleaseOnMain(&resultObject);
+        return [self fail:raised];
+    }
 
     JSContext *context = _context;
     switch (resultType[0]) {
     case 'v': return [self undefined];
-    case '@': return [self valueForObject:resultObject keepWrapped:placeholder];
-    case '#': return resultObject ? [self wrap:resultObject] : [JSValue valueWithNullInContext:context];
+    case '@':
+    case '#': {
+        JSValue *value = resultType[0] == '#' && resultObject ? [self wrap:resultObject]
+                                                              : [self valueForObject:resultObject keepWrapped:placeholder];
+        // When the result was not kept (a value, or too many objects held),
+        // this was its last reference.
+        FDReleaseOnMain(&resultObject);
+        return value;
+    }
     case '*':
     case ':': return resultText ? [JSValue valueWithObject:resultText inContext:context] : [JSValue valueWithNullInContext:context];
     case 'B': return [JSValue valueWithBool:result.asBool inContext:context];

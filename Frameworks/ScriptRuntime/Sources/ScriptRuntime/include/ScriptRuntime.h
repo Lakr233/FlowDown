@@ -27,6 +27,10 @@ NS_SWIFT_NAME(ScriptOutcome)
 /// NO only when a timeout or cancellation had to be reported while the script
 /// could not be interrupted.
 @property (nonatomic, readonly) BOOL halted;
+- (instancetype)initWithStatus:(FDScriptStatus)status
+                          text:(NSString *)text
+                       console:(NSString *)console
+                        halted:(BOOL)halted NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 @end
@@ -45,8 +49,9 @@ NS_SWIFT_NAME(ScriptRunner)
 /// thread keeps running until the process exits.
 @property (class, nonatomic, readonly) BOOL canInterrupt;
 
-/// Selectors a script may not send, such as the memory-management ones.
-@property (class, nonatomic, readonly, copy) NSSet<NSString *> *refusedSelectors;
+/// Why a script may not send `selector`, or nil when it may: memory
+/// management, variadic methods, and calls that would block the main thread.
++ (nullable NSString *)refusalForSelector:(NSString *)selector NS_SWIFT_NAME(refusal(forSelector:));
 
 /// `timeout` is in seconds and counts from `start`.
 - (instancetype)initWithSource:(NSString *)source timeout:(NSTimeInterval)timeout NS_DESIGNATED_INITIALIZER;

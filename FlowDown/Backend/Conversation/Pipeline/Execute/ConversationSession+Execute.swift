@@ -350,6 +350,7 @@ extension ConversationSession {
                     source: (tool as? MCPTool).flatMap { MCPService.shared.server(with: $0.toolInfo.serverID)?.displayName },
                     reason: call.reason, summary: tool.approvalSummary(for: call.arguments),
                     arguments: call.arguments.json, argumentOrder: call.argumentOrder,
+                    code: tool.approvalCode(for: call.arguments),
                 )
                 let decision = await toolApprovalGate.request(approval)
                 try checkCancellation()
