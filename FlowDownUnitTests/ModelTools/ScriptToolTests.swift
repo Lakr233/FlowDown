@@ -455,16 +455,16 @@ private enum ScriptToolText {
         ("en", "Advanced Features"), ("de", "Erweiterte Funktionen"), ("es", "Funciones avanzadas"), ("fr", "Fonctionnalités avancées"),
         ("ja", "高度な機能"), ("ko", "고급 기능"), ("zh-Hans", "复杂功能"), ("zh-Hant", "複雜功能"),
     ]
-    static let englishExplain = "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time."
+    static let englishExplain = "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way."
     /// "Script" in each language; none of them may reach the user.
     static let scriptWords = ["script", "脚本", "腳本", "skript", "スクリプト", "스크립트", "guion", "guión"]
 
-    /// Every string the user can meet: the Settings row and Tools menu, the Authorization footer, the approval card,
+    /// Every string the user can meet: the Settings row and Tools menu, the Require Confirmation row and the Authorization footer, the approval card,
     /// the trace's labels, and the errors a run can end with in the chat, including those the conversation functions throw.
     static var userVisible: [String.LocalizationValue] {
         [
-            MTFlowDownScriptTool.controlObject.title, MTFlowDownScriptTool.controlObject.explain,
-            "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Advanced Features always asks.",
+            MTFlowDownScriptTool.controlObject.title, MTFlowDownScriptTool.controlObject.explain, ModelToolAuthorization.configurableObject.explain,
+            "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks.",
             "Time limit: \(10) seconds", "View Details", "Model’s Reason", "Details", "Timeout (Seconds)", "Result", "Allow", "Don’t Allow",
             "Nothing to run was provided.", "timeout must be an integer.",
             "Did not finish within \(10) seconds and was stopped.", "Did not finish within \(10) seconds and could not be stopped. It may still be running.",
@@ -529,7 +529,7 @@ struct ScriptToolTests {
         defer { ModelToolAuthorization.requiresConfirmation = savedConfirmation }
         for requiresConfirmation in [true, false] {
             ModelToolAuthorization.requiresConfirmation = requiresConfirmation
-            #expect(ModelToolAuthorization.needsApproval(tool))
+            #expect(ModelToolAuthorization.needsApproval(tool) == requiresConfirmation)
         }
 
         let script = "var screen = ObjC.use('UIScreen').mainScreen();\nscreen.brightness()"
@@ -738,6 +738,8 @@ struct ScriptToolTests {
             let explain = String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: bundle)
             #expect(String(localized: MTFlowDownScriptTool.controlObject.title, bundle: bundle) == name, "\(language)")
             #expect(explain.contains(language.hasPrefix("zh") ? "浮望" : "FlowDown") && (language == "en" || explain != ScriptToolText.englishExplain), "\(language)")
+            // Require Confirmation names Advanced Features in every language.
+            #expect(String(localized: ModelToolAuthorization.configurableObject.explain, bundle: bundle).contains(name), "\(language)")
             for value in ScriptToolText.userVisible {
                 let text = String(localized: value, bundle: bundle)
                 #expect(!ScriptToolText.mentionsScript(text), "\(language): \(text)")
@@ -746,7 +748,10 @@ struct ScriptToolTests {
         let english = try ScriptToolText.bundle("en")
         let chinese = try ScriptToolText.bundle("zh-Hans")
         #expect(String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: english) == ScriptToolText.englishExplain)
-        #expect(String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: chinese) == "允许大语言模型以浮望的身份和权限，按约定的方式读写应用内的数据。每次使用前都会先问你。")
+        #expect(String(localized: MTFlowDownScriptTool.controlObject.explain, bundle: chinese) == "允许大语言模型以浮望的身份和权限，按约定的方式读写应用内的数据。")
+        #expect(String(localized: ModelToolAuthorization.configurableObject.explain, bundle: english) == "Asks before tools use your calendar, reminders, or location, before tools from MCP servers run, and before Advanced Features runs.")
+        #expect(String(localized: ModelToolAuthorization.configurableObject.explain, bundle: chinese) == "在工具使用你的日历、提醒事项或位置前，运行 MCP 服务器的工具前，以及使用复杂功能前先向你确认。")
+        #expect(String(localized: "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks.", bundle: chinese) == "关闭后，工具会直接运行，包括会更改日历或提醒事项的工具。网页读取从不需要确认。")
         #expect(String(localized: "Nothing to run was provided.", bundle: chinese) == "没有提供要运行的内容。")
         #expect(String(localized: "Did not finish within \(5) seconds and was stopped.", bundle: chinese) == "未在 5 秒内完成，已停止运行。")
         #expect(String(localized: "View Details", bundle: chinese) == "查看详情" && String(localized: "Details", bundle: chinese) == "详情")

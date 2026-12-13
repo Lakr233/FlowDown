@@ -87,11 +87,11 @@ enum ModelToolAuthorization {
 
     static let configurableObject = ConfigurableObject(
         icon: "hand.raised", title: "Require Confirmation",
-        explain: "Asks before tools use your calendar, reminders, or location, and before tools from MCP servers run.",
+        explain: "Asks before tools use your calendar, reminders, or location, before tools from MCP servers run, and before Advanced Features runs.",
         key: requiresConfirmationKey, defaultValue: true, annotation: .toggle,
     )
 
-    static func needsApproval(_ tool: any ModelTool) -> Bool { tool.access == .code || (requiresConfirmation && tool.access != .general) }
+    static func needsApproval(_ tool: any ModelTool) -> Bool { requiresConfirmation && tool.access != .general }
 
     static func migrateLegacySetting(_ defaults: UserDefaults = .standard) {
         guard defaults.object(forKey: legacySkipConfirmationKey) != nil else { return }

@@ -53481,54 +53481,54 @@
         }
       }
     },
-    "Asks before tools use your calendar, reminders, or location, and before tools from MCP servers run." : {
+    "Asks before tools use your calendar, reminders, or location, before tools from MCP servers run, and before Advanced Features runs." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Asks before tools use your calendar, reminders, or location, and before tools from MCP servers run."
+            "value" : "Asks before tools use your calendar, reminders, or location, before tools from MCP servers run, and before Advanced Features runs."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fragt nach, bevor Tools deinen Kalender, deine Erinnerungen oder deinen Standort verwenden und bevor Tools von MCP-Servern ausgeführt werden."
+            "value" : "Fragt nach, bevor Tools deinen Kalender, deine Erinnerungen oder deinen Standort verwenden, bevor Tools von MCP-Servern ausgeführt werden und bevor „Erweiterte Funktionen“ ausgeführt wird."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pregunta antes de que las herramientas usen tu calendario, tus recordatorios o tu ubicación, y antes de ejecutar herramientas de servidores MCP."
+            "value" : "Pregunta antes de que las herramientas usen tu calendario, tus recordatorios o tu ubicación, antes de ejecutar herramientas de servidores MCP y antes de usar «Funciones avanzadas»."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Demande votre accord avant que des outils utilisent votre calendrier, vos rappels ou votre position, et avant d’exécuter des outils de serveurs MCP."
+            "value" : "Demande votre accord avant que des outils utilisent votre calendrier, vos rappels ou votre position, avant d’exécuter des outils de serveurs MCP et avant d’utiliser « Fonctionnalités avancées »."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ツールがカレンダー、リマインダー、位置情報を使う前と、MCP サーバーのツールを実行する前に確認します。"
+            "value" : "ツールがカレンダー、リマインダー、位置情報を使う前、MCP サーバーのツールを実行する前、「高度な機能」を使う前に確認します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "도구가 캘린더, 미리 알림 또는 위치를 사용하기 전과 MCP 서버의 도구를 실행하기 전에 확인합니다."
+            "value" : "도구가 캘린더, 미리 알림 또는 위치를 사용하기 전, MCP 서버의 도구를 실행하기 전, 그리고 ‘고급 기능’을 사용하기 전에 확인합니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在工具使用你的日历、提醒事项或位置前，以及运行 MCP 服务器的工具前先向你确认。"
+            "value" : "在工具使用你的日历、提醒事项或位置前，运行 MCP 服务器的工具前，以及使用复杂功能前先向你确认。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在工具使用你的行事曆、提醒事項或位置前，以及執行 MCP 伺服器的工具前先向你確認。"
+            "value" : "在工具使用你的行事曆、提醒事項或位置前，執行 MCP 伺服器的工具前，以及使用複雜功能前先向你確認。"
           }
         }
       }
@@ -68018,106 +68018,106 @@
         }
       }
     },
-    "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time." : {
+    "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time."
+            "value" : "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Erlaubt dem Sprachmodell, App-Daten als FlowDown und mit den Berechtigungen von FlowDown auf festgelegte Weise zu lesen und zu schreiben. Du wirst jedes Mal gefragt."
+            "value" : "Erlaubt dem Sprachmodell, App-Daten als FlowDown und mit den Berechtigungen von FlowDown auf festgelegte Weise zu lesen und zu schreiben."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Permite que el modelo de lenguaje lea y escriba datos de la app como FlowDown, con los permisos de FlowDown y de una forma definida. Se te preguntará cada vez."
+            "value" : "Permite que el modelo de lenguaje lea y escriba datos de la app como FlowDown, con los permisos de FlowDown y de una forma definida."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Autorise le modèle de langage à lire et à écrire les données de l’app en tant que FlowDown, avec les autorisations de FlowDown et de manière définie. Votre accord vous sera demandé à chaque fois."
+            "value" : "Autorise le modèle de langage à lire et à écrire les données de l’app en tant que FlowDown, avec les autorisations de FlowDown et de manière définie."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "言語モデルが FlowDown として、FlowDown の権限で、決められた方法でアプリ内のデータを読み書きできるようにします。毎回確認します。"
+            "value" : "言語モデルが FlowDown として、FlowDown の権限で、決められた方法でアプリ内のデータを読み書きできるようにします。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "언어 모델이 FlowDown으로서 FlowDown의 권한을 가지고 정해진 방식으로 앱 데이터를 읽고 쓰도록 허용합니다. 매번 확인합니다."
+            "value" : "언어 모델이 FlowDown으로서 FlowDown의 권한을 가지고 정해진 방식으로 앱 데이터를 읽고 쓰도록 허용합니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允许大语言模型以浮望的身份和权限，按约定的方式读写应用内的数据。每次使用前都会先问你。"
+            "value" : "允许大语言模型以浮望的身份和权限，按约定的方式读写应用内的数据。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "允許大型語言模型以浮望的身分和權限，按約定的方式讀寫 App 內的資料。每次使用前都會先問你。"
+            "value" : "允許大型語言模型以浮望的身分和權限，按約定的方式讀寫 App 內的資料。"
           }
         }
       }
     },
-    "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Advanced Features always asks." : {
+    "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Advanced Features always asks."
+            "value" : "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wenn diese Option deaktiviert ist, werden Tools ohne Nachfrage ausgeführt, auch solche, die deinen Kalender oder deine Erinnerungen ändern. Das Lesen von Webseiten fragt nie nach. „Erweiterte Funktionen“ fragt immer nach."
+            "value" : "Wenn diese Option deaktiviert ist, werden Tools ohne Nachfrage ausgeführt, auch solche, die deinen Kalender oder deine Erinnerungen ändern. Das Lesen von Webseiten fragt nie nach."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Si se desactiva, las herramientas se ejecutan sin preguntar, incluidas las que modifican tu calendario o tus recordatorios. La lectura de páginas web nunca pide confirmación. «Funciones avanzadas» siempre la pide."
+            "value" : "Si se desactiva, las herramientas se ejecutan sin preguntar, incluidas las que modifican tu calendario o tus recordatorios. La lectura de páginas web nunca pide confirmación."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Si cette option est désactivée, les outils s’exécutent sans confirmation, y compris ceux qui modifient votre calendrier ou vos rappels. La lecture de pages web ne demande jamais de confirmation. « Fonctionnalités avancées » en demande toujours une."
+            "value" : "Si cette option est désactivée, les outils s’exécutent sans confirmation, y compris ceux qui modifient votre calendrier ou vos rappels. La lecture de pages web ne demande jamais de confirmation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "オフにすると、カレンダーやリマインダーを変更するツールも確認なしで実行されます。ウェブページの読み取りは確認しません。「高度な機能」は毎回確認します。"
+            "value" : "オフにすると、カレンダーやリマインダーを変更するツールも確認なしで実行されます。ウェブページの読み取りは確認しません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "끄면 캘린더나 미리 알림을 변경하는 도구도 묻지 않고 실행됩니다. 웹 페이지 읽기는 확인하지 않습니다. ‘고급 기능’은 항상 확인합니다."
+            "value" : "끄면 캘린더나 미리 알림을 변경하는 도구도 묻지 않고 실행됩니다. 웹 페이지 읽기는 확인하지 않습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭后，工具会直接运行，包括会更改日历或提醒事项的工具。网页读取从不需要确认。复杂功能每次都需要确认。"
+            "value" : "关闭后，工具会直接运行，包括会更改日历或提醒事项的工具。网页读取从不需要确认。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "關閉後，工具會直接執行，包括會更改行事曆或提醒事項的工具。讀取網頁從不需要確認。複雜功能每次都需要確認。"
+            "value" : "關閉後，工具會直接執行，包括會更改行事曆或提醒事項的工具。讀取網頁從不需要確認。"
           }
         }
       }

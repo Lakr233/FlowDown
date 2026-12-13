@@ -4,7 +4,7 @@ import Foundation
 import Storage
 import UIKit
 
-/// `.code` runs code the model wrote inside the app, so it asks every time.
+/// `.code` runs code the model wrote inside the app; like `.privateData` and `.external`, it asks first under Require Confirmation.
 enum ModelToolAccess: Sendable, Equatable { case general, privateData, external, code }
 enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
 

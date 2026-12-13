@@ -10,7 +10,7 @@ typealias ScriptHostBlock = @convention(block) @Sendable (ScriptHostCall) -> Any
 
 /// `flowdown_script`, shown to the user as Advanced Features: runs a short JavaScript snippet that reads
 /// the user's conversations through `FlowDown` and talks to the app through Objective-C.
-/// Every run asks the user first, whatever the Require Confirmation setting says.
+/// Each run asks the user first while Require Confirmation is on, like the other tools that are not `.general`.
 /// Nothing the user sees calls it a script; the model-facing description still does.
 final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     static let defaultTimeout = 10
@@ -25,7 +25,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     var toolName: String { "flowdown_script" }
     var toolDescription: String {
         """
-        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may deny it, so do what you need in one run.
+        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
         Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
 
         Conversations: FlowDown functions return plain objects and arrays right away, so one script can chain them; bad arguments throw. Deleted conversations never appear.
@@ -57,7 +57,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     static var controlObject: ConfigurableObject {
         toggleObject(
             "curlybraces", "Advanced Features",
-            "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time.",
+            "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way.",
             "wiki.qaq.ModelTools.FlowDownScriptTool.enabled", defaultValue: false,
         )
     }
