@@ -31,11 +31,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #if targetEnvironment(macCatalyst)
             confirmClosureWhileConversationsRun(in: windowScene)
         #endif
-        for urlContext in connectionOptions.urlContexts { handleIncomingURL(urlContext.url) }
+        for urlContext in connectionOptions.urlContexts { handleIncomingURL(urlContext.url, sourceApplication: urlContext.options.sourceApplication) }
     }
 
     func scene(_: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
-        if !RecoveryMode.isActivated { for urlContext in contexts { handleIncomingURL(urlContext.url) } }
+        if !RecoveryMode.isActivated { for urlContext in contexts { handleIncomingURL(urlContext.url, sourceApplication: urlContext.options.sourceApplication) } }
     }
 
     func sceneWillEnterForeground(_: UIScene) {
@@ -86,8 +86,8 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 #endif
 
 private extension SceneDelegate {
-    func handleIncomingURL(_ url: URL) {
-        if url.scheme == "flowdown" { return handleFlowDownURL(url) }
+    func handleIncomingURL(_ url: URL, sourceApplication: String?) {
+        if url.scheme == "flowdown" { return handleFlowDownURL(url, sourceApplication: sourceApplication) }
         guard url.scheme == "file" else { return }
         switch url.pathExtension {
         case "fdmodel", "plist": importModel(from: url)
@@ -145,15 +145,22 @@ private extension SceneDelegate {
         }
     }
 
-    func handleFlowDownURL(_ url: URL) {
+    func handleFlowDownURL(_ url: URL, sourceApplication: String?) {
         // OAuth redirects belong to ASWebAuthenticationSession; never read or log stray callbacks.
         guard url.host()?.lowercased() != MCPOAuthManager.callbackHost else { return }
-        Logger.app.infoFile("handling incoming message: \(url)")
-        let action = FlowDownURLRouting.action(for: url, source: .external)
-        if case let .openConversation(target) = action {
+        Logger.app.infoFile("handling incoming message: \(url) from: \(sourceApplication ?? "unknown")")
+        let action = FlowDownURLRouting.action(for: url, source: FlowDownURLSource(sourceApplication: sourceApplication))
+        switch action {
+        case let .openConversation(target):
             // Runs after scene connection finishes so a cold launch has a window for the not-found notice.
             Task { @MainActor [weak self] in FlowDownLinkRouter.open(target, referencingView: self?.window) }
             return
+        case .refused:
+            // The app handed this link to the system itself, so it came from a reply or a tool and may only open a conversation.
+            Logger.app.infoFile("ignored a flowdown link the app opened itself")
+            return
+        case .newConversation, nil:
+            break
         }
         if let handled = ModelExchangeAPI.resolveInputScheme(url) {
             if !handled { mainController.queueBootMessage(text: "Model exchange request failed validation") }

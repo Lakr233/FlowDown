@@ -43,6 +43,10 @@ class HubModelDetailController: SettingPageController {
             $0.trackedScrollView = scrollView
             $0.setContentImmediately(package)
             $0.alpha = 0
+            $0.linkHandler = { [weak self] link, _, _ in
+                guard let self else { return }
+                MarkdownLinkTapHandler.handle(link, from: view, dismissingOnOpen: self)
+            }
         }
         markdownContainerView.addSubview(markdownView)
         markdownView.snp.makeConstraints { $0.edges.equalToSuperview() }

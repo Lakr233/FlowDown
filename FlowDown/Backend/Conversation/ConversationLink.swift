@@ -42,12 +42,14 @@ enum ConversationLink {
 
     static func conversationID(from url: URL) -> Conversation.ID? { target(from: url)?.conversationID }
 
-    /// Accepts a bare conversation id or a full conversation link, as models may pass either.
+    /// Accepts a bare conversation id, a conversation link, or text holding one such as a pasted Markdown link, as models may pass any of them.
     static func conversationID(fromArgument value: String) -> Conversation.ID? {
+        if value.range(of: "\(scheme)://", options: .caseInsensitive) != nil {
+            guard let range = value.range(of: #"flowdown://conversation/[^\s()<>\[\]"'`]+"#, options: [.regularExpression, .caseInsensitive]) else { return nil }
+            return URL(string: String(value[range])).flatMap(conversationID(from:))
+        }
         let trimmed = value.trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'`").union(.whitespacesAndNewlines))
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.lowercased().hasPrefix("\(scheme)://") { return URL(string: trimmed).flatMap(conversationID(from:)) }
-        return trimmed
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     /// A Markdown link whose text is the conversation title with link syntax escaped.

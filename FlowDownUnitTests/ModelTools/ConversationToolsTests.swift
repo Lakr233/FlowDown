@@ -1,5 +1,6 @@
 @testable import FlowDown
 import Foundation
+import MarkdownView
 import Storage
 import Testing
 import UIKit
@@ -95,6 +96,21 @@ struct ConversationToolsTests {
         let cancelled = ConversationSearch.search(digests, terms: ["price"], currentID: nil, includeCurrent: true, limit: 20, isCancelled: { true }, messages: messages)
         #expect(cancelled.stoppedEarly && cancelled.scannedConversations == 0 && cancelled.matches.isEmpty)
 
+        // A huge conversation is cut short too, keeping its newest hits.
+        let huge = (0 ..< 200).map { record("h\($0)", .user, "price \($0)", minute: Double($0), in: "c0") }
+        let partial = ConversationSearch.hits(in: huge, terms: ["price"]) { true }
+        #expect(!partial.complete && partial.total == ConversationSearch.stopCheckInterval && partial.hits.map(\.messageID) == ["h197", "h198", "h199"])
+        #expect(ConversationSearch.hits(in: huge, terms: ["price"]).complete)
+        var clock = 0.0
+        let cutShort = ConversationSearch.search(
+            digests, terms: ["price"], currentID: "current", includeCurrent: false, limit: 20,
+            deadline: Date(timeIntervalSince1970: 2), now: {
+                clock += 1
+                return Date(timeIntervalSince1970: clock)
+            }, messages: { $0 == "c0" ? huge : messages($0) },
+        )
+        #expect(cutShort.stoppedEarly && cutShort.scannedConversations == 1 && cutShort.matches.first?.matchingMessages == ConversationSearch.stopCheckInterval)
+
         let request = try MTSearchConversationsTool.parse(ModelToolArguments(json: #"{"query":"price"}"#))
         #expect(request.limit == ConversationSearch.defaultLimit && !request.includeCurrent)
         #expect(throws: (any Error).self) { try MTSearchConversationsTool.parse(ModelToolArguments(json: "{}")) }
@@ -188,6 +204,17 @@ struct ConversationToolsTests {
         #expect(ConversationLink.target(from: emptyMessage) == .init(conversationID: "ABC"))
         #expect(ConversationLink.conversationID(fromArgument: " <flowdown://conversation/XYZ?message=1> ") == "XYZ")
         #expect(ConversationLink.conversationID(fromArgument: "XYZ") == "XYZ" && ConversationLink.conversationID(fromArgument: "  ") == nil)
+        for pasted in [
+            "[Pricing](flowdown://conversation/XYZ)",
+            "flowdown://conversation/XYZ)",
+            "see [Pricing \\[v2\\]](flowdown://conversation/XYZ?message=M1).",
+            "FlowDown://Conversation/XYZ",
+            "`flowdown://conversation/XYZ`",
+        ] {
+            #expect(ConversationLink.conversationID(fromArgument: pasted) == "XYZ", "\(pasted)")
+        }
+        #expect(ConversationLink.conversationID(fromArgument: "flowdown://new/XYZ") == nil)
+        #expect(ConversationLink.conversationID(fromArgument: "[x](flowdown://conversation/)") == nil)
         #expect(ConversationLink.markdown(title: "Price [draft]\nv2", conversationID: "X", messageID: "M") == #"[Price \[draft\] v2](flowdown://conversation/X?message=M)"#)
         #expect(ConversationLink.markdown(title: "", conversationID: "X") == "[\(String(localized: "Untitled"))](flowdown://conversation/X)")
     }
@@ -211,6 +238,44 @@ struct ConversationToolsTests {
                 #expect(FlowDownURLRouting.action(for: url, source: source) == expected, "\(raw)")
             }
         }
+    }
+
+    @Test
+    @MainActor
+    func `markdown views share link handling and links the app opens itself stay in-app`() throws {
+        let quoted = MarkdownLinkTapHandler.resolve(.string(" \u{201C}flowdown://conversation/ABC\u{201D} "))
+        #expect(quoted.url.flatMap(ConversationLink.target(from:)) == .init(conversationID: "ABC"))
+        let web = try #require(URL(string: "HTTPS://example.com"))
+        #expect(MarkdownLinkTapHandler.resolve(.url(web)).url == web && web.isWebLink)
+        let newLink = try #require(URL(string: "flowdown://new/hi"))
+        #expect(!newLink.isWebLink && !URL(fileURLWithPath: "/tmp/a").isWebLink)
+
+        let controller = PreviousVersionsController(versions: [AssistantReplyVersion(document: "[Pricing](flowdown://conversation/ABC)")], theme: MarkdownTheme()) { _ in }
+        controller.loadViewIfNeeded()
+        func markdownViews(in view: UIView) -> [MarkdownTextView] {
+            var found = view.subviews.flatMap { markdownViews(in: $0) }
+            if let markdown = view as? MarkdownTextView { found.append(markdown) }
+            return found
+        }
+        let versionViews = markdownViews(in: controller.view)
+        #expect(!versionViews.isEmpty && versionViews.allSatisfy { $0.linkHandler != nil })
+
+        #expect(FlowDownURLSource(sourceApplication: "wiki.qaq.flow", ownBundleIdentifier: "wiki.qaq.flow") == .inApp)
+        #expect(FlowDownURLSource(sourceApplication: "com.apple.mobilesafari", ownBundleIdentifier: "wiki.qaq.flow") == .external)
+        #expect(FlowDownURLSource(sourceApplication: nil, ownBundleIdentifier: "wiki.qaq.flow") == .external)
+        #expect(FlowDownURLSource(sourceApplication: nil, ownBundleIdentifier: nil) == .external)
+    }
+
+    @Test
+    func `a pending message focus survives only until another conversation is shown`() {
+        let pending = FlowDownLinkRouter.PendingFocus(conversationID: "A", messageID: "m1")
+        let shown = FlowDownLinkRouter.resolve(pending, shown: "A", latestSelection: "A")
+        #expect(shown.message == "m1" && shown.remaining == nil)
+        let inFlight = FlowDownLinkRouter.resolve(pending, shown: "B", latestSelection: "A")
+        #expect(inFlight.message == nil && inFlight.remaining == pending)
+        let replaced = FlowDownLinkRouter.resolve(pending, shown: "B", latestSelection: "B")
+        #expect(replaced.message == nil && replaced.remaining == nil)
+        #expect(FlowDownLinkRouter.resolve(nil, shown: "A", latestSelection: "A").message == nil)
     }
 
     @Test
@@ -261,15 +326,24 @@ struct ConversationToolsStorageTests {
                 $0.update(\.document, to: "price \(unique) is 99 per month")
             },
         ])
+        let removedMessage = sdb.makeMessage(with: kept.id) {
+            $0.update(\.role, to: .user)
+            $0.update(\.creation, to: start.addingTimeInterval(180))
+            $0.update(\.document, to: "price \(unique) was 59 before")
+        }
+        sdb.messagePut(messages: [removedMessage])
+        sdb.delete(messageIdentifier: removedMessage.objectId)
         ConversationManager.shared.deleteConversation(identifier: deleted.id)
 
         let texts = ConversationArchive.chatMessageTexts(in: kept.id)
         #expect(texts.map(\.role) == [.user, .assistant] && texts.last?.reasoningContent == "hidden reasoning \(unique)")
+        #expect(ConversationArchive.chatMessageTexts(in: kept.id, includesReasoning: false).map(\.reasoningContent) == ["", ""])
         let digests = ConversationToolsShared.loadDigests()
         #expect(digests.contains { $0.id == kept.id && $0.messageCount == 2 } && !digests.contains { $0.id == deleted.id })
 
         let search = try await MTSearchConversationsTool().execute(ModelToolArguments(json: #"{"query":"price \#(unique)","limit":20}"#), context: .headless)
         #expect(search.text.contains("Kept \(unique)") && !search.text.contains("Deleted \(unique)") && !search.text.contains("is 99 per month"))
+        #expect(!search.text.contains("was 59 before"))
         #expect(search.text.contains("flowdown://conversation/\(kept.id)?message=\(texts[0].id)"))
 
         let read = try await MTReadConversationTool().execute(ModelToolArguments(json: #"{"conversation_id":"\#(kept.id)"}"#), context: .headless)

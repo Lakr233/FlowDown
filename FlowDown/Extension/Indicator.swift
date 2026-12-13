@@ -53,7 +53,12 @@ enum Indicator {
         }
     }
 
+    /// Shows a web page; other schemes are ignored, since opening them could route back into this or another app.
     static func present(_ url: URL, referencedView: UIView?) {
+        guard url.isWebLink else {
+            Logger.ui.infoFile("refused to present a non-web URL")
+            return
+        }
         #if targetEnvironment(macCatalyst)
             UIApplication.shared.open(url)
         #else

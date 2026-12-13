@@ -22,8 +22,8 @@ enum ConversationArchive {
         sdb.listMessages(within: conversationID).filter { chatRoles.contains($0.role) }
     }
 
-    static func chatMessageTexts(in conversationID: Conversation.ID) -> [MessageTextRecord] {
-        sdb.listMessageTexts(within: conversationID, roles: chatRoles)
+    static func chatMessageTexts(in conversationID: Conversation.ID, includesReasoning: Bool = true) -> [MessageTextRecord] {
+        sdb.listMessageTexts(within: conversationID, roles: chatRoles, includesReasoning: includesReasoning)
     }
 
     struct TranscriptOptions {

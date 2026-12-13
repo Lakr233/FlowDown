@@ -31,8 +31,15 @@ struct ConversationDigest: Sendable, Equatable {
 
     init(conversation: Conversation, activity: ConversationMessageActivity?) {
         self.init(
-            id: conversation.id, title: conversation.title, creation: conversation.creation, isFavorite: conversation.isFavorite,
-            messageCount: activity?.messageCount ?? 0, lastActivity: max(conversation.creation, activity?.latestMessage ?? .distantPast),
+            outline: .init(id: conversation.id, title: conversation.title, creation: conversation.creation, isFavorite: conversation.isFavorite),
+            activity: activity,
+        )
+    }
+
+    init(outline: ConversationOutline, activity: ConversationMessageActivity?) {
+        self.init(
+            id: outline.id, title: outline.title, creation: outline.creation, isFavorite: outline.isFavorite,
+            messageCount: activity?.messageCount ?? 0, lastActivity: max(outline.creation, activity?.latestMessage ?? .distantPast),
         )
     }
 
@@ -67,9 +74,10 @@ enum ConversationToolsShared {
     }
 
     /// Active conversations with at least one chat message, newest activity first.
+    /// Reads only the describing columns and lets the database count the messages, so it stays quick with many conversations.
     static func loadDigests() -> [ConversationDigest] {
         let activity = sdb.messageActivity(roles: ConversationArchive.chatRoles)
-        return sortedByActivity(sdb.conversationList().map { ConversationDigest(conversation: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
+        return sortedByActivity(sdb.conversationOutlines().map { ConversationDigest(outline: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
     }
 
     static func sortedByActivity(_ digests: [ConversationDigest]) -> [ConversationDigest] {
@@ -199,13 +207,25 @@ enum ConversationSearch {
         return excerpt
     }
 
-    /// Up to `maxHits` of the newest matching messages, oldest first, and how many messages matched in total.
-    static func hits(in messages: [MessageTextRecord], terms: [String], maxHits: Int = maxHitsPerConversation) -> (hits: [ConversationSearchHit], total: Int) {
-        let matching = messages.compactMap { message -> ConversationSearchHit? in
-            guard let excerpt = Self.snippet(in: message.document, terms: terms) else { return nil }
-            return ConversationSearchHit(messageID: message.id, role: message.role, creation: message.creation, snippet: excerpt)
+    /// How many messages to scan between checks of the deadline and cancellation inside one conversation.
+    static let stopCheckInterval = 64
+
+    /// Up to `maxHits` of the newest matching messages, oldest first, and how many messages matched.
+    /// Scans newest first and checks `shouldStop` as it goes; `complete` is false when it stopped before the oldest message.
+    static func hits(
+        in messages: [MessageTextRecord], terms: [String], maxHits: Int = maxHitsPerConversation, shouldStop: () -> Bool = { false },
+    ) -> (hits: [ConversationSearchHit], total: Int, complete: Bool) {
+        var newest: [ConversationSearchHit] = []
+        var total = 0
+        for (scanned, message) in messages.reversed().enumerated() {
+            if scanned > 0, scanned.isMultiple(of: stopCheckInterval), shouldStop() { return (Array(newest.reversed()), total, false) }
+            guard let excerpt = Self.snippet(in: message.document, terms: terms) else { continue }
+            total += 1
+            if newest.count < maxHits {
+                newest.append(ConversationSearchHit(messageID: message.id, role: message.role, creation: message.creation, snippet: excerpt))
+            }
         }
-        return (Array(matching.suffix(maxHits)), matching.count)
+        return (Array(newest.reversed()), total, true)
     }
 
     /// Scans conversations newest first and stops once `limit` conversations matched, the deadline passed, or the scan was cancelled.
@@ -231,9 +251,14 @@ enum ConversationSearch {
             }
             outcome.scannedConversations += 1
             let titleMatched = matches(digest.title, terms: terms)
-            let found = hits(in: messages(digest.id), terms: terms)
-            guard titleMatched || found.total > 0 else { continue }
-            outcome.matches.append(.init(digest: digest, titleMatched: titleMatched, hits: found.hits, matchingMessages: found.total))
+            let found = hits(in: messages(digest.id), terms: terms) { isCancelled() || !(now() < deadline) }
+            if titleMatched || found.total > 0 {
+                outcome.matches.append(.init(digest: digest, titleMatched: titleMatched, hits: found.hits, matchingMessages: found.total))
+            }
+            if !found.complete {
+                outcome.stoppedEarly = true
+                break
+            }
         }
         return outcome
     }

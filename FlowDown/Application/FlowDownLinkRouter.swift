@@ -34,11 +34,17 @@ enum FlowDownURLRouting {
 @MainActor
 enum FlowDownLinkRouter {
     /// Handles a link tapped inside the app; returns false when the caller should keep its usual handling.
+    /// - Parameter sheet: a sheet to close first when the link opens a conversation underneath it.
     @discardableResult
-    static func openInApp(_ url: URL, referencingView: UIView?) -> Bool {
+    static func openInApp(_ url: URL, referencingView: UIView?, dismissingOnOpen sheet: UIViewController? = nil) -> Bool {
         switch FlowDownURLRouting.action(for: url, source: .inApp) {
         case let .openConversation(target):
-            open(target, referencingView: referencingView)
+            if let sheet, sheet.presentingViewController != nil, conversationExists(target.conversationID) {
+                let window = referencingView?.window
+                sheet.dismiss(animated: true) { open(target, referencingView: window) }
+            } else {
+                open(target, referencingView: referencingView)
+            }
             return true
         case .newConversation, .refused:
             Logger.ui.infoFile("ignored in-app flowdown link that does not open a conversation")
@@ -49,9 +55,13 @@ enum FlowDownLinkRouter {
         }
     }
 
+    static func conversationExists(_ conversationID: Conversation.ID) -> Bool {
+        AppEnvironment.isBootstrapped && sdb.conversationWith(identifier: conversationID) != nil
+    }
+
     static func open(_ target: ConversationLink.Target, referencingView: UIView?) {
         let conversationID = target.conversationID
-        guard AppEnvironment.isBootstrapped, sdb.conversationWith(identifier: conversationID) != nil else {
+        guard conversationExists(conversationID) else {
             Logger.ui.infoFile("conversation link target is unavailable: \(conversationID)")
             Indicator.present(title: "Conversation Not Found", message: "It may have been deleted.", preset: .error, referencingView: referencingView)
             return
@@ -67,16 +77,39 @@ enum FlowDownLinkRouter {
             }
         }
         Logger.ui.infoFile("opening conversation from link: \(conversationID)")
-        pendingFocus = focusedMessage.map { (conversationID, $0) }
+        pendingFocus = focusedMessage.map { PendingFocus(conversationID: conversationID, messageID: $0) }
         ChatSelection.shared.select(conversationID, options: [.collapseSidebar])
     }
 
     /// The message a conversation link asked to show, held until the chat view switches to that conversation.
-    private static var pendingFocus: (conversationID: Conversation.ID, messageID: Message.ID)?
+    private static var pendingFocus: PendingFocus?
 
+    struct PendingFocus: Equatable {
+        let conversationID: Conversation.ID
+        let messageID: Message.ID
+    }
+
+    /// Called whenever the chat view shows a conversation; returns the message to scroll to, if a link asked for one there.
     static func takePendingFocus(for conversationID: Conversation.ID) -> Message.ID? {
-        guard let pendingFocus, pendingFocus.conversationID == conversationID else { return nil }
-        self.pendingFocus = nil
-        return pendingFocus.messageID
+        let resolved = resolve(pendingFocus, shown: conversationID, latestSelection: ChatSelection.shared.latestSelection.identifier)
+        pendingFocus = resolved.remaining
+        return resolved.message
+    }
+
+    /// Showing the linked conversation uses up the pending message. Showing any other conversation drops it,
+    /// unless the link's own switch is still on its way, so opening that conversation later by hand does not jump.
+    nonisolated static func resolve(
+        _ pending: PendingFocus?, shown conversationID: Conversation.ID, latestSelection: Conversation.ID?,
+    ) -> (message: Message.ID?, remaining: PendingFocus?) {
+        guard let pending else { return (nil, nil) }
+        if pending.conversationID == conversationID { return (pending.messageID, nil) }
+        return (nil, latestSelection == pending.conversationID ? pending : nil)
+    }
+}
+
+extension FlowDownURLSource {
+    /// A URL the app handed to the system itself counts as in-app, so a link from a reply can never come back in as external.
+    init(sourceApplication: String?, ownBundleIdentifier: String? = Bundle.main.bundleIdentifier) {
+        self = sourceApplication != nil && sourceApplication == ownBundleIdentifier ? .inApp : .external
     }
 }

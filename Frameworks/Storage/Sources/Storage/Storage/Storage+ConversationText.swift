@@ -20,6 +20,21 @@ public struct MessageTextRecord: Sendable, Equatable {
     }
 }
 
+/// Id, title, creation time, and favorite flag of one active conversation, read without its icon.
+public struct ConversationOutline: Sendable, Equatable {
+    public let id: Conversation.ID
+    public let title: String
+    public let creation: Date
+    public let isFavorite: Bool
+
+    public init(id: Conversation.ID, title: String, creation: Date, isFavorite: Bool) {
+        self.id = id
+        self.title = title
+        self.creation = creation
+        self.isFavorite = isFavorite
+    }
+}
+
 /// Message count and latest message time of one conversation.
 public struct ConversationMessageActivity: Sendable, Equatable {
     public var messageCount: Int
@@ -34,45 +49,61 @@ public struct ConversationMessageActivity: Sendable, Equatable {
 // MARK: - Read-only conversation text queries
 
 public extension Storage {
-    /// Active messages of a conversation with the given roles, oldest first, reading only their text columns.
-    func listMessageTexts(within conversationID: Conversation.ID, roles: Set<Message.Role>) -> [MessageTextRecord] {
-        guard !conversationID.isEmpty else { return [] }
+    /// Active conversations, reading only the columns that describe them.
+    func conversationOutlines() -> [ConversationOutline] {
         let select = StatementSelect()
-            .select(
+            .select(Conversation.Properties.objectId, Conversation.Properties.title, Conversation.Properties.creation, Conversation.Properties.isFavorite)
+            .from(Conversation.tableName)
+            .where(Conversation.Properties.removed == false)
+        guard let rows = try? db.getRows(from: select) else { return [] }
+        return rows.compactMap { row -> ConversationOutline? in
+            guard let creation = Date(with: row[2]) else { return nil }
+            return ConversationOutline(id: row[0].stringValue, title: row[1].stringValue, creation: creation, isFavorite: row[3].int64Value != 0)
+        }
+    }
+
+    /// Active messages of a conversation with the given roles, oldest first, reading only their text columns.
+    /// Without `includesReasoning` the reasoning column is not read and comes back empty.
+    func listMessageTexts(within conversationID: Conversation.ID, roles: Set<Message.Role>, includesReasoning: Bool = true) -> [MessageTextRecord] {
+        guard !conversationID.isEmpty, !roles.isEmpty else { return [] }
+        let select = includesReasoning
+            ? StatementSelect().select(
                 Message.Properties.objectId, Message.Properties.role, Message.Properties.creation,
                 Message.Properties.document, Message.Properties.reasoningContent,
             )
+            : StatementSelect().select(Message.Properties.objectId, Message.Properties.role, Message.Properties.creation, Message.Properties.document)
+        select
             .from(Message.tableName)
-            .where(Message.Properties.conversationId == conversationID && Message.Properties.removed == false)
+            .where(
+                Message.Properties.conversationId == conversationID
+                    && Message.Properties.removed == false
+                    && Message.Properties.role.in(roles.map(\.rawValue)),
+            )
             .order(by: Message.Properties.creation.order(.ascending))
         guard let rows = try? db.getRows(from: select) else { return [] }
         return rows.compactMap { row -> MessageTextRecord? in
             guard let role = Message.Role(rawValue: row[1].stringValue), roles.contains(role), let creation = Date(with: row[2]) else { return nil }
             return MessageTextRecord(
                 id: row[0].stringValue, conversationId: conversationID, role: role, creation: creation,
-                document: row[3].stringValue, reasoningContent: row[4].stringValue,
+                document: row[3].stringValue, reasoningContent: includesReasoning ? row[4].stringValue : "",
             )
         }
     }
 
-    /// Count and latest creation time of active messages with the given roles, per conversation.
+    /// Count and latest creation time of active messages with the given roles, per conversation, counted by the database.
     func messageActivity(roles: Set<Message.Role>) -> [Conversation.ID: ConversationMessageActivity] {
+        guard !roles.isEmpty else { return [:] }
         let select = StatementSelect()
-            .select(Message.Properties.conversationId, Message.Properties.role, Message.Properties.creation)
+            .select(Message.Properties.conversationId, Message.Properties.objectId.count(), Message.Properties.creation.max())
             .from(Message.tableName)
-            .where(Message.Properties.removed == false)
+            .where(Message.Properties.removed == false && Message.Properties.role.in(roles.map(\.rawValue)))
+            .group(by: Message.Properties.conversationId)
         guard let rows = try? db.getRows(from: select) else { return [:] }
         var result: [Conversation.ID: ConversationMessageActivity] = [:]
         for row in rows {
-            guard let role = Message.Role(rawValue: row[1].stringValue), roles.contains(role), let creation = Date(with: row[2]) else { continue }
-            let conversationID = row[0].stringValue
-            if var existing = result[conversationID] {
-                existing.messageCount += 1
-                existing.latestMessage = max(existing.latestMessage, creation)
-                result[conversationID] = existing
-            } else {
-                result[conversationID] = ConversationMessageActivity(messageCount: 1, latestMessage: creation)
-            }
+            let count = Int(row[1].int64Value)
+            guard count > 0, let latest = Date(with: row[2]) else { continue }
+            result[row[0].stringValue] = ConversationMessageActivity(messageCount: count, latestMessage: latest)
         }
         return result
     }

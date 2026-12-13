@@ -140,34 +140,8 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private func updateAutoScrolling() { if isContentOffsetNearBottom() { isAutoScrollingToBottom = true } }
     private func isContentOffsetNearBottom() -> Bool { abs(listView.contentOffset.y - listView.maximumContentOffset.y) <= autoScrollTolerance }
 
-    func handleLinkTapped(_ link: LinkPayload, in _: NSRange, at point: CGPoint) {
-        guard parentViewController?.presentedViewController == nil else { return }
-        switch link {
-        case let .url(url): processLinkTapped(link: url, rawValue: url.absoluteString)
-        case let .string(string):
-            var candidate = string.trimmingCharacters(in: CharacterSet(charactersIn: #""'“”"#).union(.whitespacesAndNewlines))
-            if var comp = URLComponents(string: candidate) {
-                comp.path = comp.path.urlEncoded
-                if let url = comp.url { candidate = url.absoluteString }
-            }
-            processLinkTapped(link: URL(string: candidate), rawValue: string)
-        }
-    }
-
-    private func processLinkTapped(link: URL?, rawValue: String) {
-        // In-app flowdown links may only open an existing conversation; anything else is turned away with a notice.
-        if let link, FlowDownLinkRouter.openInApp(link, referencingView: self) { return }
-        if let link, let scheme = link.scheme, ["http", "https"].contains(scheme) {
-            parentViewController?.presentSimpleAlert(
-                title: "Open Link", message: "Do you want to open this link in your default browser?\n\n\(link.absoluteString)",
-                cancel: "Cancel", confirm: "Open",
-            ) { UIApplication.shared.open(link) }
-        } else {
-            parentViewController?.presentSimpleAlert(
-                title: "Unable to open link.", message: "We are unable to process the link you tapped, either it is invalid or not supported.",
-                cancel: "Dismiss", confirm: "Copy Content",
-            ) { UIPasteboard.general.string = rawValue }
-        }
+    func handleLinkTapped(_ link: LinkPayload, in _: NSRange, at _: CGPoint) {
+        MarkdownLinkTapHandler.handle(link, from: self)
     }
 
     /// Scrolls to the row showing `messageID`, waiting for the first load when the list is still empty.
@@ -188,9 +162,8 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         else { return false }
         layoutIfNeeded()
         isAutoScrollingToBottom = false
-        let top = listView.rectForRow(at: index).minY - listView.contentInset.top - Self.rowSpacing
-        let offset = CGPoint(x: listView.contentOffset.x, y: min(max(top, listView.minimumContentOffset.y), listView.maximumContentOffset.y))
-        listView.setContentOffset(offset, animated: animated)
+        // The list measures the rows around the target before jumping, so a far-off row lands where it really is.
+        listView.scrollToRow(at: index, at: .top, animated: animated)
         return true
     }
 
@@ -237,8 +210,10 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 listView.apply(entries)
                 if !scrollToPendingFocus(animated: false) { listView.landOnEnd() }
                 try? await Task.sleep(for: .seconds(0.1))
-                UIView.animate(withDuration: 0.25) { self.alpha = 1 }
+                // Rows measured during the pause can move the target; settle on it again before fading in.
+                scrollToPendingFocus(animated: false)
                 pendingFocusMessageID = nil
+                UIView.animate(withDuration: 0.25) { self.alpha = 1 }
             } else {
                 listView.apply(entries, animated: true)
                 updateOpenTrace()

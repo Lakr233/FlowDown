@@ -73,4 +73,7 @@ class ChatSelection {
     func select(_ conversationId: Conversation.ID?, options: Options = .none) {
         select(conversationId.map { .conversation(id: $0, options: options) } ?? .none)
     }
+
+    /// The selection asked for most recently, which `selection` delivers a moment later.
+    var latestSelection: Selection { subject.value }
 }
