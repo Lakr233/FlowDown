@@ -131,13 +131,15 @@ extension ConfigurableModelTool {
             strict: false,
         )
     }
+    /// Until the user flips the toggle, the tool follows its toggle's default, the same value the Settings row shows.
+    static var isEnabledByDefault: Bool { controlObject.valueStorage.defaultValue.decodingValue(defaultValue: true) }
     var isEnabled: Bool {
-        get { ConfigurableKit.value(forKey: Self.controlObject.key) ?? true }
+        get { ConfigurableKit.value(forKey: Self.controlObject.key) ?? Self.isEnabledByDefault }
         set { ConfigurableKit.set(value: newValue, forKey: Self.controlObject.key) }
     }
     func createConfigurableObjectView() -> UIView { MainActor.assumeIsolated { Self.controlObject.createView() } }
-    static func toggleObject(_ icon: String, _ title: String.LocalizationValue, _ explain: String.LocalizationValue, _ key: String) -> ConfigurableObject {
-        .init(icon: icon, title: title, explain: explain, key: key, defaultValue: true, annotation: .toggle)
+    static func toggleObject(_ icon: String, _ title: String.LocalizationValue, _ explain: String.LocalizationValue, _ key: String, defaultValue: Bool = true) -> ConfigurableObject {
+        .init(icon: icon, title: title, explain: explain, key: key, defaultValue: defaultValue, annotation: .toggle)
     }
 }
 
