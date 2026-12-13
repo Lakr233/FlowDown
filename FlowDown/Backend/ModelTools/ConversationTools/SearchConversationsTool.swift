@@ -40,7 +40,7 @@ final class MTSearchConversationsTool: ConversationModelTool, @unchecked Sendabl
             let outcome = ConversationSearch.search(
                 ConversationToolsShared.loadDigests(), terms: request.terms, currentID: currentID,
                 includeCurrent: request.includeCurrent, limit: request.limit,
-                messages: { ConversationArchive.chatMessageTexts(in: $0, includesReasoning: false) },
+                messages: { ConversationArchive.chatMessageTexts(in: $0, includesReasoning: false, hidesEmptyAndFailedReplies: true) },
             )
             try Task.checkCancellation()
             return Self.format(outcome, request: request)

@@ -75,8 +75,9 @@ enum ConversationToolsShared {
 
     /// Active conversations with at least one chat message, newest activity first.
     /// Reads only the describing columns and lets the database count the messages, so it stays quick with many conversations.
+    /// Counts only what the tools show: failed replies and assistant turns with nothing to show are left out.
     static func loadDigests() -> [ConversationDigest] {
-        let activity = sdb.messageActivity(roles: ConversationArchive.chatRoles)
+        let activity = ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)
         return sortedByActivity(sdb.conversationOutlines().map { ConversationDigest(outline: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
     }
 
