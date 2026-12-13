@@ -165,6 +165,10 @@ class ChatView: UIView {
 
     func focusEditor() { editor.focus() }
 
+    private func focusLinkedMessageIfNeeded(in conversation: Conversation.ID) {
+        if let messageID = FlowDownLinkRouter.takePendingFocus(for: conversation) { currentMessageListView?.focus(onMessage: messageID) }
+    }
+
     private func updateEditorWidth(for contentWidth: MessageContentWidth) {
         if contentWidth == .compact { editorReadableWidthConstraint?.activate() } else { editorReadableWidthConstraint?.deactivate() }
         setNeedsLayout()
@@ -199,6 +203,7 @@ class ChatView: UIView {
                 editor.restoreEditorStatusIfPossible()
                 editor.submitValues()
             }
+            focusLinkedMessageIfNeeded(in: conversation)
             completion?()
             return
         }
@@ -236,6 +241,7 @@ class ChatView: UIView {
         toolApprovalCancellable = openedSession.toolApprovalGate.pendingRequest.ensureMainThread().sink { [weak self] in self?.editor.showToolApproval($0) }
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         removeUnusedListViews()
+        focusLinkedMessageIfNeeded(in: conversation)
         Task { @MainActor [weak self] in
             if let self, conversationIdentifier == conversation, ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
                 editor.submitValues()

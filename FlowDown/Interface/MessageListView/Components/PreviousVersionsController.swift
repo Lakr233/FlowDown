@@ -128,6 +128,10 @@ private final class VersionCardView: UIView {
         markdownView.isStreaming = false
         let parsed = MarkdownParser().parse(version.document, isStreaming: false)
         markdownView.setContentImmediately(MarkdownContent(repairing: parsed, theme: theme))
+        markdownView.linkHandler = { [weak self] link, _, _ in
+            guard let self else { return }
+            MarkdownLinkTapHandler.handle(link, from: self, dismissingOnOpen: parentViewController)
+        }
         copyButton = makePlainButton(title: String(localized: "Copy"), textStyle: .subheadline, insets: .init(top: 6, leading: 0, bottom: 6, trailing: 12), color: .secondaryLabel) {
             onCopy(version.document)
         }

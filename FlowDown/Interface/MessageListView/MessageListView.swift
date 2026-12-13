@@ -20,6 +20,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private var isFirstLoad = true
     private let autoScrollTolerance: CGFloat = 2
     private var isAutoScrollingToBottom = true
+    private var pendingFocusMessageID: Message.ID?
     private var viewCancellables = Set<AnyCancellable>()
     private var sessionScopedCancellables = Set<AnyCancellable>()
 
@@ -139,32 +140,42 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private func updateAutoScrolling() { if isContentOffsetNearBottom() { isAutoScrollingToBottom = true } }
     private func isContentOffsetNearBottom() -> Bool { abs(listView.contentOffset.y - listView.maximumContentOffset.y) <= autoScrollTolerance }
 
-    func handleLinkTapped(_ link: LinkPayload, in _: NSRange, at point: CGPoint) {
-        guard parentViewController?.presentedViewController == nil else { return }
-        switch link {
-        case let .url(url): processLinkTapped(link: url, rawValue: url.absoluteString)
-        case let .string(string):
-            var candidate = string.trimmingCharacters(in: CharacterSet(charactersIn: #""'“”"#).union(.whitespacesAndNewlines))
-            if var comp = URLComponents(string: candidate) {
-                comp.path = comp.path.urlEncoded
-                if let url = comp.url { candidate = url.absoluteString }
-            }
-            processLinkTapped(link: URL(string: candidate), rawValue: string)
+    func handleLinkTapped(_ link: LinkPayload, in _: NSRange, at _: CGPoint) {
+        MarkdownLinkTapHandler.handle(link, from: self)
+    }
+
+    /// Scrolls to the row showing `messageID`, waiting for the first load when the list is still empty.
+    func focus(onMessage messageID: Message.ID) {
+        pendingFocusMessageID = messageID
+        DispatchQueue.main.async { [weak self] in
+            // The first load scrolls to the pending message itself instead of landing on the end.
+            guard let self, !isFirstLoad, alpha > 0 else { return }
+            scrollToPendingFocus(animated: true)
+            pendingFocusMessageID = nil
         }
     }
 
-    private func processLinkTapped(link: URL?, rawValue: String) {
-        if let link, let scheme = link.scheme, ["http", "https"].contains(scheme) {
-            parentViewController?.presentSimpleAlert(
-                title: "Open Link", message: "Do you want to open this link in your default browser?\n\n\(link.absoluteString)",
-                cancel: "Cancel", confirm: "Open",
-            ) { UIApplication.shared.open(link) }
-        } else {
-            parentViewController?.presentSimpleAlert(
-                title: "Unable to open link.", message: "We are unable to process the link you tapped, either it is invalid or not supported.",
-                cancel: "Dismiss", confirm: "Copy Content",
-            ) { UIPasteboard.general.string = rawValue }
+    @discardableResult
+    private func scrollToPendingFocus(animated: Bool) -> Bool {
+        guard let messageID = pendingFocusMessageID,
+              let index = Self.entryIndex(showing: messageID, entryIDs: listView.content.map(\.id), messageOrder: session.messages.map(\.objectId))
+        else { return false }
+        layoutIfNeeded()
+        isAutoScrollingToBottom = false
+        // The list measures the rows around the target before jumping, so a far-off row lands where it really is.
+        listView.scrollToRow(at: index, at: .top, animated: animated)
+        return true
+    }
+
+    /// The row showing a message, or the nearest earlier one when the message is folded away or has no row of its own.
+    static func entryIndex(showing messageID: Message.ID, entryIDs: [String], messageOrder: [Message.ID]) -> Int? {
+        func index(of id: Message.ID) -> Int? {
+            let contentIDs: Set = ["UserContent.\(id)", "AiContent.\(id)", "Error.\(id)"]
+            return entryIDs.firstIndex { contentIDs.contains($0) } ?? entryIDs.firstIndex(of: "Activity.\(id)")
         }
+        if let direct = index(of: messageID) { return direct }
+        guard let position = messageOrder.firstIndex(of: messageID) else { return nil }
+        return messageOrder[..<position].reversed().lazy.compactMap(index(of:)).first
     }
 
     func updateList(animated: Bool = false) {
@@ -197,8 +208,11 @@ final class MessageListView: UIView, UIScrollViewDelegate {
             if isFirstLoad || alpha == 0 {
                 isFirstLoad = false
                 listView.apply(entries)
-                listView.landOnEnd()
+                if !scrollToPendingFocus(animated: false) { listView.landOnEnd() }
                 try? await Task.sleep(for: .seconds(0.1))
+                // Rows measured during the pause can move the target; settle on it again before fading in.
+                scrollToPendingFocus(animated: false)
+                pendingFocusMessageID = nil
                 UIView.animate(withDuration: 0.25) { self.alpha = 1 }
             } else {
                 listView.apply(entries, animated: true)

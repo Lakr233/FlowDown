@@ -291,18 +291,22 @@ final class TraceSearchController: UITableViewController {
     override func tableView(_: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool { source(at: indexPath) != nil }
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if let source = source(at: indexPath) { Indicator.present(source.url, referencedView: tableView) }
+        if let source = source(at: indexPath), source.url.isWebLink { Indicator.present(source.url, referencedView: tableView) }
     }
 
     override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
         guard let source = source(at: indexPath) else { return nil }
+        // Only web addresses open; anything else could route back into this or another app.
+        let opensInBrowser = source.url.isWebLink
         return UIContextMenuConfiguration(actionProvider: { [weak self, weak tableView] _ in
-            UIMenu(title: source.url.host ?? "", children: [
+            let share = UIAction(title: String(localized: "Share"), image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                guard let anchor = tableView?.cellForRow(at: indexPath) ?? self?.view else { return }
+                DisposableExporter(data: Data(source.url.absoluteString.utf8), pathExtension: "txt").run(anchor: anchor, mode: .text)
+            }
+            guard opensInBrowser else { return UIMenu(title: source.url.host ?? "", children: [share]) }
+            return UIMenu(title: source.url.host ?? "", children: [
                 UIAction(title: String(localized: "View"), image: UIImage(systemName: "eye")) { _ in Indicator.present(source.url, referencedView: tableView) },
-                UIAction(title: String(localized: "Share"), image: UIImage(systemName: "square.and.arrow.up")) { _ in
-                    guard let anchor = tableView?.cellForRow(at: indexPath) ?? self?.view else { return }
-                    DisposableExporter(data: Data(source.url.absoluteString.utf8), pathExtension: "txt").run(anchor: anchor, mode: .text)
-                },
+                share,
                 UIAction(title: String(localized: "Open in Default Browser"), image: UIImage(systemName: "safari")) { _ in UIApplication.shared.open(source.url) },
             ])
         })

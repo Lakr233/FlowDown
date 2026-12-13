@@ -86,7 +86,7 @@ PRIVATE_CA_BLUR_LOOKUP_RE = re.compile(r'"(?:CAFilter|CABackdropLayer)"')
 DRAW_HIERARCHY_RE = re.compile(r"\bdrawHierarchy\s*\(")
 SNAPSHOT_VIEW_RE = re.compile(r"\bsnapshotView\s*\(")
 MODEL_TOOL_CLASS_RE = re.compile(
-    r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*\b(?:ConfigurableModelTool|CalendarModelTool|ReminderModelTool)\b"
+    r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*\b(?:ConfigurableModelTool|CalendarModelTool|ReminderModelTool|ConversationModelTool)\b"
 )
 MODEL_TOOL_DUPLICATE_REASON_RE = re.compile(
     r'\.(?:str|bool|int|choices)\s*\(\s*"reason"|\bModelToolParameter\s*\(\s*name\s*:\s*"reason"'

@@ -201,15 +201,17 @@ struct WebAndLocationToolsTests {
     func `registry contract ModelToolArguments and web scraper pagination`() throws {
         let tools = ModelToolsManager.shared.tools
         #if targetEnvironment(macCatalyst)
-            #expect(tools.count == 10)
+            #expect(tools.count == 13)
         #else
-            #expect(tools.count == 11)
+            #expect(tools.count == 14)
         #endif
         #expect(ModelToolsManager.shared.calendarTools.count == 4 && ModelToolsManager.shared.reminderTools.count == 4)
+        #expect(ModelToolsManager.shared.conversationTools.count == 3)
 
         let expectedRequired: [String: [String]] = [
             "query_calendar_events": [], "add_calendar_event": ["title", "start_date"], "update_calendar_event": ["event_id"], "delete_calendar_event": ["event_id"],
             "query_reminders": [], "add_reminder": ["title"], "update_reminder": ["reminder_id"], "delete_reminder": ["reminder_id"], "scrape_web_page": ["url"], "get_current_location": [],
+            "list_conversations": [], "search_conversations": ["query"], "read_conversation": ["conversation_id"],
             "use_script": ["script"],
         ]
         let names = Set(tools.map { $0.functionName })

@@ -94,36 +94,17 @@ enum ShortcutUtilities {
 
     static func conversationTranscript(for conversation: Conversation) throws -> String {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        let messages = sdb.listMessages(within: conversation.id).filter { [.user, .assistant].contains($0.role) }
+        let messages = ConversationArchive.chatMessages(in: conversation.id)
         guard !messages.isEmpty else { throw ShortcutUtilitiesError.conversationHasNoMessages }
-
-        var transcript: [String] = conversation.title.nilIfEmpty.map { ["# \($0)"] } ?? []
-        let formatter = DateFormatter()
-        formatter.locale = .current
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-
-        for message in messages {
-            let role = message.role == .user ? String(localized: "User") : String(localized: "Assistant")
-            var parts: [String] = []
-            if let content = message.document.nilIfEmpty { parts.append(content) }
-            if message.role == .assistant, let reasoning = message.reasoningContent.nilIfEmpty {
-                parts.append(String(localized: "(Reasoning) \(reasoning)"))
-            }
-            transcript.append("**\(role)** [\(formatter.string(from: message.creation))]\n\(parts.joined(separator: "\n\n"))")
-        }
-        return transcript.joined(separator: "\n\n")
+        return ConversationArchive.transcript(title: conversation.title, messages: messages)
     }
 
     static func latestReply(for conversation: Conversation) throws -> String {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        for message in sdb.listMessages(within: conversation.id).filter({ $0.role == .assistant }).reversed() {
-            let document = message.document.nilIfEmpty
-            if let document, !MessageListView.emptyReplyPlaceholders.contains(document) { return document }
-            if let reasoning = message.reasoningContent.nilIfEmpty { return reasoning }
-            if let document { return document }
+        guard let reply = ConversationArchive.latestReply(in: sdb.listMessages(within: conversation.id)) else {
+            throw ShortcutUtilitiesError.conversationHasNoReplies
         }
-        throw ShortcutUtilitiesError.conversationHasNoReplies
+        return reply
     }
 
     static func newConversationURL(initialMessage: String?) throws -> URL {
