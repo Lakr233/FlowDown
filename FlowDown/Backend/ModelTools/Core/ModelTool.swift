@@ -4,7 +4,8 @@ import Foundation
 import Storage
 import UIKit
 
-enum ModelToolAccess: Sendable, Equatable { case general, privateData, external }
+/// `.code` runs code the model wrote inside the app, so it asks every time.
+enum ModelToolAccess: Sendable, Equatable { case general, privateData, external, code }
 enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
 
 struct ModelToolContext: @unchecked Sendable {

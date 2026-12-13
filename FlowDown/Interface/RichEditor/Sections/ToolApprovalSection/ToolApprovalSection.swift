@@ -208,6 +208,8 @@ enum ToolArgumentLabel {
         case "clear_notes": String(localized: "Clear Notes", bundle: bundle)
         case "clear_due_date": String(localized: "Clear Due Date", bundle: bundle)
         case "clear_priority": String(localized: "Clear Priority", bundle: bundle)
+        case "script": String(localized: "Script", bundle: bundle)
+        case "timeout": String(localized: "Timeout (Seconds)", bundle: bundle)
         default: nil
         }
     }

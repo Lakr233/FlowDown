@@ -53,6 +53,10 @@
 		86B4FDC22E1190C000C6DC8F /* MCP in Frameworks */ = {isa = PBXBuildFile; productRef = 86B4FDC12E1190C000C6DC8F /* MCP */; };
 		ED16359C2D5C5BDA0081BD0B /* ChatClientKit in Frameworks */ = {isa = PBXBuildFile; productRef = ED16359B2D5C5BDA0081BD0B /* ChatClientKit */; };
 		EDF9A13E2D67788A001D183C /* Respring in Frameworks */ = {isa = PBXBuildFile; productRef = EDF9A13D2D67788A001D183C /* Respring */; };
+		5A1C0D0E2F9B000100A0B1C2 /* ScriptRuntime in Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D0F2F9B000100A0B1C2 /* ScriptRuntime */; };
+		5A1C0D102F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D0F2F9B000100A0B1C2 /* ScriptRuntime */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		5A1C0D112F9B000100A0B1C2 /* ScriptRuntime in Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */; };
+		5A1C0D132F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -110,6 +114,7 @@
 			files = (
 				506837FA2EED63FB00EBF35F /* Storage in Embed Frameworks */,
 				506837F42EED62CB00EBF35F /* ChatClientKit in Embed Frameworks */,
+				5A1C0D102F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -122,6 +127,7 @@
 			files = (
 				5097D6432EF3E36000850D3E /* ChatClientKit in Embed Frameworks */,
 				5097D63F2EF3E35C00850D3E /* Storage in Embed Frameworks */,
+				5A1C0D132F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -227,6 +233,7 @@
 				50B4CDAC2D4794F90028EB33 /* Digger in Frameworks */,
 				50C9035B2D428DAD00E6E3A8 /* Storage in Frameworks */,
 				50F6E0002F00A0B500123456 /* FlowDownModelExchange in Frameworks */,
+				5A1C0D0E2F9B000100A0B1C2 /* ScriptRuntime in Frameworks */,
 				505FC6192D4945E500F4CB17 /* SPIndicator in Frameworks */,
 				505742472E1B8B8100A26090 /* DpkgVersion in Frameworks */,
 				506373A12EC0D6E200C8A9FB /* AlignedCollectionViewFlowLayout in Frameworks */,
@@ -269,6 +276,7 @@
 			files = (
 				5097D63E2EF3E35C00850D3E /* Storage in Frameworks */,
 				5097D6422EF3E36000850D3E /* ChatClientKit in Frameworks */,
+				5A1C0D112F9B000100A0B1C2 /* ScriptRuntime in Frameworks */,
 				50AE75822EF4370A00D2C845 /* OrderedCollections in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -375,6 +383,7 @@
 				50B492932D4F609E00F4D2B3 /* ZIPFoundation */,
 				ED16359B2D5C5BDA0081BD0B /* ChatClientKit */,
 				50F6E0012F00A0B500123456 /* FlowDownModelExchange */,
+				5A1C0D0F2F9B000100A0B1C2 /* ScriptRuntime */,
 				500373C42D62757700585574 /* ScrubberKit */,
 				EDF9A13D2D67788A001D183C /* Respring */,
 				50E3FA082D6D7FB8000405BD /* GPTEncoder */,
@@ -437,6 +446,7 @@
 				5097D63D2EF3E35C00850D3E /* Storage */,
 				5097D6412EF3E36000850D3E /* ChatClientKit */,
 				50AE75812EF4370A00D2C845 /* OrderedCollections */,
+				5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */,
 			);
 			productName = FlowDownUnitTests;
 			productReference = 50D757BA2EC10A4400AEC087 /* FlowDownUnitTests.xctest */;
@@ -1498,6 +1508,14 @@
 			isa = XCSwiftPackageProductDependency;
 			package = EDF9A13C2D67788A001D183C /* XCRemoteSwiftPackageReference "Respring" */;
 			productName = Respring;
+		};
+		5A1C0D0F2F9B000100A0B1C2 /* ScriptRuntime */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScriptRuntime;
+		};
+		5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ScriptRuntime;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
