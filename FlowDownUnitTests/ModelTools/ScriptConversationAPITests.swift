@@ -20,7 +20,12 @@ private func record(_ id: String, _ role: Message.Role, _ text: String, minute: 
     MessageTextRecord(id: id, conversationId: conversation, role: role, creation: referenceDate.addingTimeInterval(minute * 60), document: text, reasoningContent: reasoning)
 }
 
-struct ConversationToolsTests {
+/// The UTF-8 size of a result as JSON, which is how a script that returns it hands it to the model.
+private func jsonBytes(_ value: Any) throws -> Int {
+    try JSONSerialization.data(withJSONObject: value).count
+}
+
+struct ScriptConversationAPITests {
     @Test
     func `recent conversations sort by activity and the first one besides the current is the neighbour`() throws {
         let digests = [digest("old", minutesAgo: 300), digest("current", minutesAgo: 1), digest("next", minutesAgo: 30), digest("fav", minutesAgo: 120, favorite: true)]
@@ -35,18 +40,27 @@ struct ConversationToolsTests {
         let tied = [digest("b", minutesAgo: 5), digest("a", minutesAgo: 5)]
         #expect(ConversationToolsShared.sortedByActivity(tied).map(\.id) == ["a", "b"])
 
-        let request = try MTListConversationsTool.parse(ModelToolArguments(json: "{}"))
+        let request = try ScriptConversationAPI.parseList([])
         #expect(request == .init(limit: 10, includeCurrent: false, favoritesOnly: false))
-        #expect(try MTListConversationsTool.parse(ModelToolArguments(json: #"{"limit":500}"#)).limit == ConversationRecents.limitRange.upperBound)
-        #expect(throws: (any Error).self) { try MTListConversationsTool.parse(ModelToolArguments(json: #"{"include_current":"maybe"}"#)) }
+        #expect(try ScriptConversationAPI.parseList([NSNull()]) == request)
+        #expect(try ScriptConversationAPI.parseList([["limit": 500]]).limit == ConversationRecents.limitRange.upperBound)
+        #expect(try ScriptConversationAPI.parseList([["limit": 0, "includeCurrent": true, "favoritesOnly": NSNull()]]) == .init(limit: 1, includeCurrent: true, favoritesOnly: false))
+        for bad: [Any] in [[["includeCurrent": "maybe"]], [["include_current": true]], [["limit": 2.5]], [["limit": true]], [5], ["recent"]] {
+            #expect(throws: (any Error).self, "\(bad)") { try ScriptConversationAPI.parseList(bad) }
+        }
 
-        let text = MTListConversationsTool.format(selected, summaries: ["next": "Pricing"], request: request, currentID: "current", timeZone: utc)
-        #expect(text.contains("The first one is the neighbouring conversation"))
-        #expect(text.contains("link: [Conversation next](flowdown://conversation/next)") && text.contains("summary: Pricing"))
-        let nextRange = try #require(text.range(of: "Conversation next"))
-        let favRange = try #require(text.range(of: "Conversation fav"))
-        #expect(nextRange.lowerBound < favRange.lowerBound)
-        #expect(MTListConversationsTool.format([], summaries: [:], request: request, currentID: nil).contains("No other conversations"))
+        let items = ScriptConversationAPI.listResult(selected, summaries: ["next": "Pricing"], currentID: "current", timeZone: utc)
+        #expect(items.map { $0["id"] as? String } == ["next", "fav", "old"])
+        let next = try #require(items.first)
+        #expect(next["title"] as? String == "Conversation next" && next["summary"] as? String == "Pricing")
+        #expect(next["link"] as? String == "[Conversation next](flowdown://conversation/next)" && next["url"] as? String == "flowdown://conversation/next")
+        #expect(next["lastActive"] as? String == "2027-01-15 07:30" && next["messageCount"] as? Int == 2 && next["favorite"] as? Bool == false)
+        #expect(next["current"] == nil && items[1]["favorite"] as? Bool == true && items[1]["summary"] == nil)
+        let withCurrent = ScriptConversationAPI.listResult(
+            ConversationRecents.select(digests, currentID: "current", includeCurrent: true, favoritesOnly: false, limit: 10), summaries: [:], currentID: "current",
+        )
+        #expect(withCurrent.first?["id"] as? String == "current" && withCurrent.first?["current"] as? Bool == true && withCurrent.dropFirst().allSatisfy { $0["current"] == nil })
+        #expect(ScriptConversationAPI.listResult([], summaries: [:], currentID: nil).isEmpty)
     }
 
     @Test
@@ -111,22 +125,36 @@ struct ConversationToolsTests {
         )
         #expect(cutShort.stoppedEarly && cutShort.scannedConversations == 1 && cutShort.matches.first?.matchingMessages == ConversationSearch.stopCheckInterval)
 
-        let request = try MTSearchConversationsTool.parse(ModelToolArguments(json: #"{"query":"price"}"#))
-        #expect(request.limit == ConversationSearch.defaultLimit && !request.includeCurrent)
-        #expect(throws: (any Error).self) { try MTSearchConversationsTool.parse(ModelToolArguments(json: "{}")) }
+        let request = try ScriptConversationAPI.parseSearch(["price"])
+        #expect(request == .init(query: "price", terms: ["price"], limit: ConversationSearch.defaultLimit, includeCurrent: false))
+        #expect(try ScriptConversationAPI.parseSearch(["price 39", ["limit": 99, "includeCurrent": true]]) == .init(query: "price 39", terms: ["price", "39"], limit: 20, includeCurrent: true))
+        for bad: [Any] in [[], [""], [NSNull()], [39], ["price", ["query": "x"]], ["price", "limit"]] {
+            #expect(throws: (any Error).self, "\(bad)") { try ScriptConversationAPI.parseSearch(bad) }
+        }
 
-        let text = MTSearchConversationsTool.format(limited, request: request, timeZone: utc)
-        #expect(text.contains("link: [Conversation c0](flowdown://conversation/c0)"))
-        #expect(text.contains("message link: [Conversation c0](flowdown://conversation/c0?message=c0-m)"))
-        #expect(text.contains("[user, 2027-01-15 08:00] price for c0"))
-        #expect(MTSearchConversationsTool.format(cancelled, request: request).contains("stopped early"))
+        let result = ScriptConversationAPI.searchResult(limited, request: request, timeZone: utc)
+        let matches = try #require(result["matches"] as? [[String: Any]])
+        #expect(matches.map { $0["id"] as? String } == ["c0", "c1"] && result["stoppedEarly"] as? Bool == false)
+        #expect(result["searchedConversations"] as? Int == 2 && result["totalConversations"] as? Int == 6)
+        #expect(matches[0]["link"] as? String == "[Conversation c0](flowdown://conversation/c0)" && matches[0]["matchingMessages"] as? Int == 1)
+        let hit = try #require((matches[0]["hits"] as? [[String: Any]])?.first)
+        #expect(hit["link"] as? String == "[Conversation c0](flowdown://conversation/c0?message=c0-m)" && hit["url"] as? String == "flowdown://conversation/c0?message=c0-m")
+        #expect(hit["role"] as? String == "user" && hit["time"] as? String == "2027-01-15 08:00" && hit["snippet"] as? String == "price for c0" && hit["messageId"] as? String == "c0-m")
+        #expect(result["note"] as? String == "Searched 2 of 6 conversations, not counting the current conversation.")
+        let twoAtMost = ScriptConversationAPI.SearchRequest(query: "price", terms: ["price"], limit: 2, includeCurrent: false)
+        #expect(ScriptConversationAPI.searchNote(limited, request: twoAtMost).hasSuffix("Older conversations may match too; raise limit to see them."))
+        let stopped = ScriptConversationAPI.searchResult(cancelled, request: request)
+        #expect(stopped["stoppedEarly"] as? Bool == true && (stopped["note"] as? String)?.contains("stopped early") == true)
+        let titleResult = ScriptConversationAPI.searchResult(titleOnly, request: request)
+        #expect(((titleResult["matches"] as? [[String: Any]])?.first?["titleMatches"] as? Bool) == true)
     }
 
     @Test
     func `read pages by character offset and keeps every result within 64 KB`() throws {
         let first = ConversationReader.slice("abcdefghij", offset: 0, maxCharacters: 4)
         #expect(first.text == "abcd" && first.nextOffset == 4)
-        #expect(ConversationReader.pagingNote(for: first, mode: .paged)?.contains("offset=4") == true)
+        #expect(ConversationReader.pagingNote(for: first, mode: .paged)?.contains("FlowDown.readConversation again with {mode: \"paged\", offset: 4}") == true)
+        #expect(ConversationReader.pagingNote(for: first, mode: .lastReply)?.contains("{mode: \"last_reply\", offset: 4}") == true)
         let last = ConversationReader.slice("abcdefghij", offset: 8, maxCharacters: 4)
         #expect(last.text == "ij" && last.nextOffset == nil)
         let past = ConversationReader.slice("abcdefghij", offset: 50, maxCharacters: 4)
@@ -153,36 +181,57 @@ struct ConversationToolsTests {
         let messages = (0 ..< 40).map {
             record("b\($0)", $0 % 2 == 0 ? .user : .assistant, String(repeating: "价格每月三十九元", count: 400), minute: Double($0), in: "big", reasoning: "SECRET-REASONING")
         }
-        for json in [
-            #"{"conversation_id":"big"}"#,
-            #"{"conversation_id":"big","mode":"paged","max_length":60000,"include_reasoning":true}"#,
-            #"{"conversation_id":"<flowdown://conversation/big>","mode":"last_reply"}"#,
-        ] {
-            let request = try MTReadConversationTool.parse(ModelToolArguments(json: json))
+        let arguments: [[Any]] = [
+            ["big"],
+            [["id": "big", "title": "Conversation big"]],
+            ["big", ["mode": "paged", "maxLength": 60000, "includeReasoning": true]],
+            ["[Conversation big](flowdown://conversation/big)", ["mode": "all", "offset": 1000]],
+            ["<flowdown://conversation/big>", ["mode": "last_reply"]],
+            ["big", ["mode": "lastReply"]],
+        ]
+        for argument in arguments {
+            let request = try ScriptConversationAPI.parseRead(argument)
             #expect(request.conversationID == "big")
-            let rendered = MTReadConversationTool.render(digest: big, messages: messages, attachmentNames: [:], request: request, timeZone: utc)
-            #expect(rendered.output.utf8.count <= ConversationReader.maxOutputBytes)
-            #expect(rendered.output.contains("flowdown://conversation/big"))
+            let read = ScriptConversationAPI.readResult(digest: big, messages: messages, attachmentNames: [:], request: request, timeZone: utc)
+            #expect(try jsonBytes(read.value) <= ConversationReader.maxOutputBytes, "\(argument)")
+            #expect((read.value["text"] as? String)?.utf8.count ?? .max <= ConversationReader.maxBodyBytes)
+            #expect(read.value["link"] as? String == "[Conversation big](flowdown://conversation/big)" && read.value["mode"] as? String == request.mode.rawValue)
+            if request.mode == .lastReply {
+                #expect(read.value["text"] as? String == messages.last?.document && read.value["nextOffset"] is NSNull)
+            } else {
+                #expect(read.slice.nextOffset != nil && read.value["nextOffset"] as? Int == read.slice.nextOffset && (read.value["note"] as? String)?.contains("offset: \(read.slice.endOffset)}") == true)
+            }
         }
 
         let small = [
             record("s1", .user, "What is the price?", minute: 0, in: "small"),
             record("s2", .assistant, "每月 39 元", minute: 1, in: "small", reasoning: "SECRET-REASONING"),
         ]
-        let all = try MTReadConversationTool.parse(ModelToolArguments(json: #"{"conversation_id":"small"}"#))
-        #expect(all.mode == .all && all.offset == 0 && !all.includeReasoning)
-        let transcript = MTReadConversationTool.render(digest: digest("small", minutesAgo: 1), messages: small, attachmentNames: ["s1": ["invoice.pdf"]], request: all, timeZone: utc)
-        #expect(transcript.output.contains("每月 39 元") && transcript.output.contains("invoice.pdf") && !transcript.output.contains("SECRET-REASONING"))
-        #expect(transcript.slice.nextOffset == nil)
-        let reasoning = try MTReadConversationTool.parse(ModelToolArguments(json: #"{"conversation_id":"small","include_reasoning":true}"#))
-        #expect(MTReadConversationTool.render(digest: digest("small", minutesAgo: 1), messages: small, attachmentNames: [:], request: reasoning).output.contains("SECRET-REASONING"))
-        let reply = try MTReadConversationTool.parse(ModelToolArguments(json: #"{"conversation_id":"small","mode":"last_reply"}"#))
-        let replyOutput = MTReadConversationTool.render(digest: digest("small", minutesAgo: 1), messages: small, attachmentNames: [:], request: reply).output
-        #expect(replyOutput.contains("每月 39 元") && !replyOutput.contains("What is the price?"))
+        let smallDigest = digest("small", minutesAgo: 1)
+        let all = try ScriptConversationAPI.parseRead(["small"])
+        #expect(all == .init(conversationID: "small", mode: .all, offset: 0, maxLength: ConversationReader.lengthRange.upperBound, includeReasoning: false))
+        let transcript = ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: ["s1": ["invoice.pdf"]], request: all, timeZone: utc)
+        let smallText = try #require(transcript.value["text"] as? String)
+        #expect(smallText.contains("每月 39 元") && smallText.contains("invoice.pdf") && !smallText.contains("SECRET-REASONING"))
+        #expect(transcript.slice.nextOffset == nil && transcript.value["nextOffset"] is NSNull && transcript.value["note"] == nil)
+        #expect(transcript.value["totalLength"] as? Int == smallText.count && transcript.value["offset"] as? Int == 0 && transcript.value["endOffset"] as? Int == smallText.count)
+        let reasoning = try ScriptConversationAPI.parseRead(["small", ["includeReasoning": true]])
+        #expect((ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: [:], request: reasoning).value["text"] as? String)?.contains("SECRET-REASONING") == true)
+        let reply = try ScriptConversationAPI.parseRead(["small", ["mode": "LAST_REPLY"]])
+        let replyText = try #require(ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: [:], request: reply).value["text"] as? String)
+        #expect(reply.mode == .lastReply && replyText == "每月 39 元")
+        let noReply = ScriptConversationAPI.readResult(digest: smallDigest, messages: Array(small.prefix(1)), attachmentNames: [:], request: reply).value
+        #expect(noReply["text"] as? String == "" && noReply["note"] as? String == "This conversation has no assistant reply yet.")
+        let empty = ScriptConversationAPI.readResult(digest: smallDigest, messages: [], attachmentNames: [:], request: all).value
+        #expect(empty["note"] as? String == "This conversation has no messages yet.")
 
-        #expect(throws: (any Error).self) { try MTReadConversationTool.parse(ModelToolArguments(json: "{}")) }
-        #expect(throws: (any Error).self) { try MTReadConversationTool.parse(ModelToolArguments(json: #"{"conversation_id":"x","mode":"everything"}"#)) }
-        #expect(try MTReadConversationTool.parse(ModelToolArguments(json: #"{"conversation_id":"x","mode":"paged"}"#)).maxLength == ConversationReader.defaultPagedLength)
+        for bad: [Any] in [[], [""], [NSNull()], [42], [["title": "no id"]], ["x", ["mode": "everything"]], ["x", ["offset": -1]], ["x", ["conversation_id": "x"]], ["x", ["includeReasoning": "yes"]]] {
+            #expect(throws: (any Error).self, "\(bad)") { try ScriptConversationAPI.parseRead(bad) }
+        }
+        #expect(throws: (any Error).self) { try ScriptConversationAPI.parseRead(["flowdown://new/x"]) }
+        #expect(try ScriptConversationAPI.parseRead(["x", ["mode": "paged"]]).maxLength == ConversationReader.defaultPagedLength)
+        #expect(try ScriptConversationAPI.parseRead(["x", ["maxLength": 5]]).maxLength == ConversationReader.lengthRange.lowerBound)
+        #expect(try ScriptConversationAPI.parseRead(["x", ["maxLength": 999_999]]).maxLength == ConversationReader.lengthRange.upperBound)
     }
 
     @Test
@@ -293,12 +342,12 @@ struct ConversationToolsTests {
 }
 
 @Suite(.serialized)
-struct ConversationToolsStorageTests {
+struct ScriptConversationAPIStorageTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 
     @Test
     @MainActor
-    func `tools read only chat text and never see deleted conversations`() async throws {
+    func `the API reads only chat text and never sees deleted conversations`() async throws {
         let unique = UUID().uuidString
         let start = Date().addingTimeInterval(-600)
         let kept = sdb.conversationMake { $0.update(\.title, to: "Kept \(unique)") }
@@ -341,24 +390,27 @@ struct ConversationToolsStorageTests {
         let digests = ConversationToolsShared.loadDigests()
         #expect(digests.contains { $0.id == kept.id && $0.messageCount == 2 } && !digests.contains { $0.id == deleted.id })
 
-        let search = try await MTSearchConversationsTool().execute(ModelToolArguments(json: #"{"query":"price \#(unique)","limit":20}"#), context: .headless)
-        #expect(search.text.contains("Kept \(unique)") && !search.text.contains("Deleted \(unique)") && !search.text.contains("is 99 per month"))
-        #expect(!search.text.contains("was 59 before"))
-        #expect(search.text.contains("flowdown://conversation/\(kept.id)?message=\(texts[0].id)"))
+        let api = ScriptConversationAPI(currentID: nil)
+        let search = try api.search(["price \(unique)", ["limit": 20]]) { false }
+        let matches = try #require(search["matches"] as? [[String: Any]])
+        #expect(matches.map { $0["id"] as? String } == [kept.id] && matches.first?["title"] as? String == "Kept \(unique)")
+        let hits = try #require(matches.first?["hits"] as? [[String: Any]])
+        #expect(hits.map { $0["url"] as? String } == ["flowdown://conversation/\(kept.id)?message=\(texts[0].id)"])
+        #expect((hits.first?["snippet"] as? String)?.contains("is 39 per month") == true)
 
-        let read = try await MTReadConversationTool().execute(ModelToolArguments(json: #"{"conversation_id":"\#(kept.id)"}"#), context: .headless)
-        #expect(read.text.contains("Agreed on 39 \(unique)") && !read.text.contains("hidden reasoning") && !read.text.contains("tool output"))
-        await #expect(throws: (any Error).self) {
-            try await MTReadConversationTool().execute(ModelToolArguments(json: #"{"conversation_id":"\#(deleted.id)"}"#), context: .headless)
-        }
+        let read = try api.read([kept.id])
+        let text = try #require(read["text"] as? String)
+        #expect(text.contains("Agreed on 39 \(unique)") && !text.contains("hidden reasoning") && !text.contains("tool output") && read["messageCount"] as? Int == 2)
+        #expect(throws: (any Error).self) { try api.read([deleted.id]) }
 
-        let list = try await MTListConversationsTool().execute(ModelToolArguments(json: #"{"limit":50,"include_current":true}"#), context: .headless)
-        #expect(!list.text.contains("Deleted \(unique)"))
+        let list = try api.list([["limit": 50, "includeCurrent": true]])
+        #expect(list.contains { $0["id"] as? String == kept.id } && !list.contains { $0["id"] as? String == deleted.id })
+        #expect(api.returnedConversations == false, "only calls made through the script functions count")
     }
 
     @Test
     @MainActor
-    func `tools leave out tool-only turns and failed replies, count only what they show, and Shortcuts keep the full transcript`() async throws {
+    func `the API leaves out tool-only turns and failed replies, counts only what it shows, and Shortcuts keep the full transcript`() async throws {
         let unique = UUID().uuidString
         let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 / 60).rounded(.down) * 60 - 3600)
         let placeholder = String(localized: "Thinking finished without output any content.")
@@ -409,47 +461,43 @@ struct ConversationToolsStorageTests {
             #expect(ConversationSearch.hits(in: everything, terms: terms).total == 1, "\(terms)")
             #expect(ConversationSearch.hits(in: shown, terms: terms).total == 0, "\(terms)")
         }
-        let failureSearch = try await MTSearchConversationsTool().execute(
-            ModelToolArguments(json: #"{"query":"\#(unique)-FAILED","include_current":true,"limit":20}"#), context: .headless,
-        )
-        #expect(failureSearch.text.contains("No conversations matched") && !failureSearch.text.contains(conversation.id))
-        let priceSearch = try await MTSearchConversationsTool().execute(
-            ModelToolArguments(json: #"{"query":"price \#(unique)","include_current":true,"limit":20}"#), context: .headless,
-        )
-        #expect(priceSearch.text.contains("Noise \(unique)") && priceSearch.text.contains("messages: 5") && priceSearch.text.contains("matching messages: 1"))
+        let api = ScriptConversationAPI(currentID: nil)
+        let failureSearch = try api.search(["\(unique)-FAILED", ["includeCurrent": true, "limit": 20]]) { false }
+        #expect((failureSearch["matches"] as? [Any])?.isEmpty == true && (failureSearch["note"] as? String)?.hasPrefix("No conversations matched") == true)
+        let priceSearch = try api.search(["price \(unique)", ["includeCurrent": true, "limit": 20]]) { false }
+        let priceMatch = try #require((priceSearch["matches"] as? [[String: Any]])?.first { $0["id"] as? String == conversation.id })
+        #expect(priceMatch["title"] as? String == "Noise \(unique)" && priceMatch["messageCount"] as? Int == 5 && priceMatch["matchingMessages"] as? Int == 1)
 
         let assistantLabel = "**\(String(localized: "Assistant"))**"
         let userLabel = "**\(String(localized: "User"))**"
         func occurrences(of label: String, in text: String) -> Int { text.components(separatedBy: label).count - 1 }
         let hiddenTexts = ["```error", "api.example.com", failure, placeholder, "pondering", "tool output"]
 
-        let read = try await MTReadConversationTool().execute(ModelToolArguments(json: #"{"conversation_id":"\#(conversation.id)"}"#), context: .headless).text
-        #expect(read.contains("messages: 5") && occurrences(of: assistantLabel, in: read) == 2 && occurrences(of: userLabel, in: read) == 3)
+        let fullRead = try api.read([conversation.id])
+        let read = try #require(fullRead["text"] as? String)
+        #expect(fullRead["messageCount"] as? Int == 5 && occurrences(of: assistantLabel, in: read) == 2 && occurrences(of: userLabel, in: read) == 3)
         #expect(read.contains("It is 39 per month \(unique).") && read.contains("chart.png"))
         for hidden in hiddenTexts {
             #expect(!read.contains(hidden), "\(hidden)")
         }
 
-        let reasoningRead = try await MTReadConversationTool().execute(
-            ModelToolArguments(json: #"{"conversation_id":"\#(conversation.id)","include_reasoning":true}"#), context: .headless,
-        ).text
-        #expect(reasoningRead.contains("messages: 6") && reasoningRead.contains("pondering \(unique)") && occurrences(of: assistantLabel, in: reasoningRead) == 3)
+        let reasoningResult = try api.read([conversation.id, ["includeReasoning": true]])
+        let reasoningRead = try #require(reasoningResult["text"] as? String)
+        #expect(reasoningResult["messageCount"] as? Int == 6 && reasoningRead.contains("pondering \(unique)") && occurrences(of: assistantLabel, in: reasoningRead) == 3)
         #expect(!reasoningRead.contains(placeholder) && !reasoningRead.contains("api.example.com"))
 
-        let lastReply = try await MTReadConversationTool().execute(
-            ModelToolArguments(json: #"{"conversation_id":"\#(conversation.id)","mode":"last_reply"}"#), context: .headless,
-        ).text
-        #expect(lastReply.contains("It is 39 per month \(unique).") && !lastReply.contains("api.example.com"))
+        let lastReply = try #require(try api.read([conversation.id, ["mode": "last_reply"]])["text"] as? String)
+        #expect(lastReply == "It is 39 per month \(unique).")
 
         // Paging walks the same filtered transcript the full read returns.
         let digest = ConversationDigest(conversation: conversation, messages: shown)
         let attachments = sdb.attachmentNames(forMessages: shown.map(\.id))
-        func page(offset: Int, length: Int) -> (output: String, slice: ConversationTextSlice) {
-            let request = MTReadConversationTool.Request(conversationID: conversation.id, mode: .paged, offset: offset, maxLength: length, includeReasoning: false)
-            return MTReadConversationTool.render(digest: digest, messages: shown, attachmentNames: attachments, request: request)
+        func page(offset: Int, length: Int) -> (value: [String: Any], slice: ConversationTextSlice) {
+            let request = ScriptConversationAPI.ReadRequest(conversationID: conversation.id, mode: .paged, offset: offset, maxLength: length, includeReasoning: false)
+            return ScriptConversationAPI.readResult(digest: digest, messages: shown, attachmentNames: attachments, request: request)
         }
         let whole = page(offset: 0, length: ConversationReader.lengthRange.upperBound)
-        #expect(whole.slice.nextOffset == nil && read.contains(whole.slice.text))
+        #expect(whole.slice.nextOffset == nil && whole.slice.text == read)
         var offset = 0
         var pages = ""
         while true {
@@ -457,7 +505,7 @@ struct ConversationToolsStorageTests {
             #expect(next.slice.startOffset == offset && next.slice.totalLength == whole.slice.totalLength)
             pages += next.slice.text
             guard let following = next.slice.nextOffset else { break }
-            #expect(next.output.contains("offset=\(following)"))
+            #expect(next.value["nextOffset"] as? Int == following && (next.value["note"] as? String)?.hasSuffix("{mode: \"paged\", offset: \(following)} to continue.") == true)
             offset = following
         }
         #expect(pages == whole.slice.text)
@@ -481,6 +529,90 @@ struct ConversationToolsStorageTests {
         ].joined(separator: "\n\n")
         #expect(try ShortcutUtilities.conversationTranscript(for: conversation) == expected)
         #expect(try ShortcutUtilities.latestReply(for: conversation) == ReplyErrorDocument.document(for: failure))
+    }
+
+    @Test
+    @MainActor
+    func `one FlowDown Script run searches, reads and lists around the current conversation and still reaches Objective-C`() async throws {
+        let unique = UUID().uuidString
+        try await ConvTest.withSession(title: "Current \(unique)") { current, session in
+            let neighbour = sdb.conversationMake { $0.update(\.title, to: "Pricing \(unique)") }
+            defer { ConversationManager.shared.deleteConversation(identifier: neighbour.id) }
+            let start = Date().addingTimeInterval(-300)
+            let question = sdb.makeMessage(with: neighbour.id) {
+                $0.update(\.role, to: .user)
+                $0.update(\.creation, to: start)
+                $0.update(\.document, to: "我们定的价格是 每月 39 元 \(unique)")
+            }
+            let answer = sdb.makeMessage(with: neighbour.id) {
+                $0.update(\.role, to: .assistant)
+                $0.update(\.creation, to: start.addingTimeInterval(60))
+                $0.update(\.document, to: "好的，每月 39 元。")
+            }
+            sdb.messagePut(messages: [question, answer])
+            ConvTest.append(session, .user, "去隔壁对话找一下我们定的价格 \(unique)")
+
+            let tool = MTFlowDownScriptTool()
+            let context = ModelToolContext(session: session, row: nil)
+            let script = """
+            var found = FlowDown.searchConversations('\(unique)');
+            var match = found.matches[0];
+            var reply = FlowDown.readConversation(match, {mode: 'last_reply'});
+            var transcript = FlowDown.readConversation(match.hits[0].link);
+            var listed = FlowDown.listConversations({limit: 50});
+            var everything = FlowDown.listConversations({limit: 50, includeCurrent: true});
+            var errors = [
+              function () { FlowDown.readConversation('missing-\(unique)'); },
+              function () { FlowDown.listConversations({limit: 'many'}); },
+              function () { FlowDown.searchConversations(''); },
+              function () { FlowDown.readConversation(ObjC.classes.NSObject.new()); },
+            ].map(function (f) { try { f(); return 'no error'; } catch (e) { return e.message; } });
+            console.log(match.title);
+            ({
+              matches: found.matches.map(function (m) { return m.id; }),
+              arrays: Array.isArray(found.matches) && Array.isArray(match.hits),
+              hit: match.hits[0].url,
+              reply: reply.text,
+              transcript: transcript.text.indexOf('我们定的价格是 每月 39 元') >= 0 && transcript.nextOffset === null,
+              listed: listed.some(function (c) { return c.id === match.id; }),
+              listedCurrent: listed.some(function (c) { return c.id === '\(current.id)'; }),
+              current: everything.filter(function (c) { return c.current === true; }).map(function (c) { return c.id; }),
+              brightness: typeof ObjC.use('UIScreen').mainScreen().brightness(),
+              frozen: Object.isFrozen(FlowDown),
+              errors: errors
+            })
+            """
+            let output = try await tool.execute(ModelToolArguments(object: ["script": script, "timeout": 30]), context: context).text
+            let prefix = "Console output:\nPricing \(unique)\n\nResult: "
+            let suffix = "\n\n" + ConversationToolsShared.linkInstruction
+            #expect(output.hasPrefix(prefix) && output.hasSuffix(suffix), "\(output)")
+            let body = String(output.dropFirst(prefix.count).dropLast(suffix.count))
+            let result = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+            #expect(result["matches"] as? [String] == [neighbour.id] && result["arrays"] as? Bool == true)
+            #expect(result["hit"] as? String == "flowdown://conversation/\(neighbour.id)?message=\(question.id)")
+            #expect(result["reply"] as? String == "好的，每月 39 元。" && result["transcript"] as? Bool == true)
+            #expect(result["listed"] as? Bool == true && result["listedCurrent"] as? Bool == false && result["current"] as? [String] == [current.id])
+            #expect(result["brightness"] as? String == "number" && result["frozen"] as? Bool == true)
+            #expect(result["errors"] as? [String] == [
+                "Conversation not found. It may have been deleted.",
+                "limit must be an integer.",
+                "searchConversations needs a query string, such as searchConversations('price').",
+                "An argument of FlowDown.readConversation is an Objective-C object, which cannot be passed here",
+            ])
+
+            // Without a conversation of its own nothing is left out, and a run that returned no conversations gets no reminder.
+            let headless = try await tool.execute(ModelToolArguments(object: ["script": "FlowDown.searchConversations('\(unique)').matches.map(function (m) { return m.id; }).sort()"]), context: .headless)
+            let both = [current.id, neighbour.id].sorted()
+            #expect(headless.text.hasPrefix("Result: [\"\(both[0])\",\"\(both[1])\"]") && headless.text.hasSuffix(suffix))
+            let quiet = try await tool.execute(ModelToolArguments(object: ["script": "try { FlowDown.readConversation('missing-\(unique)') } catch (e) { e.message }"]), context: context)
+            #expect(quiet.text == "Result: Conversation not found. It may have been deleted.")
+            do {
+                _ = try await tool.execute(ModelToolArguments(object: ["script": "FlowDown.readConversation('missing-\(unique)')"]), context: context)
+                Issue.record("expected the read to fail")
+            } catch {
+                #expect(error.localizedDescription.contains("Conversation not found. It may have been deleted."))
+            }
+        }
     }
 
     @Test

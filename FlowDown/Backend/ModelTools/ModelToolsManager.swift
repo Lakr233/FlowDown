@@ -12,12 +12,11 @@ final class ModelToolsManager {
             MTQueryCalendarTool(), MTAddCalendarTool(), MTUpdateCalendarTool(), MTDeleteCalendarTool(),
             MTQueryReminderTool(), MTAddReminderTool(), MTUpdateReminderTool(), MTDeleteReminderTool(),
             MTWebScraperTool(),
-            MTListConversationsTool(), MTSearchConversationsTool(), MTReadConversationTool(),
         ]
         #if !targetEnvironment(macCatalyst)
             registry.append(MTLocationTool())
         #endif
-        registry.append(MTScriptTool())
+        registry.append(MTFlowDownScriptTool())
         tools = registry
         assert(Set(tools.map { $0.functionName }).count == tools.count)
         ModelToolAuthorization.migrateLegacySetting()
@@ -26,7 +25,6 @@ final class ModelToolsManager {
     var enabledTools: [any ConfigurableModelTool] { tools.filter { $0.isEnabled } }
     var calendarTools: [any ConfigurableModelTool] { tools.filter { $0.group == .calendar } }
     var reminderTools: [any ConfigurableModelTool] { tools.filter { $0.group == .reminders } }
-    var conversationTools: [any ConfigurableModelTool] { tools.filter { $0.group == .conversations } }
     var configurableTools: [any ConfigurableModelTool] { tools.filter { $0.group == nil } }
 
     func makeToolSet() async -> ModelToolSet {
@@ -41,13 +39,6 @@ final class ModelToolsManager {
 
     static var remindersToggle: ConfigurableToggleActionView {
         groupToggle(shared.reminderTools, "checklist", "Reminders", "Allows LLM to view, create, update, and delete your reminders.")
-    }
-
-    static var conversationsToggle: ConfigurableToggleActionView {
-        groupToggle(
-            shared.conversationTools, "bubble.left.and.bubble.right", "Conversations",
-            "Allows LLM to find and read your other conversations. What it reads is sent to your model provider.",
-        )
     }
 
     private static func groupToggle(

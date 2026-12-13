@@ -124,7 +124,6 @@ extension ChatView: RichEditorView.Delegate {
         let builtin = [
             groupAction(String(localized: "Calendar Tools"), icon: "calendar", tools: ModelToolsManager.shared.calendarTools),
             groupAction(String(localized: "Reminder Tools"), icon: "checklist", tools: ModelToolsManager.shared.reminderTools),
-            groupAction(String(localized: "Conversation Tools"), icon: "bubble.left.and.bubble.right", tools: ModelToolsManager.shared.conversationTools),
         ] + ModelToolsManager.shared.configurableTools.map { tool in
             toggleAction(tool.interfaceName, icon: tool.interfaceIcon, on: tool.isEnabled) {
                 tool.isEnabled.toggle()

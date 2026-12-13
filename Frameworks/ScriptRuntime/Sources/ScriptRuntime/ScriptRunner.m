@@ -22,7 +22,7 @@ static double const FDWatchdogSlice = 0.05;
 /// interrupted is waited for before the outcome is reported without it.
 static NSTimeInterval const FDTimeoutGrace = 2;
 static NSTimeInterval const FDCancelGrace = 0.5;
-static NSString *const FDScriptName = @"use_script.js";
+static NSString *const FDScriptName = @"flowdown_script.js";
 
 // MARK: - Interruption
 
@@ -91,6 +91,7 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
 @implementation FDScriptRunner {
     NSString *_source;
     NSTimeInterval _timeout;
+    NSDictionary<NSString *, NSDictionary<NSString *, FDScriptHostFunction> *> *_globals;
     os_unfair_lock _lock;
     void (^_completion)(FDScriptOutcome *);
     BOOL _started;
@@ -111,9 +112,16 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
 }
 
 - (instancetype)initWithSource:(NSString *)source timeout:(NSTimeInterval)timeout {
+    return [self initWithSource:source timeout:timeout globals:@{}];
+}
+
+- (instancetype)initWithSource:(NSString *)source
+                       timeout:(NSTimeInterval)timeout
+                       globals:(NSDictionary<NSString *, NSDictionary<NSString *, FDScriptHostFunction> *> *)globals {
     self = [super init];
     if (self) {
         _source = [source copy];
+        _globals = [globals copy] ?: @{};
         _timeout = isfinite(timeout) && timeout > 0 ? MIN(timeout, 3600) : 10;
         _lock = OS_UNFAIR_LOCK_INIT;
         _console = [NSMutableString string];
@@ -201,12 +209,12 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
     @autoreleasepool {
         JSVirtualMachine *machine = [[JSVirtualMachine alloc] init];
         JSContext *context = [[JSContext alloc] initWithVirtualMachine:machine];
-        context.name = @"use_script";
+        context.name = @"flowdown_script";
         // The limit only reliably covers code compiled after it is set, so it
         // goes on before the context runs anything.
         FDSetExecutionTimeLimit setLimit = FDExecutionTimeLimit();
         if (setLimit) setLimit(JSContextGetGroup(context.JSGlobalContextRef), FDWatchdogSlice, FDShouldTerminate, (__bridge void *)self);
-        FDScriptBridge *bridge = [[FDScriptBridge alloc] initWithContext:context host:self];
+        FDScriptBridge *bridge = [[FDScriptBridge alloc] initWithContext:context host:self globals:_globals];
         NSString *installFailure = [bridge install];
         if (installFailure) {
             text = installFailure;

@@ -500,11 +500,48 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
     return nil;
 }
 
+// MARK: - Host calls
+
+/// Names a host global may not take: the runtime's own.
+static NSSet<NSString *> *FDReservedGlobals(void) {
+    static NSSet *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = [NSSet setWithArray:@[ @"ObjC", @"console", @"print" ]];
+    });
+    return names;
+}
+
+@interface FDScriptHostCall ()
+- (instancetype)initWithArguments:(NSArray *)arguments host:(id<FDScriptBridgeHost>)host;
+@end
+
+@implementation FDScriptHostCall {
+    __weak id<FDScriptBridgeHost> _host;
+}
+
+- (instancetype)initWithArguments:(NSArray *)arguments host:(id<FDScriptBridgeHost>)host {
+    self = [super init];
+    if (self) {
+        _arguments = [arguments copy];
+        _host = host;
+    }
+    return self;
+}
+
+- (BOOL)shouldStop {
+    id<FDScriptBridgeHost> host = _host;
+    return !host || [host scriptShouldStop];
+}
+
+@end
+
 // MARK: - Bridge
 
 @implementation FDScriptBridge {
     JSContext *_context;
     __weak id<FDScriptBridgeHost> _host;
+    NSDictionary<NSString *, NSDictionary<NSString *, FDScriptHostFunction> *> *_globals;
     JSValue *_wrap;
     JSValue *_describe;
     JSValue *_objectPrototype;
@@ -515,11 +552,18 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
     return FDRefusal(selector);
 }
 
-- (instancetype)initWithContext:(JSContext *)context host:(id<FDScriptBridgeHost>)host {
+- (instancetype)initWithContext:(JSContext *)context
+                           host:(id<FDScriptBridgeHost>)host
+                        globals:(NSDictionary<NSString *, NSDictionary<NSString *, FDScriptHostFunction> *> *)globals {
     self = [super init];
     if (self) {
         _context = context;
         _host = host;
+        NSMutableDictionary *kept = [NSMutableDictionary dictionary];
+        [globals enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSDictionary<NSString *, FDScriptHostFunction> *functions, BOOL *stop) {
+            if (name.length && functions.count && ![FDReservedGlobals() containsObject:name]) kept[name] = [functions copy];
+        }];
+        _globals = kept;
         _objects = [NSMutableArray array];
     }
     return self;
@@ -557,9 +601,20 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
             [weakSelf emit:line];
         }
     };
+    natives[@"call"] = ^JSValue *(NSString *space, NSString *name, JSValue *arguments) {
+        JSValue *result;
+        @autoreleasepool {
+            result = [weakSelf callGlobal:space function:name arguments:arguments];
+        }
+        return result;
+    };
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *spaces = [NSMutableDictionary dictionary];
+    [_globals enumerateKeysAndObjectsUsingBlock:^(NSString *space, NSDictionary *functions, BOOL *stop) {
+        spaces[space] = [functions.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    }];
     _objectPrototype = context[@"Object"][@"prototype"];
     JSValue *setup = [context evaluateScript:FDPreludeSource() withSourceURL:[NSURL URLWithString:@"prelude.js"]];
-    JSValue *exports = context.exception ? nil : [setup callWithArguments:@[ context.globalObject, natives ]];
+    JSValue *exports = context.exception ? nil : [setup callWithArguments:@[ context.globalObject, natives, spaces ]];
     if (context.exception || !exports.isObject) {
         NSString *message = context.exception ? [context.exception toString] : nil;
         context.exception = nil;
@@ -625,11 +680,15 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
 }
 
 /// A value from the script as Objective-C receives it. Wrapped objects are
-/// unwrapped, and arrays and plain objects become collections. Every value
-/// counts against the budget, holes and scalars included, and a collection's
-/// size is checked before it is walked: the walk is native code, which the
-/// time limit cannot interrupt.
-- (id)objectFromValue:(JSValue *)value depth:(NSUInteger)depth count:(NSUInteger *)count problem:(NSString **)problem {
+/// unwrapped where `handles` allows them, and arrays and plain objects become
+/// collections. Every value counts against the budget, holes and scalars
+/// included, and a collection's size is checked before it is walked: the walk
+/// is native code, which the time limit cannot interrupt.
+- (id)objectFromValue:(JSValue *)value
+                depth:(NSUInteger)depth
+                count:(NSUInteger *)count
+              handles:(BOOL)handles
+              problem:(NSString **)problem {
     *count += 1;
     if (*count > FDConversionCountLimit) {
         *problem = @"is too large or too deeply nested to convert";
@@ -653,6 +712,10 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
     }
     JSValue *handle = value[@"$handle"];
     if (handle.isNumber) {
+        if (!handles) {
+            *problem = @"is an Objective-C object, which cannot be passed here";
+            return nil;
+        }
         id object = [self objectForHandle:handle];
         if (!object) *problem = @"is not an object this script received";
         return object;
@@ -678,7 +741,7 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
         NSUInteger total = (NSUInteger)length;
         NSMutableArray *array = [NSMutableArray arrayWithCapacity:total];
         for (NSUInteger index = 0; index < total; index++) {
-            id element = [self objectFromValue:[value valueAtIndex:index] depth:depth + 1 count:count problem:problem];
+            id element = [self objectFromValue:[value valueAtIndex:index] depth:depth + 1 count:count handles:handles problem:problem];
             if (*problem) return nil;
             [array addObject:element ?: NSNull.null];
         }
@@ -705,7 +768,7 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
     NSMutableDictionary *dictionary = [NSMutableDictionary dictionaryWithCapacity:total];
     for (size_t index = 0; index < total && !*problem; index++) {
         NSString *key = CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, JSPropertyNameArrayGetNameAtIndex(names, index)));
-        id element = [self objectFromValue:value[key] depth:depth + 1 count:count problem:problem];
+        id element = [self objectFromValue:value[key] depth:depth + 1 count:count handles:handles problem:problem];
         if (!*problem) dictionary[key] = element ?: NSNull.null;
     }
     JSPropertyNameArrayRelease(names);
@@ -734,7 +797,7 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
         }
         NSUInteger count = 0;
         NSString *issue = nil;
-        id object = [self objectFromValue:value depth:0 count:&count problem:&issue];
+        id object = [self objectFromValue:value depth:0 count:&count handles:YES problem:&issue];
         if (issue) {
             [self fail:problem(issue)];
             return NO;
@@ -859,6 +922,39 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
 
 - (void)emit:(NSString *)line {
     [_host scriptDidPrint:line ?: @""];
+}
+
+/// Runs a host function on this thread with the script's arguments as plain
+/// Foundation values and hands its result back as plain JavaScript values.
+- (JSValue *)callGlobal:(NSString *)space function:(NSString *)name arguments:(JSValue *)arguments {
+    if ([self stopped]) return [self fail:@"The script was stopped"];
+    FDScriptHostFunction function = _globals[space][name];
+    if (!function) return [self fail:[NSString stringWithFormat:@"%@.%@ is not a function", space, name]];
+    NSUInteger count = 0;
+    NSString *problem = nil;
+    id converted = [self objectFromValue:arguments depth:0 count:&count handles:NO problem:&problem];
+    if (problem) return [self fail:[NSString stringWithFormat:@"An argument of %@.%@ %@", space, name, problem]];
+    NSArray *list = FDIsKind(converted, NSArray.class) ? converted : @[];
+    FDScriptHostCall *call = [[FDScriptHostCall alloc] initWithArguments:list host:_host];
+    id result = nil;
+    NSString *raised = nil;
+    @try {
+        result = function(call);
+    } @catch (NSException *exception) {
+        raised = [NSString stringWithFormat:@"%@.%@ raised %@: %@", space, name, exception.name, exception.reason ?: @""];
+    } @catch (id thrown) {
+        raised = [NSString stringWithFormat:@"%@.%@ raised an instance of %s", space, name, object_getClassName(thrown)];
+    } @catch (...) {
+        raised = [NSString stringWithFormat:@"%@.%@ raised a non-Objective-C exception", space, name];
+    }
+    if (raised) return [self fail:raised];
+    if ([self stopped]) return [self fail:@"The script was stopped"];
+    if (FDIsKind(result, NSError.class)) {
+        NSString *message = [(NSError *)result localizedDescription];
+        return [self fail:message.length ? message : [NSString stringWithFormat:@"%@.%@ failed", space, name]];
+    }
+    if (!result) return [self undefined];
+    return [JSValue valueWithObject:result inContext:_context];
 }
 
 - (JSValue *)inspect:(JSValue *)handle aspect:(int)aspect {
@@ -1075,10 +1171,12 @@ static NSString *FDFormatsRefusalOnMain(id argument) {
 /// `obj.setValue_forKey_(v, k)` sends `setValue:forKey:`, `obj.count()` sends
 /// `count`, `obj.objectAtIndex(0)` sends `objectAtIndex:` and
 /// `obj['setValue:forKey:'](v, k)` sends the name as written. Leading
-/// underscores belong to the name (`_setFlag_` is `_setFlag:`).
+/// underscores belong to the name (`_setFlag_` is `_setFlag:`). Each host
+/// global is a frozen object of functions that hand their arguments to the
+/// host and return what it returns.
 static NSString *FDPreludeSource(void) {
     return
-    @"(function (global, native) {\n"
+    @"(function (global, native, spaces) {\n"
     @"  'use strict';\n"
     @"  var slice = Array.prototype.slice;\n"
     @"  function selectorFor(name, count) {\n"
@@ -1152,6 +1250,13 @@ static NSString *FDPreludeSource(void) {
     @"      if (typeof key !== 'string' || key.charAt(0) === '$' || ignored[key]) return undefined;\n"
     @"      return ObjC.use(key);\n"
     @"    },\n"
+    @"  });\n"
+    @"  Object.keys(spaces).forEach(function (space) {\n"
+    @"    var api = {};\n"
+    @"    spaces[space].forEach(function (name) {\n"
+    @"      api[name] = function () { return native.call(space, name, slice.call(arguments)); };\n"
+    @"    });\n"
+    @"    global[space] = Object.freeze(api);\n"
     @"  });\n"
     @"  global.ObjC = Object.freeze(ObjC);\n"
     @"  global.console = Object.freeze({ log: log, info: log, warn: log, error: log, debug: log });\n"

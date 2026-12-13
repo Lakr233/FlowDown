@@ -1,25 +1,34 @@
 #import <Foundation/Foundation.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 
+#import "ScriptRuntime.h"
+
 NS_ASSUME_NONNULL_BEGIN
 
-/// The run the bridge reports to. Called on the script thread only.
+/// The run the bridge reports to. Called on the script thread, except that a
+/// host function may ask `scriptShouldStop` from a thread of its own.
 @protocol FDScriptBridgeHost <NSObject>
 /// YES once the run was cancelled or its time is up; the bridge then refuses
-/// further calls so a script looping over Objective-C ends too.
+/// further calls so a script looping over Objective-C ends too. Safe on any
+/// thread.
 - (BOOL)scriptShouldStop;
 - (void)scriptDidPrint:(NSString *)line;
 @end
 
-/// Installs `ObjC`, `console` and `print` into one context and carries the
-/// script's Objective-C calls out. Lives on the script thread; every message
-/// to an Objective-C object the script reached is sent on the main thread.
+/// Installs `ObjC`, `console`, `print` and the host's globals into one
+/// context and carries the script's Objective-C calls out. Lives on the
+/// script thread; every message to an Objective-C object the script reached
+/// is sent on the main thread, and every host function runs on the script
+/// thread.
 @interface FDScriptBridge : NSObject
 
 /// Why a script may not send `selector`, or nil when it may.
 + (nullable NSString *)refusalForSelector:(NSString *)selector;
 
-- (instancetype)initWithContext:(JSContext *)context host:(id<FDScriptBridgeHost>)host NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithContext:(JSContext *)context
+                           host:(id<FDScriptBridgeHost>)host
+                        globals:(NSDictionary<NSString *, NSDictionary<NSString *, FDScriptHostFunction> *> *)globals
+    NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// Evaluates the prelude. Returns an error message when it could not.

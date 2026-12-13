@@ -1,0 +1,122 @@
+import ChatClientKit
+import ConfigurableKit
+import Foundation
+import ScriptRuntime
+
+/// A function a script can call, as the Objective-C block `ScriptRunner` stores.
+/// Host dictionaries are built with this type, not `ScriptHostFunction`: Swift does not
+/// turn closures inside a dictionary into blocks when it bridges the dictionary, and the cast traps.
+typealias ScriptHostBlock = @convention(block) @Sendable (ScriptHostCall) -> Any?
+
+/// FlowDown Script: runs a short JavaScript snippet that reads the user's conversations through
+/// `FlowDown` and talks to the app through Objective-C.
+/// Every run asks the user first, whatever the Require Confirmation setting says.
+final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
+    static let defaultTimeout = 10
+    static let timeoutRange = 1 ... 60
+
+    struct Request: Equatable {
+        let script: String
+        let timeout: Int
+    }
+
+    var access: ModelToolAccess { .code }
+    var toolName: String { "flowdown_script" }
+    var toolDescription: String {
+        """
+        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may deny it, so do what you need in one run.
+        Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
+
+        Conversations: FlowDown functions return plain objects and arrays right away, so one script can chain them; bad arguments throw. Deleted conversations never appear.
+        - FlowDown.listConversations({limit, includeCurrent, favoritesOnly}) returns [{id, title, link, url, lastActive, messageCount, favorite, summary}], most recently active first (limit default 10, 1 to 50). The current conversation is left out unless includeCurrent is true, so the first item is the neighbouring conversation: the one the user used most recently besides this one. Start there when the user refers to "the other chat", "the previous conversation" or "next door".
+        - FlowDown.searchConversations(query, {limit, includeCurrent}) finds conversations whose title or message text contains every space-separated keyword (case-insensitive), most recently active first (limit default 5, 1 to 20). Returns {matches: [{id, title, link, lastActive, matchingMessages, hits: [{role, time, snippet, link}]}], note}: up to 3 hits per conversation with the text around each, and a hit's link also scrolls to that message. Use short keywords in the language the conversation was likely held in.
+        - FlowDown.readConversation(idOrLink, {mode, offset, maxLength, includeReasoning}) returns {title, link, lastActive, messageCount, text, nextOffset, note}. mode "all" (default) is the transcript from the start, "last_reply" only the latest assistant reply, "paged" maxLength characters (default 24000, 1000 to 60000) from offset. Text only: attachments appear as file names, and reasoning is left out unless includeReasoning is true. At most 64 KB per call; when nextOffset is not null, note says how to read on.
+        \(ConversationToolsShared.linkInstruction)
+        Example, finding the price agreed in the conversation next door:
+        var next = FlowDown.listConversations({limit: 1})[0];
+        if (!next) return 'No other conversations';
+        var chat = FlowDown.readConversation(next.id);
+        return next.link + ' (last active ' + next.lastActive + ')\\n' + chat.text;
+
+        Objective-C: ObjC.use('UIScreen') or ObjC.classes.UIScreen gives a class. Methods are called by name: an underscore stands for a colon (dict.setValue_forKey_(1, 'k')), a bare name takes one colon per argument (array.objectAtIndex(0)), and a quoted selector is used as written (dict['setValue:forKey:'](1, 'k')).
+        Strings, numbers, booleans and dates come back as JavaScript values and nil as null; other objects stay wrapped: $value converts a collection, $class names the class, $isClass tells a class from an instance. JavaScript arrays and objects are converted where an object is expected.
+        Refused with an error: struct arguments or return values (frame, bounds); pointer arguments other than null; blocks; variadic methods (stringWithFormat:, arrayWithObjects:, appendFormat:); retain, release, autorelease and dealloc; and calls that would block the app (run loops, wait, lock and sleep methods, synchronous URL loading such as dataWithContentsOfURL:). Integer arguments must be whole numbers that fit the parameter's type.
+        Each Objective-C call runs on the main thread. A bad call can crash the app, so prefer read-only calls.
+        Example: ObjC.use('UIScreen').mainScreen().brightness()
+        """
+    }
+    var parameters: [ModelToolParameter] {
+        [
+            .str("script", "JavaScript source to run.", required: true),
+            .int("timeout", "Seconds before the script is stopped (default: 10, range: 1 to 60)."),
+        ]
+    }
+    /// Off until the user turns it on, on fresh installs and upgrades alike.
+    static var controlObject: ConfigurableObject {
+        toggleObject(
+            "curlybraces", "FlowDown Script",
+            "Allows LLM to run scripts that read your other conversations and call into the app. Asks every time. May crash the app. What it reads is sent to your model provider.",
+            "wiki.qaq.ModelTools.FlowDownScriptTool.enabled", defaultValue: false,
+        )
+    }
+
+    /// The card shows the script itself and the time limit that will apply, after clamping.
+    func approvalSummary(for arguments: ModelToolArguments) async -> String? {
+        guard let request = try? Self.parse(arguments) else { return nil }
+        return String(localized: "Time limit: \(request.timeout) seconds")
+    }
+
+    func approvalCode(for arguments: ModelToolArguments) -> String? {
+        try? Self.parse(arguments).script
+    }
+
+    func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput {
+        let request = try Self.parse(arguments)
+        let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
+        let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: conversations.functions])
+        try Task.checkCancellation()
+        return try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations)
+    }
+
+    static func parse(_ arguments: ModelToolArguments) throws -> Request {
+        let script = try arguments.requireNonEmpty("script", error: String(localized: "A script is required."))
+        let timeout = try arguments.presentInt("timeout", error: String(localized: "timeout must be an integer."))
+            .map { min(max($0, timeoutRange.lowerBound), timeoutRange.upperBound) } ?? defaultTimeout
+        return Request(script: script, timeout: timeout)
+    }
+
+    /// Never blocks the calling thread: the script runs on a thread of its own and sends its Objective-C messages on the main thread.
+    static func run(_ request: Request, globals: [String: [String: ScriptHostBlock]] = [:]) async -> ScriptOutcome {
+        let runner = ScriptRunner(source: request.script, timeout: TimeInterval(request.timeout), globals: globals)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                runner.start { continuation.resume(returning: $0) }
+            }
+        } onCancel: {
+            runner.cancel()
+        }
+    }
+
+    /// When the script read conversations, the result ends with the reminder to cite them as links.
+    static func output(for outcome: ScriptOutcome, timeout: Int, citesConversations: Bool = false) throws -> ModelToolOutput {
+        let console = outcome.console.trimmingCharacters(in: .newlines)
+        let printed = console.isEmpty ? nil : "Console output:\n\(console)"
+        switch outcome.status {
+        case .succeeded:
+            let reminder = citesConversations ? ConversationToolsShared.linkInstruction : nil
+            return ModelToolOutput(text: [printed, "Result: \(outcome.text)", reminder].compactMap(\.self).joined(separator: "\n\n"))
+        case .failed:
+            throw ModelToolError.failure([outcome.text, printed].compactMap(\.self).joined(separator: "\n\n"))
+        case .timedOut:
+            // Not halted: the script is stuck in a call the time limit cannot interrupt.
+            let message = outcome.halted
+                ? String(localized: "The script did not finish within \(timeout) seconds and was stopped.")
+                : String(localized: "The script did not finish within \(timeout) seconds and could not be stopped. It may still be running.")
+            throw ModelToolError.failure([message, printed].compactMap(\.self).joined(separator: "\n\n"))
+        case .cancelled:
+            throw CancellationError()
+        @unknown default:
+            throw ModelToolError.failure(outcome.text)
+        }
+    }
+}
