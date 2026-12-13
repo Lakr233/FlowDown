@@ -49739,6 +49739,12 @@
             "state" : "translated",
             "value" : "查看详情"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看詳情"
+          }
         }
       }
     },
@@ -67232,58 +67238,6 @@
         }
       }
     },
-    "Script" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Script"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Skript"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Script"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Script"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "スクリプト"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "스크립트"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "脚本"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "腳本"
-          }
-        }
-      }
-    },
     "Timeout (Seconds)" : {
       "localizations" : {
         "en" : {
@@ -67332,110 +67286,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "逾時（秒）"
-          }
-        }
-      }
-    },
-    "The script did not finish within %lld seconds and was stopped." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The script did not finish within %lld seconds and was stopped."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Das Skript wurde nicht innerhalb von %lld Sekunden fertig und wurde gestoppt."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "El script no terminó en %lld segundos y se detuvo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Le script ne s’est pas terminé en %lld secondes et a été arrêté."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "スクリプトが %lld 秒以内に終わらなかったため停止しました。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "스크립트가 %lld초 안에 끝나지 않아 중지했습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "脚本未在 %lld 秒内完成，已停止运行。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "腳本未在 %lld 秒內完成，已停止執行。"
-          }
-        }
-      }
-    },
-    "A script is required." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A script is required."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ein Skript ist erforderlich."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se requiere un script."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un script est requis."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "スクリプトが必要です。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "스크립트가 필요합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "需要提供脚本。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "需要提供腳本。"
           }
         }
       }
@@ -67592,214 +67442,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "模型給出的理由"
-          }
-        }
-      }
-    },
-    "The script did not finish within %lld seconds and could not be stopped. It may still be running." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The script did not finish within %lld seconds and could not be stopped. It may still be running."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Das Skript wurde nicht innerhalb von %lld Sekunden fertig und konnte nicht gestoppt werden. Es läuft möglicherweise noch."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "El script no terminó en %lld segundos y no se pudo detener. Es posible que siga en ejecución."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Le script ne s’est pas terminé en %lld secondes et n’a pas pu être arrêté. Il est peut-être encore en cours d’exécution."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "スクリプトが %lld 秒以内に終わらず、停止できませんでした。まだ実行中の可能性があります。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "스크립트가 %lld초 안에 끝나지 않았고 중지할 수 없었습니다. 아직 실행 중일 수 있습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "脚本未在 %lld 秒内完成，且无法停止，可能仍在运行。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "腳本未在 %lld 秒內完成，且無法停止，可能仍在執行。"
-          }
-        }
-      }
-    },
-    "FlowDown Script" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Script"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Script"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Script"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Script"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Script"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FlowDown Script"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "复杂功能"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "複雜功能"
-          }
-        }
-      }
-    },
-    "Allows LLM to run scripts that read your other conversations and call into the app. Asks every time. May crash the app. What it reads is sent to your model provider." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Allows LLM to run scripts that read your other conversations and call into the app. Asks every time. May crash the app. What it reads is sent to your model provider."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Erlaubt dem LLM, Skripte auszuführen, die deine anderen Unterhaltungen lesen und auf die App zugreifen. Fragt jedes Mal nach. Kann die App zum Absturz bringen. Was es liest, wird an deinen Modellanbieter gesendet."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Permite que el LLM ejecute scripts que leen tus otras conversaciones y acceden a la app. Pregunta cada vez. Puede hacer que la app se cierre. Lo que lee se envía a tu proveedor del modelo."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Autorise le LLM à exécuter des scripts qui lisent vos autres conversations et agissent dans l’app. Demande à chaque fois. Peut faire planter l’app. Ce qu’il lit est envoyé à votre fournisseur de modèle."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "LLM がほかの会話を読み取り、アプリ内部を呼び出すスクリプトを実行できるようにします。毎回確認します。アプリがクラッシュする可能性があります。読み取った内容はモデルの提供元に送信されます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "LLM이 다른 대화를 읽고 앱 내부를 호출하는 스크립트를 실행하도록 허용합니다. 매번 확인합니다. 앱이 충돌할 수 있습니다. 읽은 내용은 모델 제공업체로 전송됩니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "允许大语言模型运行脚本，读取你的其他对话并调用应用内部功能。每次运行前都会询问。可能导致应用崩溃。读取的内容会发送给你的模型服务商。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "允許大型語言模型執行腳本，讀取你的其他對話並呼叫 App 內部功能。每次執行前都會詢問。可能導致 App 當機。讀取的內容會傳送給你的模型服務商。"
-          }
-        }
-      }
-    },
-    "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. FlowDown Script always asks." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. FlowDown Script always asks."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Wenn diese Option deaktiviert ist, werden Tools ohne Nachfrage ausgeführt, auch solche, die deinen Kalender oder deine Erinnerungen ändern. Das Lesen von Webseiten fragt nie nach. FlowDown Script fragt immer nach."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Si se desactiva, las herramientas se ejecutan sin preguntar, incluidas las que modifican tu calendario o tus recordatorios. La lectura de páginas web nunca pide confirmación. FlowDown Script siempre la pide."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Si cette option est désactivée, les outils s’exécutent sans confirmation, y compris ceux qui modifient votre calendrier ou vos rappels. La lecture de pages web ne demande jamais de confirmation. FlowDown Script en demande toujours une."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "オフにすると、カレンダーやリマインダーを変更するツールも確認なしで実行されます。ウェブページの読み取りは確認しません。FlowDown Script は毎回確認します。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "끄면 캘린더나 미리 알림을 변경하는 도구도 묻지 않고 실행됩니다. 웹 페이지 읽기는 확인하지 않습니다. FlowDown Script는 항상 확인합니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "关闭后，工具会直接运行，包括会更改日历或提醒事项的工具。网页读取从不需要确认。复杂功能每次都需要确认。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "關閉後，工具會直接執行，包括會更改行事曆或提醒事項的工具。讀取網頁從不需要確認。複雜功能每次都需要確認。"
           }
         }
       }
@@ -68320,6 +67962,370 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "maxLength 必須為整數。"
+          }
+        }
+      }
+    },
+    "Advanced Features" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced Features"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erweiterte Funktionen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Funciones avanzadas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fonctionnalités avancées"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高度な機能"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고급 기능"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复杂功能"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "複雜功能"
+          }
+        }
+      }
+    },
+    "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erlaubt dem Sprachmodell, App-Daten als FlowDown und mit den Berechtigungen von FlowDown auf festgelegte Weise zu lesen und zu schreiben. Du wirst jedes Mal gefragt."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Permite que el modelo de lenguaje lea y escriba datos de la app como FlowDown, con los permisos de FlowDown y de una forma definida. Se te preguntará cada vez."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Autorise le modèle de langage à lire et à écrire les données de l’app en tant que FlowDown, avec les autorisations de FlowDown et de manière définie. Votre accord vous sera demandé à chaque fois."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "言語モデルが FlowDown として、FlowDown の権限で、決められた方法でアプリ内のデータを読み書きできるようにします。毎回確認します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "언어 모델이 FlowDown으로서 FlowDown의 권한을 가지고 정해진 방식으로 앱 데이터를 읽고 쓰도록 허용합니다. 매번 확인합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允许大语言模型以浮望的身份和权限，按约定的方式读写应用内的数据。每次使用前都会先问你。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允許大型語言模型以浮望的身分和權限，按約定的方式讀寫 App 內的資料。每次使用前都會先問你。"
+          }
+        }
+      }
+    },
+    "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Advanced Features always asks." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Advanced Features always asks."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn diese Option deaktiviert ist, werden Tools ohne Nachfrage ausgeführt, auch solche, die deinen Kalender oder deine Erinnerungen ändern. Das Lesen von Webseiten fragt nie nach. „Erweiterte Funktionen“ fragt immer nach."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si se desactiva, las herramientas se ejecutan sin preguntar, incluidas las que modifican tu calendario o tus recordatorios. La lectura de páginas web nunca pide confirmación. «Funciones avanzadas» siempre la pide."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si cette option est désactivée, les outils s’exécutent sans confirmation, y compris ceux qui modifient votre calendrier ou vos rappels. La lecture de pages web ne demande jamais de confirmation. « Fonctionnalités avancées » en demande toujours une."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オフにすると、カレンダーやリマインダーを変更するツールも確認なしで実行されます。ウェブページの読み取りは確認しません。「高度な機能」は毎回確認します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "끄면 캘린더나 미리 알림을 변경하는 도구도 묻지 않고 실행됩니다. 웹 페이지 읽기는 확인하지 않습니다. ‘고급 기능’은 항상 확인합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭后，工具会直接运行，包括会更改日历或提醒事项的工具。网页读取从不需要确认。复杂功能每次都需要确认。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "關閉後，工具會直接執行，包括會更改行事曆或提醒事項的工具。讀取網頁從不需要確認。複雜功能每次都需要確認。"
+          }
+        }
+      }
+    },
+    "Did not finish within %lld seconds and was stopped." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Did not finish within %lld seconds and was stopped."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht innerhalb von %lld Sekunden abgeschlossen und daher gestoppt."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No terminó en %lld segundos y se detuvo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non terminé en %lld secondes, l’exécution a été arrêtée."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 秒以内に終わらなかったため停止しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld초 안에 끝나지 않아 중지했습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未在 %lld 秒内完成，已停止运行。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未在 %lld 秒內完成，已停止執行。"
+          }
+        }
+      }
+    },
+    "Did not finish within %lld seconds and could not be stopped. It may still be running." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Did not finish within %lld seconds and could not be stopped. It may still be running."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht innerhalb von %lld Sekunden abgeschlossen und konnte nicht gestoppt werden. Läuft möglicherweise noch."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No terminó en %lld segundos y no se pudo detener. Es posible que siga en ejecución."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Non terminé en %lld secondes, l’exécution n’a pas pu être arrêtée. Elle est peut-être encore en cours."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 秒以内に終わらず、停止できませんでした。まだ実行中の可能性があります。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld초 안에 끝나지 않았고 중지할 수 없었습니다. 아직 실행 중일 수 있습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未在 %lld 秒内完成，且无法停止，可能仍在运行。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未在 %lld 秒內完成，且無法停止，可能仍在執行。"
+          }
+        }
+      }
+    },
+    "Nothing to run was provided." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nothing to run was provided."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es wurde nichts zum Ausführen angegeben."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se indicó nada para ejecutar."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rien à exécuter n’a été fourni."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "実行する内容が指定されていません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "실행할 내용이 제공되지 않았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有提供要运行的内容。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "沒有提供要執行的內容。"
+          }
+        }
+      }
+    },
+    "Details" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detalles"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Détails"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "詳細"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "세부 정보"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "详情"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "詳情"
           }
         }
       }

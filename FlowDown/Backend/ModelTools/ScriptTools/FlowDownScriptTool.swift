@@ -8,9 +8,10 @@ import ScriptRuntime
 /// turn closures inside a dictionary into blocks when it bridges the dictionary, and the cast traps.
 typealias ScriptHostBlock = @convention(block) @Sendable (ScriptHostCall) -> Any?
 
-/// FlowDown Script: runs a short JavaScript snippet that reads the user's conversations through
-/// `FlowDown` and talks to the app through Objective-C.
+/// `flowdown_script`, shown to the user as Advanced Features: runs a short JavaScript snippet that reads
+/// the user's conversations through `FlowDown` and talks to the app through Objective-C.
 /// Every run asks the user first, whatever the Require Confirmation setting says.
+/// Nothing the user sees calls it a script; the model-facing description still does.
 final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     static let defaultTimeout = 10
     static let timeoutRange = 1 ... 60
@@ -55,13 +56,13 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     static var isEnabledByDefault: Bool { defaultEnabled(fallback: false) }
     static var controlObject: ConfigurableObject {
         toggleObject(
-            "curlybraces", "FlowDown Script",
-            "Allows LLM to run scripts that read your other conversations and call into the app. Asks every time. May crash the app. What it reads is sent to your model provider.",
+            "curlybraces", "Advanced Features",
+            "Lets the language model read and write app data as FlowDown, with FlowDown's permissions, in a defined way. You'll be asked every time.",
             "wiki.qaq.ModelTools.FlowDownScriptTool.enabled", defaultValue: false,
         )
     }
 
-    /// The card shows the script itself and the time limit that will apply, after clamping.
+    /// The card shows the time limit that will apply, after clamping, and keeps the script itself behind View Details.
     func approvalSummary(for arguments: ModelToolArguments) async -> String? {
         guard let request = try? Self.parse(arguments) else { return nil }
         return String(localized: "Time limit: \(request.timeout) seconds")
@@ -80,7 +81,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     static func parse(_ arguments: ModelToolArguments) throws -> Request {
-        let script = try arguments.requireNonEmpty("script", error: String(localized: "A script is required."))
+        let script = try arguments.requireNonEmpty("script", error: String(localized: "Nothing to run was provided."))
         let timeout = try arguments.presentInt("timeout", clampedTo: timeoutRange, error: String(localized: "timeout must be an integer.")) ?? defaultTimeout
         return Request(script: script, timeout: timeout)
     }
@@ -111,8 +112,8 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         case .timedOut:
             // Not halted: the script is stuck in a call the time limit cannot interrupt.
             let message = outcome.halted
-                ? String(localized: "The script did not finish within \(timeout) seconds and was stopped.")
-                : String(localized: "The script did not finish within \(timeout) seconds and could not be stopped. It may still be running.")
+                ? String(localized: "Did not finish within \(timeout) seconds and was stopped.")
+                : String(localized: "Did not finish within \(timeout) seconds and could not be stopped. It may still be running.")
             throw ModelToolError.failure([message, printed].compactMap(\.self).joined(separator: "\n\n"))
         case .cancelled:
             throw CancellationError()

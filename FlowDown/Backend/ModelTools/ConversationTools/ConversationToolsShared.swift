@@ -1,7 +1,7 @@
 import Foundation
 import Storage
 
-/// What FlowDown Script's conversation functions know about one saved conversation, copied out of storage so it can cross threads.
+/// What `flowdown_script`'s conversation functions know about one saved conversation, copied out of storage so it can cross threads.
 struct ConversationDigest: Sendable, Equatable {
     let id: Conversation.ID
     let title: String

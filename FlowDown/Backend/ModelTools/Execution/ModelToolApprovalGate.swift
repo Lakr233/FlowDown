@@ -10,7 +10,7 @@ struct ModelToolApprovalRequest: Equatable, Sendable {
     let summary: String?
     let arguments: String
     var argumentOrder: [String] = []
-    /// Code the card shows before anything else, such as the script `flowdown_script` runs.
+    /// Code the card keeps behind View Details until the user taps it, such as the script `flowdown_script` runs.
     var code: String? = nil
 }
 

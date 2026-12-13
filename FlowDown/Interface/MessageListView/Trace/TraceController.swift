@@ -5,6 +5,9 @@ import UIKit
 
 struct ToolCallDetail: Equatable {
     struct Section: Equatable {
+        /// The argument's key as the model sent it; nil for the result and for arguments that are not an object.
+        var key: String? = nil
+        /// The label shown above the value.
         let name: String?
         let value: String
     }
@@ -14,12 +17,22 @@ struct ToolCallDetail: Equatable {
         let decoded = arguments.isEmpty
             ? [:] : (try? JSONSerialization.jsonObject(with: Data(arguments.utf8), options: [.fragmentsAllowed])) as? [String: Any]
         var sections = decoded.map { dict in
-            dict.filter { !($0.key == "reason" && ($0.value as? String) == title) }
-                .map { Section(name: $0.key, value: Self.text(of: $0.value)) }
+            dict.filter { !($0.key == ModelToolReason.key && ($0.value as? String) == title) }
+                .map { Section(key: $0.key, name: Self.label(for: $0.key), value: Self.text(of: $0.value)) }
                 .sorted(by: Self.precedes)
         } ?? [Section(name: nil, value: arguments)]
         if !result.isEmpty { sections.append(Section(name: String(localized: "Result"), value: result)) }
         self.sections = sections
+    }
+
+    /// The reason every call carries reads as the model's reason, and `flowdown_script`'s own arguments take the labels
+    /// its approval card uses, so nothing calls the code a script; other keys show as the model sent them.
+    static func label(for key: String) -> String {
+        switch key {
+        case ModelToolReason.key: String(localized: "Model’s Reason")
+        case "script", "timeout": ToolArgumentLabel.text(for: key)
+        default: key
+        }
     }
 
     static func text(of value: Any) -> String {
@@ -30,9 +43,9 @@ struct ToolCallDetail: Equatable {
     }
 
     private static func precedes(_ first: Section, _ second: Section) -> Bool {
-        func rank(_ s: Section) -> Int { s.name == "reason" ? 0 : (s.value.contains("\n") ? 2 : 1) }
+        func rank(_ s: Section) -> Int { s.key == ModelToolReason.key ? 0 : (s.value.contains("\n") ? 2 : 1) }
         let ranks = (rank(first), rank(second))
-        return ranks.0 == ranks.1 ? (first.name ?? "") < (second.name ?? "") : ranks.0 < ranks.1
+        return ranks.0 == ranks.1 ? (first.key ?? first.name ?? "") < (second.key ?? second.name ?? "") : ranks.0 < ranks.1
     }
 }
 
@@ -145,7 +158,7 @@ struct TraceStep: Hashable {
     private static func callLine(_ detail: ToolCallDetail) -> String {
         var values: [String: String] = [:]
         for section in detail.sections {
-            if let name = section.name, values[name] == nil { values[name] = section.value }
+            if let name = section.key ?? section.name, values[name] == nil { values[name] = section.value }
         }
         return ["reason", "command", "script", "path", "url", "query", "pattern", String(localized: "Result")]
             .lazy.compactMap { values[$0] }

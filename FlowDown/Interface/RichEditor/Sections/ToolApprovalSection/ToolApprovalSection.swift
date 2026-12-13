@@ -10,6 +10,8 @@ final class ToolApprovalSection: EditorSectionView {
     private let titleLabel = UILabel()
     private let sourceLabel = UILabel()
     private var detailViews: [UIView] = []
+    /// Whether the user asked to see the code of the request on the card; every new request starts with it hidden.
+    private(set) var showsCode = false
     private let textScroll = UIScrollView()
     private lazy var approveButton = makeActionButton(title: String(localized: "Allow"), filled: true, decision: .approve)
     private lazy var denyButton = makeActionButton(title: String(localized: "Don’t Allow"), filled: false, decision: .deny)
@@ -35,6 +37,7 @@ final class ToolApprovalSection: EditorSectionView {
     func show(_ request: ModelToolApprovalRequest?) {
         guard self.request != request else { return }
         self.request = request
+        showsCode = false
         if let request { setText(of: request) }
         applyVisibility(isPresenting)
         heightPublisher.send(isPresenting ? layoutContent() : 0)
@@ -77,15 +80,15 @@ final class ToolApprovalSection: EditorSectionView {
         detailViews.forEach { $0.removeFromSuperview() }
         detailViews = []
         if let code = request.code {
-            // What will run comes first; the model's own account of it is secondary.
-            detailViews.append(makeCodeLabel(code))
-            if let summary = request.summary { detailViews.append(makeLabel(summary, style: .callout, color: .secondaryLabel)) }
+            // The model's reason and the time limit come first; the code itself waits behind View Details.
             if let reason = request.reason {
                 let header = makeLabel(String(localized: "Model’s Reason"), style: .footnote, color: .secondaryLabel)
                 header.accessibilityTraits.insert(.header)
                 detailViews.append(header)
-                detailViews.append(makeLabel(reason, style: .footnote, color: .secondaryLabel))
+                detailViews.append(makeLabel(reason, style: .body, color: .label))
             }
+            if let summary = request.summary { detailViews.append(makeLabel(summary, style: .callout, color: .secondaryLabel)) }
+            detailViews.append(showsCode ? makeCodeLabel(code) : makeDetailsButton())
         } else {
             setArgumentText(of: request)
         }
@@ -123,6 +126,55 @@ final class ToolApprovalSection: EditorSectionView {
         return label
     }
 
+    private func makeDetailsButton() -> UIButton {
+        var style = UIButton.Configuration.plain()
+        style.title = String(localized: "View Details")
+        style.image = UIImage(systemName: "chevron.down")
+        style.imagePlacement = .trailing
+        style.imagePadding = 4
+        style.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(textStyle: .footnote, scale: .small)
+        style.baseForegroundColor = .accent
+        // Flush with the text above, with room above and below to tap.
+        style.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0)
+        style.titleLineBreakMode = .byWordWrapping
+        style.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+            var attrs = $0
+            attrs.font = .preferredFont(forTextStyle: .callout)
+            return attrs
+        }
+        let button = UIButton(type: .system)
+        button.configuration = style
+        button.contentHorizontalAlignment = .leading
+        button.addAction(UIAction { [weak self] _ in self?.revealCode() }, for: .touchUpInside)
+        return button
+    }
+
+    /// Swaps View Details for the code, then grows the card; the code is laid out before the card animates so it does not fly in.
+    private func revealCode() {
+        guard let request, let code = request.code, !showsCode,
+              let index = detailViews.firstIndex(where: { $0 is UIButton }) else { return }
+        showsCode = true
+        let codeLabel = makeCodeLabel(code)
+        UIView.performWithoutAnimation {
+            detailViews[index].removeFromSuperview()
+            detailViews[index] = codeLabel
+            textScroll.addSubview(codeLabel)
+            _ = layoutText(width: contentWidth)
+        }
+        let grow = { [self] in heightPublisher.send(layoutContent()) }
+        if window != nil, !UIAccessibility.isReduceMotionEnabled, let host = superview {
+            host.doWithAnimation(grow)
+        } else {
+            UIView.performWithoutAnimation(grow)
+        }
+        // When a long reason pushes the code below the fold, scroll its first lines into view.
+        let top = min(max(0, codeLabel.frame.minY - gap), max(0, textScroll.contentSize.height - textScroll.bounds.height))
+        if codeLabel.frame.minY + 44 > textScroll.bounds.maxY, top > textScroll.contentOffset.y {
+            textScroll.setContentOffset(CGPoint(x: 0, y: top), animated: window != nil && !UIAccessibility.isReduceMotionEnabled)
+        }
+        UIAccessibility.post(notification: .layoutChanged, argument: codeLabel)
+    }
+
     private func makeCodeLabel(_ code: String) -> UILabel {
         let label = UILabel()
         label.numberOfLines = 0
@@ -136,8 +188,27 @@ final class ToolApprovalSection: EditorSectionView {
         if isPresenting { heightPublisher.send(layoutContent()) }
     }
 
+    private var contentWidth: CGFloat { max(1, bounds.width - inset * 2) }
+
     private func layoutContent() -> CGFloat {
-        let contentWidth = max(1, bounds.width - inset * 2)
+        let contentWidth = self.contentWidth
+        let bottom = layoutText(width: contentWidth)
+        textScroll.contentSize = CGSize(width: contentWidth, height: bottom)
+        textScroll.frame = CGRect(x: inset, y: inset, width: contentWidth, height: min(bottom, (window?.bounds.height ?? .greatestFiniteMagnitude) / 2))
+
+        let buttonHeight = max(44, ceil(UIFont.preferredFont(forTextStyle: .headline).lineHeight + 22))
+        let buttonWidth = (contentWidth - gap) / 2
+        let buttonY = textScroll.frame.maxY + inset
+        let leading = CGRect(x: inset, y: buttonY, width: buttonWidth, height: buttonHeight)
+        let trailing = CGRect(x: inset + buttonWidth + gap, y: buttonY, width: buttonWidth, height: buttonHeight)
+        let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        denyButton.frame = isRTL ? trailing : leading
+        approveButton.frame = isRTL ? leading : trailing
+        return buttonY + buttonHeight + inset
+    }
+
+    /// Lays out what scrolls, from the title down to the last detail, and returns where it ends.
+    private func layoutText(width contentWidth: CGFloat) -> CGFloat {
         let fitHeight: (UIView, CGFloat) -> CGFloat = { ceil($0.sizeThatFits(CGSize(width: $1, height: .greatestFiniteMagnitude)).height) }
         let iconSide = ceil(titleLabel.font.lineHeight)
         let titleX = iconSide + 8
@@ -151,21 +222,18 @@ final class ToolApprovalSection: EditorSectionView {
         }
         for (index, detail) in detailViews.enumerated() {
             let spacing: CGFloat = (index > 0 && detailViews[index - 1].accessibilityTraits.contains(.header)) ? 2 : gap
-            detail.frame = CGRect(x: 0, y: bottom + spacing, width: contentWidth, height: fitHeight(detail, contentWidth))
+            if detail is UIButton {
+                // As wide as its title, so only the words take the tap, on the reading side.
+                let size = detail.sizeThatFits(CGSize(width: contentWidth, height: .greatestFiniteMagnitude))
+                let width = min(contentWidth, ceil(size.width))
+                let x = effectiveUserInterfaceLayoutDirection == .rightToLeft ? contentWidth - width : 0
+                detail.frame = CGRect(x: x, y: bottom + spacing, width: width, height: ceil(size.height))
+            } else {
+                detail.frame = CGRect(x: 0, y: bottom + spacing, width: contentWidth, height: fitHeight(detail, contentWidth))
+            }
             bottom = detail.frame.maxY
         }
-        textScroll.contentSize = CGSize(width: contentWidth, height: bottom)
-        textScroll.frame = CGRect(x: inset, y: inset, width: contentWidth, height: min(bottom, (window?.bounds.height ?? .greatestFiniteMagnitude) / 2))
-
-        let buttonHeight = max(44, ceil(UIFont.preferredFont(forTextStyle: .headline).lineHeight + 22))
-        let buttonWidth = (contentWidth - gap) / 2
-        let buttonY = textScroll.frame.maxY + inset
-        let leading = CGRect(x: inset, y: buttonY, width: buttonWidth, height: buttonHeight)
-        let trailing = CGRect(x: inset + buttonWidth + gap, y: buttonY, width: buttonWidth, height: buttonHeight)
-        let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
-        denyButton.frame = isRTL ? trailing : leading
-        approveButton.frame = isRTL ? leading : trailing
-        return buttonY + buttonHeight + inset
+        return bottom
     }
 }
 
@@ -287,7 +355,7 @@ enum ToolArgumentLabel {
         case "clear_notes": String(localized: "Clear Notes", bundle: bundle)
         case "clear_due_date": String(localized: "Clear Due Date", bundle: bundle)
         case "clear_priority": String(localized: "Clear Priority", bundle: bundle)
-        case "script": String(localized: "Script", bundle: bundle)
+        case "script": String(localized: "Details", bundle: bundle)
         case "timeout": String(localized: "Timeout (Seconds)", bundle: bundle)
         default: nil
         }

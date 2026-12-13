@@ -2,7 +2,7 @@ import Foundation
 import ScriptRuntime
 import Storage
 
-/// The `FlowDown` global a FlowDown Script reads saved conversations through.
+/// The `FlowDown` global a `flowdown_script` run reads saved conversations through.
 /// Every function runs on the script's own thread, never the main thread, reads through
 /// `ConversationToolsShared`, and returns plain values the script receives as JavaScript objects and arrays,
 /// so one run can list, search and read. Bad arguments come back as thrown errors.
