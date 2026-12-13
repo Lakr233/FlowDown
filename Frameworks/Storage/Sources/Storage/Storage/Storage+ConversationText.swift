@@ -46,6 +46,49 @@ public struct ConversationMessageActivity: Sendable, Equatable {
     }
 }
 
+/// Assistant replies a reader can leave out: failed replies, and replies with nothing to show.
+/// The database applies it, so the messages a reader gets and the counts it returns always agree.
+public struct HiddenReplyFilter: Sendable, Equatable {
+    /// A reply whose document starts with this is a failed reply and is always left out.
+    public var failurePrefix: String
+    /// Documents that only stand in for a reply with no text. Like a blank document, they read back as empty text.
+    public var placeholders: Set<String>
+
+    public init(failurePrefix: String, placeholders: Set<String>) {
+        self.failurePrefix = failurePrefix
+        self.placeholders = placeholders
+    }
+
+    /// Trimmed from both ends of a document before it is compared, the same way in Swift and in SQL.
+    static let blankCharacters = " \t\r\n"
+
+    /// Whether an assistant document has no text of its own: blank, or only a placeholder.
+    public func isEmptyReply(_ document: String) -> Bool {
+        let trimmed = document.trimmingCharacters(in: CharacterSet(charactersIn: Self.blankCharacters))
+        return trimmed.isEmpty || placeholders.contains(trimmed)
+    }
+
+    /// Assistant rows to leave out. A reply with no text stays when it has attachments, or reasoning that will be shown.
+    func hiddenRows(showingReasoning: Bool) -> WCDBSwift.Expression {
+        let m = Message.Properties.self
+        func trimmed(_ column: Message.Properties) -> WCDBSwift.Expression {
+            WCDBSwift.Expression.function("TRIM").invoke().arguments(column, Self.blankCharacters)
+        }
+        let failed = m.document.substr(start: 1, length: failurePrefix.unicodeScalars.count) == failurePrefix
+        var empty = trimmed(m.document).in([""] + placeholders.sorted())
+        if showingReasoning { empty = empty && trimmed(m.reasoningContent) == "" }
+        let a = Attachment.Properties.self
+        let attachments = StatementSelect()
+            .select(a.objectId.in(table: Attachment.tableName))
+            .from(Attachment.tableName)
+            .where(
+                a.messageId.in(table: Attachment.tableName) == m.objectId.in(table: Message.tableName)
+                    && a.removed.in(table: Attachment.tableName) == false,
+            )
+        return m.role == Message.Role.assistant.rawValue && (failed || (empty && WCDBSwift.Expression.notExists(attachments)))
+    }
+}
+
 // MARK: - Read-only conversation text queries
 
 public extension Storage {
@@ -64,7 +107,10 @@ public extension Storage {
 
     /// Active messages of a conversation with the given roles, oldest first, reading only their text columns.
     /// Without `includesReasoning` the reasoning column is not read and comes back empty.
-    func listMessageTexts(within conversationID: Conversation.ID, roles: Set<Message.Role>, includesReasoning: Bool = true) -> [MessageTextRecord] {
+    /// With a `hiding` filter, the replies it describes are left out and placeholder documents come back empty.
+    func listMessageTexts(
+        within conversationID: Conversation.ID, roles: Set<Message.Role>, includesReasoning: Bool = true, hiding filter: HiddenReplyFilter? = nil,
+    ) -> [MessageTextRecord] {
         guard !conversationID.isEmpty, !roles.isEmpty else { return [] }
         let select = includesReasoning
             ? StatementSelect().select(
@@ -72,31 +118,36 @@ public extension Storage {
                 Message.Properties.document, Message.Properties.reasoningContent,
             )
             : StatementSelect().select(Message.Properties.objectId, Message.Properties.role, Message.Properties.creation, Message.Properties.document)
+        var condition = Message.Properties.conversationId == conversationID
+            && Message.Properties.removed == false
+            && Message.Properties.role.in(roles.map(\.rawValue))
+        if let filter { condition = condition && !filter.hiddenRows(showingReasoning: includesReasoning) }
         select
             .from(Message.tableName)
-            .where(
-                Message.Properties.conversationId == conversationID
-                    && Message.Properties.removed == false
-                    && Message.Properties.role.in(roles.map(\.rawValue)),
-            )
+            .where(condition)
             .order(by: Message.Properties.creation.order(.ascending))
         guard let rows = try? db.getRows(from: select) else { return [] }
         return rows.compactMap { row -> MessageTextRecord? in
             guard let role = Message.Role(rawValue: row[1].stringValue), roles.contains(role), let creation = Date(with: row[2]) else { return nil }
+            var document = row[3].stringValue
+            if role == .assistant, let filter, filter.isEmptyReply(document) { document = "" }
             return MessageTextRecord(
                 id: row[0].stringValue, conversationId: conversationID, role: role, creation: creation,
-                document: row[3].stringValue, reasoningContent: includesReasoning ? row[4].stringValue : "",
+                document: document, reasoningContent: includesReasoning ? row[4].stringValue : "",
             )
         }
     }
 
     /// Count and latest creation time of active messages with the given roles, per conversation, counted by the database.
-    func messageActivity(roles: Set<Message.Role>) -> [Conversation.ID: ConversationMessageActivity] {
+    /// With a `hiding` filter, the replies it describes are not counted, as when they are read without reasoning.
+    func messageActivity(roles: Set<Message.Role>, hiding filter: HiddenReplyFilter? = nil) -> [Conversation.ID: ConversationMessageActivity] {
         guard !roles.isEmpty else { return [:] }
+        var condition = Message.Properties.removed == false && Message.Properties.role.in(roles.map(\.rawValue))
+        if let filter { condition = condition && !filter.hiddenRows(showingReasoning: false) }
         let select = StatementSelect()
             .select(Message.Properties.conversationId, Message.Properties.objectId.count(), Message.Properties.creation.max())
             .from(Message.tableName)
-            .where(Message.Properties.removed == false && Message.Properties.role.in(roles.map(\.rawValue)))
+            .where(condition)
             .group(by: Message.Properties.conversationId)
         guard let rows = try? db.getRows(from: select) else { return [:] }
         var result: [Conversation.ID: ConversationMessageActivity] = [:]

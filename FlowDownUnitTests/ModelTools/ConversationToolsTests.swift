@@ -358,6 +358,133 @@ struct ConversationToolsStorageTests {
 
     @Test
     @MainActor
+    func `tools leave out tool-only turns and failed replies, count only what they show, and Shortcuts keep the full transcript`() async throws {
+        let unique = UUID().uuidString
+        let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 / 60).rounded(.down) * 60 - 3600)
+        let placeholder = String(localized: "Thinking finished without output any content.")
+        let failure = "Provider returned 503 from https://api.example.com/v1/chat \(unique)-FAILED"
+        let conversation = sdb.conversationMake { $0.update(\.title, to: "Noise \(unique)") }
+        defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
+        func message(_ role: Message.Role, minute: Double, _ document: String, reasoning: String = "") -> Message {
+            let made = sdb.makeMessage(with: conversation.id, skipSave: true) {
+                $0.update(\.role, to: role)
+                $0.update(\.document, to: document)
+                $0.update(\.reasoningContent, to: reasoning)
+            }
+            made.update(\.creation, to: start.addingTimeInterval(minute * 60))
+            return made
+        }
+        let question = message(.user, minute: 0, "What is the price \(unique)?")
+        let toolOnly = message(.assistant, minute: 1, "")
+        let toolOutput = message(.toolHint, minute: 2, "tool output \(unique)")
+        let thoughtThenTool = message(.assistant, minute: 3, placeholder, reasoning: "pondering \(unique)")
+        let answer = message(.assistant, minute: 4, "It is 39 per month \(unique).")
+        let drawRequest = message(.user, minute: 5, "Draw it \(unique)")
+        let picture = message(.assistant, minute: 6, " \n")
+        let followUp = message(.user, minute: 7, "And per year \(unique)?")
+        let failed = message(.assistant, minute: 8, ReplyErrorDocument.document(for: failure))
+        sdb.messagePut(messages: [question, toolOnly, toolOutput, thoughtThenTool, answer, drawRequest, picture, followUp, failed])
+        _ = sdb.attachmentMake(with: picture.id) { $0.update(\.name, to: "chart.png") }
+
+        let filter = ConversationArchive.hiddenReplies
+        #expect(filter.failurePrefix == ReplyErrorDocument.prefix)
+        #expect(filter.isEmptyReply("") && filter.isEmptyReply(" \n") && filter.isEmptyReply("\n\(placeholder)\n") && !filter.isEmptyReply("39"))
+
+        // Without the option every chat message is still read and counted.
+        let everything = ConversationArchive.chatMessageTexts(in: conversation.id)
+        #expect(everything.map(\.id) == [question, toolOnly, thoughtThenTool, answer, drawRequest, picture, followUp, failed].map(\.id))
+        #expect(ConversationArchive.chatMessageActivity()[conversation.id]?.messageCount == everything.count)
+
+        let shown = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: false, hidesEmptyAndFailedReplies: true)
+        #expect(shown.map(\.id) == [question, answer, drawRequest, picture, followUp].map(\.id))
+        #expect(shown.first { $0.id == picture.id }?.document == "")
+        #expect(ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)[conversation.id]?.messageCount == shown.count)
+        #expect(ConversationToolsShared.loadDigests().first { $0.id == conversation.id }?.messageCount == 5)
+        let withReasoning = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: true, hidesEmptyAndFailedReplies: true)
+        #expect(withReasoning.map(\.id) == [question, thoughtThenTool, answer, drawRequest, picture, followUp].map(\.id))
+        #expect(withReasoning.first { $0.id == thoughtThenTool.id }.map { $0.document.isEmpty && $0.reasoningContent == "pondering \(unique)" } == true)
+
+        // Error text and placeholders are not searchable; the plain chat text still is.
+        for terms in [["\(unique)-FAILED"], ["api.example.com"], ConversationSearch.terms(from: placeholder)] {
+            #expect(ConversationSearch.hits(in: everything, terms: terms).total == 1, "\(terms)")
+            #expect(ConversationSearch.hits(in: shown, terms: terms).total == 0, "\(terms)")
+        }
+        let failureSearch = try await MTSearchConversationsTool().execute(
+            ModelToolArguments(json: #"{"query":"\#(unique)-FAILED","include_current":true,"limit":20}"#), context: .headless,
+        )
+        #expect(failureSearch.text.contains("No conversations matched") && !failureSearch.text.contains(conversation.id))
+        let priceSearch = try await MTSearchConversationsTool().execute(
+            ModelToolArguments(json: #"{"query":"price \#(unique)","include_current":true,"limit":20}"#), context: .headless,
+        )
+        #expect(priceSearch.text.contains("Noise \(unique)") && priceSearch.text.contains("messages: 5") && priceSearch.text.contains("matching messages: 1"))
+
+        let assistantLabel = "**\(String(localized: "Assistant"))**"
+        let userLabel = "**\(String(localized: "User"))**"
+        func occurrences(of label: String, in text: String) -> Int { text.components(separatedBy: label).count - 1 }
+        let hiddenTexts = ["```error", "api.example.com", failure, placeholder, "pondering", "tool output"]
+
+        let read = try await MTReadConversationTool().execute(ModelToolArguments(json: #"{"conversation_id":"\#(conversation.id)"}"#), context: .headless).text
+        #expect(read.contains("messages: 5") && occurrences(of: assistantLabel, in: read) == 2 && occurrences(of: userLabel, in: read) == 3)
+        #expect(read.contains("It is 39 per month \(unique).") && read.contains("chart.png"))
+        for hidden in hiddenTexts {
+            #expect(!read.contains(hidden), "\(hidden)")
+        }
+
+        let reasoningRead = try await MTReadConversationTool().execute(
+            ModelToolArguments(json: #"{"conversation_id":"\#(conversation.id)","include_reasoning":true}"#), context: .headless,
+        ).text
+        #expect(reasoningRead.contains("messages: 6") && reasoningRead.contains("pondering \(unique)") && occurrences(of: assistantLabel, in: reasoningRead) == 3)
+        #expect(!reasoningRead.contains(placeholder) && !reasoningRead.contains("api.example.com"))
+
+        let lastReply = try await MTReadConversationTool().execute(
+            ModelToolArguments(json: #"{"conversation_id":"\#(conversation.id)","mode":"last_reply"}"#), context: .headless,
+        ).text
+        #expect(lastReply.contains("It is 39 per month \(unique).") && !lastReply.contains("api.example.com"))
+
+        // Paging walks the same filtered transcript the full read returns.
+        let digest = ConversationDigest(conversation: conversation, messages: shown)
+        let attachments = sdb.attachmentNames(forMessages: shown.map(\.id))
+        func page(offset: Int, length: Int) -> (output: String, slice: ConversationTextSlice) {
+            let request = MTReadConversationTool.Request(conversationID: conversation.id, mode: .paged, offset: offset, maxLength: length, includeReasoning: false)
+            return MTReadConversationTool.render(digest: digest, messages: shown, attachmentNames: attachments, request: request)
+        }
+        let whole = page(offset: 0, length: ConversationReader.lengthRange.upperBound)
+        #expect(whole.slice.nextOffset == nil && read.contains(whole.slice.text))
+        var offset = 0
+        var pages = ""
+        while true {
+            let next = page(offset: offset, length: 40)
+            #expect(next.slice.startOffset == offset && next.slice.totalLength == whole.slice.totalLength)
+            pages += next.slice.text
+            guard let following = next.slice.nextOffset else { break }
+            #expect(next.output.contains("offset=\(following)"))
+            offset = following
+        }
+        #expect(pages == whole.slice.text)
+
+        // Shortcuts keep every chat message, placeholders and failures included, exactly as before.
+        let formatter = ConversationArchive.shortDateFormatter()
+        func entry(_ message: Message, _ body: String) -> String {
+            "\(message.role == .user ? userLabel : assistantLabel) [\(formatter.string(from: message.creation))]\n\(body)"
+        }
+        let reasoningLine = String(localized: "(Reasoning) \(thoughtThenTool.reasoningContent)")
+        let expected = [
+            "# Noise \(unique)",
+            entry(question, "What is the price \(unique)?"),
+            entry(toolOnly, ""),
+            entry(thoughtThenTool, "\(placeholder)\n\n\(reasoningLine)"),
+            entry(answer, "It is 39 per month \(unique)."),
+            entry(drawRequest, "Draw it \(unique)"),
+            entry(picture, ""),
+            entry(followUp, "And per year \(unique)?"),
+            entry(failed, ReplyErrorDocument.document(for: failure)),
+        ].joined(separator: "\n\n")
+        #expect(try ShortcutUtilities.conversationTranscript(for: conversation) == expected)
+        #expect(try ShortcutUtilities.latestReply(for: conversation) == ReplyErrorDocument.document(for: failure))
+    }
+
+    @Test
+    @MainActor
     func `in-app links never create a conversation, fill a draft, or send`() async throws {
         try await STTest.withNoGuideMessage {
             let before = Set(sdb.conversationList().map(\.id))

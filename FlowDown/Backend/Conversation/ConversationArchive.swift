@@ -18,12 +18,25 @@ extension MessageTextRecord: ConversationTextEntry {}
 enum ConversationArchive {
     static let chatRoles: Set<Message.Role> = [.user, .assistant]
 
+    /// Failed replies, and assistant turns with nothing to show such as turns that only called tools.
+    static let hiddenReplies = HiddenReplyFilter(failurePrefix: ReplyErrorDocument.prefix, placeholders: MessageListView.emptyReplyPlaceholders)
+
     static func chatMessages(in conversationID: Conversation.ID) -> [Message] {
         sdb.listMessages(within: conversationID).filter { chatRoles.contains($0.role) }
     }
 
-    static func chatMessageTexts(in conversationID: Conversation.ID, includesReasoning: Bool = true) -> [MessageTextRecord] {
-        sdb.listMessageTexts(within: conversationID, roles: chatRoles, includesReasoning: includesReasoning)
+    /// With `hidesEmptyAndFailedReplies` the `hiddenReplies` are left out and placeholder replies read as empty, so only what a person sees remains.
+    /// Off by default, which keeps every chat message.
+    static func chatMessageTexts(in conversationID: Conversation.ID, includesReasoning: Bool = true, hidesEmptyAndFailedReplies: Bool = false) -> [MessageTextRecord] {
+        sdb.listMessageTexts(
+            within: conversationID, roles: chatRoles, includesReasoning: includesReasoning,
+            hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
+        )
+    }
+
+    /// Chat message count and latest message time per conversation; `hidesEmptyAndFailedReplies` counts what `chatMessageTexts` returns without reasoning.
+    static func chatMessageActivity(hidesEmptyAndFailedReplies: Bool = false) -> [Conversation.ID: ConversationMessageActivity] {
+        sdb.messageActivity(roles: chatRoles, hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil)
     }
 
     struct TranscriptOptions {

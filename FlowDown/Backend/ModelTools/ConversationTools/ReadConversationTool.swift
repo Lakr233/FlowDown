@@ -41,7 +41,7 @@ final class MTReadConversationTool: ConversationModelTool, @unchecked Sendable {
         let request = try Self.parse(arguments)
         let text = try await ConversationToolsShared.runDetached {
             guard let conversation = sdb.conversationWith(identifier: request.conversationID) else { throw Self.notFoundError() }
-            let messages = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: request.includeReasoning)
+            let messages = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: request.includeReasoning, hidesEmptyAndFailedReplies: true)
             let attachments = sdb.attachmentNames(forMessages: messages.map(\.id))
             return Self.render(digest: ConversationDigest(conversation: conversation, messages: messages), messages: messages, attachmentNames: attachments, request: request).output
         }
