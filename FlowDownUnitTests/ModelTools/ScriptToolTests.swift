@@ -775,6 +775,37 @@ struct ScriptToolTests {
         for text in shown { #expect(!ScriptToolText.mentionsScript(text), "\(text)") }
     }
 
+    @Test
+    func `a run that fails never says script in what the chat and the trace show`() async throws {
+        let tool = MTFlowDownScriptTool()
+        // Each run fails a different way and none of the code says script, so nothing the run reports may either.
+        let runs: [(code: String, timeout: Int?, expected: String)] = [
+            ("var a = 1;\nthrow new Error('boom')", nil, "Error: boom (line 2)"),
+            ("var = ;", nil, "SyntaxError"),
+            ("if (true) {", nil, "SyntaxError"),
+            ("ObjC.classes.NSObject.new().retain()", nil, "retain is not allowed: memory cannot be managed by hand here"),
+            ("ObjC.classes.UIScreen.mainScreen().bounds()", nil, "bounds returns a struct (CGRect), which cannot be used here"),
+            ("ObjC.classes.UIView.new().setFrame_(null)", nil, "Argument 1 of setFrame: is a struct (CGRect), which cannot be passed here"),
+            ("ObjC.classes.NSMutableArray.new().addObject_({$handle: 987654})", nil, "Argument 1 of addObject: is not an object received in this run"),
+            ("ObjC.classes.NSObject.new().hidden = true", nil, "Properties cannot be set on Objective-C objects"),
+            ("FlowDown.readConversation()", nil, String(localized: "readConversation needs a conversation id or link, such as readConversation(list[0].id).")),
+            ("console.log('working'); while (true) {}", 1, String(localized: "Did not finish within \(1) seconds and was stopped.")),
+        ]
+        for run in runs {
+            var arguments: [String: Any] = ["script": run.code]
+            if let timeout = run.timeout { arguments["timeout"] = timeout }
+            do {
+                let output = try await tool.execute(ModelToolArguments(object: arguments), context: .headless)
+                Issue.record("expected \(run.code) to fail, got \(output.text)")
+            } catch {
+                let text = error.localizedDescription
+                #expect(text.contains(run.expected) && !ScriptToolText.mentionsScript(text), "\(run.code): \(text)")
+            }
+        }
+        // A host call made after the run was stopped ends with this, though the time limit's message replaces it.
+        #expect(!ScriptToolText.mentionsScript(ScriptConversationAPI.stoppedError.localizedDescription))
+    }
+
     @Test @MainActor
     func `the trace of a run labels the reason, the code and the time limit in words`() {
         let arguments = #"{"reason":"Find the price","script":"var next = 1;\nreturn next","timeout":5}"#
