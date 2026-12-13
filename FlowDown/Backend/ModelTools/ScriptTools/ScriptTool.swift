@@ -33,8 +33,12 @@ final class MTScriptTool: ConfigurableModelTool, @unchecked Sendable {
             .int("timeout", "Seconds before the script is stopped (default: 10, range: 1 to 60)."),
         ]
     }
+    /// Off until the user turns it on, on fresh installs and upgrades alike.
     static var controlObject: ConfigurableObject {
-        toggleObject("curlybraces", "Script", "Allows LLM to run scripts that call into the app. Asks every time. May crash the app.", "wiki.qaq.ModelTools.ScriptTool.enabled")
+        toggleObject(
+            "curlybraces", "Script", "Allows LLM to run scripts that call into the app. Asks every time. May crash the app.",
+            "wiki.qaq.ModelTools.ScriptTool.enabled", defaultValue: false,
+        )
     }
 
     /// The card shows the script itself and the time limit that will apply, after clamping.
