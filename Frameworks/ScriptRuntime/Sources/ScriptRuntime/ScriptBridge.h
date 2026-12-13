@@ -12,6 +12,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// further calls so a script looping over Objective-C ends too. Safe on any
 /// thread.
 - (BOOL)scriptShouldStop;
+/// YES once the run was cancelled, whatever the time. Safe on any thread.
+- (BOOL)scriptCancelled;
+/// Seconds left before the time limit, 0 once it is up or the run was
+/// cancelled. Safe on any thread.
+- (NSTimeInterval)scriptTimeRemaining;
 - (void)scriptDidPrint:(NSString *)line;
 @end
 

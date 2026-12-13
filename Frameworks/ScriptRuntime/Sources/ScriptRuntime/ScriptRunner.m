@@ -171,6 +171,18 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
     return NO;
 }
 
+- (BOOL)scriptCancelled {
+    return atomic_load(&_cancelled);
+}
+
+- (NSTimeInterval)scriptTimeRemaining {
+    if ([self scriptShouldStop]) return 0;
+    uint64_t deadline = atomic_load(&_deadline);
+    if (deadline == UINT64_MAX) return _timeout;
+    uint64_t now = FDNow();
+    return now >= deadline ? 0 : (NSTimeInterval)(deadline - now) / NSEC_PER_SEC;
+}
+
 - (void)scriptDidPrint:(NSString *)line {
     os_unfair_lock_lock(&_lock);
     if (!_consoleFull) {

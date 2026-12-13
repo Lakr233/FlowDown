@@ -534,6 +534,16 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     return !host || [host scriptShouldStop];
 }
 
+- (BOOL)isCancelled {
+    id<FDScriptBridgeHost> host = _host;
+    return !host || [host scriptCancelled];
+}
+
+- (NSTimeInterval)timeRemaining {
+    id<FDScriptBridgeHost> host = _host;
+    return host ? [host scriptTimeRemaining] : 0;
+}
+
 @end
 
 // MARK: - Bridge

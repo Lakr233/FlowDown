@@ -8,6 +8,8 @@ import Storage
 /// so one run can list, search and read. Bad arguments come back as thrown errors.
 final class ScriptConversationAPI: @unchecked Sendable {
     static let globalName = "FlowDown"
+    /// How long before the run's time limit a search hands back what it found, at most half the time left.
+    static let searchReserve: TimeInterval = 1
 
     struct ListRequest: Equatable {
         let limit: Int
@@ -33,66 +35,100 @@ final class ScriptConversationAPI: @unchecked Sendable {
     /// The conversation the script runs from; left out of list and search unless asked for.
     let currentID: Conversation.ID?
     let timeZone: TimeZone
+    private let digests: @Sendable () -> [ConversationDigest]
+    private let searchMessages: @Sendable (Conversation.ID) -> [MessageTextRecord]
     private let lock = NSLock()
     private var answered = false
 
-    init(currentID: Conversation.ID?, timeZone: TimeZone = .current) {
+    /// `digests` and `searchMessages` are what list and search read; tests pass their own.
+    init(
+        currentID: Conversation.ID?,
+        timeZone: TimeZone = .current,
+        digests: @escaping @Sendable () -> [ConversationDigest] = { ConversationToolsShared.loadDigests() },
+        searchMessages: @escaping @Sendable (Conversation.ID) -> [MessageTextRecord] = {
+            ConversationArchive.chatMessageTexts(in: $0, includesReasoning: false, hidesEmptyAndFailedReplies: true)
+        },
+    ) {
         self.currentID = currentID
         self.timeZone = timeZone
+        self.digests = digests
+        self.searchMessages = searchMessages
     }
 
-    /// Whether a call returned conversations, so the result should remind the model to link what it cites.
+    /// Whether a call returned a conversation (a non-empty list, a search with matches, or a read), so the output should remind the model to link what it cites.
     var returnedConversations: Bool { lock.withLock { answered } }
 
     var functions: [String: ScriptHostBlock] {
         [
-            "listConversations": { call in self.respond { try self.list(call.arguments) } },
-            "searchConversations": { call in self.respond { try self.search(call.arguments) { call.shouldStop } } },
-            "readConversation": { call in self.respond { try self.read(call.arguments) } },
+            "listConversations": { call in
+                self.respond(cites: { (items: [[String: Any]]) in !items.isEmpty }) { try self.list(call.arguments) { call.shouldStop } }
+            },
+            "searchConversations": { call in
+                self.respond(cites: { (result: [String: Any]) in !((result["matches"] as? [Any])?.isEmpty ?? true) }) {
+                    try self.search(call.arguments, deadline: Self.searchDeadline(timeRemaining: call.timeRemaining)) { call.isCancelled }
+                }
+            },
+            "readConversation": { call in
+                self.respond(cites: { (_: [String: Any]) in true }) { try self.read(call.arguments) { call.shouldStop } }
+            },
         ]
     }
 
-    private func respond(_ work: () throws -> Any) -> Any? {
+    private func respond<Value>(cites: (Value) -> Bool, _ work: () throws -> Value) -> Any? {
         do {
             let value = try work()
-            lock.withLock { answered = true }
+            if cites(value) { lock.withLock { answered = true } }
             return value
         } catch {
             return error as NSError
         }
     }
 
+    /// The search's own time budget, cut short so it ends `searchReserve` (at most half the time left) before the run's
+    /// time limit: a slow search then returns what it found with `stoppedEarly` instead of the run being stopped under it.
+    static func searchDeadline(timeRemaining: TimeInterval, now: Date = .now) -> Date {
+        let remaining = max(timeRemaining, 0)
+        return now.addingTimeInterval(min(ConversationSearch.timeBudget, remaining - min(searchReserve, remaining / 2)))
+    }
+
     // MARK: Storage
 
-    func list(_ arguments: [Any]) throws -> [[String: Any]] {
+    /// Gives up between summaries once `shouldStop` says the run is over.
+    func list(_ arguments: [Any], shouldStop: () -> Bool = { false }) throws -> [[String: Any]] {
         let request = try Self.parseList(arguments)
         let selected = ConversationRecents.select(
-            ConversationToolsShared.loadDigests(), currentID: currentID,
+            digests(), currentID: currentID,
             includeCurrent: request.includeCurrent, favoritesOnly: request.favoritesOnly, limit: request.limit,
         )
         var summaries: [Conversation.ID: String] = [:]
-        for digest in selected { summaries[digest.id] = ConversationToolsShared.summary(for: digest.id) }
+        for digest in selected {
+            if shouldStop() { throw Self.stoppedError }
+            summaries[digest.id] = ConversationToolsShared.summary(for: digest.id)
+        }
         return Self.listResult(selected, summaries: summaries, currentID: currentID, timeZone: timeZone)
     }
 
-    /// Stops between conversations, and every few dozen messages inside a long one, once `shouldStop` says the run is over.
-    func search(_ arguments: [Any], shouldStop: () -> Bool) throws -> [String: Any] {
+    /// Stops between conversations, and every few dozen messages inside a long one, at `deadline` or once `isCancelled`,
+    /// and then returns what it found so far with `stoppedEarly`.
+    func search(_ arguments: [Any], deadline: Date = .now.addingTimeInterval(ConversationSearch.timeBudget), isCancelled: () -> Bool = { false }) throws -> [String: Any] {
         let request = try Self.parseSearch(arguments)
         let outcome = ConversationSearch.search(
-            ConversationToolsShared.loadDigests(), terms: request.terms, currentID: currentID,
-            includeCurrent: request.includeCurrent, limit: request.limit, isCancelled: shouldStop,
-            messages: { ConversationArchive.chatMessageTexts(in: $0, includesReasoning: false, hidesEmptyAndFailedReplies: true) },
+            digests(), terms: request.terms, currentID: currentID,
+            includeCurrent: request.includeCurrent, limit: request.limit, deadline: deadline, isCancelled: isCancelled,
+            messages: searchMessages,
         )
         return Self.searchResult(outcome, request: request, timeZone: timeZone)
     }
 
-    func read(_ arguments: [Any]) throws -> [String: Any] {
+    /// Gives up between messages once `shouldStop` says the run is over.
+    func read(_ arguments: [Any], shouldStop: () -> Bool = { false }) throws -> [String: Any] {
         let request = try Self.parseRead(arguments)
         guard let conversation = sdb.conversationWith(identifier: request.conversationID) else { throw Self.notFoundError }
         let messages = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: request.includeReasoning, hidesEmptyAndFailedReplies: true)
+        if shouldStop() { throw Self.stoppedError }
         let attachments = sdb.attachmentNames(forMessages: messages.map(\.id))
         let digest = ConversationDigest(conversation: conversation, messages: messages)
-        return Self.readResult(digest: digest, messages: messages, attachmentNames: attachments, request: request, timeZone: timeZone).value
+        return try Self.readResult(digest: digest, messages: messages, attachmentNames: attachments, request: request, timeZone: timeZone, shouldStop: shouldStop).value
     }
 
     // MARK: Arguments
@@ -101,7 +137,9 @@ final class ScriptConversationAPI: @unchecked Sendable {
         NSError(domain: "FlowDownScript", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    static var notFoundError: NSError { failure("Conversation not found. It may have been deleted.") }
+    static var notFoundError: NSError { failure(String(localized: "Conversation not found. It may have been deleted.")) }
+    /// Never reaches the script: the run is over, and the bridge reports it as stopped.
+    static var stoppedError: NSError { failure("The script was stopped") }
 
     /// The options object a function takes after its positional arguments; unknown names are refused so a typo does not pass silently.
     struct Options {
@@ -115,35 +153,36 @@ final class ScriptConversationAPI: @unchecked Sendable {
             }
             let names = allowed.joined(separator: ", ")
             guard let object = raw as? [String: Any] else {
-                throw ScriptConversationAPI.failure("The options of \(function) must be an object with any of: \(names).")
+                throw ScriptConversationAPI.failure(String(localized: "The options of \(function) must be an object with any of: \(names)."))
             }
             if let unknown = object.keys.sorted().first(where: { !allowed.contains($0) }) {
-                throw ScriptConversationAPI.failure("\(function) has no option \"\(unknown)\". Use any of: \(names).")
+                throw ScriptConversationAPI.failure(String(localized: "\(function) has no option \"\(unknown)\". Use any of: \(names)."))
             }
             values = object.filter { !($0.value is NSNull) }
         }
 
         func bool(_ key: String) throws -> Bool? {
             guard let value = values[key] else { return nil }
-            guard let number = value as? NSNumber, number.isBool else { throw ScriptConversationAPI.failure("\(key) must be a boolean.") }
+            guard let number = value as? NSNumber, number.isBool else { throw ScriptConversationAPI.failure(String(localized: "\(key) must be a boolean.")) }
             return number.boolValue
         }
 
-        func int(_ key: String, min: Int? = nil, error: String) throws -> Int? {
+        /// A whole number; one beyond `Int`, such as 2 ** 63, counts as `Int.min` or `Int.max`, which the callers' ranges and checks then handle.
+        func int(_ key: String, min: Int? = nil, error: @autoclosure () -> String) throws -> Int? {
             guard let value = values[key] else { return nil }
-            guard let number = ModelToolArguments.extractInt(value), min.map({ number >= $0 }) ?? true else { throw ScriptConversationAPI.failure(error) }
+            guard let number = ModelToolArguments.extractSaturatingInt(value), min.map({ number >= $0 }) ?? true else { throw ScriptConversationAPI.failure(error()) }
             return number
         }
 
         func string(_ key: String) throws -> String? {
             guard let value = values[key] else { return nil }
-            guard let text = value as? String else { throw ScriptConversationAPI.failure("\(key) must be a string.") }
+            guard let text = value as? String else { throw ScriptConversationAPI.failure(String(localized: "\(key) must be a string.")) }
             return text.nilIfEmpty
         }
 
         func limit(default value: Int, range: ClosedRange<Int>) throws -> Int {
-            let raw = try int("limit", error: "limit must be an integer.") ?? value
-            return min(max(raw, range.lowerBound), range.upperBound)
+            let raw = try int("limit", error: String(localized: "limit must be an integer.")) ?? value
+            return Swift.min(Swift.max(raw, range.lowerBound), range.upperBound)
         }
     }
 
@@ -160,7 +199,7 @@ final class ScriptConversationAPI: @unchecked Sendable {
     /// `FlowDown.searchConversations(query, {limit, includeCurrent})`
     static func parseSearch(_ arguments: [Any]) throws -> SearchRequest {
         guard let query = (arguments.first as? String)?.nilIfEmpty else {
-            throw failure("searchConversations needs a query string, such as searchConversations('price').")
+            throw failure(String(localized: "searchConversations needs a query string, such as searchConversations('price')."))
         }
         let options = try Options(arguments, at: 1, of: "searchConversations", allowing: ["limit", "includeCurrent"])
         return try SearchRequest(
@@ -170,24 +209,32 @@ final class ScriptConversationAPI: @unchecked Sendable {
         )
     }
 
-    /// `FlowDown.readConversation(idOrLink, {mode, offset, maxLength, includeReasoning})`; an item from the list or search results works as the first argument too.
+    /// What `readConversation` reads from an object: a list or search item by its `id`, a search hit by its `url` or `link`.
+    static let readTargetKeys = ["id", "conversationId", "url", "link"]
+
+    /// `FlowDown.readConversation(idOrLink, {mode, offset, maxLength, includeReasoning})`; an item or hit from the list or search results works as the first argument too.
     static func parseRead(_ arguments: [Any]) throws -> ReadRequest {
         let target = arguments.first
-        guard let raw = ((target as? String) ?? ((target as? [String: Any])?["id"] as? String))?.nilIfEmpty else {
-            throw failure("readConversation needs a conversation id or link, such as readConversation(list[0].id).")
+        let fromObject = (target as? [String: Any]).flatMap { object in
+            readTargetKeys.lazy.compactMap { (object[$0] as? String)?.nilIfEmpty }.first
+        }
+        guard let raw = ((target as? String) ?? fromObject)?.nilIfEmpty else {
+            throw failure(String(localized: "readConversation needs a conversation id or link, such as readConversation(list[0].id)."))
         }
         guard let conversationID = ConversationLink.conversationID(fromArgument: raw) else { throw notFoundError }
         let options = try Options(arguments, at: 1, of: "readConversation", allowing: ["mode", "offset", "maxLength", "includeReasoning"])
         var mode = ConversationReadMode.all
         if let rawMode = try options.string("mode") {
             let normalized = rawMode.lowercased() == "lastreply" ? ConversationReadMode.lastReply.rawValue : rawMode.lowercased()
-            guard let parsed = ConversationReadMode(rawValue: normalized) else { throw failure("Invalid mode. Use \"last_reply\", \"all\", or \"paged\".") }
+            guard let parsed = ConversationReadMode(rawValue: normalized) else {
+                throw failure(String(localized: "Invalid mode. Use \"last_reply\", \"all\", or \"paged\"."))
+            }
             mode = parsed
         }
-        let offset = try options.int("offset", min: 0, error: "offset must be an integer 0 or greater.") ?? 0
+        let offset = try options.int("offset", min: 0, error: String(localized: "offset must be an integer 0 or greater.")) ?? 0
         let range = ConversationReader.lengthRange
         let fallback = mode == .paged ? ConversationReader.defaultPagedLength : range.upperBound
-        let maxLength = try options.int("maxLength", error: "maxLength must be an integer.")
+        let maxLength = try options.int("maxLength", error: String(localized: "maxLength must be an integer."))
             .map { min(max($0, range.lowerBound), range.upperBound) } ?? fallback
         let includeReasoning = try options.bool("includeReasoning") ?? false
         return ReadRequest(conversationID: conversationID, mode: mode, offset: offset, maxLength: maxLength, includeReasoning: includeReasoning)
@@ -262,28 +309,35 @@ final class ScriptConversationAPI: @unchecked Sendable {
         return text
     }
 
-    /// The text is cut to `maxLength` characters and `ConversationReader.maxBodyBytes`, so one result stays within 64 KB.
+    /// The text is cut to `maxLength` characters and to `ConversationReader.maxBodyBytes` as JSON writes it, so one result
+    /// stays within 64 KB however many quotes and line breaks it holds. The transcript is built one message at a time and
+    /// only the messages the requested window touches are kept, so paging through a long conversation never joins all of it.
     static func readResult(
-        digest: ConversationDigest, messages: [MessageTextRecord], attachmentNames: [Message.ID: [String]], request: ReadRequest, timeZone: TimeZone = .current,
-    ) -> (value: [String: Any], slice: ConversationTextSlice) {
-        let text: String
+        digest: ConversationDigest, messages: [MessageTextRecord], attachmentNames: [Message.ID: [String]], request: ReadRequest,
+        timeZone: TimeZone = .current, shouldStop: () -> Bool = { false },
+    ) throws -> (value: [String: Any], slice: ConversationTextSlice) {
+        let slice: ConversationTextSlice
         var emptyNote: String?
         switch request.mode {
         case .lastReply:
-            text = ConversationArchive.latestReply(in: messages, includesReasoning: request.includeReasoning) ?? ""
+            let text = ConversationArchive.latestReply(in: messages, includesReasoning: request.includeReasoning) ?? ""
             if text.isEmpty { emptyNote = "This conversation has no assistant reply yet." }
+            slice = ConversationReader.slice(text, offset: request.offset, maxCharacters: request.maxLength)
         case .all, .paged:
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = timeZone
             formatter.dateFormat = "yyyy-MM-dd HH:mm"
-            text = ConversationArchive.transcript(
-                title: "", messages: messages,
-                options: .init(includesReasoning: request.includeReasoning, attachmentNames: attachmentNames, dateFormatter: formatter),
-            )
+            let options = ConversationArchive.TranscriptOptions(includesReasoning: request.includeReasoning, attachmentNames: attachmentNames, dateFormatter: formatter)
+            var slicer = ConversationReader.PieceSlicer(offset: request.offset, maxCharacters: request.maxLength)
+            for (index, message) in messages.enumerated() {
+                if shouldStop() { throw stoppedError }
+                let entry = ConversationArchive.transcriptEntry(for: message, options: options)
+                slicer.append(index < messages.count - 1 ? entry + ConversationArchive.transcriptSeparator : entry)
+            }
+            slice = slicer.slice()
             if messages.isEmpty { emptyNote = "This conversation has no messages yet." }
         }
-        let slice = ConversationReader.slice(text, offset: request.offset, maxCharacters: request.maxLength)
         var value = fields(of: digest, timeZone: timeZone)
         value["mode"] = request.mode.rawValue
         value["text"] = slice.text

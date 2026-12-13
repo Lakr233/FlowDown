@@ -29,8 +29,8 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
 
         Conversations: FlowDown functions return plain objects and arrays right away, so one script can chain them; bad arguments throw. Deleted conversations never appear.
         - FlowDown.listConversations({limit, includeCurrent, favoritesOnly}) returns [{id, title, link, url, lastActive, messageCount, favorite, summary}], most recently active first (limit default 10, 1 to 50). The current conversation is left out unless includeCurrent is true, so the first item is the neighbouring conversation: the one the user used most recently besides this one. Start there when the user refers to "the other chat", "the previous conversation" or "next door".
-        - FlowDown.searchConversations(query, {limit, includeCurrent}) finds conversations whose title or message text contains every space-separated keyword (case-insensitive), most recently active first (limit default 5, 1 to 20). Returns {matches: [{id, title, link, lastActive, matchingMessages, hits: [{role, time, snippet, link}]}], note}: up to 3 hits per conversation with the text around each, and a hit's link also scrolls to that message. Use short keywords in the language the conversation was likely held in.
-        - FlowDown.readConversation(idOrLink, {mode, offset, maxLength, includeReasoning}) returns {title, link, lastActive, messageCount, text, nextOffset, note}. mode "all" (default) is the transcript from the start, "last_reply" only the latest assistant reply, "paged" maxLength characters (default 24000, 1000 to 60000) from offset. Text only: attachments appear as file names, and reasoning is left out unless includeReasoning is true. At most 64 KB per call; when nextOffset is not null, note says how to read on.
+        - FlowDown.searchConversations(query, {limit, includeCurrent}) finds conversations whose title or message text contains every space-separated keyword (case-insensitive), most recently active first (limit default 5, 1 to 20). Returns {matches: [{id, title, link, lastActive, matchingMessages, hits: [{role, time, snippet, link}]}], stoppedEarly, note}: up to 3 hits per conversation with the text around each, and a hit's link also scrolls to that message. A search that runs short of time returns what it found with stoppedEarly true. Use short keywords in the language the conversation was likely held in.
+        - FlowDown.readConversation(idOrLink, {mode, offset, maxLength, includeReasoning}) also takes a list item, match or hit, and returns {title, link, lastActive, messageCount, text, nextOffset, note}. mode "all" (default) is the transcript from the start, "last_reply" only the latest assistant reply, "paged" maxLength characters (default 24000, 1000 to 60000) from offset. Text only: attachments appear as file names, and reasoning is left out unless includeReasoning is true. At most 64 KB per call; when nextOffset is not null, note says how to read on.
         \(ConversationToolsShared.linkInstruction)
         Example, finding the price agreed in the conversation next door:
         var next = FlowDown.listConversations({limit: 1})[0];
@@ -52,6 +52,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         ]
     }
     /// Off until the user turns it on, on fresh installs and upgrades alike.
+    static var isEnabledByDefault: Bool { defaultEnabled(fallback: false) }
     static var controlObject: ConfigurableObject {
         toggleObject(
             "curlybraces", "FlowDown Script",
@@ -80,8 +81,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
 
     static func parse(_ arguments: ModelToolArguments) throws -> Request {
         let script = try arguments.requireNonEmpty("script", error: String(localized: "A script is required."))
-        let timeout = try arguments.presentInt("timeout", error: String(localized: "timeout must be an integer."))
-            .map { min(max($0, timeoutRange.lowerBound), timeoutRange.upperBound) } ?? defaultTimeout
+        let timeout = try arguments.presentInt("timeout", clampedTo: timeoutRange, error: String(localized: "timeout must be an integer.")) ?? defaultTimeout
         return Request(script: script, timeout: timeout)
     }
 
@@ -97,14 +97,15 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         }
     }
 
-    /// When the script read conversations, the result ends with the reminder to cite them as links.
+    /// When the script got conversations back, the output starts with the reminder to cite them as links,
+    /// ahead of the console output and the result, so cutting a long result never cuts the reminder.
     static func output(for outcome: ScriptOutcome, timeout: Int, citesConversations: Bool = false) throws -> ModelToolOutput {
         let console = outcome.console.trimmingCharacters(in: .newlines)
         let printed = console.isEmpty ? nil : "Console output:\n\(console)"
         switch outcome.status {
         case .succeeded:
             let reminder = citesConversations ? ConversationToolsShared.linkInstruction : nil
-            return ModelToolOutput(text: [printed, "Result: \(outcome.text)", reminder].compactMap(\.self).joined(separator: "\n\n"))
+            return ModelToolOutput(text: [reminder, printed, "Result: \(outcome.text)"].compactMap(\.self).joined(separator: "\n\n"))
         case .failed:
             throw ModelToolError.failure([outcome.text, printed].compactMap(\.self).joined(separator: "\n\n"))
         case .timedOut:

@@ -1,6 +1,7 @@
 @testable import FlowDown
 import Foundation
 import MarkdownView
+import ScriptRuntime
 import Storage
 import Testing
 import UIKit
@@ -192,7 +193,7 @@ struct ScriptConversationAPITests {
         for argument in arguments {
             let request = try ScriptConversationAPI.parseRead(argument)
             #expect(request.conversationID == "big")
-            let read = ScriptConversationAPI.readResult(digest: big, messages: messages, attachmentNames: [:], request: request, timeZone: utc)
+            let read = try ScriptConversationAPI.readResult(digest: big, messages: messages, attachmentNames: [:], request: request, timeZone: utc)
             #expect(try jsonBytes(read.value) <= ConversationReader.maxOutputBytes, "\(argument)")
             #expect((read.value["text"] as? String)?.utf8.count ?? .max <= ConversationReader.maxBodyBytes)
             #expect(read.value["link"] as? String == "[Conversation big](flowdown://conversation/big)" && read.value["mode"] as? String == request.mode.rawValue)
@@ -210,19 +211,19 @@ struct ScriptConversationAPITests {
         let smallDigest = digest("small", minutesAgo: 1)
         let all = try ScriptConversationAPI.parseRead(["small"])
         #expect(all == .init(conversationID: "small", mode: .all, offset: 0, maxLength: ConversationReader.lengthRange.upperBound, includeReasoning: false))
-        let transcript = ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: ["s1": ["invoice.pdf"]], request: all, timeZone: utc)
+        let transcript = try ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: ["s1": ["invoice.pdf"]], request: all, timeZone: utc)
         let smallText = try #require(transcript.value["text"] as? String)
         #expect(smallText.contains("每月 39 元") && smallText.contains("invoice.pdf") && !smallText.contains("SECRET-REASONING"))
         #expect(transcript.slice.nextOffset == nil && transcript.value["nextOffset"] is NSNull && transcript.value["note"] == nil)
         #expect(transcript.value["totalLength"] as? Int == smallText.count && transcript.value["offset"] as? Int == 0 && transcript.value["endOffset"] as? Int == smallText.count)
         let reasoning = try ScriptConversationAPI.parseRead(["small", ["includeReasoning": true]])
-        #expect((ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: [:], request: reasoning).value["text"] as? String)?.contains("SECRET-REASONING") == true)
+        #expect((try ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: [:], request: reasoning).value["text"] as? String)?.contains("SECRET-REASONING") == true)
         let reply = try ScriptConversationAPI.parseRead(["small", ["mode": "LAST_REPLY"]])
-        let replyText = try #require(ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: [:], request: reply).value["text"] as? String)
+        let replyText = try #require(try ScriptConversationAPI.readResult(digest: smallDigest, messages: small, attachmentNames: [:], request: reply).value["text"] as? String)
         #expect(reply.mode == .lastReply && replyText == "每月 39 元")
-        let noReply = ScriptConversationAPI.readResult(digest: smallDigest, messages: Array(small.prefix(1)), attachmentNames: [:], request: reply).value
+        let noReply = try ScriptConversationAPI.readResult(digest: smallDigest, messages: Array(small.prefix(1)), attachmentNames: [:], request: reply).value
         #expect(noReply["text"] as? String == "" && noReply["note"] as? String == "This conversation has no assistant reply yet.")
-        let empty = ScriptConversationAPI.readResult(digest: smallDigest, messages: [], attachmentNames: [:], request: all).value
+        let empty = try ScriptConversationAPI.readResult(digest: smallDigest, messages: [], attachmentNames: [:], request: all).value
         #expect(empty["note"] as? String == "This conversation has no messages yet.")
 
         for bad: [Any] in [[], [""], [NSNull()], [42], [["title": "no id"]], ["x", ["mode": "everything"]], ["x", ["offset": -1]], ["x", ["conversation_id": "x"]], ["x", ["includeReasoning": "yes"]]] {
@@ -232,6 +233,111 @@ struct ScriptConversationAPITests {
         #expect(try ScriptConversationAPI.parseRead(["x", ["mode": "paged"]]).maxLength == ConversationReader.defaultPagedLength)
         #expect(try ScriptConversationAPI.parseRead(["x", ["maxLength": 5]]).maxLength == ConversationReader.lengthRange.lowerBound)
         #expect(try ScriptConversationAPI.parseRead(["x", ["maxLength": 999_999]]).maxLength == ConversationReader.lengthRange.upperBound)
+    }
+
+    @Test
+    func `whole numbers beyond Int never trap and land on the nearest allowed value`() throws {
+        let huge = 9_223_372_036_854_775_808.0 // 2^63
+        #expect(ModelToolArguments.extractInt(huge) == nil && ModelToolArguments.extractInt(NSNumber(value: huge)) == nil && ModelToolArguments.extractInt(-huge * 2) == nil)
+        #expect(ModelToolArguments.extractInt(-huge) == Int.min && ModelToolArguments.extractInt(NSNumber(value: 42.0)) == 42 && ModelToolArguments.extractInt(2.5) == nil)
+        #expect(ModelToolArguments.extractSaturatingInt(huge) == .max && ModelToolArguments.extractSaturatingInt(NSNumber(value: huge)) == .max && ModelToolArguments.extractSaturatingInt(-huge * 2) == .min)
+        for bad: Any in [Double.infinity, Double.nan, 2.5, true, "5"] {
+            #expect(ModelToolArguments.extractSaturatingInt(bad) == nil, "\(bad)")
+        }
+
+        #expect(try ScriptConversationAPI.parseList([["limit": huge]]).limit == ConversationRecents.limitRange.upperBound)
+        #expect(try ScriptConversationAPI.parseList([["limit": -huge * 2]]).limit == ConversationRecents.limitRange.lowerBound)
+        #expect(try ScriptConversationAPI.parseSearch(["price", ["limit": huge]]).limit == ConversationSearch.limitRange.upperBound)
+        let far = try ScriptConversationAPI.parseRead(["x", ["mode": "paged", "offset": huge, "maxLength": huge]])
+        #expect(far.offset == .max && far.maxLength == ConversationReader.lengthRange.upperBound)
+        #expect(try ScriptConversationAPI.parseRead(["x", ["maxLength": -huge]]).maxLength == ConversationReader.lengthRange.lowerBound)
+        #expect(throws: (any Error).self) { try ScriptConversationAPI.parseRead(["x", ["offset": -huge]]) }
+
+        let messages = [record("m1", .user, "hello", in: "x"), record("m2", .assistant, "hi", minute: 1, in: "x")]
+        for mode in ConversationReadMode.allCases {
+            let request = ScriptConversationAPI.ReadRequest(conversationID: "x", mode: mode, offset: far.offset, maxLength: far.maxLength, includeReasoning: false)
+            let past = try ScriptConversationAPI.readResult(digest: digest("x", minutesAgo: 1), messages: messages, attachmentNames: [:], request: request, timeZone: utc)
+            #expect(past.value["text"] as? String == "" && past.value["nextOffset"] is NSNull && (past.value["note"] as? String)?.contains("past the end") == true, "\(mode)")
+        }
+    }
+
+    @Test
+    func `a read accepts a list item or a search hit and builds only the window it returns`() throws {
+        let hit: [String: Any] = ["messageId": "M1", "role": "user", "snippet": "price", "link": "[Conversation p](flowdown://conversation/p?message=M1)", "url": "flowdown://conversation/p?message=M1"]
+        #expect(try ScriptConversationAPI.parseRead([hit]).conversationID == "p")
+        #expect(try ScriptConversationAPI.parseRead([["link": "[Conversation p](flowdown://conversation/p)"]]).conversationID == "p")
+        #expect(try ScriptConversationAPI.parseRead([["conversationId": "p", "url": "flowdown://conversation/other"]]).conversationID == "p")
+        #expect(try ScriptConversationAPI.parseRead([["id": "p", "url": "flowdown://conversation/other"]]).conversationID == "p")
+
+        // Line breaks, quotes, a combining accent and a message ending in a carriage return that joins the following line break.
+        let messages = (0 ..< 30).map { index in
+            let body = "line \(index) " + String(repeating: "价格 \"q\" \\ ", count: index * 9) + (index == 5 ? "e\u{301}" : "") + (index == 3 ? "\r" : "")
+            return record("p\(index)", index % 2 == 0 ? .user : .assistant, body, minute: Double(index), in: "p", reasoning: "thinking \(index)")
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = utc
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let pageDigest = digest("p", minutesAgo: 1)
+        for includeReasoning in [false, true] {
+            let options = ConversationArchive.TranscriptOptions(includesReasoning: includeReasoning, attachmentNames: ["p4": ["a.pdf"]], dateFormatter: formatter)
+            let full = ConversationArchive.transcript(title: "", messages: messages, options: options)
+            #expect(full.count > 8000)
+            for offset in [0, 1, 37, 2500, 4000, full.count - 3, full.count, full.count + 10] {
+                for length in [1000, 4000] {
+                    let request = ScriptConversationAPI.ReadRequest(conversationID: "p", mode: .paged, offset: offset, maxLength: length, includeReasoning: includeReasoning)
+                    let page = try ScriptConversationAPI.readResult(digest: pageDigest, messages: messages, attachmentNames: ["p4": ["a.pdf"]], request: request, timeZone: utc)
+                    #expect(page.slice == ConversationReader.slice(full, offset: offset, maxCharacters: length), "\(offset) \(length) \(includeReasoning)")
+                }
+            }
+        }
+
+        // A run that is over stops the read between messages.
+        var checks = 0
+        let request = ScriptConversationAPI.ReadRequest(conversationID: "p", mode: .all, offset: 0, maxLength: 60000, includeReasoning: false)
+        #expect(throws: (any Error).self) {
+            try ScriptConversationAPI.readResult(digest: pageDigest, messages: messages, attachmentNames: [:], request: request, timeZone: utc) {
+                checks += 1
+                return checks > 3
+            }
+        }
+        #expect(checks == 4)
+        let api = ScriptConversationAPI(currentID: nil, digests: { [digest("a", minutesAgo: 1), digest("b", minutesAgo: 2)] })
+        #expect(throws: (any Error).self) { try api.list([]) { true } }
+    }
+
+    @Test
+    func `a search slower than the run's time limit hands back what it found before the run is stopped`() async throws {
+        let digests = (0 ..< 10).map { digest("s\($0)", minutesAgo: Double($0 + 1)) }
+        let slow: @Sendable (Conversation.ID) -> [MessageTextRecord] = { id in
+            Thread.sleep(forTimeInterval: 0.4)
+            return [record("\(id)-m", .user, "price for \(id)", in: id)]
+        }
+        #expect(ScriptConversationAPI.searchDeadline(timeRemaining: 30, now: referenceDate) == referenceDate.addingTimeInterval(ConversationSearch.timeBudget))
+        #expect(ScriptConversationAPI.searchDeadline(timeRemaining: 10, now: referenceDate) == referenceDate.addingTimeInterval(9))
+        #expect(ScriptConversationAPI.searchDeadline(timeRemaining: 1, now: referenceDate) == referenceDate.addingTimeInterval(0.5))
+        #expect(ScriptConversationAPI.searchDeadline(timeRemaining: 0, now: referenceDate) == referenceDate)
+
+        let api = ScriptConversationAPI(currentID: nil, timeZone: utc, digests: { digests }, searchMessages: slow)
+        let script = "var r = FlowDown.searchConversations('price', {limit: 20}); JSON.stringify({stoppedEarly: r.stoppedEarly, matches: r.matches.length, note: r.note})"
+        let clock = ContinuousClock()
+        let started = clock.now
+        let outcome = await MTFlowDownScriptTool.run(.init(script: script, timeout: 2), globals: [ScriptConversationAPI.globalName: api.functions])
+        #expect(outcome.status == .succeeded && clock.now - started < .seconds(2), "\(outcome.status.rawValue) \(outcome.text)")
+        let result = try #require(try JSONSerialization.jsonObject(with: Data(outcome.text.utf8)) as? [String: Any])
+        let found = try #require(result["matches"] as? Int)
+        #expect(result["stoppedEarly"] as? Bool == true && found > 0 && found < digests.count, "\(result)")
+        #expect((result["note"] as? String)?.contains("stopped early") == true && api.returnedConversations)
+        #expect(try MTFlowDownScriptTool.output(for: outcome, timeout: 2, citesConversations: api.returnedConversations).text.hasPrefix(ConversationToolsShared.linkInstruction))
+
+        // Cancelling still stops a search at once.
+        let cancelledAPI = ScriptConversationAPI(currentID: nil, timeZone: utc, digests: { digests }, searchMessages: slow)
+        let runner = ScriptRunner(source: "FlowDown.searchConversations('price', {limit: 20})", timeout: 30, globals: [ScriptConversationAPI.globalName: cancelledAPI.functions])
+        let cancelStarted = clock.now
+        async let cancelled = withCheckedContinuation { continuation in runner.start { continuation.resume(returning: $0) } }
+        try await Task.sleep(for: .milliseconds(500))
+        runner.cancel()
+        #expect(await cancelled.status == .cancelled && clock.now - cancelStarted < .seconds(2))
     }
 
     @Test
@@ -492,16 +598,16 @@ struct ScriptConversationAPIStorageTests {
         // Paging walks the same filtered transcript the full read returns.
         let digest = ConversationDigest(conversation: conversation, messages: shown)
         let attachments = sdb.attachmentNames(forMessages: shown.map(\.id))
-        func page(offset: Int, length: Int) -> (value: [String: Any], slice: ConversationTextSlice) {
+        func page(offset: Int, length: Int) throws -> (value: [String: Any], slice: ConversationTextSlice) {
             let request = ScriptConversationAPI.ReadRequest(conversationID: conversation.id, mode: .paged, offset: offset, maxLength: length, includeReasoning: false)
-            return ScriptConversationAPI.readResult(digest: digest, messages: shown, attachmentNames: attachments, request: request)
+            return try ScriptConversationAPI.readResult(digest: digest, messages: shown, attachmentNames: attachments, request: request)
         }
-        let whole = page(offset: 0, length: ConversationReader.lengthRange.upperBound)
+        let whole = try page(offset: 0, length: ConversationReader.lengthRange.upperBound)
         #expect(whole.slice.nextOffset == nil && whole.slice.text == read)
         var offset = 0
         var pages = ""
         while true {
-            let next = page(offset: offset, length: 40)
+            let next = try page(offset: offset, length: 40)
             #expect(next.slice.startOffset == offset && next.slice.totalLength == whole.slice.totalLength)
             pages += next.slice.text
             guard let following = next.slice.nextOffset else { break }
@@ -559,6 +665,7 @@ struct ScriptConversationAPIStorageTests {
             var match = found.matches[0];
             var reply = FlowDown.readConversation(match, {mode: 'last_reply'});
             var transcript = FlowDown.readConversation(match.hits[0].link);
+            var fromHit = FlowDown.readConversation(match.hits[0], {mode: 'last_reply'});
             var listed = FlowDown.listConversations({limit: 50});
             var everything = FlowDown.listConversations({limit: 50, includeCurrent: true});
             var errors = [
@@ -573,6 +680,7 @@ struct ScriptConversationAPIStorageTests {
               arrays: Array.isArray(found.matches) && Array.isArray(match.hits),
               hit: match.hits[0].url,
               reply: reply.text,
+              fromHit: fromHit.id === match.id && fromHit.text === reply.text,
               transcript: transcript.text.indexOf('我们定的价格是 每月 39 元') >= 0 && transcript.nextOffset === null,
               listed: listed.some(function (c) { return c.id === match.id; }),
               listedCurrent: listed.some(function (c) { return c.id === '\(current.id)'; }),
@@ -583,14 +691,14 @@ struct ScriptConversationAPIStorageTests {
             })
             """
             let output = try await tool.execute(ModelToolArguments(object: ["script": script, "timeout": 30]), context: context).text
-            let prefix = "Console output:\nPricing \(unique)\n\nResult: "
-            let suffix = "\n\n" + ConversationToolsShared.linkInstruction
-            #expect(output.hasPrefix(prefix) && output.hasSuffix(suffix), "\(output)")
-            let body = String(output.dropFirst(prefix.count).dropLast(suffix.count))
+            // The citation reminder comes first, so a long result cut at the end never takes it along.
+            let prefix = ConversationToolsShared.linkInstruction + "\n\nConsole output:\nPricing \(unique)\n\nResult: "
+            #expect(output.hasPrefix(prefix), "\(output)")
+            let body = String(output.dropFirst(prefix.count))
             let result = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
             #expect(result["matches"] as? [String] == [neighbour.id] && result["arrays"] as? Bool == true)
             #expect(result["hit"] as? String == "flowdown://conversation/\(neighbour.id)?message=\(question.id)")
-            #expect(result["reply"] as? String == "好的，每月 39 元。" && result["transcript"] as? Bool == true)
+            #expect(result["reply"] as? String == "好的，每月 39 元。" && result["transcript"] as? Bool == true && result["fromHit"] as? Bool == true)
             #expect(result["listed"] as? Bool == true && result["listedCurrent"] as? Bool == false && result["current"] as? [String] == [current.id])
             #expect(result["brightness"] as? String == "number" && result["frozen"] as? Bool == true)
             #expect(result["errors"] as? [String] == [
@@ -603,7 +711,7 @@ struct ScriptConversationAPIStorageTests {
             // Without a conversation of its own nothing is left out, and a run that returned no conversations gets no reminder.
             let headless = try await tool.execute(ModelToolArguments(object: ["script": "FlowDown.searchConversations('\(unique)').matches.map(function (m) { return m.id; }).sort()"]), context: .headless)
             let both = [current.id, neighbour.id].sorted()
-            #expect(headless.text.hasPrefix("Result: [\"\(both[0])\",\"\(both[1])\"]") && headless.text.hasSuffix(suffix))
+            #expect(headless.text == ConversationToolsShared.linkInstruction + "\n\nResult: [\"\(both[0])\",\"\(both[1])\"]")
             let quiet = try await tool.execute(ModelToolArguments(object: ["script": "try { FlowDown.readConversation('missing-\(unique)') } catch (e) { e.message }"]), context: context)
             #expect(quiet.text == "Result: Conversation not found. It may have been deleted.")
             do {
@@ -613,6 +721,81 @@ struct ScriptConversationAPIStorageTests {
                 #expect(error.localizedDescription.contains("Conversation not found. It may have been deleted."))
             }
         }
+    }
+
+    @Test
+    @MainActor
+    func `only a call that returned a conversation adds the citation reminder`() async throws {
+        let empty = ScriptConversationAPI(currentID: nil, digests: { [] }, searchMessages: { _ in [] })
+        let script = "[FlowDown.listConversations().length, FlowDown.searchConversations('price').matches.length, (function () { try { return FlowDown.readConversation('missing-' + Date.now()); } catch (e) { return 'threw'; } })()]"
+        let nothing = await MTFlowDownScriptTool.run(.init(script: script, timeout: 10), globals: [ScriptConversationAPI.globalName: empty.functions])
+        #expect(nothing.text == "[0,0,\"threw\"]" && !empty.returnedConversations, "\(nothing.text)")
+        #expect(try MTFlowDownScriptTool.output(for: nothing, timeout: 10, citesConversations: empty.returnedConversations).text == "Result: [0,0,\"threw\"]")
+
+        let unique = UUID().uuidString
+        let one = ConversationDigest(id: "fake-\(unique)", title: "Pricing", creation: .now, isFavorite: false, messageCount: 1, lastActivity: .now)
+        let record = MessageTextRecord(id: "m-\(unique)", conversationId: one.id, role: .user, creation: .now, document: "price is 39", reasoningContent: "")
+        for call in ["FlowDown.listConversations().length", "FlowDown.searchConversations('price').matches.length"] {
+            let api = ScriptConversationAPI(currentID: nil, digests: { [one] }, searchMessages: { _ in [record] })
+            let outcome = await MTFlowDownScriptTool.run(.init(script: call, timeout: 10), globals: [ScriptConversationAPI.globalName: api.functions])
+            #expect(outcome.text == "1" && api.returnedConversations, "\(call)")
+            #expect(try MTFlowDownScriptTool.output(for: outcome, timeout: 10, citesConversations: api.returnedConversations).text == ConversationToolsShared.linkInstruction + "\n\nResult: 1")
+        }
+    }
+
+    @Test
+    @MainActor
+    func `a full page of quote and line break heavy text reaches the model whole, with its paging details after the reminder`() async throws {
+        let unique = UUID().uuidString
+        let conversation = sdb.conversationMake { $0.update(\.title, to: "Quotes \(unique)") }
+        defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
+        let heavy = String(repeating: "\"\n\\\t", count: 9000)
+        let start = Date().addingTimeInterval(-600)
+        let messages = (0 ..< 4).map { index in
+            sdb.makeMessage(with: conversation.id) {
+                $0.update(\.role, to: index % 2 == 0 ? .user : .assistant)
+                $0.update(\.creation, to: start.addingTimeInterval(Double(index) * 60))
+                $0.update(\.document, to: "\(index) \(unique)\n" + heavy)
+            }
+        }
+        sdb.messagePut(messages: messages)
+
+        let tool = MTFlowDownScriptTool()
+        var offset = 0
+        var pages = 0
+        var collected = ""
+        var totalLength = 0
+        repeat {
+            let script = "FlowDown.readConversation('\(conversation.id)', {mode: 'paged', offset: \(offset), maxLength: 60000})"
+            let output = try await tool.execute(ModelToolArguments(object: ["script": script, "timeout": 30]), context: .headless)
+            let prefix = ConversationToolsShared.linkInstruction + "\n\nResult: "
+            #expect(output.text.hasPrefix(prefix) && output.modelText == output.text && !output.text.contains("[truncated"))
+            let page = try #require(try JSONSerialization.jsonObject(with: Data(output.text.dropFirst(prefix.count).utf8)) as? [String: Any])
+            let text = try #require(page["text"] as? String)
+            #expect(try JSONSerialization.data(withJSONObject: page).count <= ConversationReader.maxOutputBytes)
+            #expect(page["offset"] as? Int == offset && page["endOffset"] as? Int == offset + text.count && !text.isEmpty)
+            totalLength = page["totalLength"] as? Int ?? 0
+            collected += text
+            pages += 1
+            guard let next = page["nextOffset"] as? Int else {
+                #expect(page["nextOffset"] is NSNull)
+                break
+            }
+            #expect(next == offset + text.count && (page["note"] as? String)?.hasSuffix("{mode: \"paged\", offset: \(next)} to continue.") == true)
+            offset = next
+        } while pages < 10
+        #expect(pages > 2 && collected.count == totalLength)
+
+        // The pages join up to the very transcript a read of everything at once would cut them from.
+        let stored = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: false, hidesEmptyAndFailedReplies: true)
+        #expect(stored.map(\.document) == messages.map(\.document))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let expected = ConversationArchive.transcript(title: "", messages: stored, options: .init(includesReasoning: false, dateFormatter: formatter))
+        let same = collected.commonPrefix(with: expected, options: .literal).count
+        #expect(collected == expected, "first difference at \(same): \(String(collected.dropFirst(same).prefix(12)).debugDescription) vs \(String(expected.dropFirst(same).prefix(12)).debugDescription)")
     }
 
     @Test

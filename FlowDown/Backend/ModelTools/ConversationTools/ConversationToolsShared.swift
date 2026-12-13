@@ -246,14 +246,30 @@ struct ConversationTextSlice: Equatable {
 }
 
 enum ConversationReader {
-    /// Upper bound for one `FlowDown.readConversation` result, in UTF-8 bytes.
+    /// Upper bound for one `FlowDown.readConversation` result written out as JSON, in UTF-8 bytes.
     static let maxOutputBytes = 64 * 1024
-    /// Room left for the conversation text after the result's other fields.
-    static let maxBodyBytes = 60 * 1024
+    /// Room for the conversation text, measured as JSON writes it (`jsonSize`), so the whole result, the
+    /// citation reminder and "Result: " stay within the 64K characters a script's result and a tool's output keep.
+    static let maxBodyBytes = 58 * 1024
     static let defaultPagedLength = 24000
     static let lengthRange = 1000 ... 60000
 
-    /// Characters `[offset, offset + maxCharacters)` of `text`, cut earlier if they would exceed `maxBytes` of UTF-8.
+    /// UTF-8 bytes `character` takes inside a JSON string, escapes included: quotes, backslashes and
+    /// control characters take two bytes or six, everything else its plain UTF-8 size.
+    static func jsonSize(of character: Character) -> Int {
+        character.unicodeScalars.reduce(0) { size, scalar in
+            switch scalar.value {
+            case 0x22, 0x5C, 0x08, 0x09, 0x0A, 0x0C, 0x0D: size + 2
+            case 0 ..< 0x20: size + 6
+            case 0 ..< 0x80: size + 1
+            case 0 ..< 0x800: size + 2
+            case 0 ..< 0x10000: size + 3
+            default: size + 4
+            }
+        }
+    }
+
+    /// Characters `[offset, offset + maxCharacters)` of `text`, cut earlier once they would take more than `maxBytes` as JSON (`jsonSize`).
     static func slice(_ text: String, offset: Int, maxCharacters: Int, maxBytes: Int = maxBodyBytes) -> ConversationTextSlice {
         let total = text.count
         let start = min(max(offset, 0), total)
@@ -264,13 +280,50 @@ enum ConversationReader {
         var characters = 0
         var bytes = 0
         while index < text.endIndex, characters < maxCharacters {
-            let size = text[index].utf8.count
+            let size = jsonSize(of: text[index])
             if bytes + size > maxBytes { break }
             bytes += size
             characters += 1
             index = text.index(after: index)
         }
         return .init(text: String(text[startIndex ..< index]), startOffset: start, endOffset: start + characters, totalLength: total)
+    }
+
+    /// Slices text that arrives in pieces, such as a transcript one message at a time, without joining all of it:
+    /// every piece is counted for the total, and only the pieces the requested window touches are kept.
+    /// Characters must not merge across the edge of two pieces; transcript pieces end in a line break, so they never do.
+    struct PieceSlicer {
+        let offset: Int
+        let maxCharacters: Int
+        private let windowEnd: Int
+        private(set) var totalLength = 0
+        private var keptStart: Int?
+        private var kept = ""
+
+        init(offset: Int, maxCharacters: Int) {
+            self.offset = max(offset, 0)
+            self.maxCharacters = max(maxCharacters, 0)
+            let end = self.offset.addingReportingOverflow(self.maxCharacters)
+            windowEnd = end.overflow ? .max : end.partialValue
+        }
+
+        mutating func append(_ piece: String) {
+            let start = totalLength
+            totalLength += piece.count
+            guard totalLength > offset, start < windowEnd else { return }
+            if keptStart == nil { keptStart = start }
+            kept += piece
+        }
+
+        /// The same slice `ConversationReader.slice` cuts from all the pieces joined.
+        func slice(maxBytes: Int = maxBodyBytes) -> ConversationTextSlice {
+            guard let keptStart else {
+                let start = min(offset, totalLength)
+                return .init(text: "", startOffset: start, endOffset: start, totalLength: totalLength)
+            }
+            let local = ConversationReader.slice(kept, offset: offset - keptStart, maxCharacters: maxCharacters, maxBytes: maxBytes)
+            return .init(text: local.text, startOffset: keptStart + local.startOffset, endOffset: keptStart + local.endOffset, totalLength: totalLength)
+        }
     }
 
     static func pagingNote(for slice: ConversationTextSlice, mode: ConversationReadMode) -> String? {

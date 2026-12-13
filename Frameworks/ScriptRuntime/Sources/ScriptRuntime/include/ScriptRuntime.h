@@ -46,6 +46,13 @@ NS_SWIFT_NAME(ScriptHostCall)
 /// YES once the run was cancelled or its time is up. Work that may take a
 /// while checks it and gives up early; the script is stopped either way.
 @property (nonatomic, readonly) BOOL shouldStop;
+/// YES once the run was cancelled. Unlike `shouldStop`, it stays NO when the
+/// time is up.
+@property (nonatomic, readonly, getter=isCancelled) BOOL cancelled;
+/// Seconds left before the run's time limit, 0 once it is up or the run was
+/// cancelled. Work with a budget of its own can end a little before this and
+/// return what it has, so the script still gets to use it.
+@property (nonatomic, readonly) NSTimeInterval timeRemaining;
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 @end

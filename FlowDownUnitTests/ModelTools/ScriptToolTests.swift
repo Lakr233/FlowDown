@@ -393,6 +393,61 @@ struct ScriptRunnerTests {
     }
 }
 
+extension ScriptRunnerTests {
+    @Test
+    func `a host call knows the time left and tells cancellation apart from the time limit`() async throws {
+        let report: [String: ScriptHostBlock] = [
+            "now": { call in ["remaining": call.timeRemaining, "cancelled": call.isCancelled, "stop": call.shouldStop] as [String: Any] },
+        ]
+        let outcome = await ScriptTest.run("JSON.stringify(Host.now())", timeout: 5, globals: ["Host": report])
+        let values = try #require(try JSONSerialization.jsonObject(with: Data(outcome.text.utf8)) as? [String: Any], "\(outcome.text)")
+        let remaining = try #require(values["remaining"] as? Double)
+        #expect(remaining > 3 && remaining <= 5 && values["cancelled"] as? Bool == false && values["stop"] as? Bool == false)
+
+        let timedOut = ScriptFlag()
+        let cancelled = ScriptFlag()
+        let waiting: [String: ScriptHostBlock] = [
+            "wait": { call in
+                while !call.shouldStop { usleep(5000) }
+                if call.isCancelled { cancelled.set() } else if call.timeRemaining == 0 { timedOut.set() }
+                return nil
+            },
+        ]
+        #expect(await ScriptTest.run("Host.wait()", timeout: 1, globals: ["Host": waiting]).status == .timedOut)
+        #expect(timedOut.value && !cancelled.value)
+
+        let runner = ScriptRunner(source: "Host.wait()", timeout: 30, globals: ["Host": waiting])
+        async let stopped = withCheckedContinuation { continuation in runner.start { continuation.resume(returning: $0) } }
+        try await Task.sleep(for: .milliseconds(200))
+        runner.cancel()
+        #expect(await stopped.status == .cancelled)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(cancelled.value)
+    }
+}
+
+/// A toggle whose default is not a Bool, so only the fallback decides whether the tool starts on.
+private final class UnreadableDefaultTool: ConfigurableModelTool, @unchecked Sendable {
+    var toolName: String { "unit_test_unreadable_default" }
+    var toolDescription: String { "" }
+    var parameters: [ModelToolParameter] { [] }
+    static var controlObject: ConfigurableObject {
+        .init(icon: "xmark", title: "Unreadable", explain: "", key: "wiki.qaq.ModelTools.UnitTest.UnreadableDefault.enabled", defaultValue: "not a bool", annotation: .toggle)
+    }
+    static var isEnabledByDefault: Bool { defaultEnabled(fallback: false) }
+    func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput { .init(text: "") }
+}
+
+private final class LenientDefaultTool: ConfigurableModelTool, @unchecked Sendable {
+    var toolName: String { "unit_test_lenient_default" }
+    var toolDescription: String { "" }
+    var parameters: [ModelToolParameter] { [] }
+    static var controlObject: ConfigurableObject {
+        .init(icon: "xmark", title: "Lenient", explain: "", key: "wiki.qaq.ModelTools.UnitTest.LenientDefault.enabled", defaultValue: "not a bool", annotation: .toggle)
+    }
+    func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput { .init(text: "") }
+}
+
 /// Set from a host function on the script's thread and read by the test.
 private final class ScriptFlag: @unchecked Sendable {
     private let lock = NSLock()
@@ -446,6 +501,27 @@ struct ScriptToolTests {
         #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 0])).timeout == 1)
         #expect(throws: NSError.self) { try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": ""])) }
         #expect(throws: NSError.self) { try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": "soon"])) }
+        #expect(throws: NSError.self) { try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 2.5])) }
+
+        // Whole numbers beyond Int, as a model may write them, are clamped instead of trapping before the card shows.
+        for (json, timeout) in [
+            (#"{"script":"1","timeout":9223372036854775808}"#, 60), (#"{"script":"1","timeout":1e300}"#, 60),
+            (#"{"script":"1","timeout":-9223372036854775809}"#, 1), (#"{"script":"1","timeout":-1e300}"#, 1),
+        ] {
+            let arguments = ModelToolArguments(json: json)
+            #expect(try MTFlowDownScriptTool.parse(arguments).timeout == timeout, "\(json)")
+            #expect(await tool.approvalSummary(for: arguments) == String(localized: "Time limit: \(timeout) seconds") && tool.approvalCode(for: arguments) == "1", "\(json)")
+        }
+        #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": Double(UInt64(1) << 63)])).timeout == 60)
+    }
+
+    @Test
+    func `flowdown_script stays off even when its default cannot be read`() throws {
+        #expect(!(MTFlowDownScriptTool.self as any ConfigurableModelTool.Type).isEnabledByDefault)
+        let storage = ConfigurableKit.storage
+        #expect(storage.value(forKey: UnreadableDefaultTool.controlObject.key) == nil && storage.value(forKey: LenientDefaultTool.controlObject.key) == nil)
+        #expect(!(UnreadableDefaultTool.self as any ConfigurableModelTool.Type).isEnabledByDefault && !UnreadableDefaultTool().isEnabled)
+        #expect((LenientDefaultTool.self as any ConfigurableModelTool.Type).isEnabledByDefault && LenientDefaultTool().isEnabled)
     }
 
     @Test @MainActor

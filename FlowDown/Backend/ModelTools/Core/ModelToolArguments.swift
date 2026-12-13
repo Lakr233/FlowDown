@@ -23,11 +23,22 @@ struct ModelToolArguments: @unchecked Sendable {
     func optionalInt(_ key: String) -> Int? { hasKey(key) ? object?[key].flatMap(Self.extractInt) : nil }
     func optionalBool(_ key: String) -> Bool? { (object?[key] as? NSNumber).flatMap { $0.isBool ? $0.boolValue : nil } }
 
+    /// A whole number that fits `Int`; nil for anything else, including whole numbers beyond `Int` such as 2^63.
+    /// A floating-point value is checked as a `Double`, because bridging it straight to `Int` rounds 2^63 down to `Int.max`.
     static func extractInt(_ value: Any) -> Int? {
-        if let number = value as? NSNumber, number.isBool { return nil }
-        if let intValue = value as? Int { return intValue }
-        if let d = value as? Double, d.isFinite, d.rounded() == d, d >= Double(Int.min), d <= Double(Int.max) { return Int(d) }
-        return nil
+        guard let number = value as? NSNumber, !number.isBool else { return nil }
+        let type = number.objCType.pointee
+        if type == CChar(UInt8(ascii: "d")) || type == CChar(UInt8(ascii: "f")) { return Int(exactly: number.doubleValue) }
+        return Int(exactly: number)
+    }
+
+    /// Like `extractInt`, but a whole number beyond `Int` comes back as `Int.min` or `Int.max`, for values that are clamped to a range anyway.
+    static func extractSaturatingInt(_ value: Any) -> Int? {
+        if let intValue = extractInt(value) { return intValue }
+        let number = value as? NSNumber
+        if number?.isBool == true { return nil }
+        guard let d = number?.doubleValue ?? (value as? Double), d.isFinite, d.rounded() == d else { return nil }
+        return d < 0 ? .min : .max
     }
 
     func requireObject() throws {
@@ -53,6 +64,13 @@ struct ModelToolArguments: @unchecked Sendable {
         guard hasKey(key) else { return nil }
         guard let value = optionalInt(key), min.map({ value >= $0 }) ?? true else { throw ModelToolError.invalidArguments(error()) }
         return value
+    }
+
+    /// A whole number pinned to `range`, however large or small it was written.
+    func presentInt(_ key: String, clampedTo range: ClosedRange<Int>, error: @autoclosure () -> String) throws -> Int? {
+        guard hasKey(key) else { return nil }
+        guard let value = object?[key].flatMap(Self.extractSaturatingInt) else { throw ModelToolError.invalidArguments(error()) }
+        return Swift.min(Swift.max(value, range.lowerBound), range.upperBound)
     }
 
     func presentDate(_ key: String, calendar: Calendar) throws -> ModelToolDateParser.ParsedDate? {
