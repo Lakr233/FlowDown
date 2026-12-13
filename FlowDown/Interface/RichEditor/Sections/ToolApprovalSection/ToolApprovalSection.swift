@@ -76,6 +76,24 @@ final class ToolApprovalSection: EditorSectionView {
         sourceLabel.isHidden = request.source == nil
         detailViews.forEach { $0.removeFromSuperview() }
         detailViews = []
+        if let code = request.code {
+            // What will run comes first; the model's own account of it is secondary.
+            detailViews.append(makeCodeLabel(code))
+            if let summary = request.summary { detailViews.append(makeLabel(summary, style: .callout, color: .secondaryLabel)) }
+            if let reason = request.reason {
+                let header = makeLabel(String(localized: "Model’s Reason"), style: .footnote, color: .secondaryLabel)
+                header.accessibilityTraits.insert(.header)
+                detailViews.append(header)
+                detailViews.append(makeLabel(reason, style: .footnote, color: .secondaryLabel))
+            }
+        } else {
+            setArgumentText(of: request)
+        }
+        detailViews.forEach(textScroll.addSubview)
+        textScroll.contentOffset = .zero
+    }
+
+    private func setArgumentText(of request: ModelToolApprovalRequest) {
         if let reason = request.reason { detailViews.append(makeLabel(reason, style: .body, color: .label)) }
         if let summary = request.summary {
             detailViews.append(makeLabel(summary, style: .callout, color: .secondaryLabel))
@@ -89,8 +107,6 @@ final class ToolApprovalSection: EditorSectionView {
                 detailViews.append(makeLabel(row.value, style: .callout, color: .label))
             }
         }
-        detailViews.forEach(textScroll.addSubview)
-        textScroll.contentOffset = .zero
     }
 
     private func configureLabel(_ label: UILabel, style: UIFont.TextStyle, color: UIColor) {
@@ -104,6 +120,14 @@ final class ToolApprovalSection: EditorSectionView {
         let label = UILabel()
         label.text = text
         configureLabel(label, style: style, color: color)
+        return label
+    }
+
+    private func makeCodeLabel(_ code: String) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.adjustsFontForContentSizeCategory = true
+        label.attributedText = ToolApprovalCode.attributed(code)
         return label
     }
 
@@ -142,6 +166,61 @@ final class ToolApprovalSection: EditorSectionView {
         denyButton.frame = isRTL ? trailing : leading
         approveButton.frame = isRTL ? leading : trailing
         return buttonY + buttonHeight + inset
+    }
+}
+
+/// Code on the approval card: monospaced, laid out left to right, and with every character that
+/// would not show as itself (controls, bidirectional overrides, zero-width and other invisible or
+/// blank characters) written out as a highlighted `\u{…}` escape, so what the user reads is what runs.
+enum ToolApprovalCode {
+    struct Revealed: Equatable {
+        let text: String
+        /// UTF-16 ranges of the escapes in `text`.
+        let escapes: [NSRange]
+    }
+
+    static func reveal(_ code: String) -> Revealed {
+        var text = ""
+        var length = 0
+        var escapes: [NSRange] = []
+        for scalar in code.unicodeScalars {
+            guard isHidden(scalar) else {
+                text.unicodeScalars.append(scalar)
+                length += scalar.utf16.count
+                continue
+            }
+            let hex = String(scalar.value, radix: 16, uppercase: true)
+            let escape = "\\u{\(String(repeating: "0", count: max(0, 4 - hex.count)))\(hex)}"
+            escapes.append(NSRange(location: length, length: escape.utf16.count))
+            text += escape
+            length += escape.utf16.count
+        }
+        return Revealed(text: text, escapes: escapes)
+    }
+
+    static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar == "\n" || scalar == "\t" || scalar == " " { return false }
+        let properties = scalar.properties
+        switch properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator, .spaceSeparator, .privateUse, .surrogate, .unassigned:
+            return true
+        default:
+            return properties.isDefaultIgnorableCodePoint || properties.isVariationSelector
+        }
+    }
+
+    static func attributed(_ code: String) -> NSAttributedString {
+        let revealed = reveal(code)
+        let base = UIFont.preferredFont(forTextStyle: .callout, compatibleWith: UITraitCollection(preferredContentSizeCategory: .large))
+        let font = UIFontMetrics(forTextStyle: .callout).scaledFont(for: .monospacedSystemFont(ofSize: base.pointSize - 1, weight: .regular))
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.baseWritingDirection = .leftToRight
+        paragraph.lineBreakMode = .byCharWrapping
+        let text = NSMutableAttributedString(string: revealed.text, attributes: [.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph])
+        for range in revealed.escapes {
+            text.addAttributes([.foregroundColor: UIColor.systemOrange, .backgroundColor: UIColor.systemOrange.withAlphaComponent(0.15)], range: range)
+        }
+        return text
     }
 }
 
@@ -208,6 +287,8 @@ enum ToolArgumentLabel {
         case "clear_notes": String(localized: "Clear Notes", bundle: bundle)
         case "clear_due_date": String(localized: "Clear Due Date", bundle: bundle)
         case "clear_priority": String(localized: "Clear Priority", bundle: bundle)
+        case "script": String(localized: "Script", bundle: bundle)
+        case "timeout": String(localized: "Timeout (Seconds)", bundle: bundle)
         default: nil
         }
     }

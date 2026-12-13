@@ -4,7 +4,8 @@ import Foundation
 import Storage
 import UIKit
 
-enum ModelToolAccess: Sendable, Equatable { case general, privateData, external }
+/// `.code` runs code the model wrote inside the app, so it asks every time.
+enum ModelToolAccess: Sendable, Equatable { case general, privateData, external, code }
 enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
 
 struct ModelToolContext: @unchecked Sendable {
@@ -88,6 +89,8 @@ protocol ModelTool: AnyObject, Sendable {
     var transcriptRole: Message.Role { get }
     var argumentOrder: [String] { get }
     func approvalSummary(for arguments: ModelToolArguments) async -> String?
+    /// Code the approval card shows first, in a monospaced font with invisible characters revealed.
+    func approvalCode(for arguments: ModelToolArguments) -> String?
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput
 }
 
@@ -99,6 +102,7 @@ extension ModelTool {
     var transcriptRole: Message.Role { .toolHint }
     var argumentOrder: [String] { [] }
     func approvalSummary(for _: ModelToolArguments) async -> String? { nil }
+    func approvalCode(for _: ModelToolArguments) -> String? { nil }
 }
 
 protocol ConfigurableModelTool: ModelTool {

@@ -10,4 +10,5 @@ FlowDownWidgets
 Frameworks/ChatClientKit
 Frameworks/FlowDownModelExchange
 Frameworks/Logger
+Frameworks/ScriptRuntime
 Frameworks/Storage
