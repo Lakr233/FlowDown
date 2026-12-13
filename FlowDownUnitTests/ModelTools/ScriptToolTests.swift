@@ -8,9 +8,9 @@ import Testing
 import UIKit
 
 private enum ScriptTest {
-    static func run(_ source: String, timeout: TimeInterval = 5) async -> ScriptOutcome {
+    static func run(_ source: String, timeout: TimeInterval = 5, globals: [String: [String: ScriptHostBlock]] = [:]) async -> ScriptOutcome {
         await withCheckedContinuation { continuation in
-            ScriptRunner(source: source, timeout: timeout).start { continuation.resume(returning: $0) }
+            ScriptRunner(source: source, timeout: timeout, globals: globals).start { continuation.resume(returning: $0) }
         }
     }
 
@@ -315,23 +315,170 @@ struct ScriptRunnerTests {
         #expect(cancelledOutcome.status == .cancelled && clock.now - cancelStarted < .seconds(3))
         #expect(await ScriptTest.value("'still alive'") == "still alive")
     }
+
+    @Test
+    func `host functions trade plain values and errors but never Objective-C objects`() async {
+        let onMain = ScriptFlag()
+        let host: [String: ScriptHostBlock] = [
+            "echo": { call in
+                if Thread.isMainThread { onMain.set() }
+                return call.arguments
+            },
+            "fail": { _ in NSError(domain: "HostTest", code: 7, userInfo: [NSLocalizedDescriptionKey: "host said no"]) },
+            "nothing": { _ in nil },
+            "object": { _ in ["n": 1.5, "on": true, "list": ["a", NSNull()], "nested": ["k": "v"]] as [String: Any] },
+        ]
+        let reserved: [String: ScriptHostBlock] = ["hijack": { _ in "hijacked" }]
+        let globals = ["Host": host, "ObjC": reserved, "console": reserved, "print": reserved, "": reserved, "Empty": [:]]
+        let script = """
+        function attempt(f) { try { return f(); } catch (e) { return 'threw: ' + e.message; } }
+        var echoed = Host.echo('a', 1, 2.5, true, null, undefined, [1, {b: [2]}], {c: 'd', e: null});
+        var made = Host.object();
+        Host.echo = null;
+        Host.extra = 1;
+        [
+          echoed, Array.isArray(echoed), made.list.length, typeof made.on, made.nested.k, made.n,
+          typeof Host.nothing(), attempt(function () { return Host.fail(); }),
+          attempt(function () { return Host.echo(ObjC.classes.NSObject.new()); }),
+          attempt(function () { return Host.echo({inner: [ObjC.use('NSString')]}); }),
+          attempt(function () { return Host.echo(function () {}); }),
+          Object.isFrozen(Host), typeof Host.echo, typeof Host.extra, Object.keys(Host).sort(),
+          typeof ObjC.use, typeof ObjC.hijack, typeof console.log, typeof console.hijack, typeof print, typeof Empty,
+          typeof ObjC.classes.NSString.stringWithString_('still works')
+        ]
+        """
+        let outcome = await ScriptTest.run(script, globals: globals)
+        #expect(outcome.status == .succeeded, "\(outcome.text)")
+        let values = try? JSONSerialization.jsonObject(with: Data(outcome.text.utf8)) as? [Any]
+        let expected: [Any] = [
+            ["a", 1, 2.5, true, NSNull(), NSNull(), [1, ["b": [2]]], ["c": "d", "e": NSNull()]], true, 2, "boolean", "v", 1.5,
+            "undefined", "threw: host said no",
+            "threw: An argument of Host.echo is an Objective-C object, which cannot be passed here",
+            "threw: An argument of Host.echo is an Objective-C object, which cannot be passed here",
+            "threw: An argument of Host.echo is a function, which cannot be passed to Objective-C",
+            true, "function", "undefined", ["echo", "fail", "nothing", "object"],
+            "function", "undefined", "function", "undefined", "function", "undefined",
+            "string",
+        ]
+        #expect((values as NSArray?)?.isEqual(to: expected) == true, "\(outcome.text)")
+        #expect(!onMain.value)
+
+        let uncaught = await ScriptTest.run("console.log('first'); Host.fail(); 'unreachable'", globals: globals)
+        #expect(uncaught.status == .failed && uncaught.text.contains("host said no") && uncaught.console == "first\n")
+    }
+
+    @Test
+    func `a host call sees the time limit and cancellation and the script stops after it returns`() async throws {
+        let clock = ContinuousClock()
+        let noticed = ScriptFlag()
+        let waiting: [String: ScriptHostBlock] = [
+            "wait": { call in
+                while !call.shouldStop { usleep(5000) }
+                noticed.set()
+                return "late"
+            },
+        ]
+        let started = clock.now
+        let timedOut = await ScriptTest.run("console.log('before'); var r = Host.wait(); console.log('after', r); r", timeout: 1, globals: ["Host": waiting])
+        #expect(timedOut.status == .timedOut && timedOut.halted && noticed.value && timedOut.console == "before\n")
+        #expect(clock.now - started < .seconds(3))
+
+        let runner = ScriptRunner(source: "Host.wait(); while (true) {}", timeout: 30, globals: ["Host": waiting])
+        let cancelStarted = clock.now
+        async let cancelled = withCheckedContinuation { continuation in runner.start { continuation.resume(returning: $0) } }
+        try await Task.sleep(for: .milliseconds(200))
+        runner.cancel()
+        let outcome = await cancelled
+        #expect(outcome.status == .cancelled && outcome.halted && clock.now - cancelStarted < .seconds(3))
+    }
+}
+
+extension ScriptRunnerTests {
+    @Test
+    func `a host call knows the time left and tells cancellation apart from the time limit`() async throws {
+        let report: [String: ScriptHostBlock] = [
+            "now": { call in ["remaining": call.timeRemaining, "cancelled": call.isCancelled, "stop": call.shouldStop] as [String: Any] },
+        ]
+        let outcome = await ScriptTest.run("JSON.stringify(Host.now())", timeout: 5, globals: ["Host": report])
+        let values = try #require(try JSONSerialization.jsonObject(with: Data(outcome.text.utf8)) as? [String: Any], "\(outcome.text)")
+        let remaining = try #require(values["remaining"] as? Double)
+        #expect(remaining > 3 && remaining <= 5 && values["cancelled"] as? Bool == false && values["stop"] as? Bool == false)
+
+        let timedOut = ScriptFlag()
+        let cancelled = ScriptFlag()
+        let waiting: [String: ScriptHostBlock] = [
+            "wait": { call in
+                while !call.shouldStop { usleep(5000) }
+                if call.isCancelled { cancelled.set() } else if call.timeRemaining == 0 { timedOut.set() }
+                return nil
+            },
+        ]
+        #expect(await ScriptTest.run("Host.wait()", timeout: 1, globals: ["Host": waiting]).status == .timedOut)
+        #expect(timedOut.value && !cancelled.value)
+
+        let runner = ScriptRunner(source: "Host.wait()", timeout: 30, globals: ["Host": waiting])
+        async let stopped = withCheckedContinuation { continuation in runner.start { continuation.resume(returning: $0) } }
+        try await Task.sleep(for: .milliseconds(200))
+        runner.cancel()
+        #expect(await stopped.status == .cancelled)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(cancelled.value)
+    }
+}
+
+/// A toggle whose default is not a Bool, so only the fallback decides whether the tool starts on.
+private final class UnreadableDefaultTool: ConfigurableModelTool, @unchecked Sendable {
+    var toolName: String { "unit_test_unreadable_default" }
+    var toolDescription: String { "" }
+    var parameters: [ModelToolParameter] { [] }
+    static var controlObject: ConfigurableObject {
+        .init(icon: "xmark", title: "Unreadable", explain: "", key: "wiki.qaq.ModelTools.UnitTest.UnreadableDefault.enabled", defaultValue: "not a bool", annotation: .toggle)
+    }
+    static var isEnabledByDefault: Bool { defaultEnabled(fallback: false) }
+    func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput { .init(text: "") }
+}
+
+private final class LenientDefaultTool: ConfigurableModelTool, @unchecked Sendable {
+    var toolName: String { "unit_test_lenient_default" }
+    var toolDescription: String { "" }
+    var parameters: [ModelToolParameter] { [] }
+    static var controlObject: ConfigurableObject {
+        .init(icon: "xmark", title: "Lenient", explain: "", key: "wiki.qaq.ModelTools.UnitTest.LenientDefault.enabled", defaultValue: "not a bool", annotation: .toggle)
+    }
+    func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput { .init(text: "") }
+}
+
+/// Set from a host function on the script's thread and read by the test.
+private final class ScriptFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+    var value: Bool { lock.withLock { raised } }
+    func set() { lock.withLock { raised = true } }
 }
 
 @Suite(.serialized)
 struct ScriptToolTests {
     @Test
-    func `use_script contract approval toggle and arguments`() async throws {
-        let tool = MTScriptTool()
-        #expect(tool.functionName == "use_script" && tool.access == .code && tool.argumentOrder == ["script", "timeout"] && tool.interfaceIcon == "curlybraces")
-        #expect(tool.interfaceName == String(localized: "Script") && tool.toolDescription.contains("setValue_forKey_"))
-        #expect(ModelToolsManager.shared.configurableTools.contains { $0.functionName == "use_script" })
+    func `flowdown_script contract approval toggle and arguments`() async throws {
+        let tool = MTFlowDownScriptTool()
+        #expect(tool.functionName == "flowdown_script" && tool.access == .code && tool.argumentOrder == ["script", "timeout"] && tool.interfaceIcon == "curlybraces")
+        #expect(tool.interfaceName == String(localized: "FlowDown Script") && tool.toolDescription.contains("setValue_forKey_"))
+        for function in ["FlowDown.listConversations(", "FlowDown.searchConversations(", "FlowDown.readConversation(", "console.log", "ObjC.use("] {
+            #expect(tool.toolDescription.contains(function), "\(function)")
+        }
+        #expect(tool.toolDescription.contains(ConversationToolsShared.linkInstruction) && tool.toolDescription.contains("FlowDown.listConversations({limit: 1})[0]"))
+        #expect(ModelToolsManager.shared.configurableTools.contains { $0.functionName == "flowdown_script" })
+        for (language, name) in [("zh-Hans", "复杂功能"), ("zh-Hant", "複雜功能"), ("en", "FlowDown Script"), ("de", "FlowDown Script"), ("es", "FlowDown Script"), ("fr", "FlowDown Script"), ("ja", "FlowDown Script"), ("ko", "FlowDown Script")] {
+            let bundle = try #require(Bundle.main.path(forResource: language, ofType: "lproj").flatMap(Bundle.init(path:)), "\(language)")
+            #expect(bundle.localizedString(forKey: "FlowDown Script", value: "missing", table: nil) == name, "\(language)")
+        }
 
         let saved = tool.isEnabled
         defer { tool.isEnabled = saved }
         tool.isEnabled = true
-        #expect(ModelToolsManager.shared.enabledTools.contains { $0.functionName == "use_script" })
+        #expect(ModelToolsManager.shared.enabledTools.contains { $0.functionName == "flowdown_script" })
         tool.isEnabled = false
-        #expect(!ModelToolsManager.shared.enabledTools.contains { $0.functionName == "use_script" })
+        #expect(!ModelToolsManager.shared.enabledTools.contains { $0.functionName == "flowdown_script" })
 
         let savedConfirmation = ModelToolAuthorization.requiresConfirmation
         defer { ModelToolAuthorization.requiresConfirmation = savedConfirmation }
@@ -349,15 +496,36 @@ struct ScriptToolTests {
         #expect(await tool.approvalSummary(for: ModelToolArguments(object: ["script": ""])) == nil && tool.approvalCode(for: ModelToolArguments(object: [:])) == nil)
         #expect(tool.toolDescription.contains("files, settings and the network") && !tool.toolDescription.contains("There is no file"))
 
-        #expect(try MTScriptTool.parse(ModelToolArguments(object: ["script": "1"])) == .init(script: "1", timeout: 10))
-        #expect(try MTScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 999])).timeout == 60)
-        #expect(try MTScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 0])).timeout == 1)
-        #expect(throws: NSError.self) { try MTScriptTool.parse(ModelToolArguments(object: ["script": ""])) }
-        #expect(throws: NSError.self) { try MTScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": "soon"])) }
+        #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1"])) == .init(script: "1", timeout: 10))
+        #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 999])).timeout == 60)
+        #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 0])).timeout == 1)
+        #expect(throws: NSError.self) { try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": ""])) }
+        #expect(throws: NSError.self) { try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": "soon"])) }
+        #expect(throws: NSError.self) { try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 2.5])) }
+
+        // Whole numbers beyond Int, as a model may write them, are clamped instead of trapping before the card shows.
+        for (json, timeout) in [
+            (#"{"script":"1","timeout":9223372036854775808}"#, 60), (#"{"script":"1","timeout":1e300}"#, 60),
+            (#"{"script":"1","timeout":-9223372036854775809}"#, 1), (#"{"script":"1","timeout":-1e300}"#, 1),
+        ] {
+            let arguments = ModelToolArguments(json: json)
+            #expect(try MTFlowDownScriptTool.parse(arguments).timeout == timeout, "\(json)")
+            #expect(await tool.approvalSummary(for: arguments) == String(localized: "Time limit: \(timeout) seconds") && tool.approvalCode(for: arguments) == "1", "\(json)")
+        }
+        #expect(try MTFlowDownScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": Double(UInt64(1) << 63)])).timeout == 60)
+    }
+
+    @Test
+    func `flowdown_script stays off even when its default cannot be read`() throws {
+        #expect(!(MTFlowDownScriptTool.self as any ConfigurableModelTool.Type).isEnabledByDefault)
+        let storage = ConfigurableKit.storage
+        #expect(storage.value(forKey: UnreadableDefaultTool.controlObject.key) == nil && storage.value(forKey: LenientDefaultTool.controlObject.key) == nil)
+        #expect(!(UnreadableDefaultTool.self as any ConfigurableModelTool.Type).isEnabledByDefault && !UnreadableDefaultTool().isEnabled)
+        #expect((LenientDefaultTool.self as any ConfigurableModelTool.Type).isEnabledByDefault && LenientDefaultTool().isEnabled)
     }
 
     @Test @MainActor
-    func `use_script stays off until the user turns it on while other tools keep their defaults`() async throws {
+    func `flowdown_script stays off until the user turns it on while other tools keep their defaults`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         let storage = ConfigurableKit.storage
         let manager = ModelToolsManager.shared
@@ -376,35 +544,37 @@ struct ScriptToolTests {
             try #require(tool.createConfigurableObjectView() as? ConfigurableToggleView).switchView.isOn
         }
 
-        let script = try #require(manager.tools.first { $0.functionName == "use_script" })
+        let script = try #require(manager.tools.first { $0.functionName == "flowdown_script" })
         var menu = try toolsMenuStates()
-        #expect(MTScriptTool.controlObject.key == "wiki.qaq.ModelTools.ScriptTool.enabled" && !MTScriptTool.isEnabledByDefault)
-        #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "use_script" })
+        #expect(MTFlowDownScriptTool.controlObject.key == "wiki.qaq.ModelTools.FlowDownScriptTool.enabled" && !MTFlowDownScriptTool.isEnabledByDefault)
+        #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "flowdown_script" })
         #expect(try !settingsRowIsOn(script) && menu[script.interfaceName] == .off)
+        // The conversation features live inside FlowDown Script, so nothing else offers them.
+        #expect(menu[String(localized: "FlowDown Script")] == .off && menu.keys.filter { $0.localizedCaseInsensitiveContains("conversation") }.isEmpty)
 
-        let others = manager.tools.filter { $0.functionName != "use_script" }
+        let others = manager.tools.filter { $0.functionName != "flowdown_script" }
         #expect(Set(manager.enabledTools.map(\.functionName)) == Set(others.map(\.functionName)))
         for tool in others {
             #expect(tool.isEnabled && type(of: tool).controlObject.valueStorage.defaultValue == true, "\(tool.functionName)")
         }
-        for tool in manager.configurableTools where tool.functionName != "use_script" {
+        for tool in manager.configurableTools where tool.functionName != "flowdown_script" {
             #expect(try settingsRowIsOn(tool) && menu[tool.interfaceName] == .on, "\(tool.functionName)")
         }
-        for group in [String(localized: "Calendar Tools"), String(localized: "Reminder Tools"), String(localized: "Conversation Tools")] {
+        for group in [String(localized: "Calendar Tools"), String(localized: "Reminder Tools")] {
             #expect(menu[group] == .on, "\(group)")
         }
 
         script.isEnabled = true
         menu = try toolsMenuStates()
-        #expect(script.isEnabled && manager.enabledTools.contains { $0.functionName == "use_script" })
+        #expect(script.isEnabled && manager.enabledTools.contains { $0.functionName == "flowdown_script" })
         #expect(try settingsRowIsOn(script) && menu[script.interfaceName] == .on)
         script.isEnabled = false
-        #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "use_script" } && storage.value(forKey: MTScriptTool.controlObject.key) != nil)
+        #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "flowdown_script" } && storage.value(forKey: MTFlowDownScriptTool.controlObject.key) != nil)
     }
 
     @Test
-    func `use_script reports results errors and timeouts as tool output`() async throws {
-        let tool = MTScriptTool()
+    func `flowdown_script reports results errors and timeouts as tool output`() async throws {
+        let tool = MTFlowDownScriptTool()
         let output = try await tool.execute(ModelToolArguments(object: ["script": "console.log('hi'); 40 + 2"]), context: .headless)
         #expect(output.text == "Console output:\nhi\n\nResult: 42")
         #expect(try await tool.execute(ModelToolArguments(object: ["script": "'quiet'"]), context: .headless).text == "Result: quiet")
@@ -425,7 +595,7 @@ struct ScriptToolTests {
         // A script stuck in a call the time limit cannot interrupt is not reported as stopped.
         let unstopped = ScriptOutcome(status: .timedOut, text: "", console: "step\n", halted: false)
         do {
-            _ = try MTScriptTool.output(for: unstopped, timeout: 3)
+            _ = try MTFlowDownScriptTool.output(for: unstopped, timeout: 3)
             Issue.record("expected a timeout")
         } catch {
             let expected = String(localized: "The script did not finish within \(3) seconds and could not be stopped. It may still be running.")
@@ -465,19 +635,19 @@ struct ScriptToolShortcutsTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 
     @Test
-    func `shortcuts never offer or run use_script`() async throws {
-        #expect(InferenceIntentHandler.Dependencies.live.webReaderToolSet().definition(named: "use_script") == nil)
+    func `shortcuts never offer or run flowdown_script`() async throws {
+        #expect(InferenceIntentHandler.Dependencies.live.webReaderToolSet().definition(named: "flowdown_script") == nil)
         var round = 0
         var reply: String?
         var deps = STTest.dependencies(capabilities: [.tool]) { _, messages, _, _ in
             round += 1
-            if round == 1 { return makeResponseStream([.tool(ToolRequest(id: "call-script", name: "use_script", args: #"{"script":"console.log(1)"}"#))]) }
+            if round == 1 { return makeResponseStream([.tool(ToolRequest(id: "call-script", name: "flowdown_script", args: #"{"script":"FlowDown.listConversations()"}"#))]) }
             for message in messages {
                 if case let .tool(.text(text), id) = message, id == "call-script" { reply = text }
             }
             return makeResponseStream([.text("Done")])
         }
-        deps.webReaderToolSet = { ModelToolSet(tools: [MTWebScraperTool(), MTScriptTool()]) }
+        deps.webReaderToolSet = { ModelToolSet(tools: [MTWebScraperTool(), MTFlowDownScriptTool()]) }
         let response = try await STTest.execute("Run a script", options: .init(allowsImages: false, enableWebReader: true), deps: deps)
         #expect(round == 2 && response == "Done" && reply?.contains("cannot run in Shortcuts") == true)
     }

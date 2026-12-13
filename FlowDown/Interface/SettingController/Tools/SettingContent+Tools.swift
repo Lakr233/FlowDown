@@ -106,13 +106,12 @@ extension SettingController.SettingContent {
             addHeader("Built-in Tools")
             addRow(ModelToolsManager.calendarToggle)
             addRow(ModelToolsManager.remindersToggle)
-            addRow(ModelToolsManager.conversationsToggle)
             ModelToolsManager.shared.configurableTools.forEach { addRow($0.createConfigurableObjectView()) }
             addFooter("These tools can only be used by models that support tool calls, and whether to use them is determined by the model.")
 
             addHeader("Authorization")
             addRow(ModelToolAuthorization.configurableObject.createView())
-            addFooter("When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Scripts always ask.")
+            addFooter("When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. FlowDown Script always asks.")
         }
 
         func applyMCPServers(_ serverIDs: [ModelContextServer.ID]) {

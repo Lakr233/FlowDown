@@ -35,11 +35,40 @@ NS_SWIFT_NAME(ScriptOutcome)
 + (instancetype)new NS_UNAVAILABLE;
 @end
 
+/// One call a script made to a function the host provided.
+NS_SWIFT_SENDABLE
+NS_SWIFT_NAME(ScriptHostCall)
+@interface FDScriptHostCall : NSObject
+/// What the script passed, as Foundation values: strings, numbers, booleans
+/// (as NSNumber), arrays and dictionaries, with NSNull for null and undefined.
+/// Objective-C objects the script holds are never passed.
+@property (nonatomic, readonly, copy) NSArray *arguments;
+/// YES once the run was cancelled or its time is up. Work that may take a
+/// while checks it and gives up early; the script is stopped either way.
+@property (nonatomic, readonly) BOOL shouldStop;
+/// YES once the run was cancelled. Unlike `shouldStop`, it stays NO when the
+/// time is up.
+@property (nonatomic, readonly, getter=isCancelled) BOOL cancelled;
+/// Seconds left before the run's time limit, 0 once it is up or the run was
+/// cancelled. Work with a budget of its own can end a little before this and
+/// return what it has, so the script still gets to use it.
+@property (nonatomic, readonly) NSTimeInterval timeRemaining;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+
+/// A function the host offers scripts. It runs on the script's thread, never
+/// on the main thread, and the script waits for it. It returns Foundation
+/// values (strings, numbers, arrays, dictionaries, NSNull) that the script
+/// receives as plain JavaScript values, nil for undefined, or an NSError whose
+/// localized description the script receives as a thrown Error.
+typedef id _Nullable (NS_SWIFT_SENDABLE ^FDScriptHostFunction)(FDScriptHostCall *call) NS_SWIFT_NAME(ScriptHostFunction);
+
 /// Runs one JavaScript source on a thread of its own, in a fresh JavaScriptCore
-/// context whose only globals beyond the language are `ObjC`, `console` and
-/// `print`. Every Objective-C message the script sends is performed on the
-/// main thread, so the caller must never block the main thread waiting for the
-/// outcome.
+/// context whose only globals beyond the language are `ObjC`, `console`,
+/// `print` and the objects the host provides. Every Objective-C message the
+/// script sends is performed on the main thread, so the caller must never
+/// block the main thread waiting for the outcome.
 NS_SWIFT_SENDABLE
 NS_SWIFT_NAME(ScriptRunner)
 @interface FDScriptRunner : NSObject
@@ -54,7 +83,18 @@ NS_SWIFT_NAME(ScriptRunner)
 + (nullable NSString *)refusalForSelector:(NSString *)selector NS_SWIFT_NAME(refusal(forSelector:));
 
 /// `timeout` is in seconds and counts from `start`.
-- (instancetype)initWithSource:(NSString *)source timeout:(NSTimeInterval)timeout NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithSource:(NSString *)source timeout:(NSTimeInterval)timeout;
+
+/// `globals` adds one frozen global object per name, holding the given
+/// functions by name: `@{@"Host": @{@"ping": block}}` lets the script call
+/// `Host.ping(1, {a: 2})`. Names that clash with `ObjC`, `console` or `print`
+/// are ignored. From Swift, build the inner dictionaries with
+/// `@convention(block)` values: Swift closures stored in a dictionary are not
+/// turned into blocks when it is bridged.
+- (instancetype)initWithSource:(NSString *)source
+                       timeout:(NSTimeInterval)timeout
+                       globals:(NSDictionary<NSString *, NSDictionary<NSString *, FDScriptHostFunction> *> *)globals
+    NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 

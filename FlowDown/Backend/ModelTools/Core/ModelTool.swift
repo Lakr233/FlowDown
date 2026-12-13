@@ -6,7 +6,7 @@ import UIKit
 
 /// `.code` runs code the model wrote inside the app, so it asks every time.
 enum ModelToolAccess: Sendable, Equatable { case general, privateData, external, code }
-enum ModelToolGroup: Sendable, Equatable { case calendar, reminders, conversations }
+enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
 
 struct ModelToolContext: @unchecked Sendable {
     let session: ConversationSession?
@@ -107,6 +107,8 @@ extension ModelTool {
 
 protocol ConfigurableModelTool: ModelTool {
     static var controlObject: ConfigurableObject { get }
+    /// Whether the tool is on before the user flips its toggle. A requirement so a tool that must stay off can say so even when its default cannot be read.
+    static var isEnabledByDefault: Bool { get }
     var group: ModelToolGroup? { get }
     var isEnabled: Bool { get set }
     var toolName: String { get }
@@ -132,7 +134,9 @@ extension ConfigurableModelTool {
         )
     }
     /// Until the user flips the toggle, the tool follows its toggle's default, the same value the Settings row shows.
-    static var isEnabledByDefault: Bool { controlObject.valueStorage.defaultValue.decodingValue(defaultValue: true) }
+    static var isEnabledByDefault: Bool { defaultEnabled(fallback: true) }
+    /// The toggle's default, or `fallback` when it cannot be read as a Bool.
+    static func defaultEnabled(fallback: Bool) -> Bool { controlObject.valueStorage.defaultValue.decodingValue(defaultValue: fallback) }
     var isEnabled: Bool {
         get { ConfigurableKit.value(forKey: Self.controlObject.key) ?? Self.isEnabledByDefault }
         set { ConfigurableKit.set(value: newValue, forKey: Self.controlObject.key) }

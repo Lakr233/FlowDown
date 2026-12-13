@@ -147,7 +147,7 @@ struct ModelToolExecutionTests {
         #expect(ModelToolAuthorization.needsApproval(StubTool(access: .code)))
         ModelToolAuthorization.requiresConfirmation = false
         #expect(!ModelToolAuthorization.needsApproval(StubTool(access: .privateData)) && !ModelToolAuthorization.needsApproval(StubTool(access: .external)))
-        #expect(ModelToolAuthorization.needsApproval(StubTool(access: .code)) && ModelToolAuthorization.needsApproval(MTScriptTool()))
+        #expect(ModelToolAuthorization.needsApproval(StubTool(access: .code)) && ModelToolAuthorization.needsApproval(MTFlowDownScriptTool()))
         #expect(MTWebScraperTool().access == .general && MTAddCalendarTool().access == .privateData && MTQueryReminderTool().access == .privateData)
 
         let suiteName = "ModelToolExecutionTests.\(UUID().uuidString)"
@@ -201,21 +201,21 @@ struct WebAndLocationToolsTests {
     func `registry contract ModelToolArguments and web scraper pagination`() throws {
         let tools = ModelToolsManager.shared.tools
         #if targetEnvironment(macCatalyst)
-            #expect(tools.count == 13)
+            #expect(tools.count == 10)
         #else
-            #expect(tools.count == 14)
+            #expect(tools.count == 11)
         #endif
         #expect(ModelToolsManager.shared.calendarTools.count == 4 && ModelToolsManager.shared.reminderTools.count == 4)
-        #expect(ModelToolsManager.shared.conversationTools.count == 3)
 
         let expectedRequired: [String: [String]] = [
             "query_calendar_events": [], "add_calendar_event": ["title", "start_date"], "update_calendar_event": ["event_id"], "delete_calendar_event": ["event_id"],
             "query_reminders": [], "add_reminder": ["title"], "update_reminder": ["reminder_id"], "delete_reminder": ["reminder_id"], "scrape_web_page": ["url"], "get_current_location": [],
-            "list_conversations": [], "search_conversations": ["query"], "read_conversation": ["conversation_id"],
-            "use_script": ["script"],
+            "flowdown_script": ["script"],
         ]
         let names = Set(tools.map { $0.functionName })
         #expect(!names.contains("complete_reminder") && !names.contains("list_calendars") && !names.contains("list_reminder_lists"))
+        // Listing, searching and reading conversations are part of flowdown_script, which replaced use_script.
+        #expect(names.isDisjoint(with: ["list_conversations", "search_conversations", "read_conversation", "use_script"]))
 
         for tool in tools {
             guard case let .function(name, _, parameters, strict) = tool.definition,

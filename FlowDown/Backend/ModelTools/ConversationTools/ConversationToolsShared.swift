@@ -1,17 +1,7 @@
-import ChatClientKit
-import ConfigurableKit
 import Foundation
 import Storage
 
-/// Built-in tools that read saved conversations; they read user data, so they ask first under Require Confirmation.
-protocol ConversationModelTool: ConfigurableModelTool {}
-
-extension ConversationModelTool {
-    var access: ModelToolAccess { .privateData }
-    var group: ModelToolGroup? { .conversations }
-}
-
-/// What the conversation tools know about one saved conversation, copied out of storage so it can cross threads.
+/// What FlowDown Script's conversation functions know about one saved conversation, copied out of storage so it can cross threads.
 struct ConversationDigest: Sendable, Equatable {
     let id: Conversation.ID
     let title: String
@@ -54,28 +44,22 @@ struct ConversationDigest: Sendable, Equatable {
     func link(toMessage messageID: Message.ID?) -> String {
         ConversationLink.markdown(title: ConversationToolsShared.clippedTitle(title), conversationID: id, messageID: messageID)
     }
+
+    func url(toMessage messageID: Message.ID? = nil) -> String {
+        ConversationLink.url(for: id, messageID: messageID)?.absoluteString ?? ""
+    }
 }
 
 enum ConversationToolsShared {
     static let maxTitleLength = 200
 
     static let linkInstruction = """
-    Show every conversation you mention to the user as a Markdown link, copied from its "link" line (for example [Title](flowdown://conversation/<id>)), so the user can tap it to open that conversation. Say when it was last active.
+    In your answer, show every conversation you mention to the user as a Markdown link copied from its "link" field (for example [Title](flowdown://conversation/<id>)), so the user can tap it to open that conversation. When you quote a search hit, prefer the hit's own "link" (for example [Title](flowdown://conversation/<id>?message=<message id>)); it also scrolls to that message. Say when it was said or last active.
     """
-
-    static let messageLinkInstruction = """
-    Show every conversation you mention to the user as a Markdown link copied from the results, so the user can tap it to open that conversation. When you refer to a specific excerpt, prefer the "message link" under that excerpt (for example [Title](flowdown://conversation/<id>?message=<message id>)); it also scrolls to that message. Otherwise use the conversation's "link" line. Say when it was said.
-    """
-
-    /// Runs storage scans off the main thread; cancelling the calling task cancels the scan.
-    static func runDetached<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        let task = Task.detached(priority: .userInitiated) { try work() }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-    }
 
     /// Active conversations with at least one chat message, newest activity first.
     /// Reads only the describing columns and lets the database count the messages, so it stays quick with many conversations.
-    /// Counts only what the tools show: failed replies and assistant turns with nothing to show are left out.
+    /// Counts only what scripts see: failed replies and assistant turns with nothing to show are left out.
     static func loadDigests() -> [ConversationDigest] {
         let activity = ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)
         return sortedByActivity(sdb.conversationOutlines().map { ConversationDigest(outline: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
@@ -108,27 +92,7 @@ enum ConversationToolsShared {
         return formatter.string(from: date)
     }
 
-    static func describe(_ digest: ConversationDigest, timeZone: TimeZone = .current) -> [String] {
-        var lines = [
-            "link: \(digest.link)",
-            "id: \(digest.id)",
-            "last active: \(timestamp(digest.lastActivity, timeZone: timeZone))",
-            "messages: \(digest.messageCount)",
-        ]
-        if digest.isFavorite { lines.append("favorite: yes") }
-        return lines
-    }
-
     static func currentConversationID(_ context: ModelToolContext) -> Conversation.ID? { context.session?.id }
-
-    static func boolArgument(_ arguments: ModelToolArguments, _ key: String, default value: Bool, error: @autoclosure () -> String) throws -> Bool {
-        try arguments.presentBool(key, error: error()) ?? value
-    }
-
-    static func limitArgument(_ arguments: ModelToolArguments, default value: Int, range: ClosedRange<Int>) throws -> Int {
-        let raw = try arguments.presentInt("limit", error: String(localized: "limit must be an integer.")) ?? value
-        return min(max(raw, range.lowerBound), range.upperBound)
-    }
 }
 
 // MARK: - Recent Conversations
@@ -282,14 +246,30 @@ struct ConversationTextSlice: Equatable {
 }
 
 enum ConversationReader {
-    /// Upper bound for one tool result, in UTF-8 bytes.
+    /// Upper bound for one `FlowDown.readConversation` result written out as JSON, in UTF-8 bytes.
     static let maxOutputBytes = 64 * 1024
-    /// Room left for the conversation text after the header, paging note, and link instruction.
-    static let maxBodyBytes = 60 * 1024
+    /// Room for the conversation text, measured as JSON writes it (`jsonSize`), so the whole result, the
+    /// citation reminder and "Result: " stay within the 64K characters a script's result and a tool's output keep.
+    static let maxBodyBytes = 58 * 1024
     static let defaultPagedLength = 24000
     static let lengthRange = 1000 ... 60000
 
-    /// Characters `[offset, offset + maxCharacters)` of `text`, cut earlier if they would exceed `maxBytes` of UTF-8.
+    /// UTF-8 bytes `character` takes inside a JSON string, escapes included: quotes, backslashes and
+    /// control characters take two bytes or six, everything else its plain UTF-8 size.
+    static func jsonSize(of character: Character) -> Int {
+        character.unicodeScalars.reduce(0) { size, scalar in
+            switch scalar.value {
+            case 0x22, 0x5C, 0x08, 0x09, 0x0A, 0x0C, 0x0D: size + 2
+            case 0 ..< 0x20: size + 6
+            case 0 ..< 0x80: size + 1
+            case 0 ..< 0x800: size + 2
+            case 0 ..< 0x10000: size + 3
+            default: size + 4
+            }
+        }
+    }
+
+    /// Characters `[offset, offset + maxCharacters)` of `text`, cut earlier once they would take more than `maxBytes` as JSON (`jsonSize`).
     static func slice(_ text: String, offset: Int, maxCharacters: Int, maxBytes: Int = maxBodyBytes) -> ConversationTextSlice {
         let total = text.count
         let start = min(max(offset, 0), total)
@@ -300,7 +280,7 @@ enum ConversationReader {
         var characters = 0
         var bytes = 0
         while index < text.endIndex, characters < maxCharacters {
-            let size = text[index].utf8.count
+            let size = jsonSize(of: text[index])
             if bytes + size > maxBytes { break }
             bytes += size
             characters += 1
@@ -309,35 +289,52 @@ enum ConversationReader {
         return .init(text: String(text[startIndex ..< index]), startOffset: start, endOffset: start + characters, totalLength: total)
     }
 
+    /// Slices text that arrives in pieces, such as a transcript one message at a time, without joining all of it:
+    /// every piece is counted for the total, and only the pieces the requested window touches are kept.
+    /// Characters must not merge across the edge of two pieces; transcript pieces end in a line break, so they never do.
+    struct PieceSlicer {
+        let offset: Int
+        let maxCharacters: Int
+        private let windowEnd: Int
+        private(set) var totalLength = 0
+        private var keptStart: Int?
+        private var kept = ""
+
+        init(offset: Int, maxCharacters: Int) {
+            self.offset = max(offset, 0)
+            self.maxCharacters = max(maxCharacters, 0)
+            let end = self.offset.addingReportingOverflow(self.maxCharacters)
+            windowEnd = end.overflow ? .max : end.partialValue
+        }
+
+        mutating func append(_ piece: String) {
+            let start = totalLength
+            totalLength += piece.count
+            guard totalLength > offset, start < windowEnd else { return }
+            if keptStart == nil { keptStart = start }
+            kept += piece
+        }
+
+        /// The same slice `ConversationReader.slice` cuts from all the pieces joined.
+        func slice(maxBytes: Int = maxBodyBytes) -> ConversationTextSlice {
+            guard let keptStart else {
+                let start = min(offset, totalLength)
+                return .init(text: "", startOffset: start, endOffset: start, totalLength: totalLength)
+            }
+            let local = ConversationReader.slice(kept, offset: offset - keptStart, maxCharacters: maxCharacters, maxBytes: maxBytes)
+            return .init(text: local.text, startOffset: keptStart + local.startOffset, endOffset: keptStart + local.endOffset, totalLength: totalLength)
+        }
+    }
+
     static func pagingNote(for slice: ConversationTextSlice, mode: ConversationReadMode) -> String? {
         if slice.totalLength > 0, slice.startOffset >= slice.totalLength {
             return "Offset \(slice.startOffset) is past the end of the text (\(slice.totalLength) characters total)."
         }
         if let next = slice.nextOffset {
             let continueMode = mode == .lastReply ? "last_reply" : "paged"
-            return "Showing characters \(slice.startOffset)-\(slice.endOffset) of \(slice.totalLength). Call read_conversation again with mode=\(continueMode) and offset=\(next) to continue."
+            return "Showing characters \(slice.startOffset)-\(slice.endOffset) of \(slice.totalLength). Call FlowDown.readConversation again with {mode: \"\(continueMode)\", offset: \(next)} to continue."
         }
         if slice.startOffset > 0 { return "Showing characters \(slice.startOffset)-\(slice.endOffset) of \(slice.totalLength) (end of text)." }
         return nil
-    }
-
-    /// Slices `text` so that the whole tool result, header and notes included, stays within `maxOutputBytes`.
-    static func render(
-        digest: ConversationDigest, mode: ConversationReadMode, text: String, offset: Int, maxCharacters: Int,
-        emptyNote: String? = nil, timeZone: TimeZone = .current,
-    ) -> (output: String, slice: ConversationTextSlice) {
-        let content = mode == .lastReply ? "latest assistant reply" : "transcript"
-        let header = (["conversation: \(ConversationToolsShared.clippedTitle(digest.title))"] + ConversationToolsShared.describe(digest, timeZone: timeZone) + ["content: \(content)"])
-            .joined(separator: "\n")
-        func assemble(_ body: String, note: String?) -> String {
-            var sections = [header]
-            if let emptyNote { sections.append(emptyNote) } else if !body.isEmpty { sections.append("---\n\(body)\n---") }
-            if let note { sections.append(note) }
-            sections.append(ConversationToolsShared.linkInstruction)
-            return sections.joined(separator: "\n\n")
-        }
-        let reserve = assemble("-", note: String(repeating: "-", count: 320)).utf8.count
-        let window = Self.slice(text, offset: offset, maxCharacters: maxCharacters, maxBytes: max(0, min(maxBodyBytes, maxOutputBytes - reserve)))
-        return (assemble(window.text, note: pagingNote(for: window, mode: mode)), window)
     }
 }

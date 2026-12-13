@@ -53,22 +53,30 @@ enum ConversationArchive {
         return formatter
     }
 
+    /// What separates the title and the messages in a transcript.
+    static let transcriptSeparator = "\n\n"
+
     static func transcript(title: String, messages: [some ConversationTextEntry], options: TranscriptOptions = .init()) -> String {
         var transcript: [String] = title.nilIfEmpty.map { ["# \($0)"] } ?? []
         for message in messages {
-            let role = message.role == .user ? String(localized: "User") : String(localized: "Assistant")
-            var parts: [String] = []
-            if let content = message.document.nilIfEmpty { parts.append(content) }
-            if options.includesReasoning, message.role == .assistant, let reasoning = message.reasoningContent.nilIfEmpty {
-                parts.append(String(localized: "(Reasoning) \(reasoning)"))
-            }
-            if let names = options.attachmentNames[message.id], !names.isEmpty {
-                let list = names.map { $0.nilIfEmpty ?? String(localized: "Attachment") }.joined(separator: ", ")
-                parts.append(String(localized: "Attachments: \(list)"))
-            }
-            transcript.append("**\(role)** [\(options.dateFormatter.string(from: message.creation))]\n\(parts.joined(separator: "\n\n"))")
+            transcript.append(transcriptEntry(for: message, options: options))
         }
-        return transcript.joined(separator: "\n\n")
+        return transcript.joined(separator: transcriptSeparator)
+    }
+
+    /// One message as a transcript shows it: the role and time in bold, then its text, reasoning and attachment names.
+    static func transcriptEntry(for message: some ConversationTextEntry, options: TranscriptOptions) -> String {
+        let role = message.role == .user ? String(localized: "User") : String(localized: "Assistant")
+        var parts: [String] = []
+        if let content = message.document.nilIfEmpty { parts.append(content) }
+        if options.includesReasoning, message.role == .assistant, let reasoning = message.reasoningContent.nilIfEmpty {
+            parts.append(String(localized: "(Reasoning) \(reasoning)"))
+        }
+        if let names = options.attachmentNames[message.id], !names.isEmpty {
+            let list = names.map { $0.nilIfEmpty ?? String(localized: "Attachment") }.joined(separator: ", ")
+            parts.append(String(localized: "Attachments: \(list)"))
+        }
+        return "**\(role)** [\(options.dateFormatter.string(from: message.creation))]\n\(parts.joined(separator: "\n\n"))"
     }
 
     /// The newest assistant reply that has content; falls back to its reasoning only when `includesReasoning` is set.
