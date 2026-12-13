@@ -3,13 +3,23 @@ import UIKit
 
 class ConfigurableInfoView: ConfigurableView {
     var valueLabel: EasyHitButton { contentView as! EasyHitButton }
-    private var onTapBlock: (ConfigurableInfoView) -> Void = { _ in }
+    private(set) var value = ""
+    private var onTapBlock: ((ConfigurableInfoView) -> Void)?
+
+    /// Priorities that keep the value on one line beside the title: the title keeps its
+    /// full width, the value gives way to the title, and the explanation wraps around the value.
+    static let titleCompressionResistance = UILayoutPriority.defaultHigh + 1
+    static let valueCompressionResistance = UILayoutPriority.defaultHigh
+    static let descriptionCompressionResistance = UILayoutPriority.defaultHigh - 1
 
     override init() {
         super.init()
+        // The value never wraps and never moves under the title. A long value is cut in the
+        // middle and stays readable in full by tapping it (edit alert, menu, or showFullValue()).
+        valuePlacement = .trailing
         valueLabel.titleLabel?.with {
             $0.font = .preferredFont(forTextStyle: .subheadline)
-            $0.numberOfLines = 3
+            $0.numberOfLines = 1
             $0.lineBreakMode = .byTruncatingMiddle
             $0.textAlignment = .right
         }
@@ -19,14 +29,28 @@ class ConfigurableInfoView: ConfigurableView {
             make.width.lessThanOrEqualTo(self.snp.width).dividedBy(2)
             make.edges.equalToSuperview()
         }
+        titleLabel.setContentCompressionResistancePriority(Self.titleCompressionResistance, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(Self.valueCompressionResistance, for: .horizontal)
+        descriptionLabel.setContentCompressionResistancePriority(Self.descriptionCompressionResistance, for: .horizontal)
     }
 
     func configure(value: String, isDestructive: Bool = false) {
+        self.value = value
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        paragraph.alignment = .right
         valueLabel.setAttributedTitle(NSAttributedString(string: value, attributes: [
             .foregroundColor: isDestructive ? .red : UIColor.accent,
             .font: UIFont.systemFont(ofSize: UIFont.preferredFont(forTextStyle: .subheadline).pointSize, weight: .semibold),
             .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .paragraphStyle: paragraph,
         ]), for: .normal)
+    }
+
+    /// Whether the value is cut off on its one line.
+    var isValueTruncated: Bool {
+        guard let label = valueLabel.titleLabel, let text = label.attributedText, text.length > 0, label.bounds.width > 0 else { return false }
+        return ceil(text.size().width) > label.bounds.width + 0.5
     }
 
     @discardableResult
@@ -35,7 +59,16 @@ class ConfigurableInfoView: ConfigurableView {
         return self
     }
 
-    @objc private func tapped() { onTapBlock(self) }
+    @objc private func tapped() {
+        if let onTapBlock { onTapBlock(self) } else if !valueLabel.showsMenuAsPrimaryAction, isValueTruncated { showFullValue() }
+    }
+
+    /// Shows a cut-off value in full for rows that have no action of their own.
+    private func showFullValue() {
+        let title = titleLabel.text ?? ""
+        parentViewController?.presentSettingAlert(title: "\(title)", message: "\(value)", allowSimpleDispose: true)
+    }
+
     override class func createContentView() -> UIView { EasyHitButton() }
 
     func use(menu: @escaping () -> [UIMenuElement]) {
