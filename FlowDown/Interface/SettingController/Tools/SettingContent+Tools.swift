@@ -112,7 +112,7 @@ extension SettingController.SettingContent {
 
             addHeader("Authorization")
             addRow(ModelToolAuthorization.configurableObject.createView())
-            addFooter("When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks.")
+            addFooter("When this is off, tools run without asking, including ones that change your calendar or reminders. Reading web pages never asks. Scripts always ask.")
         }
 
         func applyMCPServers(_ serverIDs: [ModelContextServer.ID]) {

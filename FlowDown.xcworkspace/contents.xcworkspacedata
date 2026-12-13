@@ -20,6 +20,9 @@
       location = "group:Frameworks/FlowDownModelExchange">
    </FileRef>
    <FileRef
+      location = "group:Frameworks/ScriptRuntime">
+   </FileRef>
+   <FileRef
       location = "group:Frameworks/mlx-swift-lm">
    </FileRef>
 </Workspace>

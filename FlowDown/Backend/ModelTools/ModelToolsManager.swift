@@ -17,6 +17,7 @@ final class ModelToolsManager {
         #if !targetEnvironment(macCatalyst)
             registry.append(MTLocationTool())
         #endif
+        registry.append(MTScriptTool())
         tools = registry
         assert(Set(tools.map { $0.functionName }).count == tools.count)
         ModelToolAuthorization.migrateLegacySetting()

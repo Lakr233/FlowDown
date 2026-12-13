@@ -91,7 +91,7 @@ enum ModelToolAuthorization {
         key: requiresConfirmationKey, defaultValue: true, annotation: .toggle,
     )
 
-    static func needsApproval(_ tool: any ModelTool) -> Bool { requiresConfirmation && tool.access != .general }
+    static func needsApproval(_ tool: any ModelTool) -> Bool { tool.access == .code || (requiresConfirmation && tool.access != .general) }
 
     static func migrateLegacySetting(_ defaults: UserDefaults = .standard) {
         guard defaults.object(forKey: legacySkipConfirmationKey) != nil else { return }
