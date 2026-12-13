@@ -106,6 +106,7 @@ extension SettingController.SettingContent {
             addHeader("Built-in Tools")
             addRow(ModelToolsManager.calendarToggle)
             addRow(ModelToolsManager.remindersToggle)
+            addRow(ModelToolsManager.conversationsToggle)
             ModelToolsManager.shared.configurableTools.forEach { addRow($0.createConfigurableObjectView()) }
             addFooter("These tools can only be used by models that support tool calls, and whether to use them is determined by the model.")
 

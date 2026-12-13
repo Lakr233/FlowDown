@@ -414,14 +414,5 @@ private enum ConversationSearchHelper {
         return results
     }
 
-    private static func chatMessages(in conversation: Conversation) -> [Message] {
-        sdb.listMessages(within: conversation.id).filter { [.user, .assistant].contains($0.role) }
-    }
-}
-
-private extension Message {
-    func matches(keyword: String) -> Bool {
-        let lower = keyword.lowercased()
-        return document.lowercased().contains(lower) || reasoningContent.lowercased().contains(lower)
-    }
+    private static func chatMessages(in conversation: Conversation) -> [Message] { ConversationArchive.chatMessages(in: conversation.id) }
 }

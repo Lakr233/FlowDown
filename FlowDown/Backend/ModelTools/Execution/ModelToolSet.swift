@@ -87,7 +87,7 @@ enum ModelToolAuthorization {
 
     static let configurableObject = ConfigurableObject(
         icon: "hand.raised", title: "Require Confirmation",
-        explain: "Asks before tools use your calendar, reminders, or location, and before tools from MCP servers run.",
+        explain: "Asks before tools use your calendar, reminders, location, or conversations, and before tools from MCP servers run.",
         key: requiresConfirmationKey, defaultValue: true, annotation: .toggle,
     )
 

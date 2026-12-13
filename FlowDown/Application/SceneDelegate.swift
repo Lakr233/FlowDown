@@ -149,12 +149,18 @@ private extension SceneDelegate {
         // OAuth redirects belong to ASWebAuthenticationSession; never read or log stray callbacks.
         guard url.host()?.lowercased() != MCPOAuthManager.callbackHost else { return }
         Logger.app.infoFile("handling incoming message: \(url)")
+        let action = FlowDownURLRouting.action(for: url, source: .external)
+        if case let .openConversation(target) = action {
+            // Runs after scene connection finishes so a cold launch has a window for the not-found notice.
+            Task { @MainActor [weak self] in FlowDownLinkRouter.open(target, referencingView: self?.window) }
+            return
+        }
         if let handled = ModelExchangeAPI.resolveInputScheme(url) {
             if !handled { mainController.queueBootMessage(text: "Model exchange request failed validation") }
             return
         }
-        guard url.host() == "new", let message = Self.newConversationMessage(from: url) else { return }
-        mainController.queueNewConversation(text: message, shouldSend: !message.isEmpty)
+        guard case let .newConversation(message, sendsImmediately) = action else { return }
+        mainController.queueNewConversation(text: message, shouldSend: sendsImmediately)
     }
 }
 

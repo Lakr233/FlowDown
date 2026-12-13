@@ -79,7 +79,7 @@ public final class Message: Identifiable, Codable, Equatable, Hashable, TableNam
 }
 
 public extension Message {
-    enum Role: String, Codable, ColumnCodable {
+    enum Role: String, Codable, ColumnCodable, Sendable {
         case user
         /// Deprecated: attachments are now stored in the dedicated `Attachment` table.
         case userAttachmentHint

@@ -5,7 +5,7 @@ import Storage
 import UIKit
 
 enum ModelToolAccess: Sendable, Equatable { case general, privateData, external }
-enum ModelToolGroup: Sendable, Equatable { case calendar, reminders }
+enum ModelToolGroup: Sendable, Equatable { case calendar, reminders, conversations }
 
 struct ModelToolContext: @unchecked Sendable {
     let session: ConversationSession?

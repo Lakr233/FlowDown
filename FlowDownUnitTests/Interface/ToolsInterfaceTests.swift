@@ -38,6 +38,7 @@ struct ToolArgumentLabelTests {
     static let gatedTools: [any ModelTool] = [
         MTQueryCalendarTool(), MTAddCalendarTool(), MTUpdateCalendarTool(), MTDeleteCalendarTool(),
         MTQueryReminderTool(), MTAddReminderTool(), MTUpdateReminderTool(), MTDeleteReminderTool(), MTLocationTool(),
+        MTListConversationsTool(), MTSearchConversationsTool(), MTReadConversationTool(),
     ]
 
     @Test(arguments: [
