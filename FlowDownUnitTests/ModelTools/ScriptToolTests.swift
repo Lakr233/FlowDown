@@ -1,4 +1,5 @@
 @testable import ChatClientKit
+import ConfigurableKit
 @testable import FlowDown
 import Foundation
 import ScriptRuntime
@@ -316,6 +317,7 @@ struct ScriptRunnerTests {
     }
 }
 
+@Suite(.serialized)
 struct ScriptToolTests {
     @Test
     func `use_script contract approval toggle and arguments`() async throws {
@@ -352,6 +354,52 @@ struct ScriptToolTests {
         #expect(try MTScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": 0])).timeout == 1)
         #expect(throws: NSError.self) { try MTScriptTool.parse(ModelToolArguments(object: ["script": ""])) }
         #expect(throws: NSError.self) { try MTScriptTool.parse(ModelToolArguments(object: ["script": "1", "timeout": "soon"])) }
+    }
+
+    @Test @MainActor
+    func `use_script stays off until the user turns it on while other tools keep their defaults`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        let storage = ConfigurableKit.storage
+        let manager = ModelToolsManager.shared
+        let keys = manager.tools.map { type(of: $0).controlObject.key }
+        let stored = keys.map { storage.value(forKey: $0) }
+        defer { for (key, data) in zip(keys, stored) { storage.setValue(data, forKey: key) } }
+        for key in keys { storage.setValue(nil, forKey: key) }
+
+        let chatView = ChatView()
+        func toolsMenuStates() throws -> [String: UIMenuElement.State] {
+            let menu = chatView.onRichEditorBuildAlternativeToolsMenu(isEnabled: true) { _ in }
+            let builtin = try #require(menu.compactMap { $0 as? UIMenu }.first { $0.title == String(localized: "Built-in Tools") })
+            return Dictionary(builtin.children.compactMap { $0 as? UIAction }.map { ($0.title, $0.state) }) { first, _ in first }
+        }
+        func settingsRowIsOn(_ tool: any ConfigurableModelTool) throws -> Bool {
+            try #require(tool.createConfigurableObjectView() as? ConfigurableToggleView).switchView.isOn
+        }
+
+        let script = try #require(manager.tools.first { $0.functionName == "use_script" })
+        var menu = try toolsMenuStates()
+        #expect(MTScriptTool.controlObject.key == "wiki.qaq.ModelTools.ScriptTool.enabled" && !MTScriptTool.isEnabledByDefault)
+        #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "use_script" })
+        #expect(try !settingsRowIsOn(script) && menu[script.interfaceName] == .off)
+
+        let others = manager.tools.filter { $0.functionName != "use_script" }
+        #expect(Set(manager.enabledTools.map(\.functionName)) == Set(others.map(\.functionName)))
+        for tool in others {
+            #expect(tool.isEnabled && type(of: tool).controlObject.valueStorage.defaultValue == true, "\(tool.functionName)")
+        }
+        for tool in manager.configurableTools where tool.functionName != "use_script" {
+            #expect(try settingsRowIsOn(tool) && menu[tool.interfaceName] == .on, "\(tool.functionName)")
+        }
+        for group in [String(localized: "Calendar Tools"), String(localized: "Reminder Tools"), String(localized: "Conversation Tools")] {
+            #expect(menu[group] == .on, "\(group)")
+        }
+
+        script.isEnabled = true
+        menu = try toolsMenuStates()
+        #expect(script.isEnabled && manager.enabledTools.contains { $0.functionName == "use_script" })
+        #expect(try settingsRowIsOn(script) && menu[script.interfaceName] == .on)
+        script.isEnabled = false
+        #expect(!script.isEnabled && !manager.enabledTools.contains { $0.functionName == "use_script" } && storage.value(forKey: MTScriptTool.controlObject.key) != nil)
     }
 
     @Test
