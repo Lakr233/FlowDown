@@ -269,7 +269,9 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
 }
 
 final class HintMessageView: MessageListRowView {
-    private let label = UILabel.chatLabel(alignment: .center).with { $0.alpha = 0.5 }
+    /// Space around the text on every side.
+    static let inset: CGFloat = 8
+    private let label = UILabel.chatLabel(lines: 0, alignment: .center).with { $0.alpha = 0.5 }
     var text: String? {
         get { label.text }
         set { label.text = newValue }
@@ -284,8 +286,22 @@ final class HintMessageView: MessageListRowView {
     }
     override func layoutSubviews() {
         super.layoutSubviews()
-        label.frame = contentView.bounds.insetBy(dx: 8, dy: 8)
+        label.frame = contentView.bounds.insetBy(dx: Self.inset, dy: Self.inset)
     }
+
+    /// One line of `font` with the inset above and below. Text too long for `width` wraps, and the row grows by the
+    /// height the label needs for the extra lines, with the line spacing of the font.
+    static func height(for text: String, font: UIFont, width: CGFloat) -> CGFloat {
+        let oneLine = ceil(font.lineHeight + inset * 2)
+        let textWidth = width - inset * 2
+        guard textWidth > 0, !text.isEmpty else { return oneLine }
+        sizingLabel.font = font
+        sizingLabel.text = text
+        let textHeight = sizingLabel.sizeThatFits(CGSize(width: textWidth, height: .greatestFiniteMagnitude)).height
+        return max(oneLine, ceil(textHeight + inset * 2))
+    }
+
+    private static let sizingLabel = UILabel.chatLabel(lines: 0, alignment: .center)
 }
 
 final class ActivityReportingView: MessageListRowView {

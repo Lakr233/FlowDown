@@ -83,7 +83,7 @@ extension MessageListView {
             makeRow(
                 HintMessageView.self,
                 match: { if case let .hint(_, content) = $0 { content } else { nil } },
-                height: { list, _, _ in ceil(list.theme.fonts.footnote.lineHeight + 16) },
+                height: { list, content, width in HintMessageView.height(for: content, font: list.theme.fonts.footnote, width: width) },
                 configure: { _, row, content in row.text = content },
             )
             makeRow(
