@@ -569,6 +569,35 @@ struct ScriptToolTests {
         #expect((LenientDefaultTool.self as any ConfigurableModelTool.Type).isEnabledByDefault && LenientDefaultTool().isEnabled)
     }
 
+    @Test
+    func `flowdown_script description names the shared folder without any path and sharedFolder returns it`() async throws {
+        let sentence = "The user's shared folder is called FlowDown (浮望 in Chinese) in the Files app, and it is what the user means by the shared folder or files in the Files app: FlowDown.sharedFolder() returns its absolute path, or null on a Mac, where there is none."
+        #expect(MTFlowDownScriptTool.sharedFolderSentence == sentence)
+        let description = MTFlowDownScriptTool().toolDescription
+        #expect(description == MTFlowDownScriptTool().toolDescription && description.contains("including its files, settings and the network.\n\(sentence)\n\n"))
+        #expect(description.components(separatedBy: "shared folder").count == 3 && !description.contains("File Provider Storage"))
+        if let live = SharedFiles.folderURL() {
+            #expect(!description.contains(live.path) && !description.contains(live.deletingLastPathComponent().path))
+        }
+
+        let tool = MTFlowDownScriptTool()
+        let output = try await tool.execute(ModelToolArguments(object: ["script": "var p = FlowDown.sharedFolder(); p === null ? 'null' : p"]), context: .headless)
+        #if targetEnvironment(macCatalyst)
+            #expect(output.text == "Result: null")
+        #else
+            // Builds without the App Group entitlement, as on CI, have no container, and the function returns null.
+            if let live = SharedFiles.folderURL() {
+                #expect(output.text == "Result: \(live.path)" && MTFlowDownScriptTool.sharedFolderPath() == live.path)
+                var isDirectory: ObjCBool = false
+                #expect(FileManager.default.fileExists(atPath: live.path, isDirectory: &isDirectory) && isDirectory.boolValue)
+            } else {
+                #expect(output.text == "Result: null" && MTFlowDownScriptTool.sharedFolderPath() == nil)
+            }
+        #endif
+        let names = try await tool.execute(ModelToolArguments(object: ["script": "Object.keys(FlowDown).sort().join(',')"]), context: .headless)
+        #expect(names.text == "Result: listConversations,readConversation,searchConversations,sharedFolder")
+    }
+
     @Test @MainActor
     func `flowdown_script stays off until the user turns it on while other tools keep their defaults`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()

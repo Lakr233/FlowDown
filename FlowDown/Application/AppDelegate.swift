@@ -50,6 +50,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         sdb.clearDeletedRecords()
         DatabaseShrinkScheduler.install()
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.register()
+        #endif
         return true
     }
 
