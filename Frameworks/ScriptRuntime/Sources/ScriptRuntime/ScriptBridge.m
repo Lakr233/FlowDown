@@ -262,6 +262,54 @@ static NSMethodSignature *FDSignatureOnMain(id target, SEL selector) {
     }
 }
 
+/// Whether the method reports errors through its last argument: the last
+/// keyword is `error:` and it takes a pointer to an object there (NSError **).
+/// The bridge fills that argument itself.
+static BOOL FDHasErrorSlot(NSMethodSignature *signature, NSString *selector) {
+    NSUInteger count = signature.numberOfArguments;
+    if (count < 3 || ![selector hasSuffix:@"error:"]) return NO;
+    NSUInteger keyword = selector.length - 6;
+    if (keyword > 0 && [selector characterAtIndex:keyword - 1] != ':') return NO;
+    const char *type = FDUnqualified([signature getArgumentTypeAtIndex:count - 1]);
+    return type[0] == '^' && type[1] == '@' && (type[2] == '\0' || type[2] == '"');
+}
+
+/// Whether a call with `given` arguments fits the method: one per argument,
+/// or one fewer when the error slot is left out.
+static BOOL FDFitsArguments(NSMethodSignature *signature, NSString *selector, NSUInteger given) {
+    NSUInteger expected = signature.numberOfArguments - 2;
+    return given == expected || (given + 1 == expected && FDHasErrorSlot(signature, selector));
+}
+
+/// The selector a call reaches, with its signature in `signature`, or nil when
+/// the object responds to none. The selector the name spells always wins.
+/// When the object does not respond to it, two others are tried, in this
+/// order and only among those it responds to: the name with a closing colon
+/// when that fits the arguments given (`a_b(x, y)` spells `a:b` and reaches
+/// `a:b:`), then the name with `error:` appended when that is an error slot
+/// the call leaves out (`contentsOfDirectoryAtPath(p)` reaches
+/// `contentsOfDirectoryAtPath:error:`). Sent on the main thread.
+static NSString *FDResolveOnMain(id target, NSString *spelled, NSUInteger given, NSMethodSignature *__strong *signature) {
+    *signature = FDSignatureOnMain(target, NSSelectorFromString(spelled));
+    if (*signature) return spelled;
+    BOOL open = ![spelled hasSuffix:@":"];
+    NSString *closed = open ? [spelled stringByAppendingString:@":"] : spelled;
+    if (open) {
+        NSMethodSignature *found = FDSignatureOnMain(target, NSSelectorFromString(closed));
+        if (found && FDFitsArguments(found, closed, given)) {
+            *signature = found;
+            return closed;
+        }
+    }
+    NSString *withError = [closed stringByAppendingString:@"error:"];
+    NSMethodSignature *found = FDSignatureOnMain(target, NSSelectorFromString(withError));
+    if (found && FDHasErrorSlot(found, withError) && given + 1 == found.numberOfArguments - 2) {
+        *signature = found;
+        return withError;
+    }
+    return nil;
+}
+
 /// One argument or return value, large enough for every type let through.
 typedef union {
     bool asBool;
@@ -282,6 +330,21 @@ typedef union {
     SEL asSelector;
     uint8_t bytes[16];
 } FDSlot;
+
+/// Whether a method with an error slot reports failure by its result: nil for
+/// an object, NO for a BOOL, and any result of a void method (whose error slot
+/// was set). Other results never do.
+static BOOL FDReportsFailure(const char *resultType, id resultObject, FDSlot const *result) {
+    switch (resultType[0]) {
+    case '@':
+    case '#': return resultObject == nil;
+    case 'B': return !result->asBool;
+    case 'v': return YES;
+    default:
+        // BOOL is a signed char on Intel.
+        return resultType[0] == @encode(BOOL)[0] && result->asChar == 0;
+    }
+}
 
 // MARK: - Refusals
 
@@ -1001,30 +1064,40 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     }
 }
 
-- (JSValue *)send:(NSString *)selectorName to:(JSValue *)handle arguments:(JSValue *)arguments {
+- (JSValue *)send:(NSString *)spelled to:(JSValue *)handle arguments:(JSValue *)arguments {
     if ([self stopped]) return [self fail:@"The run was stopped"];
     id target = [self objectForHandle:handle];
     if (!target) return [self fail:@"Not an object received in this run"];
-    if (selectorName.length == 0) return [self fail:@"A method name is required"];
-    NSString *refusal = FDRefusal(selectorName);
+    if (spelled.length == 0) return [self fail:@"A method name is required"];
+    NSString *refusal = FDRefusal(spelled);
     if (refusal) return [self fail:refusal];
 
-    SEL selector = NSSelectorFromString(selectorName);
+    NSUInteger given = [arguments[@"length"] toUInt32];
+    __block NSString *resolved = nil;
     __block NSMethodSignature *signature = nil;
     FDOnMain(^{
-        signature = FDSignatureOnMain(target, selector);
+        NSMethodSignature *found = nil;
+        resolved = FDResolveOnMain(target, spelled, given, &found);
+        signature = found;
     });
     BOOL isClass = object_isClass(target);
-    if (!signature) {
+    if (!signature || !resolved) {
         return [self fail:[NSString stringWithFormat:@"%@ %s does not respond to %@", isClass ? @"Class" : @"Instance of",
-                                                     object_getClassName(target), selectorName]];
+                                                     object_getClassName(target), spelled]];
     }
+    // From here on every check is made against the selector the call reaches.
+    NSString *selectorName = resolved;
+    if (![selectorName isEqualToString:spelled]) {
+        refusal = FDRefusal(selectorName);
+        if (refusal) return [self fail:refusal];
+    }
+    SEL selector = NSSelectorFromString(selectorName);
     NSString *signatureProblem = FDSignatureProblem(signature, selectorName);
     if (signatureProblem) return [self fail:signatureProblem];
 
     NSUInteger expected = signature.numberOfArguments - 2;
-    NSUInteger given = [arguments[@"length"] toUInt32];
-    if (given != expected) {
+    BOOL errorSlot = FDHasErrorSlot(signature, selectorName);
+    if (!FDFitsArguments(signature, selectorName, given)) {
         NSString *message = [NSString stringWithFormat:@"%@ takes %lu argument%@, got %lu", selectorName, (unsigned long)expected,
                                                        expected == 1 ? @"" : @"s", (unsigned long)given];
         if (given > expected) message = [message stringByAppendingString:@" (variadic methods are not supported)"];
@@ -1033,15 +1106,19 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 
     // Both stay alive until the main thread is done with the invocation:
     // the slots live in `storage` and the arguments are owned by `holds`.
+    // The slot after the arguments is where an error slot points.
     NS_VALID_UNTIL_END_OF_SCOPE NSMutableArray *holds = [NSMutableArray array];
-    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *storage = [NSMutableData dataWithLength:MAX(expected, 1) * sizeof(FDSlot)];
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *storage = [NSMutableData dataWithLength:(expected + 1) * sizeof(FDSlot)];
     FDSlot *slots = storage.mutableBytes;
-    for (NSUInteger index = 0; index < expected; index++) {
+    // `given` is one short of `expected` only when the error slot is left out;
+    // when it is passed, it must be null.
+    for (NSUInteger index = 0; index < given; index++) {
         const char *type = [signature getArgumentTypeAtIndex:index + 2];
         if (![self fill:&slots[index] type:type value:[arguments valueAtIndex:index] position:index + 1 selector:selectorName holds:holds]) {
             return [self undefined];
         }
     }
+    if (errorSlot) slots[expected - 1].asPointer = &slots[expected].asPointer;
     // A char or short argument is sent as an int; see FDWidenedSignature.
     NSMutableIndexSet *widened = [NSMutableIndexSet indexSet];
     NSMethodSignature *invoked = FDWidenedSignature(signature, widened);
@@ -1128,6 +1205,16 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
                     if (signature.methodReturnLength <= sizeof(result)) [invocation getReturnValue:&result];
                     break;
                 }
+                if (errorSlot) {
+                    // The method left an autoreleased error here, if any: it
+                    // is retained before this pool drains and kept until its
+                    // message is read.
+                    NSError *error = (__bridge NSError *)slots[expected].asPointer;
+                    if (error && FDIsKind(error, NSError.class) && FDReportsFailure(resultType, resultObject, &result)) {
+                        NSString *message = error.localizedDescription;
+                        raised = message.length ? [message copy] : [NSString stringWithFormat:@"%@ failed", selectorName];
+                    }
+                }
             } @catch (NSException *exception) {
                 raised = [NSString stringWithFormat:@"%@ raised %@: %@", selectorName, exception.name, exception.reason ?: @""];
             } @catch (id thrown) {
@@ -1181,7 +1268,9 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
 /// `obj.setValue_forKey_(v, k)` sends `setValue:forKey:`, `obj.count()` sends
 /// `count`, `obj.objectAtIndex(0)` sends `objectAtIndex:` and
 /// `obj['setValue:forKey:'](v, k)` sends the name as written. Leading
-/// underscores belong to the name (`_setFlag_` is `_setFlag:`). Each host
+/// underscores belong to the name (`_setFlag_` is `_setFlag:`). Where the
+/// object does not respond to that selector, `send:to:arguments:` tries a
+/// closing colon and an `error:` slot left out (see FDResolveOnMain). Each host
 /// global is a frozen object of functions that hand their arguments to the
 /// host and return what it returns.
 static NSString *FDPreludeSource(void) {
