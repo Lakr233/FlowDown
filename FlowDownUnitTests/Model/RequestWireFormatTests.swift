@@ -49,7 +49,6 @@ enum WireTest {
         var bodyFields = ""
         let messages: [ChatRequestBody.Message]
         var tools: [ChatRequestBody.Tool]? = nil
-        var toolChoice: ChatRequestBody.ToolChoice? = nil
     }
 
     /// Runs `body` with a cloud model registered in `ModelManager.shared` whose requests land in the returned tap.
@@ -87,9 +86,9 @@ enum WireTest {
         return try await body(model, tap)
     }
 
-    static func stream(_ model: CloudModel, _ messages: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool]? = nil, toolChoice: ChatRequestBody.ToolChoice? = nil) async throws -> [ChatResponseChunk] {
+    static func stream(_ model: CloudModel, _ messages: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool]? = nil) async throws -> [ChatResponseChunk] {
         var chunks: [ChatResponseChunk] = []
-        for try await chunk in try await ModelManager.shared.streamingInfer(with: model.id, input: messages, tools: tools, toolChoice: toolChoice, throttleForUI: false) {
+        for try await chunk in try await ModelManager.shared.streamingInfer(with: model.id, input: messages, tools: tools, throttleForUI: false) {
             chunks.append(chunk)
         }
         return chunks
@@ -98,7 +97,7 @@ enum WireTest {
     @MainActor
     static func body(of wireCase: Case, _ api: API) async throws -> String {
         try await withCloudModel(api, capabilities: wireCase.capabilities, bodyFields: wireCase.bodyFields, replies: [api == .completions ? #"{"choices":[{"index":0,"delta":{"content":"OK"}}]}"# : #"{"type":"response.output_text.delta","item_id":"msg_1","delta":"OK"}"#]) { model, tap in
-            _ = try await stream(model, wireCase.messages, tools: wireCase.tools, toolChoice: wireCase.toolChoice)
+            _ = try await stream(model, wireCase.messages, tools: wireCase.tools)
             let data = try #require(tap.bodies.first)
             return try #require(String(data: data, encoding: .utf8))
         }
@@ -210,10 +209,10 @@ enum WireTest {
             .assistant(content: .text("A1"), reasoning: "R1"),
             .user(content: .text("Q2")),
         ]),
-        Case(name: "forced-tool", capabilities: [.tool], messages: [
+        Case(name: "metadata-tool", capabilities: [.tool], messages: [
             .system(content: .text("Generate metadata for the conversation.")),
             .user(content: .text("[last user message]\nHi\n\n[last assistant message]\nHello")),
-        ], tools: [metadataTool], toolChoice: .function(name: "save_conversation_metadata")),
+        ], tools: [metadataTool]),
         Case(name: "extra-body-fields", bodyFields: #"{"temperature":0.6,"top_p":0.95,"reasoning":{"effort":"low"},"stream_options":{"include_usage":true},"metadata":{"b":1,"a":"x/y"}}"#, messages: [
             .user(content: .text("Hello")),
         ]),
@@ -255,16 +254,14 @@ struct RequestWireFormatTests {
     }
 
     @Test(arguments: WireTest.API.allCases) @MainActor
-    func `forced tool call sites send tool_choice`(api: WireTest.API) async throws {
-        func expectForced(_ data: Data?, _ name: String, _ site: String) throws {
+    func `forced tool call sites send their tool without tool_choice while translation keeps it`(api: WireTest.API) async throws {
+        func toolNames(_ body: [String: Any]) -> [String] {
+            (body["tools"] as? [[String: Any]] ?? []).compactMap { api == .completions ? ($0["function"] as? [String: Any])?["name"] as? String : $0["name"] as? String }
+        }
+        func expectToolWithoutChoice(_ data: Data?, _ name: String, _ site: String) throws {
             let body = try WireTest.json(#require(data, "\(site) sent no request"))
-            let choice = try #require(body["tool_choice"] as? [String: Any], "\(site) sent no tool_choice")
-            #expect(choice["type"] as? String == "function", "\(site)")
-            let chosen = api == .completions ? (choice["function"] as? [String: Any])?["name"] as? String : choice["name"] as? String
-            #expect(chosen == name, "\(site)")
-            let tools = try #require(body["tools"] as? [[String: Any]])
-            let toolNames = tools.compactMap { api == .completions ? ($0["function"] as? [String: Any])?["name"] as? String : $0["name"] as? String }
-            #expect(toolNames == [name], "\(site)")
+            #expect(body["tool_choice"] == nil, "\(site) sent tool_choice")
+            #expect(toolNames(body) == [name], "\(site)")
         }
 
         try await WireTest.withCloudModel(api, capabilities: [.tool]) { model, tap in
@@ -273,7 +270,7 @@ struct RequestWireFormatTests {
                 ConvTest.append(session, .assistant, "Day one: Fushimi Inari.")
                 _ = await session.generateConversationMetadata()
             }
-            try expectForced(tap.bodies.first, ConversationMetadataToolCall.name, "conversation title")
+            try expectToolWithoutChoice(tap.bodies.first, ConversationMetadataToolCall.name, "conversation title")
         }
 
         try await WireTest.withCloudModel(api, capabilities: [.tool]) { model, tap in
@@ -281,7 +278,7 @@ struct RequestWireFormatTests {
             await withCheckedContinuation { continuation in
                 ChatTemplateManager.shared.rewriteTemplate(template: template, request: "Use German instead", model: model.id) { _ in continuation.resume() }
             }
-            try expectForced(tap.bodies.first, "save_chat_template", "chat template")
+            try expectToolWithoutChoice(tap.bodies.first, "save_chat_template", "chat template")
         }
 
         try await WireTest.withCloudModel(api, capabilities: [.tool]) { model, tap in
@@ -299,9 +296,23 @@ struct RequestWireFormatTests {
                 }.perform()
             }
             #expect(tap.bodies.count == 2)
-            try expectForced(tap.bodies.first, "submit_classification", "shortcut classification")
-            try expectForced(tap.bodies.dropFirst().first, "extract_structured_info", "shortcut extraction")
+            try expectToolWithoutChoice(tap.bodies.first, "submit_classification", "shortcut classification")
+            try expectToolWithoutChoice(tap.bodies.dropFirst().first, "extract_structured_info", "shortcut extraction")
         }
+
+        let tap = WireTest.Tap()
+        let translator = TranslationProviderModel(eventSourceFactory: tap, additionalPromptProvider: { "" }, structuredTranslationProvider: { true })
+        let translationModel = CloudModel(
+            deviceId: "unit-test", model_identifier: "unit/wire-model", endpoint: "https://example.invalid/v1/\(api == .completions ? "chat/completions" : "responses")", token: "sk-unit-test",
+            capabilities: [.tool], response_format: api == .completions ? .chatCompletions : .responses,
+        )
+        translator.translate(inputText: "Hello", model: .cloud(translationModel), language: "French", structured: true)
+        await translator.waitForCurrentTranslation()
+        let body = try WireTest.json(#require(tap.bodies.first, "translation sent no request"))
+        let choice = try #require(body["tool_choice"] as? [String: Any], "structured translation sent no tool_choice")
+        let chosen = api == .completions ? (choice["function"] as? [String: Any])?["name"] as? String : choice["name"] as? String
+        #expect(choice["type"] as? String == "function" && chosen == TranslationProviderModel.outputTranslationToolName)
+        #expect(toolNames(body) == [TranslationProviderModel.outputTranslationToolName])
     }
 
     @Test @MainActor

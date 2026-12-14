@@ -172,9 +172,10 @@ class ChatTemplateManager {
     }
 
     private func inferTemplate(model: ModelManager.ModelIdentifier, system: String, user: String) async throws -> ChatTemplateToolCall.Arguments {
+        // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
         let response = try await ModelManager.shared.infer(
             with: model, input: [.system(content: .text(system)), .user(content: .text(user))],
-            tools: [ChatTemplateToolCall.definition], toolChoice: .function(name: ChatTemplateToolCall.name),
+            tools: [ChatTemplateToolCall.definition],
         )
         return try ChatTemplateToolCall.parse(response)
     }

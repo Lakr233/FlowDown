@@ -148,7 +148,8 @@ extension ConversationSession {
             .user(content: .text("[last user message]\n\(userMessage)\n\n[last assistant message]\n\(assistantMessage)")),
         ]
         do {
-            let response = try await ModelManager.shared.infer(with: model, input: input, tools: [ConversationMetadataToolCall.definition], toolChoice: .function(name: ConversationMetadataToolCall.name))
+            // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
+            let response = try await ModelManager.shared.infer(with: model, input: input, tools: [ConversationMetadataToolCall.definition])
             guard let call = response.tools.first(where: { $0.name == ConversationMetadataToolCall.name }) else {
                 Logger.model.errorFile("conversation metadata generation returned no tool call")
                 return nil
