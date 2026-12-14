@@ -710,20 +710,74 @@ struct PromptCacheTests {
                     return Self.milliseconds(ContinuousClock.now - start)
                 })
             }
+            var recuts: [Double] = []
+            for _ in 0 ..< 9 {
+                recuts.append(try await ConvTest.runOffMain {
+                    let start = ContinuousClock.now
+                    _ = ConversationSession.makeContextCut(whole, historyCount: historyCount, tools: nil, contextLength: ModelContextLength.medium_32k.rawValue, preservesReasoning: false)
+                    return Self.milliseconds(ContinuousClock.now - start)
+                })
+            }
             let tokens = try await ConvTest.runOffMain { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: whole, tools: [], includingReasoning: false) }
             let pictureBytes = pictures.map(\.count)
             let base64Bytes = pictureBytes.reduce(0, +) * 4 / 3
             let lines = [
                 "messages=\(h.session.messages.filter { $0.role != .hint }.count) sent=\(whole.count) pictures=\(pictureBytes.count) pictureBytes=\(pictureBytes.reduce(0, +)) (each \(pictureBytes.min() ?? 0)...\(pictureBytes.max() ?? 0)) base64=\(base64Bytes) estimatedTokens=\(tokens)",
                 "fits 200k, 9 runs: build \(summary(fits.map(\.build))); prepare \(summary(fits.map(\.prepare))); total \(summary(fits.map { $0.build + $0.prepare }))",
-                String(format: "cut 32k, first run makes the cut: build %.1f ms, prepare %.1f ms", cut[0].build, cut[0].prepare),
+                String(format: "cut 32k, first run makes the cut: build %.1f ms, prepare %.1f ms, total %.1f ms, %ld of %ld messages sent", cut[0].build, cut[0].prepare, cut[0].build + cut[0].prepare, trimmed.count, whole.count),
                 "cut 32k, 8 runs reusing it: build \(summary(cut.dropFirst().map(\.build))); prepare \(summary(cut.dropFirst().map(\.prepare))); total \(summary(cut.dropFirst().map { $0.build + $0.prepare }))",
                 "parts of prepare for the whole request: token estimate \(summary(estimates)); digest \(summary(digests))",
-                "one token estimate of a two-letter message, the cost every estimate pays: \(summary(shortEstimates))",
+                "one token estimate of a two-letter message: \(summary(shortEstimates))",
+                "cutting the same request again with every message count kept, 9 runs: \(summary(recuts))",
             ]
             for line in lines { NSLog("PROMPT_CACHE_TIMING %@", line) }
             #expect(Self.note(in: trimmed) != nil && trimmed.count < whole.count)
         }
+    }
+
+    // MARK: 10. Token counts do not change with one shared tokenizer and kept counts
+
+    @Test
+    func `token counts are the same from many tasks at once and from the kept per-message counts`() async throws {
+        let call = ChatRequestBody.Message.ToolCall(id: "call_1", function: .init(name: "web_scraper", arguments: #"{"url":"https://example.com/kyoto"}"#), extraFields: nil)
+        let messages: [ChatRequestBody.Message] = [
+            .system(content: .text("You are FlowDown.")),
+            .user(content: .text(Self.prose(seed: 7, characters: 3000))),
+            .user(content: .parts([.imageURL(try #require(URL(string: "data:image/png;base64,iVBORw0KGgo="))), .text("What is in this picture?")])),
+            .assistant(content: .text("Let me check the weather."), toolCalls: [call], reasoning: String(repeating: "thinking about the route. ", count: 40)),
+            .tool(content: .text("Sunny, 18°C"), toolCallID: "call_1"),
+            .user(content: .text("日本語のテキストと emoji 🎉 mixed, with numbers 12345 and symbols {}[]")),
+        ]
+        for includingReasoning in [true, false] {
+            let expected = try await ConvTest.runOffMain {
+                messages.map { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: [$0], tools: [], includingReasoning: includingReasoning) }
+            }
+            let concurrent = try await withThrowingTaskGroup(of: [Int].self) { group in
+                for _ in 0 ..< 8 {
+                    group.addTask {
+                        try await ConvTest.runOffMain {
+                            messages.map { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: [$0], tools: [], includingReasoning: includingReasoning) }
+                        }
+                    }
+                }
+                var results: [[Int]] = []
+                for try await result in group { results.append(result) }
+                return results
+            }
+            #expect(concurrent.count == 8 && concurrent.allSatisfy { $0 == expected })
+            let kept = try await ConvTest.runOffMain {
+                let encoder = CommonTokenEncoder.digestEncoder()
+                return (0 ..< 2).map { _ in messages.map { ModelManager.shared.estimateTokensUsingCommonEncoder(message: $0, includingReasoning: includingReasoning, digestEncoder: encoder) } }
+            }
+            #expect(kept == [expected, expected])
+        }
+        let withReasoning = try await ConvTest.runOffMain {
+            ModelManager.shared.estimateTokensUsingCommonEncoder(message: messages[3], includingReasoning: true, digestEncoder: CommonTokenEncoder.digestEncoder())
+        }
+        let withoutReasoning = try await ConvTest.runOffMain {
+            ModelManager.shared.estimateTokensUsingCommonEncoder(message: messages[3], includingReasoning: false, digestEncoder: CommonTokenEncoder.digestEncoder())
+        }
+        #expect(withReasoning > withoutReasoning + 100, "a count kept without reasoning must not answer for one with reasoning")
     }
 
     // MARK: Helpers

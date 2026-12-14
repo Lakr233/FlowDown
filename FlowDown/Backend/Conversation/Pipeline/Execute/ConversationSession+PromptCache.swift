@@ -241,13 +241,16 @@ extension ConversationSession {
     /// Leaves out the oldest messages of earlier turns until the estimate is about 70% of the context, and with an
     /// assistant's tool calls also their results. The current turn is always sent whole: when it alone is over that,
     /// every earlier message is left out. The note lists the first lines of what was left out. Nil when there is no earlier turn.
+    /// Each message is counted on its own, once (the counts are kept by digest), and the cut point comes from their sum.
     static func makeContextCut(_ messages: [ChatRequestBody.Message], historyCount: Int, tools: [ChatRequestBody.Tool]?, contextLength: Int, preservesReasoning: Bool) -> ContextCut? {
-        func estimate(_ input: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool] = []) -> Int {
-            ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: input, tools: tools, includingReasoning: preservesReasoning)
+        let digestEncoder = CommonTokenEncoder.digestEncoder()
+        func cost(_ message: ChatRequestBody.Message) -> Int {
+            ModelManager.shared.estimateTokensUsingCommonEncoder(message: message, includingReasoning: preservesReasoning, digestEncoder: digestEncoder)
         }
         let target = Int(Double(contextLength) * ContextCut.targetRatio)
-        let costs = messages.map { estimate([$0]) }
-        var total = estimate([], tools: tools ?? []) + costs.reduce(0, +)
+        let costs = messages.map(cost)
+        let toolsCost = ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: [], tools: tools ?? [], includingReasoning: preservesReasoning)
+        var total = toolsCost + costs.reduce(0, +)
         let history = Array(messages.indices.filter { !messages[$0].isSystemMessage }.prefix(max(0, historyCount)))
         var evictedCount = 0
         while evictedCount < history.count, total > target || messages[history[evictedCount]].isToolResult {
@@ -267,7 +270,7 @@ extension ConversationSession {
             let (role, lineText) = summaryLine(for: message)
             guard !lineText.isEmpty else { continue }
             let line = "\(role): \(lineText)"
-            let lineTokens = estimate([.system(content: .text(line))])
+            let lineTokens = cost(.system(content: .text(line)))
             guard summaryTokenCount + lineTokens <= summaryBudget else { continue }
             summaryLines.append(line)
             summaryTokenCount += lineTokens
@@ -275,7 +278,7 @@ extension ConversationSession {
         var note: ChatRequestBody.Message?
         if !summaryLines.isEmpty {
             let candidate = ChatRequestBody.Message.system(content: .text(ContextCut.notePrefix + summaryLines.joined(separator: "\n")))
-            let withNote = total + estimate([candidate])
+            let withNote = total + cost(candidate)
             if withNote <= contextLength { note = candidate } else { Logger.model.debugFile("skipping summary insertion: would exceed context length (\(withNote) > \(contextLength))") }
         }
         return ContextCut(evictedCount: evicted.count, evictedDigest: evictedDigest(evicted), note: note)

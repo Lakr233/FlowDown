@@ -1,4 +1,5 @@
 import ChatClientKit
+import CryptoKit
 import Foundation
 import GPTEncoder
 import MLX
@@ -403,8 +404,59 @@ extension ModelManager {
         if !tools.isEmpty {
             if let data = try? JSONEncoder().encode(tools), let toolString = String(data: data, encoding: .utf8) { estimatedText += "tools: \(toolString)\n" } else { assertionFailure() }
         }
-        return GPTEncoder().encode(text: estimatedText).count + additionalTokens
+        return CommonTokenEncoder.shared.count(estimatedText) + additionalTokens
     }
+
+    /// `calculateEstimateTokensUsingCommonEncoder` of one message on its own, kept by a digest of the message so a cut and
+    /// later requests count each message once. `encoder` encodes the message for the digest; pass
+    /// `CommonTokenEncoder.digestEncoder()`, made once per batch.
+    func estimateTokensUsingCommonEncoder(message: ChatRequestBody.Message, includingReasoning: Bool, digestEncoder encoder: JSONEncoder) -> Int {
+        guard let encoded = try? encoder.encode(message) else {
+            return calculateEstimateTokensUsingCommonEncoder(input: [message], tools: [], includingReasoning: includingReasoning)
+        }
+        var key = Data(SHA256.hash(data: encoded))
+        key.append(includingReasoning ? 1 : 0)
+        if let known = CommonTokenEncoder.shared.messageCounts.object(forKey: key as NSData) { return known.intValue }
+        let count = calculateEstimateTokensUsingCommonEncoder(input: [message], tools: [], includingReasoning: includingReasoning)
+        CommonTokenEncoder.shared.messageCounts.setObject(NSNumber(value: count), forKey: key as NSData)
+        return count
+    }
+}
+
+/// The tokenizer behind every token estimate, made once. Making a `GPTEncoder` reads and parses its vocabulary, about
+/// 130 ms each time, and one instance is not safe to share between threads (its merge tables are lazy properties), so
+/// each count takes a lock. The counts are the ones a new encoder gives: its word cache only saves work.
+final class CommonTokenEncoder: @unchecked Sendable {
+    static let shared = CommonTokenEncoder()
+
+    /// Token counts of single messages by digest, see `ModelManager.estimateTokensUsingCommonEncoder(message:includingReasoning:digestEncoder:)`.
+    let messageCounts: NSCache<NSData, NSNumber> = {
+        let cache = NSCache<NSData, NSNumber>()
+        cache.countLimit = 20000
+        return cache
+    }()
+
+    /// The encoder's word cache keeps every new word; it is dropped after this much text so it cannot grow without bound.
+    private static let wordCacheLimit = 2_000_000
+    private let lock = NSLock()
+    private var encoder: GPTEncoder?
+    private var textSinceWordCacheReset = 0
+
+    func count(_ text: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let encoder = encoder ?? GPTEncoder()
+        self.encoder = encoder
+        textSinceWordCacheReset += text.utf16.count
+        if textSinceWordCacheReset > Self.wordCacheLimit {
+            encoder.clearCache()
+            textSinceWordCacheReset = text.utf16.count
+        }
+        return encoder.encode(text: text).count
+    }
+
+    /// Encodes a message for its digest: sorted keys, and reasoning included, so every field the estimate reads is part of it.
+    static func digestEncoder() -> JSONEncoder { PromptCacheSnapshot.encoder(preservesReasoning: true) }
 }
 
 struct StreamingEventSourceFactory: EventSourceProducing {
