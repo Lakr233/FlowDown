@@ -92,6 +92,15 @@ final class UserMessageView: MessageListRowView, TextLabelViewDelegate {
         textView.frame = bubble.frame.insetBy(dx: Self.textPadding, dy: Self.textPadding)
     }
 
+    // Lift the bubble itself (and any attachments above it), not the full-width row.
+    override func contextMenuPreviewShape(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Shape {
+        var rect = bubble.isHidden ? CGRect.null : bubble.frame
+        let attachments = attachmentsView.contentFrame
+        if !attachments.isNull { rect = rect.union(attachmentsView.convert(attachments, to: contentView)) }
+        guard !rect.isNull else { return super.contextMenuPreviewShape(showingAtMost: height) }
+        return .init(rect: rect, cornerRadius: bubble.layer.cornerRadius, padding: 0)
+    }
+
     static func height(
         for message: MessageListView.MessageRepresentation, attachments: MessageListView.Attachments,
         containerWidth: CGFloat, theme: MarkdownTheme, attachmentHeightLimit: CGFloat, displayScale: CGFloat,

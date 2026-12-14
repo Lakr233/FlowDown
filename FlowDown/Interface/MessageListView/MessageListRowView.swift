@@ -108,6 +108,8 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
     }
     let contentView = UIView()
     var contextMenuProvider: ((CGPoint) -> UIMenu?)?
+    private var liftedPreview: UITargetedPreview?
+    private var hidesContentUnderMenu = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -141,6 +143,11 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         return view
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { showContentAfterMenu() }
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         contextMenuProvider = nil
@@ -152,15 +159,102 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
 
     func contextMenuInteraction(_: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
         guard let menu = contextMenuProvider?(location) else { return nil }
-        return .init {
-            guard let snapshot = self.contentView.snapshotView(afterScreenUpdates: false) else { return nil }
-            let controller = UIViewController()
-            controller.preferredContentSize = self.contentView.bounds.size + CGSize(width: 16, height: 16)
-            controller.view.backgroundColor = .systemBackground
-            controller.view.addSubview(snapshot)
-            snapshot.snp.makeConstraints { $0.edges.equalToSuperview().inset(8) }
-            return controller
-        } actionProvider: { _ in menu }
+        return .init(identifier: nil, previewProvider: nil) { _ in menu }
+    }
+
+    /// The part of the row the long-press preview lifts, in `contentView` coordinates.
+    func contextMenuPreviewShape(showingAtMost _: CGFloat) -> MessageContextMenuPreview.Shape {
+        .init(rect: contentView.bounds, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: 0)
+    }
+
+    func contextMenuInteraction(_: UIContextMenuInteraction, configuration _: UIContextMenuConfiguration, highlightPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
+        #if targetEnvironment(macCatalyst)
+            return nil
+        #else
+            liftedPreview = makeContextMenuPreview()
+            return liftedPreview
+        #endif
+    }
+
+    func contextMenuInteraction(_: UIContextMenuInteraction, configuration _: UIContextMenuConfiguration, dismissalPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
+        contentView.window == nil ? nil : liftedPreview
+    }
+
+    // The row stays put while the copy lifts, hides only while the menu is up (so the copy is not seen twice when
+    // the menu moves it), and fades back in as the copy settles onto it.
+    func contextMenuInteraction(_: UIContextMenuInteraction, willDisplayMenuFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
+        guard liftedPreview != nil else { return }
+        hidesContentUnderMenu = true
+        let hide = { [weak self] in
+            guard let self, hidesContentUnderMenu, liftedPreview?.view.window != nil else { return }
+            UIView.animate(withDuration: 0.15) { self.contentView.alpha = 0 }
+        }
+        if let animator { animator.addCompletion(hide) } else { hide() }
+    }
+
+    func contextMenuInteraction(_: UIContextMenuInteraction, willEndFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
+        hidesContentUnderMenu = false
+        guard let animator else {
+            showContentAfterMenu()
+            liftedPreview = nil
+            return
+        }
+        // Fade the row back in as the copy settles onto it rather than popping it in under the copy mid-flight.
+        if contentView.alpha != 1 { animator.addAnimations { [weak self] in self?.contentView.alpha = 1 } }
+        let ending = liftedPreview
+        animator.addCompletion { [weak self] in
+            guard let self else { return }
+            showContentAfterMenu()
+            if liftedPreview === ending { liftedPreview = nil }
+        }
+    }
+
+    /// Snapshots the shape at its real size over a conversation-coloured backing, cut to the top and faded out when it is
+    /// too tall to leave room for the menu.
+    func makeContextMenuPreview() -> UITargetedPreview? {
+        guard let window = contentView.window else { return nil }
+        layoutIfNeeded()
+        let maximumHeight = MessageContextMenuPreview.maximumHeight(forAvailableHeight: window.bounds.inset(by: window.safeAreaInsets).height)
+        let shape = contextMenuPreviewShape(showingAtMost: maximumHeight)
+        let region = shape.rect.insetBy(dx: -shape.padding, dy: -shape.padding)
+        guard region.width >= 1, region.height >= 1 else { return nil }
+        let shown = MessageContextMenuPreview.shownHeight(for: region.height, maximumHeight: maximumHeight)
+        let scrollView = nearestScrollView
+        let visible = scrollView.map { contentView.convert($0.bounds.inset(by: $0.adjustedContentInset), from: $0) }
+            ?? contentView.convert(window.bounds.inset(by: window.safeAreaInsets), from: window)
+        let top = MessageContextMenuPreview.top(ofHeight: shown.height, showing: region.minY ... region.maxY, visibleFrom: visible.minY)
+
+        let captured = CGRect(x: region.minX, y: region.minY, width: region.width, height: shown.height)
+        let format = UIGraphicsImageRendererFormat(for: traitCollection)
+        format.opaque = false
+        // Render from the layer tree so tiled replies (>4096pt) draw even when their top is off screen.
+        let image = UIGraphicsImageRenderer(bounds: captured, format: format).image { contentView.layer.render(in: $0.cgContext) }
+
+        let view = UIView(frame: CGRect(origin: .zero, size: captured.size))
+        view.addSubview(UIView(frame: view.bounds).with {
+            $0.backgroundColor = UIColor.background.resolvedColor(with: traitCollection)
+            $0.layer.cornerRadius = shape.cornerRadius
+            $0.layer.cornerCurve = .continuous
+        })
+        view.addSubview(UIImageView(image: image).with { $0.frame = view.bounds })
+        if shown.fadeHeight > 0 { view.layer.mask = MessageContextMenuPreview.fadeMask(size: captured.size, fadeHeight: shown.fadeHeight) }
+
+        let parameters = UIPreviewParameters()
+        parameters.backgroundColor = .clear
+        parameters.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: shape.cornerRadius)
+        if shown.fadeHeight > 0 {
+            let solid = CGRect(x: 0, y: 0, width: captured.width, height: captured.height - shown.fadeHeight)
+            parameters.shadowPath = UIBezierPath(roundedRect: solid, cornerRadius: shape.cornerRadius)
+        }
+        let target = UIPreviewTarget(container: contentView, center: CGPoint(x: captured.midX, y: top + captured.height / 2))
+        return UITargetedPreview(view: view, parameters: parameters, target: target)
+    }
+
+    private func showContentAfterMenu() {
+        hidesContentUnderMenu = false
+        guard contentView.alpha != 1 || contentView.layer.animation(forKey: "opacity") != nil else { return }
+        contentView.layer.removeAnimation(forKey: "opacity")
+        UIView.performWithoutAnimation { contentView.alpha = 1 }
     }
 }
 

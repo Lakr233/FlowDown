@@ -206,6 +206,11 @@ final class MessageAttachmentsView: UIView {
         filesBar.frame = directionalFrame(CGRect(x: bounds.width - width, y: y, width: width, height: AttachmentsBar.itemHeight))
     }
 
+    /// The images and file chips actually drawn, in this view's coordinates; null when there are none.
+    var contentFrame: CGRect {
+        [grid.frame, filesBar.isHidden ? .null : filesBar.frame].filter { !$0.isEmpty }.reduce(CGRect.null) { $0.union($1) }
+    }
+
     static func height(for items: [Item], width: CGFloat, maximumPreviewHeight: CGFloat, displayScale: CGFloat) -> CGFloat {
         let (images, files) = partition(items)
         var height = MessageImageGrid.size(for: images, width: width, maximumHeight: maximumPreviewHeight, displayScale: displayScale).height
