@@ -55,7 +55,11 @@ extension ConversationSession {
 
     func requestUpdate() async { notifyMessagesDidChange() }
 
-    func doInfere(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], completion: @escaping () -> Void) {
+    /// `resendsLastMessage` says this turn sends the last user message again (Retry); nil takes what Redo (Edit) noted.
+    func doInfere(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resendsLastMessage: Bool? = nil, completion: @escaping () -> Void) {
+        assert(Thread.isMainThread)
+        let resending = resendsLastMessage ?? resendsLastMessageOnNextSend
+        resendsLastMessageOnNextSend = false
         cancelCurrentTask { [self] in
             Logger.app.infoFile("do infere called: \(id) chat=\(ModelManager.shared.modelName(identifier: models.chat)) task=\(ModelManager.shared.modelName(identifier: models.auxiliary))")
             var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -76,7 +80,7 @@ extension ConversationSession {
                 }
                 showActivity()
                 await requestUpdate()
-                await doInfereExecute(modelID: modelID, inputObject: inputObject, carriedPreviousVersions: carriedPreviousVersions)
+                await doInfereExecute(modelID: modelID, inputObject: inputObject, carriedPreviousVersions: carriedPreviousVersions, resending: resending)
                 self.currentTask = nil
                 await MainActor.run {
                     ConversationSessionManager.shared.markSessionCompleted(id)
@@ -87,7 +91,7 @@ extension ConversationSession {
         }
     }
 
-    private nonisolated func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = []) async {
+    private nonisolated func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resending: Bool) async {
         let modelCapabilities = ModelManager.shared.modelCapabilities(identifier: modelID)
         assert(models.chat != nil)
         await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
@@ -99,7 +103,7 @@ extension ConversationSession {
 
         var turnUserMessageID: Message.ID?
         do {
-            try await doInfereExecuteCore(inputObject, modelCapabilities, &requestMessages, modelID, historyCount: historyCount, turnUserMessageID: &turnUserMessageID)
+            try await doInfereExecuteCore(inputObject, modelCapabilities, &requestMessages, modelID, historyCount: historyCount, resending: resending, turnUserMessageID: &turnUserMessageID)
         } catch {
             logger.errorFile("\(error.localizedDescription)")
             finalizeInterruptedReasoning()
@@ -142,7 +146,7 @@ extension ConversationSession {
     private func doInfereExecuteCore(
         _ object: RichEditorView.Object, _ modelCapabilities: Set<ModelCapabilities>,
         _ requestMessages: inout [ChatRequestBody.Message], _ modelID: ModelManager.ModelIdentifier,
-        historyCount: Int, turnUserMessageID: inout Message.ID?,
+        historyCount: Int, resending: Bool, turnUserMessageID: inout Message.ID?,
     ) async throws {
         let modelName = ModelManager.shared.modelName(identifier: modelID)
         let modelWillExecuteTools = if case let .bool(value) = object.options[.tools] { value } else { false }
@@ -190,7 +194,7 @@ extension ConversationSession {
         var shouldContinue = false
         var toolRounds = 0
         repeat {
-            shouldContinue = try await doMainInferenceOnce(modelID, &requestMessages, toolSet, modelWillExecuteTools, shouldContinue, historyCount: historyCount)
+            shouldContinue = try await doMainInferenceOnce(modelID, &requestMessages, toolSet, modelWillExecuteTools, shouldContinue, historyCount: historyCount, resending: resending)
             save()
             if shouldContinue {
                 toolRounds += 1
@@ -233,12 +237,13 @@ extension ConversationSession {
     }
 
     /// `requestMessages` is the whole conversation; what is sent is that list with the conversation's context cut applied.
-    /// `historyCount` is how many of its non-system messages came from earlier turns.
-    func doMainInferenceOnce(_ modelID: ModelManager.ModelIdentifier, _ requestMessages: inout [ChatRequestBody.Message], _ toolSet: ModelToolSet, _ modelWillExecuteTools: Bool, _ isImmediateFollowUpAfterToolCall: Bool, historyCount: Int = 0) async throws -> Bool {
+    /// `historyCount` is how many of its non-system messages came from earlier turns. `resending` marks a turn that sends
+    /// the last user message again; it only matters for the turn's first request.
+    func doMainInferenceOnce(_ modelID: ModelManager.ModelIdentifier, _ requestMessages: inout [ChatRequestBody.Message], _ toolSet: ModelToolSet, _ modelWillExecuteTools: Bool, _ isImmediateFollowUpAfterToolCall: Bool, historyCount: Int = 0, resending: Bool = false) async throws -> Bool {
         await requestUpdate()
         showActivity()
         let tools = toolSet.definitions
-        let sending = try await prepareRequestForSending(requestMessages, modelID: modelID, tools: tools, historyCount: historyCount, startsTurn: !isImmediateFollowUpAfterToolCall)
+        let sending = try await prepareRequestForSending(requestMessages, modelID: modelID, tools: tools, historyCount: historyCount, followsToolCalls: isImmediateFollowUpAfterToolCall, resendingTurn: resending && !isImmediateFollowUpAfterToolCall)
         let message = appendNewMessage(role: .assistant)
         encodeAdditionalInfoAndAttachToMessage(message, dic: ["model_id": modelID])
         let stream = try await ModelManager.shared.streamingInfer(with: modelID, input: sending, tools: tools)
@@ -395,13 +400,15 @@ extension ConversationSession {
     /// What later turns replay for a call that was still running when the app quit.
     static let interruptedToolCallModelText = "Tool call was interrupted."
 
+    /// `message` is what the row shows, and what later turns replay unless `modelText` differs from it: only then is
+    /// `modelText` stored as well, so a successful call keeps its output once.
     private func settleToolRow(_ row: Message, state: Int, message: String, modelText: String) {
         guard row.role == .toolHint else { return assertionFailure("unexpected tool row role \(row.role)") }
         var status = row.toolStatus
         status.state = state
         status.message = message
         row.update(\.toolStatus, to: status)
-        recordModelOutput(modelText, on: row)
+        if modelText != message { recordModelOutput(modelText, on: row) }
     }
 
     private func collectAttachments(of output: ModelToolOutput, from tool: any ModelTool, group: String) async -> (objects: [RichEditorView.Object.Attachment], summary: String) {

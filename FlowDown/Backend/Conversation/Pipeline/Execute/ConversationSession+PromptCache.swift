@@ -101,6 +101,11 @@ extension ChatRequestBody.Message {
         if case .system = self { return true }
         return false
     }
+
+    var isToolResult: Bool {
+        if case .tool = self { return true }
+        return false
+    }
 }
 
 extension ModelManager {
@@ -114,10 +119,11 @@ extension ModelManager {
 }
 
 extension ConversationSession {
-    /// Image attachments are stored as the bytes a request carries: JPEG and PNG as they are, anything else compressed once.
+    /// Image attachments are stored as the bytes a request carries: clean JPEG and PNG as they are, anything else compressed once.
+    /// New pictures are already clean when added; this catches older ones sent again, which can be camera photos or other formats.
     static func withSendableImage(_ attachment: RichEditorView.Object.Attachment) -> RichEditorView.Object.Attachment {
         guard attachment.type == .image, !attachment.imageRepresentation.isEmpty,
-              ImageAttachmentProcessor.sendableMimeType(of: attachment.imageRepresentation) == nil,
+              !ImageAttachmentProcessor.isSendableAsStored(attachment.imageRepresentation),
               let processed = ImageAttachmentProcessor.process(data: attachment.imageRepresentation)
         else { return attachment }
         var converted = attachment
@@ -125,21 +131,31 @@ extension ConversationSession {
         return converted
     }
 
-    /// Retry and edit-and-resend of the last user message send the same history again, so the next turn compares only that history.
+    /// Whether `userMessageID` is the last message the user wrote here, so sending it again repeats the history before it.
+    func isLastUserMessage(_ userMessageID: Message.ID) -> Bool {
+        messages.last { $0.role == .user && !isAttachmentHolder($0) }?.objectId == userMessageID
+    }
+
+    /// Redo (Edit) of the last user message: the edited text comes back through the composer, so the next send here repeats
+    /// the history before it. Main thread only; `doInfere` takes it and passes it down with the turn.
     func noteResending(_ userMessageID: Message.ID) {
-        nextTurnResendsMessage = messages.last { $0.role == .user && !isAttachmentHolder($0) }?.objectId == userMessageID
+        assert(Thread.isMainThread)
+        resendsLastMessageOnNextSend = isLastUserMessage(userMessageID)
     }
 
     /// Applies the conversation's context cut, then compares the result with the last request sent here.
     /// For cloud models a reset adds one hint row before the reply; the hint row itself is never sent.
-    func prepareRequestForSending(_ requestMessages: [ChatRequestBody.Message], modelID: ModelManager.ModelIdentifier, tools: [ChatRequestBody.Tool]?, historyCount: Int, startsTurn: Bool) async throws -> [ChatRequestBody.Message] {
+    /// `historyCount` is how many non-system messages come from earlier turns; only those can be left out.
+    /// `followsToolCalls` marks a request sent after tool calls; `resendingTurn` is set on the first request of a turn that
+    /// sends the last user message again (retry, edit and resend).
+    func prepareRequestForSending(_ requestMessages: [ChatRequestBody.Message], modelID: ModelManager.ModelIdentifier, tools: [ChatRequestBody.Tool]?, historyCount: Int, followsToolCalls: Bool = false, resendingTurn: Bool = false) async throws -> [ChatRequestBody.Message] {
         let manager = ModelManager.shared
         let contextLength = manager.modelContextLength(identifier: modelID)
         let preservesReasoning = manager.modelCapabilities(identifier: modelID).contains(.preservedThinking)
         let modelKey = manager.promptCacheModelKey(for: modelID)
         let previousCut = contextCut
         let (trimmed, snapshot) = try await Task.detached(priority: .userInitiated) {
-            let trimmed = try Self.trimmedRequest(requestMessages, tools: tools, contextLength: contextLength, preservesReasoning: preservesReasoning, reusing: previousCut)
+            let trimmed = try Self.trimmedRequest(requestMessages, historyCount: historyCount, tools: tools, contextLength: contextLength, preservesReasoning: preservesReasoning, reusing: previousCut, followsToolCalls: followsToolCalls)
             let snapshot = PromptCacheSnapshot(
                 model: modelKey.model, options: modelKey.options, tools: tools, messages: trimmed.messages, noteIndex: trimmed.noteIndex, contextCut: trimmed.cut?.id,
                 historyCount: historyCount - trimmed.evictedCount, preservesReasoning: preservesReasoning,
@@ -151,12 +167,10 @@ extension ConversationSession {
             Logger.model.infoFile("context cut for conversation \(id): left out \(cut.evictedCount) messages, note \(cut.note == nil ? "skipped" : "added")")
         }
 
-        let resending = startsTurn && nextTurnResendsMessage
-        if startsTurn { nextTurnResendsMessage = false }
         let previous = lastSentRequest
         lastSentRequest = snapshot
         guard manager.cloudModel(identifier: modelID) != nil, let previous,
-              let reason = snapshot.resetReason(since: previous, resendingTurn: resending)
+              let reason = snapshot.resetReason(since: previous, resendingTurn: resendingTurn)
         else { return trimmed.messages }
         Logger.model.infoFile("prompt cache reset for conversation \(id): \(reason)")
         appendNewMessage(role: .hint) { $0.update(\.document, to: reason.hintText) }
@@ -164,38 +178,50 @@ extension ConversationSession {
         return trimmed.messages
     }
 
-    /// Kept for callers that trim a list once: cuts to about 70% of the context when it does not fit.
+    /// Kept for callers that trim a list once: the last message is the current turn, and the rest is cut to about 70% of the context when it does not fit.
     func removeOutOfContextContents(_ requestMessages: inout [ChatRequestBody.Message], _ tools: [ChatRequestBody.Tool]?, _ modelContextLength: Int, preservesReasoning: Bool) throws -> Bool {
-        let trimmed = try Self.trimmedRequest(requestMessages, tools: tools, contextLength: modelContextLength, preservesReasoning: preservesReasoning, reusing: nil)
+        let historyCount = max(0, requestMessages.filter { !$0.isSystemMessage }.count - 1)
+        let trimmed = try Self.trimmedRequest(requestMessages, historyCount: historyCount, tools: tools, contextLength: modelContextLength, preservesReasoning: preservesReasoning, reusing: nil)
         guard trimmed.cut != nil else { return false }
         requestMessages = trimmed.messages
         return true
     }
 
     /// Reuses `cut` while the request fits with it; otherwise cuts again from the full list, or sends it whole when it fits.
-    static func trimmedRequest(_ messages: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool]?, contextLength: Int, preservesReasoning: Bool, reusing cut: ContextCut?) throws -> TrimmedRequest {
+    /// Only the first `historyCount` non-system messages, the earlier turns, can be left out. When none can and the request
+    /// does not fit, the first request of a turn fails as before; a request after tool calls goes out whole, as it always did.
+    static func trimmedRequest(_ messages: [ChatRequestBody.Message], historyCount: Int, tools: [ChatRequestBody.Tool]?, contextLength: Int, preservesReasoning: Bool, reusing cut: ContextCut?, followsToolCalls: Bool = false) throws -> TrimmedRequest {
         func estimate(_ input: [ChatRequestBody.Message]) -> Int {
             ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: input, tools: tools ?? [], includingReasoning: preservesReasoning)
         }
-        if let cut, let applied = applying(cut, to: messages), estimate(applied.messages) <= contextLength { return applied }
+        if let cut, let applied = applying(cut, to: messages, historyCount: historyCount), estimate(applied.messages) <= contextLength { return applied }
         let estimated = estimate(messages)
         Logger.model.debugFile("estimated token count: \(estimated)")
         guard estimated > contextLength else { return .init(messages: messages) }
-        let fresh = try makeContextCut(messages, tools: tools, contextLength: contextLength, preservesReasoning: preservesReasoning)
-        guard let applied = applying(fresh, to: messages) else {
+        guard let fresh = makeContextCut(messages, historyCount: historyCount, tools: tools, contextLength: contextLength, preservesReasoning: preservesReasoning) else {
+            Logger.model.errorFile("unable to remove any more messages, estimated token count: \(estimated)")
+            if followsToolCalls { return .init(messages: messages) }
+            throw NSError(domain: String(localized: "Inference Service"), code: 1)
+        }
+        guard let applied = applying(fresh, to: messages, historyCount: historyCount) else {
             assertionFailure("a fresh cut must apply to the list it was made from")
             return .init(messages: messages)
         }
         return applied
     }
 
-    static func applying(_ cut: ContextCut, to messages: [ChatRequestBody.Message]) -> TrimmedRequest? {
+    /// Leaves out the first `cut.evictedCount` non-system messages when they are still the ones the cut was made from,
+    /// all from earlier turns, and the first message kept is not a tool result whose call would be left out.
+    static func applying(_ cut: ContextCut, to messages: [ChatRequestBody.Message], historyCount: Int) -> TrimmedRequest? {
+        guard cut.evictedCount <= historyCount else { return nil }
         var kept: [ChatRequestBody.Message] = []
         var evicted: [ChatRequestBody.Message] = []
         for message in messages {
             if evicted.count < cut.evictedCount, !message.isSystemMessage { evicted.append(message) } else { kept.append(message) }
         }
-        guard evicted.count == cut.evictedCount, kept.contains(where: { !$0.isSystemMessage }), evictedDigest(evicted) == cut.evictedDigest else { return nil }
+        guard evicted.count == cut.evictedCount, let firstKept = kept.first(where: { !$0.isSystemMessage }), !firstKept.isToolResult,
+              evictedDigest(evicted) == cut.evictedDigest
+        else { return nil }
         guard let note = cut.note else { return .init(messages: kept, cut: cut) }
         let index = kept.lastIndex(where: \.isSystemMessage).map { $0 + 1 } ?? 0
         kept.insert(note, at: index)
@@ -206,32 +232,25 @@ extension ConversationSession {
         PromptCacheSnapshot.digest(messages, PromptCacheSnapshot.encoder(preservesReasoning: true))
     }
 
-    /// Leaves out the oldest non-system messages until the estimate is about 70% of the context, never the last
-    /// message, and with an assistant's tool calls also their results. The note lists their first lines.
-    static func makeContextCut(_ messages: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool]?, contextLength: Int, preservesReasoning: Bool) throws -> ContextCut {
+    /// Leaves out the oldest messages of earlier turns until the estimate is about 70% of the context, and with an
+    /// assistant's tool calls also their results. The current turn is always sent whole: when it alone is over that,
+    /// every earlier message is left out. The note lists the first lines of what was left out. Nil when there is no earlier turn.
+    static func makeContextCut(_ messages: [ChatRequestBody.Message], historyCount: Int, tools: [ChatRequestBody.Tool]?, contextLength: Int, preservesReasoning: Bool) -> ContextCut? {
         func estimate(_ input: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool] = []) -> Int {
             ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: input, tools: tools, includingReasoning: preservesReasoning)
         }
         let target = Int(Double(contextLength) * ContextCut.targetRatio)
         let costs = messages.map { estimate([$0]) }
         var total = estimate([], tools: tools ?? []) + costs.reduce(0, +)
-        let evictionUpperBound = max(0, messages.count - 1)
-        var evictedIndices: [Int] = []
-        for index in 0 ..< evictionUpperBound where total > target && !messages[index].isSystemMessage {
-            evictedIndices.append(index)
-            total -= costs[index]
+        let history = Array(messages.indices.filter { !messages[$0].isSystemMessage }.prefix(max(0, historyCount)))
+        var evictedCount = 0
+        while evictedCount < history.count, total > target || messages[history[evictedCount]].isToolResult {
+            total -= costs[history[evictedCount]]
+            evictedCount += 1
         }
-        if var next = evictedIndices.last.map({ $0 + 1 }) {
-            while next < evictionUpperBound, case .tool = messages[next] {
-                evictedIndices.append(next)
-                total -= costs[next]
-                next += 1
-            }
-        }
-        guard !evictedIndices.isEmpty else {
-            Logger.model.errorFile("unable to remove any more messages, estimated token count: \(total)")
-            throw NSError(domain: String(localized: "Inference Service"), code: 1)
-        }
+        guard evictedCount > 0 else { return nil }
+        if total > contextLength { Logger.model.infoFile("the current turn alone is over the context length (\(total) > \(contextLength)), sending it whole") }
+        let evictedIndices = Array(history.prefix(evictedCount))
         Logger.model.debugFile("evicting \(evictedIndices.count) messages at indices: \(evictedIndices)")
         let evicted = evictedIndices.map { messages[$0] }
 

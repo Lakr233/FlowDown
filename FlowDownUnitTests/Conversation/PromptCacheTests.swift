@@ -18,57 +18,13 @@ struct PromptCacheTests {
     @Test @MainActor
     func `ten turns with images, tools, a denial, a failure, an unknown tool, reasoning and a language switch keep every request a byte prefix of the next and add no hint`() async throws {
         try await Harness.run(tools: PromptCacheTools.all, requiresConfirmation: true) { h in
-            var turns: [[Harness.Request]] = []
-            turns.append(try await h.send("What is in this picture?", attachments: [ConvTest.imageAttachment()], replies: [
-                [.reasoning("A small colored square."), .text("A colored square.")],
-            ]))
-            turns.append(try await h.send("Look up the weather in Kyoto.", replies: [
-                [.tool(ToolRequest(id: "call_kyoto", name: "lookup", args: #"{"query":"Kyoto","reason":"Check the weather"}"#, extraFields: Self.signature))],
-                [.text("Sunny in Kyoto.")],
-            ]))
-            turns.append(try await h.send("Take a snapshot.", replies: [
-                [.tool(ToolRequest(id: "call_snapshot", name: "snapshot", args: "{}"))],
-                [.text("Here is the snapshot.")],
-            ]))
-            turns.append(try await h.send("Compare Kyoto and Osaka, then ping.", replies: [
-                [
-                    .reasoning("Two lookups and a ping."), .text("Checking both."),
-                    .tool(ToolRequest(id: "call_a", name: "lookup", args: #"{"query":"Kyoto"}"#)),
-                    .tool(ToolRequest(id: "call_b", name: "lookup", args: #"{ "query" : "Osaka" }"#)),
-                    .tool(ToolRequest(id: "call_c", name: "ping", args: "{}")),
-                ],
-                [.text("Both are sunny.")],
-            ]))
-            turns.append(try await h.send("Read my private notes.", replies: [
-                [.tool(ToolRequest(id: "call_private", name: "private_notes", args: "{}"))],
-                [.text("Understood, I will leave them alone.")],
-            ]))
-
-            // Changing the app language relaunches the app: the session starts over from storage, with nothing in memory.
-            AppLanguage.use("zh-Hans")
             defer { AppLanguage.use(nil) }
-            #expect(String(localized: "Tool executed successfully with no output") == "工具执行成功但没有输出任何结果", "the language switch did not take effect: \(AppLanguage.diagnostics)")
-            h.relaunch()
-
-            turns.append(try await h.send("Run the broken tool.", replies: [
-                [.tool(ToolRequest(id: "call_broken", name: "broken", args: "{}"))],
-                [.text("The tool failed.")],
-            ]))
-            turns.append(try await h.send("Call a tool that does not exist.", replies: [
-                [.tool(ToolRequest(id: "call_missing", name: "missing_tool", args: "{}"))],
-                [.text("That tool is not available.")],
-            ]))
-            turns.append(try await h.send("Think it over.", replies: [
-                [.reasoning("Weighing the options."), .text("Kyoto first.")],
-            ]))
-            turns.append(try await h.send("Take another snapshot and look up Nara.", replies: [
-                [
-                    .tool(ToolRequest(id: "call_snapshot_2", name: "snapshot", args: "{}")),
-                    .tool(ToolRequest(id: "call_nara", name: "lookup", args: #"{"query":"Nara"}"#)),
-                ],
-                [.text("Here are both.")],
-            ]))
-            turns.append(try await h.send("Thanks.", replies: [[.text("You are welcome.")]]))
+            let turns = try await Self.tenTurns(h) {
+                // Changing the app language relaunches the app: the session starts over from storage, with nothing in memory.
+                AppLanguage.use("zh-Hans")
+                #expect(String(localized: "Tool executed successfully with no output") == "工具执行成功但没有输出任何结果", "the language switch did not take effect: \(AppLanguage.diagnostics)")
+                h.relaunch()
+            }
 
             #expect(h.hints.isEmpty)
             let requests = turns.flatMap { $0 }
@@ -90,6 +46,7 @@ struct PromptCacheTests {
                     #expect(try WireJSON.continues(earlier, into: later), "request \(index - 1) is not a byte prefix of request \(index)")
                 }
             }
+            Self.expectModelOutputStoredOnlyWhereItDiffers(h.session)
 
             let expectedTexts: [PromptCacheResetReason: String] = [
                 .modelChanged: "推理缓存已失效：换了模型。",
@@ -101,6 +58,90 @@ struct PromptCacheTests {
             ]
             for (reason, text) in expectedTexts { #expect(reason.hintText == text) }
         }
+    }
+
+    @Test @MainActor
+    func `ten turns with Dynamic System Info on keep every request a byte prefix of the next, across a relaunch, and add no hint`() async throws {
+        try await Harness.run(tools: PromptCacheTools.all, dynamicInfo: true, requiresConfirmation: true) { h in
+            let turns = try await Self.tenTurns(h) { h.relaunch() }
+            #expect(h.hints.isEmpty)
+            let requests = turns.flatMap { $0 }
+            #expect(turns.count == 10 && requests.count == 17)
+            let first = String(decoding: requests[0].wire, as: UTF8.self)
+            #expect(first.contains("Current context:") && first.contains("Current Time: "), "Dynamic System Info is not in the request")
+            for index in requests.indices.dropFirst() {
+                #expect(try WireJSON.continues(requests[index - 1].wire, into: requests[index].wire), "request \(index - 1) is not a byte prefix of request \(index)")
+            }
+            Self.expectModelOutputStoredOnlyWhereItDiffers(h.session)
+        }
+    }
+
+    /// Ten turns covering a user image, a tool image, parallel calls with an empty output, a denial, a failure, an unknown
+    /// tool and reasoning. `midway` runs after the fifth turn.
+    @MainActor
+    private static func tenTurns(_ h: Harness, midway: () -> Void) async throws -> [[Harness.Request]] {
+        var turns: [[Harness.Request]] = []
+        turns.append(try await h.send("What is in this picture?", attachments: [ConvTest.imageAttachment()], replies: [
+            [.reasoning("A small colored square."), .text("A colored square.")],
+        ]))
+        turns.append(try await h.send("Look up the weather in Kyoto.", replies: [
+            [.tool(ToolRequest(id: "call_kyoto", name: "lookup", args: #"{"query":"Kyoto","reason":"Check the weather"}"#, extraFields: Self.signature))],
+            [.text("Sunny in Kyoto.")],
+        ]))
+        turns.append(try await h.send("Take a snapshot.", replies: [
+            [.tool(ToolRequest(id: "call_snapshot", name: "snapshot", args: "{}"))],
+            [.text("Here is the snapshot.")],
+        ]))
+        turns.append(try await h.send("Compare Kyoto and Osaka, then ping.", replies: [
+            [
+                .reasoning("Two lookups and a ping."), .text("Checking both."),
+                .tool(ToolRequest(id: "call_a", name: "lookup", args: #"{"query":"Kyoto"}"#)),
+                .tool(ToolRequest(id: "call_b", name: "lookup", args: #"{ "query" : "Osaka" }"#)),
+                .tool(ToolRequest(id: "call_c", name: "ping", args: "{}")),
+            ],
+            [.text("Both are sunny.")],
+        ]))
+        turns.append(try await h.send("Read my private notes.", replies: [
+            [.tool(ToolRequest(id: "call_private", name: "private_notes", args: "{}"))],
+            [.text("Understood, I will leave them alone.")],
+        ]))
+        midway()
+        turns.append(try await h.send("Run the broken tool.", replies: [
+            [.tool(ToolRequest(id: "call_broken", name: "broken", args: "{}"))],
+            [.text("The tool failed.")],
+        ]))
+        turns.append(try await h.send("Call a tool that does not exist.", replies: [
+            [.tool(ToolRequest(id: "call_missing", name: "missing_tool", args: "{}"))],
+            [.text("That tool is not available.")],
+        ]))
+        turns.append(try await h.send("Think it over.", replies: [
+            [.reasoning("Weighing the options."), .text("Kyoto first.")],
+        ]))
+        turns.append(try await h.send("Take another snapshot and look up Nara.", replies: [
+            [
+                .tool(ToolRequest(id: "call_snapshot_2", name: "snapshot", args: "{}")),
+                .tool(ToolRequest(id: "call_nara", name: "lookup", args: #"{"query":"Nara"}"#)),
+            ],
+            [.text("Here are both.")],
+        ]))
+        turns.append(try await h.send("Thanks.", replies: [[.text("You are welcome.")]]))
+        return turns
+    }
+
+    /// A call that succeeded with output replays its displayed text, so only the others store what the model received.
+    @MainActor
+    private static func expectModelOutputStoredOnlyWhereItDiffers(_ session: ConversationSession) {
+        var stored: [String: Bool] = [:]
+        for row in session.messages where row.role == .toolHint {
+            guard let call = session.decodeToolRequestFromToolMessage(row) else { continue }
+            let metadata = row.metadata.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            stored[call.id] = metadata["model_output"] != nil
+        }
+        let withOutput = ["call_c", "call_private", "call_broken", "call_missing"]
+        let withoutOutput = ["call_kyoto", "call_snapshot", "call_a", "call_b", "call_snapshot_2", "call_nara"]
+        #expect(stored.count == withOutput.count + withoutOutput.count)
+        for id in withOutput { #expect(stored[id] == true, "\(id) should store model_output") }
+        for id in withoutOutput { #expect(stored[id] == false, "\(id) should not store model_output") }
     }
 
     // MARK: 2. One hint per reason
@@ -159,6 +200,31 @@ struct PromptCacheTests {
     }
 
     @Test @MainActor
+    func `switching the app language with Dynamic System Info on adds one hint, as the system prompt and the earlier time labels change together`() async throws {
+        try await Harness.run(dynamicInfo: true) { h in
+            defer { AppLanguage.use(nil) }
+            let before = try #require(try await h.send("Hello.").first)
+            AppLanguage.use("zh-Hans")
+            #expect(ConversationSystemPromptBuilder.messageTimestampContext("now") == "当前时间：now", "the language switch did not take effect: \(AppLanguage.diagnostics)")
+            let zhHint = PromptCacheResetReason.systemPromptChanged.hintText
+            #expect(zhHint == "推理缓存已失效：系统提示有变化。")
+
+            // Without a relaunch in between (the app relaunches on a language switch, and the first request after a launch
+            // is never compared), the switch is one reset: the system prompt changed, and with it the localized
+            // "Current Time:" label of every earlier user message. That label is a known limitation and stays as is.
+            let after = try #require(try await h.send("你好。").first)
+            h.expectHints([zhHint], lastAfter: "你好。")
+            let beforeMessages = try WireJSON.elements("messages", in: before.wire).map { String(decoding: $0, as: UTF8.self) }
+            let afterMessages = try WireJSON.elements("messages", in: after.wire).map { String(decoding: $0, as: UTF8.self) }
+            #expect(beforeMessages.contains { $0.contains("Current Time: ") && $0.contains("Hello.") })
+            #expect(afterMessages.contains { $0.contains("当前时间：") && $0.contains("Hello.") })
+
+            try await h.send("再见。")
+            #expect(h.hints == [zhHint])
+        }
+    }
+
+    @Test @MainActor
     func `changing request settings adds one general hint and none on the next turn`() async throws {
         try await Harness.run { h in
             try await h.send("Hello.")
@@ -199,7 +265,7 @@ struct PromptCacheTests {
 
             let lastUser = try #require(h.session.messages.last { $0.role == .user })
             try await h.editAndResend(lastUser, as: "Check the weather in Osaka first.", replies: [[.text("Cloudy in Osaka.")]])
-            #expect(h.hints.isEmpty)
+            #expect(h.hints.isEmpty && !h.session.resendsLastMessageOnNextSend)
             try await h.send("Thanks.")
             #expect(h.hints.isEmpty)
 
@@ -265,19 +331,113 @@ struct PromptCacheTests {
         }
     }
 
+    @Test @MainActor
+    func `trimming during a tool round leaves out only earlier turns and never a call whose result is sent`() async throws {
+        try await Harness.run(context: .short_4k, capabilities: [], tools: [PromptCacheTools.report]) { h in
+            let target = Int(Double(ModelContextLength.short_4k.rawValue) * ContextCut.targetRatio)
+            try await h.send(Self.long("Topic A"), replies: [[.text(Self.long("Answer A"))]])
+            let round = try await h.send("Look up the full report.", replies: [
+                [.tool(ToolRequest(id: "call_report", name: "report", args: "{}"))],
+                [.text("Done.")],
+            ])
+            try #require(round.count == 2)
+            #expect(Self.note(in: round[0].body) == nil)
+            let followUp = round[1]
+            #expect(h.hints == [Self.contextTrimmed])
+            // The current turn alone is over 70% of the context, so all of the earlier turn is left out and nothing more.
+            #expect(try await Self.estimate(withoutNote: followUp.body) > target)
+            let sent = String(decoding: followUp.wire, as: UTF8.self)
+            #expect(!sent.contains("Topic A\\nword") && !sent.contains("Answer A\\nword"))
+            #expect(sent.contains("Look up the full report.") && sent.contains("Full report."))
+            #expect(followUp.body.messages.contains { if case let .assistant(_, calls, _) = $0 { calls?.contains { $0.id == "call_report" } == true } else { false } })
+
+            let next = try #require(try await h.send("Thanks.", replies: [[.text("You are welcome.")]]).first)
+            #expect(h.hints == [Self.contextTrimmed])
+            #expect(try WireJSON.continues(followUp.wire, into: next.wire))
+            for request in h.requests { #expect(Self.orphanToolResults(in: request.body).isEmpty) }
+        }
+    }
+
+    @Test @MainActor
+    func `a tool result over the context in the first turn is sent whole, since there is nothing earlier to leave out`() async throws {
+        try await Harness.run(context: .short_4k, capabilities: [], tools: [PromptCacheTools.hugeReport]) { h in
+            let round = try await h.send("Look up the full report.", replies: [
+                [.tool(ToolRequest(id: "call_huge", name: "huge_report", args: "{}"))],
+                [.text("Done.")],
+            ])
+            try #require(round.count == 2)
+            #expect(try await Self.estimate(withoutNote: round[1].body) > ModelContextLength.short_4k.rawValue)
+            #expect(Self.note(in: round[1].body) == nil && h.hints.isEmpty)
+            #expect(h.session.messages.last { $0.role == .assistant }?.document == "Done.")
+        }
+    }
+
+    @Test @MainActor
+    func `a large attachment in the current turn is kept and earlier turns are left out instead`() async throws {
+        try await Harness.run(context: .short_4k, capabilities: []) { h in
+            let target = Int(Double(ModelContextLength.short_4k.rawValue) * ContextCut.targetRatio)
+            try await h.send(Self.long("Topic A"), tools: false, replies: [[.text(Self.long("Answer A"))]])
+            let file = RichEditorView.Object.Attachment(
+                type: .text, name: "report.txt", previewImage: .init(), imageRepresentation: .init(),
+                textRepresentation: "Quarterly report.\n" + String(repeating: "word ", count: 3000), storageSuffix: UUID().uuidString,
+            )
+            let request = try #require(try await h.send("Summarize the attached file.", attachments: [file], tools: false, replies: [[.text("A summary.")]]).first)
+            h.expectHints([Self.contextTrimmed], lastAfter: "Summarize the attached file.")
+            #expect(try await Self.estimate(withoutNote: request.body) > target)
+            let sent = String(decoding: request.wire, as: UTF8.self)
+            #expect(sent.contains("[report.txt]") && sent.contains("Quarterly report.") && sent.contains("Summarize the attached file."))
+            #expect(!sent.contains("Topic A\\nword") && !sent.contains("Answer A\\nword"))
+        }
+    }
+
+    @Test @MainActor
+    func `a left-out message that is edited or deleted makes a new cut instead of reusing the old one`() async throws {
+        try await Harness.run(context: .short_4k, capabilities: []) { h in
+            try await h.send(Self.long("Topic A"), tools: false, replies: [[.text(Self.long("Answer A"))]])
+            try await h.send(Self.long("Topic B"), tools: false, replies: [[.text(Self.long("Answer B"))]])
+            let firstCut = try #require(try await h.send(Self.long("Topic C"), tools: false, replies: [[.text("Short answer C.")]]).first)
+            #expect(h.hints == [Self.contextTrimmed])
+            #expect(try #require(Self.note(in: firstCut.body)).contains("user: Topic B"))
+
+            let topicA = try #require(h.session.messages.first { $0.role == .user && $0.document.hasPrefix("Topic A") })
+            h.session.update(messageIdentifier: topicA.objectId, content: Self.long("Topic A, edited"))
+            try await ConvTest.waitUntil { topicA.document.hasPrefix("Topic A, edited") }
+            let afterEdit = try #require(try await h.send("Short question D.", tools: false, replies: [[.text("Short answer D.")]]).first)
+            h.expectHints([Self.contextTrimmed, Self.contextTrimmed], lastAfter: "Short question D.")
+            #expect(try #require(Self.note(in: afterEdit.body)).contains("user: Topic A, edited"))
+            let afterEditNext = try #require(try await h.send("Short question E.", tools: false, replies: [[.text("Short answer E.")]]).first)
+            #expect(h.hints.count == 2)
+            #expect(try WireJSON.continues(afterEdit.wire, into: afterEditNext.wire))
+
+            let topicB = try #require(h.session.messages.first { $0.role == .user && $0.document.hasPrefix("Topic B") })
+            h.session.delete(messageIdentifier: topicB.objectId)
+            try await ConvTest.waitUntil { !h.session.messages.contains { $0.document.hasPrefix("Topic B") } }
+            let afterDelete = try #require(try await h.send("Short question F.", tools: false, replies: [[.text("Short answer F.")]]).first)
+            #expect(h.hints.count == 3)
+            #expect(!String(decoding: afterDelete.wire, as: UTF8.self).contains("Topic B"))
+            let afterDeleteNext = try #require(try await h.send("Short question G.", tools: false, replies: [[.text("Short answer G.")]]).first)
+            #expect(h.hints.count == 3)
+            #expect(try WireJSON.continues(afterDelete.wire, into: afterDeleteNext.wire))
+            for request in h.requests { #expect(Self.orphanToolResults(in: request.body).isEmpty) }
+        }
+    }
+
     // MARK: 6. Images go out as stored
 
     @Test @MainActor
     func `images are sent as the stored bytes with their real type, live and on replay`() async throws {
         try await Harness.run(tools: [PromptCacheTools.snapshot]) { h in
-            let png = ConvTest.imageAttachment()
+            // What the composer stores for a picture with transparency, a TIFF, and a UIKit PNG that never went through the composer.
+            let png = try #require(Self.composerPNGAttachment())
             let tiff = Self.tiffAttachment()
-            let first = try await h.send("What are these?", attachments: [png, tiff], replies: [[.text("Two squares.")]])
+            let unprocessed = ConvTest.imageAttachment()
+            let first = try await h.send("What are these?", attachments: [png, tiff, unprocessed], replies: [[.text("Three pictures.")]])
             let userRow = try #require(h.session.messages.first { $0.role == .user })
             let stored = h.session.attachments(for: userRow.objectId).map(\.imageRepresentation)
-            try #require(stored.count == 2)
-            #expect(stored[0] == png.imageRepresentation)
+            try #require(stored.count == 3)
+            #expect(stored[0] == png.imageRepresentation && ImageAttachmentProcessor.sendableMimeType(of: stored[0]) == "image/png")
             #expect(ImageAttachmentProcessor.sendableMimeType(of: stored[1]) != nil && stored[1] != tiff.imageRepresentation)
+            #expect(stored.allSatisfy(ImageAttachmentProcessor.isSendableAsStored))
             let userURLs = stored.map(Self.dataURL)
             #expect(try WireJSON.imageURLs(in: #require(first.first).wire) == userURLs)
 
@@ -293,6 +453,44 @@ struct PromptCacheTests {
 
             let replay = try await h.send("Thanks.", replies: [[.text("You are welcome.")]])
             #expect(try WireJSON.imageURLs(in: #require(replay.first).wire) == userURLs + [Self.dataURL(toolImage)])
+            #expect(ImageAttachmentProcessor.isSendableAsStored(toolImage))
+        }
+    }
+
+    @Test @MainActor
+    func `a camera photo with location and camera metadata is never sent as stored, and goes out as the same clean bytes every turn`() async throws {
+        try await Harness.run { h in
+            let photo = try #require(Self.cameraPhoto())
+            #expect(Self.imageProperties(photo)?[kCGImagePropertyGPSDictionary] != nil)
+            #expect(!ImageAttachmentProcessor.isSendableAsStored(photo))
+
+            // A row from before pictures were cleaned when added still holds the photo as it was taken.
+            let old = ConvTest.append(h.session, .user, "An old photo.")
+            h.session.addAttachments([.init(type: .image, name: "IMG_0001.JPG", previewImage: photo, imageRepresentation: photo, textRepresentation: "", storageSuffix: UUID().uuidString)], to: old)
+            ConvTest.append(h.session, .assistant, "A nice photo.")
+            h.session.save()
+
+            let first = try #require(try await h.send("Where was it taken?").first)
+            let second = try #require(try await h.send("And when?").first)
+            let firstURLs = try WireJSON.imageURLs(in: first.wire)
+            try #require(firstURLs.count == 1)
+            #expect(try WireJSON.imageURLs(in: second.wire) == firstURLs)
+            #expect(try WireJSON.continues(first.wire, into: second.wire) && h.hints.isEmpty)
+            #expect(firstURLs[0].hasPrefix("data:image/png;base64,"))
+            let sentBytes = try #require(Data(base64Encoded: String(firstURLs[0].dropFirst("data:image/png;base64,".count))))
+            #expect(sentBytes != photo)
+            let sentProperties = try #require(Self.imageProperties(sentBytes))
+            #expect(sentProperties[kCGImagePropertyGPSDictionary] == nil && sentProperties[kCGImagePropertyTIFFDictionary] == nil)
+            #expect((sentProperties[kCGImagePropertyExifDictionary] as? [CFString: Any])?[kCGImagePropertyExifDateTimeOriginal] == nil)
+            #expect(ImageAttachmentProcessor.sendablePayload(for: photo)?.data == sentBytes)
+
+            // Sent now, the same photo is cleaned once when stored, and the request carries the stored bytes.
+            let fresh = RichEditorView.Object.Attachment(type: .image, name: "IMG_0002.JPG", previewImage: photo, imageRepresentation: photo, textRepresentation: "", storageSuffix: UUID().uuidString)
+            let live = try #require(try await h.send("And this one?", attachments: [fresh]).first)
+            let row = try #require(h.session.messages.last { $0.role == .user && $0.document == "And this one?" })
+            let stored = try #require(h.session.attachments(for: row.objectId).first?.imageRepresentation)
+            #expect(stored != photo && ImageAttachmentProcessor.isSendableAsStored(stored))
+            #expect(try WireJSON.imageURLs(in: live.wire) == firstURLs + [Self.dataURL(stored)])
         }
     }
 
@@ -307,6 +505,46 @@ struct PromptCacheTests {
     private static let signature: [String: AnyCodingValue] = ["extra_content": ["google": ["thought_signature": "c2lnbmF0dXJlLzE="]]]
 
     private static func long(_ firstLine: String) -> String { firstLine + "\n" + String(repeating: "word ", count: 1100) }
+
+    /// Tool results whose call is not in an earlier assistant message of the same request.
+    private static func orphanToolResults(in body: ChatRequestBody) -> [String] {
+        var calls: Set<String> = []
+        var orphans: [String] = []
+        for message in body.messages {
+            switch message {
+            case let .assistant(_, toolCalls, _): toolCalls?.forEach { calls.insert($0.id) }
+            case let .tool(_, toolCallID): if !calls.contains(toolCallID) { orphans.append(toolCallID) }
+            default: break
+            }
+        }
+        return orphans
+    }
+
+    private static func imageProperties(_ data: Data) -> [CFString: Any]? {
+        CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
+    }
+
+    /// A JPEG the way a camera writes it: location, camera make and model, and the time it was taken.
+    private static func cameraPhoto() -> Data? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 48), format: format).image { context in
+            UIColor.systemOrange.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 8, y: 8, width: 24, height: 16))
+        }
+        let output = NSMutableData()
+        guard let cgImage = image.cgImage, let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        let properties: [CFString: Any] = [
+            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 35.01, kCGImagePropertyGPSLatitudeRef: "N", kCGImagePropertyGPSLongitude: 135.77, kCGImagePropertyGPSLongitudeRef: "E"],
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Apple", kCGImagePropertyTIFFModel: "iPhone"],
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:12:01 10:00:00"],
+        ]
+        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? output as Data : nil
+    }
 
     private static func dataURL(_ data: Data) -> String { "data:\(ImageAttachmentProcessor.sendableMimeType(of: data) ?? "?");base64,\(data.base64EncodedString())" }
 
@@ -324,6 +562,19 @@ struct PromptCacheTests {
         }
         let tools = body.tools ?? []
         return try await ConvTest.runOffMain { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: messages, tools: tools, includingReasoning: false) }
+    }
+
+    /// A picture with a transparent corner as the composer stores it: through `ImageAttachmentProcessor`, which keeps it a PNG.
+    private static func composerPNGAttachment() -> RichEditorView.Object.Attachment? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 30), format: format).image { context in
+            UIColor.systemPink.setFill()
+            context.fill(CGRect(x: 10, y: 0, width: 30, height: 30))
+        }
+        guard let raw = image.pngData(), let processed = ImageAttachmentProcessor.process(data: raw), processed.fileExtension == "png" else { return nil }
+        return .init(type: .image, name: "cutout.png", previewImage: processed.data, imageRepresentation: processed.data, textRepresentation: "", storageSuffix: UUID().uuidString)
     }
 
     private static func tiffAttachment() -> RichEditorView.Object.Attachment {
@@ -566,6 +817,8 @@ enum PromptCacheTools {
     static let ping = StubTool("ping") { _ in .init(text: "") }
     static let snapshot = StubTool("snapshot") { _ in .init(text: "", images: [.init(name: "snapshot.png", data: wideImage, mimeType: "image/png")]) }
     static let privateNotes = StubTool("private_notes", access: .privateData) { _ in .init(text: "Secret notes.") }
+    static let report = StubTool("report") { _ in .init(text: "Full report.\n" + String(repeating: "word ", count: 3000)) }
+    static let hugeReport = StubTool("huge_report") { _ in .init(text: "Full report.\n" + String(repeating: "word ", count: 5000)) }
     static let broken = StubTool("broken") { _ in throw NSError(domain: "UnitTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Disk is full."]) }
     static var all: [any ModelTool] { [lookup, ping, snapshot, privateNotes, broken] }
 }

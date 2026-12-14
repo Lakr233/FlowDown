@@ -56,9 +56,17 @@ enum ImageAttachmentProcessor {
         return nil
     }
 
-    /// Bytes a request can carry as they are: JPEG and PNG pass through untouched; other formats become a full-size PNG.
+    /// Whether stored bytes can go into a request as they are: an upright JPEG or PNG without camera or location metadata,
+    /// which is what `process(data:)` produces. Pictures stored before it existed can still be camera photos.
+    static func isSendableAsStored(_ data: Data) -> Bool {
+        guard sendableMimeType(of: data) != nil, let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else { return false }
+        return metadataIsClean(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    }
+
+    /// The bytes a request carries for a stored image. Clean JPEG and PNG go as they are. Anything else, including a photo
+    /// with location or camera metadata, becomes a full-size upright PNG without metadata, the same bytes every time.
     static func sendablePayload(for data: Data) -> (data: Data, mimeType: String)? {
-        if let mimeType = sendableMimeType(of: data) { return (data, mimeType) }
+        if isSendableAsStored(data), let mimeType = sendableMimeType(of: data) { return (data, mimeType) }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,

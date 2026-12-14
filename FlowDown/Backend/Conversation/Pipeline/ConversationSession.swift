@@ -138,8 +138,8 @@ final class ConversationSession: Identifiable {
     var contextCut: ContextCut?
     /// Memory only: the last request sent in this conversation, compared with the next one to spot a prompt cache reset.
     var lastSentRequest: PromptCacheSnapshot?
-    /// Set when the next turn sends the last user message again (retry, or edit and resend), so only the history before it is compared.
-    var nextTurnResendsMessage = false
+    /// Main thread only: Redo (Edit) of the last user message sets it, and the next `doInfere` takes it for that turn.
+    var resendsLastMessageOnNextSend = false
 
     private(set) var messages: [Message] = []
     private(set) var attachments: [Message.ID: [Attachment]] = [:]
@@ -368,9 +368,9 @@ final class ConversationSession: Identifiable {
         editorObject.text = nearest.document
         editorObject.attachments = attachments(for: nearest.objectId).compactMap(\.editorAttachment)
         let carriedVersions = capturedPreviousVersionsForRetry(triggeredBy: messageIdentifier, nearestUserMessage: nearest)
-        noteResending(nearest.objectId)
+        let resendsLastMessage = isLastUserMessage(nearest.objectId)
         deleteCurrentAndAfter(messageIdentifier: nearest.objectId) {
-            self.doInfere(modelID: modelID, inputObject: editorObject, carriedPreviousVersions: carriedVersions) {}
+            self.doInfere(modelID: modelID, inputObject: editorObject, carriedPreviousVersions: carriedVersions, resendsLastMessage: resendsLastMessage) {}
         }
     }
 }
