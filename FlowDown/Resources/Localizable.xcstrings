@@ -4241,52 +4241,6 @@
         }
       }
     },
-    "Audio attachment \"%@\" was skipped because the active model does not support audio input." : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audioanhang „%@“ wurde übersprungen, da das aktive Modell Audioeingaben nicht unterstützt."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio attachment \"%@\" was skipped because the active model does not support audio input."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "El adjunto de audio \"%@\" se omitió porque el modelo activo no admite entrada de audio."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La pièce jointe audio \"%@\" a été ignorée car le modèle actif ne prend pas en charge l’entrée audio."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "現在のモデルが音声入力をサポートしないため、音声添付「%@」はスキップされました。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "활성 모델이 오디오 입력을 지원하지 않아 오디오 첨부 \"%@\"(이)가 건너뛰어졌습니다."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "由于当前模型不支持音频输入，音频附件“%@”已被跳过。"
-          }
-        }
-      }
-    },
     "Audio Clip" : {
       "localizations" : {
         "de" : {
@@ -22455,6 +22409,282 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "推理"
+          }
+        }
+      }
+    },
+    "Inference cache reset: earlier messages changed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inferenz-Cache zurückgesetzt: Frühere Nachrichten wurden geändert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inference cache reset: earlier messages changed."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caché de inferencia restablecida: cambiaron mensajes anteriores."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache d’inférence réinitialisé : des messages précédents ont changé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推論キャッシュがリセットされました：以前のメッセージが変更されました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추론 캐시가 초기화되었습니다: 이전 메시지가 변경되었습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推理缓存已失效：前面的消息有改动。"
+          }
+        }
+      }
+    },
+    "Inference cache reset: earlier messages were left out to fit the context length." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inferenz-Cache zurückgesetzt: Ältere Nachrichten wurden weggelassen, damit die Unterhaltung in die Kontextlänge passt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inference cache reset: earlier messages were left out to fit the context length."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caché de inferencia restablecida: se omitieron mensajes anteriores para ajustarse a la longitud del contexto."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache d’inférence réinitialisé : des messages plus anciens ont été omis pour respecter la longueur du contexte."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推論キャッシュがリセットされました：コンテキスト長に収めるため、以前のメッセージを送信しませんでした。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추론 캐시가 초기화되었습니다: 컨텍스트 길이에 맞추기 위해 이전 메시지를 보내지 않았습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推理缓存已失效：对话太长，较早的内容没有发送。"
+          }
+        }
+      }
+    },
+    "Inference cache reset: the available tools changed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inferenz-Cache zurückgesetzt: Die verfügbaren Tools haben sich geändert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inference cache reset: the available tools changed."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caché de inferencia restablecida: cambiaron las herramientas disponibles."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache d’inférence réinitialisé : les outils disponibles ont changé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推論キャッシュがリセットされました：使えるツールが変わりました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추론 캐시가 초기화되었습니다: 사용할 수 있는 도구가 바뀌었습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推理缓存已失效：可用的工具有变化。"
+          }
+        }
+      }
+    },
+    "Inference cache reset: the model changed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inferenz-Cache zurückgesetzt: Das Modell wurde gewechselt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inference cache reset: the model changed."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caché de inferencia restablecida: cambió el modelo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache d’inférence réinitialisé : le modèle a changé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推論キャッシュがリセットされました：モデルが変わりました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추론 캐시가 초기화되었습니다: 모델이 바뀌었습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推理缓存已失效：换了模型。"
+          }
+        }
+      }
+    },
+    "Inference cache reset: the system prompt changed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inferenz-Cache zurückgesetzt: Der System-Prompt hat sich geändert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inference cache reset: the system prompt changed."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caché de inferencia restablecida: cambió el prompt del sistema."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache d’inférence réinitialisé : l’instruction système a changé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推論キャッシュがリセットされました：システムプロンプトが変わりました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추론 캐시가 초기화되었습니다: 시스템 프롬프트가 바뀌었습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推理缓存已失效：系统提示有变化。"
+          }
+        }
+      }
+    },
+    "Inference cache reset." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inferenz-Cache zurückgesetzt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inference cache reset."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caché de inferencia restablecida."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cache d’inférence réinitialisé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推論キャッシュがリセットされました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "추론 캐시가 초기화되었습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推理缓存已失效。"
           }
         }
       }
@@ -45494,52 +45724,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "工具定义"
-          }
-        }
-      }
-    },
-    "Tool executed successfully with no output" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tool erfolgreich ausgeführt, keine Ausgabe"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tool executed successfully with no output"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Herramienta ejecutada correctamente sin salida"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Outil exécuté avec succès sans sortie"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ツールは正常終了しました（出力なし）"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "도구가 성공했지만 출력이 없습니다"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "工具执行成功但没有输出任何结果"
           }
         }
       }

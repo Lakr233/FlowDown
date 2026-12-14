@@ -134,6 +134,13 @@ final class ConversationSession: Identifiable {
     var mcpAuthorizationHintsShown: Set<String> = []
     var currentTask: Task<Void, Never>?
     var linkedContents: [Int: URL] = [:]
+    /// Memory only: where earlier messages are cut to fit the context, one per model and context length (`ContextCut.key`),
+    /// each reused until a request to that model no longer fits with it.
+    var contextCuts: [String: ContextCut] = [:]
+    /// Memory only: the last request sent to a cloud model in this conversation, compared with the next one to spot a prompt cache reset.
+    var lastSentRequest: PromptCacheSnapshot?
+    /// Main thread only: Redo (Edit) of the last user message sets it, and the next `doInfere` takes it for that turn.
+    var resendsLastMessageOnNextSend = false
 
     private(set) var messages: [Message] = []
     private(set) var attachments: [Message.ID: [Attachment]] = [:]
@@ -272,6 +279,7 @@ final class ConversationSession: Identifiable {
                 status.state = 2
                 status.message = String(localized: "Tool call was interrupted.")
                 message.update(\.toolStatus, to: status)
+                recordModelOutput(Self.interruptedToolCallModelText, on: message)
                 interrupted.append(message)
             }
         }
@@ -361,8 +369,9 @@ final class ConversationSession: Identifiable {
         editorObject.text = nearest.document
         editorObject.attachments = attachments(for: nearest.objectId).compactMap(\.editorAttachment)
         let carriedVersions = capturedPreviousVersionsForRetry(triggeredBy: messageIdentifier, nearestUserMessage: nearest)
+        let resendsLastMessage = isLastUserMessage(nearest.objectId)
         deleteCurrentAndAfter(messageIdentifier: nearest.objectId) {
-            self.doInfere(modelID: modelID, inputObject: editorObject, carriedPreviousVersions: carriedVersions) {}
+            self.doInfere(modelID: modelID, inputObject: editorObject, carriedPreviousVersions: carriedVersions, resendsLastMessage: resendsLastMessage) {}
         }
     }
 }

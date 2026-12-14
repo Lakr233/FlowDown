@@ -55,7 +55,11 @@ extension ConversationSession {
 
     func requestUpdate() async { notifyMessagesDidChange() }
 
-    func doInfere(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], completion: @escaping () -> Void) {
+    /// `resendsLastMessage` says this turn sends the last user message again (Retry); nil takes what Redo (Edit) noted.
+    func doInfere(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resendsLastMessage: Bool? = nil, completion: @escaping () -> Void) {
+        assert(Thread.isMainThread)
+        let resending = resendsLastMessage ?? resendsLastMessageOnNextSend
+        resendsLastMessageOnNextSend = false
         cancelCurrentTask { [self] in
             Logger.app.infoFile("do infere called: \(id) chat=\(ModelManager.shared.modelName(identifier: models.chat)) task=\(ModelManager.shared.modelName(identifier: models.auxiliary))")
             var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -76,7 +80,7 @@ extension ConversationSession {
                 }
                 showActivity()
                 await requestUpdate()
-                await doInfereExecute(modelID: modelID, inputObject: inputObject, carriedPreviousVersions: carriedPreviousVersions)
+                await doInfereExecute(modelID: modelID, inputObject: inputObject, carriedPreviousVersions: carriedPreviousVersions, resending: resending)
                 self.currentTask = nil
                 await MainActor.run {
                     ConversationSessionManager.shared.markSessionCompleted(id)
@@ -87,7 +91,7 @@ extension ConversationSession {
         }
     }
 
-    private nonisolated func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = []) async {
+    private nonisolated func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resending: Bool) async {
         let modelCapabilities = ModelManager.shared.modelCapabilities(identifier: modelID)
         assert(models.chat != nil)
         await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
@@ -95,10 +99,11 @@ extension ConversationSession {
 
         var requestMessages: [ChatRequestBody.Message] = []
         await buildInitialRequestMessages(&requestMessages, modelCapabilities, contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: modelID))
+        let historyCount = requestMessages.filter { !$0.isSystemMessage }.count
 
         var turnUserMessageID: Message.ID?
         do {
-            try await doInfereExecuteCore(inputObject, modelCapabilities, &requestMessages, modelID, turnUserMessageID: &turnUserMessageID)
+            try await doInfereExecuteCore(inputObject, modelCapabilities, &requestMessages, modelID, historyCount: historyCount, resending: resending, turnUserMessageID: &turnUserMessageID)
         } catch {
             logger.errorFile("\(error.localizedDescription)")
             finalizeInterruptedReasoning()
@@ -141,10 +146,9 @@ extension ConversationSession {
     private func doInfereExecuteCore(
         _ object: RichEditorView.Object, _ modelCapabilities: Set<ModelCapabilities>,
         _ requestMessages: inout [ChatRequestBody.Message], _ modelID: ModelManager.ModelIdentifier,
-        turnUserMessageID: inout Message.ID?,
+        historyCount: Int, resending: Bool, turnUserMessageID: inout Message.ID?,
     ) async throws {
         let modelName = ModelManager.shared.modelName(identifier: modelID)
-        let modelContextLength = ModelManager.shared.modelContextLength(identifier: modelID)
         let modelWillExecuteTools = if case let .bool(value) = object.options[.tools] { value } else { false }
         if modelWillExecuteTools { assert(modelCapabilities.contains(.tool)) }
 
@@ -156,17 +160,18 @@ extension ConversationSession {
         userMessage.update(\.document, to: object.text)
         recordPromptTimestamp(sentTimestamp, on: userMessage)
 
-        addAttachments(object.attachments, to: userMessage)
+        let attachments = object.attachments.map(Self.withSendableImage)
+        addAttachments(attachments, to: userMessage)
         await requestUpdate()
-        updateAttachments(object.attachments, for: userMessage)
+        updateAttachments(attachments, for: userMessage)
         save()
         applyFallbackTitleIfNeeded()
 
         try checkCancellation()
-        await noteImagesRequiringVisualInput(object.attachments, modelCapabilities: modelCapabilities)
-        if !object.attachments.isEmpty {
+        await noteImagesRequiringVisualInput(attachments, modelCapabilities: modelCapabilities)
+        if !attachments.isEmpty {
             showActivity(String(localized: "Processing Attachments"))
-            requestMessages.append(contentsOf: await makeMessageFromAttachments(object.attachments, modelCapabilities: modelCapabilities))
+            requestMessages.append(contentsOf: await makeMessageFromAttachments(attachments, modelCapabilities: modelCapabilities))
             save()
         }
         if MCPService.shared.hasEnabledServers {
@@ -184,16 +189,12 @@ extension ConversationSession {
             dependencies: .live(),
         )
         try checkCancellation()
-        if try removeOutOfContextContents(&requestMessages, toolSet.definitions, modelContextLength, preservesReasoning: modelCapabilities.contains(.preservedThinking)) {
-            await appendHint(String(localized: "Some messages have been removed to fit the model context length."))
-        }
-        try checkCancellation()
         save()
 
         var shouldContinue = false
         var toolRounds = 0
         repeat {
-            shouldContinue = try await doMainInferenceOnce(modelID, &requestMessages, toolSet, modelWillExecuteTools, shouldContinue)
+            shouldContinue = try await doMainInferenceOnce(modelID, &requestMessages, toolSet, modelWillExecuteTools, shouldContinue, historyCount: historyCount, resending: resending)
             save()
             if shouldContinue {
                 toolRounds += 1
@@ -235,13 +236,17 @@ extension ConversationSession {
         await MainActor.run { ConversationSessionManager.shared.countIncomingTokens(delta) }
     }
 
-    func doMainInferenceOnce(_ modelID: ModelManager.ModelIdentifier, _ requestMessages: inout [ChatRequestBody.Message], _ toolSet: ModelToolSet, _ modelWillExecuteTools: Bool, _ isImmediateFollowUpAfterToolCall: Bool) async throws -> Bool {
+    /// `requestMessages` is the whole conversation; what is sent is that list with the conversation's context cut applied.
+    /// `historyCount` is how many of its non-system messages came from earlier turns. `resending` marks a turn that sends
+    /// the last user message again; it only matters for the turn's first request.
+    func doMainInferenceOnce(_ modelID: ModelManager.ModelIdentifier, _ requestMessages: inout [ChatRequestBody.Message], _ toolSet: ModelToolSet, _ modelWillExecuteTools: Bool, _ isImmediateFollowUpAfterToolCall: Bool, historyCount: Int = 0, resending: Bool = false) async throws -> Bool {
         await requestUpdate()
         showActivity()
+        let tools = toolSet.definitions
+        let sending = try await prepareRequestForSending(requestMessages, modelID: modelID, tools: tools, historyCount: historyCount, followsToolCalls: isImmediateFollowUpAfterToolCall, resendingTurn: resending && !isImmediateFollowUpAfterToolCall)
         let message = appendNewMessage(role: .assistant)
         encodeAdditionalInfoAndAttachToMessage(message, dic: ["model_id": modelID])
-        let tools = toolSet.definitions
-        let stream = try await ModelManager.shared.streamingInfer(with: modelID, input: requestMessages, tools: tools)
+        let stream = try await ModelManager.shared.streamingInfer(with: modelID, input: sending, tools: tools)
         defer { self.stopThinking(for: message.objectId) }
 
         var pendingToolCalls: [ToolRequest] = []
@@ -265,7 +270,8 @@ extension ConversationSession {
                 let holder = appendNewMessage(role: .user)
                 holder.update(\.document, to: String(localized: "Received an image"))
                 markAsAttachmentHolder(holder)
-                addAttachments([.init(type: .image, name: name, previewImage: imageContent.data, imageRepresentation: imageContent.data, textRepresentation: "", storageSuffix: UUID().uuidString)], to: holder)
+                let stored = ImageAttachmentProcessor.sendablePayload(for: imageContent.data)?.data ?? imageContent.data
+                addAttachments([.init(type: .image, name: name, previewImage: stored, imageRepresentation: stored, textRepresentation: "", storageSuffix: UUID().uuidString)], to: holder)
                 await requestUpdate()
             }
             if !message.document.isEmpty { stopThinking(for: message.objectId) } else if !message.reasoningContent.isEmpty { startThinking(for: message.objectId) }
@@ -297,6 +303,8 @@ extension ConversationSession {
         }
 
         pendingToolCalls = pendingToolCalls.map { ToolCallArgumentRepair.normalize(request: $0, using: tools) }
+        let toolCallGroup = modelWillExecuteTools && !pendingToolCalls.isEmpty ? UUID().uuidString : nil
+        if let toolCallGroup { markToolCallGroup(toolCallGroup, on: message) }
         await requestUpdate()
         requestMessages.append(.assistant(
             content: trimmedDocument == nil ? nil : .text(message.document),
@@ -308,17 +316,18 @@ extension ConversationSession {
             assert(pendingToolCalls.isEmpty)
             return false
         }
-        guard !pendingToolCalls.isEmpty else { return false }
-        try await performToolCalls(pendingToolCalls, toolSet: toolSet, modelID: modelID, requestMessages: &requestMessages)
+        guard let toolCallGroup else { return false }
+        try await performToolCalls(pendingToolCalls, group: toolCallGroup, toolSet: toolSet, modelID: modelID, requestMessages: &requestMessages)
         return true
     }
 
-    func performToolCalls(_ requests: [ToolRequest], toolSet: ModelToolSet, modelID: ModelManager.ModelIdentifier, requestMessages: inout [ChatRequestBody.Message]) async throws {
+    /// Rows of one response share `group`, so replay rebuilds the same assistant message, results, and image placement.
+    func performToolCalls(_ requests: [ToolRequest], group: String, toolSet: ModelToolSet, modelID: ModelManager.ModelIdentifier, requestMessages: inout [ChatRequestBody.Message]) async throws {
         showActivity(String(localized: "Utilizing tool call"))
         var deferredAttachments: [ChatRequestBody.Message] = []
-        for request in requests {
+        for (index, request) in requests.enumerated() {
             try checkCancellation()
-            let (result, attachmentMessages) = try await performToolCall(request, toolSet: toolSet, modelID: modelID)
+            let (result, attachmentMessages) = try await performToolCall(request, group: group, index: index, toolSet: toolSet, modelID: modelID)
             requestMessages.append(.tool(content: .text(result), toolCallID: request.id))
             deferredAttachments.append(contentsOf: attachmentMessages)
         }
@@ -326,19 +335,21 @@ extension ConversationSession {
         await requestUpdate()
     }
 
-    private func performToolCall(_ request: ToolRequest, toolSet: ModelToolSet, modelID: ModelManager.ModelIdentifier) async throws -> (String, [ChatRequestBody.Message]) {
+    private func performToolCall(_ request: ToolRequest, group: String, index: Int, toolSet: ModelToolSet, modelID: ModelManager.ModelIdentifier) async throws -> (String, [ChatRequestBody.Message]) {
         guard let call = toolSet.resolve(request) else {
             Logger.chatService.errorFile("unable to find tool for request: \(request.name)")
             let row = appendNewMessage(role: .toolHint)
-            encodeToolRequestAndAttachToToolMessage(request, message: row)
+            recordToolCall(request, group: group, index: index, on: row)
             row.update(\.toolStatus, to: .init(name: request.name, state: ToolCallState.failed, message: String(localized: "Unable to process tool request with name: \(request.name)")))
+            let sent = "No tool named \(request.name) is available. Call one of the provided tools instead."
+            recordModelOutput(sent, on: row)
             await requestUpdate()
-            return ("No tool named \(request.name) is available. Call one of the provided tools instead.", [])
+            return (sent, [])
         }
         let tool = call.tool
         showActivity(String(localized: "Utilizing tool: \(tool.interfaceName)"))
         let row = appendNewMessage(role: tool.transcriptRole)
-        encodeToolRequestAndAttachToToolMessage(request, message: row)
+        recordToolCall(request, group: group, index: index, on: row)
         if row.role == .toolHint { row.update(\.toolStatus, to: .init(name: tool.interfaceName, state: ToolCallState.running, message: "")) }
         await requestUpdate()
         hideActivity()
@@ -357,44 +368,62 @@ extension ConversationSession {
                 guard decision == .approve else { throw ModelToolDenial() }
             }
             let output = try await tool.execute(call.arguments, context: .init(session: self, row: row))
-            var text = output.text
+            var shown = output.text
+            var sent = output.text
             var attachmentMessages: [ChatRequestBody.Message] = []
             if !output.images.isEmpty || !output.audio.isEmpty {
-                let attachments = await collectAttachments(of: output, from: tool)
-                text = [output.text, attachments.summary].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
+                let attachments = await collectAttachments(of: output, from: tool, group: group)
+                shown = [output.text, attachments.summary].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
+                sent = [output.text, Self.collectedAttachmentsModelText(attachments.objects.count, tool: request.name)].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
                 attachmentMessages = await makeMessageFromAttachments(attachments.objects, modelCapabilities: ModelManager.shared.modelCapabilities(identifier: modelID))
             }
-            let reported = ModelToolOutput(text: text)
-            settleToolRow(row, state: ToolCallState.succeeded, message: reported.truncatedText)
+            let modelText = ModelToolOutput(text: sent).modelText
+            settleToolRow(row, state: ToolCallState.succeeded, message: ModelToolOutput(text: shown).truncatedText, modelText: modelText)
             await requestUpdate()
-            return (reported.modelText, attachmentMessages)
+            return (modelText, attachmentMessages)
         } catch is ModelToolDenial {
-            settleToolRow(row, state: ToolCallState.failed, message: String(localized: "Tool call denied."))
+            let sent = "The user denied this call. Do not retry it unless the user asks you to."
+            settleToolRow(row, state: ToolCallState.failed, message: String(localized: "Tool call denied."), modelText: sent)
             await requestUpdate()
-            return ("The user denied this call. Do not retry it unless the user asks you to.", [])
+            return (sent, [])
         } catch {
             let cancelled = error is CancellationError || error is InferenceUserCancellationError || Task.isCancelled
-            settleToolRow(row, state: ToolCallState.failed, message: cancelled ? String(localized: "Cancelled by user.") : error.localizedDescription)
+            let sent = cancelled ? Self.cancelledToolCallModelText : "Tool execution failed. Reason: \(error.localizedDescription)"
+            settleToolRow(row, state: ToolCallState.failed, message: cancelled ? String(localized: "Cancelled by user.") : error.localizedDescription, modelText: sent)
             save()
             await requestUpdate()
             if cancelled { throw InferenceUserCancellationError() }
-            return ("Tool execution failed. Reason: \(error.localizedDescription)", [])
+            return (sent, [])
         }
     }
 
-    private func settleToolRow(_ row: Message, state: Int, message: String) {
+    /// What later turns replay for a call the user cancelled; fixed English so the app language never changes it.
+    static let cancelledToolCallModelText = "Cancelled by user."
+    /// What later turns replay for a call that was still running when the app quit.
+    static let interruptedToolCallModelText = "Tool call was interrupted."
+
+    /// What the model reads about the files a call returned. The row shows the localized text with the tool's display name;
+    /// the model gets fixed English with the name it called.
+    static func collectedAttachmentsModelText(_ count: Int, tool name: String) -> String { "Collected \(count) attachments from tool \(name)." }
+
+    /// `message` is what the row shows, and what later turns replay unless `modelText` differs from it: only then is
+    /// `modelText` stored as well, so a successful call keeps its output once.
+    private func settleToolRow(_ row: Message, state: Int, message: String, modelText: String) {
         guard row.role == .toolHint else { return assertionFailure("unexpected tool row role \(row.role)") }
         var status = row.toolStatus
         status.state = state
         status.message = message
         row.update(\.toolStatus, to: status)
+        if modelText != message { recordModelOutput(modelText, on: row) }
     }
 
-    private func collectAttachments(of output: ModelToolOutput, from tool: any ModelTool) async -> (objects: [RichEditorView.Object.Attachment], summary: String) {
+    private func collectAttachments(of output: ModelToolOutput, from tool: any ModelTool, group: String) async -> (objects: [RichEditorView.Object.Attachment], summary: String) {
         let collectorMessage = appendNewMessage(role: .user)
         markAsAttachmentHolder(collectorMessage)
-        var objects: [RichEditorView.Object.Attachment] = output.images.map {
-            .init(type: .image, name: String(localized: "Tool Provided Image"), previewImage: $0.data, imageRepresentation: $0.data, textRepresentation: "", storageSuffix: UUID().uuidString)
+        markToolCallGroup(group, on: collectorMessage)
+        var objects: [RichEditorView.Object.Attachment] = output.images.map { image in
+            let stored = ImageAttachmentProcessor.process(data: image.data)?.data ?? image.data
+            return .init(type: .image, name: String(localized: "Tool Provided Image"), previewImage: ImageAttachmentProcessor.previewData(for: stored) ?? stored, imageRepresentation: stored, textRepresentation: "", storageSuffix: UUID().uuidString)
         }
         for (index, audio) in output.audio.enumerated() {
             showActivity(String(localized: "Transcoding audio attachment \(index + 1)"))
@@ -410,88 +439,5 @@ extension ConversationSession {
         updateAttachments(objects, for: collectorMessage)
         await requestUpdate()
         return (objects, collectorMessage.document)
-    }
-
-    func removeOutOfContextContents(_ requestMessages: inout [ChatRequestBody.Message], _ tools: [ChatRequestBody.Tool]?, _ modelContextLength: Int, preservesReasoning: Bool) throws -> Bool {
-        func estimateTokens(_ input: [ChatRequestBody.Message], tools: [ChatRequestBody.Tool] = [], includingReasoning: Bool = true) -> Int {
-            ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: input, tools: tools, includingReasoning: includingReasoning)
-        }
-        let toolList = tools ?? []
-        let estimatedTokenCount = estimateTokens(requestMessages, tools: toolList, includingReasoning: preservesReasoning)
-        Logger.model.debugFile("estimated token count: \(estimatedTokenCount)")
-        guard estimatedTokenCount > modelContextLength else { return false }
-
-        let evictionUpperBound = max(0, requestMessages.count - 1)
-        var indicesToEvict: [Int] = []
-        var currentTokenCount = estimatedTokenCount
-        for idx in 0 ..< evictionUpperBound where currentTokenCount > modelContextLength {
-            if case .system = requestMessages[idx] { continue }
-            indicesToEvict.append(idx)
-            var candidate = requestMessages
-            for evictIdx in indicesToEvict.reversed() { candidate.remove(at: evictIdx) }
-            currentTokenCount = estimateTokens(candidate, tools: toolList, includingReasoning: preservesReasoning)
-        }
-        if var next = indicesToEvict.last.map({ $0 + 1 }) {
-            while next < evictionUpperBound, case .tool = requestMessages[next] {
-                indicesToEvict.append(next)
-                next += 1
-            }
-        }
-        guard !indicesToEvict.isEmpty else {
-            Logger.model.errorFile("unable to remove any more messages, estimated token count: \(estimatedTokenCount)")
-            throw NSError(domain: String(localized: "Inference Service"), code: 1)
-        }
-        Logger.model.debugFile("evicting \(indicesToEvict.count) messages at indices: \(indicesToEvict)")
-
-        func firstLine(_ text: String) -> String { text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "" }
-        func firstLineText(_ content: ChatRequestBody.Message.MessageContent<String, [String]>) -> String {
-            switch content {
-            case let .text(t): firstLine(t)
-            case let .parts(p): firstLine(p.joined(separator: "\n"))
-            }
-        }
-        func firstLineUser(_ content: ChatRequestBody.Message.MessageContent<String, [ChatRequestBody.Message.ContentPart]>) -> String {
-            switch content {
-            case let .text(t): firstLine(ConversationSystemPromptBuilder.strippingContextSection(from: t))
-            case let .parts(parts):
-                firstLine(parts.compactMap {
-                    if case let .text(t) = $0 { return ConversationSystemPromptBuilder.strippingContextSection(from: t) }
-                    return nil
-                }.first ?? "")
-            }
-        }
-
-        let summaryBudget = modelContextLength / 10
-        var summaryLines: [String] = []
-        var summaryTokenCount = 0
-        for idx in indicesToEvict {
-            let (role, lineText): (String, String) = switch requestMessages[idx] {
-            case let .user(c, _): ("user", firstLineUser(c))
-            case let .assistant(c, _, _): ("assistant", c.map(firstLineText) ?? "")
-            case let .system(c, _): ("system", firstLineText(c))
-            case let .tool(c, _): ("tool", firstLineText(c))
-            case let .developer(c, _): ("developer", firstLineText(c))
-            }
-            guard !lineText.isEmpty else { continue }
-            let line = "\(role): \(lineText)"
-            let lineTokens = estimateTokens([.system(content: .text(line))])
-            guard summaryTokenCount + lineTokens <= summaryBudget else { continue }
-            summaryLines.append(line)
-            summaryTokenCount += lineTokens
-        }
-
-        for idx in indicesToEvict.reversed() { requestMessages.remove(at: idx) }
-        if !summaryLines.isEmpty {
-            let summaryMessage = ChatRequestBody.Message.system(content: .text("The following messages were summarized due to context length limits:\n" + summaryLines.joined(separator: "\n")))
-            let total = estimateTokens(requestMessages, tools: toolList) + estimateTokens([summaryMessage])
-            if total <= modelContextLength {
-                let insertionIndex = requestMessages.lastIndex {
-                    if case .system = $0 { return true }
-                    return false
-                }.map { $0 + 1 } ?? 0
-                requestMessages.insert(summaryMessage, at: insertionIndex)
-            } else { Logger.model.debugFile("skipping summary insertion: would exceed context length (\(total) > \(modelContextLength))") }
-        }
-        return true
     }
 }

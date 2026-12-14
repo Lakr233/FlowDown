@@ -558,6 +558,37 @@ struct ActivityStepTypesettingTests {
     }
 }
 
+@Suite
+@MainActor
+struct HintMessageViewTests {
+    @Test
+    func `hint rows wrap long text and keep a short hint on one line at the same height`() throws {
+        let theme = MessageListView().theme
+        let font = theme.fonts.footnote
+        let oneLine = ceil(font.lineHeight + 16)
+        func contentWidth(_ listWidth: CGFloat) -> CGFloat { listWidth - MessageListView.listRowInsets(for: listWidth).horizontal }
+        let phone = contentWidth(390)
+
+        #expect(HintMessageView.height(for: "This conversation is based on the template: Travel.", font: font, width: phone) == oneLine)
+        #expect(HintMessageView.height(for: "", font: font, width: phone) == oneLine)
+
+        for text in ["Some messages have been removed to fit the model context length.", "Inference cache reset: earlier messages were left out to fit the context length."] {
+            let height = HintMessageView.height(for: text, font: font, width: phone)
+            #expect(Int(((height - 16) / font.lineHeight).rounded(.down)) >= 2, "\(text) should wrap at an iPhone width")
+
+            let row = HintMessageView(frame: CGRect(x: 0, y: 0, width: 390, height: height + MessageListView.listRowInsets(for: 390).bottom))
+            row.theme = theme
+            row.text = text
+            row.layoutIfNeeded()
+            let label = try #require(row.contentView.subviews.compactMap { $0 as? UILabel }.first)
+            #expect(label.numberOfLines == 0 && label.textAlignment == .center && label.font == font)
+            #expect(label.frame.minY == 8 && label.sizeThatFits(CGSize(width: label.bounds.width, height: .greatestFiniteMagnitude)).height <= label.bounds.height)
+
+            #expect(HintMessageView.height(for: text, font: font, width: contentWidth(1200)) == oneLine, "a wide window fits it on one line")
+        }
+    }
+}
+
 @MainActor
 private struct Ink {
     static let scale: CGFloat = 4

@@ -26,8 +26,15 @@ final class ModelToolsManager {
     var calendarTools: [any ConfigurableModelTool] { tools.filter { $0.group == .calendar } }
     var reminderTools: [any ConfigurableModelTool] { tools.filter { $0.group == .reminders } }
     var configurableTools: [any ConfigurableModelTool] { tools.filter { $0.group == nil } }
+    #if DEBUG
+        /// Replaces the offered tools when set. Unit tests only; release builds leave it out.
+        var toolSetProvider: (() async -> ModelToolSet)?
+    #endif
 
     func makeToolSet() async -> ModelToolSet {
+        #if DEBUG
+            if let toolSetProvider { return await toolSetProvider() }
+        #endif
         var result: [any ModelTool] = enabledTools.map { $0 as any ModelTool }
         await result.append(contentsOf: MCPService.shared.listServerTools().map { $0 as any ModelTool })
         return ModelToolSet(tools: result)
