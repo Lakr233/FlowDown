@@ -17,7 +17,7 @@
 - Derive MLX tool parsers from the checkpoint chat-template protocol (not architecture alone, e.g. FunctionGemma) and carry overrides through directory loading; keep source order, finalize EOS-delimited parsers, and never leak protocol payloads as text.
 - Foundation Models partials are cumulative text plus at most one tool call: emit text deltas only, then treat the tool event as terminal for the next turn.
 - Local reasoning uses `reasoningConfig`, seeds routing from the prepared prompt (prefilled opening delimiter), and preserves split delimiters across chunks.
-- Resolve calls against the request-time `ModelToolSet` snapshot. `.privateData`/`.external` tools wait on `ModelToolApprovalGate` under Require Confirmation; `.code` (`flowdown_script`) always waits and never runs headless; web tools run at once. Unknown names, denials, and failures return as tool results; only cancellation ends the turn.
+- Resolve calls against the request-time `ModelToolSet` snapshot. `.privateData`/`.external`/`.code` (`flowdown_script`) tools wait on `ModelToolApprovalGate` under Require Confirmation; `.code` never runs headless; web tools run at once. Unknown names, denials, and failures return as tool results; only cancellation ends the turn.
 - Structured-output contract changes must migrate replay fixtures in the same change (route by most specific semantic discriminator first) and pass `make test-online-e2e`.
 
 ## Localization

@@ -144,10 +144,10 @@ struct ModelToolExecutionTests {
 
         ModelToolAuthorization.requiresConfirmation = true
         #expect(!ModelToolAuthorization.needsApproval(StubTool(access: .general)) && ModelToolAuthorization.needsApproval(StubTool(access: .privateData)) && ModelToolAuthorization.needsApproval(StubTool(access: .external)))
-        #expect(ModelToolAuthorization.needsApproval(StubTool(access: .code)))
+        #expect(ModelToolAuthorization.needsApproval(StubTool(access: .code)) && ModelToolAuthorization.needsApproval(MTFlowDownScriptTool()))
         ModelToolAuthorization.requiresConfirmation = false
         #expect(!ModelToolAuthorization.needsApproval(StubTool(access: .privateData)) && !ModelToolAuthorization.needsApproval(StubTool(access: .external)))
-        #expect(ModelToolAuthorization.needsApproval(StubTool(access: .code)) && ModelToolAuthorization.needsApproval(MTFlowDownScriptTool()))
+        #expect(!ModelToolAuthorization.needsApproval(StubTool(access: .code)) && !ModelToolAuthorization.needsApproval(MTFlowDownScriptTool()))
         #expect(MTWebScraperTool().access == .general && MTAddCalendarTool().access == .privateData && MTQueryReminderTool().access == .privateData)
 
         let suiteName = "ModelToolExecutionTests.\(UUID().uuidString)"
