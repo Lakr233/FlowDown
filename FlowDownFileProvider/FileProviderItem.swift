@@ -1,7 +1,11 @@
 import FileProvider
 import UniformTypeIdentifiers
 
-/// A file or folder of the shared folder as Files sees it. Everything is local, so items are always downloaded.
+/// A file or folder of the shared folder as Files sees it.
+///
+/// Everything is local, so the item leaves out `isDownloaded`, `isMostRecentVersionDownloaded` and `isUploaded`.
+/// Files treats an item without them as fully local. Implementing them, even returning true, makes Files show a
+/// download badge on every folder.
 final class FileProviderItem: NSObject, NSFileProviderItemProtocol {
     let entry: SharedFilesEntry
     private let rootName: String
@@ -26,10 +30,6 @@ final class FileProviderItem: NSObject, NSFileProviderItemProtocol {
     var childItemCount: NSNumber? { entry.childCount.map { NSNumber(value: $0) } }
     var creationDate: Date? { entry.creationDate }
     var contentModificationDate: Date? { entry.modificationDate }
-
-    var isDownloaded: Bool { true }
-    var isMostRecentVersionDownloaded: Bool { true }
-    var isUploaded: Bool { true }
 
     var versionIdentifier: Data? { entry.contentVersion }
     var itemVersion: NSFileProviderItemVersion {
