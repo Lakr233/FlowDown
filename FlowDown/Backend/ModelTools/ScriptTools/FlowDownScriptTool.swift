@@ -26,7 +26,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     var toolDescription: String {
         """
         Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
-        Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
+        Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.\(Self.sharedFolderInstruction.map { " \($0)" } ?? "")
 
         Conversations: FlowDown functions return plain objects and arrays right away, so one script can chain them; bad arguments throw. Deleted conversations never appear.
         - FlowDown.listConversations({limit, includeCurrent, favoritesOnly}) returns [{id, title, link, url, lastActive, messageCount, favorite, summary}], most recently active first (limit default 10, 1 to 50). The current conversation is left out unless includeCurrent is true, so the first item is the neighbouring conversation: the one the user used most recently besides this one. Start there when the user refers to "the other chat", "the previous conversation" or "next door".
@@ -45,6 +45,20 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         Each Objective-C call runs on the main thread. A bad call can crash the app, so prefer read-only calls.
         Example: ObjC.use('UIScreen').mainScreen().brightness()
         """
+    }
+    /// On iPhone and iPad, tells the model where the folder the Files app shows as FlowDown is. Nil on Mac Catalyst,
+    /// which has no such folder, and when the App Group container is unavailable.
+    static var sharedFolderInstruction: String? {
+        #if targetEnvironment(macCatalyst)
+            return nil
+        #else
+            return SharedFiles.folderURL().map { sharedFolderInstruction(folderURL: $0) }
+        #endif
+    }
+
+    /// The Chinese name is written as escapes because code in this repo stays free of CJK characters.
+    static func sharedFolderInstruction(folderURL: URL) -> String {
+        "The user's shared folder, shown as \"FlowDown\" (\u{6D6E}\u{671B} in Chinese) under Locations in the Files app, is at \(folderURL.path), and you can read and write files there with this tool."
     }
     var parameters: [ModelToolParameter] {
         [

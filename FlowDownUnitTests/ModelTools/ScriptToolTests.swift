@@ -569,6 +569,25 @@ struct ScriptToolTests {
         #expect((LenientDefaultTool.self as any ConfigurableModelTool.Type).isEnabledByDefault && LenientDefaultTool().isEnabled)
     }
 
+    @Test
+    func `flowdown_script description says where the shared Files folder is on iPhone and iPad`() {
+        let folder = URL(fileURLWithPath: "/tmp/group-container/File Provider Storage/FlowDown", isDirectory: true)
+        #expect(MTFlowDownScriptTool.sharedFolderInstruction(folderURL: folder) == "The user's shared folder, shown as \"FlowDown\" (浮望 in Chinese) under Locations in the Files app, is at /tmp/group-container/File Provider Storage/FlowDown, and you can read and write files there with this tool.")
+        let description = MTFlowDownScriptTool().toolDescription
+        #if targetEnvironment(macCatalyst)
+            #expect(MTFlowDownScriptTool.sharedFolderInstruction == nil && !description.contains("shared folder"))
+        #else
+            if let live = SharedFiles.folderURL() {
+                let sentence = MTFlowDownScriptTool.sharedFolderInstruction(folderURL: live)
+                #expect(MTFlowDownScriptTool.sharedFolderInstruction == sentence && live.path.hasSuffix("/File Provider Storage/FlowDown"))
+                #expect(description.contains("including its files, settings and the network. \(sentence)\n"))
+                #expect(description.components(separatedBy: "shared folder").count == 2)
+            } else {
+                #expect(MTFlowDownScriptTool.sharedFolderInstruction == nil && !description.contains("shared folder"))
+            }
+        #endif
+    }
+
     @Test @MainActor
     func `flowdown_script stays off until the user turns it on while other tools keep their defaults`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
