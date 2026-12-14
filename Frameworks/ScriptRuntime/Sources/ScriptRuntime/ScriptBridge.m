@@ -19,6 +19,7 @@ static NSUInteger const FDConversionDepthLimit = 32;
 static NSUInteger const FDConversionCountLimit = 10000;
 
 static NSString *FDPreludeSource(void);
+static id FDPlainValueOnMain(NSValue *value);
 
 // MARK: - Threads
 
@@ -99,7 +100,8 @@ static NSString *FDDescriptionOnMain(id object) {
 }
 
 /// A Foundation graph JavaScriptCore converts deeply: collections become
-/// arrays and objects, values stay values, and anything else its description.
+/// arrays and objects, values stay values, an NSValue holding a struct of
+/// numbers becomes that struct, and anything else its description.
 static id FDPlainOnMain(id object, NSUInteger depth, NSUInteger *budget) {
     if (!object || FDIsKind(object, NSNull.class)) return NSNull.null;
     if (FDIsKind(object, NSString.class)) return [object copy];
@@ -124,6 +126,10 @@ static id FDPlainOnMain(id object, NSUInteger depth, NSUInteger *budget) {
             items[name] = FDPlainOnMain(dictionary[key], depth + 1, budget);
         }
         return items;
+    }
+    if (FDIsKind(object, NSValue.class)) {
+        id plain = FDPlainValueOnMain(object);
+        if (plain) return plain;
     }
     return FDDescriptionOnMain(object);
 }
@@ -153,8 +159,59 @@ static BOOL FDTypeIn(const char *type, const char *allowed) {
     return type[0] != '\0' && strchr(allowed, type[0]) != NULL;
 }
 
-/// "a struct (CGRect)", "a pointer (^v)": what a refusal names.
-static NSString *FDTypeDescription(const char *type) {
+/// Why a struct cannot cross, to follow its name in a refusal: what its
+/// first field that is neither a number nor a struct of numbers holds.
+/// NSMethodSignature lists no fields for a struct holding a union or a bit
+/// field, so for such a struct they are looked up in `raw`, the method's own
+/// type encoding, when it is known.
+static NSString *FDStructRefusalReason(const char *type, NSString *name, NSString *raw) {
+    if (!strchr(type, '=') && raw && ![name isEqualToString:@"?"]) {
+        const char *listed = strstr(raw.UTF8String, [NSString stringWithFormat:@"{%@=", name].UTF8String);
+        if (listed) type = listed;
+    }
+    NSUInteger depth = 0;
+    for (const char *p = type; *p;) {
+        switch (*p) {
+        case '{':
+            // Past the name to the fields, if the encoding lists them.
+            while (*p && *p != '=' && *p != '}') p++;
+            if (*p != '=') return @"whose fields are not listed";
+            depth += 1;
+            p++;
+            continue;
+        case '"': {
+            // Some encodings name their fields in quotes.
+            const char *close = strchr(p + 1, '"');
+            if (!close) return @"whose layout cannot be read";
+            p = close + 1;
+            continue;
+        }
+        case '^':
+        case '*':
+        case ':': return @"holding a pointer";
+        case '@':
+        case '#': return @"holding an object";
+        case '(': return @"holding a union";
+        case '[': return @"holding a C array";
+        case 'b': return @"holding a bit field";
+        case '}':
+            if (depth <= 1) return @"whose layout cannot be read";
+            depth -= 1;
+            p++;
+            continue;
+        default:
+            if (!strchr("cCsSiIlLqQfdB", *p)) return @"holding a field of an unsupported type";
+            p++;
+            continue;
+        }
+    }
+    return @"whose layout cannot be read";
+}
+
+/// "a struct (CGRect)", "a pointer (^v)": what a refusal names. A struct is
+/// named only when it is refused, so the reason comes with it; `raw` is the
+/// method's own type encoding, or nil.
+static NSString *FDTypeDescription(const char *type, NSString *raw) {
     switch (type[0]) {
     case '{':
     case '(': {
@@ -162,8 +219,9 @@ static NSString *FDTypeDescription(const char *type) {
         const char *end = start;
         while (*end && *end != '=' && *end != '}' && *end != ')') end++;
         NSString *name = [[NSString alloc] initWithBytes:start length:(NSUInteger)(end - start) encoding:NSUTF8StringEncoding];
-        if (name.length == 0 || [name isEqualToString:@"?"]) name = @(type);
-        return [NSString stringWithFormat:@"%@ (%@)", type[0] == '{' ? @"a struct" : @"a union", name];
+        NSString *shown = name.length == 0 || [name isEqualToString:@"?"] ? @(type) : name;
+        if (type[0] == '(') return [NSString stringWithFormat:@"a union (%@)", shown];
+        return [NSString stringWithFormat:@"a struct (%@) %@", shown, FDStructRefusalReason(type, name ?: @"?", raw)];
     }
     case '[': return [NSString stringWithFormat:@"a C array (%s)", type];
     case '^': return [NSString stringWithFormat:@"a pointer (%s)", type];
@@ -176,21 +234,375 @@ static char const FDScalarTypes[] = "cCsSiIlLqQfdB";
 static char const FDReturnTypes[] = "v@#:*cCsSiIlLqQfdB";
 static char const FDArgumentTypes[] = "@#:*^cCsSiIlLqQfdB";
 
-/// Structs, unions, C arrays, bit fields and pointer returns are refused
-/// before anything is sent.
-static NSString *FDSignatureProblem(NSMethodSignature *signature, NSString *selector) {
+/// The size of a value of `type`, or 0 when the runtime cannot tell.
+static NSUInteger FDTypeSize(const char *type) {
+    NSUInteger size = 0;
+    @try {
+        NSGetSizeAndAlignment(FDUnqualified(type), &size, NULL);
+    } @catch (id thrown) {
+        size = 0;
+    } @catch (...) {
+        size = 0;
+    }
+    return size;
+}
+
+// MARK: - Structs
+
+// A struct whose fields are all numbers (integers, floating point, bool),
+// or structs of such, crosses as a plain JavaScript object with field names
+// for the structs listed in FDStructFieldNames and as an array of its fields
+// in order for any other. Anything else in a struct (pointers, objects,
+// unions, C arrays, bit fields) keeps it refused.
+
+@class FDStructType;
+
+/// One field: a number of type `scalar`, or a struct of its own in `nested`.
+@interface FDStructField : NSObject
+@property (nonatomic) char scalar;
+@property (nonatomic, strong) FDStructType *nested;
+@property (nonatomic) NSUInteger offset;
+@end
+
+@implementation FDStructField
+@end
+
+@interface FDStructType : NSObject
+/// As encoded: "CGRect", "_NSRange", "?" for an anonymous struct.
+@property (nonatomic, copy) NSString *name;
+/// What a message calls it, "NSRange" for "_NSRange". Set with `names`.
+@property (nonatomic, copy) NSString *title;
+/// The field names a script uses, or nil when the struct is not a known one.
+@property (nonatomic, copy) NSArray<NSString *> *names;
+@property (nonatomic, copy) NSArray<FDStructField *> *fields;
+@property (nonatomic) NSUInteger size;
+@property (nonatomic) NSUInteger alignment;
+@end
+
+@implementation FDStructType
+@end
+
+/// Field names of the structs scripts meet most, by the name they are encoded with.
+static NSDictionary<NSString *, NSArray<NSString *> *> *FDStructFieldNames(void) {
+    static NSDictionary *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *matrix = [NSMutableArray array];
+        for (int row = 1; row <= 4; row++) {
+            for (int column = 1; column <= 4; column++) [matrix addObject:[NSString stringWithFormat:@"m%d%d", row, column]];
+        }
+        names = @{
+            @"CGPoint" : @[ @"x", @"y" ],
+            @"CGSize" : @[ @"width", @"height" ],
+            @"CGVector" : @[ @"dx", @"dy" ],
+            @"CGRect" : @[ @"origin", @"size" ],
+            @"_NSRange" : @[ @"location", @"length" ],
+            @"NSRange" : @[ @"location", @"length" ],
+            @"UIEdgeInsets" : @[ @"top", @"left", @"bottom", @"right" ],
+            @"NSDirectionalEdgeInsets" : @[ @"top", @"leading", @"bottom", @"trailing" ],
+            @"UIOffset" : @[ @"horizontal", @"vertical" ],
+            @"CGAffineTransform" : @[ @"a", @"b", @"c", @"d", @"tx", @"ty" ],
+            @"CATransform3D" : matrix,
+        };
+    });
+    return names;
+}
+
+/// The named structs a known struct holds, field by field. Every other
+/// known struct holds only numbers.
+static NSDictionary<NSString *, NSArray<NSString *> *> *FDStructNestedNames(void) {
+    return @{ @"CGRect" : @[ @"CGPoint", @"CGSize" ] };
+}
+
+/// Gives a known struct its field names when its fields are what they are
+/// expected to be: as many, and numbers or the named structs expected.
+static void FDNameStruct(FDStructType *type) {
+    NSArray<NSString *> *names = FDStructFieldNames()[type.name];
+    if (names.count != type.fields.count) return;
+    NSArray<NSString *> *nested = FDStructNestedNames()[type.name];
+    for (NSUInteger index = 0; index < names.count; index++) {
+        FDStructField *field = type.fields[index];
+        if (nested) {
+            if (!field.nested.names || ![field.nested.name isEqualToString:nested[index]]) return;
+        } else if (field.nested) {
+            return;
+        }
+    }
+    type.names = names;
+    type.title = [type.name hasPrefix:@"_"] ? [type.name substringFromIndex:1] : type.name;
+}
+
+static BOOL FDScalarLayout(char type, NSUInteger *size, NSUInteger *alignment) {
+    switch (type) {
+    case 'c':
+    case 'C': *size = sizeof(char); *alignment = _Alignof(char); return YES;
+    case 'B': *size = sizeof(bool); *alignment = _Alignof(bool); return YES;
+    case 's':
+    case 'S': *size = sizeof(short); *alignment = _Alignof(short); return YES;
+    case 'i':
+    case 'I': *size = sizeof(int); *alignment = _Alignof(int); return YES;
+    // A type encoding's long is 32 bits even where C's is 64 (C's encodes as q).
+    case 'l':
+    case 'L': *size = sizeof(int32_t); *alignment = _Alignof(int32_t); return YES;
+    case 'q':
+    case 'Q': *size = sizeof(long long); *alignment = _Alignof(long long); return YES;
+    case 'f': *size = sizeof(float); *alignment = _Alignof(float); return YES;
+    case 'd': *size = sizeof(double); *alignment = _Alignof(double); return YES;
+    default: return NO;
+    }
+}
+
+/// Numbers a struct may hold in all, and how deep its structs may nest.
+static NSUInteger const FDStructFieldLimit = 4096;
+static NSUInteger const FDStructDepthLimit = 16;
+
+/// Reads `{Name=fields}` at `*cursor` and moves past it. Each field is laid
+/// out at its natural alignment, as C lays out a struct. Returns nil for
+/// anything but numbers and such structs, and for a struct whose encoding
+/// does not list its fields.
+static FDStructType *FDParseStruct(const char **cursor, NSUInteger depth, NSUInteger *budget) {
+    const char *p = *cursor;
+    if (*p != '{' || depth >= FDStructDepthLimit) return nil;
+    const char *nameStart = ++p;
+    while (*p && *p != '=' && *p != '}') p++;
+    if (*p != '=') return nil;
+    NSString *name = [[NSString alloc] initWithBytes:nameStart length:(NSUInteger)(p - nameStart) encoding:NSUTF8StringEncoding];
+    if (!name) return nil;
+    p++;
+    NSMutableArray<FDStructField *> *fields = [NSMutableArray array];
+    NSUInteger offset = 0, alignment = 1;
+    while (*p && *p != '}') {
+        // Some encodings name their fields in quotes.
+        if (*p == '"') {
+            const char *close = strchr(p + 1, '"');
+            if (!close) return nil;
+            p = close + 1;
+            continue;
+        }
+        FDStructField *field = [FDStructField new];
+        NSUInteger size = 0, fieldAlignment = 1;
+        if (*p == '{') {
+            FDStructType *nested = FDParseStruct(&p, depth + 1, budget);
+            if (!nested) return nil;
+            field.nested = nested;
+            size = nested.size;
+            fieldAlignment = nested.alignment;
+        } else {
+            if (!FDScalarLayout(*p, &size, &fieldAlignment) || *budget == 0) return nil;
+            *budget -= 1;
+            field.scalar = *p;
+            p++;
+        }
+        offset = (offset + fieldAlignment - 1) / fieldAlignment * fieldAlignment;
+        field.offset = offset;
+        offset += size;
+        alignment = MAX(alignment, fieldAlignment);
+        [fields addObject:field];
+    }
+    if (*p != '}' || fields.count == 0) return nil;
+    *cursor = p + 1;
+    FDStructType *type = [FDStructType new];
+    type.name = name;
+    type.fields = fields;
+    type.alignment = alignment;
+    type.size = (offset + alignment - 1) / alignment * alignment;
+    FDNameStruct(type);
+    return type;
+}
+
+/// The struct `type` encodes when it holds only numbers and such structs,
+/// else nil. Its layout must come out the size the runtime gives the type,
+/// so no field is ever read or written past the value.
+static FDStructType *FDStructFor(const char *type) {
+    const char *bare = FDUnqualified(type);
+    if (bare[0] != '{') return nil;
+    const char *cursor = bare;
+    NSUInteger budget = FDStructFieldLimit;
+    FDStructType *parsed = FDParseStruct(&cursor, 0, &budget);
+    // A method's type list may give an offset after each type.
+    while (parsed && *cursor >= '0' && *cursor <= '9') cursor++;
+    if (!parsed || *cursor != '\0') return nil;
+    return FDTypeSize(bare) == parsed.size ? parsed : nil;
+}
+
+/// "double", "unsigned int": how a message names a field without a name.
+static NSString *FDScalarName(char type) {
+    switch (type) {
+    case 'c': return @"char";
+    case 'C': return @"unsigned char";
+    case 's': return @"short";
+    case 'S': return @"unsigned short";
+    case 'i': return @"int";
+    case 'I': return @"unsigned int";
+    case 'l': return @"long";
+    case 'L': return @"unsigned long";
+    case 'q': return @"long long";
+    case 'Q': return @"unsigned long long";
+    case 'f': return @"float";
+    case 'd': return @"double";
+    default: return @"bool";
+    }
+}
+
+/// `{origin: {x, y}, size: {width, height}}` for a CGRect, `[int, [double, double]]`
+/// for a struct without names.
+static NSString *FDStructShape(FDStructType *type) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    [type.fields enumerateObjectsUsingBlock:^(FDStructField *field, NSUInteger index, BOOL *stop) {
+        NSString *inner = field.nested ? FDStructShape(field.nested) : nil;
+        if (type.names) {
+            [parts addObject:inner ? [NSString stringWithFormat:@"%@: %@", type.names[index], inner] : type.names[index]];
+        } else {
+            [parts addObject:inner ?: FDScalarName(field.scalar)];
+        }
+    }];
+    NSString *joined = [parts componentsJoinedByString:@", "];
+    if (joined.length > 240) joined = [[joined substringToIndex:240] stringByAppendingString:@", ..."];
+    return [NSString stringWithFormat:type.names ? @"{%@}" : @"[%@]", joined];
+}
+
+/// "a CGRect", "an NSRange".
+static NSString *FDStructTitle(FDStructType *type) {
+    return [NSString stringWithFormat:@"%@ %@", [type.title hasPrefix:@"NS"] ? @"an" : @"a", type.title];
+}
+
+/// What a struct argument must be, to follow "must be ".
+static NSString *FDStructExpectation(FDStructType *type) {
+    if (type.names) {
+        return [NSString stringWithFormat:@"%@ like %@, or an array of its fields in order", FDStructTitle(type), FDStructShape(type)];
+    }
+    return [NSString stringWithFormat:@"an array of its %lu fields in order, like %@", (unsigned long)type.fields.count, FDStructShape(type)];
+}
+
+/// `size.width` for a named field, `[1]` for one without a name.
+static NSString *FDFieldPath(NSString *path, FDStructType *type, NSUInteger index) {
+    if (!type.names) return [NSString stringWithFormat:@"%@[%lu]", path, (unsigned long)index];
+    return path.length ? [NSString stringWithFormat:@"%@.%@", path, type.names[index]] : type.names[index];
+}
+
+static NSNumber *FDScalarNumber(char type, const uint8_t *bytes) {
+#define FD_READ(ctype)                                                                                                                     \
+    {                                                                                                                                      \
+        ctype value;                                                                                                                       \
+        memcpy(&value, bytes, sizeof value);                                                                                               \
+        return @(value);                                                                                                                   \
+    }
+    switch (type) {
+    case 'c': FD_READ(signed char)
+    case 'C': FD_READ(unsigned char)
+    case 'B': FD_READ(bool)
+    case 's': FD_READ(short)
+    case 'S': FD_READ(unsigned short)
+    case 'i': FD_READ(int)
+    case 'I': FD_READ(unsigned int)
+    case 'l': FD_READ(int32_t)
+    case 'L': FD_READ(uint32_t)
+    case 'q': FD_READ(long long)
+    case 'Q': FD_READ(unsigned long long)
+    case 'f': FD_READ(float)
+    default: FD_READ(double)
+    }
+#undef FD_READ
+}
+
+/// A struct as Foundation objects: a dictionary for a known struct, an array
+/// for any other.
+static id FDStructObject(FDStructType *type, const uint8_t *bytes) {
+    NSMutableDictionary *named = type.names ? [NSMutableDictionary dictionary] : nil;
+    NSMutableArray *items = type.names ? nil : [NSMutableArray array];
+    [type.fields enumerateObjectsUsingBlock:^(FDStructField *field, NSUInteger index, BOOL *stop) {
+        id item = field.nested ? FDStructObject(field.nested, bytes + field.offset) : FDScalarNumber(field.scalar, bytes + field.offset);
+        if (named) {
+            named[type.names[index]] = item;
+        } else {
+            [items addObject:item];
+        }
+    }];
+    return named ?: items;
+}
+
+/// The struct an NSValue holds and a copy of it, when it holds numbers only.
+static FDStructType *FDValueStructOnMain(NSValue *value, NSData *__strong *bytes) {
+    @try {
+        const char *type = value.objCType;
+        FDStructType *structType = type ? FDStructFor(type) : nil;
+        if (!structType) return nil;
+        NSMutableData *copy = [NSMutableData dataWithLength:structType.size];
+        [value getValue:copy.mutableBytes size:structType.size];
+        *bytes = copy;
+        return structType;
+    } @catch (id thrown) {
+        return nil;
+    } @catch (...) {
+        return nil;
+    }
+}
+
+/// What `$value` gives for an NSValue holding a struct of numbers, or nil.
+static id FDPlainValueOnMain(NSValue *value) {
+    NSData *bytes = nil;
+    FDStructType *type = FDValueStructOnMain(value, &bytes);
+    return type ? FDStructObject(type, bytes.bytes) : nil;
+}
+
+/// Whether every number in the struct, nested ones included, is a float, or
+/// every one a double.
+static BOOL FDCollectFloats(FDStructType *type, char *kind, NSUInteger *count) {
+    for (FDStructField *field in type.fields) {
+        if (field.nested) {
+            if (!FDCollectFloats(field.nested, kind, count)) return NO;
+            continue;
+        }
+        if ((field.scalar != 'f' && field.scalar != 'd') || (*kind && *kind != field.scalar)) return NO;
+        *kind = field.scalar;
+        *count += 1;
+    }
+    return YES;
+}
+
+/// How many of x0–x7 a struct argument takes on arm64: none for one to four
+/// floats or one to four doubles (a homogeneous floating-point aggregate,
+/// which goes in v registers or on the stack), one or two for any other
+/// struct of up to 16 bytes, and one for a larger struct, which is passed as
+/// a pointer to a copy.
+static NSUInteger FDStructIntegerRegisters(FDStructType *type) {
+    char kind = 0;
+    NSUInteger count = 0;
+    if (FDCollectFloats(type, &kind, &count) && count >= 1 && count <= 4) return 0;
+    if (type.size > 16) return 1;
+    return (type.size + 7) / 8;
+}
+
+/// Structs that hold anything but numbers, unions, C arrays, bit fields and
+/// pointer returns are refused before anything is sent. `raw` is the
+/// method's own type encoding, or nil; see FDRawTypesOnMain.
+static NSString *FDSignatureProblem(NSMethodSignature *signature, NSString *selector, NSString *raw) {
     const char *result = FDUnqualified(signature.methodReturnType);
-    if (!FDTypeIn(result, FDReturnTypes)) {
-        return [NSString stringWithFormat:@"%@ returns %@, which cannot be used here", selector, FDTypeDescription(result)];
+    if (!FDTypeIn(result, FDReturnTypes) && !FDStructFor(result)) {
+        return [NSString stringWithFormat:@"%@ returns %@, which cannot be used here", selector, FDTypeDescription(result, raw)];
     }
     for (NSUInteger index = 2; index < signature.numberOfArguments; index++) {
         const char *type = FDUnqualified([signature getArgumentTypeAtIndex:index]);
-        if (!FDTypeIn(type, FDArgumentTypes)) {
+        if (!FDTypeIn(type, FDArgumentTypes) && !FDStructFor(type)) {
             return [NSString stringWithFormat:@"Argument %lu of %@ is %@, which cannot be passed here", (unsigned long)(index - 1),
-                                              selector, FDTypeDescription(type)];
+                                              selector, FDTypeDescription(type, raw)];
         }
     }
     return nil;
+}
+
+/// The method's own type encoding, for a refusal, when the signature has a
+/// struct whose fields it does not list; nil otherwise.
+static NSString *FDRawTypesOnMain(id target, SEL selector, NSMethodSignature *signature) {
+    BOOL unlisted = NO;
+    for (NSInteger index = -1; index < (NSInteger)signature.numberOfArguments && !unlisted; index++) {
+        const char *type = FDUnqualified(index < 0 ? signature.methodReturnType : [signature getArgumentTypeAtIndex:(NSUInteger)index]);
+        unlisted = type[0] == '{' && !strchr(type, '=');
+    }
+    if (!unlisted) return nil;
+    Method method = class_getInstanceMethod(object_getClass(target), selector);
+    const char *types = method ? method_getTypeEncoding(method) : NULL;
+    return types ? @(types) : nil;
 }
 
 #if defined(__arm64__) || defined(__aarch64__)
@@ -206,6 +618,10 @@ static const NSUInteger FDIntegerArgumentRegisters = NSUIntegerMax;
 /// NSInvocation copies only its own one or two bytes into the register, so
 /// -1 would arrive as 255. Those arguments are sent as ints instead, which
 /// fills the same register and leaves every other argument where it was.
+/// Only arguments in registers are widened, so the registers before each
+/// are counted as arm64 assigns them: a struct takes the number
+/// FDStructIntegerRegisters gives, or sends the rest of the arguments to the
+/// stack when it no longer fits.
 /// Returns the signature to invoke with and adds the widened argument
 /// positions (counted from 0) to `widened`; the signature is unchanged when
 /// nothing needs widening, and nil when the widened one cannot be made.
@@ -216,6 +632,20 @@ static NSMethodSignature *FDWidenedSignature(NSMethodSignature *signature, NSMut
         const char *type = [signature getArgumentTypeAtIndex:index];
         const char *bare = FDUnqualified(type);
         if (bare[0] == 'f' || bare[0] == 'd') {
+            [types appendFormat:@"%s", type];
+            continue;
+        }
+        if (bare[0] == '{') {
+            FDStructType *structType = FDStructFor(bare);
+            if (!structType) {
+                [widened removeAllIndexes];
+                return nil;
+            }
+            NSUInteger needed = FDStructIntegerRegisters(structType);
+            if (needed > 0) {
+                BOOL fits = integerPosition < FDIntegerArgumentRegisters && needed <= FDIntegerArgumentRegisters - integerPosition;
+                integerPosition = fits ? integerPosition + needed : MAX(integerPosition, FDIntegerArgumentRegisters);
+            }
             [types appendFormat:@"%s", type];
             continue;
         }
@@ -310,7 +740,8 @@ static NSString *FDResolveOnMain(id target, NSString *spelled, NSUInteger given,
     return nil;
 }
 
-/// One argument or return value, large enough for every type let through.
+/// One argument or return value of any type but a struct, which gets a buffer
+/// of its own size.
 typedef union {
     bool asBool;
     char asChar;
@@ -344,6 +775,67 @@ static BOOL FDReportsFailure(const char *resultType, id resultObject, FDSlot con
         // BOOL is a signed char on Intel.
         return resultType[0] == @encode(BOOL)[0] && result->asChar == 0;
     }
+}
+
+/// Writes a number or boolean into a value of scalar `type` at `destination`,
+/// or returns why it cannot, worded to follow "Argument 1 of a: ". Integers
+/// must be whole and fit the type.
+static NSString *FDStoreScalar(char type, JSValue *value, void *destination) {
+    if (type == '\0' || !strchr(FDScalarTypes, type) || !(value.isNumber || value.isBoolean)) return @"must be a number or a boolean";
+    double number = value.isBoolean ? ([value toBool] ? 1 : 0) : [value toDouble];
+#define FD_WRITE(ctype, expression)                                                                                                        \
+    {                                                                                                                                      \
+        ctype stored = (expression);                                                                                                       \
+        memcpy(destination, &stored, sizeof stored);                                                                                       \
+        return nil;                                                                                                                        \
+    }
+    switch (type) {
+    case 'B': FD_WRITE(bool, [value toBool])
+    case 'd': FD_WRITE(double, number)
+    case 'f':
+        if (isfinite(number) && fabs(number) > FLT_MAX) return @"is too large for a float";
+        FD_WRITE(float, (float)number)
+    default: break;
+    }
+    // Converting a double outside an integer type's range is undefined, so
+    // the value is checked first. The top of a 64-bit range has no double;
+    // its nearest one (2^63 or 2^64, which is what NSNotFound or
+    // NSUIntegerMax reads as in JavaScript) stands for it.
+    double low = 0, high = 0;
+    switch (type) {
+    case 'c': low = CHAR_MIN; high = CHAR_MAX; break;
+    case 'C': high = UCHAR_MAX; break;
+    case 's': low = SHRT_MIN; high = SHRT_MAX; break;
+    case 'S': high = USHRT_MAX; break;
+    case 'i':
+    case 'l': low = INT32_MIN; high = INT32_MAX; break;
+    case 'I':
+    case 'L': high = UINT32_MAX; break;
+    case 'q': low = -0x1p63; high = 0x1p63; break;
+    default: high = 0x1p64; break;
+    }
+    if (!(number == floor(number) && number >= low && number <= high)) {
+        NSString *range;
+        switch (type) {
+        case 'q': range = [NSString stringWithFormat:@"%lld to %lld", LLONG_MIN, LLONG_MAX]; break;
+        case 'Q': range = [NSString stringWithFormat:@"0 to %llu", ULLONG_MAX]; break;
+        default: range = [NSString stringWithFormat:@"%.0f to %.0f", low, high]; break;
+        }
+        return [@"must be a whole number from " stringByAppendingString:range];
+    }
+    switch (type) {
+    case 'c': FD_WRITE(char, (char)number)
+    case 'C': FD_WRITE(unsigned char, (unsigned char)number)
+    case 's': FD_WRITE(short, (short)number)
+    case 'S': FD_WRITE(unsigned short, (unsigned short)number)
+    case 'i': FD_WRITE(int, (int)number)
+    case 'I': FD_WRITE(unsigned int, (unsigned int)number)
+    case 'l': FD_WRITE(int32_t, (int32_t)number)
+    case 'q': FD_WRITE(long long, number >= 0x1p63 ? LLONG_MAX : (long long)number)
+    case 'L': FD_WRITE(uint32_t, (uint32_t)number)
+    default: FD_WRITE(unsigned long long, number >= 0x1p64 ? ULLONG_MAX : (unsigned long long)number)
+    }
+#undef FD_WRITE
 }
 
 // MARK: - Refusals
@@ -921,67 +1413,127 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
         if (empty) return YES;
         [self fail:problem([NSString stringWithFormat:@"is a pointer (%s); only null can be passed", type])];
         return NO;
+    case '{': {
+        // `slot` is a zeroed buffer the size of the struct.
+        FDStructType *structType = FDStructFor(type);
+        NSString *issue = structType ? [self store:value struct:structType at:(uint8_t *)slot path:@""]
+                                     : [NSString stringWithFormat:@"is %@, which cannot be passed here", FDTypeDescription(type, nil)];
+        if (issue) {
+            [self fail:problem(issue)];
+            return NO;
+        }
+        return YES;
+    }
     default:
         break;
     }
-    if (!FDTypeIn(type, FDScalarTypes) || !(value.isNumber || value.isBoolean)) {
-        [self fail:problem(@"must be a number or a boolean")];
+    NSString *issue = FDStoreScalar(type[0], value, slot);
+    if (issue) {
+        [self fail:problem(issue)];
         return NO;
-    }
-    double number = value.isBoolean ? ([value toBool] ? 1 : 0) : [value toDouble];
-    switch (type[0]) {
-    case 'B': slot->asBool = [value toBool]; return YES;
-    case 'd': slot->asDouble = number; return YES;
-    case 'f':
-        if (isfinite(number) && fabs(number) > FLT_MAX) {
-            [self fail:problem(@"is too large for a float")];
-            return NO;
-        }
-        slot->asFloat = (float)number;
-        return YES;
-    default: break;
-    }
-    // Converting a double outside an integer type's range is undefined, so
-    // the value is checked first. The top of a 64-bit range has no double;
-    // its nearest one (2^63 or 2^64, which is what NSNotFound or
-    // NSUIntegerMax reads as in JavaScript) stands for it.
-    double low = 0, high = 0;
-    switch (type[0]) {
-    case 'c': low = CHAR_MIN; high = CHAR_MAX; break;
-    case 'C': high = UCHAR_MAX; break;
-    case 's': low = SHRT_MIN; high = SHRT_MAX; break;
-    case 'S': high = USHRT_MAX; break;
-    case 'i': low = INT_MIN; high = INT_MAX; break;
-    case 'I': high = UINT_MAX; break;
-    case 'l':
-    case 'q': low = -0x1p63; high = 0x1p63; break;
-    default: high = 0x1p64; break;
-    }
-    if (!(number == floor(number) && number >= low && number <= high)) {
-        NSString *range;
-        switch (type[0]) {
-        case 'l':
-        case 'q': range = [NSString stringWithFormat:@"%lld to %lld", LLONG_MIN, LLONG_MAX]; break;
-        case 'L':
-        case 'Q': range = [NSString stringWithFormat:@"0 to %llu", ULLONG_MAX]; break;
-        default: range = [NSString stringWithFormat:@"%.0f to %.0f", low, high]; break;
-        }
-        [self fail:problem([@"must be a whole number from " stringByAppendingString:range])];
-        return NO;
-    }
-    switch (type[0]) {
-    case 'c': slot->asChar = (char)number; break;
-    case 'C': slot->asUnsignedChar = (unsigned char)number; break;
-    case 's': slot->asShort = (short)number; break;
-    case 'S': slot->asUnsignedShort = (unsigned short)number; break;
-    case 'i': slot->asInt = (int)number; break;
-    case 'I': slot->asUnsignedInt = (unsigned int)number; break;
-    case 'l': slot->asLong = number >= 0x1p63 ? LONG_MAX : (long)number; break;
-    case 'q': slot->asLongLong = number >= 0x1p63 ? LLONG_MAX : (long long)number; break;
-    case 'L': slot->asUnsignedLong = number >= 0x1p64 ? ULONG_MAX : (unsigned long)number; break;
-    default: slot->asUnsignedLongLong = number >= 0x1p64 ? ULLONG_MAX : (unsigned long long)number; break;
     }
     return YES;
+}
+
+/// Whether a script value is an object literal or an object without a
+/// prototype, and not an Objective-C object, a function or a typed array.
+- (BOOL)isPlainObject:(JSValue *)value {
+    if (!value.isObject || value.isArray || value.isDate || [value[@"$handle"] isNumber]) return NO;
+    JSContextRef context = _context.JSGlobalContextRef;
+    JSObjectRef object = JSValueToObject(context, value.JSValueRef, NULL);
+    if (!object || JSObjectIsFunction(context, object)) return NO;
+    JSValueRef prototype = JSObjectGetPrototype(context, object);
+    return (JSValueIsNull(context, prototype) || (_objectPrototype && JSValueIsStrictEqual(context, prototype, _objectPrototype.JSValueRef))) &&
+           JSValueGetTypedArrayType(context, value.JSValueRef, NULL) == kJSTypedArrayTypeNone;
+}
+
+/// Writes a script value into a struct at `bytes`, which is zeroed: a plain
+/// object with exactly the named fields for a known struct, or an array of
+/// the fields in order for any struct. Returns why it cannot, worded to
+/// follow "Argument 1 of setFrame: ", or nil. `path` names the field being
+/// filled, empty for the argument itself.
+- (NSString *)store:(JSValue *)value struct:(FDStructType *)type at:(uint8_t *)bytes path:(NSString *)path {
+    if ([self stopped]) return @"was not converted because the run was stopped";
+    NSString *field = path.length ? [NSString stringWithFormat:@"field %@ ", path] : @"";
+    NSArray<FDStructField *> *fields = type.fields;
+    BOOL wrapped = value.isObject && [value[@"$handle"] isNumber];
+    if (value.isArray && !wrapped) {
+        double length = [value[@"length"] toDouble];
+        if (length != (double)fields.count) {
+            NSString *names = type.names ? [NSString stringWithFormat:@" (%@)", [type.names componentsJoinedByString:@", "]] : @"";
+            // An array's length is a whole number, but a proxy's may be anything.
+            NSString *got = isfinite(length) && length >= 0 && length == floor(length) ? [NSString stringWithFormat:@", got %.0f", length] : @"";
+            return [NSString stringWithFormat:@"%@must have %lu items%@%@", field, (unsigned long)fields.count, names, got];
+        }
+        for (NSUInteger index = 0; index < fields.count; index++) {
+            NSString *problem = [self store:[value valueAtIndex:index] field:fields[index] at:bytes path:FDFieldPath(path, type, index)];
+            if (problem) return problem;
+        }
+        return nil;
+    }
+    if (!type.names || ![self isPlainObject:value]) return [field stringByAppendingFormat:@"must be %@", FDStructExpectation(type)];
+    NSString *(^shape)(void) = ^NSString *(void) {
+        return [NSString stringWithFormat:@"%@ is %@", FDStructTitle(type), FDStructShape(type)];
+    };
+    for (NSUInteger index = 0; index < fields.count; index++) {
+        if (![value hasProperty:type.names[index]]) {
+            return [NSString stringWithFormat:@"is missing field %@; %@", FDFieldPath(path, type, index), shape()];
+        }
+    }
+    JSContextRef context = _context.JSGlobalContextRef;
+    JSPropertyNameArrayRef keys = JSObjectCopyPropertyNames(context, JSValueToObject(context, value.JSValueRef, NULL));
+    NSString *unknown = nil;
+    for (size_t index = 0; index < JSPropertyNameArrayGetCount(keys) && !unknown; index++) {
+        NSString *key = CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, JSPropertyNameArrayGetNameAtIndex(keys, index)));
+        if (![type.names containsObject:key]) unknown = key;
+    }
+    JSPropertyNameArrayRelease(keys);
+    if (unknown) {
+        NSString *named = path.length ? [NSString stringWithFormat:@"%@.%@", path, unknown] : unknown;
+        return [NSString stringWithFormat:@"has an unknown field %@; %@", named, shape()];
+    }
+    for (NSUInteger index = 0; index < fields.count; index++) {
+        NSString *problem = [self store:value[type.names[index]] field:fields[index] at:bytes path:FDFieldPath(path, type, index)];
+        if (problem) return problem;
+    }
+    return nil;
+}
+
+- (NSString *)store:(JSValue *)value field:(FDStructField *)field at:(uint8_t *)bytes path:(NSString *)path {
+    if (field.nested) return [self store:value struct:field.nested at:bytes + field.offset path:path];
+    if (!(value.isNumber || (field.scalar == 'B' && value.isBoolean))) {
+        return [NSString stringWithFormat:@"field %@ must be a number%@", path, field.scalar == 'B' ? @" or a boolean" : @""];
+    }
+    // NaN or an infinity in a frame or a transform would reach UIKit or Core
+    // Animation and fail there, outside this call.
+    if ((field.scalar == 'f' || field.scalar == 'd') && !isfinite([value toDouble])) {
+        return [NSString stringWithFormat:@"field %@ must be a finite number", path];
+    }
+    NSString *problem = FDStoreScalar(field.scalar, value, bytes + field.offset);
+    return problem ? [NSString stringWithFormat:@"field %@ %@", path, problem] : nil;
+}
+
+/// A struct as the script sees it: a plain object with the field names of a
+/// known struct, or an array of the fields in order.
+- (JSValue *)valueForStruct:(FDStructType *)type bytes:(const uint8_t *)bytes {
+    JSContext *context = _context;
+    JSValue *result = type.names ? [JSValue valueWithNewObjectInContext:context] : [JSValue valueWithNewArrayInContext:context];
+    [type.fields enumerateObjectsUsingBlock:^(FDStructField *field, NSUInteger index, BOOL *stop) {
+        JSValue *item;
+        if (field.nested) {
+            item = [self valueForStruct:field.nested bytes:bytes + field.offset];
+        } else {
+            NSNumber *number = FDScalarNumber(field.scalar, bytes + field.offset);
+            item = field.scalar == 'B' ? [JSValue valueWithBool:number.boolValue inContext:context]
+                                       : [JSValue valueWithDouble:number.doubleValue inContext:context];
+        }
+        if (type.names) {
+            result[type.names[index]] = item;
+        } else {
+            result[index] = item;
+        }
+    }];
+    return result;
 }
 
 // MARK: Natives
@@ -1075,10 +1627,12 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     NSUInteger given = [arguments[@"length"] toUInt32];
     __block NSString *resolved = nil;
     __block NSMethodSignature *signature = nil;
+    __block NSString *rawTypes = nil;
     FDOnMain(^{
         NSMethodSignature *found = nil;
         resolved = FDResolveOnMain(target, spelled, given, &found);
         signature = found;
+        if (resolved && found) rawTypes = FDRawTypesOnMain(target, NSSelectorFromString(resolved), found);
     });
     BOOL isClass = object_isClass(target);
     if (!signature || !resolved) {
@@ -1092,7 +1646,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
         if (refusal) return [self fail:refusal];
     }
     SEL selector = NSSelectorFromString(selectorName);
-    NSString *signatureProblem = FDSignatureProblem(signature, selectorName);
+    NSString *signatureProblem = FDSignatureProblem(signature, selectorName, rawTypes);
     if (signatureProblem) return [self fail:signatureProblem];
 
     NSUInteger expected = signature.numberOfArguments - 2;
@@ -1104,29 +1658,41 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
         return [self fail:message];
     }
 
-    // Both stay alive until the main thread is done with the invocation:
-    // the slots live in `storage` and the arguments are owned by `holds`.
-    // The slot after the arguments is where an error slot points.
+    // These stay alive until the main thread is done with the invocation:
+    // the slots live in `storage` at `offsets`, and the arguments are owned
+    // by `holds`. Each slot is an FDSlot or, for a struct, as large as the
+    // struct, and zeroed. The slot after the arguments is where an error
+    // slot points.
     NS_VALID_UNTIL_END_OF_SCOPE NSMutableArray *holds = [NSMutableArray array];
-    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *storage = [NSMutableData dataWithLength:(expected + 1) * sizeof(FDSlot)];
-    FDSlot *slots = storage.mutableBytes;
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *layout = [NSMutableData dataWithLength:(expected + 1) * sizeof(NSUInteger)];
+    NSUInteger *offsets = layout.mutableBytes;
+    NSUInteger total = 0;
+    for (NSUInteger index = 0; index <= expected; index++) {
+        const char *type = index < expected ? FDUnqualified([signature getArgumentTypeAtIndex:index + 2]) : "";
+        NSUInteger size = type[0] == '{' ? MAX(sizeof(FDSlot), FDTypeSize(type)) : sizeof(FDSlot);
+        offsets[index] = total;
+        total += (size + 15) / 16 * 16;
+    }
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *storage = [NSMutableData dataWithLength:total];
+    uint8_t *base = storage.mutableBytes;
+#define FD_SLOT(index) ((FDSlot *)(base + offsets[(index)]))
     // `given` is one short of `expected` only when the error slot is left out;
     // when it is passed, it must be null.
     for (NSUInteger index = 0; index < given; index++) {
         const char *type = [signature getArgumentTypeAtIndex:index + 2];
-        if (![self fill:&slots[index] type:type value:[arguments valueAtIndex:index] position:index + 1 selector:selectorName holds:holds]) {
+        if (![self fill:FD_SLOT(index) type:type value:[arguments valueAtIndex:index] position:index + 1 selector:selectorName holds:holds]) {
             return [self undefined];
         }
     }
-    if (errorSlot) slots[expected - 1].asPointer = &slots[expected].asPointer;
+    if (errorSlot) FD_SLOT(expected - 1)->asPointer = &FD_SLOT(expected)->asPointer;
     // A char or short argument is sent as an int; see FDWidenedSignature.
     NSMutableIndexSet *widened = [NSMutableIndexSet indexSet];
     NSMethodSignature *invoked = FDWidenedSignature(signature, widened);
     if (!invoked) return [self fail:[NSString stringWithFormat:@"The arguments of %@ could not be prepared", selectorName]];
     for (NSUInteger index = widened.firstIndex; index != NSNotFound; index = [widened indexGreaterThanIndex:index]) {
         BOOL isChar = FDUnqualified([signature getArgumentTypeAtIndex:index + 2])[0] == 'c';
-        int wide = isChar ? (int)(signed char)slots[index].asChar : (int)slots[index].asShort;
-        slots[index].asInt = wide;
+        int wide = isChar ? (int)(signed char)FD_SLOT(index)->asChar : (int)FD_SLOT(index)->asShort;
+        FD_SLOT(index)->asInt = wide;
     }
     // Keys and formats are checked on the main thread, where any collection
     // the script holds is touched.
@@ -1139,6 +1705,14 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     }
 
     const char *resultType = FDUnqualified(signature.methodReturnType);
+    // A struct result is copied out of the invocation into a buffer of its size.
+    FDStructType *resultStruct = resultType[0] == '{' ? FDStructFor(resultType) : nil;
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableData *structResult =
+        resultStruct ? [NSMutableData dataWithLength:MAX(signature.methodReturnLength, resultStruct.size)] : nil;
+    uint8_t *structBytes = structResult.mutableBytes;
+    if (resultType[0] == '{' && !resultStruct) {
+        return [self fail:[NSString stringWithFormat:@"%@ returns %@, which cannot be used here", selectorName, FDTypeDescription(resultType, nil)]];
+    }
     BOOL owned = FDReturnsOwned(selectorName);
     BOOL placeholder = FDInFamily(selectorName, @"alloc");
     // An initializer consumes its receiver and the script keeps its own
@@ -1154,7 +1728,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
                 __block NSString *keyRefusal = nil;
                 @try {
                     [keyArguments enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
-                        id argument = (__bridge id)slots[index].asPointer;
+                        id argument = (__bridge id)FD_SLOT(index)->asPointer;
                         keyRefusal = (FDNamesKeys(parts, index) ? FDKeysRefusalOnMain(argument, NO) : nil)
                                          ?: (takesFormats ? FDFormatsRefusalOnMain(argument) : nil);
                         *stop = keyRefusal != nil;
@@ -1173,7 +1747,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
             invocation.target = target;
             invocation.selector = selector;
             for (NSUInteger index = 0; index < expected; index++) {
-                [invocation setArgument:&slots[index] atIndex:(NSInteger)(index + 2)];
+                [invocation setArgument:FD_SLOT(index) atIndex:(NSInteger)(index + 2)];
             }
             if (consumesReceiver) (void)CFBridgingRetain(target);
             @try {
@@ -1188,6 +1762,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
                     if (!placeholder && resultObject && FDIsKind(resultObject, NSString.class)) resultObject = [resultObject copy];
                     break;
                 }
+                case '{': [invocation getReturnValue:structBytes]; break;
                 case '*': {
                     const char *raw = NULL;
                     [invocation getReturnValue:&raw];
@@ -1209,7 +1784,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
                     // The method left an autoreleased error here, if any: it
                     // is retained before this pool drains and kept until its
                     // message is read.
-                    NSError *error = (__bridge NSError *)slots[expected].asPointer;
+                    NSError *error = (__bridge NSError *)FD_SLOT(expected)->asPointer;
                     if (error && FDIsKind(error, NSError.class) && FDReportsFailure(resultType, resultObject, &result)) {
                         NSString *message = error.localizedDescription;
                         raised = message.length ? [message copy] : [NSString stringWithFormat:@"%@ failed", selectorName];
@@ -1224,6 +1799,7 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
             }
         }
     });
+#undef FD_SLOT
     if (raised) {
         FDReleaseOnMain(&resultObject);
         return [self fail:raised];
@@ -1232,8 +1808,11 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     JSContext *context = _context;
     switch (resultType[0]) {
     case 'v': return [self undefined];
+    case '{': return [self valueForStruct:resultStruct bytes:structBytes];
     case '@':
     case '#': {
+        // An NSValue stays wrapped, so it can be passed on as it is; $value
+        // or its own getter (CGRectValue) gives the struct.
         JSValue *value = resultType[0] == '#' && resultObject ? [self wrap:resultObject]
                                                               : [self valueForObject:resultObject keepWrapped:placeholder];
         // When the result was not kept (a value, or too many objects held),
@@ -1250,8 +1829,8 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
     case 'S': return [JSValue valueWithUInt32:result.asUnsignedShort inContext:context];
     case 'i': return [JSValue valueWithInt32:result.asInt inContext:context];
     case 'I': return [JSValue valueWithUInt32:result.asUnsignedInt inContext:context];
-    case 'l': return [JSValue valueWithDouble:(double)result.asLong inContext:context];
-    case 'L': return [JSValue valueWithDouble:(double)result.asUnsignedLong inContext:context];
+    case 'l': return [JSValue valueWithInt32:result.asInt inContext:context];
+    case 'L': return [JSValue valueWithUInt32:result.asUnsignedInt inContext:context];
     case 'q': return [JSValue valueWithDouble:(double)result.asLongLong inContext:context];
     case 'Q': return [JSValue valueWithDouble:(double)result.asUnsignedLongLong inContext:context];
     case 'f': return [JSValue valueWithDouble:result.asFloat inContext:context];

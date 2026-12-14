@@ -105,9 +105,12 @@ struct ScriptRunnerTests {
     }
 
     @Test
-    func `structs pointers blocks and variadic calls are refused by type`() async {
-        #expect(await ScriptTest.error("ObjC.classes.UIScreen.mainScreen().bounds()").contains("bounds returns a struct (CGRect)"))
-        #expect(await ScriptTest.error("ObjC.classes.UIView.new().setFrame_(null)").contains("Argument 1 of setFrame: is a struct (CGRect)"))
+    func `structs cross as plain objects while pointers blocks and variadic calls are refused by type`() async {
+        let bounds = "var b = ObjC.classes.UIScreen.mainScreen().bounds();\n[b.origin.x, b.origin.y, b.size.width > 0, b.size.height > 0, Object.keys(b), Object.keys(b.size)]"
+        #expect(await ScriptTest.value(bounds) == #"[0,0,true,true,["origin","size"],["width","height"]]"#)
+        let frame = "var v = ObjC.classes.UIView.new();\nv.setFrame_({origin: {x: 1, y: 2}, size: {width: 3, height: 4}});\nv.frame()"
+        #expect(await ScriptTest.value(frame) == #"{"origin":{"x":1,"y":2},"size":{"width":3,"height":4}}"#)
+        #expect(await ScriptTest.error("ObjC.classes.UIView.new().setFrame_(null)").contains("Argument 1 of setFrame: must be a CGRect like {origin: {x, y}, size: {width, height}}"))
         #expect(await ScriptTest.error("ObjC.classes.NSData.dataWithBytes_length_('abc', 3)").contains("Argument 1 of dataWithBytes:length: is a pointer (^v)"))
         #expect(await ScriptTest.error("ObjC.classes.NSString.stringWithFormat_('%@', 'x')").contains("variadic methods are not supported"))
         #expect(await ScriptTest.error("ObjC.classes.NSArray.array().enumerateObjectsUsingBlock_(function () {})").contains("block"))
@@ -818,8 +821,8 @@ struct ScriptToolTests {
             ("var = ;", nil, "SyntaxError"),
             ("if (true) {", nil, "SyntaxError"),
             ("ObjC.classes.NSObject.new().retain()", nil, "retain is not allowed: memory cannot be managed by hand here"),
-            ("ObjC.classes.UIScreen.mainScreen().bounds()", nil, "bounds returns a struct (CGRect), which cannot be used here"),
-            ("ObjC.classes.UIView.new().setFrame_(null)", nil, "Argument 1 of setFrame: is a struct (CGRect), which cannot be passed here"),
+            ("ObjC.classes.UIView.new().setFrame_({origin: {x: 1, y: 2}})", nil, "Argument 1 of setFrame: is missing field size; a CGRect is {origin: {x, y}, size: {width, height}}"),
+            ("ObjC.classes.UIView.new().setFrame_(null)", nil, "Argument 1 of setFrame: must be a CGRect like {origin: {x, y}, size: {width, height}}, or an array of its fields in order"),
             ("ObjC.classes.NSMutableArray.new().addObject_({$handle: 987654})", nil, "Argument 1 of addObject: is not an object received in this run"),
             ("ObjC.classes.NSObject.new().hidden = true", nil, "Properties cannot be set on Objective-C objects"),
             ("FlowDown.readConversation()", nil, String(localized: "readConversation needs a conversation id or link, such as readConversation(list[0].id).")),
@@ -838,6 +841,12 @@ struct ScriptToolTests {
         }
         // A host call made after the run was stopped ends with this, though the time limit's message replaces it.
         #expect(!ScriptToolText.mentionsScript(ScriptConversationAPI.stoppedError.localizedDescription))
+
+        // Struct results and arguments, refused before, now come back as plain objects.
+        let bounds = try await tool.execute(ModelToolArguments(object: ["script": "ObjC.classes.UIScreen.mainScreen().bounds()"]), context: .headless)
+        #expect(bounds.text.hasPrefix(#"Result: {"origin":{"x":0,"y":0},"size":{"width":"#) && !ScriptToolText.mentionsScript(bounds.text), "\(bounds.text)")
+        let frame = try await tool.execute(ModelToolArguments(object: ["script": "var v = ObjC.classes.UIView.new();\nv.setFrame_([[1, 2], [3, 4]]);\nv.frame()"]), context: .headless)
+        #expect(frame.text == #"Result: {"origin":{"x":1,"y":2},"size":{"width":3,"height":4}}"#)
     }
 
     @Test @MainActor
