@@ -24,6 +24,11 @@ import UIKit
 
         @objc override func escapePressed() {
             guard presentedViewController == nil else { return }
+            // A running evaluation asks before leaving, the same as its Back button.
+            if let status = content.topViewController as? EvaluationStatusController {
+                status.backTapped()
+                return
+            }
             if content.viewControllers.count > 1 { content.popViewController(animated: true) } else { dismiss(animated: true) }
         }
 

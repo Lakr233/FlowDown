@@ -150,7 +150,7 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
         if let nav = navigationController, nav.viewControllers.first != self { nav.popViewController(animated: true) } else { dismiss(animated: true) }
     }
 
-    @objc private func backTapped() {
+    @objc func backTapped() {
         guard session.isRunning else {
             exitScreen()
             return
