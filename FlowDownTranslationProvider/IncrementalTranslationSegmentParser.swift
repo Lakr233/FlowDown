@@ -1,6 +1,5 @@
 import ChatClientKit
 import Foundation
-import ServerEvent
 
 struct IncrementalTranslationSegmentParser: Sendable {
     private enum Phase: Sendable { case expectRoot, keyOrEnd, key, colon, value, segmentsArray, field(isTranslated: Bool), skip(returnToArray: Bool), done }

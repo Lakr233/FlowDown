@@ -2,7 +2,6 @@ import ChatClientKit
 import Foundation
 import GPTEncoder
 import MLX
-import ServerEvent
 import Storage
 import UIKit
 

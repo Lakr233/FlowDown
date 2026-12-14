@@ -2,7 +2,6 @@ import ChatClientKit
 import Combine
 import Foundation
 import FoundationModels
-import ServerEvent
 @preconcurrency import Storage
 
 #if compiler(>=6.4)
