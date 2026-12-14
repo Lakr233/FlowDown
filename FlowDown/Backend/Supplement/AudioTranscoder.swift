@@ -57,6 +57,11 @@ enum AudioTranscoder {
         let inputURL = provided.map { directory.appendingPathComponent("input").appendingPathExtension($0) } ?? directory.appendingPathComponent("input")
         try data.write(to: inputURL, options: .atomic)
         let sourceURL = try await resolveSourceURL(for: data, originalURL: inputURL, providedExtension: provided, workingDirectory: directory)
+        if output == .compressedQualityWAV {
+            do { return try convertToWAVInOnePass(sourceURL, sampleRate: output.targetSampleRate) } catch {
+                Logger.app.errorFile("one-pass WAV conversion failed, falling back to the asset reader: \(error.localizedDescription)")
+            }
+        }
 
         let asset = AVURLAsset(url: sourceURL)
         guard try await asset.load(.isExportable), let track = try await asset.loadTracks(withMediaType: .audio).first else {
@@ -75,6 +80,76 @@ enum AudioTranscoder {
             asset: asset, track: track, sampleRate: output.targetSampleRate,
             channelCount: output.targetChannelCount(from: detectedChannels), output: output, workingDirectory: directory,
         )
+    }
+
+    /// Requests send a stored clip as WAV again on every turn, so the same clip must give the same bytes each time.
+    /// `AVAssetReader` resamples in pieces whose size depends on timing, and drops the converter's last frames when it
+    /// hands the audio over in two pieces: the same clip came out 919 or 929 frames long. Here the file is read in fixed
+    /// pieces and resampled by one converter with fixed settings, and the WAV header is written here.
+    private static func convertToWAVInOnePass(_ url: URL, sampleRate: Double) throws -> Result {
+        let file = try AVAudioFile(forReading: url)
+        let inputFormat = file.processingFormat
+        let pieceFrames: AVAudioFrameCount = 16384
+        guard file.length > 0,
+              let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: pieceFrames),
+              let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true),
+              let converter = AVAudioConverter(from: inputFormat, to: outputFormat)
+        else { throw AudioTranscoderError.readerWriterFailed("Unable to set up the WAV conversion") }
+        converter.downmix = true
+        converter.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Normal
+        converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+
+        var pcm = Data()
+        var readError: Error?
+        var finished = false
+        while true {
+            guard let piece = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 4096) else { throw AudioTranscoderError.readerWriterFailed("Unable to allocate audio buffer") }
+            var convertError: NSError?
+            let status = converter.convert(to: piece, error: &convertError) { _, inputStatus in
+                guard !finished, file.framePosition < file.length else {
+                    finished = true
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                do { try file.read(into: input, frameCount: pieceFrames) } catch {
+                    readError = error
+                    finished = true
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                inputStatus.pointee = .haveData
+                return input
+            }
+            if let readError { throw readError }
+            if status == .error { throw convertError ?? AudioTranscoderError.readerWriterFailed("Audio conversion failed") }
+            if piece.frameLength > 0, let samples = piece.int16ChannelData {
+                pcm.append(Data(bytes: samples[0], count: Int(piece.frameLength) * MemoryLayout<Int16>.size))
+            }
+            if status == .endOfStream || piece.frameLength == 0 { break }
+        }
+        guard !pcm.isEmpty else { throw AudioTranscoderError.readerWriterFailed("No audio frames were converted") }
+        let frames = pcm.count / MemoryLayout<Int16>.size
+        return Result(data: wavFile(pcm: pcm, sampleRate: Int(sampleRate), channelCount: 1), duration: Double(frames) / sampleRate, format: "wav")
+    }
+
+    /// A 44-byte RIFF header for 16-bit little-endian PCM, then the samples.
+    private static func wavFile(pcm: Data, sampleRate: Int, channelCount: Int) -> Data {
+        var data = Data(capacity: 44 + pcm.count)
+        func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        data.append(contentsOf: Array("RIFF".utf8))
+        append(UInt32(36 + pcm.count))
+        data.append(contentsOf: Array("WAVEfmt ".utf8))
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(channelCount))
+        append(UInt32(sampleRate))
+        append(UInt32(sampleRate * channelCount * 2))
+        append(UInt16(channelCount * 2))
+        append(UInt16(16))
+        data.append(contentsOf: Array("data".utf8))
+        append(UInt32(pcm.count))
+        data.append(pcm)
+        return data
     }
 
     private static func exportUsingAssetExportSession(asset: AVAsset, output: OutputFormat, workingDirectory: URL) async throws -> Result? {

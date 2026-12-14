@@ -611,36 +611,34 @@ struct PromptCacheTests {
         }
     }
 
-    // MARK: 8. Audio is converted to WAV again every turn (known issue)
+    // MARK: 8. Audio goes out as the same bytes every turn
 
-    /// An audio clip is stored as recorded and converted to 8 kHz WAV each time a request is built. That conversion does not
-    /// always give the same bytes (seen: 5954 bytes, then 5934 twice, for the same clip), and then the next turn resends the
-    /// clip with other bytes and the cache resets. Recorded as a known issue until the conversion is made stable.
+    /// A stored clip is converted to 8 kHz WAV again each time a request is built. The asset reader gave this clip 919 or 929
+    /// frames depending on timing, so a later turn could resend it with other bytes and reset the cache.
     @Test @MainActor
-    func `an audio clip is converted again every turn and can come out with other bytes`() async throws {
+    func `an audio clip is converted to the same bytes every turn`() async throws {
         let clip = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Fixtures/sample.m4a"))
         var sizes: [Int] = []
         var converted: Set<Data> = []
         for _ in 0 ..< 10 {
-            let data = try await AudioTranscoder.transcode(data: clip, fileExtension: "m4a", output: .compressedQualityWAV).data
-            sizes.append(data.count)
-            converted.insert(data)
+            let result = try await AudioTranscoder.transcode(data: clip, fileExtension: "m4a", output: .compressedQualityWAV)
+            #expect(result.format == "wav" && result.duration > 0)
+            sizes.append(result.data.count)
+            converted.insert(result.data)
         }
         NSLog("PROMPT_CACHE_AUDIO clip=%ld bytes, 10 conversions: wav sizes %@, distinct results %ld", clip.count, sizes.map { String($0) }.joined(separator: ","), converted.count)
+        #expect(converted.count == 1, "converting the same clip gave different bytes: \(sizes)")
 
         try await Harness.run(capabilities: [.auditory]) { h in
             let attachment = RichEditorView.Object.Attachment(type: .audio, name: "sample.m4a", previewImage: .init(), imageRepresentation: clip, textRepresentation: "", storageSuffix: UUID().uuidString)
-            let first = try #require(try await h.send("What do you hear?", attachments: [attachment], tools: false).first)
-            let second = try #require(try await h.send("And now?", tools: false).first)
-            let third = try #require(try await h.send("Once more.", tools: false).first)
-            #expect(String(decoding: first.wire, as: UTF8.self).contains("input_audio"))
-            let continues = try WireJSON.continues(first.wire, into: second.wire) && WireJSON.continues(second.wire, into: third.wire)
-            NSLog("PROMPT_CACHE_AUDIO three turns: requests continue=%@, hints=%@", String(continues), h.hints.joined(separator: " | "))
-            withKnownIssue("the WAV conversion of a stored clip is not always byte-identical", isIntermittent: true) {
-                #expect(converted.count == 1, "converting the same clip gave different bytes")
-                #expect(continues)
-                #expect(h.hints.isEmpty)
-            }
+            var wires: [Data] = []
+            wires.append(try #require(try await h.send("What do you hear?", attachments: [attachment], tools: false).first).wire)
+            for turn in 2 ... 10 { wires.append(try #require(try await h.send("Turn \(turn).", tools: false).first).wire) }
+            let text = String(decoding: wires[0], as: UTF8.self)
+            let sent = converted.first?.base64EncodedString() ?? "missing"
+            #expect(text.contains("input_audio") && (text.contains(sent) || text.contains(sent.replacingOccurrences(of: "/", with: #"\/"#))))
+            for (previous, next) in zip(wires, wires.dropFirst()) { #expect(try WireJSON.continues(previous, into: next)) }
+            #expect(h.hints.isEmpty)
         }
     }
 
