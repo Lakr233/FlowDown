@@ -183,11 +183,10 @@ enum InferenceIntentHandler {
 
         var activeHeadlessToolSet: ModelToolSet?
         var toolDefinitions: [ChatRequestBody.Tool]?
-        var toolChoice: ChatRequestBody.ToolChoice?
 
         if let forcedTool = options.forcedTool {
+            // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
             toolDefinitions = [forcedTool]
-            if case let .function(name, _, _, _) = forcedTool { toolChoice = .function(name: name) }
         } else if options.enableWebReader, modelCapabilities.contains(.tool) {
             let toolSet = dependencies.webReaderToolSet()
             if !toolSet.isEmpty {
@@ -212,7 +211,7 @@ enum InferenceIntentHandler {
             toolRequests = []
 
             do {
-                let stream = try await dependencies.streamingInfer(modelIdentifier, requestMessages, toolDefinitions, toolChoice)
+                let stream = try await dependencies.streamingInfer(modelIdentifier, requestMessages, toolDefinitions, nil)
                 for try await chunk in stream {
                     switch chunk {
                     case let .text(value): content += value

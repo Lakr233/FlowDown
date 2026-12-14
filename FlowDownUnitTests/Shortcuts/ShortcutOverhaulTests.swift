@@ -270,8 +270,7 @@ struct ShortcutOverhaulTests {
     @MainActor
     func `classify with list extract structured info and template conversation creation`() async throws {
         try await STTest.withDependencies(STTest.dependencies(capabilities: [.tool]) { _, _, tools, choice in
-            #expect(tools?.count == 1)
-            if case .function(name: "submit_classification") = choice {} else { Issue.record("Expected forced submit_classification tool choice") }
+            #expect(tools?.count == 1 && choice == nil)
             return makeResponseStream([.tool(ToolRequest(id: "c1", name: "submit_classification", args: #"{"label":"urgent"}"#))])
         }) {
             let value = try await STTest.make(ClassifyWithListIntent()) {

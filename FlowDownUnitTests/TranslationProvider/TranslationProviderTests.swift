@@ -4,7 +4,6 @@ import Combine
 import Foundation
 import Observation
 import os
-import ServerEvent
 @preconcurrency import Storage
 import Testing
 import UIKit
