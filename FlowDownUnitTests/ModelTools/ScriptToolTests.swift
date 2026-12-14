@@ -585,10 +585,14 @@ struct ScriptToolTests {
         #if targetEnvironment(macCatalyst)
             #expect(output.text == "Result: null")
         #else
-            let live = try #require(SharedFiles.folderURL())
-            #expect(output.text == "Result: \(live.path)" && MTFlowDownScriptTool.sharedFolderPath() == live.path)
-            var isDirectory: ObjCBool = false
-            #expect(FileManager.default.fileExists(atPath: live.path, isDirectory: &isDirectory) && isDirectory.boolValue)
+            // Builds without the App Group entitlement, as on CI, have no container, and the function returns null.
+            if let live = SharedFiles.folderURL() {
+                #expect(output.text == "Result: \(live.path)" && MTFlowDownScriptTool.sharedFolderPath() == live.path)
+                var isDirectory: ObjCBool = false
+                #expect(FileManager.default.fileExists(atPath: live.path, isDirectory: &isDirectory) && isDirectory.boolValue)
+            } else {
+                #expect(output.text == "Result: null" && MTFlowDownScriptTool.sharedFolderPath() == nil)
+            }
         #endif
         let names = try await tool.execute(ModelToolArguments(object: ["script": "Object.keys(FlowDown).sort().join(',')"]), context: .headless)
         #expect(names.text == "Result: listConversations,readConversation,searchConversations,sharedFolder")
