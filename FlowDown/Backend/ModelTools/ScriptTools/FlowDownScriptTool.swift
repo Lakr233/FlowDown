@@ -25,7 +25,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     var toolName: String { "flowdown_script" }
     var toolDescription: String {
         """
-        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
+        Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, to read and change files in the user's shared folder, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
         Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
         \(Self.sharedFolderSentence)
 
@@ -40,6 +40,19 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         var chat = FlowDown.readConversation(next.id);
         return next.link + ' (last active ' + next.lastActive + ')\\n' + chat.text;
 
+        Files: these FlowDown functions work in the shared folder only, with paths relative to it such as notes/a.txt ('' is the folder itself). Absolute paths, .. parts and links that lead out of the folder are refused. Like the conversation functions they return plain objects right away and throw on failure; on a Mac every one of them throws.
+        - FlowDown.listFolder(path) returns [{name, path, type, size, modified}] for the files and folders in path, type being "file" or "folder"; hidden files are left out.
+        - FlowDown.readText(path, {startLine, lineCount}) returns {path, text, startLine, endLine, totalLines, nextStartLine}: lineCount lines (default all) from startLine (default 1, the first line). A long file comes back in parts: while nextStartLine is not null, call again with it as startLine.
+        - FlowDown.writeText(path, text) creates or overwrites a UTF-8 text file, and any missing folders above it, and returns {path, created, size}.
+        - FlowDown.replaceText(path, oldText, newText) replaces oldText, which must occur exactly once in the file (copy it from readText), and returns {path, line, size}, line being where the change starts.
+        - FlowDown.moveItem(path, newPath) moves or renames a file or folder, creating missing folders above newPath, and returns {path, newPath}; nothing may be at newPath yet.
+        - FlowDown.deleteItem(path) deletes a file, or a folder with everything in it, and returns {path, deleted}.
+        - FlowDown.createFolder(path) creates a folder and any missing folders above it, and returns {path, created}, created being false when it was already there.
+        - FlowDown.readImage(path) attaches the picture to this tool result, so you see it after the run, and returns {path, width, height}.
+        - FlowDown.readDocument(path, {startLine, lineCount, startPage}) returns the text of a PDF, plain text, Markdown or source code file like readText. A PDF without text is attached to this tool result as pictures instead, up to \(ScriptFileAPI.maxPDFPages) pages from startPage (default 1). Word documents, spreadsheets and other formats are not supported yet.
+        Example, writing several lines: quote each line and join them, since a line break inside quotes is an error.
+        FlowDown.writeText('notes/plan.md', ['# Plan', '', "- Call Sam's office", '- Say "hi"'].join('\\n'));
+
         Objective-C: ObjC.use('UIScreen') or ObjC.classes.UIScreen gives a class. Methods are called by name: an underscore stands for a colon (dict.setValue_forKey_(1, 'k')), a bare name takes one colon per argument (array.objectAtIndex(0)), and a quoted selector is used as written (dict['setValue:forKey:'](1, 'k')). Methods ending in error: can be called without the error argument; a failure throws with Apple's message.
         Strings, numbers, booleans and dates come back as JavaScript values and nil as null; other objects stay wrapped: $value converts a collection, $class names the class, $isClass tells a class from an instance. JavaScript arrays and objects are converted where an object is expected.
         Structs of numbers come back as plain objects and are passed the same way: CGRect {origin: {x, y}, size: {width, height}} as in view.setFrame_({origin: {x: 0, y: 0}, size: {width: 100, height: 40}}), CGPoint {x, y}, CGSize {width, height}, NSRange {location, length}; other structs of numbers are arrays of their fields in order. An NSValue stays wrapped, and $value gives its struct as a plain object.
@@ -53,25 +66,45 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     /// repo stays free of CJK characters.
     static let sharedFolderSentence = "The user's shared folder is called FlowDown (\u{6D6E}\u{671B} in Chinese) in the Files app, and it is what the user means by the shared folder or files in the Files app: FlowDown.sharedFolder() returns its absolute path, or null on a Mac, where there is none."
 
-    /// `FlowDown.sharedFolder()`: the folder the Files app shows as FlowDown on iPhone and iPad, created when missing.
-    /// Null on Mac Catalyst, which has no such folder, and when the App Group container is unavailable.
-    static let sharedFolderFunction: ScriptHostBlock = { _ in
-        guard let path = MTFlowDownScriptTool.sharedFolderPath() else { return NSNull() }
-        return path
+    /// The shared folder the file functions work in; nil when there is none.
+    private let sharedFolder: @Sendable () -> URL?
+    /// Runs after a file function changed the folder.
+    private let filesDidChange: @Sendable () -> Void
+
+    /// Works in the folder the Files app shows as FlowDown.
+    convenience init() {
+        self.init(sharedFolder: { MTFlowDownScriptTool.sharedFolderURL() }, filesDidChange: MTFlowDownScriptTool.signalFilesChanged)
     }
 
-    static func sharedFolderPath() -> String? {
+    /// Works in `sharedFolder` instead; tests pass a folder of their own, or nil for a device without one.
+    init(sharedFolder: @escaping @Sendable () -> URL?, filesDidChange: @escaping @Sendable () -> Void = {}) {
+        self.sharedFolder = sharedFolder
+        self.filesDidChange = filesDidChange
+    }
+
+    /// The folder the Files app shows as FlowDown on iPhone and iPad, created when missing.
+    /// Nil on Mac Catalyst, which has no such folder, and when the App Group container is unavailable.
+    static func sharedFolderURL() -> URL? {
         #if targetEnvironment(macCatalyst)
             return nil
         #else
             guard let url = SharedFiles.folderURL() else { return nil }
-            return (try? SharedFiles.prepareFolder(at: url))?.path
+            return try? SharedFiles.prepareFolder(at: url)
         #endif
     }
 
-    /// The functions of the `FlowDown` global: the conversation functions and `sharedFolder`.
-    static func flowDownFunctions(_ conversations: ScriptConversationAPI) -> [String: ScriptHostBlock] {
-        conversations.functions.merging(["sharedFolder": sharedFolderFunction]) { current, _ in current }
+    static func sharedFolderPath() -> String? { sharedFolderURL()?.path }
+
+    /// Tells Files to look at the folder again after a run changed it.
+    static let signalFilesChanged: @Sendable () -> Void = {
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.signalChanges()
+        #endif
+    }
+
+    /// The functions of the `FlowDown` global: the conversation functions, `sharedFolder` and the file functions.
+    static func flowDownFunctions(_ conversations: ScriptConversationAPI, files: ScriptFileAPI) -> [String: ScriptHostBlock] {
+        conversations.functions.merging(files.functions) { current, _ in current }
     }
 
     var parameters: [ModelToolParameter] {
@@ -103,9 +136,13 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput {
         let request = try Self.parse(arguments)
         let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
-        let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations)])
+        let files = ScriptFileAPI(root: sharedFolder, didChange: filesDidChange)
+        let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations, files: files)])
         try Task.checkCancellation()
-        return try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations)
+        var output = try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations)
+        // Pictures the run read go with its result; the conversation compresses and stores them once, as tool images.
+        output.images = files.images
+        return output
     }
 
     static func parse(_ arguments: ModelToolArguments) throws -> Request {

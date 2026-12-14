@@ -85,6 +85,106 @@ struct PromptCacheTests {
         }
     }
 
+    @Test @MainActor
+    func `ten turns of file work through Advanced Features, with pictures, a parallel call, a denial, a failure and a relaunch, keep every request a byte prefix of the next and add no hint`() async throws {
+        typealias F = ScriptFileFixtures
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        try F.write("First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n", to: "a.txt", in: root)
+        try F.write(PromptCacheTools.wideImage, to: "photos/wide.png", in: root)
+        try F.write(F.scannedPDF(pages: 1), to: "scan.pdf", in: root)
+        try F.write(F.textPDF(["Quarterly report"]), to: "report.pdf", in: root)
+        try await Harness.run(tools: [MTFlowDownScriptTool(sharedFolder: { root }), PromptCacheTools.lookup]) { h in
+            var turns: [[Harness.Request]] = []
+            turns.append(try await h.send("Read a.txt.", replies: [
+                [Self.scriptCall("call_read", "FlowDown.readText('a.txt').text", reason: "Read a.txt")],
+                [.text("It has three paragraphs.")],
+            ]))
+            turns.append(try await h.send("What is in photos/wide.png?", replies: [
+                [Self.scriptCall("call_image", "var p = FlowDown.readImage('photos/wide.png');\np.width + 'x' + p.height", reason: "Look at the picture")],
+                [.text("A wide strip of noise.")],
+            ]))
+            turns.append(try await h.send("Write a plan.", replies: [
+                [Self.scriptCall("call_write", "FlowDown.writeText('notes/plan.md', ['# Plan', '', '- One'].join('\\n')).size", reason: "Write the plan")],
+                [.text("Written.")],
+            ]))
+            turns.append(try await h.send("Change the second paragraph of a.txt.", replies: [
+                [Self.scriptCall("call_replace", "FlowDown.replaceText('a.txt', 'Second paragraph.', 'Second paragraph, changed.').line", reason: "Change it")],
+                [.text("Changed.")],
+            ]))
+            turns.append(try await h.send("List the folder, read the plan and look it up.", replies: [
+                [
+                    .text("Doing all three."),
+                    Self.scriptCall("call_list", "FlowDown.listFolder('').map(function (item) { return item.path }).join(', ')", reason: "List the folder"),
+                    Self.scriptCall("call_plan", "FlowDown.readText('notes/plan.md').text", reason: "Read the plan"),
+                    .tool(ToolRequest(id: "call_lookup", name: "lookup", args: #"{"query":"plan"}"#)),
+                ],
+                [.text("Four items and a plan.")],
+            ]))
+            h.relaunch()
+            // Require Confirmation asks before the whole run, and the harness declines.
+            ModelToolAuthorization.requiresConfirmation = true
+            turns.append(try await h.send("Delete a.txt.", replies: [
+                [Self.scriptCall("call_delete", "FlowDown.deleteItem('a.txt')", reason: "Delete a.txt")],
+                [.text("I was not allowed to.")],
+            ]))
+            ModelToolAuthorization.requiresConfirmation = false
+            turns.append(try await h.send("Read missing.txt.", replies: [
+                [Self.scriptCall("call_missing", "FlowDown.readText('missing.txt')", reason: "Read missing.txt")],
+                [.text("It does not exist.")],
+            ]))
+            turns.append(try await h.send("Read scan.pdf.", replies: [
+                [Self.scriptCall("call_scan", "FlowDown.readDocument('scan.pdf').note", reason: "Read the scan")],
+                [.text("A colored box and a line.")],
+            ]))
+            turns.append(try await h.send("Read report.pdf.", replies: [
+                [Self.scriptCall("call_report", "FlowDown.readDocument('report.pdf').text", reason: "Read the report")],
+                [.text("A quarterly report.")],
+            ]))
+            turns.append(try await h.send("Thanks.", replies: [[.text("You are welcome.")]]))
+
+            #expect(h.hints.isEmpty)
+            let requests = turns.flatMap { $0 }
+            #expect(turns.count == 10 && requests.count == 19)
+            for index in requests.indices.dropFirst() {
+                #expect(try WireJSON.continues(requests[index - 1].wire, into: requests[index].wire), "request \(index - 1) is not a byte prefix of request \(index)")
+            }
+
+            // The files changed as asked, and the declined run changed nothing.
+            #expect(F.read("a.txt", in: root) == "First paragraph.\n\nSecond paragraph, changed.\n\nThird paragraph.\n")
+            #expect(F.read("notes/plan.md", in: root) == "# Plan\n\n- One")
+
+            // The picture and the scanned page are stored once each as tool images and sent as those bytes from then on.
+            let holders = h.session.messages.filter { $0.role == .user && h.session.isAttachmentHolder($0) }
+            let toolImages = holders.flatMap { h.session.attachments(for: $0.objectId).map(\.imageRepresentation) }
+            try #require(toolImages.count == 2)
+            #expect(toolImages[0] != PromptCacheTools.wideImage && ImageAttachmentProcessor.sendableMimeType(of: toolImages[0]) == "image/jpeg")
+            #expect(UIImage(data: toolImages[0]).map { max($0.size.width, $0.size.height) } == CGFloat(ImageAttachmentProcessor.maxPixelSize))
+            #expect(try WireJSON.imageURLs(in: turns[1][1].wire) == [Self.dataURL(toolImages[0])])
+            #expect(try WireJSON.imageURLs(in: turns[7][1].wire) == toolImages.map(Self.dataURL))
+            #expect(try WireJSON.imageURLs(in: #require(requests.last).wire) == toolImages.map(Self.dataURL))
+
+            let results = try Self.toolResults(in: #require(requests.last).body)
+            let collected = "Collected 1 attachments from tool flowdown_script."
+            #expect(results["call_read"] == "Result: First paragraph.\n\nSecond paragraph.\n\nThird paragraph.")
+            #expect(results["call_image"] == "Result: 3000x40\n\(collected)")
+            #expect(results["call_write"] == "Result: 13" && results["call_replace"] == "Result: 3")
+            #expect(results["call_list"] == "Result: a.txt, notes, photos, report.pdf, scan.pdf" && results["call_plan"] == "Result: # Plan\n\n- One")
+            #expect(results["call_lookup"] == "Result for plan.")
+            #expect(results["call_delete"].map { !$0.hasPrefix("Result:") } == true, "\(results["call_delete"] ?? "")")
+            #expect(results["call_missing"]?.contains("Nothing exists at missing.txt in the shared folder.") == true, "\(results["call_missing"] ?? "")")
+            #expect(results["call_scan"] == "Result: \(ScriptFileAPI.scannedNote(first: 1, last: 1, of: 1))\n\(collected)")
+            #expect(results["call_report"]?.contains("Quarterly report") == true)
+            for (id, text) in results { #expect(!Self.containsCJK(text) && !text.contains(root.path), "\(id) went out as \(text)") }
+        }
+    }
+
+    /// A `flowdown_script` call with its reason, its arguments written with sorted keys as a model would send them.
+    private static func scriptCall(_ id: String, _ script: String, reason: String) -> ChatResponseChunk {
+        let arguments = (try? JSONSerialization.data(withJSONObject: ["reason": reason, "script": script], options: [.sortedKeys])) ?? Data()
+        return .tool(ToolRequest(id: id, name: "flowdown_script", args: String(decoding: arguments, as: UTF8.self)))
+    }
+
     /// Ten turns covering a user image, a tool image, parallel calls with an empty output, a denial, a failure, an unknown
     /// tool and reasoning. `midway` runs after the fifth turn; the ninth turn has another image and another empty output.
     @MainActor

@@ -578,10 +578,13 @@ struct ScriptToolTests {
         #expect(MTFlowDownScriptTool.sharedFolderSentence == sentence)
         let description = MTFlowDownScriptTool().toolDescription
         #expect(description == MTFlowDownScriptTool().toolDescription && description.contains("including its files, settings and the network.\n\(sentence)\n\n"))
-        #expect(description.components(separatedBy: "shared folder").count == 3 && !description.contains("File Provider Storage"))
-        if let live = SharedFiles.folderURL() {
-            #expect(!description.contains(live.path) && !description.contains(live.deletingLastPathComponent().path))
-        }
+        // Twice in the opening and the sentence, once in the file functions.
+        #expect(description.components(separatedBy: "shared folder").count == 5 && !description.contains("File Provider Storage"))
+        #if !targetEnvironment(macCatalyst)
+            if let live = SharedFiles.folderURL() {
+                #expect(!description.contains(live.path) && !description.contains(live.deletingLastPathComponent().path))
+            }
+        #endif
 
         let tool = MTFlowDownScriptTool()
         let output = try await tool.execute(ModelToolArguments(object: ["script": "var p = FlowDown.sharedFolder(); p === null ? 'null' : p"]), context: .headless)
@@ -598,7 +601,7 @@ struct ScriptToolTests {
             }
         #endif
         let names = try await tool.execute(ModelToolArguments(object: ["script": "Object.keys(FlowDown).sort().join(',')"]), context: .headless)
-        #expect(names.text == "Result: listConversations,readConversation,searchConversations,sharedFolder")
+        #expect(names.text == "Result: createFolder,deleteItem,listConversations,listFolder,moveItem,readConversation,readDocument,readImage,readText,replaceText,searchConversations,sharedFolder,writeText")
     }
 
     @Test @MainActor
