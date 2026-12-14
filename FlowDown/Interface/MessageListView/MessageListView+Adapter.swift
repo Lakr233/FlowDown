@@ -266,6 +266,7 @@ extension MessageListView {
                             RichEditorView.Object.Attachment(type: $0.type, name: $0.name, previewImage: $0.previewImage, imageRepresentation: $0.imageRepresentation, textRepresentation: $0.textRepresentation, storageSuffix: $0.storageSuffix)
                         }
                         editor.refill(withText: message.document, attachments: attachments)
+                        session.noteResending(messageIdentifier)
                         session.deleteCurrentAndAfter(messageIdentifier: messageIdentifier)
                         Task { @MainActor in editor.focus() }
                     })

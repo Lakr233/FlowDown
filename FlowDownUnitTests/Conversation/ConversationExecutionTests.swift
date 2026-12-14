@@ -59,16 +59,16 @@ struct ConversationExecutionTests {
     }
 
     @Test @MainActor
-    func toolCallExtraFields_echoInFollowUpButStayOutOfStorage() async throws {
+    func toolCallExtraFields_echoInFollowUpAndReplayFromStorage() async throws {
         let extraFields: [String: AnyCodingValue] = ["extra_content": ["google": ["thought_signature": "unit-test-signature"]]]
-        let (signedCall, signedRow) = try await followUpToolCall(for: ToolRequest(id: "call_signed", name: "unit_test_missing_tool", args: "{}", extraFields: extraFields))
-        #expect(signedCall.extraFields == extraFields)
-        let google = (try ConvTest.jsonObject(JSONEncoder().encode(signedCall))["extra_content"] as? [String: Any])?["google"] as? [String: Any]
-        #expect(google?["thought_signature"] as? String == "unit-test-signature" && signedRow == ["args", "id", "name"])
+        let signed = try await followUpToolCall(for: ToolRequest(id: "call_signed", name: "unit_test_missing_tool", args: "{}", extraFields: extraFields))
+        #expect(signed.live.extraFields == extraFields && signed.stored == extraFields && signed.replaysAsSent)
+        let google = (try ConvTest.jsonObject(JSONEncoder().encode(signed.replayed))["extra_content"] as? [String: Any])?["google"] as? [String: Any]
+        #expect(google?["thought_signature"] as? String == "unit-test-signature" && signed.requestKeys == ["args", "id", "name"])
 
-        let (plainCall, plainRow) = try await followUpToolCall(for: ToolRequest(id: "call_plain", name: "unit_test_missing_tool", args: "{}"))
-        #expect(plainCall.extraFields == nil && plainRow == ["args", "id", "name"])
-        let plainJSON = try ConvTest.jsonObject(JSONEncoder().encode(plainCall))
+        let plain = try await followUpToolCall(for: ToolRequest(id: "call_plain", name: "unit_test_missing_tool", args: "{}"))
+        #expect(plain.live.extraFields == nil && plain.stored == nil && plain.replaysAsSent && plain.requestKeys == ["args", "id", "name"])
+        let plainJSON = try ConvTest.jsonObject(JSONEncoder().encode(plain.replayed))
         #expect(Set(plainJSON.keys) == ["id", "type", "function"])
     }
 
@@ -229,20 +229,40 @@ struct ConversationExecutionTests {
         }
     }
 
+    private struct FollowUpToolCall {
+        let live: ChatRequestBody.Message.ToolCall
+        let replayed: ChatRequestBody.Message.ToolCall
+        let stored: [String: AnyCodingValue]?
+        let requestKeys: Set<String>
+
+        var replaysAsSent: Bool {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return (try? encoder.encode(replayed)) == (try? encoder.encode(live))
+        }
+    }
+
+    /// The call as the follow-up request carries it, as a later turn replays it from storage, and what the tool row stores.
     @MainActor
-    private func followUpToolCall(for request: ToolRequest) async throws -> (ChatRequestBody.Message.ToolCall, Set<String>) {
-        var result: (ChatRequestBody.Message.ToolCall, Set<String>)?
+    private func followUpToolCall(for request: ToolRequest) async throws -> FollowUpToolCall {
+        var result: FollowUpToolCall?
         try await runToolRound(chunks: [.tool(request)]) { session, _, requestMessages in
+            let replay = await ConvTest.replay(session)
             guard requestMessages.count == 3,
                   case let .assistant(_, toolCalls, _) = requestMessages[1],
                   let call = toolCalls?.first,
-                  let metadata = session.messages.last(where: { $0.role == .toolHint })?.metadata,
+                  let replayedCall = replay.lazy.compactMap({ message -> ChatRequestBody.Message.ToolCall? in
+                      guard case let .assistant(_, calls, _) = message else { return nil }
+                      return calls?.first
+                  }).first,
+                  let row = session.messages.last(where: { $0.role == .toolHint }),
+                  let metadata = row.metadata,
                   let stored = try ConvTest.jsonObject(metadata)["tool_request"] as? [String: Any]
             else {
-                Issue.record("expected the assistant tool-call turn and a stored tool row")
+                Issue.record("expected the assistant tool-call turn, its replay and a stored tool row")
                 return
             }
-            result = (call, Set(stored.keys))
+            result = FollowUpToolCall(live: call, replayed: replayedCall, stored: session.toolExtraFields(of: row), requestKeys: Set(stored.keys))
         }
         return try #require(result)
     }

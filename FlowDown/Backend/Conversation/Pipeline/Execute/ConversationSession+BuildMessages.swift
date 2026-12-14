@@ -168,6 +168,10 @@ extension ConversationSession {
     private static let promptTimestampMetadataKey = "prompt_timestamp"
     private static let previousVersionsMetadataKey = "previous_versions"
     private static let versionCreatedAtMetadataKey = "version_created_at"
+    private static let modelOutputMetadataKey = "model_output"
+    private static let toolExtraFieldsMetadataKey = "tool_extra_fields"
+    private static let toolCallGroupMetadataKey = "tool_call_group"
+    private static let toolCallIndexMetadataKey = "tool_call_index"
 
     func buildInitialRequestMessages(
         _ requestMessages: inout [ChatRequestBody.Message],
@@ -176,7 +180,13 @@ extension ConversationSession {
         includeDynamicSystemInfo: Bool = ModelManager.shared.includeDynamicSystemInfo,
     ) async {
         let stored = messages
+        let groups = toolCallGroups(in: stored)
+        var replayedGroups: Set<String> = []
         for (index, message) in stored.enumerated() {
+            if let group = toolCallGroup(of: message), let rows = groups[group], !rows.calls.isEmpty {
+                if replayedGroups.insert(group).inserted { requestMessages.append(contentsOf: await replayToolCallGroup(rows, modelCapabilities: modelCapabilities)) }
+                continue
+            }
             switch message.role {
             case .system:
                 if !message.document.isEmpty { requestMessages.append(.system(content: .text(message.document))) }
@@ -202,7 +212,7 @@ extension ConversationSession {
                     requestMessages.append(contentsOf: replay)
                 }
             case .toolHint:
-                if let replay = await replayStoredToolCall(from: message, output: message.toolStatus.message, emptyOutput: String(localized: "Tool executed successfully with no output")) {
+                if let replay = await replayStoredToolCall(from: message, output: modelOutput(of: message) ?? message.toolStatus.message, emptyOutput: String(localized: "Tool executed successfully with no output")) {
                     requestMessages.append(contentsOf: replay)
                 }
             default: continue
@@ -217,6 +227,51 @@ extension ConversationSession {
             .assistant(content: nil, toolCalls: [.init(id: normalized.id, function: .init(name: normalized.name, arguments: normalized.args))]),
             .tool(content: .text(output.nilIfEmpty == nil ? emptyOutput : output), toolCallID: normalized.id),
         ]
+    }
+
+    /// Rows written by one assistant response that called tools: the assistant row, one row per call, and the rows holding images the calls returned.
+    struct ToolCallGroupRows {
+        var owner: Message?
+        var calls: [(index: Int, row: Message)] = []
+        var holders: [Message] = []
+    }
+
+    private func toolCallGroups(in stored: [Message]) -> [String: ToolCallGroupRows] {
+        var groups: [String: ToolCallGroupRows] = [:]
+        for message in stored {
+            guard let group = toolCallGroup(of: message) else { continue }
+            switch message.role {
+            case .assistant: groups[group, default: .init()].owner = message
+            case .toolHint where decodeToolRequestFromToolMessage(message) != nil:
+                let index = (metadataDictionary(of: message)?[Self.toolCallIndexMetadataKey] as? NSNumber)?.intValue ?? Int.max
+                groups[group, default: .init()].calls.append((index, message))
+            case .user where isAttachmentHolder(message): groups[group, default: .init()].holders.append(message)
+            default: continue
+            }
+        }
+        return groups
+    }
+
+    /// Rebuilds what the live turn sent: one assistant message carrying every call, the results in call order, then the images the calls returned.
+    private func replayToolCallGroup(_ rows: ToolCallGroupRows, modelCapabilities: Set<ModelCapabilities>) async -> [ChatRequestBody.Message] {
+        var calls: [ChatRequestBody.Message.ToolCall] = []
+        var results: [ChatRequestBody.Message] = []
+        let ordered = rows.calls.enumerated().sorted { ($0.element.index, $0.offset) < ($1.element.index, $1.offset) }.map { $0.element.row }
+        for row in ordered {
+            guard let request = decodeToolRequestFromToolMessage(row) else { continue }
+            calls.append(.init(id: request.id, function: .init(name: request.name, arguments: request.args), extraFields: toolExtraFields(of: row)))
+            results.append(.tool(content: .text(modelOutput(of: row) ?? row.toolStatus.message), toolCallID: request.id))
+        }
+        let owner = rows.owner
+        let content: ChatRequestBody.Message.MessageContent<String, [String]>? = owner.flatMap { owner in
+            documentIsPlaceholder(owner) || owner.document.nilIfEmpty == nil ? nil : .text(owner.document)
+        }
+        var replay: [ChatRequestBody.Message] = [.assistant(content: content, toolCalls: calls, reasoning: owner?.reasoningContent.nilIfEmpty)]
+        replay.append(contentsOf: results)
+        for holder in rows.holders {
+            replay.append(contentsOf: await makeMessageFromAttachments(attachments(for: holder.objectId).compactMap(\.editorAttachment), modelCapabilities: modelCapabilities))
+        }
+        return replay
     }
 
     private func metadataDictionary(of message: Message) -> [String: Any]? {
@@ -318,6 +373,36 @@ extension ConversationSession {
         logger.debugFile("[*] encoded tool request \(toolRequest.name) to message \(message.objectId) with value \(predic)")
     }
 
+    /// Stores a call the way it was sent: the request, its provider fields, and its place among the calls of one response.
+    func recordToolCall(_ toolRequest: ToolRequest, group: String, index: Int, on message: Message) {
+        encodeToolRequestAndAttachToToolMessage(toolRequest, message: message)
+        var info: [String: Any] = [Self.toolCallGroupMetadataKey: group, Self.toolCallIndexMetadataKey: index]
+        if let extraFields = toolRequest.extraFields,
+           let encoded = (try? JSONEncoder().encode(extraFields)).flatMap({ try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) })
+        { info[Self.toolExtraFieldsMetadataKey] = encoded }
+        encodeAdditionalInfoAndAttachToMessage(message, dic: info)
+    }
+
+    func toolExtraFields(of message: Message) -> [String: AnyCodingValue]? {
+        guard let object = metadataDictionary(of: message)?[Self.toolExtraFieldsMetadataKey],
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed])
+        else { return nil }
+        return try? JSONDecoder().decode([String: AnyCodingValue].self, from: data)
+    }
+
+    func markToolCallGroup(_ group: String, on message: Message) { encodeAdditionalInfoAndAttachToMessage(message, dic: [Self.toolCallGroupMetadataKey: group]) }
+    func toolCallGroup(of message: Message) -> String? { (metadataDictionary(of: message)?[Self.toolCallGroupMetadataKey] as? String)?.nilIfEmpty }
+
+    /// Keeps the text the model received for a call, which later turns replay as is. `toolStatus.message` is display text only.
+    func recordModelOutput(_ text: String, on message: Message) {
+        encodeAdditionalInfoAndAttachToMessage(message, dic: [Self.modelOutputMetadataKey: text])
+    }
+
+    func modelOutput(of message: Message) -> String? {
+        if let stored = metadataDictionary(of: message)?[Self.modelOutputMetadataKey] as? String { return stored }
+        return toolCallGroup(of: message) == nil ? nil : message.toolStatus.message
+    }
+
     func markDocumentAsPlaceholder(_ message: Message) { encodeAdditionalInfoAndAttachToMessage(message, dic: ["placeholder_document": message.document]) }
     func documentIsPlaceholder(_ message: Message) -> Bool { (metadataDictionary(of: message)?["placeholder_document"] as? String) == message.document }
     func markAsAttachmentHolder(_ message: Message) { encodeAdditionalInfoAndAttachToMessage(message, dic: ["attachment_holder": true]) }
@@ -356,7 +441,9 @@ extension ConversationSession {
                 }
                 return .user(content: .text(namedText(attachment.textRepresentation)))
             }
-            guard let base64 = UIImage(data: attachment.imageRepresentation)?.pngBase64String(), let url = URL(string: "data:image/png;base64,\(base64)") else {
+            guard let payload = ImageAttachmentProcessor.sendablePayload(for: attachment.imageRepresentation),
+                  let url = URL(string: "data:\(payload.mimeType);base64,\(payload.data.base64EncodedString())")
+            else {
                 assertionFailure()
                 return nil
             }

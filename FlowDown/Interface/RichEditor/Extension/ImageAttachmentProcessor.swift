@@ -49,6 +49,26 @@ enum ImageAttachmentProcessor {
         return rendered.cgImage.flatMap { encode($0, hasAlpha: hasAlpha) }
     }
 
+    /// The MIME type of JPEG or PNG bytes, read from their signature. Other formats return nil.
+    static func sendableMimeType(of data: Data) -> String? {
+        if data.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+        if data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return "image/png" }
+        return nil
+    }
+
+    /// Bytes a request can carry as they are: JPEG and PNG pass through untouched; other formats become a full-size PNG.
+    static func sendablePayload(for data: Data) -> (data: Data, mimeType: String)? {
+        if let mimeType = sendableMimeType(of: data) { return (data, mimeType) }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              let image = thumbnail(from: source, maxPixelSize: max(width, height, 1)),
+              let png = writeImage(image, as: .png)
+        else { return nil }
+        return (png, "image/png")
+    }
+
     static func previewData(for data: Data) -> Data? {
         jpegThumbnail(from: data, maxPixelSize: previewPixelSize, quality: previewCompressionQuality)
     }

@@ -415,5 +415,36 @@ struct StreamingEventSourceFactory: EventSourceProducing {
 
 struct StreamingEventStreamTask: EventStreamTask, @unchecked Sendable {
     let dataTask: EventSource.DataTask
-    func events() -> AsyncStream<EventSource.EventType> { dataTask.events() }
+    func events() -> AsyncStream<EventSource.EventType> {
+        let upstream = dataTask.events()
+        return AsyncStream { continuation in
+            let forwarding = Task {
+                for await event in upstream {
+                    if case let .event(payload) = event { PromptCacheUsage.log(payload.data) }
+                    continuation.yield(event)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in forwarding.cancel() }
+        }
+    }
+}
+
+/// Logs the cached prompt tokens a provider reports in a streamed usage block (debug log only).
+enum PromptCacheUsage {
+    static func log(_ raw: String?) {
+        guard let raw, raw.contains("\"usage\""), let counts = cachedTokens(in: raw) else { return }
+        Logger.model.debugFile("prompt cache usage: prompt_tokens=\(counts.prompt.map(String.init) ?? "-") cached_tokens=\(counts.cached)")
+    }
+
+    static func cachedTokens(in raw: String) -> (prompt: Int?, cached: Int)? {
+        guard let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return nil }
+        let usage = (object["usage"] as? [String: Any]) ?? ((object["response"] as? [String: Any])?["usage"] as? [String: Any])
+        guard let usage else { return nil }
+        let details = (usage["prompt_tokens_details"] as? [String: Any]) ?? (usage["input_tokens_details"] as? [String: Any])
+        let cached = (details?["cached_tokens"] as? NSNumber) ?? (usage["prompt_cache_hit_tokens"] as? NSNumber)
+        guard let cached else { return nil }
+        let prompt = (usage["prompt_tokens"] as? NSNumber) ?? (usage["input_tokens"] as? NSNumber)
+        return (prompt?.intValue, cached.intValue)
+    }
 }

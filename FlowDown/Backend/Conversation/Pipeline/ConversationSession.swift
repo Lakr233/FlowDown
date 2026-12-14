@@ -134,6 +134,12 @@ final class ConversationSession: Identifiable {
     var mcpAuthorizationHintsShown: Set<String> = []
     var currentTask: Task<Void, Never>?
     var linkedContents: [Int: URL] = [:]
+    /// Memory only: where earlier messages are cut to fit the context, reused until a request no longer fits.
+    var contextCut: ContextCut?
+    /// Memory only: the last request sent in this conversation, compared with the next one to spot a prompt cache reset.
+    var lastSentRequest: PromptCacheSnapshot?
+    /// Set when the next turn sends the last user message again (retry, or edit and resend), so only the history before it is compared.
+    var nextTurnResendsMessage = false
 
     private(set) var messages: [Message] = []
     private(set) var attachments: [Message.ID: [Attachment]] = [:]
@@ -272,6 +278,7 @@ final class ConversationSession: Identifiable {
                 status.state = 2
                 status.message = String(localized: "Tool call was interrupted.")
                 message.update(\.toolStatus, to: status)
+                recordModelOutput(Self.interruptedToolCallModelText, on: message)
                 interrupted.append(message)
             }
         }
@@ -361,6 +368,7 @@ final class ConversationSession: Identifiable {
         editorObject.text = nearest.document
         editorObject.attachments = attachments(for: nearest.objectId).compactMap(\.editorAttachment)
         let carriedVersions = capturedPreviousVersionsForRetry(triggeredBy: messageIdentifier, nearestUserMessage: nearest)
+        noteResending(nearest.objectId)
         deleteCurrentAndAfter(messageIdentifier: nearest.objectId) {
             self.doInfere(modelID: modelID, inputObject: editorObject, carriedPreviousVersions: carriedVersions) {}
         }
