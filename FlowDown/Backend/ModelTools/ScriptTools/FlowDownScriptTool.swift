@@ -26,7 +26,8 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     var toolDescription: String {
         """
         Run a short JavaScript snippet inside this app and get back the value of its last expression (a top-level return also works) plus anything it printed. Use it to look through the user's other conversations in this app, or to read or change device and app state through Objective-C when no other tool can. Every run is shown to the user, who may be asked to approve it, so do what you need in one run.
-        Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.\(Self.sharedFolderInstruction.map { " \($0)" } ?? "")
+        Globals: FlowDown, ObjC, console.log, print. JavaScript itself has no file, network, process or timer API, but Objective-C calls reach whatever the app can, including its files, settings and the network.
+        \(Self.sharedFolderSentence)
 
         Conversations: FlowDown functions return plain objects and arrays right away, so one script can chain them; bad arguments throw. Deleted conversations never appear.
         - FlowDown.listConversations({limit, includeCurrent, favoritesOnly}) returns [{id, title, link, url, lastActive, messageCount, favorite, summary}], most recently active first (limit default 10, 1 to 50). The current conversation is left out unless includeCurrent is true, so the first item is the neighbouring conversation: the one the user used most recently besides this one. Start there when the user refers to "the other chat", "the previous conversation" or "next door".
@@ -46,20 +47,32 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         Example: ObjC.use('UIScreen').mainScreen().brightness()
         """
     }
-    /// On iPhone and iPad, tells the model where the folder the Files app shows as FlowDown is. Nil on Mac Catalyst,
-    /// which has no such folder, and when the App Group container is unavailable.
-    static var sharedFolderInstruction: String? {
+    /// Points the model at `FlowDown.sharedFolder()`. The same on every device, so the description never changes;
+    /// the path itself only comes back from the call. The Chinese name is written as escapes because code in this
+    /// repo stays free of CJK characters.
+    static let sharedFolderSentence = "The user's shared folder is called FlowDown (\u{6D6E}\u{671B} in Chinese) in the Files app, and it is what the user means by the shared folder or files in the Files app: FlowDown.sharedFolder() returns its absolute path, or null on a Mac, where there is none."
+
+    /// `FlowDown.sharedFolder()`: the folder the Files app shows as FlowDown on iPhone and iPad, created when missing.
+    /// Null on Mac Catalyst, which has no such folder, and when the App Group container is unavailable.
+    static let sharedFolderFunction: ScriptHostBlock = { _ in
+        guard let path = MTFlowDownScriptTool.sharedFolderPath() else { return NSNull() }
+        return path
+    }
+
+    static func sharedFolderPath() -> String? {
         #if targetEnvironment(macCatalyst)
             return nil
         #else
-            return SharedFiles.folderURL().map { sharedFolderInstruction(folderURL: $0) }
+            guard let url = SharedFiles.folderURL() else { return nil }
+            return (try? SharedFiles.prepareFolder(at: url))?.path
         #endif
     }
 
-    /// The Chinese name is written as escapes because code in this repo stays free of CJK characters.
-    static func sharedFolderInstruction(folderURL: URL) -> String {
-        "The user's shared folder, shown as \"FlowDown\" (\u{6D6E}\u{671B} in Chinese) under Locations in the Files app, is at \(folderURL.path), and you can read and write files there with this tool."
+    /// The functions of the `FlowDown` global: the conversation functions and `sharedFolder`.
+    static func flowDownFunctions(_ conversations: ScriptConversationAPI) -> [String: ScriptHostBlock] {
+        conversations.functions.merging(["sharedFolder": sharedFolderFunction]) { current, _ in current }
     }
+
     var parameters: [ModelToolParameter] {
         [
             .str("script", "JavaScript source to run.", required: true),
@@ -89,7 +102,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput {
         let request = try Self.parse(arguments)
         let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
-        let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: conversations.functions])
+        let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations)])
         try Task.checkCancellation()
         return try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations)
     }

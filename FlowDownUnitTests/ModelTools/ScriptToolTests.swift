@@ -570,22 +570,28 @@ struct ScriptToolTests {
     }
 
     @Test
-    func `flowdown_script description says where the shared Files folder is on iPhone and iPad`() {
-        let folder = URL(fileURLWithPath: "/tmp/group-container/File Provider Storage/FlowDown", isDirectory: true)
-        #expect(MTFlowDownScriptTool.sharedFolderInstruction(folderURL: folder) == "The user's shared folder, shown as \"FlowDown\" (浮望 in Chinese) under Locations in the Files app, is at /tmp/group-container/File Provider Storage/FlowDown, and you can read and write files there with this tool.")
+    func `flowdown_script description names the shared folder without any path and sharedFolder returns it`() async throws {
+        let sentence = "The user's shared folder is called FlowDown (浮望 in Chinese) in the Files app, and it is what the user means by the shared folder or files in the Files app: FlowDown.sharedFolder() returns its absolute path, or null on a Mac, where there is none."
+        #expect(MTFlowDownScriptTool.sharedFolderSentence == sentence)
         let description = MTFlowDownScriptTool().toolDescription
+        #expect(description == MTFlowDownScriptTool().toolDescription && description.contains("including its files, settings and the network.\n\(sentence)\n\n"))
+        #expect(description.components(separatedBy: "shared folder").count == 3 && !description.contains("File Provider Storage"))
+        if let live = SharedFiles.folderURL() {
+            #expect(!description.contains(live.path) && !description.contains(live.deletingLastPathComponent().path))
+        }
+
+        let tool = MTFlowDownScriptTool()
+        let output = try await tool.execute(ModelToolArguments(object: ["script": "var p = FlowDown.sharedFolder(); p === null ? 'null' : p"]), context: .headless)
         #if targetEnvironment(macCatalyst)
-            #expect(MTFlowDownScriptTool.sharedFolderInstruction == nil && !description.contains("shared folder"))
+            #expect(output.text == "Result: null")
         #else
-            if let live = SharedFiles.folderURL() {
-                let sentence = MTFlowDownScriptTool.sharedFolderInstruction(folderURL: live)
-                #expect(MTFlowDownScriptTool.sharedFolderInstruction == sentence && live.path.hasSuffix("/File Provider Storage/FlowDown"))
-                #expect(description.contains("including its files, settings and the network. \(sentence)\n"))
-                #expect(description.components(separatedBy: "shared folder").count == 2)
-            } else {
-                #expect(MTFlowDownScriptTool.sharedFolderInstruction == nil && !description.contains("shared folder"))
-            }
+            let live = try #require(SharedFiles.folderURL())
+            #expect(output.text == "Result: \(live.path)" && MTFlowDownScriptTool.sharedFolderPath() == live.path)
+            var isDirectory: ObjCBool = false
+            #expect(FileManager.default.fileExists(atPath: live.path, isDirectory: &isDirectory) && isDirectory.boolValue)
         #endif
+        let names = try await tool.execute(ModelToolArguments(object: ["script": "Object.keys(FlowDown).sort().join(',')"]), context: .headless)
+        #expect(names.text == "Result: listConversations,readConversation,searchConversations,sharedFolder")
     }
 
     @Test @MainActor
