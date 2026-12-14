@@ -40,8 +40,12 @@ struct ModelToolOutput: Sendable {
 
     var modelText: String {
         let truncated = truncatedText
-        return truncated.nilIfEmpty == nil ? String(localized: "Tool executed successfully with no output") : truncated
+        return truncated.nilIfEmpty == nil ? Self.emptyModelText : truncated
     }
+
+    /// What the model receives for a call that returned nothing. Fixed English, like every other text only the model reads,
+    /// so a later turn replays the same bytes whatever the app language.
+    static let emptyModelText = "Tool executed successfully with no output"
 }
 
 enum ModelToolFieldUpdate<Value: Equatable>: Equatable {

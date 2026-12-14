@@ -20,7 +20,8 @@ enum PromptCacheResetReason: Equatable {
 }
 
 /// Where earlier messages are cut to fit the context: the first `evictedCount` non-system messages are left out
-/// and `note` goes after the system messages. Reused as is until a request no longer fits.
+/// and `note` goes after the system messages. Kept per model and context length, and reused as is until a request
+/// to that model no longer fits.
 struct ContextCut: Sendable {
     let id = UUID()
     let evictedCount: Int
@@ -29,6 +30,9 @@ struct ContextCut: Sendable {
 
     static let targetRatio = 0.7
     static let notePrefix = "The following messages were summarized due to context length limits:\n"
+
+    /// A cut made for one model and context length is never used for another, which computes its own from the full list.
+    static func key(model: ModelManager.ModelIdentifier, contextLength: Int) -> String { "\(model)\n\(contextLength)" }
 }
 
 struct TrimmedRequest {
@@ -143,8 +147,10 @@ extension ConversationSession {
         resendsLastMessageOnNextSend = isLastUserMessage(userMessageID)
     }
 
-    /// Applies the conversation's context cut, then compares the result with the last request sent here.
-    /// For cloud models a reset adds one hint row before the reply; the hint row itself is never sent.
+    /// Applies the context cut for this model, then compares the result with the last request sent to a cloud model here.
+    /// The rows it may add before the reply are display only and never sent: for a cloud model whose request no longer
+    /// continues the last one, one cache reset hint; otherwise, when this request made a new cut, the trim hint. A request
+    /// to any other model is not compared and leaves the last cloud request in place.
     /// `historyCount` is how many non-system messages come from earlier turns; only those can be left out.
     /// `followsToolCalls` marks a request sent after tool calls; `resendingTurn` is set on the first request of a turn that
     /// sends the last user message again (retry, edit and resend).
@@ -153,38 +159,38 @@ extension ConversationSession {
         let contextLength = manager.modelContextLength(identifier: modelID)
         let preservesReasoning = manager.modelCapabilities(identifier: modelID).contains(.preservedThinking)
         let modelKey = manager.promptCacheModelKey(for: modelID)
-        let previousCut = contextCut
+        let comparesRequests = manager.cloudModel(identifier: modelID) != nil
+        let cutKey = ContextCut.key(model: modelID, contextLength: contextLength)
+        let previousCut = contextCuts[cutKey]
         let (trimmed, snapshot) = try await Task.detached(priority: .userInitiated) {
             let trimmed = try Self.trimmedRequest(requestMessages, historyCount: historyCount, tools: tools, contextLength: contextLength, preservesReasoning: preservesReasoning, reusing: previousCut, followsToolCalls: followsToolCalls)
-            let snapshot = PromptCacheSnapshot(
+            let snapshot = comparesRequests ? PromptCacheSnapshot(
                 model: modelKey.model, options: modelKey.options, tools: tools, messages: trimmed.messages, noteIndex: trimmed.noteIndex, contextCut: trimmed.cut?.id,
                 historyCount: historyCount - trimmed.evictedCount, preservesReasoning: preservesReasoning,
-            )
+            ) : nil
             return (trimmed, snapshot)
         }.value
-        contextCut = trimmed.cut
-        if let cut = trimmed.cut, cut.id != previousCut?.id {
+        contextCuts[cutKey] = trimmed.cut
+        let madeCut = trimmed.cut.map { $0.id != previousCut?.id } ?? false
+        if madeCut, let cut = trimmed.cut {
             Logger.model.infoFile("context cut for conversation \(id): left out \(cut.evictedCount) messages, note \(cut.note == nil ? "skipped" : "added")")
         }
 
-        let previous = lastSentRequest
-        lastSentRequest = snapshot
-        guard manager.cloudModel(identifier: modelID) != nil, let previous,
-              let reason = snapshot.resetReason(since: previous, resendingTurn: resendingTurn)
-        else { return trimmed.messages }
-        Logger.model.infoFile("prompt cache reset for conversation \(id): \(reason)")
-        appendNewMessage(role: .hint) { $0.update(\.document, to: reason.hintText) }
+        var reset: PromptCacheResetReason?
+        if let snapshot {
+            reset = lastSentRequest.flatMap { snapshot.resetReason(since: $0, resendingTurn: resendingTurn) }
+            lastSentRequest = snapshot
+        }
+        if let reset {
+            Logger.model.infoFile("prompt cache reset for conversation \(id): \(reset)")
+            appendNewMessage(role: .hint) { $0.update(\.document, to: reset.hintText) }
+        } else if madeCut {
+            appendNewMessage(role: .hint) { $0.update(\.document, to: String(localized: "Some messages have been removed to fit the model context length.")) }
+        } else {
+            return trimmed.messages
+        }
         await requestUpdate()
         return trimmed.messages
-    }
-
-    /// Kept for callers that trim a list once: the last message is the current turn, and the rest is cut to about 70% of the context when it does not fit.
-    func removeOutOfContextContents(_ requestMessages: inout [ChatRequestBody.Message], _ tools: [ChatRequestBody.Tool]?, _ modelContextLength: Int, preservesReasoning: Bool) throws -> Bool {
-        let historyCount = max(0, requestMessages.filter { !$0.isSystemMessage }.count - 1)
-        let trimmed = try Self.trimmedRequest(requestMessages, historyCount: historyCount, tools: tools, contextLength: modelContextLength, preservesReasoning: preservesReasoning, reusing: nil)
-        guard trimmed.cut != nil else { return false }
-        requestMessages = trimmed.messages
-        return true
     }
 
     /// Reuses `cut` while the request fits with it; otherwise cuts again from the full list, or sends it whole when it fits.

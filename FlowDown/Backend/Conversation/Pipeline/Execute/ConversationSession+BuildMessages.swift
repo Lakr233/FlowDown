@@ -208,11 +208,11 @@ extension ConversationSession {
                 let results = message.webSearchStatus.searchResults.enumerated().map {
                     "<index>\($0 + 1)</index>\n<title>\($1.title)</title>\n<url>\($1.url.absoluteString)</url>\n<content>\($1.toolResult)</content>"
                 }.joined(separator: "\n")
-                if let replay = await replayStoredToolCall(from: message, output: results, emptyOutput: String(localized: "Search completed with no results")) {
+                if let replay = await replayStoredToolCall(from: message, output: results, emptyOutput: "Search completed with no results") {
                     requestMessages.append(contentsOf: replay)
                 }
             case .toolHint:
-                if let replay = await replayStoredToolCall(from: message, output: modelOutput(of: message) ?? message.toolStatus.message, emptyOutput: String(localized: "Tool executed successfully with no output")) {
+                if let replay = await replayStoredToolCall(from: message, output: modelOutput(of: message) ?? message.toolStatus.message, emptyOutput: ModelToolOutput.emptyModelText) {
                     requestMessages.append(contentsOf: replay)
                 }
             default: continue
@@ -453,7 +453,7 @@ extension ConversationSession {
         case .audio:
             guard supportsAudio else {
                 if let description = attachment.textRepresentation.nilIfEmpty { return .user(content: .text(namedText(description))) }
-                return .user(content: .text(String(localized: "Audio attachment \"\(attachment.name)\" was skipped because the active model does not support audio input.")))
+                return .user(content: .text("Audio attachment \"\(attachment.name)\" was skipped because the active model does not support audio input."))
             }
             do {
                 let content = try await AudioTranscoder.transcode(data: attachment.imageRepresentation, fileExtension: "m4a", output: .compressedQualityWAV)

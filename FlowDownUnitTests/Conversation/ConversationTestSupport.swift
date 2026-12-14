@@ -93,3 +93,15 @@ enum ConvTest {
         try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }
+
+extension ConversationSession {
+    /// Trims a list once, as a turn's first request is trimmed: the last message is the current turn, and the rest is cut to
+    /// about 70% of the context when it does not fit.
+    func removeOutOfContextContents(_ requestMessages: inout [ChatRequestBody.Message], _ tools: [ChatRequestBody.Tool]?, _ modelContextLength: Int, preservesReasoning: Bool) throws -> Bool {
+        let historyCount = max(0, requestMessages.filter { !$0.isSystemMessage }.count - 1)
+        let trimmed = try Self.trimmedRequest(requestMessages, historyCount: historyCount, tools: tools, contextLength: modelContextLength, preservesReasoning: preservesReasoning, reusing: nil)
+        guard trimmed.cut != nil else { return false }
+        requestMessages = trimmed.messages
+        return true
+    }
+}

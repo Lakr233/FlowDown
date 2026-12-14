@@ -22,7 +22,7 @@ struct PromptCacheTests {
             let turns = try await Self.tenTurns(h) {
                 // Changing the app language relaunches the app: the session starts over from storage, with nothing in memory.
                 AppLanguage.use("zh-Hans")
-                #expect(String(localized: "Tool executed successfully with no output") == "工具执行成功但没有输出任何结果", "the language switch did not take effect: \(AppLanguage.diagnostics)")
+                #expect(PromptCacheResetReason.other.hintText == "推理缓存已失效。", "the language switch did not take effect: \(AppLanguage.diagnostics)")
                 h.relaunch()
             }
 
@@ -46,8 +46,17 @@ struct PromptCacheTests {
                     #expect(try WireJSON.continues(earlier, into: later), "request \(index - 1) is not a byte prefix of request \(index)")
                 }
             }
-            Self.expectModelOutputStoredOnlyWhereItDiffers(h.session)
+            Self.expectModelOutputStoredOnlyWhereItDiffers(h.session, languageChanged: true)
 
+            // Tool results are what only the model reads: fixed English after the switch too, while the rows show the new language.
+            for request in requests {
+                for (id, text) in Self.toolResults(in: request.body) { #expect(!Self.containsCJK(text), "\(id) went out as \(text)") }
+            }
+            let last = try #require(requests.last)
+            #expect(Self.toolResults(in: last.body)["call_ping_2"] == "Tool executed successfully with no output")
+            #expect(Self.toolResults(in: last.body)["call_snapshot_2"] == "Collected 1 attachments from tool snapshot.")
+            let snapshotRow = try #require(h.session.messages.first { h.session.decodeToolRequestFromToolMessage($0)?.id == "call_snapshot_2" })
+            #expect(Self.containsCJK(snapshotRow.toolStatus.message))
             let expectedTexts: [PromptCacheResetReason: String] = [
                 .modelChanged: "推理缓存已失效：换了模型。",
                 .toolsChanged: "推理缓存已失效：可用的工具有变化。",
@@ -72,12 +81,12 @@ struct PromptCacheTests {
             for index in requests.indices.dropFirst() {
                 #expect(try WireJSON.continues(requests[index - 1].wire, into: requests[index].wire), "request \(index - 1) is not a byte prefix of request \(index)")
             }
-            Self.expectModelOutputStoredOnlyWhereItDiffers(h.session)
+            Self.expectModelOutputStoredOnlyWhereItDiffers(h.session, languageChanged: false)
         }
     }
 
     /// Ten turns covering a user image, a tool image, parallel calls with an empty output, a denial, a failure, an unknown
-    /// tool and reasoning. `midway` runs after the fifth turn.
+    /// tool and reasoning. `midway` runs after the fifth turn; the ninth turn has another image and another empty output.
     @MainActor
     private static func tenTurns(_ h: Harness, midway: () -> Void) async throws -> [[Harness.Request]] {
         var turns: [[Harness.Request]] = []
@@ -121,6 +130,7 @@ struct PromptCacheTests {
             [
                 .tool(ToolRequest(id: "call_snapshot_2", name: "snapshot", args: "{}")),
                 .tool(ToolRequest(id: "call_nara", name: "lookup", args: #"{"query":"Nara"}"#)),
+                .tool(ToolRequest(id: "call_ping_2", name: "ping", args: "{}")),
             ],
             [.text("Here are both.")],
         ]))
@@ -128,17 +138,18 @@ struct PromptCacheTests {
         return turns
     }
 
-    /// A call that succeeded with output replays its displayed text, so only the others store what the model received.
+    /// A call that succeeded with output replays its displayed text, so only the others store what the model received: empty
+    /// output, denials, failures, unknown tools, and an image summary shown in another language than the model reads.
     @MainActor
-    private static func expectModelOutputStoredOnlyWhereItDiffers(_ session: ConversationSession) {
+    private static func expectModelOutputStoredOnlyWhereItDiffers(_ session: ConversationSession, languageChanged: Bool) {
         var stored: [String: Bool] = [:]
         for row in session.messages where row.role == .toolHint {
             guard let call = session.decodeToolRequestFromToolMessage(row) else { continue }
             let metadata = row.metadata.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             stored[call.id] = metadata["model_output"] != nil
         }
-        let withOutput = ["call_c", "call_private", "call_broken", "call_missing"]
-        let withoutOutput = ["call_kyoto", "call_snapshot", "call_a", "call_b", "call_snapshot_2", "call_nara"]
+        let withOutput = ["call_c", "call_private", "call_broken", "call_missing", "call_ping_2"] + (languageChanged ? ["call_snapshot_2"] : [])
+        let withoutOutput = ["call_kyoto", "call_snapshot", "call_a", "call_b", "call_nara"] + (languageChanged ? [] : ["call_snapshot_2"])
         #expect(stored.count == withOutput.count + withoutOutput.count)
         for id in withOutput { #expect(stored[id] == true, "\(id) should store model_output") }
         for id in withoutOutput { #expect(stored[id] == false, "\(id) should not store model_output") }
@@ -242,6 +253,23 @@ struct PromptCacheTests {
             try await h.send("Hello.", tools: false, model: "unit-test-local-model")
             try await h.send("Hello again.", tools: false, model: "unit-test-other-local-model")
             #expect(h.hints.isEmpty && h.requests.count == 2)
+        }
+    }
+
+    @Test @MainActor
+    func `a turn on a local model in between does not count as a model change when the cloud model comes back`() async throws {
+        try await Harness.run { h in
+            let first = try #require(try await h.send("Hello.", tools: false).first)
+            try await h.send("Hello from a local model.", tools: false, model: "unit-test-local-model")
+            let back = try #require(try await h.send("Hello again.", tools: false).first)
+            #expect(h.hints.isEmpty)
+            #expect(try WireJSON.continues(first.wire, into: back.wire))
+
+            // A real change on the way back is still reported, against the last cloud request.
+            ModelManager.shared.editCloudModel(identifier: h.modelID) { $0.update(\.bodyFields, to: #"{"temperature":0.2}"#) }
+            try await h.send("Hello from the local model again.", tools: false, model: "unit-test-local-model")
+            try await h.send("And back.", tools: false)
+            h.expectHints([Self.other], lastAfter: "And back.")
         }
     }
 
@@ -422,6 +450,70 @@ struct PromptCacheTests {
         }
     }
 
+    @Test @MainActor
+    func `switching to a model with a longer context sends the left-out messages again, and switching back reuses the first cut`() async throws {
+        try await Harness.run(context: .short_4k, capabilities: []) { h in
+            let larger = Harness.makeModel(identifier: "unit/cache-model-64k", context: .medium_64k, capabilities: [])
+            ModelManager.shared.insertCloudModel(larger)
+            defer { ModelManager.shared.removeCloudModel(identifier: larger.id) }
+            try await h.send(Self.long("Topic A"), tools: false, replies: [[.text(Self.long("Answer A"))]])
+            try await h.send(Self.long("Topic B"), tools: false, replies: [[.text(Self.long("Answer B"))]])
+            let cut = try #require(try await h.send(Self.long("Topic C"), tools: false, replies: [[.text("Short answer C.")]]).first)
+            #expect(Self.note(in: cut.body) != nil && !String(decoding: cut.wire, as: UTF8.self).contains("Topic A\\nword"))
+
+            let whole = try #require(try await h.send("Short question D.", tools: false, model: larger.id, replies: [[.text("Short answer D.")]]).first)
+            h.expectHints([Self.contextTrimmed, Self.modelChanged], lastAfter: "Short question D.")
+            let sent = String(decoding: whole.wire, as: UTF8.self)
+            #expect(Self.note(in: whole.body) == nil)
+            #expect(sent.contains("Topic A\\nword") && sent.contains("Answer A\\nword") && sent.contains("Topic B\\nword") && sent.contains("Answer B\\nword"))
+
+            // The smaller model still fits with its own cut, so its request continues the last one it got.
+            let back = try #require(try await h.send("Short question E.", tools: false, replies: [[.text("Short answer E.")]]).first)
+            h.expectHints([Self.contextTrimmed, Self.modelChanged, Self.modelChanged], lastAfter: "Short question E.")
+            #expect(Self.note(in: back.body) == Self.note(in: cut.body))
+            #expect(try WireJSON.continues(cut.wire, into: back.wire))
+        }
+    }
+
+    @Test @MainActor
+    func `trimming for a local model shows the trim hint once per cut`() async throws {
+        try await Harness.run { h in
+            let local = "unit-test-local-model"
+            try #require(ModelManager.shared.modelContextLength(identifier: local) == 8192)
+            try await h.send(Self.long("Topic A", words: 2000), tools: false, model: local, replies: [[.text(Self.long("Answer A", words: 2000))]])
+            try await h.send(Self.long("Topic B", words: 2000), tools: false, model: local, replies: [[.text(Self.long("Answer B", words: 2000))]])
+            #expect(h.hints.isEmpty)
+
+            let cut = try #require(try await h.send(Self.long("Topic C", words: 2000), tools: false, model: local, replies: [[.text("Short answer C.")]]).first)
+            h.expectHints([Self.trimmed], lastAfter: Self.long("Topic C", words: 2000))
+            let note = try #require(Self.note(in: cut.body))
+
+            let reused = try #require(try await h.send("Short question D.", tools: false, model: local, replies: [[.text("Short answer D.")]]).first)
+            #expect(h.hints == [Self.trimmed])
+            #expect(Self.note(in: reused.body) == note && Self.encoded(reused.body.messages).starts(with: Self.encoded(cut.body.messages)))
+        }
+    }
+
+    @Test @MainActor
+    func `a cloud request after a relaunch that cuts shows the trim hint, and a cut against an earlier request only the reset hint`() async throws {
+        try await Harness.run(context: .short_4k, capabilities: []) { h in
+            try await h.send(Self.long("Topic A"), tools: false, replies: [[.text(Self.long("Answer A"))]])
+            try await h.send(Self.long("Topic B"), tools: false, replies: [[.text(Self.long("Answer B"))]])
+            h.relaunch()
+
+            // Nothing was sent since the launch, so there is nothing to compare with: the trim hint says what happened.
+            try await h.send(Self.long("Topic C"), tools: false, replies: [[.text("Short answer C.")]])
+            h.expectHints([Self.trimmed], lastAfter: Self.long("Topic C"))
+            try await h.send("Short question D.", tools: false, replies: [[.text("Short answer D.")]])
+            try await h.send(Self.long("Topic E"), tools: false, replies: [[.text(Self.long("Answer E"))]])
+            #expect(h.hints == [Self.trimmed])
+
+            // The next cut is compared with the last request, so it shows the reset hint and not both.
+            try await h.send("Short question F.", tools: false, replies: [[.text("Short answer F.")]])
+            h.expectHints([Self.trimmed, Self.contextTrimmed], lastAfter: "Short question F.")
+        }
+    }
+
     // MARK: 6. Images go out as stored
 
     @Test @MainActor
@@ -494,6 +586,148 @@ struct PromptCacheTests {
         }
     }
 
+    // MARK: 7. What only the model reads does not follow the app language
+
+    @Test @MainActor
+    func `rows written before tool output was stored replay the same English text in any app language`() async throws {
+        try await ConvTest.withSession { _, session in
+            defer { AppLanguage.use(nil) }
+            let tool = ConvTest.append(session, .toolHint)
+            session.encodeToolRequestAndAttachToToolMessage(ToolRequest(id: "call_old", name: "ping", args: "{}"), message: tool)
+            tool.update(\.toolStatus, to: .init(name: "ping", state: ToolCallState.succeeded, message: ""))
+            let search = ConvTest.append(session, .webSearch)
+            session.encodeToolRequestAndAttachToToolMessage(ToolRequest(id: "call_search", name: "web_search", args: #"{"query":"tea"}"#), message: search)
+            let user = ConvTest.append(session, .user, "Listen to this.")
+            session.addAttachments([.init(type: .audio, name: "clip.m4a", previewImage: .init(), imageRepresentation: Data([1, 2, 3]), textRepresentation: "", storageSuffix: UUID().uuidString)], to: user)
+
+            let english = Self.encoded(await ConvTest.replay(session))
+            AppLanguage.use("zh-Hans")
+            #expect(PromptCacheResetReason.other.hintText == "推理缓存已失效。", "the language switch did not take effect: \(AppLanguage.diagnostics)")
+            let chinese = Self.encoded(await ConvTest.replay(session))
+            #expect(english == chinese)
+            let text = String(decoding: Data(english.joined()), as: UTF8.self)
+            #expect(text.contains("Tool executed successfully with no output") && text.contains("Search completed with no results"))
+            #expect(text.contains(#"Audio attachment \"clip.m4a\" was skipped because the active model does not support audio input."#))
+        }
+    }
+
+    // MARK: 8. Audio is converted to WAV again every turn (known issue)
+
+    /// An audio clip is stored as recorded and converted to 8 kHz WAV each time a request is built. That conversion does not
+    /// always give the same bytes (seen: 5954 bytes, then 5934 twice, for the same clip), and then the next turn resends the
+    /// clip with other bytes and the cache resets. Recorded as a known issue until the conversion is made stable.
+    @Test @MainActor
+    func `an audio clip is converted again every turn and can come out with other bytes`() async throws {
+        let clip = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Fixtures/sample.m4a"))
+        var sizes: [Int] = []
+        var converted: Set<Data> = []
+        for _ in 0 ..< 10 {
+            let data = try await AudioTranscoder.transcode(data: clip, fileExtension: "m4a", output: .compressedQualityWAV).data
+            sizes.append(data.count)
+            converted.insert(data)
+        }
+        NSLog("PROMPT_CACHE_AUDIO clip=%ld bytes, 10 conversions: wav sizes %@, distinct results %ld", clip.count, sizes.map { String($0) }.joined(separator: ","), converted.count)
+
+        try await Harness.run(capabilities: [.auditory]) { h in
+            let attachment = RichEditorView.Object.Attachment(type: .audio, name: "sample.m4a", previewImage: .init(), imageRepresentation: clip, textRepresentation: "", storageSuffix: UUID().uuidString)
+            let first = try #require(try await h.send("What do you hear?", attachments: [attachment], tools: false).first)
+            let second = try #require(try await h.send("And now?", tools: false).first)
+            let third = try #require(try await h.send("Once more.", tools: false).first)
+            #expect(String(decoding: first.wire, as: UTF8.self).contains("input_audio"))
+            let continues = try WireJSON.continues(first.wire, into: second.wire) && WireJSON.continues(second.wire, into: third.wire)
+            NSLog("PROMPT_CACHE_AUDIO three turns: requests continue=%@, hints=%@", String(continues), h.hints.joined(separator: " | "))
+            withKnownIssue("the WAV conversion of a stored clip is not always byte-identical", isIntermittent: true) {
+                #expect(converted.count == 1, "converting the same clip gave different bytes")
+                #expect(continues)
+                #expect(h.hints.isEmpty)
+            }
+        }
+    }
+
+    // MARK: 9. How long the steps before each request take
+
+    /// Logs, as PROMPT_CACHE_TIMING lines, how long building a request from storage and preparing it (the token estimate,
+    /// the cut, and the digest compared with the last request) take for 200 messages with 10 pictures. It checks no times.
+    @Test @MainActor
+    func `timing for a conversation of 200 messages with 10 pictures`() async throws {
+        try await Harness.run(context: .long_200k, capabilities: [.visual]) { h in
+            let pictures = Self.photoLikePictures(count: 10)
+            try #require(pictures.count == 10)
+            for turn in 0 ..< 100 {
+                let user = ConvTest.append(h.session, .user, Self.prose(seed: turn * 2, characters: 300))
+                if turn % 10 == 0 {
+                    let picture = pictures[turn / 10]
+                    h.session.addAttachments([.init(type: .image, name: "IMG_\(turn).JPG", previewImage: picture, imageRepresentation: picture, textRepresentation: "", storageSuffix: UUID().uuidString)], to: user)
+                }
+                ConvTest.append(h.session, .assistant, Self.prose(seed: turn * 2 + 1, characters: 2000))
+            }
+            h.session.save()
+            try #require(h.session.messages.count == 200)
+            let smaller = Harness.makeModel(identifier: "unit/cache-model-32k", context: .medium_32k, capabilities: [.visual])
+            ModelManager.shared.insertCloudModel(smaller)
+            defer { ModelManager.shared.removeCloudModel(identifier: smaller.id) }
+
+            let session = h.session
+            let clock = ContinuousClock()
+            func run(_ modelID: ModelManager.ModelIdentifier) async throws -> (build: Double, prepare: Double, sent: [ChatRequestBody.Message]) {
+                let start = clock.now
+                var messages: [ChatRequestBody.Message] = []
+                await session.buildInitialRequestMessages(&messages, [.visual])
+                let historyCount = messages.filter { !$0.isSystemMessage }.count
+                messages.append(.user(content: .text("One more question.")))
+                let built = clock.now
+                let sent = try await session.prepareRequestForSending(messages, modelID: modelID, tools: nil, historyCount: historyCount)
+                return (Self.milliseconds(built - start), Self.milliseconds(clock.now - built), sent)
+            }
+            func summary(_ values: [Double]) -> String {
+                let sorted = values.sorted()
+                return String(format: "median %.1f ms, worst %.1f ms", sorted[sorted.count / 2], sorted.last ?? 0)
+            }
+
+            var fits: [(build: Double, prepare: Double, sent: [ChatRequestBody.Message])] = []
+            for _ in 0 ..< 9 { fits.append(try await run(h.modelID)) }
+            var cut: [(build: Double, prepare: Double, sent: [ChatRequestBody.Message])] = []
+            for _ in 0 ..< 9 { cut.append(try await run(smaller.id)) }
+            let whole = try #require(fits.last?.sent)
+            let trimmed = try #require(cut.last?.sent)
+            let historyCount = whole.filter { !$0.isSystemMessage }.count - 1
+
+            var estimates: [Double] = []
+            var shortEstimates: [Double] = []
+            var digests: [Double] = []
+            for _ in 0 ..< 9 {
+                estimates.append(try await ConvTest.runOffMain {
+                    let start = ContinuousClock.now
+                    _ = ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: whole, tools: [], includingReasoning: false)
+                    return Self.milliseconds(ContinuousClock.now - start)
+                })
+                shortEstimates.append(try await ConvTest.runOffMain {
+                    let start = ContinuousClock.now
+                    _ = ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: [.user(content: .text("Hi"))], tools: [], includingReasoning: false)
+                    return Self.milliseconds(ContinuousClock.now - start)
+                })
+                digests.append(try await ConvTest.runOffMain {
+                    let start = ContinuousClock.now
+                    _ = PromptCacheSnapshot(model: "m", tools: nil, messages: whole, noteIndex: nil, contextCut: nil, historyCount: historyCount, preservesReasoning: false)
+                    return Self.milliseconds(ContinuousClock.now - start)
+                })
+            }
+            let tokens = try await ConvTest.runOffMain { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: whole, tools: [], includingReasoning: false) }
+            let pictureBytes = pictures.map(\.count)
+            let base64Bytes = pictureBytes.reduce(0, +) * 4 / 3
+            let lines = [
+                "messages=\(h.session.messages.filter { $0.role != .hint }.count) sent=\(whole.count) pictures=\(pictureBytes.count) pictureBytes=\(pictureBytes.reduce(0, +)) (each \(pictureBytes.min() ?? 0)...\(pictureBytes.max() ?? 0)) base64=\(base64Bytes) estimatedTokens=\(tokens)",
+                "fits 200k, 9 runs: build \(summary(fits.map(\.build))); prepare \(summary(fits.map(\.prepare))); total \(summary(fits.map { $0.build + $0.prepare }))",
+                String(format: "cut 32k, first run makes the cut: build %.1f ms, prepare %.1f ms", cut[0].build, cut[0].prepare),
+                "cut 32k, 8 runs reusing it: build \(summary(cut.dropFirst().map(\.build))); prepare \(summary(cut.dropFirst().map(\.prepare))); total \(summary(cut.dropFirst().map { $0.build + $0.prepare }))",
+                "parts of prepare for the whole request: token estimate \(summary(estimates)); digest \(summary(digests))",
+                "one token estimate of a two-letter message, the cost every estimate pays: \(summary(shortEstimates))",
+            ]
+            for line in lines { NSLog("PROMPT_CACHE_TIMING %@", line) }
+            #expect(Self.note(in: trimmed) != nil && trimmed.count < whole.count)
+        }
+    }
+
     // MARK: Helpers
 
     private static let modelChanged = "Inference cache reset: the model changed."
@@ -502,9 +736,96 @@ struct PromptCacheTests {
     private static let earlierMessagesChanged = "Inference cache reset: earlier messages changed."
     private static let systemPromptChanged = "Inference cache reset: the system prompt changed."
     private static let other = "Inference cache reset."
+    private static let trimmed = "Some messages have been removed to fit the model context length."
     private static let signature: [String: AnyCodingValue] = ["extra_content": ["google": ["thought_signature": "c2lnbmF0dXJlLzE="]]]
 
-    private static func long(_ firstLine: String) -> String { firstLine + "\n" + String(repeating: "word ", count: 1100) }
+    private static func long(_ firstLine: String, words: Int = 1100) -> String { firstLine + "\n" + String(repeating: "word ", count: words) }
+
+    /// Each message encoded on its own with sorted keys, as the prompt cache compares them.
+    private static func encoded(_ messages: [ChatRequestBody.Message]) -> [Data] {
+        let encoder = PromptCacheSnapshot.encoder(preservesReasoning: true)
+        return messages.map { (try? encoder.encode($0)) ?? Data() }
+    }
+
+    /// The text of each tool result in a request, by call id.
+    private static func toolResults(in body: ChatRequestBody) -> [String: String] {
+        var results: [String: String] = [:]
+        for case let .tool(content, id) in body.messages {
+            switch content {
+            case let .text(text): results[id] = text
+            case let .parts(parts): results[id] = parts.joined(separator: "\n")
+            }
+        }
+        return results
+    }
+
+    private static func containsCJK(_ text: String) -> Bool { text.unicodeScalars.contains { (0x3000 ... 0x9FFF).contains($0.value) || (0xFF00 ... 0xFFEF).contains($0.value) } }
+
+    private static func milliseconds(_ duration: Duration) -> Double { Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15 }
+
+    /// Sentences of everyday words, so the token estimate sees text like a real conversation.
+    private static func prose(seed: Int, characters: Int) -> String {
+        let words = ["the", "model", "plan", "Kyoto", "temple", "garden", "weather", "morning", "train", "ticket", "lunch", "river", "walk", "museum", "evening",
+                     "market", "photo", "tea", "quiet", "street", "visit", "route", "station", "hours", "open", "price", "minutes", "north", "bridge", "shrine",
+                     "maple", "autumn", "crowd", "early", "we", "can", "take", "a", "to", "and", "is", "in", "for", "with", "after", "before", "about", "then"]
+        var state = UInt64(truncatingIfNeeded: seed) &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        var text = ""
+        var inSentence = 0
+        while text.utf8.count < characters {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            let word = words[Int(state >> 33) % words.count]
+            if inSentence == 0 {
+                if !text.isEmpty { text += " " }
+                text += word.prefix(1).uppercased()
+                text += word.dropFirst()
+            } else {
+                text += " " + word
+            }
+            inSentence += 1
+            if inSentence > 6 + Int(state >> 61) * 3 {
+                text += "."
+                inSentence = 0
+            }
+        }
+        return text
+    }
+
+    /// Photo-sized pictures (2048 by 1536, gradients with grain and a colored shape) as the composer stores them.
+    private static func photoLikePictures(count: Int) -> [Data] {
+        let width = 2048, height = 1536
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        var state: UInt32 = 0x9E37_79B9
+        pixels.withUnsafeMutableBufferPointer { buffer in
+            for y in 0 ..< height {
+                for x in 0 ..< width {
+                    state = state &* 1_664_525 &+ 1_013_904_223
+                    let grain = Int(state >> 27) - 16
+                    let index = (y * width + x) * 4
+                    buffer[index] = UInt8(clamping: 40 + x * 160 / width + grain)
+                    buffer[index + 1] = UInt8(clamping: 60 + y * 140 / height + grain)
+                    buffer[index + 2] = UInt8(clamping: 80 + (x + y) * 100 / (width + height) + grain)
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let base = CGImage(
+                  width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent,
+              )
+        else { return [] }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+        return (0 ..< count).compactMap { index in
+            let image = renderer.image { context in
+                UIImage(cgImage: base).draw(at: .zero)
+                UIColor(hue: CGFloat(index) / CGFloat(count), saturation: 0.6, brightness: 0.8, alpha: 0.5).setFill()
+                context.cgContext.fillEllipse(in: CGRect(x: 100 + index * 110, y: 300, width: 900, height: 700))
+            }
+            return image.jpegData(compressionQuality: 0.9).flatMap { ImageAttachmentProcessor.process(data: $0)?.data }
+        }
+    }
 
     /// Tool results whose call is not in an earlier assistant message of the same request.
     private static func orphanToolResults(in body: ChatRequestBody) -> [String] {
@@ -548,8 +869,10 @@ struct PromptCacheTests {
 
     private static func dataURL(_ data: Data) -> String { "data:\(ImageAttachmentProcessor.sendableMimeType(of: data) ?? "?");base64,\(data.base64EncodedString())" }
 
-    private static func note(in body: ChatRequestBody) -> String? {
-        body.messages.lazy.compactMap { message -> String? in
+    private static func note(in body: ChatRequestBody) -> String? { note(in: body.messages) }
+
+    private static func note(in messages: [ChatRequestBody.Message]) -> String? {
+        messages.lazy.compactMap { message -> String? in
             guard case let .system(.text(text), _) = message, text.hasPrefix(ContextCut.notePrefix) else { return nil }
             return text
         }.first

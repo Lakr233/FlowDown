@@ -368,17 +368,19 @@ extension ConversationSession {
                 guard decision == .approve else { throw ModelToolDenial() }
             }
             let output = try await tool.execute(call.arguments, context: .init(session: self, row: row))
-            var text = output.text
+            var shown = output.text
+            var sent = output.text
             var attachmentMessages: [ChatRequestBody.Message] = []
             if !output.images.isEmpty || !output.audio.isEmpty {
                 let attachments = await collectAttachments(of: output, from: tool, group: group)
-                text = [output.text, attachments.summary].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
+                shown = [output.text, attachments.summary].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
+                sent = [output.text, Self.collectedAttachmentsModelText(attachments.objects.count, tool: request.name)].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
                 attachmentMessages = await makeMessageFromAttachments(attachments.objects, modelCapabilities: ModelManager.shared.modelCapabilities(identifier: modelID))
             }
-            let reported = ModelToolOutput(text: text)
-            settleToolRow(row, state: ToolCallState.succeeded, message: reported.truncatedText, modelText: reported.modelText)
+            let modelText = ModelToolOutput(text: sent).modelText
+            settleToolRow(row, state: ToolCallState.succeeded, message: ModelToolOutput(text: shown).truncatedText, modelText: modelText)
             await requestUpdate()
-            return (reported.modelText, attachmentMessages)
+            return (modelText, attachmentMessages)
         } catch is ModelToolDenial {
             let sent = "The user denied this call. Do not retry it unless the user asks you to."
             settleToolRow(row, state: ToolCallState.failed, message: String(localized: "Tool call denied."), modelText: sent)
@@ -399,6 +401,10 @@ extension ConversationSession {
     static let cancelledToolCallModelText = "Cancelled by user."
     /// What later turns replay for a call that was still running when the app quit.
     static let interruptedToolCallModelText = "Tool call was interrupted."
+
+    /// What the model reads about the files a call returned. The row shows the localized text with the tool's display name;
+    /// the model gets fixed English with the name it called.
+    static func collectedAttachmentsModelText(_ count: Int, tool name: String) -> String { "Collected \(count) attachments from tool \(name)." }
 
     /// `message` is what the row shows, and what later turns replay unless `modelText` differs from it: only then is
     /// `modelText` stored as well, so a successful call keeps its output once.
