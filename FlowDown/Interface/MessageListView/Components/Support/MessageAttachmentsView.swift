@@ -69,7 +69,7 @@ final class MessageAttachmentPreviews {
 final class MessageImageGrid: UIView {
     typealias Item = MessageListView.Attachments.Item
     private static let contentInset: CGFloat = 1
-    private static let cornerRadius: CGFloat = 12
+    private static let maximumCornerRadius: CGFloat = 12
     private static let maximumWidth: CGFloat = 540
 
     var onPreview: ((Item) -> Void)?
@@ -119,7 +119,7 @@ final class MessageImageGrid: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let radius = min(Self.cornerRadius, min(bounds.width, bounds.height) / 4)
+        let radius = Self.cornerRadius(for: bounds.size)
         layer.cornerRadius = radius
         content.layer.cornerRadius = max(0, radius - Self.contentInset)
         background.frame = bounds
@@ -127,6 +127,8 @@ final class MessageImageGrid: UIView {
         let frames = Self.contentFrames(aspectRatios: aspectRatios, pixelSizes: pixelSizes, displayScale: displayScale, width: maximumSize.width, maximumHeight: maximumSize.height)
         for (tile, frame) in zip(tiles, frames) { tile.frame = content.directionalFrame(frame) }
     }
+
+    static func cornerRadius(for size: CGSize) -> CGFloat { min(maximumCornerRadius, min(size.width, size.height) / 4) }
 
     static func size(for images: [Item], width: CGFloat, maximumHeight: CGFloat, displayScale: CGFloat) -> CGSize {
         let m = MessageAttachmentPreviews.shared.metrics(for: images)
@@ -204,6 +206,21 @@ final class MessageAttachmentsView: UIView {
         let y = size.height > 0 ? size.height + Self.spacing : 0
         let width = min(bounds.width, max(0, filesBar.idealSize().width - filesBar.itemSpacing))
         filesBar.frame = directionalFrame(CGRect(x: bounds.width - width, y: y, width: width, height: AttachmentsBar.itemHeight))
+    }
+
+    /// The photo grid and each file chip as drawn, with their corner radii, in this view's coordinates.
+    var contentPieces: [MessageContextMenuPreview.Piece] {
+        var pieces: [MessageContextMenuPreview.Piece] = []
+        if !grid.frame.isEmpty { pieces.append(.init(rect: grid.frame, cornerRadius: MessageImageGrid.cornerRadius(for: grid.frame.size))) }
+        guard !filesBar.isHidden, !filesBar.frame.isEmpty else { return pieces }
+        let chips = filesBar.collectionView.visibleCells
+            .map { $0.convert($0.bounds, to: self).intersection(filesBar.frame) }
+            .filter { !$0.isNull && !$0.isEmpty }
+            .sorted { $0.minX < $1.minX }
+        for chip in chips.isEmpty ? [filesBar.frame] : chips {
+            pieces.append(.init(rect: chip, cornerRadius: AttachmentsBar.itemCornerRadius))
+        }
+        return pieces
     }
 
     static func height(for items: [Item], width: CGFloat, maximumPreviewHeight: CGFloat, displayScale: CGFloat) -> CGFloat {

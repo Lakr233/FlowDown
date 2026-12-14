@@ -63,6 +63,10 @@ final class ErrorMessageView: MessageListRowView {
         return anchor
     }
 
+    override func contextMenuPreviewShape(showingAtMost _: CGFloat) -> MessageContextMenuPreview.Shape {
+        .init(rect: button.frame, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: MessageContextMenuPreview.contentPadding)
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         label.text = nil

@@ -116,6 +116,25 @@ final class AiMessageView: MessageListRowView {
         return markdownView.boundingSize(for: width).height
     }
 
+    // A reply has no bubble: lift the text as wide as the lines shown actually run, on a padded backing.
+    override func contextMenuPreviewShape(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Shape {
+        let frame = markdownView.frame
+        let label = markdownView.textLabelView
+        var used = CGRect.null
+        for line in label.layoutLines {
+            let rect = label.convert(label.viewRect(fromLayoutRect: line.rect), to: markdownView)
+            if rect.minY >= height { break }
+            used = used.union(rect)
+        }
+        for view in markdownView.subviews where view !== label && !view.isHidden && view.alpha > 0.01 && view.frame.minY < height {
+            used = used.union(view.frame)
+        }
+        let minX = used.isNull ? 0 : max(0, used.minX.rounded(.down))
+        let maxX = used.isNull ? frame.width : min(frame.width, used.maxX.rounded(.up))
+        let rect = maxX > minX ? CGRect(x: frame.minX + minX, y: frame.minY, width: maxX - minX, height: frame.height) : frame
+        return .init(rect: rect, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: MessageContextMenuPreview.contentPadding)
+    }
+
     private func finishStream() {
         finishesStreamWhenStill = false
         markdownView.isStreaming = false
