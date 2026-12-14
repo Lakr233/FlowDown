@@ -231,21 +231,31 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         let image = UIGraphicsImageRenderer(bounds: captured, format: format).image { contentView.layer.render(in: $0.cgContext) }
 
         let view = UIView(frame: CGRect(origin: .zero, size: captured.size))
+        let solid = CGRect(x: 0, y: 0, width: captured.width, height: captured.height - shown.fadeHeight)
+        // Separate pieces (photos, file chips, the bubble) each keep their own outline, so nothing shows between or beside them.
+        let outline = { (bounds: CGRect) -> UIBezierPath in
+            shape.pieces.isEmpty
+                ? UIBezierPath(roundedRect: bounds, cornerRadius: shape.cornerRadius)
+                : MessageContextMenuPreview.outline(of: shape.pieces, from: captured.origin, within: bounds)
+        }
+        let visiblePath = outline(view.bounds)
         view.addSubview(UIView(frame: view.bounds).with {
             $0.backgroundColor = UIColor.background.resolvedColor(with: traitCollection)
-            $0.layer.cornerRadius = shape.cornerRadius
-            $0.layer.cornerCurve = .continuous
+            if shape.pieces.isEmpty {
+                $0.layer.cornerRadius = shape.cornerRadius
+                $0.layer.cornerCurve = .continuous
+            } else {
+                // Only under the pieces, which are tinted over the conversation colour in the row too.
+                $0.layer.mask = CAShapeLayer().with { $0.path = visiblePath.cgPath }
+            }
         })
         view.addSubview(UIImageView(image: image).with { $0.frame = view.bounds })
         if shown.fadeHeight > 0 { view.layer.mask = MessageContextMenuPreview.fadeMask(size: captured.size, fadeHeight: shown.fadeHeight) }
 
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        parameters.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: shape.cornerRadius)
-        if shown.fadeHeight > 0 {
-            let solid = CGRect(x: 0, y: 0, width: captured.width, height: captured.height - shown.fadeHeight)
-            parameters.shadowPath = UIBezierPath(roundedRect: solid, cornerRadius: shape.cornerRadius)
-        }
+        parameters.visiblePath = visiblePath
+        if shown.fadeHeight > 0 { parameters.shadowPath = outline(solid) }
         let target = UIPreviewTarget(container: contentView, center: CGPoint(x: captured.midX, y: top + captured.height / 2))
         return UITargetedPreview(view: view, parameters: parameters, target: target)
     }

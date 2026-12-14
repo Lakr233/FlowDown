@@ -93,7 +93,62 @@ struct MessageContextMenuPreviewTests {
             #expect(preview.target.container === row.contentView && preview.target.center == CGPoint(x: shape.rect.midX, y: shape.rect.midY))
             let path = try #require(preview.parameters.visiblePath).bounds
             #expect(abs(path.width - shape.rect.width) < 0.5 && abs(path.height - shape.rect.height) < 0.5)
+            #expect(shape.pieces.isEmpty)
+        }
+    }
 
+    private static func addPhoto(to session: ConversationSession, pixels: CGSize, caption: String) {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let data = UIGraphicsImageRenderer(size: pixels, format: format).image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(origin: .zero, size: pixels))
+        }.pngData() ?? Data()
+        let message = session.addUser(caption)
+        session.addAttachments([.init(type: .image, name: "photo.png", previewImage: data, imageRepresentation: data, textRepresentation: "", storageSuffix: UUID().uuidString)], to: message)
+    }
+
+    private func descendants<View: UIView>(of view: UIView, _: View.Type) -> [View] {
+        view.subviews.flatMap { subview in [subview as? View].compactMap { $0 } + descendants(of: subview, View.self) }
+    }
+
+    private func isClose(_ a: CGRect, _ b: CGRect) -> Bool {
+        [a.minX - b.minX, a.minY - b.minY, a.width - b.width, a.height - b.height].allSatisfy { abs($0) < 0.5 }
+    }
+
+    @Test(arguments: [
+        (CGSize(width: 1200, height: 800), "Look at this."),
+        (CGSize(width: 240, height: 240), "A caption that runs much wider than the small photo above it."),
+    ])
+    func ownMessageWithAPhotoLiftsOnlyThePhotoAndTheBubble(sample: (pixels: CGSize, caption: String)) async throws {
+        try await withRow(UserMessageView.self, { Self.addPhoto(to: $0, pixels: sample.pixels, caption: sample.caption) }) { row, _, _ in
+            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
+            #expect(shape.pieces.count == 2)
+            let photo = try #require(shape.pieces.first).rect
+            let bubble = try #require(shape.pieces.last).rect
+            // The pieces are where the photo and the bubble are drawn.
+            let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
+            let drawnBubble = try #require(row.contentView.subviews.first { $0 is MessageAccentGradientView })
+            #expect(isClose(photo, grid.convert(grid.bounds, to: row.contentView)) && isClose(bubble, drawnBubble.frame))
+            #expect(photo.maxY < bubble.minY && isClose(shape.rect, photo.union(bubble)))
+            let (narrower, wider) = photo.width < bubble.width ? (photo, bubble) : (bubble, photo)
+            #expect(wider.minX + 8 < narrower.minX)
+
+            let preview = try #require(row.makeContextMenuPreview())
+            #expect(preview.size == shape.rect.size && preview.parameters.backgroundColor == .clear)
+            let visible = try #require(preview.parameters.visiblePath).cgPath
+            let backing = try #require(preview.view.subviews.first { !($0 is UIImageView) })
+            let fill = try #require((backing.layer.mask as? CAShapeLayer)?.path)
+            let local = { (point: CGPoint) in CGPoint(x: point.x - shape.rect.minX, y: point.y - shape.rect.minY) }
+            let inside = [CGPoint(x: photo.midX, y: photo.midY), CGPoint(x: bubble.midX, y: bubble.midY)].map(local)
+            let gap = local(CGPoint(x: narrower.midX, y: (photo.maxY + bubble.minY) / 2))
+            let beside = local(CGPoint(x: wider.minX + 4, y: narrower.midY))
+            // The photo and the bubble lift with their backing; nothing between them or beside the narrower one.
+            #expect(inside.allSatisfy { visible.contains($0) && fill.contains($0) })
+            for point in [gap, beside] {
+                #expect(!visible.contains(point) && !fill.contains(point), "\(point) lifts beside photo \(photo) and bubble \(bubble)")
+            }
         }
     }
 

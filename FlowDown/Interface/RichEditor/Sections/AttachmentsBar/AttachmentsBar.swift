@@ -10,6 +10,7 @@ class AttachmentsBar: EditorSectionView {
     typealias DataSource = UICollectionViewDiffableDataSource<Section, ItemIdentifier>
 
     static let itemHeight: CGFloat = 80
+    static let itemCornerRadius: CGFloat = 10
     private static let cellID = "AttachmentCell"
 
     let collectionView: UICollectionView
@@ -183,7 +184,7 @@ private final class AttachmentCell: UICollectionViewCell {
     override init(frame: CGRect) {
         super.init(frame: frame)
         contentShaper.clipsToBounds = true
-        contentShaper.layer.cornerRadius = 10
+        contentShaper.layer.cornerRadius = AttachmentsBar.itemCornerRadius
         contentShaper.layer.cornerCurve = .continuous
         contentShaper.backgroundColor = .gray.withAlphaComponent(0.1)
         contentView.addSubview(contentShaper)
