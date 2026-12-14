@@ -1,64 +1,20 @@
 import AlertController
 import ConfigurableKit
-import SnapKit
 import UIKit
 import UniformTypeIdentifiers
 
-class EvaluationController: FadeBarNavigationController {
-    init(identifier: ModelManager.ModelIdentifier) {
-        super.init(rootViewController: EvaluationContentController(identifier: identifier))
-        modalTransitionStyle = .coverVertical
-        modalPresentationStyle = .formSheet
-        preferredContentSize = CGSize(width: 600, height: 600)
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) { fatalError() }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .background
-    }
-
+enum EvaluationController {
+    /// Opens the evaluation assistant as the next page of the caller's navigation stack
+    /// (the Settings stack for the model list and the model editors), so it enters like
+    /// any other second-level page and Back returns to the caller.
+    @MainActor
     static func begin(controller: UIViewController?, model: ModelManager.ModelIdentifier?) {
         guard let controller, let model else { return }
-        controller.present(EvaluationController(identifier: model), animated: true)
-    }
-}
-
-private final class EvaluationContentController: UIViewController {
-    private let identifier: ModelManager.ModelIdentifier
-    private var isAlreadyPresented = false
-
-    init(identifier: ModelManager.ModelIdentifier) {
-        self.identifier = identifier
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) { fatalError() }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        let indicator = UIActivityIndicatorView().with { $0.startAnimating() }
-        view.addSubview(indicator)
-        indicator.snp.makeConstraints { $0.center.equalToSuperview() }
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        guard let nav = navigationController, nav.viewControllers.count <= 1 else {
-            if navigationController == nil { dismiss(animated: true) }
-            assertionFailure()
+        guard let navigationController = controller.navigationController else {
+            assertionFailure("the evaluation assistant opens inside the caller's navigation stack")
             return
         }
-        if isAlreadyPresented {
-            dismiss(animated: true)
-        } else {
-            nav.pushViewController(EvaluationAssistantController(identifier: identifier), animated: true)
-            isAlreadyPresented = true
-        }
+        navigationController.pushViewController(EvaluationAssistantController(identifier: model), animated: true)
     }
 }
 

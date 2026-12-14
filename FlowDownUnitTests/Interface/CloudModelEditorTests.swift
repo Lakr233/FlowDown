@@ -287,6 +287,17 @@ struct CloudModelProviderPresetTests {
         eval.applyOutcomeFilter(nil)
         checkFilter(eval.filterBarItem, active: false)
     }
+
+    @Test
+    func evaluate_pushesAssistantOntoCallerNavigationStack() throws {
+        let editor = CloudModelEditorController(identifier: "preset-test-model")
+        let settings = UINavigationController(rootViewController: UIViewController())
+        settings.pushViewController(editor, animated: false)
+        EvaluationController.begin(controller: editor, model: "test-model")
+        let assistant = try #require(settings.topViewController as? EvaluationAssistantController)
+        #expect(assistant.identifier == "test-model" && settings.viewControllers.count == 3 && settings.viewControllers[1] === editor)
+        #expect(editor.presentedViewController == nil && settings.presentedViewController == nil)
+    }
 }
 
 @MainActor
