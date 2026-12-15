@@ -6,6 +6,9 @@ import ScriptRuntime
 import Testing
 import UIKit
 import UniformTypeIdentifiers
+#if !targetEnvironment(macCatalyst)
+    import FileProvider
+#endif
 
 /// Files and folders the file function tests work in: a fresh shared folder inside a temporary directory, so a sibling of
 /// it is outside the folder.
@@ -102,6 +105,36 @@ enum ScriptFileFixtures {
         return CGSize(width: width, height: height)
     }
 
+    /// US Letter pages, each with its line of text, or with only a shape where the line is nil, as a scanned page.
+    static func mixedPDF(_ pages: [String?]) -> Data {
+        UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 612, height: 792)).pdfData { context in
+            for page in pages {
+                context.beginPage()
+                if let page {
+                    (page as NSString).draw(at: CGPoint(x: 72, y: 72), withAttributes: [.font: UIFont.systemFont(ofSize: 14)])
+                } else {
+                    UIColor.systemGreen.setFill()
+                    context.fill(CGRect(x: 72, y: 72, width: 300, height: 120))
+                }
+            }
+        }
+    }
+
+    /// A file of `size` bytes that takes no room on disk, all zeros but its last byte, written without holding it in memory.
+    static func sparseFile(_ path: String, size: Int, in root: URL) throws {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seek(toOffset: UInt64(size - 1))
+        try handle.write(contentsOf: Data("x".utf8))
+        try handle.close()
+    }
+
+    static func isLink(_ path: String, in root: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: root.appendingPathComponent(path).path)) != nil
+    }
+
     /// What a call threw, or "no error".
     static func message(_ body: () throws -> Any) -> String {
         do {
@@ -162,8 +195,7 @@ struct ScriptFileAPITests {
     func `writeText creates and overwrites text files and the folders above them, and createFolder makes folders`() throws {
         let root = try F.makeRoot()
         defer { F.remove(root) }
-        let changes = ChangeCounter()
-        let api = ScriptFileAPI(root: { root }, didChange: { changes.add() })
+        let api = ScriptFileAPI(root: { root })
 
         let created = try api.writeText(["drafts/2026/plan.md", "# Plan\n\n- One\n"])
         #expect(created["path"] as? String == "drafts/2026/plan.md" && created["created"] as? Bool == true && created["size"] as? Int == 14)
@@ -186,7 +218,10 @@ struct ScriptFileAPITests {
         #expect(F.message { try api.createFolder(["empty.txt"]) } == "empty.txt is a file, not a folder.")
         var isDirectory: ObjCBool = false
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("projects/alpha/beta").path, isDirectory: &isDirectory) && isDirectory.boolValue)
-        #expect(changes.value == 4)
+        // The shared folder gained drafts, empty.txt and projects; drafts/2026 gained plan.md. Folders created whole
+        // are new to Files, and nothing changed for the failed calls.
+        #expect(api.changedFolders == ["", "drafts/2026"])
+        #expect(try api.createFolder(["projects/alpha/gamma"])["created"] as? Bool == true && api.changedFolders == ["", "drafts/2026", "projects/alpha"])
     }
 
     @Test
@@ -219,6 +254,7 @@ struct ScriptFileAPITests {
         #expect(F.message { try api.deleteItem([""]) } == ScriptFileAPI.rootChangeMessage)
         #expect(F.message { try api.deleteItem([]) } == ScriptFileAPI.rootChangeMessage)
         #expect(FileManager.default.fileExists(atPath: root.path) && F.exists("archive/2026/renamed.txt", in: root))
+        #expect(api.changedFolders == ["", "archive/2026"])
     }
 
     // MARK: Reading text
@@ -261,6 +297,19 @@ struct ScriptFileAPITests {
         #expect(windows["text"] as? String == "beta\ngamma" && windows["totalLines"] as? Int == 3)
         #expect(try api.readText(["bom.txt"])["text"] as? String == "bom first\nsecond")
         #expect(try api.readText(["utf16.txt"])["text"] as? String == "utf16 line\nnext")
+
+        // GB 18030 text, common for Chinese files, reads as text; bytes no text encoding here explains are refused by name.
+        let chinese = "\u{7B2C}\u{4E00}\u{884C}\n\u{7B2C}\u{4E8C}\u{884C}\n"
+        let gb = try #require(chinese.data(using: ScriptFileAPI.gb18030))
+        #expect(String(data: gb, encoding: .utf8) == nil)
+        try F.write(gb, to: "gb.txt", in: root)
+        try F.write(Data("Hello ".utf8) + Data([0xFF]) + Data(" world".utf8), to: "latin.txt", in: root)
+        #expect(try api.readText(["gb.txt"])["text"] as? String == "\u{7B2C}\u{4E00}\u{884C}\n\u{7B2C}\u{4E8C}\u{884C}")
+        #expect(try api.readDocument(["gb.txt", ["startLine": 2]])["text"] as? String == "\u{7B2C}\u{4E8C}\u{884C}")
+        let notText = "latin.txt is not UTF-8, UTF-16 or GB 18030 text, so it cannot be read as text."
+        #expect(F.message { try api.readText(["latin.txt"]) } == notText)
+        #expect(F.message { try api.readDocument(["latin.txt"]) } == notText)
+        #expect(F.message { try api.replaceText(["latin.txt", "Hello", "Hi"]) } == notText)
     }
 
     @Test
@@ -291,7 +340,8 @@ struct ScriptFileAPITests {
         let wide = try api.readText(["wide.txt"])
         let cut = try #require(wide["text"] as? String)
         #expect(cut.count == ScriptFileAPI.textBudget && cut.allSatisfy { $0 == "x" } && wide["endLine"] as? Int == 1 && wide["nextStartLine"] as? Int == 2)
-        #expect(wide["note"] as? String == "Line 1 is too long to show whole, so only its start is included.")
+        #expect(wide["note"] as? String == "Line 1 of wide.txt is too long to show whole, so only its start is included.")
+        #expect(api.notes == ["Line 1 of wide.txt is too long to show whole, so only its start is included."])
         #expect(try api.readText(["wide.txt", ["startLine": 2]])["text"] as? String == "short")
     }
 
@@ -326,6 +376,28 @@ struct ScriptFileAPITests {
         #expect(try api.replaceText(["windows.txt", "three", "tres"])["line"] as? Int == 3)
         #expect(try api.replaceText(["bom.txt", "keep", "kept"])["size"] as? Int == 16)
         #expect(try Data(contentsOf: root.appendingPathComponent("bom.txt")) == Data([0xEF, 0xBB, 0xBF]) + Data("kept the mark".utf8))
+
+        // Overlapping occurrences count, so "exactly once" means once.
+        try F.write("aaa", to: "overlap.txt", in: root)
+        try F.write("a\n\n\nb", to: "blank.txt", in: root)
+        #expect(F.message { try api.replaceText(["overlap.txt", "aa", "b"]) } == "The text to replace occurs 2 times in overlap.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(F.message { try api.replaceText(["blank.txt", "\n\n", "\n"]) } == "The text to replace occurs 2 times in blank.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(F.read("overlap.txt", in: root) == "aaa" && F.read("blank.txt", in: root) == "a\n\n\nb")
+        #expect(try api.replaceText(["overlap.txt", "aaa", "b"])["size"] as? Int == 1)
+        #expect(ScriptFileAPI.occurrences(of: "aa", in: "aaaa").count == 3 && ScriptFileAPI.occurrences(of: "x", in: "").isEmpty)
+
+        // With mixed line breaks, a match written with plain ones and one with Windows ones count together.
+        try F.write("x\r\ny\nx\ny\n", to: "mixed.txt", in: root)
+        #expect(F.message { try api.replaceText(["mixed.txt", "x\ny", "z"]) } == "The text to replace occurs 2 times in mixed.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(try api.replaceText(["mixed.txt", "y\nx\ny", "y\nw"])["line"] as? Int == 2)
+        #expect(F.read("mixed.txt", in: root) == "x\r\ny\nw\n")
+
+        // GB 18030 text is written back in GB 18030.
+        let gb = try #require("\u{7B2C}\u{4E00}\u{884C}\n\u{7B2C}\u{4E8C}\u{884C}\n".data(using: ScriptFileAPI.gb18030))
+        try F.write(gb, to: "gb.txt", in: root)
+        let changedGB = try #require("\u{7B2C}\u{4E00}\u{884C}\n\u{6539}\u{597D}\u{4E86}\n".data(using: ScriptFileAPI.gb18030))
+        #expect(try api.replaceText(["gb.txt", "\u{7B2C}\u{4E8C}\u{884C}", "\u{6539}\u{597D}\u{4E86}"]) as NSDictionary == ["path": "gb.txt", "line": 2, "size": changedGB.count])
+        #expect(try Data(contentsOf: root.appendingPathComponent("gb.txt")) == changedGB)
     }
 
     // MARK: Paths
@@ -374,12 +446,11 @@ struct ScriptFileAPITests {
             ("replace", { try api.replaceText(["secret-link.txt", "secret", "x"]) }),
             ("move out", { try api.moveItem(["notes/a.txt", "away/a.txt"]) }),
             ("move in", { try api.moveItem(["away/secret.txt", "stolen.txt"]) }),
-            ("delete", { try api.deleteItem(["away"]) }),
             ("delete inside", { try api.deleteItem(["away/secret.txt"]) }),
             ("create", { try api.createFolder(["away/sub"]) }),
             ("image", { try api.readImage(["away/photo.png"]) }),
             ("document", { try api.readDocument(["away/secret.txt"]) }),
-            ("dangling", { try api.writeText(["dangling", "x"]) }),
+            ("move a link into one", { try api.moveItem(["to-notes", "away/to-notes"]) }),
         ]
         for (label, call) in throughLinks {
             #expect(F.message(call) == ScriptFileAPI.outsideMessage, "\(label)")
@@ -397,6 +468,27 @@ struct ScriptFileAPITests {
         let viaLinkedRoot = ScriptFileAPI(root: { linkedRoot })
         #expect(try viaLinkedRoot.readText(["notes/a.txt"])["text"] as? String == "inside")
         #expect(F.message { try viaLinkedRoot.readText(["away/secret.txt"]) } == ScriptFileAPI.outsideMessage)
+
+        // A link that leads nowhere says so, and is not followed to write something outside.
+        let nowhere = "dangling is a link that leads nowhere."
+        #expect(F.message { try api.readText(["dangling"]) } == nowhere)
+        #expect(F.message { try api.writeText(["dangling", "x"]) } == nowhere)
+        #expect(F.message { try api.writeText(["dangling/x.txt", "x"]) } == nowhere)
+        #expect(!FileManager.default.fileExists(atPath: outside.appendingPathComponent("missing").path))
+
+        // Listed, a link inside the folder shows what it leads to, and any other link shows as one.
+        let types = Dictionary(uniqueKeysWithValues: try api.listFolder([]).map { ($0["name"] as? String ?? "", $0["type"] as? String ?? "") })
+        #expect(types == ["away": "link", "dangling": "link", "notes": "folder", "secret-link.txt": "link", "to-notes": "folder"])
+
+        // Links that lead out of the folder or nowhere can be moved and deleted themselves, which never touches what they lead to.
+        #expect(try api.moveItem(["secret-link.txt", "old/secret-link.txt"])["newPath"] as? String == "old/secret-link.txt")
+        #expect(F.isLink("old/secret-link.txt", in: root) && !F.exists("secret-link.txt", in: root))
+        #expect(try api.deleteItem(["old/secret-link.txt"])["deleted"] as? Bool == true)
+        #expect(try api.deleteItem(["dangling"])["deleted"] as? Bool == true)
+        #expect(try api.deleteItem(["away"])["deleted"] as? Bool == true)
+        #expect(!F.isLink("away", in: root) && !F.isLink("dangling", in: root))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).sorted() == ["photo.png", "secret.txt"])
+        #expect(try String(contentsOf: outside.appendingPathComponent("secret.txt"), encoding: .utf8) == "secret")
     }
 
     @Test
@@ -453,6 +545,21 @@ struct ScriptFileAPITests {
         #expect(F.message { try api.readImage(["photos"]) } == "photos is a folder, not a file.")
         #expect(api.images.count == 2)
 
+        // A damaged or cut-off picture is refused before it is attached.
+        try F.write(Data(png.prefix(png.count / 2)), to: "photos/cut.png", in: root)
+        var garbled = png
+        let middle = garbled.count / 2
+        garbled.replaceSubrange(middle ..< middle + 16, with: Data(repeating: 0xA5, count: 16))
+        try F.write(garbled, to: "photos/garbled.png", in: root)
+        try F.write(Data(jpeg.prefix(jpeg.count / 2)), to: "photos/cut.jpg", in: root)
+        for path in ["photos/cut.png", "photos/garbled.png", "photos/cut.jpg"] {
+            let message = F.message { try api.readImage([path]) }
+            #expect(message == "\(path) could not be decoded as a picture. The file may be damaged or incomplete." || message == "\(path) is not a picture that can be read.", "\(message)")
+        }
+        #expect(api.images.count == 2 && ScriptFileAPI.decodes(png) && ScriptFileAPI.decodes(jpeg))
+        #expect(ScriptFileAPI.pngChunksIntact(png) && !ScriptFileAPI.pngChunksIntact(garbled) && !ScriptFileAPI.pngChunksIntact(Data(png.prefix(png.count - 4))))
+        #expect(Data("IEND".utf8).withUnsafeBytes { ScriptFileAPI.crc32($0.bindMemory(to: UInt8.self)) } == 0xAE42_6082)
+
         // Through the tool, the picture goes with the call's output; a run that fails takes none.
         let output = try await F.run("var info = FlowDown.readImage('photos/cutout.png');\ninfo.width + 'x' + info.height", root: root)
         #expect(output.text == "Result: 300x200" && output.images.map(\.data) == [png])
@@ -480,6 +587,13 @@ struct ScriptFileAPITests {
         try F.write("{\\rtf1\\ansi Hello}", to: "styled.rtf", in: root)
         try F.write(Data([0x00, 0x01, 0x02, 0xFF]), to: "blob.bin", in: root)
         try F.write(F.png(width: 10, height: 10), to: "photo.png", in: root)
+        // Source code whose extension the system knows as something else, and comma separated values.
+        try F.write("const answer: number = 42\nexport default answer\n", to: "src/app.ts", in: root)
+        try F.write("name,amount\nTea,3\n", to: "table.csv", in: root)
+        try F.write("name\tamount\nTea\t3\n", to: "table.tsv", in: root)
+        try F.write(Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]), to: "deck.key", in: root)
+        try F.write(Data("PK not really".utf8), to: "bundle.zip", in: root)
+        try F.write(F.mixedPDF(["Cover page", nil, "Closing page"]), to: "mixed.pdf", in: root)
         let api = ScriptFileAPI(root: { root })
 
         let pdf = try api.readDocument(["report.pdf"])
@@ -491,9 +605,21 @@ struct ScriptFileAPITests {
         #expect(try api.readDocument(["data.json"])["text"] as? String == "{\"a\": 1}")
         #expect(try api.readDocument(["notes.txt"])["totalLines"] as? Int == 1)
         #expect(try api.readDocument(["settings.conf"])["text"] as? String == "key = value")
-        #expect(api.images.isEmpty)
+        #expect(try api.readDocument(["src/app.ts"])["text"] as? String == "const answer: number = 42\nexport default answer")
+        #expect(try api.readDocument(["table.csv"])["text"] as? String == "name,amount\nTea,3")
+        #expect(try api.readDocument(["table.tsv"])["totalLines"] as? Int == 2)
+        #expect(api.images.isEmpty && api.notes.isEmpty)
 
-        for path in ["letter.docx", "budget.xlsx", "old.doc", "styled.rtf", "blob.bin"] {
+        // The text of a PDF leaves out its pages without text, and says so in the result and in the run's notes.
+        let mixed = try api.readDocument(["mixed.pdf"])
+        let mixedText = try #require(mixed["text"] as? String)
+        #expect(mixedText.contains("Cover page") && mixedText.contains("Closing page") && mixed["pages"] as? Int == 3)
+        let textless = "Page 2 of the 3 pages of mixed.pdf has no text, so this text leaves it out."
+        #expect(mixed["note"] as? String == textless && api.notes == [textless] && api.images.isEmpty)
+        #expect(ScriptFileAPI.textlessPagesNote(path: "a.pdf", pages: [2, 5], of: 9) == "Pages 2 and 5 of the 9 pages of a.pdf have no text, so this text leaves them out.")
+        #expect(ScriptFileAPI.textlessPagesNote(path: "a.pdf", pages: Array(1 ... 12), of: 40) == "Pages 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more of the 40 pages of a.pdf have no text, so this text leaves them out.")
+
+        for path in ["letter.docx", "budget.xlsx", "old.doc", "styled.rtf", "blob.bin", "deck.key", "bundle.zip"] {
             #expect(F.message { try api.readDocument([path]) } == ScriptFileAPI.unsupportedFormatMessage, "\(path)")
         }
         #expect(ScriptFileAPI.unsupportedFormatMessage == "This file format is not supported yet.")
@@ -503,7 +629,7 @@ struct ScriptFileAPITests {
     }
 
     @Test
-    func `a PDF without text comes back as pictures of at most ten pages at a time, upright and 2048 pixels on the long side`() async throws {
+    func `a PDF without text comes back as pictures of at most ten pages per run, upright and 2048 pixels on the long side`() async throws {
         let root = try F.makeRoot()
         defer { F.remove(root) }
         try F.write(F.scannedPDF(pages: 12), to: "scan.pdf", in: root)
@@ -515,28 +641,72 @@ struct ScriptFileAPITests {
 
         let first = try api.readDocument(["scan.pdf"])
         #expect(first["pages"] as? Int == 12 && first["attachedPages"] as? [Int] == Array(1 ... 10) && first["text"] == nil)
-        #expect(first["note"] as? String == "This PDF has no text, so pages 1 to 10 of 12 are attached to this tool result as pictures. At most 10 pages are attached per call; call readDocument again with startPage 11 for the next ones.")
+        let firstNote = "scan.pdf has no text, so pages 1 to 10 of 12 are attached to this tool result as pictures. At most 10 pictures are attached per run; to see page 11 onward, call readDocument with startPage 11 in another run."
+        #expect(first["note"] as? String == firstNote && api.notes == [firstNote])
         #expect(api.images.count == 10 && api.images.allSatisfy { $0.mimeType == "image/png" && ImageAttachmentProcessor.sendableMimeType(of: $0.data) == "image/png" })
         #expect(api.images.map(\.name) == (1 ... 10).map { "scan.pdf page \($0).png" })
         #expect(api.images.compactMap { F.pixelSize(of: $0.data) } == Array(repeating: portrait, count: 10))
         #expect(Set(api.images.map(\.data)).count == 10)
 
-        let rest = try api.readDocument(["scan.pdf", ["startPage": 11]])
-        #expect(rest["attachedPages"] as? [Int] == [11, 12] && api.images.count == 12)
-        #expect(rest["note"] as? String == "This PDF has no text, so pages 11 to 12 of 12 are attached to this tool result as pictures.")
-        #expect(F.message { try api.readDocument(["scan.pdf", ["startPage": 13]]) } == "startPage 13 is past the end of scan.pdf, which has 12 pages.")
+        // The run has attached all it may; another run reads on.
+        #expect(F.message { try api.readDocument(["scan.pdf", ["startPage": 11]]) } == ScriptFileAPI.pictureLimitMessage)
+        #expect(api.images.count == 10 && api.notes.last == "scan.pdf was not attached. \(ScriptFileAPI.pictureLimitMessage)")
+        let next = ScriptFileAPI(root: { root })
+        let rest = try next.readDocument(["scan.pdf", ["startPage": 11]])
+        #expect(rest["attachedPages"] as? [Int] == [11, 12] && next.images.count == 2)
+        #expect(rest["note"] as? String == "scan.pdf has no text, so pages 11 to 12 of 12 are attached to this tool result as pictures.")
+        #expect(F.message { try next.readDocument(["scan.pdf", ["startPage": 13]]) } == "startPage 13 is past the end of scan.pdf, which has 12 pages.")
 
-        let turned = try api.readDocument(["turned.pdf"])
-        #expect(turned["note"] as? String == "This PDF has no text, so page 1 of 1 is attached to this tool result as a picture.")
-        #expect(api.images.last.flatMap { F.pixelSize(of: $0.data) } == landscape)
+        let turned = try next.readDocument(["turned.pdf"])
+        #expect(turned["note"] as? String == "turned.pdf has no text, so page 1 of 1 is attached to this tool result as a picture.")
+        #expect(next.images.last.flatMap { F.pixelSize(of: $0.data) } == landscape)
 
         // Stored as a tool image, a page is compressed once and keeps its size, already within 2048 on the long side.
         let page = try #require(api.images.first?.data)
         let stored = try #require(ImageAttachmentProcessor.process(data: page))
         #expect(stored.pixelSize == portrait && ImageAttachmentProcessor.isSendableAsStored(stored.data))
 
+        // Through the tool, the note reaches the model in the output's text whatever the run returns.
+        let note = ScriptFileAPI.scannedNote(path: "scan.pdf", first: 11, last: 12, of: 12)
         let output = try await F.run("FlowDown.readDocument('scan.pdf', {startPage: 11}).note", root: root)
-        #expect(output.images.count == 2 && output.text == "Result: \(ScriptFileAPI.scannedNote(first: 11, last: 12, of: 12))")
+        #expect(output.images.count == 2 && output.text == "Notes:\n\(note)\n\nResult: \(note)")
+        let quiet = try await F.run("FlowDown.readDocument('scan.pdf', {startPage: 11});\n'done'", root: root)
+        #expect(quiet.images.count == 2 && quiet.text == "Notes:\n\(note)\n\nResult: done")
+    }
+
+    @Test
+    func `one run attaches at most ten pictures, readImage and PDF pages together, and says what it left out`() async throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        let png = F.png(width: 40, height: 30)
+        try F.write(png, to: "photo.png", in: root)
+        try F.write(F.scannedPDF(pages: 5), to: "scan.pdf", in: root)
+
+        // A loop in one run stops attaching at ten, and the model learns why even though the run caught the errors.
+        let loop = """
+        var results = [];
+        for (var i = 0; i < 12; i++) {
+          try { FlowDown.readImage('photo.png'); results.push('ok'); } catch (e) { results.push(e.message); }
+        }
+        results.join('|')
+        """
+        let output = try await F.run(loop, root: root)
+        let expected = (Array(repeating: "ok", count: 10) + Array(repeating: ScriptFileAPI.pictureLimitMessage, count: 2)).joined(separator: "|")
+        #expect(output.images.count == 10 && output.images.allSatisfy { $0.data == png })
+        #expect(output.text == "Notes:\nphoto.png was not attached. \(ScriptFileAPI.pictureLimitMessage)\n\nResult: \(expected)")
+        #expect(ScriptFileAPI.pictureLimitMessage == "At most 10 pictures can be attached per run. Read the others in another run.")
+
+        // Pages fill what pictures leave, and the note says where the next run starts.
+        let api = ScriptFileAPI(root: { root })
+        for _ in 0 ..< 8 {
+            _ = try api.readImage(["photo.png"])
+        }
+        let pages = try api.readDocument(["scan.pdf"])
+        #expect(pages["attachedPages"] as? [Int] == [1, 2] && api.images.count == 10)
+        #expect(pages["note"] as? String == "scan.pdf has no text, so pages 1 to 2 of 5 are attached to this tool result as pictures. At most 10 pictures are attached per run; to see page 3 onward, call readDocument with startPage 3 in another run.")
+        #expect(F.message { try api.readImage(["photo.png"]) } == ScriptFileAPI.pictureLimitMessage)
+        #expect(F.message { try api.readDocument(["scan.pdf", ["startPage": 3]]) } == ScriptFileAPI.pictureLimitMessage)
+        #expect(api.images.count == 10)
     }
 
     // MARK: Description and what the user sees
@@ -555,14 +725,17 @@ struct ScriptFileAPITests {
         ] {
             #expect(description.contains("- \(signature) "), "\(signature)")
         }
-        #expect(description.contains("Word documents, spreadsheets and other formats are not supported yet.") && description.contains("on a Mac every one of them throws"))
+        #expect(description.contains("Word, Excel, PowerPoint, Pages, Numbers and Keynote files, rich text and archives are not supported yet.") && description.contains("on a Mac every one of them throws"))
+        #expect(description.contains("At most \(ScriptFileAPI.maxPicturesPerRun) pictures are attached per run, readImage and PDF pages together.") && description.contains("UTF-8, UTF-16 and GB 18030 text up to 32 MB"))
         #expect(!description.contains("\u{00B7}") && !description.contains("\u{2022}") && !F.containsCJK(description.replacingOccurrences(of: "\u{6D6E}\u{671B}", with: "")))
 
         let example = try #require(description.components(separatedBy: "\n").first { $0.hasPrefix("FlowDown.writeText(") })
         #expect(example == #"FlowDown.writeText('notes/plan.md', ['# Plan', '', "- Call Sam's office", '- Say "hi"'].join('\n'));"#)
         let output = try await F.run(example, root: root)
-        #expect(output.text.hasPrefix("Result: {"))
         #expect(F.read("notes/plan.md", in: root) == "# Plan\n\n- Call Sam's office\n- Say \"hi\"")
+        // Keys come back sorted, so the same call reads the same on every launch.
+        let size = Data("# Plan\n\n- Call Sam's office\n- Say \"hi\"".utf8).count
+        #expect(output.text == #"Result: {"created":true,"path":"notes/plan.md","size":"# + "\(size)}")
 
         let names = try await F.run("Object.keys(FlowDown).sort().join(',')", root: root)
         #expect(names.text == "Result: createFolder,deleteItem,listConversations,listFolder,moveItem,readConversation,readDocument,readImage,readText,replaceText,searchConversations,sharedFolder,writeText")
@@ -589,7 +762,11 @@ struct ScriptFileAPITests {
         let output = try await F.run(script, root: root)
         let messages = try #require(try JSONSerialization.jsonObject(with: Data(output.text.dropFirst("Result: ".count).utf8)) as? [String])
         #expect(messages.count == 12 && !messages.contains("no error"), "\(messages)")
-        for message in messages + [ScriptFileAPI.noFolderMessage, ScriptFileAPI.outsideMessage, ScriptFileAPI.scannedNote(first: 1, last: 10, of: 30)] {
+        let extra = [
+            ScriptFileAPI.noFolderMessage, ScriptFileAPI.outsideMessage, ScriptFileAPI.pictureLimitMessage,
+            ScriptFileAPI.scannedNote(path: "scan.pdf", first: 1, last: 10, of: 30), ScriptFileAPI.textlessPagesNote(path: "a.pdf", pages: [2], of: 3),
+        ]
+        for message in messages + extra {
             #expect(!F.scriptWords.contains { message.localizedCaseInsensitiveContains($0) } && !F.containsCJK(message), "\(message)")
         }
         #expect(F.read("a.txt", in: root) == "a\na\n")
@@ -602,14 +779,146 @@ struct ScriptFileAPITests {
             #expect(error.localizedDescription.hasPrefix("Error: The text to replace occurs 2 times in a.txt."))
         }
     }
+
+    // MARK: Limits and edge cases
+
+    @Test
+    func `files are checked before they are read, so large files, pipes and folders are refused without reading them`() throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        try F.sparseFile("big.txt", size: ScriptFileAPI.maxTextBytes + 1, in: root)
+        try F.sparseFile("clip.mov", size: ScriptFileAPI.maxTextBytes + 1, in: root)
+        try F.sparseFile("huge.png", size: ScriptFileAPI.maxPictureBytes + 1, in: root)
+        let api = ScriptFileAPI(root: { root })
+
+        let tooLarge = "big.txt is larger than 32 MB, too large to read as text."
+        #expect(F.message { try api.readText(["big.txt"]) } == tooLarge)
+        #expect(F.message { try api.readDocument(["big.txt"]) } == tooLarge)
+        #expect(F.message { try api.replaceText(["big.txt", "x", "y"]) } == tooLarge)
+        #expect(F.message { try api.readDocument(["clip.mov"]) } == ScriptFileAPI.unsupportedFormatMessage)
+        #expect(F.message { try api.readImage(["clip.mov"]) } == "clip.mov is not a picture that can be read.")
+        #expect(F.message { try api.readImage(["huge.png"]) } == "huge.png is larger than 32 MB, too large to attach as a picture.")
+        #expect(F.message { try api.readDocument(["huge.png"]) } == "huge.png is a picture. Read it with FlowDown.readImage.")
+        #expect(api.images.isEmpty)
+
+        // A pipe is never opened, so nothing waits on it.
+        let pipe = root.appendingPathComponent("pipe.txt")
+        try #require(mkfifo(pipe.path, 0o644) == 0)
+        let calls: [() throws -> Any] = [
+            { try api.readText(["pipe.txt"]) }, { try api.readDocument(["pipe.txt"]) }, { try api.readImage(["pipe.txt"]) },
+            { try api.replaceText(["pipe.txt", "a", "b"]) },
+        ]
+        for call in calls {
+            #expect(F.message(call) == "pipe.txt is not a regular file.")
+        }
+        #expect(try api.listFolder([]).contains { $0["name"] as? String == "pipe.txt" })
+        #expect(F.message { try api.readDocument(["missing.pdf"]) } == "Nothing exists at missing.pdf in the shared folder.")
+    }
+
+    @Test
+    func `a new name that differs from an existing one only in letter case is refused, as Files does, and a case-only rename still works`() throws {
+        // The check itself, against folders listed as on a device, where the volume tells letter case apart.
+        let tree: [String: [String]] = ["": ["notes", "a.txt"], "notes": ["b.txt"]]
+        let contents: (String) -> [String]? = { tree[$0] }
+        #expect(ScriptFileAPI.caseClash(["Notes", "c.txt"], contents: contents) == "notes")
+        #expect(ScriptFileAPI.caseClash(["notes", "B.txt"], contents: contents) == "notes/b.txt")
+        #expect(ScriptFileAPI.caseClash(["A.TXT"], contents: contents) == "a.txt")
+        #expect(ScriptFileAPI.caseClash(["notes", "b.txt"], contents: contents) == nil)
+        #expect(ScriptFileAPI.caseClash(["notes", "new", "x.txt"], contents: contents) == nil)
+        #expect(ScriptFileAPI.caseClash(["a.txt", "inner"], contents: contents) == nil)
+        #expect(ScriptFileAPI.caseClash(["notes", "B.txt"], except: "notes/b.txt", contents: contents) == nil)
+        #expect(ScriptFileAPI.caseClash(["NOTES", "b.txt"], except: "notes/b.txt", contents: contents) == "notes")
+
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        try F.write("a", to: "a.txt", in: root)
+        try F.write("b", to: "notes/b.txt", in: root)
+        let api = ScriptFileAPI(root: { root })
+        let clash = { (name: String) in "\(name) already exists, and names in the shared folder cannot differ from it only in letter case." }
+        #expect(F.message { try api.writeText(["Notes/c.txt", "x"]) } == clash("notes"))
+        #expect(F.message { try api.writeText(["A.txt", "x"]) } == clash("a.txt"))
+        #expect(F.message { try api.createFolder(["NOTES"]) } == clash("notes"))
+        #expect(F.message { try api.createFolder(["Notes/sub"]) } == clash("notes"))
+        #expect(F.message { try api.moveItem(["notes/b.txt", "A.TXT"]) } == clash("a.txt"))
+        #expect(F.message { try api.moveItem(["a.txt", "NOTES/a.txt"]) } == clash("notes"))
+        #expect(F.read("a.txt", in: root) == "a" && api.changedFolders.isEmpty)
+
+        #expect(try api.moveItem(["notes/b.txt", "notes/B.txt"])["newPath"] as? String == "notes/B.txt")
+        #expect(try api.moveItem(["notes", "Notes"])["newPath"] as? String == "Notes")
+        #expect(try api.writeText(["a.txt", "again"])["created"] as? Bool == false)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == ["Notes", "a.txt"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Notes").path) == ["B.txt"])
+    }
+
+    @Test
+    func `a move that fails leaves everything as it was, a case-only rename included`() throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        try F.write("a", to: "a.txt", in: root)
+        let api = ScriptFileAPI(root: { root })
+        var moves = 0
+        api.moveItemAt = { source, destination in
+            moves += 1
+            // The second step of a case-only rename fails, after the item went to its temporary name.
+            guard moves == 1 else { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.moveItem(at: source, to: destination)
+        }
+        #expect(F.message { try api.moveItem(["a.txt", "A.txt"]) } == "Could not move a.txt to A.txt.")
+        #expect(moves == 2)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["a.txt"])
+        #expect(F.read("a.txt", in: root) == "a")
+
+        // Folders made for the move go again, and a folder that was there before stays.
+        api.moveItemAt = { _, _ in throw CocoaError(.fileWriteNoPermission) }
+        #expect(F.message { try api.moveItem(["a.txt", "new/deeper/a.txt"]) } == "Could not move a.txt to new/deeper/a.txt.")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["a.txt"])
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("kept"), withIntermediateDirectories: true)
+        #expect(F.message { try api.moveItem(["a.txt", "kept/inner/a.txt"]) } == "Could not move a.txt to kept/inner/a.txt.")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == ["a.txt", "kept"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("kept").path).isEmpty)
+    }
+
+    @Test
+    func `results read the same on every launch, listings keep a fixed order, and Files hears once per changed folder after a run`() async throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        try F.write("top", to: "top.txt", in: root)
+
+        // Names equal but for letter case, which a device can hold side by side, keep a fixed order.
+        let names = ["file10", "b.txt", "a.txt", "file9", "A.txt"]
+        #expect(names.sorted(by: ScriptFileAPI.listingOrder) == ["A.txt", "a.txt", "b.txt", "file9", "file10"])
+        #expect(names.reversed().sorted(by: ScriptFileAPI.listingOrder) == names.sorted(by: ScriptFileAPI.listingOrder))
+
+        // Objects come back with their keys sorted.
+        let keys = try await F.run("JSON.stringify([FlowDown.writeText('k.txt', 'x'), Object.keys(FlowDown.readText('k.txt')), Object.keys(FlowDown.listFolder('')[0])])", root: root)
+        #expect(keys.text == #"Result: [{"created":true,"path":"k.txt","size":1},["endLine","nextStartLine","path","startLine","text","totalLines"],["modified","name","path","size","type"]]"#)
+
+        // One call after the run, with every folder whose contents changed; none for a run that changed nothing.
+        let log = FolderLog()
+        let tool = MTFlowDownScriptTool(sharedFolder: { root }, filesDidChange: { log.add($0) })
+        let script = "FlowDown.writeText('a/b/c.txt', 'x');\nFlowDown.writeText('a/b/d.txt', 'y');\nFlowDown.moveItem('top.txt', 'a/top.txt');\n'done'"
+        _ = try await tool.execute(ModelToolArguments(object: ["script": script]), context: .headless)
+        #expect(log.calls == [["", "a", "a/b"]])
+        _ = try await tool.execute(ModelToolArguments(object: ["script": "FlowDown.listFolder('a').length"]), context: .headless)
+        #expect(log.calls.count == 1)
+        // A run that fails after changing something still tells Files.
+        await #expect(throws: (any Error).self) {
+            _ = try await tool.execute(ModelToolArguments(object: ["script": "FlowDown.deleteItem('a/b/d.txt');\nthrow new Error('later')"]), context: .headless)
+        }
+        #expect(log.calls == [["", "a", "a/b"], ["a/b"]])
+
+        #if !targetEnvironment(macCatalyst)
+            #expect(SharedFilesDomain.itemIdentifiers(forFolders: ["", "a/b", ""]) == [.rootContainer, NSFileProviderItemIdentifier("/a/b")])
+        #endif
+    }
 }
 
-/// Counts the changes a file function reports, from the script's thread.
-private final class ChangeCounter: @unchecked Sendable {
+/// Records the folders the tool reports after each run that changed files.
+private final class FolderLog: @unchecked Sendable {
     private let lock = NSLock()
-    private var count = 0
-    var value: Int { lock.withLock { count } }
-    func add() { lock.withLock { count += 1 } }
+    private var recorded: [[String]] = []
+    var calls: [[String]] { lock.withLock { recorded } }
+    func add(_ folders: [String]) { lock.withLock { recorded.append(folders) } }
 }
 
 private extension String {

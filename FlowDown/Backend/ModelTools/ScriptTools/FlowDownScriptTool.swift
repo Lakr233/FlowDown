@@ -40,16 +40,17 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         var chat = FlowDown.readConversation(next.id);
         return next.link + ' (last active ' + next.lastActive + ')\\n' + chat.text;
 
-        Files: these FlowDown functions work in the shared folder only, with paths relative to it such as notes/a.txt ('' is the folder itself). Absolute paths, .. parts and links that lead out of the folder are refused. Like the conversation functions they return plain objects right away and throw on failure; on a Mac every one of them throws.
-        - FlowDown.listFolder(path) returns [{name, path, type, size, modified}] for the files and folders in path, type being "file" or "folder"; hidden files are left out.
-        - FlowDown.readText(path, {startLine, lineCount}) returns {path, text, startLine, endLine, totalLines, nextStartLine}: lineCount lines (default all) from startLine (default 1, the first line). A long file comes back in parts: while nextStartLine is not null, call again with it as startLine.
+        Files: these FlowDown functions work in the shared folder only, with paths relative to it such as notes/a.txt ('' is the folder itself). Absolute paths, .. parts and links that lead out of the folder are refused, and so is a new name that differs from an existing one only in letter case. Like the conversation functions they return plain objects right away and throw on failure; on a Mac every one of them throws.
+        - FlowDown.listFolder(path) returns [{name, path, type, size, modified}] for the files and folders in path, type being "file", "folder" or "link" (a link that leads out of the folder or nowhere); hidden files are left out.
+        - FlowDown.readText(path, {startLine, lineCount}) returns {path, text, startLine, endLine, totalLines, nextStartLine}: lineCount lines (default all) from startLine (default 1, the first line). A long file comes back in parts: while nextStartLine is not null, call again with it as startLine. It reads UTF-8, UTF-16 and GB 18030 text up to \(ScriptFileAPI.maxTextBytes / 1024 / 1024) MB.
         - FlowDown.writeText(path, text) creates or overwrites a UTF-8 text file, and any missing folders above it, and returns {path, created, size}.
-        - FlowDown.replaceText(path, oldText, newText) replaces oldText, which must occur exactly once in the file (copy it from readText), and returns {path, line, size}, line being where the change starts.
-        - FlowDown.moveItem(path, newPath) moves or renames a file or folder, creating missing folders above newPath, and returns {path, newPath}; nothing may be at newPath yet.
-        - FlowDown.deleteItem(path) deletes a file, or a folder with everything in it, and returns {path, deleted}.
+        - FlowDown.replaceText(path, oldText, newText) replaces oldText, which must occur exactly once in the file (copy it from readText), and returns {path, line, size}, line being where the change starts. The file keeps its text encoding.
+        - FlowDown.moveItem(path, newPath) moves or renames a file, folder or link, creating missing folders above newPath, and returns {path, newPath}; nothing may be at newPath yet.
+        - FlowDown.deleteItem(path) deletes a file, a link (not what it leads to), or a folder with everything in it, and returns {path, deleted}.
         - FlowDown.createFolder(path) creates a folder and any missing folders above it, and returns {path, created}, created being false when it was already there.
         - FlowDown.readImage(path) attaches the picture to this tool result, so you see it after the run, and returns {path, width, height}.
-        - FlowDown.readDocument(path, {startLine, lineCount, startPage}) returns the text of a PDF, plain text, Markdown or source code file like readText. A PDF without text is attached to this tool result as pictures instead, up to \(ScriptFileAPI.maxPDFPages) pages from startPage (default 1). Word documents, spreadsheets and other formats are not supported yet.
+        - FlowDown.readDocument(path, {startLine, lineCount, startPage}) returns the text of a PDF or of any text file, such as Markdown, CSV or source code, like readText. A PDF without text is attached to this tool result as pictures instead, one per page from startPage (default 1). Word, Excel, PowerPoint, Pages, Numbers and Keynote files, rich text and archives are not supported yet.
+        At most \(ScriptFileAPI.maxPicturesPerRun) pictures are attached per run, readImage and PDF pages together. Notes on what was attached or left out are added to this tool result.
         Example, writing several lines: quote each line and join them, since a line break inside quotes is an error.
         FlowDown.writeText('notes/plan.md', ['# Plan', '', "- Call Sam's office", '- Say "hi"'].join('\\n'));
 
@@ -68,8 +69,8 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
 
     /// The shared folder the file functions work in; nil when there is none.
     private let sharedFolder: @Sendable () -> URL?
-    /// Runs after a file function changed the folder.
-    private let filesDidChange: @Sendable () -> Void
+    /// Runs once after a run that changed files, with the folders whose contents changed ("" for the shared folder).
+    private let filesDidChange: @Sendable ([String]) -> Void
 
     /// Works in the folder the Files app shows as FlowDown.
     convenience init() {
@@ -77,7 +78,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     }
 
     /// Works in `sharedFolder` instead; tests pass a folder of their own, or nil for a device without one.
-    init(sharedFolder: @escaping @Sendable () -> URL?, filesDidChange: @escaping @Sendable () -> Void = {}) {
+    init(sharedFolder: @escaping @Sendable () -> URL?, filesDidChange: @escaping @Sendable ([String]) -> Void = { _ in }) {
         self.sharedFolder = sharedFolder
         self.filesDidChange = filesDidChange
     }
@@ -95,10 +96,10 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
 
     static func sharedFolderPath() -> String? { sharedFolderURL()?.path }
 
-    /// Tells Files to look at the folder again after a run changed it.
-    static let signalFilesChanged: @Sendable () -> Void = {
+    /// Tells Files to look again at the folders a run changed.
+    static let signalFilesChanged: @Sendable ([String]) -> Void = { folders in
         #if !targetEnvironment(macCatalyst)
-            SharedFilesDomain.signalChanges()
+            SharedFilesDomain.signalChanges(inFolders: folders)
         #endif
     }
 
@@ -136,10 +137,13 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput {
         let request = try Self.parse(arguments)
         let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
-        let files = ScriptFileAPI(root: sharedFolder, didChange: filesDidChange)
+        let files = ScriptFileAPI(root: sharedFolder)
         let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations, files: files)])
+        // Whatever became of the run, Files hears once about each folder it changed.
+        let changedFolders = files.changedFolders
+        if !changedFolders.isEmpty { filesDidChange(changedFolders) }
         try Task.checkCancellation()
-        var output = try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations)
+        var output = try Self.output(for: outcome, timeout: request.timeout, citesConversations: conversations.returnedConversations, notes: files.notes)
         // Pictures the run read go with its result; the conversation compresses and stores them once, as tool images.
         output.images = files.images
         return output
@@ -163,15 +167,17 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
         }
     }
 
-    /// When the script got conversations back, the output starts with the reminder to cite them as links,
-    /// ahead of the console output and the result, so cutting a long result never cuts the reminder.
-    static func output(for outcome: ScriptOutcome, timeout: Int, citesConversations: Bool = false) throws -> ModelToolOutput {
+    /// When the script got conversations back, the output starts with the reminder to cite them as links, and the
+    /// notes of the file functions follow, such as which pages of a PDF are attached, both ahead of the console output
+    /// and the result, so cutting a long result never cuts them and the model sees them whatever the script returned.
+    static func output(for outcome: ScriptOutcome, timeout: Int, citesConversations: Bool = false, notes: [String] = []) throws -> ModelToolOutput {
         let console = outcome.console.trimmingCharacters(in: .newlines)
         let printed = console.isEmpty ? nil : "Console output:\n\(console)"
         switch outcome.status {
         case .succeeded:
             let reminder = citesConversations ? ConversationToolsShared.linkInstruction : nil
-            return ModelToolOutput(text: [reminder, printed, "Result: \(outcome.text)"].compactMap(\.self).joined(separator: "\n\n"))
+            let fileNotes = notes.isEmpty ? nil : "Notes:\n\(notes.joined(separator: "\n"))"
+            return ModelToolOutput(text: [reminder, fileNotes, printed, "Result: \(outcome.text)"].compactMap(\.self).joined(separator: "\n\n"))
         case .failed:
             throw ModelToolError.failure([outcome.text, printed].compactMap(\.self).joined(separator: "\n\n"))
         case .timedOut:

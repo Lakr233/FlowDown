@@ -173,7 +173,8 @@ struct PromptCacheTests {
             #expect(results["call_lookup"] == "Result for plan.")
             #expect(results["call_delete"].map { !$0.hasPrefix("Result:") } == true, "\(results["call_delete"] ?? "")")
             #expect(results["call_missing"]?.contains("Nothing exists at missing.txt in the shared folder.") == true, "\(results["call_missing"] ?? "")")
-            #expect(results["call_scan"] == "Result: \(ScriptFileAPI.scannedNote(first: 1, last: 1, of: 1))\n\(collected)")
+            let scanNote = ScriptFileAPI.scannedNote(path: "scan.pdf", first: 1, last: 1, of: 1)
+            #expect(results["call_scan"] == "Notes:\n\(scanNote)\n\nResult: \(scanNote)\n\(collected)")
             #expect(results["call_report"]?.contains("Quarterly report") == true)
             for (id, text) in results { #expect(!Self.containsCJK(text) && !text.contains(root.path), "\(id) went out as \(text)") }
         }

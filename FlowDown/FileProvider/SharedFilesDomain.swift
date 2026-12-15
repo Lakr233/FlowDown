@@ -53,6 +53,24 @@
             manager.signalEnumerator(for: .rootContainer) { _ in }
             manager.signalEnumerator(for: .workingSet) { _ in }
         }
+
+        /// Asks Files to look again at each of `folders`, given as paths inside the shared folder ("" for the folder
+        /// itself), once each, and at the working set, as the extension does after its own changes.
+        static func signalChanges(inFolders folders: [String]) {
+            guard let manager = NSFileProviderManager(for: domain) else { return }
+            for identifier in itemIdentifiers(forFolders: folders) {
+                manager.signalEnumerator(for: identifier) { _ in }
+            }
+            manager.signalEnumerator(for: .workingSet) { _ in }
+        }
+
+        /// The item identifiers of folders given as paths inside the shared folder, each once, in the order given.
+        static func itemIdentifiers(forFolders folders: [String]) -> [NSFileProviderItemIdentifier] {
+            var seen: Set<String> = []
+            return folders.filter { seen.insert($0).inserted }.map { folder in
+                SharedFilesIdentifiers.itemIdentifier(for: SharedFilesFolder.rootIdentifier + folder)
+            }
+        }
     }
 
 #endif
