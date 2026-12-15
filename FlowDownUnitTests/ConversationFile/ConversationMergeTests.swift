@@ -135,6 +135,8 @@ struct ConversationMergeTests {
         #expect(line["fd"] == .object(["erased": .bool(true), "rev": .int(99)]))
         #expect(line["message"]?["content"]?.arrayValue?.map { $0["type"] } == [.string("toolCall")])
         #expect(line["message"]?["fd"] == .object(["toolCallGroup": .string("g")]))
+        // The model stays, so pi's model on this branch does not reset to an empty one.
+        #expect(line["message"]?["api"] == .string("x") && line["message"]?["provider"] == .string("y") && line["message"]?["model"] == .string("z"))
         #expect(FDConv.lines(erased)[2] == FDConv.lines(file)[2])
         let dropped = ConversationErasure.erase(ids: ["a1"], rev: 99, in: file, dropToolCalls: ["a1"])
         #expect(FDConv.entry(dropped, id: "a1")?["message"]?["content"] == .array([]))

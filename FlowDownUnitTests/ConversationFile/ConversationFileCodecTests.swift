@@ -20,8 +20,32 @@ struct ConversationFileCodecTests {
             "b": .string("a/b \"q\" \\ \n\t\u{01} é 😀"), "a": .int(3), "B": .int(2), "c": .double(1.5),
             "z": .array([.null, .bool(true), .bool(false)]), "é": .object([:]),
         ]))
-        // Lone surrogates and escaped slashes from other writers still parse.
+        // Escaped slashes and escaped non-ASCII from other writers parse.
         #expect(try ConversationJSON.parse(#"{"u":"\u00e9\/x","n":-1.25e2}"#) == .object(["u": .string("é/x"), "n": .double(-125)]))
+        // U+2028 and U+2029 are written raw, as JSON.stringify writes them (escaped or raw on input).
+        let separators = "a\u{2028}b\u{2029}c"
+        #expect(try ConversationJSON.parse(#""a\u2028b\u2029c""#) == .string(separators))
+        #expect(try ConversationJSON.parse("\"" + separators + "\"") == .string(separators))
+        #expect(ConversationJSON.string(separators).canonicalData() == Data([0x22, 0x61, 0xE2, 0x80, 0xA8, 0x62, 0xE2, 0x80, 0xA9, 0x63, 0x22]))
+        // Lone surrogates (pi can write them: JSON.stringify escapes an unpaired one). A Swift string cannot hold one,
+        // so each becomes U+FFFD: the value JS gets from `JSON.parse(text).toWellFormed()`, and the canonical bytes are
+        // `JSON.stringify` of that (checked with bun: "\ud800x" -> 22 ef bf bd 78 22). A line already in a file keeps
+        // its own bytes, unpaired escape included.
+        let lone: [(text: String, value: String, bytes: [UInt8])] = [
+            (#""\ud800x""#, "\u{FFFD}x", [0x22, 0xEF, 0xBF, 0xBD, 0x78, 0x22]),
+            (#""\udc00""#, "\u{FFFD}", [0x22, 0xEF, 0xBF, 0xBD, 0x22]),
+            (#""\ud83d\u0041""#, "\u{FFFD}A", [0x22, 0xEF, 0xBF, 0xBD, 0x41, 0x22]),
+            (#""\ud83d\ude00""#, "\u{1F600}", [0x22, 0xF0, 0x9F, 0x98, 0x80, 0x22]),
+        ]
+        for (text, value, bytes) in lone {
+            let parsed = try ConversationJSON.parse(text)
+            #expect(parsed == .string(value), "\(text)")
+            #expect(parsed.canonicalData() == Data(bytes), "\(text)")
+        }
+        let piLine = #"{"id":"a","parentId":null,"timestamp":"2025-12-15T08:04:28.000Z","type":"message","message":{"role":"user","content":"\ud800x","timestamp":1}}"#
+        let piFile = #"{"cwd":"","id":"s","timestamp":"2025-12-15T08:04:27.123Z","type":"session","version":3}"# + "\n" + piLine + "\n"
+        let piContents = ConversationFileContents.parse(Data(piFile.utf8))
+        #expect(piContents.lines.first?.raw == Data(piLine.utf8) && piContents.serialized() == Data(piFile.utf8))
         #expect(throws: ConversationJSONParseError.self) { try ConversationJSON.parse("{\"a\":1,}") }
         #expect(throws: ConversationJSONParseError.self) { try ConversationJSON.parse("{\"a\":1} x") }
     }
@@ -155,5 +179,34 @@ struct ConversationFileCodecTests {
         try ConversationPackage.write(jsonl: Data("x\n".utf8), attachments: [name: LegacyFactory.png], to: package)
         let read = try ConversationPackage.read(package: package)
         #expect(read.jsonl == Data("x\n".utf8) && read.attachments == [name: LegacyFactory.png])
+    }
+
+    @Test
+    func `writing a package merges into the jsonl already there and refuses another conversation's package`() throws {
+        typealias M = ConversationMergeTests
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-pkg-merge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let package = folder.appendingPathComponent("2025-12/2025-12-15/00-00-00-mergeses.fdconv", isDirectory: true)
+        let first = try M.file([M.message("m1", parent: nil, ms: 1, text: "one"), M.message("m2", parent: "m1", ms: 2, text: "two")])
+        let other = try M.file([M.message("m1", parent: nil, ms: 1, text: "one"), M.message("m3", parent: "m1", ms: 3, text: "three")])
+        try ConversationPackage.write(jsonl: first, attachments: [:], to: package)
+        #expect(try ConversationPackage.read(package: package).jsonl == first, "a new package is written as given")
+        // The second write (another device's copy, or a migration rerun) merges instead of overwriting.
+        try ConversationPackage.write(jsonl: other, attachments: [:], to: package)
+        let merged = try ConversationMerge.merge([first, other]).data
+        #expect(try ConversationPackage.read(package: package).jsonl == merged)
+        #expect(M.ids(merged) == ["m1", "m2", "m3"])
+        try ConversationPackage.write(jsonl: first, attachments: [:], to: package)
+        #expect(try ConversationPackage.read(package: package).jsonl == merged, "writing an older copy loses nothing")
+
+        // Another conversation in the same package (same second, same id prefix): refused, nothing written.
+        let foreignHeader = #"{"cwd":"","id":"other-session","timestamp":"2025-12-15T00:00:00.000Z","type":"session","version":3}"#
+        let foreign = try M.file([M.message("x1", parent: nil, ms: 1, text: "x")], header: foreignHeader)
+        let name = ConversationAttachmentFile.fileName(for: LegacyFactory.png, type: ConversationAttachmentFile.detectType(LegacyFactory.png))
+        #expect(throws: ConversationPackage.WriteError.sessionMismatch(existing: "merge-session", writing: "other-session")) {
+            try ConversationPackage.write(jsonl: foreign, attachments: [name: LegacyFactory.png], to: package)
+        }
+        let after = try ConversationPackage.read(package: package)
+        #expect(after.jsonl == merged && after.attachments.isEmpty)
     }
 }

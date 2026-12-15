@@ -15,11 +15,13 @@ enum FDConv {
     }
 
     /// Fixture databases (`<dir>/{seed,large}/…`): copied to /tmp by the `fdconv` entry, or found in the source tree at
-    /// the untracked `.fd6-fixtures` folder. Nil when absent, and the tests that need them skip.
+    /// `.airbuild/fd6-fixtures` (where fd6-seed puts them; outside git) or the git-ignored `.fd6-fixtures`. Nil when
+    /// absent, and the tests that need them skip.
     static func fixtureDirectory(_ name: String) -> URL? {
         let sourceRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let candidates = [
             URL(fileURLWithPath: "/tmp/fdconv-fixtures", isDirectory: true).appendingPathComponent(name, isDirectory: true),
+            sourceRoot.appendingPathComponent(".airbuild/fd6-fixtures", isDirectory: true).appendingPathComponent(name, isDirectory: true),
             sourceRoot.appendingPathComponent(".fd6-fixtures", isDirectory: true).appendingPathComponent(name, isDirectory: true),
         ]
         return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
@@ -61,6 +63,39 @@ enum FDConv {
         ])
         let url = packageURL.deletingLastPathComponent().appendingPathComponent(packageURL.lastPathComponent + ".projection.json")
         try dump.canonicalData().write(to: url, options: .atomic)
+    }
+
+    /// Tool results (not erased) without their call: no assistant above them on their own branch that is not erased
+    /// carries a toolCall with their `toolCallId`, or the id is empty. A converted file has none (Ato 5198).
+    static func orphanToolResults(_ tree: ConversationTree) -> [String] {
+        var orphans: [String] = []
+        for entry in tree.entries where !entry.isErased {
+            guard case let .message(.toolResult(result)) = entry.body else { continue }
+            var found = false
+            var seen: Set<String> = []
+            var current = entry.parentId.flatMap { tree.entry(id: $0) }
+            while !found, let node = current, seen.insert(node.id).inserted {
+                if !node.isErased, case let .message(.assistant(message)) = node.body {
+                    found = message.content.contains { block in
+                        if case let .toolCall(call) = block { return call.id == result.toolCallId }
+                        return false
+                    }
+                }
+                current = node.parentId.flatMap { tree.entry(id: $0) }
+            }
+            if !found || result.toolCallId.isEmpty { orphans.append(entry.id) }
+        }
+        return orphans
+    }
+
+    /// The ids pi's path has when pi opens the file (the last line is the leaf), without erased and side entries: what
+    /// must equal FlowDown's active path without them.
+    static func piLastLinePath(_ tree: ConversationTree) -> [String] {
+        tree.path(to: tree.lines.last?.id).filter { !$0.isErased && !ConversationTree.isSideEntry($0) }.map(\.id)
+    }
+
+    static func livePath(_ tree: ConversationTree) -> [String] {
+        tree.activePath.filter { !$0.isErased && !ConversationTree.isSideEntry($0) }.map(\.id)
     }
 
     static func lines(_ data: Data) -> [String] {
@@ -141,15 +176,20 @@ struct LegacyFactory {
     @discardableResult
     mutating func add(
         _ role: String, _ document: String = "", id: String? = nil, reasoning: String = "", thinking: Double = 0, fold: Bool = false,
-        metadata: [String: Any]? = nil, toolStatus: Message.ToolStatus = .init(), webSearch: Message.WebSearchStatus = .init(),
+        metadata: [String: Any]? = nil, toolStatus: Message.ToolStatus = .init(), webSearch: Message.WebSearchStatus? = nil,
         removed: Bool = false, modifiedOffset: Double = 10, at date: Date? = nil,
     ) -> String {
         let creation = date ?? nextDate()
         let objectId = id ?? Self.id(messages.count + 1)
+        // `init()` gives the statuses random ids: fixed per row here, so two factories built alike convert to the same bytes.
+        var status = toolStatus
+        status.id = UUID(uuidString: Self.id(messages.count + 1, prefix: "0000CCCC"))!
+        var search = webSearch ?? Message.WebSearchStatus()
+        if webSearch == nil { search.id = UUID(uuidString: Self.id(messages.count + 1, prefix: "0000DDDD"))! }
         messages.append(LegacyMessageRow(
             objectId: objectId, creation: creation, modified: creation.addingTimeInterval(modifiedOffset), role: role,
             thinkingDuration: thinking, reasoningContent: reasoning, isThinkingFold: fold, document: document,
-            webSearchStatus: webSearch, toolStatus: toolStatus, removed: removed, metadata: metadata.map(FDConv.metadata),
+            webSearchStatus: search, toolStatus: status, removed: removed, metadata: metadata.map(FDConv.metadata),
         ))
         return objectId
     }

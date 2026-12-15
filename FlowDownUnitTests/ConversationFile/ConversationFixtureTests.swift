@@ -13,6 +13,30 @@ struct ConversationFixtureTests {
         let directory: URL
     }
 
+    /// Row counts read straight from the database file with SQLite, not through WCDB or the snapshot code.
+    struct DirectCounts {
+        let sqlite: FDSQLite
+
+        init(_ storage: Storage) throws { sqlite = try FDSQLite(path: storage.databaseLocation.path) }
+
+        func messages(conversation id: String) throws -> Int {
+            try sqlite.scalar("SELECT COUNT(*) FROM Message WHERE conversationId = ?", [id]).int
+        }
+
+        func attachments(conversation id: String) throws -> Int {
+            try sqlite.scalar("SELECT COUNT(*) FROM Attachment WHERE messageId IN (SELECT objectId FROM Message WHERE conversationId = ?)", [id]).int
+        }
+
+        /// Rows of every conversation that has a Conversation row (what the snapshots of all conversations hold).
+        func totals() throws -> (messages: Int, attachments: Int) {
+            let messages = try sqlite.scalar("SELECT COUNT(*) FROM Message WHERE conversationId IN (SELECT objectId FROM Conversation)").int
+            let attachments = try sqlite.scalar(
+                "SELECT COUNT(*) FROM Attachment WHERE messageId IN (SELECT objectId FROM Message WHERE conversationId IN (SELECT objectId FROM Conversation))",
+            ).int
+            return (messages, attachments)
+        }
+    }
+
     static func databaseDirectory(in root: URL) -> URL? {
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return nil }
         for case let url as URL in enumerator where url.lastPathComponent == "database.db" {
@@ -62,6 +86,8 @@ struct ConversationFixtureTests {
         let contents = ConversationFileContents.parse(converted.jsonl)
         #expect(contents.skippedLineNumbers.isEmpty, sourceLocation: sourceLocation)
         let tree = ConversationTree(contents: contents)
+        #expect(FDConv.orphanToolResults(tree).isEmpty, "\(snapshot.conversation.title): tool results without a call", sourceLocation: sourceLocation)
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree), "\(snapshot.conversation.title): pi's last line is on the active branch", sourceLocation: sourceLocation)
         #expect(tree.entries.count == contents.lines.count, "every line decodes", sourceLocation: sourceLocation)
         var byId: [String: ConversationLine] = [:]
         for line in contents.lines { if let id = line.id { byId[id] = line } }
@@ -96,9 +122,11 @@ struct ConversationFixtureTests {
         let fixture = try #require(try Self.open("seed"))
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let storage = fixture.storage
-        let lookup = storage.legacyModelLookup()
-        let ids = storage.legacyConversationIdentifiers()
+        let lookup = try storage.legacyModelLookup()
+        let ids = try storage.legacyConversationIdentifiers()
         #expect(!ids.isEmpty)
+        let direct = try DirectCounts(storage)
+        var legacySteps = 0
         let root = FDConv.outputDirectory("seed-packages")
         try? FileManager.default.removeItem(at: root)
         var packages = 0
@@ -106,8 +134,12 @@ struct ConversationFixtureTests {
         var safetyNetDrops = 0
         var lines = 0
         for id in ids {
-            let snapshot = try #require(storage.legacyConversationSnapshot(identifier: id))
+            let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: id))
+            // S1: the snapshot holds every row of the conversation, removed ones included.
+            #expect(try snapshot.messages.count == direct.messages(conversation: id), "\(snapshot.conversation.title): message rows")
+            #expect(try snapshot.attachments.count == direct.attachments(conversation: id), "\(snapshot.conversation.title): attachment rows")
             let first = try LegacyConversationConverter.convert(snapshot, models: lookup)
+            legacySteps += ConversationFileContents.parse(first.jsonl).lines.filter { !$0.isErased && $0.json["customType"]?.stringValue == ConversationFileFormat.CustomType.legacyStep }.count
             let second = try LegacyConversationConverter.convert(snapshot, models: lookup)
             #expect(first.jsonl == second.jsonl && first.attachments == second.attachments, "\(snapshot.conversation.title)")
             if !first.isDeleted { #expect(try ConversationMerge.normalize(first.jsonl) == first.jsonl) }
@@ -125,7 +157,9 @@ struct ConversationFixtureTests {
         let listedIds = Set(listed.compactMap { $0["id"] as? String })
         #expect(listedIds.isSubset(of: Set(ids)), "every conversation in the manifest is in the database")
         let coverage = Set(listed.flatMap { $0["coverage"] as? [String] ?? [] })
-        print("fdconv seed: \(ids.count) conversations, \(packages) packages, \(deleted) deletion markers, \(lines) lines, safety-net drops \(safetyNetDrops), manifest coverage items \(coverage.count)")
+        #expect(safetyNetDrops == 0, "no call without its result and no result without its call")
+        #expect(legacySteps > 0, "the seed has web search rows from before searching was a tool call")
+        print("fdconv seed: \(ids.count) conversations, \(packages) packages, \(deleted) deletion markers, \(lines) lines, \(legacySteps) legacy steps, safety-net drops \(safetyNetDrops), manifest coverage items \(coverage.count)")
     }
 
     @Test(.enabled(if: FDConv.fixtureDirectory("seed") != nil)) @MainActor
@@ -136,8 +170,8 @@ struct ConversationFixtureTests {
         var keyOrderOnly = 0
         var skipped: [String] = []
         var mismatches: [String] = []
-        for id in fixture.storage.legacyConversationIdentifiers() {
-            guard let snapshot = fixture.storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+        for id in try fixture.storage.legacyConversationIdentifiers() {
+            guard let snapshot = try fixture.storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
             // `buildInitialRequestMessages` asserts on a user row without text that no tool group replays, and on an
             // image it cannot encode for a vision model; a debug host would stop there.
             if let reason = Self.appWouldAssert(snapshot) {
@@ -190,6 +224,49 @@ struct ConversationFixtureTests {
         try Self.measureLibrary(fixture.storage, label: "large", setup: "fixture copy \(Self.format(Self.seconds(copyStart))) s")
     }
 
+    /// S1: a snapshot never comes back with rows or fields missing; a read it cannot do throws.
+    @Test @MainActor
+    func `snapshot: every row is read, and a read that fails throws instead of returning fewer rows`() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-snapshot-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = try Storage.makeForTesting(name: "FDConvSnapshot", databaseDir: directory)
+        let factory = LegacyScenarios.rich().factory
+        let conversation = storage.conversationMake { $0.update(\.title, to: "Snapshot") }
+        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: storage)
+        let direct = try DirectCounts(storage)
+        let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        #expect(snapshot.messages.count == factory.messages.count && snapshot.attachments.count == factory.attachments.count)
+        #expect(try snapshot.messages.count == direct.messages(conversation: conversation.id))
+        #expect(try snapshot.attachments.count == direct.attachments(conversation: conversation.id))
+        #expect(try storage.legacyConversationSnapshot(identifier: "no-such-conversation") == nil)
+
+        // A status that does not decode: not dropped, not emptied (the search results would be lost), the read throws.
+        let web = try #require(snapshot.messages.first { $0.role == "webSearch" }).objectId
+        try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'7B6E6F74' WHERE objectId = '\(web)'")
+        #expect(throws: LegacySnapshotError.undecodableColumn(table: "Message", objectId: web, column: "webSearchStatus")) {
+            try storage.legacyConversationSnapshot(identifier: conversation.id)
+        }
+        // An empty status column is the column's default, as the table binding says, with a fixed id so every conversion
+        // of the row writes the same bytes.
+        try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'' WHERE objectId = '\(web)'")
+        let emptied = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        #expect(emptied.messages.count == factory.messages.count)
+        let emptiedStatus = try #require(emptied.messages.first { $0.objectId == web }).webSearchStatus
+        #expect(emptiedStatus.id.uuidString == "00000000-0000-0000-0000-000000000000" && emptiedStatus.searchResults.isEmpty)
+
+        // Tables that cannot be read: the query error comes through, no empty list.
+        try direct.sqlite.exec("DROP TABLE Attachment")
+        #expect(throws: (any Error).self) { try storage.legacyConversationSnapshot(identifier: conversation.id) }
+        try direct.sqlite.exec("DROP TABLE CloudModel")
+        #expect(throws: (any Error).self) { try storage.legacyModelLookup() }
+        try direct.sqlite.exec("DROP TABLE Message")
+        #expect(throws: (any Error).self) { try storage.legacyConversationSnapshot(identifier: conversation.id) }
+        try direct.sqlite.exec("DROP TABLE Conversation")
+        #expect(throws: (any Error).self) { try storage.legacyConversationIdentifiers() }
+        #expect(throws: (any Error).self) { try storage.legacyConversationSnapshot(identifier: conversation.id) }
+    }
+
     /// The same timings on a library built here through the Storage APIs, so there are numbers without the fd6-seed
     /// fixture: one conversation of 1200+ rows and 150 short ones.
     @Test @MainActor
@@ -212,24 +289,28 @@ struct ConversationFixtureTests {
     }
 
     /// Converts every conversation of the library and writes the packages (timed by step), then opens the biggest
-    /// conversation five times (read + parse + tree + projection + display list) and merges it with itself.
+    /// conversation five times (read + parse + tree + projection + display list) and merges it with itself. Checks on
+    /// the way: the snapshots hold every row (direct COUNT(*)), no file has a tool result without its call or anything
+    /// the pairing safety net drops, pi's last line is on the active branch, and on a sample merging gives back the
+    /// single conversion (`checkMerges`).
     static func measureLibrary(_ storage: Storage, label: String, setup: String, sourceLocation: SourceLocation = #_sourceLocation) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-\(label)-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let start = ContinuousClock.now
-        let lookup = storage.legacyModelLookup()
-        let ids = storage.legacyConversationIdentifiers()
+        let lookup = try storage.legacyModelLookup()
+        let ids = try storage.legacyConversationIdentifiers()
         var readSeconds = 0.0
         var convertSeconds = 0.0
         var writeSeconds = 0.0
         var messages = 0
         var attachments = 0
         var bytes = 0
-        var largest: (count: Int, converted: ConvertedConversation)?
-        for id in ids {
+        var largest: (count: Int, converted: ConvertedConversation, snapshot: LegacyConversationSnapshot)?
+        var sample: [(converted: ConvertedConversation, snapshot: LegacyConversationSnapshot)] = []
+        for (index, id) in ids.enumerated() {
             let readStart = ContinuousClock.now
-            guard let snapshot = storage.legacyConversationSnapshot(identifier: id) else { continue }
+            guard let snapshot = try storage.legacyConversationSnapshot(identifier: id) else { continue }
             readSeconds += seconds(readStart)
             let convertStart = ContinuousClock.now
             let converted = try LegacyConversationConverter.convert(snapshot, models: lookup)
@@ -240,9 +321,33 @@ struct ConversationFixtureTests {
             messages += snapshot.messages.count
             attachments += snapshot.attachments.count
             bytes += converted.jsonl.count + converted.attachments.values.reduce(0) { $0 + $1.count }
-            if !converted.isDeleted, snapshot.messages.count > (largest?.count ?? 0) { largest = (snapshot.messages.count, converted) }
+            if !converted.isDeleted, snapshot.messages.count > (largest?.count ?? 0) { largest = (snapshot.messages.count, converted, snapshot) }
+            if !converted.isDeleted, index % 20 == 0 { sample.append((converted, snapshot)) }
         }
         let totalSeconds = seconds(start)
+
+        // Outside the timing: rows read, and what every file holds.
+        let direct = try DirectCounts(storage).totals()
+        #expect(messages == direct.messages && attachments == direct.attachments, "snapshots \(messages)/\(attachments) rows, database \(direct.messages)/\(direct.attachments)", sourceLocation: sourceLocation)
+        var orphanResults = 0
+        var safetyNetDrops = 0
+        var legacySteps = 0
+        var offBranch: [String] = []
+        for id in ids {
+            guard let snapshot = try storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+            let converted = try LegacyConversationConverter.convert(snapshot, models: lookup)
+            let tree = ConversationTree(data: converted.jsonl)
+            orphanResults += FDConv.orphanToolResults(tree).count
+            let projection = tree.projection()
+            safetyNetDrops += projection.droppedToolCallIds.count + projection.droppedToolResultIds.count
+            legacySteps += tree.entries.filter { !$0.isErased && $0.customType == ConversationFileFormat.CustomType.legacyStep }.count
+            if FDConv.piLastLinePath(tree) != FDConv.livePath(tree) { offBranch.append(snapshot.conversation.title) }
+        }
+        #expect(orphanResults == 0 && safetyNetDrops == 0, "tool results without a call \(orphanResults), safety-net drops \(safetyNetDrops)", sourceLocation: sourceLocation)
+        #expect(offBranch.isEmpty, "pi's last line off the active branch: \(offBranch.prefix(5))", sourceLocation: sourceLocation)
+        if let largest { sample.append((largest.converted, largest.snapshot)) }
+        let mergeCheck = try checkMerges(sample, models: lookup, sourceLocation: sourceLocation)
+        print("fdconv \(label) checks: rows match COUNT(*) (\(direct.messages) messages, \(direct.attachments) attachments); \(legacySteps) legacy steps, 0 tool results without a call, 0 safety-net drops; \(mergeCheck)")
         print("fdconv \(label) migration: \(ids.count) conversations, \(messages) message rows, \(attachments) attachment rows, \(format(Double(bytes) / 1_048_576)) MB written; total \(format(totalSeconds)) s (read \(format(readSeconds)) s, convert \(format(convertSeconds)) s, write \(format(writeSeconds)) s); \(setup)")
 
         let biggest = try #require(largest, sourceLocation: sourceLocation)
@@ -278,5 +383,46 @@ struct ConversationFixtureTests {
         let breakdown = zip(["read", "parse", "tree", "projection", "display"], medians).map { "\($0) \(format($1))" }.joined(separator: ", ")
         print("fdconv \(label) open: \(biggest.count) rows, \(data.count / 1024) KB jsonl, \(projected) projected messages, \(displayed) display items; open median \(format(medians[5])) ms (\(breakdown) ms), max \(format((steps[5].max() ?? 0) * 1000)) ms; merge with itself \(format(mergeSeconds * 1000)) ms")
         try FDConv.export("\(label)-biggest", jsonl: data, attachments: biggest.converted.attachments, conversationId: biggest.converted.conversationId, creationMilliseconds: biggest.converted.creationMilliseconds)
+    }
+
+    /// N2: merging is checked beyond idempotence on real-shaped files. For each sampled conversation:
+    /// - converting its rows in reverse order gives the same bytes, and merging that with the first conversion does too;
+    /// - its lines shuffled merge back to the file;
+    /// - its lines split between two devices (an overlap, each side shuffled) merge back to the file, in both orders.
+    static func checkMerges(_ sample: [(converted: ConvertedConversation, snapshot: LegacyConversationSnapshot)], models: @escaping LegacyConversationConverter.ModelLookup, sourceLocation: SourceLocation) throws -> String {
+        let start = ContinuousClock.now
+        var generator = SeededGenerator(seed: 0x0F06)
+        var lines = 0
+        for (converted, snapshot) in sample {
+            let file = converted.jsonl
+            let title = snapshot.conversation.title
+            let reversed = LegacyConversationSnapshot(conversation: snapshot.conversation, messages: snapshot.messages.reversed(), attachments: snapshot.attachments.reversed())
+            let again = try LegacyConversationConverter.convert(reversed, models: models)
+            #expect(again.jsonl == file && again.attachments == converted.attachments, "\(title): rows in another order", sourceLocation: sourceLocation)
+            #expect(try ConversationMerge.merge([again.jsonl, file]).data == file, "\(title): two conversions merged", sourceLocation: sourceLocation)
+
+            let contents = ConversationFileContents.parse(file)
+            lines += contents.lines.count
+            func device(_ selected: [ConversationLine]) -> Data {
+                ConversationFileContents(header: contents.header, lines: selected.shuffled(using: &generator)).serialized()
+            }
+            #expect(try ConversationMerge.merge([device(contents.lines)]).data == file, "\(title): shuffled lines", sourceLocation: sourceLocation)
+            var first: [ConversationLine] = []
+            var second: [ConversationLine] = []
+            for line in contents.lines {
+                switch generator.next() % 3 {
+                case 0: first.append(line)
+                case 1: second.append(line)
+                default:
+                    first.append(line)
+                    second.append(line)
+                }
+            }
+            let a = device(first)
+            let b = device(second)
+            #expect(try ConversationMerge.merge([a, b]).data == file, "\(title): two devices", sourceLocation: sourceLocation)
+            #expect(try ConversationMerge.merge([b, a]).data == file, "\(title): two devices, other order", sourceLocation: sourceLocation)
+        }
+        return "merge checks on \(sample.count) conversations (\(lines) lines) in \(format(seconds(start))) s"
     }
 }

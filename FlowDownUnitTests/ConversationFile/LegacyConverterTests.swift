@@ -74,6 +74,10 @@ struct LegacyConverterTests {
         let a = try ConversationPackage.read(package: root.appendingPathComponent("first").appendingPathComponent(first.relativePath))
         let b = try ConversationPackage.read(package: root.appendingPathComponent("second").appendingPathComponent(second.relativePath))
         #expect(a.jsonl == b.jsonl && a.attachments == b.attachments && a.attachments == first.attachments)
+        // Both copies get a projection dump too: the pi check fails on a package without one.
+        for (name, converted) in [("first", first), ("second", second)] {
+            try FDConv.writeProjectionDump(ConversationTree(data: converted.jsonl), packageURL: root.appendingPathComponent(name).appendingPathComponent(converted.relativePath))
+        }
         try FDConv.export("rich", first)
         for (name, scenario) in [("tool-group", LegacyScenarios.toolGroup().factory), ("versions", LegacyScenarios.versions().factory), ("attachments", LegacyScenarios.attachments().factory)] {
             try FDConv.export(name, Self.convert(scenario))
@@ -361,6 +365,114 @@ struct LegacyConverterTests {
         #expect(try Self.isErased(Self.line(strayData, stray + ".call")) && Self.isErased(Self.line(strayData, stray)))
     }
 
+    // MARK: Rows Without A Call (Ato 5198)
+
+    @Test
+    func `rows with a result but no call become display-only legacy steps, shown in place and never sent`() throws {
+        let (factory, ids) = LegacyScenarios.legacySteps()
+        let id = ids.mapValues { $0.lowercased() }
+        let converted = try Self.convert(factory)
+        let data = converted.jsonl
+        let tree = ConversationTree(data: data)
+
+        // A web search from before searching was a tool call: the whole status, for the step view.
+        let search = try Self.line(data, ids["preSearch"]!)
+        #expect(search["type"]?.stringValue == "custom" && search["customType"]?.stringValue == ConversationFileFormat.CustomType.legacyStep)
+        #expect(search["parentId"]?.stringValue == id["turn"] && search["message"] == nil)
+        #expect(try search["data"] == .object([
+            "kind": .string("webSearch"), "toolStatusId": .string(Self.row(factory, ids["preSearch"]!).toolStatus.id.uuidString),
+            "toolName": .string(""), "state": .int(0), "displayText": .string(""),
+            // As read back from the file (a whole-number progress parses as an integer).
+            "webSearch": ConversationJSON.parse(LegacyConversationConverter.Builder.webSearchJSON(LegacyScenarios.webSearchStatus).canonicalData()),
+        ]))
+        let status = try #require(search["data"]?["webSearch"])
+        #expect(status["queries"] == .array([.string("flowdown news"), .string("flowdown 6")]) && status["proccessProgress"] == .int(1))
+        #expect(status["searchResults"]?.arrayValue?.first == .object(["title": .string(#"FlowDown "6" / news"#), "url": .string("https://flowdown.ai/news?a=1&b=2")]))
+
+        // Older tool rows: status, text and model output; a running one is interrupted, as opening it does today.
+        #expect(try Self.line(data, ids["oldStep"]!)["data"] == .object([
+            "kind": .string("tool"), "toolStatusId": .string(Self.row(factory, ids["oldStep"]!).toolStatus.id.uuidString),
+            "toolName": .string("old_tool"), "state": .int(1), "displayText": .string("Old tool finished"), "modelOutput": .string("old tool output"),
+        ]))
+        let running = try Self.line(data, ids["runningStep"]!)["data"]
+        #expect(running?["state"] == .int(2) && running?["displayText"] == .string("Tool call was interrupted."))
+        #expect(running?["modelOutput"] == .string("Tool call was interrupted.") && running?["toolName"] == .string("slow_old_tool"))
+
+        // In a group: the real call stays with the owner and pairs with its result; the row without one is a step.
+        #expect(try Self.blocks(Self.line(data, ids["owner"]!), type: "toolCall").map { $0["id"]?.stringValue } == ["call_l"])
+        let groupStep = try Self.line(data, ids["groupStep"]!)
+        #expect(groupStep["customType"]?.stringValue == ConversationFileFormat.CustomType.legacyStep)
+        #expect(groupStep["data"]?["toolCallGroup"] == .string("GROUP-L") && groupStep["data"]?["state"] == .int(2) && groupStep["data"]?["toolName"] == .string("broken_tool"))
+
+        // Removed rows: metadata kept, still a step (erased); metadata cleared, taken for a call and its result (erased).
+        let removedStep = try Self.line(data, ids["removedStep"]!)
+        #expect(Self.isErased(removedStep) && removedStep["type"]?.stringValue == "custom" && removedStep["data"] == nil)
+        #expect(removedStep["customType"]?.stringValue == ConversationFileFormat.CustomType.legacyStep)
+        #expect(try Self.isErased(Self.line(data, ids["removedSearch"]!)) && Self.isErased(Self.line(data, ids["removedSearch"]! + ".call")))
+
+        // No tool result without its call anywhere in the file.
+        #expect(FDConv.orphanToolResults(tree).isEmpty)
+        let liveResults = ConversationFileContents.parse(data).lines.filter { !$0.isErased && $0.json["message"]?["role"]?.stringValue == "toolResult" }
+        #expect(liveResults.compactMap(\.id) == [id["groupCall"]!])
+
+        // Never sent: only the turns, the replies and the group's call and result reach the model.
+        let projection = tree.projection()
+        #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty)
+        let sent = projection.entries.filter { !$0.messages.isEmpty }.map(\.entry.id)
+        #expect(sent == ["turn", "answer", "toolTurn", "owner", "groupCall", "reply", "searchTurn", "final"].map { id[$0]! })
+
+        // Shown in place, as today.
+        let display = tree.displayItems()
+        #expect(display.map(\.entry.id) == ["turn", "preSearch", "answer", "toolTurn", "oldStep", "runningStep", "owner", "groupCall", "groupStep", "reply", "searchTurn", "final"].map { id[$0]! })
+        #expect(display.compactMap(\.legacyStep).count == 4)
+        #expect(display.first { $0.entry.id == id["preSearch"] }?.legacyStep?["webSearch"]?["searchResults"]?.arrayValue?.count == 2)
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree))
+
+        // A device that still has the removed rows: the deletions win, in both orders, and the merge is this file.
+        let live = try Self.convert(LegacyScenarios.legacySteps(removing: false).factory).jsonl
+        #expect(try Self.line(live, ids["removedSearch"]!)["customType"]?.stringValue == ConversationFileFormat.CustomType.legacyStep)
+        let merged = try ConversationMergeTests.expectAlgebra([data, live])
+        #expect(merged == data)
+        try FDConv.export("legacy-steps", converted)
+    }
+
+    @Test
+    func `an erased assistant keeps its model when the removed row still names it`() throws {
+        var f = LegacyFactory(title: "Erased model")
+        f.add("user", "Hi")
+        let kept = f.add("assistant", "Hello", metadata: ["model_id": "cloud-model"])
+        f.add("user", "Again")
+        let cleared = f.add("assistant", "Hello again", metadata: ["model_id": "cloud-model"])
+        f.remove(kept, at: f.base.addingTimeInterval(100), clearMetadata: false)
+        f.remove(cleared, at: f.base.addingTimeInterval(100))
+        let data = try Self.convert(f).jsonl
+        let keptLine = try Self.line(data, kept)
+        #expect(Self.isErased(keptLine) && Self.blocks(keptLine).isEmpty)
+        #expect(keptLine["message"]?["model"] == .string("deepseek-chat") && keptLine["message"]?["provider"] == .string("api.deepseek.com"))
+        #expect(keptLine["message"]?["api"] == .string("openai-completions"))
+        #expect(try Self.line(data, cleared)["message"]?["model"] == .string(""), "a cleared row does not say which model")
+    }
+
+    @Test
+    func `previous versions of a reply that is the first record are siblings at the root`() throws {
+        var f = LegacyFactory(title: "Root reply")
+        let first = f.nextDate()
+        let reply = f.add("assistant", "Welcome, second try.", metadata: [
+            "previous_versions": [LegacyScenarios.version(LegacyScenarios.olderVersionId, "Welcome, first try.", at: first)],
+        ])
+        f.add("user", "Hello.")
+        let data = try Self.convert(f).jsonl
+        let version = try Self.line(data, LegacyScenarios.olderVersionId)
+        #expect(version["parentId"] == .null && version["fd"]?["pts"] == nil)
+        #expect(version["message"]?["fd"]?["versionOf"]?.stringValue == reply.lowercased())
+        #expect(Self.blocks(version) == [.object(["type": .string("text"), "text": .string("Welcome, first try.")])])
+        let tree = ConversationTree(data: data)
+        #expect(tree.versions(of: reply.lowercased()).map(\.id) == [LegacyScenarios.olderVersionId.lowercased()])
+        #expect(FDConv.entry(data, id: f.conversationId.lowercased() + ".select") != nil, "a conversation with versions gets its select")
+        #expect(try ConversationMerge.normalize(data) == data)
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree))
+    }
+
     // MARK: 2. Devices With Inconsistent Legacy Data
 
     @Test
@@ -424,6 +536,34 @@ struct LegacyConverterTests {
         #expect(tree.activePath.map(\.id) == [turn, reply, next].map { $0.lowercased() } + [a.conversationId.lowercased() + ".select"])
         #expect(tree.branchPoints(on: tree.activePath) == [turn.lowercased()])
         try FDConv.export("merged-extra-version", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
+    }
+
+    @Test
+    func `the select of the longer chain wins: one device has an extra row, the other a later deletion elsewhere`() throws {
+        let scenario = LegacyScenarios.versions()
+        var b = scenario.factory
+        let ids = scenario.ids.mapValues { $0.lowercased() }
+        let hint = b.add("hint", "Model switched.")
+        var a = b
+        let extra = a.add("user", "One more question.")
+        // B has not received the extra row yet, and deleted the hint later than anything A changed.
+        b.remove(hint, at: b.base.addingTimeInterval(900))
+        let fileA = try Self.convert(a).jsonl
+        let fileB = try Self.convert(b).jsonl
+        let selectId = a.conversationId.lowercased() + ".select"
+        #expect(try Self.line(fileA, selectId)["fd"] == .object(["pts": .int(Self.ms(Self.row(a, extra).creation))]), "no rev: the chain end decides")
+        #expect(try Self.line(fileB, selectId)["parentId"]?.stringValue == hint.lowercased())
+
+        let merged = try ConversationMergeTests.expectAlgebra([fileA, fileB])
+        let tree = ConversationTree(data: merged)
+        #expect(try Self.line(merged, selectId)["parentId"]?.stringValue == extra.lowercased())
+        #expect(try Self.isErased(Self.line(merged, hint)), "B's deletion still wins")
+        #expect(tree.activeLeafId == selectId)
+        #expect(tree.activePath.map(\.id) == [ids["turn"]!, ids["reply"]!, ids["next"]!, ids["nextReply"]!, hint.lowercased(), extra.lowercased(), selectId])
+        #expect(tree.branchPoints(on: tree.activePath) == [ids["turn"]!], "only the previous versions fork; no fork where the select was")
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree), "pi's last line is on the same branch")
+        #expect(FDConv.livePath(tree).contains(extra.lowercased()))
+        try FDConv.export("merged-longer-chain-select", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
     }
 
     // MARK: Ato 5186

@@ -127,8 +127,9 @@ public struct ConversationLine: Hashable, Sendable {
     public var pts: Int64? { entryFD["pts"]?.int64Value }
     public var erasedBy: String? { entryFD["erasedBy"]?.stringValue }
     /// Erased by a user deletion or a migrated removed row; not the merge closure of `fd.versionOf`.
-    public var isErasedDirectly: Bool { entryFD["erased"]?.boolValue == true && erasedBy == nil }
-    public var isErased: Bool { entryFD["erased"]?.boolValue == true }
+    public var isErasedDirectly: Bool { isErased && erasedBy == nil }
+    /// A compaction never counts as erased, whatever its `fd` says (see `ConversationErasure`).
+    public var isErased: Bool { entryFD["erased"]?.boolValue == true && type != ConversationFileFormat.EntryType.compaction }
     public var versionOf: String? { json["message"]?["fd"]?["versionOf"]?.stringValue }
 
     public func entry() throws -> ConversationEntry { try ConversationEntry(json: json) }

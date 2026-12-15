@@ -3,6 +3,16 @@ import Foundation
 /// Erasing an entry (mapping v2 section 6): the entry keeps its id, parentId, timestamp, type and role; its text,
 /// reasoning and attachment blocks go; `fd.erased` is set. The result depends only on those kept fields (and the kept
 /// tool calls when asked), so two devices that erase the same entry write the same bytes.
+///
+/// pi does not know `fd.erased`, so an erased entry must also mean nothing to pi's projection:
+/// - An erased `context_edit` points at itself (`targetId` = its own id, `replacement: null`). pi's
+///   `projectContextEntry` then applies it to the edit entry, which has no context messages, so it changes nothing;
+///   the target falls back to its previous edit, as in FlowDown (which skips erased edits).
+/// - A `compaction` cannot be erased: an erase request leaves its line untouched (pi would still compact with an erased
+///   one). Undoing a compaction means writing a later compaction or context edit.
+/// - An erased assistant keeps `api`, `provider` and `model` (no content), so pi's model on that branch stays.
+/// - An erased user message keeps `content: []`. pi would send it as an empty user message; continuing such a file in
+///   pi can fail with providers that reject empty content (accepted, see the mapping notes).
 public enum ConversationErasure {
     /// Stored in the form a parsed line has (integral numbers as `.int`), so a value read back from a file compares equal.
     public static let zeroUsage: ConversationJSON = {
@@ -15,7 +25,7 @@ public enum ConversationErasure {
     ///   - erasedBy: set only by the merge closure for an entry whose `fd.versionOf` target was erased.
     ///   - keepToolCalls: deleting an assistant that called tools keeps its toolCall blocks (and so its results).
     public static func erasedJSON(_ json: ConversationJSON, rev: Int64? = nil, erasedBy: String? = nil, keepToolCalls: Bool = false) -> ConversationJSON {
-        guard case let .object(fields) = json else { return json }
+        guard case let .object(fields) = json, fields["type"]?.stringValue != ConversationFileFormat.EntryType.compaction else { return json }
         var result: [String: ConversationJSON] = [:]
         for key in ["type", "id", "parentId", "timestamp"] { result[key] = fields[key] ?? (key == "parentId" ? .null : nil) }
         var fd: [String: ConversationJSON] = [:]
@@ -36,14 +46,11 @@ public enum ConversationErasure {
             result["content"] = .string("")
             result["display"] = .bool(false)
         case T.contextEdit:
-            if let targetId = fields["targetId"] { result["targetId"] = targetId }
+            // Pointed at itself: pi applies it to nothing (a `null` replacement on the old target would drop the target).
+            result["targetId"] = fields["id"] ?? .null
             result["replacement"] = .null
         case T.label:
             if let targetId = fields["targetId"] { result["targetId"] = targetId }
-        case T.compaction:
-            result["summary"] = .string("")
-            if let first = fields["firstKeptEntryId"] { result["firstKeptEntryId"] = first }
-            result["tokensBefore"] = .int(0)
         case T.branchSummary:
             if let fromId = fields["fromId"] { result["fromId"] = fromId }
             result["summary"] = .string("")
@@ -74,9 +81,8 @@ public enum ConversationErasure {
             let calls = keepToolCalls ? (fields["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "toolCall" } : []
             if !calls.isEmpty, let group = fields["fd"]?["toolCallGroup"] { keptFD["toolCallGroup"] = group }
             result["content"] = .array(calls)
-            result["api"] = .string("")
-            result["provider"] = .string("")
-            result["model"] = .string("")
+            // Kept so pi's model setting on this branch does not reset (pi reads the last assistant on the path).
+            for key in ["api", "provider", "model"] { result[key] = fields[key]?.stringValue.map(ConversationJSON.string) ?? .string("") }
             result["usage"] = zeroUsage
             result["stopReason"] = .string(calls.isEmpty ? "stop" : "toolUse")
         case "toolResult":
@@ -95,12 +101,15 @@ public enum ConversationErasure {
         return .object(result)
     }
 
+    /// A compaction line comes back unchanged, bytes included (it cannot be erased).
     public static func erasedLine(_ line: ConversationLine, rev: Int64? = nil, erasedBy: String? = nil, keepToolCalls: Bool = false) -> ConversationLine {
-        ConversationLine(json: erasedJSON(line.json, rev: rev, erasedBy: erasedBy, keepToolCalls: keepToolCalls))
+        guard line.type != ConversationFileFormat.EntryType.compaction else { return line }
+        return ConversationLine(json: erasedJSON(line.json, rev: rev, erasedBy: erasedBy, keepToolCalls: keepToolCalls))
     }
 
     /// Rewrites a file with the given entries erased (deletion is rare, so the whole file is rewritten). Other lines
     /// keep their bytes. An assistant that called tools keeps its toolCall blocks unless `dropToolCalls` holds its id.
+    /// Compaction ids are ignored (a compaction cannot be erased).
     public static func erase(ids: Set<String>, rev: Int64, in file: Data, dropToolCalls: Set<String> = []) -> Data {
         var contents = ConversationFileContents.parse(file)
         contents.lines = contents.lines.map { line in

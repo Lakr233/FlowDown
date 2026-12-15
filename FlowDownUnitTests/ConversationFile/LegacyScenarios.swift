@@ -132,6 +132,37 @@ enum LegacyScenarios {
         return (f, ids)
     }
 
+    /// Rows that have a result but no call (Ato 5198): a web search recorded before searching was a tool call (no
+    /// metadata), older tool rows without `tool_request` (finished, still running, and one inside a group next to a real
+    /// call), and removed ones (metadata kept, and cleared).
+    static func legacySteps(removing: Bool = true) -> (factory: LegacyFactory, ids: [String: String]) {
+        var f = LegacyFactory(title: "Legacy Steps")
+        var ids: [String: String] = [:]
+        ids["turn"] = f.add("user", "What changed today?")
+        ids["preSearch"] = f.add("webSearch", webSearch: webSearchStatus)
+        ids["answer"] = f.add("assistant", "Here is what changed.", metadata: ["model_id": "cloud-model"])
+        ids["toolTurn"] = f.add("user", "Run the old tools.")
+        ids["oldStep"] = f.add("toolHint", metadata: ["model_output": "old tool output"], toolStatus: .init(name: "old_tool", state: 1, message: "Old tool finished"))
+        ids["runningStep"] = f.add("toolHint", toolStatus: .init(name: "slow_old_tool", state: 0, message: "Running"))
+        ids["owner"] = f.add("assistant", "Using a tool.", metadata: ["tool_call_group": "GROUP-L", "model_id": "cloud-model"])
+        ids["groupCall"] = f.add("toolHint", metadata: [
+            "tool_request": FDConv.toolRequest(id: "call_l", name: "lookup", args: #"{"q":"l"}"#),
+            "tool_call_group": "GROUP-L", "tool_call_index": 0, "model_output": "lookup output",
+        ], toolStatus: .init(name: "lookup", state: 1, message: "Looked up"))
+        ids["groupStep"] = f.add("toolHint", metadata: ["tool_call_group": "GROUP-L", "tool_call_index": 1], toolStatus: .init(name: "broken_tool", state: 2, message: "The call could not be read"))
+        ids["reply"] = f.add("assistant", "Done.", metadata: ["model_id": "cloud-model"])
+        ids["searchTurn"] = f.add("user", "Search again.")
+        ids["removedStep"] = f.add("toolHint", metadata: ["model_output": "removed output"], toolStatus: .init(name: "old_tool", state: 1, message: "Removed step"))
+        ids["removedSearch"] = f.add("webSearch", webSearch: webSearchStatus)
+        ids["final"] = f.add("assistant", "Nothing new.", metadata: ["model_id": "cloud-model"])
+        if removing {
+            let deletion = f.nextDate()
+            f.remove(ids["removedStep"]!, at: deletion, clearMetadata: false)
+            f.remove(ids["removedSearch"]!, at: deletion)
+        }
+        return (f, ids)
+    }
+
     /// A question, a reply with previous versions, and a follow-up.
     static func versions() -> (factory: LegacyFactory, ids: [String: String]) {
         var f = LegacyFactory(title: "Versions")

@@ -137,9 +137,9 @@ struct ConversationRequestParityTests {
         try await ConvTest.withSession(title: "Parity \(name)") { conversation, session in
             insert(source, into: conversation.id)
             // The snapshot is taken before the session sanitizes interrupted tools, as a migration would see the rows.
-            let snapshot = try #require(sdb.legacyConversationSnapshot(identifier: conversation.id))
+            let snapshot = try #require(try sdb.legacyConversationSnapshot(identifier: conversation.id))
             #expect(snapshot.messages.count == source.messages.count && snapshot.attachments.count == source.attachments.count)
-            let file = try LegacyConversationConverter.convert(snapshot, models: sdb.legacyModelLookup())
+            let file = try LegacyConversationConverter.convert(snapshot, models: try sdb.legacyModelLookup())
             converted = file
             session.refreshContentsFromDatabase(sanitizeInterrupted: true)
             let projection = ConversationTree(data: file.jsonl).projection()
@@ -209,6 +209,21 @@ struct ConversationRequestParityTests {
         welcome.add("user", "Hi", metadata: ["prompt_timestamp": LegacyScenarios.promptTimestamp])
         welcome.add("assistant", "   ", reasoning: "Whitespace only.")
         try await Self.expectSame("welcome", welcome)
+    }
+
+    /// Ato 5198: today nothing is sent for a tool or web search row without a `tool_request`; the legacy step the file
+    /// keeps instead is never sent either, and the rows around it go out as today.
+    @Test @MainActor
+    func `rows without a call: the file request equals today's request, which sends nothing for them`() async throws {
+        try await Self.expectSame("legacy-steps", LegacyScenarios.legacySteps().factory)
+        try await Self.expectSame("legacy-steps-kept", LegacyScenarios.legacySteps(removing: false).factory)
+        // A placeholder reply right before a step without a call keeps its text: no call follows it.
+        var placeholder = LegacyFactory(title: "Placeholder Before Step")
+        placeholder.add("user", "Search, please.")
+        placeholder.add("assistant", LegacyScenarios.placeholder, reasoning: "Searching first.", metadata: ["placeholder_document": LegacyScenarios.placeholder])
+        placeholder.add("webSearch", webSearch: LegacyScenarios.webSearchStatus)
+        placeholder.add("assistant", "Found it.")
+        try await Self.expectSame("legacy-step-after-placeholder", placeholder)
     }
 
     @Test @MainActor

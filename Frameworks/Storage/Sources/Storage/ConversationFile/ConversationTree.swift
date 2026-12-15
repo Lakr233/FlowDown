@@ -54,14 +54,20 @@ public struct ConversationTree: Sendable {
         ConversationMerge.SortKey(time: ConversationTimestamp.milliseconds(of: entry.timestamp) ?? .min, id: Array(entry.id.utf8))
     }
 
-    /// The active leaf: the latest (timestamp, id) entry that is not a side entry.
+    /// The active leaf: the latest (timestamp, id) entry that is neither a side entry nor erased. When every candidate
+    /// is erased, the latest entry that is not a side entry (deterministic; nothing on that branch is shown or sent).
     public var activeLeafId: String? {
         var best: (key: ConversationMerge.SortKey, id: String)?
+        var bestErased: (key: ConversationMerge.SortKey, id: String)?
         for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !Self.isSideEntry(entry) {
             let key = Self.timeKey(entry)
-            if best == nil || best!.key < key { best = (key, entry.id) }
+            if entry.isErased {
+                if bestErased == nil || bestErased!.key < key { bestErased = (key, entry.id) }
+            } else if best == nil || best!.key < key {
+                best = (key, entry.id)
+            }
         }
-        return best?.id
+        return (best ?? bestErased)?.id
     }
 
     /// Root first. Stops at a missing parent or a cycle.
@@ -78,9 +84,25 @@ public struct ConversationTree: Sendable {
 
     public var activePath: [ConversationEntry] { path(to: activeLeafId) }
 
-    /// Entries on the path with two or more children that are not side entries.
+    /// Entries on the path with two or more children that lead somewhere: a child counts unless it is a side entry, or
+    /// it and everything below it (side entries aside) are erased.
     public func branchPoints(on path: [ConversationEntry]) -> [String] {
-        path.filter { entry in children(of: entry.id).filter { !Self.isSideEntry($0) }.count >= 2 }.map(\.id)
+        let live = entriesWithLiveSubtree()
+        return path.filter { entry in
+            children(of: entry.id).filter { !Self.isSideEntry($0) && live.contains($0.id) }.count >= 2
+        }.map(\.id)
+    }
+
+    /// Ids of the entries whose subtree (the entry included) holds an entry that is neither erased nor a side entry.
+    func entriesWithLiveSubtree() -> Set<String> {
+        var live: Set<String> = []
+        for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !entry.isErased && !Self.isSideEntry(entry) {
+            var current: ConversationEntry? = entry
+            while let node = current, live.insert(node.id).inserted {
+                current = node.parentId.flatMap { self.entry(id: $0) }
+            }
+        }
+        return live
     }
 
     /// The last (in file order) session_info name that is not erased.
@@ -139,10 +161,7 @@ public struct ConversationTree: Sendable {
         let path = path(to: leafId)
         let settings = Self.contextSettings(path)
         let contextEntries = Self.contextEntries(path)
-        var edits: [String: ConversationEntry] = [:]
-        for entry in contextEntries {
-            if case let .contextEdit(targetId, _) = entry.body { edits[targetId] = entry }
-        }
+        let edits = Self.latestEdits(contextEntries)
         var projected: [(entry: ConversationEntry, messages: [ConversationJSON])] = []
         for (index, entry) in contextEntries.enumerated() {
             var isOlderCompaction = false
@@ -177,7 +196,7 @@ public struct ConversationTree: Sendable {
         return (thinkingLevel, model)
     }
 
-    /// pi's `buildContextEntries` on the active path, then erased entries removed. An erased compaction does not compact.
+    /// pi's `buildContextEntries` on the active path, then erased entries removed (a compaction is never erased).
     static func contextEntries(_ path: [ConversationEntry]) -> [ConversationEntry] {
         var compactionIndex: Int?
         for (index, entry) in path.enumerated() where !entry.isErased {
@@ -199,23 +218,43 @@ public struct ConversationTree: Sendable {
         return result.filter { !$0.isErased }
     }
 
+    /// pi's `latestEdits`: per target, the last `context_edit` among `entries`, erased edits skipped (in pi an erased
+    /// edit targets itself, so it never shadows the target's earlier edit either).
+    static func latestEdits(_ entries: [ConversationEntry]) -> [String: ConversationEntry] {
+        var edits: [String: ConversationEntry] = [:]
+        for entry in entries where !entry.isErased {
+            if case let .contextEdit(targetId, _) = entry.body { edits[targetId] = entry }
+        }
+        return edits
+    }
+
+    /// An edit's `replacement.content` read from its own line, so unknown fields of known blocks survive as in pi. Nil
+    /// for a `null` replacement.
+    func replacementContent(of edit: ConversationEntry) -> ConversationJSON? {
+        guard let replacement = line(id: edit.id)?.json["replacement"], replacement != .null else { return nil }
+        return replacement["content"] ?? .null
+    }
+
     /// pi's `projectContextEntry`: the entry's messages with its latest context edit applied.
     func projectContextEntry(_ entry: ConversationEntry, edit: ConversationEntry?) -> [ConversationJSON] {
         let messages = contextMessages(entry)
-        guard let edit, case let .contextEdit(_, replacement) = edit.body else { return messages }
-        guard let replacement else { return [] }
-        let replacementJSON = (try? ConversationJSONCoding.encode(replacement.content)) ?? .array([])
-        return messages.map { message in
-            guard case var .object(fields) = message, let role = fields["role"]?.stringValue,
-                  ["user", "assistant", "toolResult", "custom"].contains(role)
-            else { return message }
-            if role == "assistant" || role == "toolResult", case let .string(text) = replacementJSON {
-                fields["content"] = .array([.object(["type": .string("text"), "text": .string(text)])])
-            } else {
-                fields["content"] = replacementJSON
-            }
-            return .object(fields)
+        guard let edit else { return messages }
+        guard let replacement = replacementContent(of: edit) else { return [] }
+        return messages.map { Self.applying(replacement, to: $0) }
+    }
+
+    /// pi's replacement rule: user, assistant, toolResult and custom messages take the replacement content; a string
+    /// becomes one text block for assistant and toolResult.
+    static func applying(_ replacement: ConversationJSON, to message: ConversationJSON) -> ConversationJSON {
+        guard case var .object(fields) = message, let role = fields["role"]?.stringValue,
+              ["user", "assistant", "toolResult", "custom"].contains(role)
+        else { return message }
+        if role == "assistant" || role == "toolResult", case let .string(text) = replacement {
+            fields["content"] = .array([.object(["type": .string("text"), "text": .string(text)])])
+        } else {
+            fields["content"] = replacement
         }
+        return .object(fields)
     }
 
     /// pi's `sessionEntryToContextMessages`, on the entry's raw JSON.
@@ -305,18 +344,40 @@ public struct ConversationTree: Sendable {
 
     // MARK: Display
 
-    /// What the conversation view shows for the active branch: entries that are not erased and not side entries, with
-    /// assistant tool calls and tool results paired the same way as the projection (no compaction cut for display).
+    /// What the conversation view shows for the active branch, in place: entries that are not erased, not side entries
+    /// and not context edits. Messages show their latest context edit (mapping v2 section 6: our view shows the edited
+    /// text; a `null` replacement hides the message, as it leaves pi's context). Assistant tool calls and tool results
+    /// are paired the same way as the projection (no compaction cut for display). Other entries (hints, legacy steps,
+    /// select markers, …) come with `message == nil` and their data on `entry`.
     public struct DisplayItem: Sendable {
         public let entry: ConversationEntry
         public let message: PIAgentMessage?
+
+        /// The `data` of a `flowdown.legacyStep` entry: a legacy tool or web search step that has no call.
+        public var legacyStep: ConversationJSON? {
+            guard case let .custom(customType, data) = entry.body, customType == ConversationFileFormat.CustomType.legacyStep else { return nil }
+            return data
+        }
     }
 
     public func displayItems(leafId: String? = nil) -> [DisplayItem] {
-        let path = path(to: leafId ?? activeLeafId).filter { !$0.isErased && !Self.isSideEntry($0) }
-        let raw: [[ConversationJSON]] = path.map { entry in
-            guard entry.message != nil, let message = line(id: entry.id)?.json["message"] else { return [] }
-            return [message]
+        let fullPath = path(to: leafId ?? activeLeafId)
+        let edits = Self.latestEdits(fullPath)
+        var path: [ConversationEntry] = []
+        var raw: [[ConversationJSON]] = []
+        for entry in fullPath where !entry.isErased && !Self.isSideEntry(entry) {
+            if case .contextEdit = entry.body { continue }
+            guard entry.message != nil, var message = line(id: entry.id)?.json["message"] else {
+                path.append(entry)
+                raw.append([])
+                continue
+            }
+            if let edit = edits[entry.id] {
+                guard let replacement = replacementContent(of: edit) else { continue }
+                message = Self.applying(replacement, to: message)
+            }
+            path.append(entry)
+            raw.append([message])
         }
         let paired = Self.pairToolCalls(raw).messages
         var items: [DisplayItem] = []

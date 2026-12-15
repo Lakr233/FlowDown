@@ -14,6 +14,10 @@ public enum ConversationFileFormat {
         public static let hint = "flowdown.hint"
         public static let meta = "flowdown.meta"
         public static let select = "flowdown.select"
+        /// A legacy toolHint or webSearch row that has a result but no call (no `tool_request`): shown as a folded step
+        /// exactly as today, never sent (pi's plain `custom` entries are not part of the context either). See
+        /// `LegacyConversationConverter.Builder.appendLegacyStep` for the `data` fields.
+        public static let legacyStep = "flowdown.legacyStep"
     }
 
     public enum EntryType {
@@ -701,7 +705,11 @@ public struct ConversationEntry: Hashable, Sendable, Codable {
     }
 
     public var message: PIAgentMessage? { if case let .message(message) = body { message } else { nil } }
-    public var isErased: Bool { fd?.erased == true }
+    /// A compaction is never erased (pi would still compact with it): undoing one means writing a later compaction.
+    public var isErased: Bool {
+        if case .compaction = body { return false }
+        return fd?.erased == true
+    }
 
     public var customType: String? {
         switch body {

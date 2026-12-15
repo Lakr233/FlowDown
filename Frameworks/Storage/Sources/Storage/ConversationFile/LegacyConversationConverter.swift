@@ -407,7 +407,11 @@ public enum LegacyConversationConverter {
                     appendUser(info, attachments: attachments.filter { !$0.removed }, rev: userRev)
                 case Role.assistant:
                     if info.removed {
-                        appendErased(info, message: ["role": .string("assistant")])
+                        // The erased stub keeps the model when the row still says which (pi reads it, see ConversationErasure).
+                        let model = modelInfo(info.string(Key.modelId))
+                        appendErased(info, message: [
+                            "role": .string("assistant"), "api": .string(model.api), "provider": .string(model.provider), "model": .string(model.model),
+                        ])
                         continue
                     }
                     let group = info.group.flatMap { groups[$0] }
@@ -434,7 +438,9 @@ public enum LegacyConversationConverter {
             }
             var wroteVersion = false
             for (info, replyId) in replies {
-                guard let parent = lines.first(where: { $0.id == replyId })?.parentId else { continue }
+                // Versions are siblings of the reply: same parent, which is nil when the reply is the first record.
+                guard let replyLine = lines.first(where: { $0.id == replyId }) else { continue }
+                let parent = replyLine.parentId
                 for version in info.previousVersions {
                     let id = version.id.lowercased()
                     guard usedIds.insert(id).inserted else { continue }
@@ -450,7 +456,7 @@ public enum LegacyConversationConverter {
                     )
                     let entry = ConversationEntry(
                         id: id, parentId: parent, timestamp: ConversationTimestamp.string(milliseconds: ms),
-                        fd: EntryFD(rev: info.modifiedMs, pts: recordTimes[parent]), body: .message(.assistant(message)),
+                        fd: EntryFD(rev: info.modifiedMs, pts: parent.flatMap { recordTimes[$0] }), body: .message(.assistant(message)),
                     )
                     if let line = try? ConversationLine(encoding: entry) {
                         lines.append(line)
@@ -459,11 +465,12 @@ public enum LegacyConversationConverter {
                     }
                 }
             }
-            let allModified = snapshot.messages.map { ConversationTimestamp.milliseconds(of: $0.modified) }
-                + snapshot.attachments.map { ConversationTimestamp.milliseconds(of: $0.modified) }
             if wroteVersion, let end = chainEnd {
+                // No `fd.rev`: between devices only `fd.pts` (the time of the chain end it hangs on) decides, so the
+                // select of the longer chain wins and stays the leaf. A rev from the rows' modified times would let a
+                // device that misses the newest rows win with a later edit elsewhere, and leave a fake fork.
                 append(
-                    id: conversationId + ".select", ms: end.ms + 1, rev: allModified.max() ?? 0,
+                    id: conversationId + ".select", ms: end.ms + 1, rev: nil,
                     body: .custom(customType: ConversationFileFormat.CustomType.select, data: nil),
                 )
             }
@@ -487,7 +494,7 @@ public enum LegacyConversationConverter {
         // MARK: Records
 
         /// Appends a record to the chain: its parent is the current end.
-        mutating func append(id: String, ms: Int64, rev: Int64, body: ConversationEntryBody) {
+        mutating func append(id: String, ms: Int64, rev: Int64?, body: ConversationEntryBody) {
             guard usedIds.insert(id).inserted else { return }
             let parent = chainEnd
             let entry = ConversationEntry(
@@ -634,12 +641,19 @@ public enum LegacyConversationConverter {
         }
 
         /// toolHint and webSearch rows: the toolResult (row id), and for rows outside a group the assistant record
-        /// that carries the call (`<row>.call`, 1 ms earlier).
+        /// that carries the call (`<row>.call`, 1 ms earlier). A row without a `tool_request` has no call: it becomes a
+        /// `flowdown.legacyStep` entry instead (Ato 5198), which is shown and never sent.
         mutating func appendToolRow(_ info: RowInfo, grouped: Bool) {
             let row = info.row
             let callId = info.recordId + ".call"
             if info.removed {
-                if !grouped, info.metadata == nil || info.toolRequest != nil {
+                if info.metadata != nil, info.toolRequest == nil {
+                    // Still readable as a step without a call: erased in the form the row has on a device that kept it.
+                    appendErased(info, type: ConversationFileFormat.EntryType.custom, extra: ["customType": .string(ConversationFileFormat.CustomType.legacyStep)])
+                    return
+                }
+                // Metadata cleared on deletion: the row cannot be told apart, so it is taken for a call and its result.
+                if !grouped {
                     appendErased(info, id: callId, ms: info.ms - 1, message: ["role": .string("assistant")])
                 }
                 appendErased(info, message: ["role": .string("toolResult")])
@@ -655,6 +669,10 @@ public enum LegacyConversationConverter {
                 displayText = LegacyText.interruptedToolCall
                 modelOutput = LegacyText.interruptedToolCall
             }
+            guard let request else {
+                appendLegacyStep(info, state: state, displayText: displayText, modelOutput: modelOutput)
+                return
+            }
             let output: String
             var details: [String: ConversationJSON] = ["displayText": .string(displayText), "state": .int(Int64(state))]
             if info.role == Role.webSearch {
@@ -666,16 +684,41 @@ public enum LegacyConversationConverter {
                 let text = modelOutput ?? displayText
                 output = nilIfEmpty(text) == nil ? LegacyText.emptyToolOutput : text
             }
-            if !grouped, let request {
+            if !grouped {
                 let message = PIAssistantMessage(content: [toolCallBlock(request, extraFields: nil)], api: "", provider: "", model: "", stopReason: "toolUse", timestamp: info.ms - 1)
                 append(id: callId, ms: info.ms - 1, rev: info.modifiedMs, body: .message(.assistant(message)))
             }
-            let toolName = row.toolStatus.name.isEmpty ? (request?.name ?? "") : row.toolStatus.name
+            let toolName = row.toolStatus.name.isEmpty ? request.name : row.toolStatus.name
             let result = PIToolResultMessage(
-                toolCallId: request?.id ?? "", toolName: toolName, content: [.text(PITextContent(text: output))],
+                toolCallId: request.id, toolName: toolName, content: [.text(PITextContent(text: output))],
                 details: .object(["fd": .object(details)]), isError: state == toolStateFailed, timestamp: info.ms,
             )
             append(id: info.recordId, ms: info.ms, rev: info.modifiedMs, body: .message(.toolResult(result)))
+        }
+
+        /// A toolHint or webSearch row without a `tool_request` (older tool rows, web searches recorded before the
+        /// search ran as a tool call): today the app shows it as a folded step and sends nothing for it. It becomes a
+        /// pi `custom` entry (`flowdown.legacyStep`, never part of pi's context) whose `data` holds what the step view
+        /// reads from the row:
+        /// - `kind`: `"tool"` (toolHint) or `"webSearch"`;
+        /// - `toolStatusId`, `toolName`, `state`, `displayText`: the row's `toolStatus` (id, name, state, message), a
+        ///   running tool already marked interrupted as opening the conversation does today;
+        /// - `webSearch` (webSearch rows): the whole `webSearchStatus`, queries, progress counters and results, in the
+        ///   shape of a tool result's `details.fd.webSearch`;
+        /// - `modelOutput`: the row's `model_output` when it has one; `toolCallGroup`: its group when it has one.
+        mutating func appendLegacyStep(_ info: RowInfo, state: Int, displayText: String, modelOutput: String?) {
+            let row = info.row
+            var data: [String: ConversationJSON] = [
+                "kind": .string(info.role == Role.webSearch ? "webSearch" : "tool"),
+                "toolStatusId": .string(row.toolStatus.id.uuidString),
+                "toolName": .string(row.toolStatus.name),
+                "state": .int(Int64(state)),
+                "displayText": .string(displayText),
+            ]
+            if info.role == Role.webSearch { data["webSearch"] = Self.webSearchJSON(row.webSearchStatus) }
+            if let modelOutput { data["modelOutput"] = .string(modelOutput) }
+            if let group = info.group { data["toolCallGroup"] = .string(group) }
+            append(id: info.recordId, ms: info.ms, rev: info.modifiedMs, body: .custom(customType: ConversationFileFormat.CustomType.legacyStep, data: .object(data)))
         }
 
         static func webSearchOutput(_ status: Message.WebSearchStatus) -> String {

@@ -46,19 +46,49 @@ public enum ConversationPackage {
             .appendingPathComponent(fileName, isDirectory: false)
     }
 
-    /// Writes a package: the jsonl, then any attachment file that is not there yet (names are content hashes).
+    public enum WriteError: Error, Equatable, CustomStringConvertible {
+        /// The package already holds another conversation (two conversations created in the same second whose ids
+        /// start alike, or a wrong path). Nothing was written.
+        case sessionMismatch(existing: String?, writing: String?)
+
+        public var description: String {
+            switch self {
+            case let .sessionMismatch(existing, writing):
+                "the package holds conversation \(existing ?? "<no header>"), not \(writing ?? "<no header>")"
+            }
+        }
+    }
+
+    /// Writes a package: any attachment file that is not there yet (names are content hashes), then the jsonl. A jsonl
+    /// already in the package is never overwritten: it must have the same session id (`WriteError.sessionMismatch`
+    /// otherwise, before anything is written), and the new file is merged into it (`ConversationMerge`), so writing
+    /// over a package that already synced in loses nothing.
     public static func write(jsonl: Data, attachments: [String: Data], to package: URL) throws {
         let manager = FileManager.default
+        let url = jsonlURL(package: package)
+        var output = jsonl
+        var existing: Data?
+        if manager.fileExists(atPath: url.path) {
+            let data = try Data(contentsOf: url)
+            existing = data
+            let existingContents = ConversationFileContents.parse(data)
+            if existingContents.header != nil || !existingContents.lines.isEmpty {
+                let existingId = existingContents.header?.id
+                let writingId = ConversationFileContents.parse(jsonl).header?.id
+                guard existingId == writingId else { throw WriteError.sessionMismatch(existing: existingId, writing: writingId) }
+                output = try ConversationMerge.merge([data, jsonl]).data
+            }
+        }
         try manager.createDirectory(at: package, withIntermediateDirectories: true)
         if !attachments.isEmpty {
             let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
             try manager.createDirectory(at: folder, withIntermediateDirectories: true)
             for (name, data) in attachments.sorted(by: { $0.key < $1.key }) {
-                let url = folder.appendingPathComponent(name, isDirectory: false)
-                if !manager.fileExists(atPath: url.path) { try data.write(to: url, options: .atomic) }
+                let fileURL = folder.appendingPathComponent(name, isDirectory: false)
+                if !manager.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: .atomic) }
             }
         }
-        try jsonl.write(to: jsonlURL(package: package), options: .atomic)
+        if output != existing { try output.write(to: url, options: .atomic) }
     }
 
     /// Reads a package's jsonl and attachment files.
