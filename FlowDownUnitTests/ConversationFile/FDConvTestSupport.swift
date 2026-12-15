@@ -16,7 +16,7 @@ enum FDConv {
 
     /// Fixture databases (`<dir>/{seed,large}/…`): copied to /tmp by the `fdconv` entry, or found in the source tree at
     /// `.airbuild/fd6-fixtures` (where fd6-seed puts them; outside git) or the git-ignored `.fd6-fixtures`. Nil when
-    /// absent, and the tests that need them skip.
+    /// absent: the seed is then generated in the test process, and the large library test skips.
     static func fixtureDirectory(_ name: String) -> URL? {
         let sourceRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let candidates = [

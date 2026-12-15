@@ -4,7 +4,9 @@ import Foundation
 import Testing
 
 /// Review test 7 and the converter on real-shaped data: the fd6-seed databases (`seed`: one conversation per scenario,
-/// written by the app's own pipeline; `large`: a library of a few thousand conversations). Skipped when absent.
+/// written by the app's own pipeline; `large`: a library of a few thousand conversations). Without a copy on disk the
+/// seed is generated in the test process (`FDSeedGenerated`), so it always runs; the large library is local only, and
+/// its test says it skipped.
 @Suite(.serialized)
 struct ConversationFixtureTests {
     struct Fixture {
@@ -53,9 +55,26 @@ struct ConversationFixtureTests {
         return nil
     }
 
-    /// Works on a copy: opening a database may migrate it, and the fixture must stay as generated.
+    /// The seed database: the fd6-seed copy when there is one, otherwise generated here. A generation that fails throws.
+    @MainActor
+    static func openSeed() async throws -> Fixture {
+        let root: URL
+        if let copy = FDConv.fixtureDirectory("seed") {
+            root = copy
+        } else {
+            root = try await FDSeedGenerated.directory()
+        }
+        return try #require(try open(root: root, name: "seed"), "no database.db in \(root.path)")
+    }
+
     static func open(_ name: String) throws -> Fixture? {
-        guard let root = FDConv.fixtureDirectory(name), let source = databaseDirectory(in: root) else { return nil }
+        guard let root = FDConv.fixtureDirectory(name) else { return nil }
+        return try open(root: root, name: name)
+    }
+
+    /// Works on a copy: opening a database may migrate it, and the fixture must stay as generated.
+    static func open(root: URL, name: String) throws -> Fixture? {
+        guard let source = databaseDirectory(in: root) else { return nil }
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-fixture-\(name)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
         for file in try FileManager.default.contentsOfDirectory(atPath: source.path) where file.hasPrefix("database.db") && !file.hasSuffix("-shm") {
@@ -117,9 +136,9 @@ struct ConversationFixtureTests {
 
     // MARK: Seed
 
-    @Test(.enabled(if: FDConv.fixtureDirectory("seed") != nil))
-    func `seed database: every conversation converts twice to the same bytes and reads back to its rows`() throws {
-        let fixture = try #require(try Self.open("seed"))
+    @Test @MainActor
+    func `seed database: every conversation converts twice to the same bytes and reads back to its rows`() async throws {
+        let fixture = try await Self.openSeed()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let storage = fixture.storage
         let lookup = try storage.legacyModelLookup()
@@ -162,9 +181,9 @@ struct ConversationFixtureTests {
         print("fdconv seed: \(ids.count) conversations, \(packages) packages, \(deleted) deletion markers, \(lines) lines, \(legacySteps) legacy steps, safety-net drops \(safetyNetDrops), manifest coverage items \(coverage.count)")
     }
 
-    @Test(.enabled(if: FDConv.fixtureDirectory("seed") != nil)) @MainActor
+    @Test @MainActor
     func `seed database: requests from the converted files equal today's requests byte for byte`() async throws {
-        let fixture = try #require(try Self.open("seed"))
+        let fixture = try await Self.openSeed()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         var compared = 0
         var keyOrderOnly = 0
@@ -216,8 +235,13 @@ struct ConversationFixtureTests {
 
     // MARK: Large
 
-    @Test(.enabled(if: FDConv.fixtureDirectory("large") != nil))
+    @Test
     func `large library: migration time and the time to open a conversation with 1000+ messages`() throws {
+        // Local only (a few hundred MB, made by fd6-seed): without it the test passes and says so.
+        guard FDConv.fixtureDirectory("large") != nil else {
+            print("fdconv large: skipped, no large library in /tmp/fdconv-fixtures/large, .airbuild/fd6-fixtures/large or .fd6-fixtures/large")
+            return
+        }
         let copyStart = ContinuousClock.now
         let fixture = try #require(try Self.open("large"))
         defer { try? FileManager.default.removeItem(at: fixture.directory) }

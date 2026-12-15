@@ -8,6 +8,7 @@ import UIKit
 /// fd6-seed: writes legacy FlowDown databases for the FlowDown 6 converter. Off unless `FLOWDOWN_ENABLE_FDSEED=1` or
 /// /tmp/fdseed/fdseed_enabled is present, with the scripted server's endpoint in /tmp/fdseed/fdseed.endpoint
 /// (airbuild script `fdseed`). The output lands in /tmp/fdseed-out/{seed,large}/: database.db and manifest.json.
+/// The fixture tests generate the seed database themselves when there is no copy on disk (`FDSeedGenerated`).
 @Suite(.serialized)
 struct FDConvSeedTests {
     /// Drives the real conversation pipeline against the scripted server, one conversation per scenario, adds the
@@ -65,7 +66,9 @@ final class FDSeedPipeline {
     static let token = "fdseed-local-token"
 
     let endpoint: String
-    let now = Date()
+    /// What answered the model requests, for the manifest.
+    var server = "Resources/DevKit/scripts/fdconv_seed_server.py"
+    let now = FDSeedClock.now
     let workDirectory: URL
     let sharedFolder: URL
     let editorStorage: TemporaryStorage
@@ -523,7 +526,7 @@ final class FDSeedPipeline {
         let answer = text("chat_en")
         let conversation = InferenceIntentHandler.persistQuickReplyConversation(
             modelIdentifier: models.chat, userMessage: "[seed:shortcut] " + answer.prompt, attachments: [],
-            response: answer.content, reasoning: "", date: .now, titleSource: answer.prompt,
+            response: answer.content, reasoning: "", date: now, titleSource: answer.prompt,
         )
         createdByRun.insert(conversation.id)
         entries.append(.init(scenario: "shortcut", id: conversation.id, writer: "app-api", notes: ["InferenceIntentHandler.persistQuickReplyConversation, as a Shortcuts quick reply saves it; the reply text is the recorded DeepSeek answer."]))
@@ -657,7 +660,7 @@ final class FDSeedPipeline {
             "run_started_at": ISO8601DateFormatter().string(from: now),
             "generator": [
                 "suite": "FlowDownUnitTests/FDConvSeed/FDConvSeedTests.swift",
-                "server": "Resources/DevKit/scripts/fdconv_seed_server.py",
+                "server": server,
                 "fixtures": "Resources/DevKit/fixtures/fdconv_seed",
             ],
             "database": [
@@ -680,5 +683,52 @@ final class FDSeedPipeline {
         ]
         try FDSeedDatabaseFiles.writeJSON(manifest, to: out.appendingPathComponent("manifest.json"))
         return ExportResult(file: target, integrity: integrity, missing: missing, exportedIDs: Set(reports.map(\.id)))
+    }
+}
+
+// MARK: - Generated in the test process
+
+/// The seed database of the fixture tests when no copy is on disk (CI, a plain test run): generated once per test
+/// process by the pipeline above, with `FDSeedScriptedServer` answering from the committed recordings. A generation that
+/// throws or leaves a coverage item out fails the tests that need the seed; nothing is skipped.
+@MainActor
+enum FDSeedGenerated {
+    private static var generation: Task<URL, any Error>?
+
+    /// The folder holding the generated database.db and manifest.json (/tmp/fdseed-out/seed).
+    static func directory() async throws -> URL {
+        if let generation { return try await generation.value }
+        let task = Task { try await generate() }
+        generation = task
+        return try await task.value
+    }
+
+    private static func generate() async throws -> URL {
+        let start = ContinuousClock.now
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        let server = try FDSeedScriptedServer()
+        try server.start()
+        defer { server.stop() }
+        let pipeline = try FDSeedPipeline(endpoint: server.endpoint)
+        pipeline.server = "FlowDownUnitTests/FDConvSeed/FDSeedScriptedServer.swift (in the test process)"
+        pipeline.setUp()
+        defer { pipeline.tearDown() }
+        let result: FDSeedPipeline.ExportResult
+        do {
+            // Debug builds of Storage print every statement: the generation runs with standard output silenced.
+            result = try await FDSeedStandardOutput.silencedAsync {
+                try await pipeline.run()
+                return try await pipeline.export()
+            }
+        } catch {
+            print("fdconv seed: generation failed after \(server.requests.count) requests: \(error); last requests: \(server.requests.suffix(8))")
+            throw error
+        }
+        guard result.integrity == "ok", result.missing.isEmpty else {
+            throw FDSeedScriptedServer.Failure(description: "generated seed database: integrity \(result.integrity), coverage items missing \(result.missing)")
+        }
+        let seconds = ConversationFixtureTests.seconds(start)
+        print("fdconv seed: generated in the test process in \(ConversationFixtureTests.format(seconds)) s, \(pipeline.entries.count) conversations, \(server.requests.count) requests to the scripted server")
+        return result.file.deletingLastPathComponent()
     }
 }

@@ -98,7 +98,7 @@ struct FDSeedLegacyWriter {
     let modelID: String
     let factory = FDSeedRowFactory()
 
-    static func date(_ text: String) -> Date { ISO8601DateFormatter().date(from: text) ?? .now }
+    static func date(_ text: String) -> Date { ISO8601DateFormatter().date(from: text) ?? FDSeedClock.now }
 
     // MARK: Web search before it became a tool (53568d2f^)
 

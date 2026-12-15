@@ -27,7 +27,7 @@ struct FDSeedLargeGenerator {
     var hugeConversationCount = 4
     var distinctImageCount = 300
     var batchSize = 4000
-    let now = Date()
+    let now = FDSeedClock.now
 
     private static let day: TimeInterval = 86400
     private static func date(_ text: String) -> Date { ISO8601DateFormatter().date(from: text) ?? .distantPast }

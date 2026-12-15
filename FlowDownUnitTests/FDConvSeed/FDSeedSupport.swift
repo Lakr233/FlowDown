@@ -331,7 +331,7 @@ enum FDSeedMedia {
 
 // MARK: - Random
 
-/// SplitMix64: the same seed gives the same database, apart from ids and the dates it is anchored to.
+/// SplitMix64: the same seed gives the same database, apart from row ids.
 struct FDSeedRandom {
     private var state: UInt64
 
@@ -356,11 +356,32 @@ struct FDSeedRandom {
     mutating func pick<T>(_ items: [T]) -> T { items[int(in: 0 ... items.count - 1)] }
 }
 
+/// The clock of the generators: rows they write themselves are dated from here, not from the day of the run, so two
+/// generations date them the same. Rows the app's own pipeline writes keep the app's clock and ids.
+enum FDSeedClock {
+    /// 2026-12-15T12:00:00Z.
+    static let now = Date(timeIntervalSince1970: 1_797_336_000)
+}
+
 // MARK: - Output
 
 /// Debug builds of Storage print every SQL statement; the large generator runs with standard output sent to /dev/null.
 enum FDSeedStandardOutput {
     static func silenced<T>(_ body: () throws -> T) rethrows -> T {
+        let saved = redirect()
+        defer { restore(saved) }
+        return try body()
+    }
+
+    /// The same around async work (the seed pipeline); nothing else should print meanwhile.
+    @MainActor
+    static func silencedAsync<T>(_ body: () async throws -> T) async rethrows -> T {
+        let saved = redirect()
+        defer { restore(saved) }
+        return try await body()
+    }
+
+    private static func redirect() -> Int32 {
         fflush(stdout)
         let saved = dup(STDOUT_FILENO)
         let sink = open("/dev/null", O_WRONLY)
@@ -368,13 +389,14 @@ enum FDSeedStandardOutput {
             dup2(sink, STDOUT_FILENO)
             close(sink)
         }
-        defer {
-            fflush(stdout)
-            if saved >= 0 {
-                dup2(saved, STDOUT_FILENO)
-                close(saved)
-            }
+        return saved
+    }
+
+    private static func restore(_ saved: Int32) {
+        fflush(stdout)
+        if saved >= 0 {
+            dup2(saved, STDOUT_FILENO)
+            close(saved)
         }
-        return try body()
     }
 }
