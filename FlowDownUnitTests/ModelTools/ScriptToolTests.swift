@@ -99,7 +99,7 @@ struct ScriptRunnerTests {
         #expect(await ScriptTest.error("ObjC.classes.NSException.exceptionWithName_reason_userInfo_('FDScriptTestException', 'boom', null).raise()").contains("FDScriptTestException: boom"))
         #expect(await ScriptTest.value("try { ObjC.classes.NSArray.array().objectAtIndex_(5); 'no' } catch (e) { e.message.indexOf('NSRangeException') >= 0 }") == "true")
         let thrown = await ScriptTest.error("var a = 1;\nnull.foo;")
-        #expect(thrown.contains("TypeError") && thrown.contains("(line 2)"))
+        #expect(thrown.contains("TypeError") && thrown.contains("(code line 2)"))
         #expect(await ScriptTest.error("var = ;").contains("SyntaxError"))
         #expect(await ScriptTest.value("1 + 1") == "2")
     }
@@ -578,10 +578,13 @@ struct ScriptToolTests {
         #expect(MTFlowDownScriptTool.sharedFolderSentence == sentence)
         let description = MTFlowDownScriptTool().toolDescription
         #expect(description == MTFlowDownScriptTool().toolDescription && description.contains("including its files, settings and the network.\n\(sentence)\n\n"))
-        #expect(description.components(separatedBy: "shared folder").count == 3 && !description.contains("File Provider Storage"))
-        if let live = SharedFiles.folderURL() {
-            #expect(!description.contains(live.path) && !description.contains(live.deletingLastPathComponent().path))
-        }
+        // Twice in the opening and the sentence, once in the file functions.
+        #expect(description.components(separatedBy: "shared folder").count == 5 && !description.contains("File Provider Storage"))
+        #if !targetEnvironment(macCatalyst)
+            if let live = SharedFiles.folderURL() {
+                #expect(!description.contains(live.path) && !description.contains(live.deletingLastPathComponent().path))
+            }
+        #endif
 
         let tool = MTFlowDownScriptTool()
         let output = try await tool.execute(ModelToolArguments(object: ["script": "var p = FlowDown.sharedFolder(); p === null ? 'null' : p"]), context: .headless)
@@ -598,7 +601,7 @@ struct ScriptToolTests {
             }
         #endif
         let names = try await tool.execute(ModelToolArguments(object: ["script": "Object.keys(FlowDown).sort().join(',')"]), context: .headless)
-        #expect(names.text == "Result: listConversations,readConversation,searchConversations,sharedFolder")
+        #expect(names.text == "Result: createFolder,deleteItem,listConversations,listFolder,moveItem,readConversation,readDocument,readImage,readText,replaceText,searchConversations,sharedFolder,writeText")
     }
 
     @Test @MainActor
@@ -817,7 +820,7 @@ struct ScriptToolTests {
         let tool = MTFlowDownScriptTool()
         // Each run fails a different way and none of the code says script, so nothing the run reports may either.
         let runs: [(code: String, timeout: Int?, expected: String)] = [
-            ("var a = 1;\nthrow new Error('boom')", nil, "Error: boom (line 2)"),
+            ("var a = 1;\nthrow new Error('boom')", nil, "Error: boom (code line 2)"),
             ("var = ;", nil, "SyntaxError"),
             ("if (true) {", nil, "SyntaxError"),
             ("ObjC.classes.NSObject.new().retain()", nil, "retain is not allowed: memory cannot be managed by hand here"),

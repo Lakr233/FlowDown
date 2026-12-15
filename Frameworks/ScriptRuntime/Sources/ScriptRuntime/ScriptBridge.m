@@ -1579,7 +1579,36 @@ static NSSet<NSString *> *FDReservedGlobals(void) {
         return [self fail:message.length ? message : [NSString stringWithFormat:@"%@.%@ failed", space, name]];
     }
     if (!result) return [self undefined];
-    return [JSValue valueWithObject:result inContext:_context];
+    return [self valueWithSortedKeys:result];
+}
+
+/// A host function's result as JavaScript values, the keys of every object
+/// added in sorted order. A Swift dictionary lists its keys in a different
+/// order on every launch, so without this the same result would print
+/// differently from one launch to the next.
+- (JSValue *)valueWithSortedKeys:(id)object {
+    if (FDIsKind(object, NSDictionary.class)) {
+        NSDictionary *dictionary = object;
+        NSMutableDictionary<NSString *, id> *named = [NSMutableDictionary dictionaryWithCapacity:dictionary.count];
+        for (id key in dictionary) {
+            named[FDIsKind(key, NSString.class) ? key : [key description]] = dictionary[key];
+        }
+        JSValue *value = [JSValue valueWithNewObjectInContext:_context];
+        for (NSString *key in [named.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            value[key] = [self valueWithSortedKeys:named[key]];
+        }
+        return value;
+    }
+    if (FDIsKind(object, NSArray.class)) {
+        JSValue *value = [JSValue valueWithNewArrayInContext:_context];
+        NSUInteger index = 0;
+        for (id item in (NSArray *)object) {
+            [value setValue:[self valueWithSortedKeys:item] atIndex:index];
+            index += 1;
+        }
+        return value;
+    }
+    return [JSValue valueWithObject:object inContext:_context];
 }
 
 - (JSValue *)inspect:(JSValue *)handle aspect:(int)aspect {
