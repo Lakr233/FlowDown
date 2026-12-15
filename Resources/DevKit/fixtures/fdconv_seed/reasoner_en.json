@@ -1,0 +1,403 @@
+{
+ "name": "reasoner_en",
+ "recorded_at": "2026-12-15",
+ "source": "api.deepseek.com chat/completions, stream=true (response bodies only, no request headers)",
+ "request": {
+  "model": "deepseek-reasoner",
+  "max_tokens": 3000,
+  "messages": [
+   {
+    "role": "user",
+    "content": "Which is larger, 9.11 or 9.9? Answer in one sentence."
+   }
+  ]
+ },
+ "finish_reason": "stop",
+ "usage": {
+  "prompt_tokens": 49,
+  "completion_tokens": 71,
+  "total_tokens": 120,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  },
+  "completion_tokens_details": {
+   "reasoning_tokens": 40
+  },
+  "prompt_cache_hit_tokens": 0,
+  "prompt_cache_miss_tokens": 49
+ },
+ "sse_keepalive_comments": 0,
+ "samples": {
+  "first": {
+   "id": "6d735cd0-7d22-4e96-9ce3-ca8b60c71df8",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": ""
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "reasoning": {
+   "id": "6d735cd0-7d22-4e96-9ce3-ca8b60c71df8",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": null,
+      "reasoning_content": "We"
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "content": {
+   "id": "6d735cd0-7d22-4e96-9ce3-ca8b60c71df8",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": "9",
+      "reasoning_content": null
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "finish_with_usage": {
+   "id": "6d735cd0-7d22-4e96-9ce3-ca8b60c71df8",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": "",
+      "reasoning_content": null
+     },
+     "logprobs": null,
+     "finish_reason": "stop"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 49,
+    "completion_tokens": 71,
+    "total_tokens": 120,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 40
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 49
+   }
+  }
+ },
+ "deltas": [
+  [
+   "r",
+   "We"
+  ],
+  [
+   "r",
+   " need"
+  ],
+  [
+   "r",
+   " answer"
+  ],
+  [
+   "r",
+   " one"
+  ],
+  [
+   "r",
+   " sentence"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   " Need"
+  ],
+  [
+   "r",
+   " compare"
+  ],
+  [
+   "r",
+   " decimals"
+  ],
+  [
+   "r",
+   " "
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   "11"
+  ],
+  [
+   "r",
+   " vs"
+  ],
+  [
+   "r",
+   " "
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   " "
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   " ="
+  ],
+  [
+   "r",
+   " "
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   "90"
+  ],
+  [
+   "r",
+   ","
+  ],
+  [
+   "r",
+   " greater"
+  ],
+  [
+   "r",
+   " than"
+  ],
+  [
+   "r",
+   " "
+  ],
+  [
+   "r",
+   "9"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   "11"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "r",
+   " Need"
+  ],
+  [
+   "r",
+   " one"
+  ],
+  [
+   "r",
+   " sentence"
+  ],
+  [
+   "r",
+   "."
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   "."
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   " is"
+  ],
+  [
+   "c",
+   " larger"
+  ],
+  [
+   "c",
+   " than"
+  ],
+  [
+   "c",
+   " "
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   "."
+  ],
+  [
+   "c",
+   "11"
+  ],
+  [
+   "c",
+   " because"
+  ],
+  [
+   "c",
+   " "
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   "."
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   " equals"
+  ],
+  [
+   "c",
+   " "
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   "."
+  ],
+  [
+   "c",
+   "90"
+  ],
+  [
+   "c",
+   ","
+  ],
+  [
+   "c",
+   " which"
+  ],
+  [
+   "c",
+   " is"
+  ],
+  [
+   "c",
+   " greater"
+  ],
+  [
+   "c",
+   " than"
+  ],
+  [
+   "c",
+   " "
+  ],
+  [
+   "c",
+   "9"
+  ],
+  [
+   "c",
+   "."
+  ],
+  [
+   "c",
+   "11"
+  ],
+  [
+   "c",
+   "."
+  ]
+ ]
+}
