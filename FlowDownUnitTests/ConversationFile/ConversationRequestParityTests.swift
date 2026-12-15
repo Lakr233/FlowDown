@@ -1,0 +1,232 @@
+@testable import ChatClientKit
+@preconcurrency @testable import FlowDown
+import Foundation
+@testable import Storage
+import class Storage.Attachment
+import Testing
+import UIKit
+
+/// Review test 5: the request built from a converted conversation file must be byte-for-byte the request
+/// `buildInitialRequestMessages` builds from the same rows today, for every model capability and context option.
+@Suite(.serialized)
+struct ConversationRequestParityTests {
+    init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
+
+    struct Configuration: CustomStringConvertible {
+        let capabilities: Set<ModelCapabilities>
+        let placement: ConversationSystemPromptBuilder.ContextPlacement
+        let dynamicInfo: Bool
+
+        var description: String {
+            let caps = capabilities.map(\.rawValue).sorted().joined(separator: "+")
+            return "caps[\(caps)]-\(placement == .finalUserMessage ? "final" : "system")-\(dynamicInfo ? "dynamic" : "static")"
+        }
+
+        static let all: [Configuration] = [Set<ModelCapabilities>(), [.visual], [.visual, .auditory]].flatMap { caps in
+            [(ConversationSystemPromptBuilder.ContextPlacement.finalUserMessage, true), (.finalUserMessage, false), (.systemMessages, true)].map {
+                Configuration(capabilities: caps, placement: $0.0, dynamicInfo: $0.1)
+            }
+        }
+    }
+
+    /// Images the app can actually render for a vision model (the factory's sample bytes are only magic numbers).
+    static let realPNG: Data = ModelManager.testImage.pngData() ?? Data()
+    static let realJPEG: Data = ModelManager.testImage.jpegData(compressionQuality: 0.9) ?? Data()
+
+    static func withRenderableImages(_ factory: LegacyFactory) -> LegacyFactory {
+        var copy = factory
+        copy.replaceAttachments { attachment in
+            guard attachment.type == "image", !attachment.imageRepresentation.isEmpty else { return }
+            attachment.imageRepresentation = attachment.name.hasSuffix(".jpg") ? realJPEG : realPNG
+        }
+        return copy
+    }
+
+    /// Inserts the rows into the app database under `conversationId` with fresh ids; times, roles, payloads, metadata
+    /// and removed flags are kept.
+    @MainActor
+    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, storage: Storage = sdb) {
+        var ids: [String: String] = [:]
+        var messages: [Message] = []
+        for row in snapshot.messages {
+            let message = storage.makeMessage(with: conversationId, skipSave: true, nil)
+            message.objectId = UUID().uuidString
+            ids[row.objectId] = message.objectId
+            message.role = Message.Role(rawValue: row.role) ?? .hint
+            message.document = row.document
+            message.reasoningContent = row.reasoningContent
+            message.thinkingDuration = row.thinkingDuration
+            message.isThinkingFold = row.isThinkingFold
+            message.webSearchStatus = row.webSearchStatus
+            message.toolStatus = row.toolStatus
+            message.metadata = row.metadata
+            message.removed = row.removed
+            message.creation = row.creation
+            message.modified = row.modified
+            messages.append(message)
+        }
+        storage.messagePut(messages: messages)
+        var attachments: [Attachment] = []
+        for row in snapshot.attachments {
+            guard let messageId = ids[row.messageId] else { continue }
+            let attachment = storage.attachmentMake(with: messageId, skipSave: true)
+            attachment.objectId = UUID().uuidString
+            attachment.type = row.type
+            attachment.name = row.name
+            attachment.storageSuffix = row.storageSuffix
+            attachment.previewImageData = row.previewImageData
+            attachment.imageRepresentation = row.imageRepresentation
+            attachment.representedDocument = row.representedDocument
+            attachment.removed = row.removed
+            attachment.creation = row.creation
+            attachment.modified = row.modified
+            attachments.append(attachment)
+        }
+        storage.attachmentsUpdate(attachments)
+    }
+
+    struct Mismatch: CustomStringConvertible {
+        let configuration: Configuration
+        let index: Int
+        let app: String
+        let file: String
+        var description: String { "\(configuration) message \(index)\n  app:  \(app)\n  file: \(file)" }
+    }
+
+    /// The request's messages, one canonical JSON string each.
+    static func elements(_ data: Data, sortingSearchResultKeys: Bool = false) -> [String] {
+        guard let array = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return [] }
+        return array.map { item in
+            var item = item
+            if sortingSearchResultKeys, var object = item as? [String: Any], object["role"] as? String == "tool", let content = object["content"] as? String {
+                object["content"] = Self.sortingSearchResultKeys(content)
+                item = object
+            }
+            return (try? JSONSerialization.data(withJSONObject: item, options: [.sortedKeys, .withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? "?"
+        }
+    }
+
+    /// The app writes each web search result inside `<content>` with a `JSONEncoder` that does not sort keys, so the
+    /// order of `title` and `url` changes from one request to the next, even within one process. The file writes them
+    /// sorted. This puts both sides in sorted order so that difference, and only it, is set aside.
+    static func sortingSearchResultKeys(_ text: String) -> String {
+        var result = ""
+        var rest = Substring(text)
+        while let open = rest.range(of: "<content>"), let close = rest[open.upperBound...].range(of: "</content>") {
+            result += rest[..<open.upperBound]
+            let inner = rest[open.upperBound ..< close.lowerBound]
+            if let object = try? JSONSerialization.jsonObject(with: Data(inner.utf8)), object is [String: Any],
+               let sorted = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            {
+                result += String(decoding: sorted, as: UTF8.self)
+            } else {
+                result += inner
+            }
+            result += "</content>"
+            rest = rest[close.upperBound...]
+        }
+        return result + rest
+    }
+
+    /// Builds both requests for every configuration and returns where they differ. Writes both sides for inspection.
+    @MainActor
+    static func compare(_ name: String, _ source: LegacyConversationSnapshot) async throws -> (mismatches: [Mismatch], keyOrderOnly: Int, converted: ConvertedConversation) {
+        var mismatches: [Mismatch] = []
+        var keyOrderOnly = 0
+        var converted: ConvertedConversation?
+        try await ConvTest.withSession(title: "Parity \(name)") { conversation, session in
+            insert(source, into: conversation.id)
+            // The snapshot is taken before the session sanitizes interrupted tools, as a migration would see the rows.
+            let snapshot = try #require(sdb.legacyConversationSnapshot(identifier: conversation.id))
+            #expect(snapshot.messages.count == source.messages.count && snapshot.attachments.count == source.attachments.count)
+            let file = try LegacyConversationConverter.convert(snapshot, models: sdb.legacyModelLookup())
+            converted = file
+            session.refreshContentsFromDatabase(sanitizeInterrupted: true)
+            let projection = ConversationTree(data: file.jsonl).projection()
+            let directory = FDConv.outputDirectory("parity").appendingPathComponent(name, isDirectory: true)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for configuration in Configuration.all {
+                var app: [ChatRequestBody.Message] = []
+                await session.buildInitialRequestMessages(&app, configuration.capabilities, contextPlacement: configuration.placement, includeDynamicSystemInfo: configuration.dynamicInfo)
+                let renderer = ConversationRequestRenderer(
+                    placement: configuration.placement,
+                    includeDynamicSystemInfo: configuration.dynamicInfo,
+                    files: file.attachments,
+                    renderAttachments: { await session.makeMessageFromAttachments($0, modelCapabilities: configuration.capabilities) },
+                    normalizeLegacyCall: { await session.normalizeStoredToolRequest($0) },
+                )
+                let ours = await renderer.render(projection)
+                let appBytes = try ConversationRequestRenderer.encoded(app)
+                let fileBytes = try ConversationRequestRenderer.encoded(ours)
+                try appBytes.write(to: directory.appendingPathComponent("\(configuration).app.json"))
+                try fileBytes.write(to: directory.appendingPathComponent("\(configuration).file.json"))
+                guard appBytes != fileBytes else { continue }
+                if elements(appBytes, sortingSearchResultKeys: true) == elements(fileBytes, sortingSearchResultKeys: true) {
+                    keyOrderOnly += 1
+                    continue
+                }
+                let a = elements(appBytes)
+                let b = elements(fileBytes)
+                let index = (0 ..< min(a.count, b.count)).first { a[$0] != b[$0] } ?? min(a.count, b.count)
+                mismatches.append(Mismatch(
+                    configuration: configuration, index: index,
+                    app: a.indices.contains(index) ? a[index] : "<end, \(a.count) messages>",
+                    file: b.indices.contains(index) ? b[index] : "<end, \(b.count) messages>",
+                ))
+            }
+        }
+        return (mismatches, keyOrderOnly, try #require(converted))
+    }
+
+    @MainActor
+    static func expectSame(_ name: String, _ factory: LegacyFactory, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        let result = try await compare(name, factory.snapshot)
+        for mismatch in result.mismatches {
+            Issue.record("\(name): \(mismatch)", sourceLocation: sourceLocation)
+        }
+        let identical = Configuration.all.count - result.mismatches.count - result.keyOrderOnly
+        print("fdconv parity \(name): \(identical)/\(Configuration.all.count) configurations byte-identical, \(result.keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(result.mismatches.count) different")
+    }
+
+    // MARK: Tests
+
+    @Test @MainActor
+    func `every role and metadata key: the file request equals today's request byte for byte`() async throws {
+        try await Self.expectSame("rich", Self.withRenderableImages(LegacyScenarios.rich().factory))
+    }
+
+    @Test @MainActor
+    func `tool groups, versions and attachments: the file request equals today's request byte for byte`() async throws {
+        try await Self.expectSame("tool-group", LegacyScenarios.toolGroup().factory)
+        try await Self.expectSame("versions", LegacyScenarios.versions().factory)
+        try await Self.expectSame("attachments", Self.withRenderableImages(LegacyScenarios.attachments().factory))
+        var deleted = LegacyScenarios.toolGroup()
+        deleted.factory.remove(deleted.ids["second"]!, at: deleted.factory.base.addingTimeInterval(300))
+        try await Self.expectSame("tool-group-deleted-row", deleted.factory)
+        var welcome = LegacyFactory(title: "Welcome")
+        welcome.add("assistant", "Welcome to FlowDown.")
+        welcome.add("system", "You are FlowDown.")
+        welcome.add("user", "Hi", metadata: ["prompt_timestamp": LegacyScenarios.promptTimestamp])
+        welcome.add("assistant", "   ", reasoning: "Whitespace only.")
+        try await Self.expectSame("welcome", welcome)
+    }
+
+    @Test @MainActor
+    func `safety net: the renderer never sends a call without its result or a result without its call`() async throws {
+        let (factory, ids) = LegacyScenarios.toolGroup()
+        let file = try LegacyConversationConverter.convert(factory.snapshot, models: FDConv.models)
+        let damaged = ConversationErasure.erase(ids: [ids["second"]!.lowercased()], rev: Int64(Date().timeIntervalSince1970 * 1000), in: file.jsonl)
+        let renderer = ConversationRequestRenderer(renderAttachments: { _ in [] }, normalizeLegacyCall: { $0 })
+        let messages = await renderer.render(ConversationTree(data: damaged).projection())
+        var calls: [String] = []
+        var results: [String] = []
+        for message in messages {
+            switch message {
+            case let .assistant(_, toolCalls, _): calls += (toolCalls ?? []).map(\.id)
+            case let .tool(_, toolCallID): results.append(toolCallID)
+            default: break
+            }
+        }
+        #expect(calls == ["call_1"] && results == ["call_1"])
+    }
+}

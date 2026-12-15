@@ -1,0 +1,282 @@
+@preconcurrency @testable import FlowDown
+import Foundation
+@testable import Storage
+import Testing
+
+/// Review test 7 and the converter on real-shaped data: the fd6-seed databases (`seed`: one conversation per scenario,
+/// written by the app's own pipeline; `large`: a library of a few thousand conversations). Skipped when absent.
+@Suite(.serialized)
+struct ConversationFixtureTests {
+    struct Fixture {
+        let storage: Storage
+        let manifest: [String: Any]?
+        let directory: URL
+    }
+
+    static func databaseDirectory(in root: URL) -> URL? {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return nil }
+        for case let url as URL in enumerator where url.lastPathComponent == "database.db" {
+            return url.deletingLastPathComponent()
+        }
+        return nil
+    }
+
+    static func manifest(in root: URL) -> [String: Any]? {
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return nil }
+        for case let url as URL in enumerator where url.lastPathComponent == "manifest.json" {
+            return (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        return nil
+    }
+
+    /// Works on a copy: opening a database may migrate it, and the fixture must stay as generated.
+    static func open(_ name: String) throws -> Fixture? {
+        guard let root = FDConv.fixtureDirectory(name), let source = databaseDirectory(in: root) else { return nil }
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-fixture-\(name)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+        for file in try FileManager.default.contentsOfDirectory(atPath: source.path) where file.hasPrefix("database.db") && !file.hasSuffix("-shm") {
+            try FileManager.default.copyItem(at: source.appendingPathComponent(file), to: copy.appendingPathComponent(file))
+        }
+        return try Fixture(storage: Storage.makeForTesting(name: "FDConvFixture", databaseDir: copy), manifest: manifest(in: root), directory: copy)
+    }
+
+    static func manifestConversations(_ manifest: [String: Any]?) -> [[String: Any]] {
+        guard let manifest else { return [] }
+        for key in ["conversations", "items", "entries"] {
+            if let list = manifest[key] as? [[String: Any]] { return list }
+        }
+        return []
+    }
+
+    static func seconds(_ start: ContinuousClock.Instant) -> Double { seconds(ContinuousClock.now - start) }
+
+    static func seconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+    }
+
+    static func format(_ value: Double) -> String { String(format: "%.3f", value) }
+
+    /// Checks one converted conversation against its rows. Returns the number of safety-net drops.
+    static func verify(_ converted: ConvertedConversation, against snapshot: LegacyConversationSnapshot, sourceLocation: SourceLocation = #_sourceLocation) -> Int {
+        guard !converted.isDeleted else { return 0 }
+        let contents = ConversationFileContents.parse(converted.jsonl)
+        #expect(contents.skippedLineNumbers.isEmpty, sourceLocation: sourceLocation)
+        let tree = ConversationTree(contents: contents)
+        #expect(tree.entries.count == contents.lines.count, "every line decodes", sourceLocation: sourceLocation)
+        var byId: [String: ConversationLine] = [:]
+        for line in contents.lines { if let id = line.id { byId[id] = line } }
+        #expect(byId.count == contents.lines.count, "ids are unique", sourceLocation: sourceLocation)
+        for row in snapshot.messages {
+            guard let line = byId[row.objectId.lowercased()] else {
+                Issue.record("\(snapshot.conversation.title): no record for \(row.role) \(row.objectId)", sourceLocation: sourceLocation)
+                continue
+            }
+            #expect(line.isErased == row.removed, "\(snapshot.conversation.title): \(row.role) \(row.objectId)", sourceLocation: sourceLocation)
+        }
+        let removedMessages = Set(snapshot.messages.filter(\.removed).map(\.objectId))
+        for attachment in snapshot.attachments where !attachment.removed && !removedMessages.contains(attachment.messageId) {
+            guard ["image", "audio", "text"].contains(attachment.type), let owner = byId[attachment.messageId.lowercased()] else { continue }
+            let block = (owner.json["message"]?["content"]?.arrayValue ?? []).first { $0["fd"]?["id"]?.stringValue == attachment.objectId }
+            #expect(block != nil, "\(snapshot.conversation.title): attachment \(attachment.name)", sourceLocation: sourceLocation)
+            let expected = attachment.type == "text" ? Data(attachment.representedDocument.utf8) : attachment.imageRepresentation
+            if let file = block?["fd"]?["file"]?.stringValue {
+                #expect(converted.attachments[file] == expected, "\(snapshot.conversation.title): bytes of \(attachment.name)", sourceLocation: sourceLocation)
+            } else {
+                #expect(expected.isEmpty, sourceLocation: sourceLocation)
+            }
+        }
+        let projection = tree.projection()
+        return projection.droppedToolCallIds.count + projection.droppedToolResultIds.count
+    }
+
+    // MARK: Seed
+
+    @Test(.enabled(if: FDConv.fixtureDirectory("seed") != nil))
+    func `seed database: every conversation converts twice to the same bytes and reads back to its rows`() throws {
+        let fixture = try #require(try Self.open("seed"))
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let storage = fixture.storage
+        let lookup = storage.legacyModelLookup()
+        let ids = storage.legacyConversationIdentifiers()
+        #expect(!ids.isEmpty)
+        let root = FDConv.outputDirectory("seed-packages")
+        try? FileManager.default.removeItem(at: root)
+        var packages = 0
+        var deleted = 0
+        var safetyNetDrops = 0
+        var lines = 0
+        for id in ids {
+            let snapshot = try #require(storage.legacyConversationSnapshot(identifier: id))
+            let first = try LegacyConversationConverter.convert(snapshot, models: lookup)
+            let second = try LegacyConversationConverter.convert(snapshot, models: lookup)
+            #expect(first.jsonl == second.jsonl && first.attachments == second.attachments, "\(snapshot.conversation.title)")
+            if !first.isDeleted { #expect(try ConversationMerge.normalize(first.jsonl) == first.jsonl) }
+            safetyNetDrops += Self.verify(first, against: snapshot)
+            try first.write(toRoot: root)
+            if first.isDeleted {
+                deleted += 1
+            } else {
+                packages += 1
+                lines += ConversationFileContents.parse(first.jsonl).lines.count
+                try FDConv.writeProjectionDump(ConversationTree(data: first.jsonl), packageURL: root.appendingPathComponent(first.relativePath))
+            }
+        }
+        let listed = Self.manifestConversations(fixture.manifest)
+        let listedIds = Set(listed.compactMap { $0["id"] as? String })
+        #expect(listedIds.isSubset(of: Set(ids)), "every conversation in the manifest is in the database")
+        let coverage = Set(listed.flatMap { $0["coverage"] as? [String] ?? [] })
+        print("fdconv seed: \(ids.count) conversations, \(packages) packages, \(deleted) deletion markers, \(lines) lines, safety-net drops \(safetyNetDrops), manifest coverage items \(coverage.count)")
+    }
+
+    @Test(.enabled(if: FDConv.fixtureDirectory("seed") != nil)) @MainActor
+    func `seed database: requests from the converted files equal today's requests byte for byte`() async throws {
+        let fixture = try #require(try Self.open("seed"))
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        var compared = 0
+        var keyOrderOnly = 0
+        var skipped: [String] = []
+        var mismatches: [String] = []
+        for id in fixture.storage.legacyConversationIdentifiers() {
+            guard let snapshot = fixture.storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+            // `buildInitialRequestMessages` asserts on a user row without text that no tool group replays, and on an
+            // image it cannot encode for a vision model; a debug host would stop there.
+            if let reason = Self.appWouldAssert(snapshot) {
+                skipped.append("\(snapshot.conversation.title) (\(reason))")
+                continue
+            }
+            let result = try await ConversationRequestParityTests.compare("seed-\(compared)", snapshot)
+            compared += 1
+            keyOrderOnly += result.keyOrderOnly
+            for mismatch in result.mismatches {
+                mismatches.append("\(snapshot.conversation.title): \(mismatch)")
+            }
+        }
+        for mismatch in mismatches { Issue.record(Comment(rawValue: mismatch)) }
+        print("fdconv seed parity: \(compared) conversations x \(ConversationRequestParityTests.Configuration.all.count) configurations, \(keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(mismatches.count) mismatching, skipped \(skipped)")
+    }
+
+    /// Why today's request builder would hit an `assertionFailure` on these rows, if it would.
+    static func appWouldAssert(_ snapshot: LegacyConversationSnapshot) -> String? {
+        func metadata(_ row: LegacyMessageRow) -> [String: Any]? {
+            row.metadata.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        func group(_ row: LegacyMessageRow) -> String? { (metadata(row)?["tool_call_group"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+        let active = snapshot.messages.filter { !$0.removed }
+        // A group is replayed as a whole when it has a call the app can decode (`ToolRequest` needs id, name and args).
+        let groupsWithCalls = Set(active.compactMap { row -> String? in
+            guard row.role == "toolHint", let request = metadata(row)?["tool_request"] as? [String: Any],
+                  request["id"] is String, request["name"] is String, request["args"] is String
+            else { return nil }
+            return group(row)
+        })
+        let replayed = { (row: LegacyMessageRow) in group(row).map(groupsWithCalls.contains) ?? false }
+        if active.contains(where: { $0.role == "user" && $0.document.isEmpty && !replayed($0) }) { return "user row without text" }
+        // Attachments of user rows are rendered either way: directly, or after the results when a group replays a holder.
+        let activeUsers = Set(active.filter { $0.role == "user" }.map(\.objectId))
+        let badImage = snapshot.attachments.contains { attachment in
+            !attachment.removed && attachment.type == "image" && activeUsers.contains(attachment.messageId)
+                && ImageAttachmentProcessor.sendablePayload(for: attachment.imageRepresentation) == nil
+        }
+        return badImage ? "image the app cannot encode" : nil
+    }
+
+    // MARK: Large
+
+    @Test(.enabled(if: FDConv.fixtureDirectory("large") != nil))
+    func `large library: migration time and the time to open a conversation with 1000+ messages`() throws {
+        let copyStart = ContinuousClock.now
+        let fixture = try #require(try Self.open("large"))
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        try Self.measureLibrary(fixture.storage, label: "large", setup: "fixture copy \(Self.format(Self.seconds(copyStart))) s")
+    }
+
+    /// The same timings on a library built here through the Storage APIs, so there are numbers without the fd6-seed
+    /// fixture: one conversation of 1200+ rows and 150 short ones.
+    @Test @MainActor
+    func `synthetic library: migration time and the time to open a conversation with 1000+ messages`() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-synthetic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = try Storage.makeForTesting(name: "FDConvSynthetic", databaseDir: directory)
+        let buildStart = ContinuousClock.now
+        let base = Date(timeIntervalSince1970: 1_700_000_000.25)
+        var library = [LegacyScenarios.long(turns: 450, conversationId: UUID().uuidString, base: base)]
+        for index in 0 ..< 150 {
+            library.append(LegacyScenarios.long(turns: 6, conversationId: UUID().uuidString, base: base.addingTimeInterval(Double(index + 1) * 86400)))
+        }
+        for factory in library {
+            let conversation = storage.conversationMake { $0.update(\.title, to: factory.conversation.title) }
+            ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: storage)
+        }
+        try Self.measureLibrary(storage, label: "synthetic", setup: "building the library \(Self.format(Self.seconds(buildStart))) s")
+    }
+
+    /// Converts every conversation of the library and writes the packages (timed by step), then opens the biggest
+    /// conversation five times (read + parse + tree + projection + display list) and merges it with itself.
+    static func measureLibrary(_ storage: Storage, label: String, setup: String, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-\(label)-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let start = ContinuousClock.now
+        let lookup = storage.legacyModelLookup()
+        let ids = storage.legacyConversationIdentifiers()
+        var readSeconds = 0.0
+        var convertSeconds = 0.0
+        var writeSeconds = 0.0
+        var messages = 0
+        var attachments = 0
+        var bytes = 0
+        var largest: (count: Int, converted: ConvertedConversation)?
+        for id in ids {
+            let readStart = ContinuousClock.now
+            guard let snapshot = storage.legacyConversationSnapshot(identifier: id) else { continue }
+            readSeconds += seconds(readStart)
+            let convertStart = ContinuousClock.now
+            let converted = try LegacyConversationConverter.convert(snapshot, models: lookup)
+            convertSeconds += seconds(convertStart)
+            let writeStart = ContinuousClock.now
+            try converted.write(toRoot: root)
+            writeSeconds += seconds(writeStart)
+            messages += snapshot.messages.count
+            attachments += snapshot.attachments.count
+            bytes += converted.jsonl.count + converted.attachments.values.reduce(0) { $0 + $1.count }
+            if !converted.isDeleted, snapshot.messages.count > (largest?.count ?? 0) { largest = (snapshot.messages.count, converted) }
+        }
+        let totalSeconds = seconds(start)
+        print("fdconv \(label) migration: \(ids.count) conversations, \(messages) message rows, \(attachments) attachment rows, \(format(Double(bytes) / 1_048_576)) MB written; total \(format(totalSeconds)) s (read \(format(readSeconds)) s, convert \(format(convertSeconds)) s, write \(format(writeSeconds)) s); \(setup)")
+
+        let biggest = try #require(largest, sourceLocation: sourceLocation)
+        #expect(biggest.count >= 1000, "the library has a conversation with 1000+ rows", sourceLocation: sourceLocation)
+        let package = root.appendingPathComponent(biggest.converted.relativePath)
+        let data = try ConversationPackage.read(package: package).jsonl
+        // Per step: read, parse, tree, projection, display list, total.
+        var steps: [[Double]] = Array(repeating: [], count: 6)
+        var displayed = 0
+        var projected = 0
+        for _ in 0 ..< 5 {
+            var marks = [ContinuousClock.now]
+            let fileData = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            marks.append(.now)
+            let contents = ConversationFileContents.parse(fileData)
+            marks.append(.now)
+            let tree = ConversationTree(contents: contents)
+            marks.append(.now)
+            let projection = tree.projection()
+            marks.append(.now)
+            let display = tree.displayItems()
+            marks.append(.now)
+            for step in 0 ..< 5 { steps[step].append(seconds(marks[step + 1] - marks[step])) }
+            steps[5].append(seconds(marks[5] - marks[0]))
+            projected = projection.messages.count
+            displayed = display.count
+        }
+        let mergeStart = ContinuousClock.now
+        let merged = try ConversationMerge.merge([data, data]).data
+        let mergeSeconds = seconds(mergeStart)
+        #expect(merged == data, sourceLocation: sourceLocation)
+        let medians = steps.map { $0.sorted()[$0.count / 2] * 1000 }
+        let breakdown = zip(["read", "parse", "tree", "projection", "display"], medians).map { "\($0) \(format($1))" }.joined(separator: ", ")
+        print("fdconv \(label) open: \(biggest.count) rows, \(data.count / 1024) KB jsonl, \(projected) projected messages, \(displayed) display items; open median \(format(medians[5])) ms (\(breakdown) ms), max \(format((steps[5].max() ?? 0) * 1000)) ms; merge with itself \(format(mergeSeconds * 1000)) ms")
+        try FDConv.export("\(label)-biggest", jsonl: data, attachments: biggest.converted.attachments, conversationId: biggest.converted.conversationId, creationMilliseconds: biggest.converted.creationMilliseconds)
+    }
+}

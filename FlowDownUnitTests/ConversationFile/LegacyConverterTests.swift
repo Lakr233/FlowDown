@@ -1,0 +1,537 @@
+import Foundation
+@testable import Storage
+import Testing
+
+/// The legacy converter (mapping v2 sections 2–5 and 7-2) and the review's converter tests: determinism, devices with
+/// inconsistent legacy data, Ato 5186's deletion cases, and every role, metadata key and attachment type.
+@Suite
+struct LegacyConverterTests {
+    typealias JSON = ConversationJSON
+
+    static func convert(_ factory: LegacyFactory) throws -> ConvertedConversation {
+        try LegacyConversationConverter.convert(factory.snapshot, models: FDConv.models)
+    }
+
+    static func line(_ data: Data, _ id: String, sourceLocation: SourceLocation = #_sourceLocation) throws -> JSON {
+        try #require(FDConv.entry(data, id: id.lowercased()), "no line \(id)", sourceLocation: sourceLocation)
+    }
+
+    static func blocks(_ line: JSON) -> [JSON] { line["message"]?["content"]?.arrayValue ?? [] }
+    static func blocks(_ line: JSON, type: String) -> [JSON] { blocks(line).filter { $0["type"]?.stringValue == type } }
+    static func isErased(_ line: JSON) -> Bool { line["fd"]?["erased"]?.boolValue == true }
+    static func ms(_ date: Date) -> Int64 { ConversationTimestamp.milliseconds(of: date) }
+
+    static func row(_ factory: LegacyFactory, _ id: String) -> LegacyMessageRow {
+        factory.messages.first { $0.objectId == id }!
+    }
+
+    /// Ids of the toolCall blocks on the projection, and of the tool results: they must match one to one.
+    static func expectPaired(_ messages: [JSON], sourceLocation: SourceLocation = #_sourceLocation) {
+        var calls: [String] = []
+        var results: [String] = []
+        for message in messages {
+            switch message["role"]?.stringValue {
+            case "assistant":
+                calls += (message["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "toolCall" }.compactMap { $0["id"]?.stringValue }
+            case "toolResult":
+                results += [message["toolCallId"]?.stringValue ?? ""]
+            default:
+                break
+            }
+        }
+        #expect(calls.sorted() == results.sorted(), "calls \(calls) results \(results)", sourceLocation: sourceLocation)
+    }
+
+    // MARK: 1. Determinism
+
+    @Test
+    func `the same rows converted twice, or read in another order, give identical bytes and attachments`() throws {
+        let (factory, _) = LegacyScenarios.rich()
+        let first = try Self.convert(factory)
+        let second = try Self.convert(factory)
+        #expect(first.jsonl == second.jsonl)
+        #expect(first.attachments == second.attachments)
+        var generator = SeededGenerator(seed: 0x5186)
+        for _ in 0 ..< 8 {
+            let shuffled = LegacyConversationSnapshot(
+                conversation: factory.conversation,
+                messages: factory.messages.shuffled(using: &generator),
+                attachments: factory.attachments.shuffled(using: &generator),
+            )
+            let again = try LegacyConversationConverter.convert(shuffled, models: FDConv.models)
+            #expect(again.jsonl == first.jsonl)
+            #expect(again.attachments == first.attachments)
+        }
+        // The converter writes merge form: normalizing changes nothing.
+        #expect(try ConversationMerge.normalize(first.jsonl) == first.jsonl)
+        #expect(first.relativePath == "2025-12/2025-12-15/08-04-27-6f2b9c1a.fdconv")
+        #expect(!first.isDeleted)
+
+        let root = FDConv.outputDirectory("packages-twice")
+        try? FileManager.default.removeItem(at: root)
+        try first.write(toRoot: root.appendingPathComponent("first"))
+        try second.write(toRoot: root.appendingPathComponent("second"))
+        let a = try ConversationPackage.read(package: root.appendingPathComponent("first").appendingPathComponent(first.relativePath))
+        let b = try ConversationPackage.read(package: root.appendingPathComponent("second").appendingPathComponent(second.relativePath))
+        #expect(a.jsonl == b.jsonl && a.attachments == b.attachments && a.attachments == first.attachments)
+        try FDConv.export("rich", first)
+        for (name, scenario) in [("tool-group", LegacyScenarios.toolGroup().factory), ("versions", LegacyScenarios.versions().factory), ("attachments", LegacyScenarios.attachments().factory)] {
+            try FDConv.export(name, Self.convert(scenario))
+        }
+    }
+
+    // MARK: 4. Every Role, Metadata Key And Attachment Type
+
+    @Test
+    func `every role, metadata key and attachment type converts and reads back to the same counts, texts and bytes`() throws {
+        let (factory, ids) = LegacyScenarios.rich()
+        let converted = try Self.convert(factory)
+        let data = converted.jsonl
+        let contents = ConversationFileContents.parse(data)
+        #expect(contents.skippedLineNumbers.isEmpty)
+        let tree = ConversationTree(contents: contents)
+        #expect(tree.entries.count == contents.lines.count, "every line decodes as an entry")
+
+        // Header (section 2).
+        let header = try #require(contents.header?.json)
+        #expect(header == .object([
+            "type": .string("session"), "version": .int(3), "id": .string(factory.conversationId.lowercased()),
+            "timestamp": .string("2025-12-15T08:04:27.123Z"), "cwd": .string(""),
+        ]))
+
+        // One record per row, removed rows erased in place (sections 3 and 5).
+        for row in factory.messages {
+            let line = try Self.line(data, row.objectId)
+            #expect(Self.isErased(line) == row.removed, "\(row.role) \(row.objectId)")
+            #expect(line["timestamp"]?.stringValue == ConversationTimestamp.string(row.creation))
+            #expect(line["fd"]?["rev"]?.int64Value ?? 0 >= Self.ms(row.modified))
+        }
+
+        // The chain: every record (versions aside) is the child of the one before it, with fd.pts = parent time.
+        let chain = contents.lines.filter { $0.versionOf == nil }
+        #expect(chain.first?.parentId == nil)
+        for (parent, child) in zip(chain, chain.dropFirst()) {
+            #expect(child.parentId == parent.id, "\(child.id ?? "") after \(parent.id ?? "")")
+            #expect(child.pts == parent.timestampMilliseconds)
+            #expect((child.timestampMilliseconds ?? 0) >= (parent.timestampMilliseconds ?? 0))
+        }
+
+        // system
+        let system = try Self.line(data, ids["system"]!)
+        #expect(system["message"] == .object(["role": .string("system"), "content": .string("You are FlowDown."), "timestamp": .int(Self.ms(Self.row(factory, ids["system"]!).creation))]))
+
+        // user + the three attachment types (section 4).
+        let question = try Self.line(data, ids["question"]!)
+        let questionBlocks = Self.blocks(question)
+        #expect(questionBlocks.count == 4)
+        #expect(question["message"]?["fd"]?["promptTimestamp"]?.stringValue == LegacyScenarios.promptTimestamp)
+        let jpegName = ConversationAttachmentFile.sha256Hex(LegacyFactory.jpeg) + ".jpg"
+        let previewName = ConversationAttachmentFile.sha256Hex(LegacyFactory.previewJPEG) + ".jpg"
+        #expect(questionBlocks[0] == .object([
+            "type": .string("image"), "data": .string(""), "mimeType": .string("image/jpeg"),
+            "fd": .object([
+                "file": .string(jpegName), "preview": .string(previewName), "name": .string("photo.jpg"),
+                "bytes": .int(Int64(LegacyFactory.jpeg.count)), "description": .string("A red square"), "id": .string(ids["image"]!),
+            ]),
+        ]))
+        let audio = questionBlocks[1]
+        #expect(audio["type"]?.stringValue == "text" && audio["text"]?.stringValue == "")
+        #expect(audio["fd"]?["kind"]?.stringValue == "audio" && audio["fd"]?["description"]?.stringValue == "Transcript: hello")
+        #expect(audio["fd"]?["file"]?.stringValue == ConversationAttachmentFile.sha256Hex(LegacyFactory.m4a) + ".m4a")
+        #expect(audio["fd"]?["bytes"]?.int64Value == Int64(LegacyFactory.m4a.count) && audio["fd"]?["name"]?.stringValue == "memo.m4a")
+        let document = questionBlocks[2]
+        #expect(document["fd"]?["kind"]?.stringValue == "document" && document["fd"]?["storageSuffix"]?.stringValue == "notes-suffix")
+        #expect(document["fd"]?["name"]?.stringValue == "notes.txt" && document["fd"]?["id"]?.stringValue == ids["document"]!)
+        #expect(questionBlocks[3] == .object(["type": .string("text"), "text": .string("Describe these files.")]))
+        // Attachment bytes come back from the package files.
+        for attachment in factory.attachments where !attachment.removed {
+            let owner = try Self.line(data, attachment.messageId)
+            let block = try #require(Self.blocks(owner).first { $0["fd"]?["id"]?.stringValue == attachment.objectId })
+            let file = try #require(block["fd"]?["file"]?.stringValue)
+            let expected = attachment.type == "text" ? Data(attachment.representedDocument.utf8) : attachment.imageRepresentation
+            #expect(converted.attachments[file] == expected, "\(attachment.type) \(attachment.name)")
+            if !attachment.previewImageData.isEmpty {
+                #expect(block["fd"]?["preview"]?.stringValue.flatMap { converted.attachments[$0] } == attachment.previewImageData)
+            }
+        }
+        let referenced = Set(contents.lines.flatMap { Self.blocks($0.json) }.flatMap { [$0["fd"]?["file"]?.stringValue, $0["fd"]?["preview"]?.stringValue].compactMap { $0 } })
+            .union([tree.meta["icon"]?.stringValue].compactMap { $0 })
+        #expect(referenced == Set(converted.attachments.keys), "every stored file is referenced and nothing else is stored")
+
+        // assistant (current version).
+        let replyRow = Self.row(factory, ids["reply"]!)
+        let reply = try Self.line(data, ids["reply"]!)
+        #expect(Self.blocks(reply) == [
+            .object(["type": .string("thinking"), "thinking": .string("Looking at the files.")]),
+            .object(["type": .string("text"), "text": .string("Here is what I see.")]),
+        ])
+        let replyMessage = try #require(reply["message"])
+        #expect(replyMessage["model"]?.stringValue == "deepseek-chat" && replyMessage["provider"]?.stringValue == "api.deepseek.com")
+        #expect(replyMessage["api"]?.stringValue == "openai-completions" && replyMessage["stopReason"]?.stringValue == "stop")
+        #expect(replyMessage["usage"] == ConversationErasure.zeroUsage)
+        #expect(replyMessage["fd"] == .object(["modelId": .string("cloud-model"), "thinkingMs": .int(1500), "thinkingFolded": .bool(true)]))
+        let currentVersionTime = try #require(FDConv.metadataValue(replyRow, "version_created_at") as? Double)
+        #expect(replyMessage["timestamp"]?.int64Value == Int64(currentVersionTime.rounded()), "message timestamp is version_created_at")
+        #expect(reply["timestamp"]?.stringValue == ConversationTimestamp.string(replyRow.creation), "record timestamp is the row's creation")
+
+        // previous_versions: sibling records under the same user message (section 3, Ato 5186 point 4).
+        let versions = tree.versions(of: ids["reply"]!.lowercased())
+        #expect(versions.map(\.id) == [LegacyScenarios.oldestVersionId.lowercased(), LegacyScenarios.olderVersionId.lowercased()])
+        for version in versions {
+            #expect(version.parentId == ids["question"]!.lowercased())
+            #expect(version.message?.fd?.versionOf == ids["reply"]!.lowercased())
+            #expect(tree.line(id: version.id)?.rev == Self.ms(replyRow.modified))
+        }
+        let older = try Self.line(data, LegacyScenarios.olderVersionId)
+        #expect(Self.blocks(older) == [
+            .object(["type": .string("thinking"), "thinking": .string("Older thoughts.")]),
+            .object(["type": .string("text"), "text": .string("An older answer.")]),
+        ])
+        #expect(older["message"]?["fd"] == .object(["thinkingMs": .int(250), "versionOf": .string(ids["reply"]!.lowercased())]))
+        #expect(try Self.blocks(Self.line(data, LegacyScenarios.oldestVersionId)) == [.object(["type": .string("text"), "text": .string("The oldest answer.")])])
+        #expect(tree.branchPoints(on: tree.activePath) == [ids["question"]!.lowercased()])
+
+        // A group: the owner carries the calls in tool_call_index order, args text kept, extra fields kept.
+        let ownerRow = Self.row(factory, ids["owner"]!)
+        let owner = try Self.line(data, ids["owner"]!)
+        let ownerMessage = try #require(owner["message"])
+        #expect(Self.blocks(owner, type: "text").isEmpty, "a placeholder is not a text block")
+        #expect(ownerMessage["fd"] == .object([
+            "modelId": .string("responses-model"), "thinkingMs": .int(123), "placeholder": .string(LegacyScenarios.placeholder),
+            "toolCallGroup": .string("GROUP-1"),
+        ]))
+        #expect(ownerMessage["stopReason"]?.stringValue == "toolUse" && ownerMessage["api"]?.stringValue == "openai-responses")
+        let calls = Self.blocks(owner, type: "toolCall")
+        #expect(calls.map { $0["id"]?.stringValue } == ["call_search", "call_fetch"])
+        #expect(calls[0]["arguments"] == .object([:]) && calls[0]["argumentsError"]?.stringValue == "not json at all")
+        #expect(calls[0]["fd"]?["argumentsText"]?.stringValue == "not json at all")
+        #expect(calls[1]["arguments"] == .object(["url": .string("https://example.com/a?b=1")]))
+        #expect(calls[1]["fd"]?["argumentsText"]?.stringValue == #"{"url":"https://example.com/a?b=1"}"#)
+        #expect(calls[1]["fd"]?["extraFields"] == .object(["thought_signature": .string("c2ln"), "nested": .object(["a": .int(1)])]))
+        let groupRows = [ids["owner"]!, ids["fetch"]!, ids["search"]!].map { Self.row(factory, $0) }
+        #expect(owner["fd"]?["rev"]?.int64Value == groupRows.map { Self.ms($0.modified) }.max(), "composite rev")
+        #expect(owner["fd"]?["rev"]?.int64Value ?? 0 >= Self.ms(ownerRow.modified))
+
+        let fetch = try #require(Self.line(data, ids["fetch"]!)["message"])
+        #expect(fetch == .object([
+            "role": .string("toolResult"), "toolCallId": .string("call_fetch"), "toolName": .string("fetch_page"),
+            "content": .array([.object(["type": .string("text"), "text": .string("Page text from example.com")])]),
+            "details": .object(["fd": .object(["displayText": .string("Fetched example.com"), "state": .int(1)])]),
+            "isError": .bool(false), "timestamp": .int(Self.ms(Self.row(factory, ids["fetch"]!).creation)),
+        ]))
+        let search = try #require(Self.line(data, ids["search"]!)["message"])
+        #expect(search["content"] == .array([.object(["type": .string("text"), "text": .string("Search failed: offline")])]), "grouped without model_output: toolStatus.message")
+        #expect(search["isError"] == .bool(true) && search["details"]?["fd"]?["state"] == .int(2))
+
+        let holder = try Self.line(data, ids["holder"]!)
+        #expect(holder["message"]?["fd"] == .object(["attachmentHolder": .bool(true), "toolCallGroup": .string("GROUP-1")]))
+        #expect(Self.blocks(holder, type: "image").first?["fd"]?["file"]?.stringValue == ConversationAttachmentFile.sha256Hex(LegacyFactory.png) + ".png")
+
+        let answer = try #require(Self.line(data, ids["answer"]!)["message"])
+        #expect(answer["model"]?.stringValue == "Qwen3-4B" && answer["provider"]?.stringValue == LegacyModelInfo.localProvider && answer["api"]?.stringValue == "")
+
+        // hint and userAttachmentHint.
+        #expect(try Self.line(data, ids["hint"]!) == .object([
+            "type": .string("custom"), "customType": .string("flowdown.hint"), "id": .string(ids["hint"]!.lowercased()),
+            "parentId": .string(ids["answer"]!.lowercased()), "timestamp": .string(ConversationTimestamp.string(Self.row(factory, ids["hint"]!).creation)),
+            "data": .object(["text": .string("Model switched to Qwen3-4B.")]),
+            "fd": .object(["rev": .int(Self.ms(Self.row(factory, ids["hint"]!).modified)), "pts": .int(Self.ms(Self.row(factory, ids["answer"]!).creation))]),
+        ]))
+        #expect(try Self.line(data, ids["legacyHint"]!)["data"] == .object(["text": .string("Attached 1 file."), "kind": .string("legacyAttachment")]))
+
+        // webSearch: `<row>.call` 1 ms earlier, the replay text, the status in details.fd.webSearch.
+        let webRow = Self.row(factory, ids["web"]!)
+        let webCall = try Self.line(data, ids["web"]! + ".call")
+        #expect(webCall["timestamp"]?.stringValue == ConversationTimestamp.string(milliseconds: Self.ms(webRow.creation) - 1))
+        #expect(Self.blocks(webCall, type: "toolCall").map { $0["id"]?.stringValue } == ["call_web"])
+        let web = try #require(Self.line(data, ids["web"]!)["message"])
+        let searchJSON = #"{"title":"FlowDown \"6\" \/ news","url":"https:\/\/flowdown.ai\/news?a=1&b=2"}"#
+        let expectedSearch = "<index>1</index>\n<title>FlowDown \"6\" / news</title>\n<url>https://flowdown.ai/news?a=1&b=2</url>\n<content>\(searchJSON)</content>\n"
+            + "<index>2</index>\n<title>Second result</title>\n<url>https://example.org/</url>\n<content>{\"title\":\"Second result\",\"url\":\"https:\\/\\/example.org\\/\"}</content>"
+        #expect(web["content"]?.arrayValue?.first?["text"]?.stringValue == expectedSearch)
+        #expect(web["toolName"]?.stringValue == "web_search" && web["toolCallId"]?.stringValue == "call_web")
+        let webStatus = try #require(web["details"]?["fd"]?["webSearch"])
+        #expect(webStatus["queries"] == .array([.string("flowdown news"), .string("flowdown 6")]))
+        #expect(webStatus["searchResults"]?.arrayValue?.count == 2 && webStatus["id"]?.stringValue == "11111111-2222-4333-8444-555555555555")
+
+        // Legacy tool rows without a group: `<row>.call`, the fallback text, a running tool interrupted.
+        #expect(try Self.blocks(Self.line(data, ids["oldTool"]! + ".call"), type: "toolCall").first?["fd"]?["argumentsText"]?.stringValue == #"{"x":1}"#)
+        let oldTool = try #require(Self.line(data, ids["oldTool"]!)["message"])
+        #expect(oldTool["content"]?.arrayValue?.first?["text"]?.stringValue == LegacyConversationConverter.LegacyText.emptyToolOutput)
+        let running = try #require(Self.line(data, ids["running"]!)["message"])
+        #expect(running["content"]?.arrayValue?.first?["text"]?.stringValue == "Tool call was interrupted.")
+        #expect(running["isError"] == .bool(true) && running["details"]?["fd"] == .object(["displayText": .string("Tool call was interrupted."), "state": .int(2)]))
+
+        // Error rows, the legacy "```\n" prefix too; a reasoning-only reply.
+        let error = try #require(Self.line(data, ids["error"]!)["message"])
+        #expect(error["stopReason"]?.stringValue == "error" && error["errorMessage"]?.stringValue == "The server returned 503.")
+        #expect(error["content"]?.arrayValue?.last?["text"]?.stringValue == "```error\nThe server returned 503.", "the text stays")
+        let legacyError = try #require(Self.line(data, ids["legacyError"]!)["message"])
+        #expect(legacyError["stopReason"]?.stringValue == "error" && legacyError["errorMessage"]?.stringValue == "Legacy failure text.")
+        let reasoningOnly = try Self.line(data, ids["reasoningOnly"]!)
+        #expect(Self.blocks(reasoningOnly).map { $0["type"]?.stringValue } == ["thinking"] && reasoningOnly["message"]?["fd"]?["thinkingMs"] == .int(2000))
+
+        // A group whose assistant row was removed: `<group>.call` 1 ms before the group's earliest row.
+        let orphanCall = try Self.line(data, "group-2.call")
+        #expect(orphanCall["timestamp"]?.stringValue == ConversationTimestamp.string(milliseconds: Self.ms(Self.row(factory, ids["orphanCall"]!).creation) - 1))
+        #expect(Self.blocks(orphanCall, type: "toolCall").map { $0["id"]?.stringValue } == ["call_orphan"])
+        #expect(orphanCall["message"]?["fd"] == .object(["toolCallGroup": .string("GROUP-2")]))
+        let orphanOwner = try Self.line(data, ids["orphanOwner"]!)
+        #expect(Self.isErased(orphanOwner) && Self.blocks(orphanOwner).isEmpty && orphanOwner["message"]?["role"]?.stringValue == "assistant")
+
+        // Removed rows: erased in place, attachments gone, rev = deletion time.
+        let removedTurn = try Self.line(data, ids["removedTurn"]!)
+        #expect(Self.isErased(removedTurn) && Self.blocks(removedTurn).isEmpty)
+        #expect(removedTurn["fd"]?["rev"]?.int64Value == Self.ms(Self.row(factory, ids["removedTurn"]!).modified))
+
+        // select, title, meta (sections 2 and 5).
+        let lastRow = Self.row(factory, ids["final"]!)
+        let select = try Self.line(data, factory.conversationId + ".select")
+        #expect(select["customType"]?.stringValue == "flowdown.select" && select["parentId"]?.stringValue == ids["final"]!.lowercased())
+        #expect(select["timestamp"]?.stringValue == ConversationTimestamp.string(milliseconds: Self.ms(lastRow.creation) + 1))
+        let title = try Self.line(data, factory.conversationId + ".title")
+        #expect(title["parentId"]?.stringValue == factory.conversationId.lowercased() + ".select" && title["name"]?.stringValue == "Legacy Conversation")
+        #expect(title["fd"]?["rev"]?.int64Value == Self.ms(factory.conversation.modified))
+        let meta = try Self.line(data, factory.conversationId + ".meta")
+        #expect(meta["parentId"]?.stringValue == factory.conversationId.lowercased() + ".title")
+        #expect(meta["data"] == .object([
+            "isFavorite": .bool(true), "autoRename": .bool(false), "icon": .string(ConversationAttachmentFile.sha256Hex(LegacyFactory.png) + ".png"),
+        ]))
+        #expect(tree.title == "Legacy Conversation" && tree.meta["isFavorite"] == .bool(true))
+        #expect(tree.activeLeafId == factory.conversationId.lowercased() + ".select")
+        #expect(contents.lines.last?.id == factory.conversationId.lowercased() + ".meta", "the last line is on the active branch, as pi reads it")
+
+        // What the model sees: no hints, no erased rows, tool calls paired, nothing dropped by the safety net.
+        let projection = tree.projection()
+        Self.expectPaired(projection.messages)
+        #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty)
+        let liveRows = factory.messages.filter { !$0.removed && !["hint", "userAttachmentHint"].contains($0.role) }
+        let synthesized = 4 // web, oldTool, running `.call` records and `group-2.call`
+        #expect(projection.messages.count == liveRows.count + synthesized)
+        #expect(projection.model?.modelId == "deepseek-chat")
+    }
+
+    @Test
+    func `a removed conversation becomes a deletion marker, an empty one keeps its title and meta`() throws {
+        var removed = LegacyFactory(title: "Gone")
+        removed.add("user", "hello")
+        removed.conversation.removed = true
+        let converted = try Self.convert(removed)
+        #expect(converted.isDeleted && converted.jsonl.isEmpty && converted.attachments.isEmpty)
+        let root = FDConv.outputDirectory("deleted-marker").appendingPathComponent("Conversations", isDirectory: true)
+        try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
+        try converted.write(toRoot: root)
+        let marker = ConversationPackage.deletedMarkerURL(root: root, conversationId: converted.conversationId)
+        #expect(marker.path.hasSuffix("/Deleted/" + removed.conversationId.lowercased()))
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(converted.relativePath).path))
+
+        let empty = try Self.convert(LegacyFactory(title: "Empty"))
+        let lines = ConversationFileContents.parse(empty.jsonl).lines
+        #expect(lines.compactMap(\.id) == [empty.conversationId + ".title", empty.conversationId + ".meta"])
+        #expect(lines[0].parentId == nil && lines[1].parentId == empty.conversationId + ".title")
+        #expect(ConversationTree(data: empty.jsonl).activeLeafId == nil)
+    }
+
+    @Test
+    func `a removed tool row with cleared metadata counts for the group it sits in, by position`() throws {
+        let scenario = LegacyScenarios.toolGroup()
+        var factory = scenario.factory
+        let ids = scenario.ids
+        let later = factory.base.addingTimeInterval(500)
+        factory.remove(ids["second"]!, at: later)
+        let infos = factory.messages.map(LegacyConversationConverter.RowInfo.init).sorted { $0.row.creation < $1.row.creation }
+        LegacyConversationConverter.assignGroupsByPosition(infos)
+        #expect(infos.first { $0.row.objectId == ids["second"]! }?.group == "GROUP-T")
+        let data = try Self.convert(factory).jsonl
+        let owner = try Self.line(data, ids["owner"]!)
+        #expect(owner["fd"]?["rev"]?.int64Value == Self.ms(later), "the deletion bumps the owner's rev")
+        #expect(Self.blocks(owner, type: "toolCall").map { $0["id"]?.stringValue } == ["call_1"])
+        #expect(try Self.isErased(Self.line(data, ids["second"]!)))
+        #expect(FDConv.entry(data, id: ids["second"]!.lowercased() + ".call") == nil, "a grouped row gets no call record of its own")
+
+        // After the next user turn a removed tool row no longer belongs to the group.
+        var outside = LegacyScenarios.toolGroup().factory
+        let stray = outside.add("toolHint", metadata: ["tool_request": FDConv.toolRequest(id: "call_x", name: "lookup", args: "{}")])
+        outside.remove(stray, at: later)
+        let strayInfos = outside.messages.map(LegacyConversationConverter.RowInfo.init).sorted { $0.row.creation < $1.row.creation }
+        LegacyConversationConverter.assignGroupsByPosition(strayInfos)
+        #expect(strayInfos.first { $0.row.objectId == stray }?.group == nil)
+        let strayData = try Self.convert(outside).jsonl
+        #expect(try Self.isErased(Self.line(strayData, stray + ".call")) && Self.isErased(Self.line(strayData, stray)))
+    }
+
+    // MARK: 2. Devices With Inconsistent Legacy Data
+
+    @Test
+    func `Ato's example: A has m1 m2 m3, B only m1 m3, merged in any order the active branch is m1 m2 m3`() throws {
+        var a = LegacyFactory(title: "m1 m2 m3")
+        let m1 = a.add("user", "m1")
+        let m2 = a.add("assistant", "m2")
+        let m3 = a.add("user", "m3")
+        var b = a
+        b.drop(m2)
+        let merged = try ConversationMergeTests.expectAlgebra([Self.convert(a).jsonl, Self.convert(b).jsonl])
+        let tree = ConversationTree(data: merged)
+        #expect(tree.activePath.map(\.id) == [m1, m2, m3].map { $0.lowercased() })
+        #expect(tree.branchPoints(on: tree.activePath).isEmpty)
+        #expect(try merged == Self.convert(a).jsonl, "B adds nothing A does not have")
+        try FDConv.export("merged-m1-m2-m3", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
+    }
+
+    @Test
+    func `an extra deletion on one device wins, with three devices and in any merge order`() throws {
+        var a = LegacyFactory(title: "Extra deletion")
+        let m1 = a.add("user", "m1")
+        let m2 = a.add("assistant", "m2")
+        let m3 = a.add("user", "m3")
+        let m4 = a.add("assistant", "m4")
+        var b = a
+        var c = a
+        a.remove(m2, at: a.base.addingTimeInterval(100))
+        c.drop(m2)
+        c.drop(m4)
+        let merged = try ConversationMergeTests.expectAlgebra([Self.convert(a).jsonl, Self.convert(b).jsonl, Self.convert(c).jsonl])
+        let tree = ConversationTree(data: merged)
+        #expect(tree.activePath.map(\.id) == [m1, m2, m3, m4].map { $0.lowercased() })
+        #expect(try Self.isErased(Self.line(merged, m2)))
+        #expect(tree.projection().messages.compactMap { $0["content"]?.arrayValue?.first?["text"]?.stringValue } == ["m1", "m3", "m4"])
+        b = a
+        #expect(try ConversationMerge.merge([Self.convert(b).jsonl, merged]).data == merged)
+    }
+
+    @Test
+    func `an extra previous version on one device wins, in any merge order`() throws {
+        var b = LegacyFactory(title: "Extra version")
+        let turn = b.add("user", "Write a haiku.")
+        let reply = b.add("assistant", "First haiku.")
+        let next = b.add("user", "Again.")
+        var a = b
+        let versionId = "C0FFEE00-0000-4000-8000-000000000001"
+        let replyCreation = Self.row(b, reply).creation
+        a.update(reply) { row in
+            row.document = "Second haiku."
+            row.modified = row.modified.addingTimeInterval(60)
+            row.metadata = FDConv.metadata([
+                "previous_versions": [LegacyScenarios.version(versionId, "First haiku.", at: replyCreation)],
+                "version_created_at": LegacyScenarios.milliseconds(replyCreation.addingTimeInterval(30)),
+            ])
+        }
+        let merged = try ConversationMergeTests.expectAlgebra([Self.convert(a).jsonl, Self.convert(b).jsonl])
+        let tree = ConversationTree(data: merged)
+        #expect(tree.versions(of: reply.lowercased()).map(\.id) == [versionId.lowercased()])
+        #expect(try Self.blocks(Self.line(merged, reply), type: "text").first?["text"]?.stringValue == "Second haiku.")
+        #expect(tree.activePath.map(\.id) == [turn, reply, next].map { $0.lowercased() } + [a.conversationId.lowercased() + ".select"])
+        #expect(tree.branchPoints(on: tree.activePath) == [turn.lowercased()])
+        try FDConv.export("merged-extra-version", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
+    }
+
+    // MARK: Ato 5186
+
+    @Test
+    func `A deletes one tool row of a group and B does not: both orders give the same bytes and no lone call`() throws {
+        for clearMetadata in [true, false] {
+            let scenario = LegacyScenarios.toolGroup()
+            var a = scenario.factory
+            let ids = scenario.ids
+            let b = a
+            a.remove(ids["second"]!, at: a.base.addingTimeInterval(300), clearMetadata: clearMetadata)
+            let fileA = try Self.convert(a).jsonl
+            let fileB = try Self.convert(b).jsonl
+            let merged = try ConversationMergeTests.expectAlgebra([fileA, fileB])
+            #expect(try ConversationMerge.merge([fileA, fileB]).data == ConversationMerge.merge([fileB, fileA]).data)
+            let owner = try Self.line(merged, ids["owner"]!)
+            #expect(Self.blocks(owner, type: "toolCall").map { $0["id"]?.stringValue } == ["call_1"], "the later deletion wins (metadata cleared: \(clearMetadata))")
+            #expect(try Self.isErased(Self.line(merged, ids["second"]!)))
+            let projection = ConversationTree(data: merged).projection()
+            Self.expectPaired(projection.messages)
+            #expect(projection.droppedToolCallIds.isEmpty, "the composite rev already removed the call")
+            Self.expectPaired(ConversationTree(data: merged).displayItems().compactMap { item in item.message.flatMap { try? ConversationJSONCoding.encode($0) } })
+            if clearMetadata {
+                try FDConv.export("ato5186-tool-row", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
+            }
+        }
+    }
+
+    @Test
+    func `A deletes a reply that has previous versions and B does not: the versions are erased after merging`() throws {
+        let scenario = LegacyScenarios.versions()
+        var a = scenario.factory
+        let ids = scenario.ids
+        let b = a
+        a.remove(ids["reply"]!, at: a.base.addingTimeInterval(300))
+        let fileA = try Self.convert(a).jsonl
+        let fileB = try Self.convert(b).jsonl
+        #expect(FDConv.entry(fileA, id: LegacyScenarios.olderVersionId.lowercased()) == nil, "A has no versions left to write")
+        let merged = try ConversationMergeTests.expectAlgebra([fileA, fileB])
+        #expect(try Self.isErased(Self.line(merged, ids["reply"]!)))
+        for versionId in [LegacyScenarios.olderVersionId, LegacyScenarios.oldestVersionId] {
+            let version = try Self.line(merged, versionId)
+            #expect(Self.isErased(version) && version["fd"]?["erasedBy"]?.stringValue == ids["reply"]!.lowercased())
+            #expect(version["message"]?["fd"]?["versionOf"]?.stringValue == ids["reply"]!.lowercased())
+            #expect(Self.blocks(version).isEmpty)
+        }
+        let tree = ConversationTree(data: merged)
+        #expect(tree.versions(of: ids["reply"]!.lowercased()).isEmpty)
+        let texts = tree.projection().messages.compactMap { $0["content"]?.arrayValue?.first?["text"]?.stringValue }
+        #expect(texts == ["Write a haiku.", "Nice.", "Thank you."])
+        try FDConv.export("ato5186-versions", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
+    }
+
+    @Test
+    func `A deletes a user message with attachments and B does not: the message and its attachments are erased after merging`() throws {
+        let scenario = LegacyScenarios.attachments()
+        var a = scenario.factory
+        let ids = scenario.ids
+        let b = a
+        a.remove(ids["turn"]!, at: a.base.addingTimeInterval(300))
+        let convertedA = try Self.convert(a)
+        let convertedB = try Self.convert(b)
+        let lineA = try Self.line(convertedA.jsonl, ids["turn"]!)
+        #expect(lineA["fd"]?["rev"]?.int64Value == Self.ms(a.base.addingTimeInterval(300)), "rev covers the attachment rows")
+        let merged = try ConversationMergeTests.expectAlgebra([convertedA.jsonl, convertedB.jsonl])
+        let turn = try Self.line(merged, ids["turn"]!)
+        #expect(Self.isErased(turn) && Self.blocks(turn).isEmpty)
+        let files = ConversationFileContents.parse(merged).lines.flatMap { Self.blocks($0.json) }.compactMap { $0["fd"]?["file"]?.stringValue }
+        #expect(files.isEmpty, "no record refers to the attachment files any more")
+        #expect(convertedA.attachments.isEmpty && convertedB.attachments.count == 3)
+        try FDConv.export("ato5186-attachments", jsonl: merged, conversationId: a.conversationId.lowercased(), creationMilliseconds: Self.ms(a.conversation.creation))
+
+        // Even if A's attachment rows were deleted later than the message row, the later time wins.
+        var late = LegacyScenarios.attachments().factory
+        late.remove(ids["turn"]!, at: late.base.addingTimeInterval(300))
+        let lateDeletion = late.base.addingTimeInterval(400)
+        late.replaceAttachments { $0.modified = lateDeletion }
+        #expect(try Self.line(Self.convert(late).jsonl, ids["turn"]!)["fd"]?["rev"]?.int64Value == Self.ms(late.base.addingTimeInterval(400)))
+    }
+
+    @Test
+    func `safety net: a call whose result is erased or missing is neither projected nor displayed`() throws {
+        let (factory, ids) = LegacyScenarios.toolGroup()
+        let file = try Self.convert(factory).jsonl
+        // Erase one result without touching the owner (as a damaged or partial file could have it).
+        let damaged = ConversationErasure.erase(ids: [ids["second"]!.lowercased()], rev: Self.ms(factory.base.addingTimeInterval(900)), in: file)
+        let tree = ConversationTree(data: damaged)
+        let projection = tree.projection()
+        #expect(projection.droppedToolCallIds == ["call_2"])
+        Self.expectPaired(projection.messages)
+        #expect(projection.unpairedMessages.count == projection.messages.count, "messages keep their slots")
+        let display = tree.displayItems()
+        let owner = try #require(display.first { $0.entry.id == ids["owner"]!.lowercased() })
+        guard case let .assistant(message)? = owner.message else {
+            Issue.record("owner is not displayed as an assistant")
+            return
+        }
+        #expect(message.content.compactMap { block -> String? in
+            if case let .toolCall(call) = block { return call.id }
+            return nil
+        } == ["call_1"])
+
+        // A result whose call is gone is dropped too.
+        let noCall = ConversationErasure.erase(ids: [ids["owner"]!.lowercased()], rev: Self.ms(factory.base.addingTimeInterval(900)), in: file, dropToolCalls: [ids["owner"]!.lowercased()])
+        let orphaned = ConversationTree(data: noCall).projection()
+        #expect(Set(orphaned.droppedToolResultIds) == ["call_1", "call_2"])
+        Self.expectPaired(orphaned.messages)
+        #expect(ConversationTree(data: noCall).displayItems().allSatisfy { $0.message?.role != "toolResult" })
+    }
+}
