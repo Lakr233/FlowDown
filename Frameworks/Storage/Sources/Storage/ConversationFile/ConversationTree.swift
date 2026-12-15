@@ -1,0 +1,333 @@
+import Foundation
+
+/// The entry tree of one conversation file (mapping v2 section 5) and pi's projection of the active branch
+/// (`buildSessionPath`, `buildContextEntries`, `buildSessionProjection` in pi's session-manager.ts), minus erased
+/// entries, plus the tool call/result pairing FlowDown needs (Ato 5186 point 3).
+public struct ConversationTree: Sendable {
+    public let header: ConversationLine?
+    /// Lines in file order.
+    public let lines: [ConversationLine]
+    public let entries: [ConversationEntry]
+    private let indexById: [String: Int]
+    private let childIndexes: [String: [Int]]
+
+    public init(contents: ConversationFileContents) {
+        header = contents.header
+        var lines: [ConversationLine] = []
+        var entries: [ConversationEntry] = []
+        for line in contents.lines {
+            guard let entry = try? line.entry() else { continue }
+            lines.append(line)
+            entries.append(entry)
+        }
+        self.lines = lines
+        self.entries = entries
+        var index: [String: Int] = [:]
+        // pi's buildEntryIndex: a later line with the same id replaces an earlier one.
+        for (position, entry) in entries.enumerated() { index[entry.id] = position }
+        indexById = index
+        var children: [String: [Int]] = [:]
+        for (position, entry) in entries.enumerated() where index[entry.id] == position {
+            if let parent = entry.parentId { children[parent, default: []].append(position) }
+        }
+        childIndexes = children
+    }
+
+    public init(data: Data) { self.init(contents: .parse(data)) }
+
+    public func entry(id: String) -> ConversationEntry? { indexById[id].map { entries[$0] } }
+    public func line(id: String) -> ConversationLine? { indexById[id].map { lines[$0] } }
+    public func children(of id: String) -> [ConversationEntry] { (childIndexes[id] ?? []).map { entries[$0] } }
+
+    // MARK: Side Entries And Leaf
+
+    /// Entries noted beside the branch: they hang at its end but never choose the branch or make a fork.
+    public static func isSideEntry(_ entry: ConversationEntry) -> Bool {
+        switch entry.body {
+        case .sessionInfo, .label: true
+        case let .custom(customType, _): customType == ConversationFileFormat.CustomType.meta
+        default: false
+        }
+    }
+
+    static func timeKey(_ entry: ConversationEntry) -> ConversationMerge.SortKey {
+        ConversationMerge.SortKey(time: ConversationTimestamp.milliseconds(of: entry.timestamp) ?? .min, id: Array(entry.id.utf8))
+    }
+
+    /// The active leaf: the latest (timestamp, id) entry that is not a side entry.
+    public var activeLeafId: String? {
+        var best: (key: ConversationMerge.SortKey, id: String)?
+        for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !Self.isSideEntry(entry) {
+            let key = Self.timeKey(entry)
+            if best == nil || best!.key < key { best = (key, entry.id) }
+        }
+        return best?.id
+    }
+
+    /// Root first. Stops at a missing parent or a cycle.
+    public func path(to leafId: String?) -> [ConversationEntry] {
+        guard let leafId, var current = entry(id: leafId) else { return [] }
+        var path = [current]
+        var seen: Set<String> = [current.id]
+        while let parent = current.parentId, let next = entry(id: parent), seen.insert(next.id).inserted {
+            path.append(next)
+            current = next
+        }
+        return path.reversed()
+    }
+
+    public var activePath: [ConversationEntry] { path(to: activeLeafId) }
+
+    /// Entries on the path with two or more children that are not side entries.
+    public func branchPoints(on path: [ConversationEntry]) -> [String] {
+        path.filter { entry in children(of: entry.id).filter { !Self.isSideEntry($0) }.count >= 2 }.map(\.id)
+    }
+
+    /// The last (in file order) session_info name that is not erased.
+    public var title: String? {
+        for entry in entries.reversed() where !entry.isErased {
+            if case let .sessionInfo(name) = entry.body { return name }
+        }
+        return nil
+    }
+
+    /// `flowdown.meta` fields, each taking its last written value.
+    public var meta: [String: ConversationJSON] {
+        var result: [String: ConversationJSON] = [:]
+        for entry in entries where !entry.isErased {
+            guard case let .custom(customType, data) = entry.body, customType == ConversationFileFormat.CustomType.meta,
+                  let fields = data?.objectValue
+            else { continue }
+            for (key, value) in fields { result[key] = value }
+        }
+        return result
+    }
+
+    /// Migrated previous versions of a reply (`fd.versionOf`), oldest first.
+    public func versions(of replyId: String) -> [ConversationEntry] {
+        entries.filter { !$0.isErased && $0.message?.fd?.versionOf == replyId }
+            .sorted { Self.timeKey($0) < Self.timeKey($1) }
+    }
+
+    // MARK: Projection
+
+    public struct ProjectedEntry: Sendable {
+        public let entry: ConversationEntry
+        /// Model-visible messages as pi builds them (raw JSON, so unknown fields survive), after tool pairing.
+        public let messages: [ConversationJSON]
+    }
+
+    public struct Projection: Sendable {
+        public let leafId: String?
+        public let entries: [ProjectedEntry]
+        /// The same messages before tool pairing: pi's `buildSessionProjection` minus erased entries.
+        public let unpairedMessages: [ConversationJSON]
+        public let thinkingLevel: String
+        public let model: (provider: String, modelId: String)?
+        public let droppedToolCallIds: [String]
+        public let droppedToolResultIds: [String]
+
+        public var messages: [ConversationJSON] { entries.flatMap(\.messages) }
+        public func agentMessages() -> [PIAgentMessage] {
+            messages.compactMap { try? ConversationJSONCoding.decode(PIAgentMessage.self, from: $0) }
+        }
+    }
+
+    public func projection() -> Projection { projection(leafId: activeLeafId) }
+
+    public func projection(leafId: String?) -> Projection {
+        let path = path(to: leafId)
+        let settings = Self.contextSettings(path)
+        let contextEntries = Self.contextEntries(path)
+        var edits: [String: ConversationEntry] = [:]
+        for entry in contextEntries {
+            if case let .contextEdit(targetId, _) = entry.body { edits[targetId] = entry }
+        }
+        var projected: [(entry: ConversationEntry, messages: [ConversationJSON])] = []
+        for (index, entry) in contextEntries.enumerated() {
+            var isOlderCompaction = false
+            if case .compaction = entry.body, index > 0 { isOlderCompaction = true }
+            projected.append((entry, isOlderCompaction ? [] : projectContextEntry(entry, edit: edits[entry.id])))
+        }
+        let unpaired = projected.flatMap(\.messages)
+        let paired = Self.pairToolCalls(projected.map(\.messages))
+        return Projection(
+            leafId: leafId,
+            entries: zip(projected, paired.messages).map { ProjectedEntry(entry: $0.0.entry, messages: $0.1) },
+            unpairedMessages: unpaired,
+            thinkingLevel: settings.thinkingLevel,
+            model: settings.model,
+            droppedToolCallIds: paired.droppedCalls,
+            droppedToolResultIds: paired.droppedResults,
+        )
+    }
+
+    /// pi's `getSessionContextSettings`.
+    static func contextSettings(_ path: [ConversationEntry]) -> (thinkingLevel: String, model: (provider: String, modelId: String)?) {
+        var thinkingLevel = "off"
+        var model: (provider: String, modelId: String)?
+        for entry in path where !entry.isErased {
+            switch entry.body {
+            case let .thinkingLevelChange(level): thinkingLevel = level
+            case let .modelChange(provider, modelId): model = (provider, modelId)
+            case let .message(.assistant(message)): model = (message.provider, message.model)
+            default: break
+            }
+        }
+        return (thinkingLevel, model)
+    }
+
+    /// pi's `buildContextEntries` on the active path, then erased entries removed. An erased compaction does not compact.
+    static func contextEntries(_ path: [ConversationEntry]) -> [ConversationEntry] {
+        var compactionIndex: Int?
+        for (index, entry) in path.enumerated() where !entry.isErased {
+            if case .compaction = entry.body { compactionIndex = index }
+        }
+        guard let compactionIndex, case let .compaction(compaction) = path[compactionIndex].body else {
+            return path.filter { !$0.isErased }
+        }
+        var result: [ConversationEntry] = [path[compactionIndex]]
+        var foundFirstKept = false
+        for entry in path[..<compactionIndex] {
+            if entry.id == compaction.firstKeptEntryId { foundFirstKept = true }
+            guard foundFirstKept else { continue }
+            if case .message(.system) = entry.body { continue }
+            if case let .message(.unknown(raw)) = entry.body, raw["role"]?.stringValue == "system" { continue }
+            result.append(entry)
+        }
+        result.append(contentsOf: path[(compactionIndex + 1)...])
+        return result.filter { !$0.isErased }
+    }
+
+    /// pi's `projectContextEntry`: the entry's messages with its latest context edit applied.
+    func projectContextEntry(_ entry: ConversationEntry, edit: ConversationEntry?) -> [ConversationJSON] {
+        let messages = contextMessages(entry)
+        guard let edit, case let .contextEdit(_, replacement) = edit.body else { return messages }
+        guard let replacement else { return [] }
+        let replacementJSON = (try? ConversationJSONCoding.encode(replacement.content)) ?? .array([])
+        return messages.map { message in
+            guard case var .object(fields) = message, let role = fields["role"]?.stringValue,
+                  ["user", "assistant", "toolResult", "custom"].contains(role)
+            else { return message }
+            if role == "assistant" || role == "toolResult", case let .string(text) = replacementJSON {
+                fields["content"] = .array([.object(["type": .string("text"), "text": .string(text)])])
+            } else {
+                fields["content"] = replacementJSON
+            }
+            return .object(fields)
+        }
+    }
+
+    /// pi's `sessionEntryToContextMessages`, on the entry's raw JSON.
+    func contextMessages(_ entry: ConversationEntry) -> [ConversationJSON] {
+        guard let raw = line(id: entry.id)?.json.objectValue else { return [] }
+        let timestamp: ConversationJSON = ConversationTimestamp.milliseconds(of: entry.timestamp).map(ConversationJSON.int) ?? .null
+        typealias T = ConversationFileFormat.EntryType
+        switch raw["type"]?.stringValue {
+        case T.message:
+            guard case var .object(message) = raw["message"] ?? .null else { return [] }
+            let role = message["role"]?.stringValue
+            let content = message["content"] ?? .null
+            if role == "system", content == .null { message["content"] = .string("") }
+            if ["user", "assistant", "toolResult"].contains(role ?? ""), content == .null { message["content"] = .array([]) }
+            return [.object(message)]
+        case T.customMessage:
+            var message: [String: ConversationJSON] = [
+                "role": .string("custom"),
+                "content": (raw["content"] ?? .null) == .null ? .array([]) : raw["content"]!,
+                "timestamp": timestamp,
+            ]
+            for key in ["customType", "display", "details"] {
+                if let value = raw[key] { message[key] = value }
+            }
+            return [.object(message)]
+        case T.branchSummary:
+            guard let summary = raw["summary"]?.stringValue, !summary.isEmpty else { return [] }
+            return [.object([
+                "role": .string("branchSummary"), "summary": .string(summary),
+                "fromId": raw["fromId"] ?? .null, "timestamp": timestamp,
+            ])]
+        case T.compaction:
+            let summary: ConversationJSON = .object([
+                "role": .string("compactionSummary"), "summary": raw["summary"] ?? .null,
+                "tokensBefore": raw["tokensBefore"] ?? .null, "timestamp": timestamp,
+            ])
+            if let system = raw["systemMessage"], system != .null, system != .bool(false) { return [system, summary] }
+            return [summary]
+        default:
+            return []
+        }
+    }
+
+    /// Ato 5186 point 3: a toolCall stays only when a toolResult with its id is in the projection, and a toolResult
+    /// stays only when its call does. Messages keep their slots; only content blocks or whole results go.
+    static func pairToolCalls(_ groups: [[ConversationJSON]]) -> (messages: [[ConversationJSON]], droppedCalls: [String], droppedResults: [String]) {
+        var resultIds: Set<String> = []
+        for message in groups.joined() where message["role"]?.stringValue == "toolResult" {
+            if let id = message["toolCallId"]?.stringValue { resultIds.insert(id) }
+        }
+        var keptCalls: Set<String> = []
+        var droppedCalls: [String] = []
+        let withCalls: [[ConversationJSON]] = groups.map { messages in
+            messages.map { message in
+                guard message["role"]?.stringValue == "assistant", case var .object(fields) = message,
+                      let content = fields["content"]?.arrayValue
+                else { return message }
+                var changed = false
+                let kept = content.filter { block in
+                    guard block["type"]?.stringValue == "toolCall" else { return true }
+                    let id = block["id"]?.stringValue ?? ""
+                    if resultIds.contains(id) {
+                        keptCalls.insert(id)
+                        return true
+                    }
+                    droppedCalls.append(id)
+                    changed = true
+                    return false
+                }
+                guard changed else { return message }
+                fields["content"] = .array(kept)
+                return .object(fields)
+            }
+        }
+        var droppedResults: [String] = []
+        let paired: [[ConversationJSON]] = withCalls.map { messages in
+            messages.filter { message in
+                guard message["role"]?.stringValue == "toolResult" else { return true }
+                let id = message["toolCallId"]?.stringValue ?? ""
+                if keptCalls.contains(id) { return true }
+                droppedResults.append(id)
+                return false
+            }
+        }
+        return (paired, droppedCalls, droppedResults)
+    }
+
+    // MARK: Display
+
+    /// What the conversation view shows for the active branch: entries that are not erased and not side entries, with
+    /// assistant tool calls and tool results paired the same way as the projection (no compaction cut for display).
+    public struct DisplayItem: Sendable {
+        public let entry: ConversationEntry
+        public let message: PIAgentMessage?
+    }
+
+    public func displayItems(leafId: String? = nil) -> [DisplayItem] {
+        let path = path(to: leafId ?? activeLeafId).filter { !$0.isErased && !Self.isSideEntry($0) }
+        let raw: [[ConversationJSON]] = path.map { entry in
+            guard entry.message != nil, let message = line(id: entry.id)?.json["message"] else { return [] }
+            return [message]
+        }
+        let paired = Self.pairToolCalls(raw).messages
+        var items: [DisplayItem] = []
+        for (entry, messages) in zip(path, paired) {
+            if entry.message != nil {
+                guard let message = messages.first else { continue }
+                items.append(DisplayItem(entry: entry, message: try? ConversationJSONCoding.decode(PIAgentMessage.self, from: message)))
+            } else {
+                items.append(DisplayItem(entry: entry, message: nil))
+            }
+        }
+        return items
+    }
+}

@@ -1,0 +1,134 @@
+import CryptoKit
+import Foundation
+
+/// The `.fdconv` file package (mapping v2 section 1):
+///
+///     <root>/2026-12/2026-12-15/08-04-27-a1b2c3d4.fdconv/
+///         conversation.jsonl
+///         attachments/<sha256>.<ext>
+///
+/// Folder and package names come from the conversation's creation time in UTC and never change.
+public enum ConversationPackage {
+    public static let deletedDirectoryName = "Deleted"
+
+    /// `<first 8 of the lowercased id without hyphens>`.
+    public static func shortId(_ conversationId: String) -> String {
+        String(conversationId.lowercased().filter { $0 != "-" }.prefix(8))
+    }
+
+    /// `yyyy-MM/yyyy-MM-dd/HH-mm-ss-<id8>.fdconv`, UTC.
+    public static func relativePath(conversationId: String, creationMilliseconds ms: Int64) -> String {
+        let c = ConversationTimestamp.components(milliseconds: ms)
+        let pad = ConversationTimestamp.pad
+        let month = pad(c.year, 4) + "-" + pad(c.month, 2)
+        let day = month + "-" + pad(c.day, 2)
+        let name = pad(c.hour, 2) + "-" + pad(c.minute, 2) + "-" + pad(c.second, 2) + "-" + shortId(conversationId)
+        return month + "/" + day + "/" + name + "." + ConversationFileFormat.packageExtension
+    }
+
+    public static func packageURL(root: URL, conversationId: String, creationMilliseconds ms: Int64) -> URL {
+        root.appendingPathComponent(relativePath(conversationId: conversationId, creationMilliseconds: ms), isDirectory: true)
+    }
+
+    /// The deletion marker `Deleted/<conversation id>` beside the root (an empty file). Read and written from step 3.
+    public static func deletedMarkerURL(root: URL, conversationId: String) -> URL {
+        root.deletingLastPathComponent()
+            .appendingPathComponent(deletedDirectoryName, isDirectory: true)
+            .appendingPathComponent(conversationId.lowercased(), isDirectory: false)
+    }
+
+    public static func jsonlURL(package: URL) -> URL {
+        package.appendingPathComponent(ConversationFileFormat.jsonlFileName, isDirectory: false)
+    }
+
+    public static func attachmentURL(package: URL, fileName: String) -> URL {
+        package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+            .appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    /// Writes a package: the jsonl, then any attachment file that is not there yet (names are content hashes).
+    public static func write(jsonl: Data, attachments: [String: Data], to package: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: package, withIntermediateDirectories: true)
+        if !attachments.isEmpty {
+            let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            for (name, data) in attachments.sorted(by: { $0.key < $1.key }) {
+                let url = folder.appendingPathComponent(name, isDirectory: false)
+                if !manager.fileExists(atPath: url.path) { try data.write(to: url, options: .atomic) }
+            }
+        }
+        try jsonl.write(to: jsonlURL(package: package), options: .atomic)
+    }
+
+    /// Reads a package's jsonl and attachment files.
+    public static func read(package: URL) throws -> (jsonl: Data, attachments: [String: Data]) {
+        let jsonl = try Data(contentsOf: jsonlURL(package: package))
+        var attachments: [String: Data] = [:]
+        let folder = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where !name.hasPrefix(".") {
+            attachments[name] = try Data(contentsOf: folder.appendingPathComponent(name, isDirectory: false))
+        }
+        return (jsonl, attachments)
+    }
+}
+
+/// Attachment file naming: `<sha256 hex>.<ext>`, extension and MIME type from the leading bytes.
+public enum ConversationAttachmentFile {
+    public struct FileType: Hashable, Sendable {
+        public let fileExtension: String
+        public let mimeType: String
+    }
+
+    public static let text = FileType(fileExtension: "txt", mimeType: "text/plain")
+    public static let unknown = FileType(fileExtension: "bin", mimeType: "application/octet-stream")
+
+    public static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { byte in
+            let hex = String(byte, radix: 16)
+            return byte < 16 ? "0" + hex : hex
+        }.joined()
+    }
+
+    public static func fileName(for data: Data, type: FileType) -> String { sha256Hex(data) + "." + type.fileExtension }
+
+    /// Detects the type from magic bytes. `preferAudio` picks the audio reading of an ISO media (`ftyp`) file.
+    public static func detectType(_ data: Data, preferAudio: Bool = false) -> FileType {
+        let bytes = [UInt8](data.prefix(16))
+        func starts(_ prefix: [UInt8], at offset: Int = 0) -> Bool {
+            bytes.count >= offset + prefix.count && Array(bytes[offset ..< offset + prefix.count]) == prefix
+        }
+        func ascii(_ text: String, at offset: Int = 0) -> Bool { starts(Array(text.utf8), at: offset) }
+        if starts([0xFF, 0xD8, 0xFF]) { return FileType(fileExtension: "jpg", mimeType: "image/jpeg") }
+        if starts([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return FileType(fileExtension: "png", mimeType: "image/png") }
+        if ascii("GIF87a") || ascii("GIF89a") { return FileType(fileExtension: "gif", mimeType: "image/gif") }
+        if ascii("RIFF"), ascii("WEBP", at: 8) { return FileType(fileExtension: "webp", mimeType: "image/webp") }
+        if ascii("RIFF"), ascii("WAVE", at: 8) { return FileType(fileExtension: "wav", mimeType: "audio/wav") }
+        if ascii("BM") { return FileType(fileExtension: "bmp", mimeType: "image/bmp") }
+        if starts([0x49, 0x49, 0x2A, 0x00]) || starts([0x4D, 0x4D, 0x00, 0x2A]) { return FileType(fileExtension: "tiff", mimeType: "image/tiff") }
+        if ascii("%PDF") { return FileType(fileExtension: "pdf", mimeType: "application/pdf") }
+        if ascii("OggS") { return FileType(fileExtension: "ogg", mimeType: "audio/ogg") }
+        if ascii("fLaC") { return FileType(fileExtension: "flac", mimeType: "audio/flac") }
+        if ascii("#!AMR") { return FileType(fileExtension: "amr", mimeType: "audio/amr") }
+        if ascii("ID3") || starts([0xFF, 0xFB]) || starts([0xFF, 0xF3]) || starts([0xFF, 0xF2]) {
+            return FileType(fileExtension: "mp3", mimeType: "audio/mpeg")
+        }
+        if ascii("ftyp", at: 4), bytes.count >= 12 {
+            let brand = String(decoding: bytes[8 ..< 12], as: UTF8.self)
+            switch brand {
+            case "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1":
+                return FileType(fileExtension: "heic", mimeType: "image/heic")
+            case "avif", "avis":
+                return FileType(fileExtension: "avif", mimeType: "image/avif")
+            case "M4A ", "M4B ", "M4P ":
+                return FileType(fileExtension: "m4a", mimeType: "audio/mp4")
+            case "qt  ":
+                return FileType(fileExtension: "mov", mimeType: "video/quicktime")
+            default:
+                return preferAudio ? FileType(fileExtension: "m4a", mimeType: "audio/mp4") : FileType(fileExtension: "mp4", mimeType: "video/mp4")
+            }
+        }
+        return unknown
+    }
+}
