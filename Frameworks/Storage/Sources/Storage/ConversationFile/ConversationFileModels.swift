@@ -1,6 +1,7 @@
 import Foundation
 
-// Swift mirrors of pi's session format v3 (earendil-works/pi e7806c3c: packages/coding-agent/src/core/session-manager.ts,
+// Swift mirrors of pi's session format v3 (earendil-works/pi 1b90f0ea, the commit the Test workflow checks the files
+// against: packages/coding-agent/src/core/session-manager.ts,
 // packages/ai/src/types.ts, packages/coding-agent/src/core/messages.ts). Field names and value types follow pi; FlowDown
 // keeps its own data in `fd` objects that pi ignores. Unknown entry types, roles and content blocks are kept as raw JSON.
 
@@ -54,6 +55,13 @@ public struct EntryFD: Codable, Hashable, Sendable {
     }
 
     public var isEmpty: Bool { rev == nil && pts == nil && erased == nil && erasedBy == nil }
+
+    /// Each field read on its own, as `ConversationLine` reads them (`rev`, `pts`, `isErased`, `erasedBy`), so a field of
+    /// the wrong type does not hide the others and an entry and its line always agree.
+    init?(json: ConversationJSON) {
+        guard case let .object(fields) = json else { return nil }
+        self.init(rev: fields["rev"]?.int64Value, pts: fields["pts"]?.int64Value, erased: fields["erased"]?.boolValue, erasedBy: fields["erasedBy"]?.stringValue)
+    }
 }
 
 /// Message-level `fd`: what the interface needs.
@@ -630,7 +638,7 @@ public struct ConversationEntry: Hashable, Sendable, Codable {
         self.id = id
         parentId = fields["parentId"]?.stringValue
         timestamp = fields["timestamp"]?.stringValue ?? ""
-        fd = fields["fd"].flatMap { try? ConversationJSONCoding.decode(EntryFD.self, from: $0) }
+        fd = fields["fd"].flatMap(EntryFD.init(json:))
         body = Self.decodeBody(type: type, fields: fields) ?? .unknown(type: type, fields: fields.filter { !Self.baseKeys.contains($0.key) })
     }
 
@@ -713,9 +721,10 @@ public struct ConversationEntry: Hashable, Sendable, Codable {
 
     public var message: PIAgentMessage? { if case let .message(message) = body { message } else { nil } }
     /// A compaction is never erased (pi would still compact with it): undoing one means writing a later compaction.
+    /// Decided by the type string, as `ConversationLine.isErased` is: a compaction line that does not decode as one (no
+    /// system message, so an `.unknown` entry here) is not erased either, whatever its `fd.erased`.
     public var isErased: Bool {
-        if case .compaction = body { return false }
-        return fd?.erased == true
+        fd?.erased == true && type != ConversationFileFormat.EntryType.compaction
     }
 
     public var customType: String? {

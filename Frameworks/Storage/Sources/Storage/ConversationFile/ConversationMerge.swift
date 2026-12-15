@@ -125,7 +125,8 @@ public enum ConversationErasure {
 /// 1. Headers must share the session id; the smaller header bytes win. An input whose first line is missing or
 ///    unreadable (parsing drops the bad line) takes the header of the others; only when no input has one is it an error.
 /// 2. Entries are united by id. For one id the winner is chosen by, in order: directly erased wins; larger `fd.rev`;
-///    larger `fd.pts` (time of the parent, written into migrated entries); larger bytes.
+///    larger `fd.pts` (time of the parent, written into migrated entries; left out where the converter had to guess the
+///    place, so the version of a device that has the real parent wins); larger bytes.
 /// 3. Closure (Ato 5186): an entry whose `message.fd.versionOf` target is erased is erased too (`fd.erasedBy`).
 /// 4. Order: parents before children; among entries ready to be written, smaller (timestamp, id) first; entries whose
 ///    parent is missing are roots.

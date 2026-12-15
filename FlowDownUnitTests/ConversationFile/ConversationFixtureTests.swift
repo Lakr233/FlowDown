@@ -7,7 +7,7 @@ import Testing
 /// written by the app's own pipeline; `large`: a library of a few thousand conversations). Without a copy on disk the
 /// seed is generated in the test process (`FDSeedGenerated`), so it always runs; the large library is local only, and
 /// its test says it skipped.
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationFixtureTests {
     struct Fixture {
         let storage: Storage
@@ -99,7 +99,8 @@ struct ConversationFixtureTests {
 
     static func format(_ value: Double) -> String { String(format: "%.3f", value) }
 
-    /// Checks one converted conversation against its rows. Returns the number of safety-net drops.
+    /// Checks one converted conversation against its rows. Returns the number of safety-net drops (calls and results the
+    /// pairing drops, and hollow assistants it leaves out: a single conversion has none).
     static func verify(_ converted: ConvertedConversation, against snapshot: LegacyConversationSnapshot, sourceLocation: SourceLocation = #_sourceLocation) -> Int {
         guard !converted.isDeleted else { return 0 }
         let contents = ConversationFileContents.parse(converted.jsonl)
@@ -131,7 +132,7 @@ struct ConversationFixtureTests {
             }
         }
         let projection = tree.projection()
-        return projection.droppedToolCallIds.count + projection.droppedToolResultIds.count
+        return projection.droppedToolCallIds.count + projection.droppedToolResultIds.count + projection.hollowAssistantIds.count
     }
 
     // MARK: Seed
@@ -206,7 +207,14 @@ struct ConversationFixtureTests {
         }
         for mismatch in mismatches { Issue.record(Comment(rawValue: mismatch)) }
         let configurations = ConversationRequestParityTests.Configuration.all.count
-        FDConv.report("fdconv seed parity: \(compared) conversations x \(configurations) configurations = \(compared * configurations) requests compared byte for byte, \(keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(mismatches.count) mismatching, skipped \(skipped)")
+        // The comparison must have run: the seed has 31 conversations, 29 packages and 2 deletion markers, and every
+        // package is compared, none skipped. An empty or cut seed, or a skip rule that takes everything, fails here
+        // instead of passing with nothing compared.
+        let listed = Self.manifestConversations(fixture.manifest).filter { ($0["removed"] as? Bool) != true }.count
+        #expect(compared == 29 && compared == listed, "compared \(compared), seed conversations not deleted \(listed)")
+        #expect(compared * configurations == 261, "29 conversations x 9 configurations")
+        #expect(skipped == [], "skipped \(skipped)")
+        FDConv.report("fdconv seed parity: \(compared) conversations x \(configurations) configurations = \(compared * configurations) requests compared byte for byte (expected 29 x 9 = 261), \(keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(mismatches.count) mismatching, skipped \(skipped) (expected [])")
     }
 
     /// Why today's request builder would hit an `assertionFailure` on these rows, if it would.
@@ -364,7 +372,7 @@ struct ConversationFixtureTests {
             let tree = ConversationTree(data: converted.jsonl)
             orphanResults += FDConv.orphanToolResults(tree).count
             let projection = tree.projection()
-            safetyNetDrops += projection.droppedToolCallIds.count + projection.droppedToolResultIds.count
+            safetyNetDrops += projection.droppedToolCallIds.count + projection.droppedToolResultIds.count + projection.hollowAssistantIds.count
             legacySteps += tree.entries.filter { !$0.isErased && $0.customType == ConversationFileFormat.CustomType.legacyStep }.count
             if FDConv.piLastLinePath(tree) != FDConv.livePath(tree) { offBranch.append(snapshot.conversation.title) }
         }

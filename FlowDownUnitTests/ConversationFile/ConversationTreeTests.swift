@@ -148,12 +148,27 @@ struct ConversationTreeTests {
         let before = ConversationTree(data: file)
         #expect(before.activeLeafId == "a2" && before.branchPoints(on: before.activePath) == ["u1"])
 
-        let tree = ConversationTree(data: ConversationErasure.erase(ids: ["a2"], rev: 9, in: file))
+        let erasedFile = ConversationErasure.erase(ids: ["a2"], rev: 9, in: file)
+        let tree = ConversationTree(data: erasedFile)
         #expect(tree.activeLeafId == "a1")
         #expect(tree.activePath.map(\.id) == ["u1", "a1"])
         #expect(tree.branchPoints(on: tree.activePath).isEmpty, "a2 and everything below it is erased: no fork at u1")
         #expect(tree.displayItems().map(\.entry.id) == ["u1", "a1"])
         #expect(tree.projection().messages.compactMap { $0["content"]?.arrayValue?.first?["text"]?.stringValue } == ["q", "first"])
+
+        // Review round 4, item 3: pi opens the file at its last line, the title under the erased retry, so pi stops at
+        // the erased retry while FlowDown is at a1. The pi check counts this file as "last line off FlowDown's branch".
+        #expect(ConversationFileContents.parse(erasedFile).lines.last?.id == "title")
+        #expect(FDConv.piLastLinePath(tree) == ["u1"] && FDConv.livePath(tree) == ["u1", "a1"])
+        try FDConv.export("latest-retry-deleted", jsonl: erasedFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+        // The rule for writers (mapping v4): after erasing, a last line off the active branch gets a select under the
+        // active leaf appended, and pi opens the file on FlowDown's branch.
+        let selected = try ConversationFileWriter.appending(Self.custom("sel", parent: "a1", ms: 10, type: ConversationFileFormat.CustomType.select), to: erasedFile)
+        let selectedTree = ConversationTree(data: selected)
+        #expect(selectedTree.activeLeafId == "sel" && selectedTree.branchPoints(on: selectedTree.activePath).isEmpty)
+        #expect(FDConv.piLastLinePath(selectedTree) == FDConv.livePath(selectedTree))
+        #expect(selectedTree.projection().messages == tree.projection().messages)
+        try FDConv.export("latest-retry-deleted-select", jsonl: selected, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
 
         // An erased child with something live below it still leads somewhere: that is a fork.
         let continued = try M.file(entries + [M.message("u2", parent: "a2", ms: 5, text: "go on")])
@@ -395,6 +410,30 @@ struct ConversationTreeTests {
         #expect(throws: (any Error).self) { try ConversationJSONCoding.decode(ConversationCompaction.self, from: ConversationJSON.parse(Data(noSystem.utf8))) }
         try FDConv.export("compaction-without-system-message", jsonl: noSystemFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
 
+        // Review round 4: flagged erased, such a line is still not erased (a compaction line never is, by its type), for
+        // the entry and the line alike; an erase request leaves it as it is.
+        let flaggedNoSystem = #"{"fd":{"erased":true,"rev":9},"firstKeptEntryId":"u2","id":"c1","parentId":"u2","summary":"summary","timestamp":"\#(M.ts(6))","tokensBefore":10,"type":"compaction"}"#
+        let flaggedFile = file + Data((flaggedNoSystem + "\n").utf8)
+        let flaggedTree = ConversationTree(data: flaggedFile)
+        let flaggedLine = try #require(flaggedTree.line(id: "c1"))
+        #expect(flaggedTree.entry(id: "c1")?.isErased == false && flaggedLine.isErased == false)
+        #expect(ConversationErasure.erasedLine(flaggedLine).raw == flaggedLine.raw)
+        #expect(flaggedTree.activeLeafId == "c1")
+        #expect(flaggedTree.projection().entries.map(\.entry.id).contains("c1"))
+        #expect(flaggedTree.projection().messages == uncompacted)
+        try FDConv.export("compaction-without-system-message-flagged-erased", jsonl: flaggedFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
+        // Review round 4: a systemMessage whose role is not "system" is no system message: not a compaction either.
+        let wrongRole = #"{"firstKeptEntryId":"u2","id":"c5","parentId":"u2","summary":"summary","systemMessage":{"content":"not a system prompt","role":"user","timestamp":50},"timestamp":"\#(M.ts(6))","tokensBefore":10,"type":"compaction"}"#
+        let wrongRoleFile = file + Data((wrongRole + "\n").utf8)
+        let wrongRoleTree = ConversationTree(data: wrongRoleFile)
+        var wrongRoleIsUnknown = false
+        if case let .unknown(type, _)? = wrongRoleTree.entry(id: "c5")?.body { wrongRoleIsUnknown = type == "compaction" }
+        #expect(wrongRoleIsUnknown, "a compaction whose system message has another role does not decode as one")
+        #expect(wrongRoleTree.projection().messages == uncompacted && wrongRoleTree.projection().invalidCompactionIds.isEmpty)
+        #expect(throws: (any Error).self) { try ConversationJSONCoding.decode(ConversationCompaction.self, from: ConversationJSON.parse(Data(wrongRole.utf8))) }
+        try FDConv.export("compaction-system-message-wrong-role", jsonl: wrongRoleFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
         // firstKeptEntryId names a toolResult: the writer refuses it (in memory and on disk); written by hand, it is not applied.
         let keepsResult = Self.entry("c2", parent: "u2", ms: 6, .compaction(ConversationCompaction(summary: "summary", firstKeptEntryId: "r1", tokensBefore: 10, systemMessage: system)))
         #expect(throws: ConversationTree.CompactionProblem.firstKeptIsToolResult("r1")) { try ConversationFileWriter.appending(keepsResult, to: file) }
@@ -416,6 +455,16 @@ struct ConversationTreeTests {
         #expect(fromCallTree.projection().invalidCompactionIds.isEmpty)
         #expect(Self.roles(fromCallTree.projection().messages) == ["system", "compactionSummary", "assistant", "toolResult", "assistant", "user"])
 
+        // firstKeptEntryId names a tool result on another branch: only the compaction's own path counts, so it is no
+        // problem; the compaction applies and keeps nothing before it, as in pi (the pi check looks it up the same way).
+        let sideBranch = try ConversationFileWriter.appending(Self.result("rx", parent: "ax", ms: 8, call: "cx"), to: ConversationFileWriter.appending(Self.assistant("ax", parent: "u1", ms: 7, text: "other", calls: ["cx"]), to: file))
+        let elsewhere = Self.entry("c6", parent: "u2", ms: 9, .compaction(ConversationCompaction(summary: "summary", firstKeptEntryId: "rx", tokensBefore: 10, systemMessage: system)))
+        let elsewhereFile = try ConversationFileWriter.appending(elsewhere, to: sideBranch)
+        let elsewhereTree = ConversationTree(data: elsewhereFile)
+        #expect(elsewhereTree.activeLeafId == "c6" && elsewhereTree.projection().invalidCompactionIds.isEmpty)
+        #expect(Self.roles(elsewhereTree.projection().messages) == ["system", "compactionSummary"])
+        try FDConv.export("compaction-first-kept-on-another-branch", jsonl: elsewhereFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
         // An empty summary: the system message, and no summary message.
         let empty = Self.entry("c4", parent: "u2", ms: 6, .compaction(ConversationCompaction(summary: "", firstKeptEntryId: "u2", tokensBefore: 10, systemMessage: system)))
         let emptyFile = try ConversationFileWriter.appending(empty, to: file)
@@ -423,5 +472,61 @@ struct ConversationTreeTests {
         #expect(Self.roles(emptyMessages) == ["system", "user"])
         #expect(emptyMessages.first?["content"] == .string("compacted system prompt"))
         try FDConv.export("compaction-empty-summary", jsonl: emptyFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+    }
+
+    static func callOnly(_ id: String, parent: String?, ms: Int64, calls: [String]) -> ConversationEntry {
+        entry(id, parent: parent, ms: ms, .message(.assistant(PIAssistantMessage(
+            content: calls.map { .toolCall(PIToolCallContent(id: $0, name: "tool", arguments: .object([:]), fd: BlockFD(argumentsText: "{}"))) },
+            api: "", provider: "", model: "", stopReason: "toolUse", timestamp: ms,
+        ))))
+    }
+
+    /// Review round 4, item 2: a hollow assistant (tool calls and nothing else, none of them answered in its window) is
+    /// neither shown nor sent and makes no fork; its calls are not counted as dropped. Answered, it is a reply like any
+    /// other; partly answered, the unanswered call is dropped and counted as before.
+    @Test
+    func `a hollow assistant is neither shown nor sent and makes no fork`() throws {
+        let entries = [
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.callOnly("stand", parent: "u1", ms: 2, calls: ["c1"]),
+            Self.assistant("a1", parent: "u1", ms: 3, text: "calling", calls: ["c1"]),
+            Self.result("r1", parent: "a1", ms: 4, call: "c1"),
+            Self.assistant("a2", parent: "r1", ms: 5, text: "done"),
+        ]
+        let tree = try Self.tree(entries)
+        #expect(tree.activePath.map(\.id) == ["u1", "a1", "r1", "a2"])
+        #expect(tree.branchPoints(on: tree.activePath).isEmpty, "the hollow assistant is no fork")
+        #expect(tree.projection().hollowAssistantIds.isEmpty)
+        let hollow = tree.projection(leafId: "stand")
+        #expect(hollow.hollowAssistantIds == ["stand"] && hollow.droppedToolCallIds.isEmpty && hollow.droppedToolResultIds.isEmpty)
+        #expect(Self.roles(hollow.messages) == ["user"])
+        #expect(hollow.unpairedMessages.count == 2, "pi's projection still has it")
+        #expect(tree.displayItems(leafId: "stand").map(\.entry.id) == ["u1"])
+
+        // Answered on its own branch: a reply like any other, and so a fork.
+        let answered = try Self.tree(entries + [Self.result("r9", parent: "stand", ms: 6, call: "c1")])
+        #expect(answered.activeLeafId == "r9" && answered.branchPoints(on: answered.activePath) == ["u1"])
+        #expect(Self.roles(answered.projection().messages) == ["user", "assistant", "toolResult"])
+        #expect(answered.projection().hollowAssistantIds.isEmpty)
+
+        // Partly answered: the unanswered call is dropped and counted, the reply stays.
+        let partly = try Self.tree([
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.callOnly("two", parent: "u1", ms: 2, calls: ["c1", "c2"]),
+            Self.result("r1", parent: "two", ms: 3, call: "c1"),
+        ]).projection()
+        #expect(partly.droppedToolCallIds == ["c2"] && partly.hollowAssistantIds.isEmpty)
+        #expect(Self.roles(partly.messages) == ["user", "assistant", "toolResult"])
+
+        // A result after the next assistant does not answer it: still hollow, and the result is dropped as before.
+        let late = try Self.tree([
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.callOnly("stand", parent: "u1", ms: 2, calls: ["c1"]),
+            Self.assistant("a1", parent: "stand", ms: 3, text: "talking"),
+            Self.result("r1", parent: "a1", ms: 4, call: "c1"),
+        ])
+        #expect(late.projection().hollowAssistantIds == ["stand"] && late.projection().droppedToolResultIds == ["c1"])
+        #expect(Self.roles(late.projection().messages) == ["user", "assistant"])
+        #expect(late.displayItems().map(\.entry.id) == ["u1", "a1"])
     }
 }

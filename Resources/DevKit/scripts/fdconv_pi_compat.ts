@@ -15,17 +15,20 @@
 //
 // For each file it checks:
 // - the first line is a version 3 session header and every other line parses;
-// - pi's active path from the last line (how pi opens a file) gives the same messages as from FlowDown's leaf, erased
-//   entries left out (an erased assistant that kept its tool calls stays: FlowDown sends those calls, as pi does);
+// - whether pi's active path from the last line (how pi opens a file) gives the same messages as from FlowDown's leaf,
+//   erased entries left out (an erased assistant that kept its tool calls stays: FlowDown sends those calls, as pi
+//   does). It need not: the last line can be off FlowDown's branch (the latest retry deleted, or a file appended to
+//   without sorting). Such files are counted, and the answer must match the dump's `piLastLineOnActiveBranch` (what
+//   FlowDown expects of pi; a dump without it expects the same branch);
 // - pi's projection with FlowDown's erased entries removed equals FlowDown's projection before tool pairing
 //   (`unpairedMessages`), and the entries it comes from are the same. FlowDown's compaction rules are applied to pi's
-//   side first, and counted: a compaction without a system message, or whose firstKeptEntryId names a tool result, is
-//   not applied (FlowDown never writes one; pi would apply it), and an empty summary sends no summary message (pi
-//   would send an empty one);
+//   side first, and counted: a compaction without a system message (none, or one whose role is not "system"), or whose
+//   firstKeptEntryId names a tool result on the compaction's own path, is not applied (FlowDown never writes one; pi
+//   would apply it), and an empty summary sends no summary message (pi would send an empty one);
 // - every tool result pi sends from an entry that is not erased answers a toolCall sent before it (no orphan results,
 //   no empty toolCallId), and every `flowdown.legacyStep` entry stays out of pi's messages;
-// - it counts the erased entries pi would show as empty messages, the legacy steps, and the calls FlowDown's pairing
-//   drops.
+// - it counts the erased entries pi would show as empty messages, the legacy steps, the calls FlowDown's pairing
+//   drops, and the hollow replies FlowDown leaves out (tool calls only, none answered: pi sends them).
 // A package without its projection dump fails. Exit status 1 when any file fails or nothing was checked.
 
 import { plugin } from "bun";
@@ -91,13 +94,24 @@ const isErased = (entry: Projected) =>
 // FlowDown's compaction rules (ConversationTree.compactionProblem, ConversationCompaction): a compaction that breaks one
 // is not a compaction for FlowDown, so on pi's side it becomes an entry without messages; returns the ids changed.
 function applyCompactionRules(entries: Record<string, any>[]): string[] {
+	// pi's index: a later line with the same id replaces an earlier one.
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	const ignored: string[] = [];
 	for (const [index, entry] of entries.entries()) {
 		if (entry.type !== "compaction") continue;
 		const system = entry.systemMessage;
 		const noSystem = !system || typeof system !== "object" || system.role !== "system";
-		const kept = byId.get(entry.firstKeptEntryId);
+		// firstKeptEntryId is looked up on the compaction's own path, the entries above it, as FlowDown does
+		// (`compactionProblem(compaction, before: path[..<index])`): an entry with that id on another branch does not count.
+		let kept: Record<string, any> | undefined;
+		const seen = new Set<string>();
+		for (let current = byId.get(entry.parentId); current && !seen.has(current.id); current = byId.get(current.parentId)) {
+			seen.add(current.id);
+			if (current.id === entry.firstKeptEntryId) {
+				kept = current;
+				break;
+			}
+		}
 		const keepsResult = kept?.type === "message" && kept.message?.role === "toolResult";
 		if (!noSystem && !keepsResult) continue;
 		ignored.push(entry.id);
@@ -140,15 +154,23 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	const ignoredCompactions = applyCompactionRules(entries);
 	emptySummariesDropped = 0;
 
-	// How pi opens the file: the last line is the leaf. That branch must be FlowDown's once erased entries are left out:
-	// when the newest entries are erased, pi's path still runs through them (the last line hangs below them), while
-	// FlowDown's leaf is the newest entry that is not erased.
+	// How pi opens the file: the last line is the leaf. Once erased entries are left out, that is usually FlowDown's
+	// branch: when the newest entries are erased, pi's path still runs through them (the last line hangs below them),
+	// while FlowDown's leaf is the newest entry that is not erased. It is not when the last line is on another branch
+	// (the latest retry deleted: pi stops at it, FlowDown at the reply before it). Counted, and checked against what
+	// FlowDown expects of pi (`piLastLineOnActiveBranch` in the dump); a writer appends a select to avoid it.
 	const fromLastLine = pi.buildSessionProjection(entries);
 	const piContext = { messages: fromLastLine.messages, model: fromLastLine.model, thinkingLevel: fromLastLine.thinkingLevel };
 	const fromOurLeaf = pi.buildSessionProjection(entries, dump.leafId ?? null);
 	const liveMessages = (projection: { entries: Projected[] }) => flowdownMessages(projection.entries.filter((entry) => !isErased(entry)).flatMap((entry) => entry.messages));
-	if (canonical(liveMessages(fromLastLine)) !== canonical(liveMessages(fromOurLeaf))) {
-		problems.push("pi's context from the last line differs from the context at FlowDown's leaf (erased entries left out)");
+	const lastLineOnBranch = canonical(liveMessages(fromLastLine)) === canonical(liveMessages(fromOurLeaf));
+	const expectedOnBranch = dump.piLastLineOnActiveBranch ?? true;
+	if (lastLineOnBranch !== expectedOnBranch) {
+		problems.push(
+			lastLineOnBranch
+				? "pi's context from the last line is the context at FlowDown's leaf, but FlowDown expected pi off its branch"
+				: "pi's context from the last line differs from the context at FlowDown's leaf (erased entries left out), and FlowDown expected the same",
+		);
 	}
 	const kept = (fromOurLeaf.entries as Projected[]).filter((entry) => !isErased(entry));
 	emptySummariesDropped = 0;
@@ -202,6 +224,8 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 		flowdownEmptySummariesNotSent: emptySummaries,
 		flowdownPairingDroppedCalls: (dump.droppedToolCallIds ?? []).length,
 		flowdownPairingDroppedResults: (dump.droppedToolResultIds ?? []).length,
+		flowdownHollowRepliesLeftOut: (dump.hollowAssistantIds ?? []).length,
+		lastLineOffFlowDownBranch: !lastLineOnBranch,
 		piModel: piContext.model,
 		piThinkingLevel: piContext.thinkingLevel,
 		problems,
@@ -216,6 +240,8 @@ for (const result of results) {
 			`${result.ok ? "OK  " : "FAIL"} ${result.file}: ${result.lines} lines, pi ${result.piMessages} messages, compared ${result.comparedMessages}, ` +
 				`erased shown by pi ${result.erasedEntriesPiShowsAsEmptyMessages}, legacy steps ${result.legacySteps}, ` +
 				`FlowDown pairing drops ${result.flowdownPairingDroppedCalls}/${result.flowdownPairingDroppedResults}` +
+				((result.flowdownHollowRepliesLeftOut as number) > 0 ? `, hollow replies FlowDown leaves out ${result.flowdownHollowRepliesLeftOut}` : "") +
+				(result.lastLineOffFlowDownBranch ? ", last line off FlowDown's branch (expected)" : "") +
 				((result.flowdownIgnoredCompactions as string[]).length > 0 ? `, compactions FlowDown does not apply ${(result.flowdownIgnoredCompactions as string[]).join(" ")}` : "") +
 				((result.flowdownEmptySummariesNotSent as number) > 0 ? `, empty summaries not sent ${result.flowdownEmptySummariesNotSent}` : ""),
 		);
@@ -223,6 +249,8 @@ for (const result of results) {
 	for (const problem of result.problems as string[]) console.log(`     ${problem}`);
 }
 const checked = results.length;
+const offBranch = results.filter((result) => result.lastLineOffFlowDownBranch).map((result) => result.file);
 console.log(`fdconv pi compatibility: ${checked - failures}/${checked} files match`);
+console.log(`pi's last line off FlowDown's branch, as FlowDown expects: ${offBranch.length} file(s)${offBranch.length > 0 ? ` (${offBranch.join(", ")})` : ""}`);
 if (reportPath) writeFileSync(reportPath, `${JSON.stringify(results, null, 2)}\n`);
 process.exit(failures > 0 || checked === 0 ? 1 : 0);

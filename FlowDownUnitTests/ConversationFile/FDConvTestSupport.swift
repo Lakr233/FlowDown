@@ -19,7 +19,8 @@ enum FDConv {
 
     private static let summaryLock = NSLock()
 
-    /// Prints a result line and appends it to `summaryURL`. Suites run in parallel, so appends take a lock.
+    /// Prints a result line and appends it to `summaryURL`. The test plan runs one test at a time (and the suites that
+    /// change app-wide state hold `GlobalAppStateGate`); the lock only keeps lines whole should that ever change.
     static func report(_ line: String) {
         print(line)
         summaryLock.lock()
@@ -81,6 +82,10 @@ enum FDConv {
             "messages": .array(projection.messages),
             "droppedToolCallIds": .array(projection.droppedToolCallIds.map(ConversationJSON.string)),
             "droppedToolResultIds": .array(projection.droppedToolResultIds.map(ConversationJSON.string)),
+            "hollowAssistantIds": .array(projection.hollowAssistantIds.map(ConversationJSON.string)),
+            // What we expect of pi: whether opening the file at its last line takes FlowDown's branch (the check
+            // compares this with what pi does, and counts the files where it does not).
+            "piLastLineOnActiveBranch": .bool(piLastLinePath(tree) == livePath(tree)),
             "title": tree.title.map(ConversationJSON.string) ?? .null,
         ])
         let url = packageURL.deletingLastPathComponent().appendingPathComponent(packageURL.lastPathComponent + ".projection.json")

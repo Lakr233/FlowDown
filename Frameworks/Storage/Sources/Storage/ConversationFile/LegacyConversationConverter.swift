@@ -314,6 +314,11 @@ public enum LegacyConversationConverter {
     // MARK: Convert
 
     public static func convert(_ snapshot: LegacyConversationSnapshot, models: @escaping ModelLookup) throws -> ConvertedConversation {
+        try convert(snapshot, models: models, encode: ConversationLine.init(encoding:))
+    }
+
+    /// `encode` writes every record's line (tests make one record fail to check that the whole conversation does).
+    static func convert(_ snapshot: LegacyConversationSnapshot, models: @escaping ModelLookup, encode: @escaping (ConversationEntry) throws -> ConversationLine) throws -> ConvertedConversation {
         let conversation = snapshot.conversation
         let conversationId = conversation.objectId.lowercased()
         let creationMs = ConversationTimestamp.milliseconds(of: conversation.creation)
@@ -321,7 +326,7 @@ public enum LegacyConversationConverter {
         if conversation.removed {
             return ConvertedConversation(conversationId: conversationId, creationMilliseconds: creationMs, relativePath: relativePath, jsonl: Data(), attachments: [:], isDeleted: true)
         }
-        var builder = Builder(conversationId: conversationId, models: models)
+        var builder = Builder(conversationId: conversationId, models: models, encode: encode)
         try builder.build(snapshot)
         let header = PISessionHeader(id: conversationId, timestamp: ConversationTimestamp.string(milliseconds: creationMs))
         let contents = try ConversationFileContents(header: ConversationLine(encoding: header), lines: ConversationMerge.ordered(builder.lines))
@@ -334,16 +339,31 @@ public enum LegacyConversationConverter {
     struct Builder {
         let conversationId: String
         let models: ModelLookup
+        let encode: (ConversationEntry) throws -> ConversationLine
         var lines: [ConversationLine] = []
         var files: [String: Data] = [:]
         var usedIds: Set<String> = []
         /// Last record of the chain: (id, timestamp ms).
         var chainEnd: (id: String, ms: Int64)?
         var recordTimes: [String: Int64] = [:]
+        /// Synthesized `<group>.call` records: stand-ins for a reply this device does not have. The record after one gets
+        /// no `fd.pts` (see `parentTime`).
+        var standIns: Set<String> = []
 
-        init(conversationId: String, models: @escaping ModelLookup) {
+        init(conversationId: String, models: @escaping ModelLookup, encode: @escaping (ConversationEntry) throws -> ConversationLine) {
             self.conversationId = conversationId
             self.models = models
+            self.encode = encode
+        }
+
+        /// `fd.pts` of a record hung on `parent`: the parent's time, except under a stand-in `<group>.call`. That place
+        /// is a guess (the real reply is on another device), so it gets no `fd.pts`: when the rows are otherwise the
+        /// same, the version from a device that has the reply (whose `fd.pts` is the reply's time) wins the merge, and
+        /// the results hang under the real reply. The stand-in is then left with no results: a hollow assistant, neither
+        /// shown nor sent (`ConversationTree.isCallOnly`).
+        func parentTime(_ parent: (id: String, ms: Int64)?) -> Int64? {
+            guard let parent, !standIns.contains(parent.id) else { return nil }
+            return parent.ms
         }
 
         struct Group {
@@ -438,7 +458,11 @@ public enum LegacyConversationConverter {
                             message["fd"] = .object(["toolCallGroup": .string(name)])
                             keepsCalls = true
                         }
-                        appendErased(info, message: message, keepToolCalls: keepsCalls)
+                        // Owner by position only (metadata cleared): a guess, which is wrong when the rows between it and
+                        // the group (the next turn and the real reply) never reached this device. No `fd.pts` then, so a
+                        // device that has those rows, where this reply holds no calls, wins the merge when the deletion
+                        // time is the same, and no call id is left twice in the file.
+                        appendErased(info, message: message, keepToolCalls: keepsCalls, guessed: keepsCalls && info.groupByPosition)
                         continue
                     }
                     let group = info.group.flatMap { groups[$0] }
@@ -464,10 +488,12 @@ public enum LegacyConversationConverter {
                 }
             }
             var wroteVersion = false
+            var latestVersion: Int64 = .min
             for (info, replyId) in replies {
                 // Versions are siblings of the reply: same parent, which is nil when the reply is the first record.
                 guard let replyLine = lines.first(where: { $0.id == replyId }) else { continue }
                 let parent = replyLine.parentId
+                let parentEnd = parent.flatMap { id in recordTimes[id].map { (id: id, ms: $0) } }
                 for version in info.previousVersions {
                     let id = version.id.lowercased()
                     guard usedIds.insert(id).inserted else { continue }
@@ -483,20 +509,23 @@ public enum LegacyConversationConverter {
                     )
                     let entry = ConversationEntry(
                         id: id, parentId: parent, timestamp: ConversationTimestamp.string(milliseconds: ms),
-                        fd: EntryFD(rev: info.modifiedMs, pts: parent.flatMap { recordTimes[$0] }), body: .message(.assistant(message)),
+                        fd: EntryFD(rev: info.modifiedMs, pts: parentTime(parentEnd)), body: .message(.assistant(message)),
                     )
                     // A record that does not encode fails the conversation instead of leaving the file a record short.
-                    try lines.append(ConversationLine(encoding: entry))
+                    try lines.append(encode(entry))
                     recordTimes[id] = ms
                     wroteVersion = true
+                    latestVersion = max(latestVersion, ms)
                 }
             }
             if wroteVersion, let end = chainEnd {
                 // No `fd.rev`: between devices only `fd.pts` (the time of the chain end it hangs on) decides, so the
                 // select of the longer chain wins and stays the leaf. A rev from the rows' modified times would let a
                 // device that misses the newest rows win with a later edit elsewhere, and leave a fake fork.
+                // 1 ms after the chain end and after every version: a version dated later than the last row (its
+                // `createdAt` comes from metadata) would otherwise be the latest entry, and so the leaf.
                 try append(
-                    id: conversationId + ".select", ms: end.ms + 1, rev: nil,
+                    id: conversationId + ".select", ms: max(end.ms, latestVersion) + 1, rev: nil,
                     body: .custom(customType: ConversationFileFormat.CustomType.select, data: nil),
                 )
             }
@@ -526,17 +555,18 @@ public enum LegacyConversationConverter {
             let parent = chainEnd
             let entry = ConversationEntry(
                 id: id, parentId: parent?.id, timestamp: ConversationTimestamp.string(milliseconds: ms),
-                fd: EntryFD(rev: rev, pts: parent?.ms), body: body,
+                fd: EntryFD(rev: rev, pts: parentTime(parent)), body: body,
             )
-            let line = try ConversationLine(encoding: entry)
+            let line = try encode(entry)
             usedIds.insert(id)
             lines.append(line)
             chainEnd = (id, ms)
             recordTimes[id] = ms
         }
 
-        /// A removed row: the erased form of a record with its id, parent, time and role.
-        mutating func appendErased(_ info: RowInfo, id: String? = nil, ms: Int64? = nil, rev: Int64? = nil, type: String = ConversationFileFormat.EntryType.message, message: [String: ConversationJSON]? = nil, extra: [String: ConversationJSON] = [:], keepToolCalls: Bool = false) {
+        /// A removed row: the erased form of a record with its id, parent, time and role. `guessed`: the record's content
+        /// is a guess (see the removed assistant in `build`), so it gets no `fd.pts`.
+        mutating func appendErased(_ info: RowInfo, id: String? = nil, ms: Int64? = nil, rev: Int64? = nil, type: String = ConversationFileFormat.EntryType.message, message: [String: ConversationJSON]? = nil, extra: [String: ConversationJSON] = [:], keepToolCalls: Bool = false, guessed: Bool = false) {
             let id = id ?? info.recordId
             let ms = ms ?? info.ms
             guard usedIds.insert(id).inserted else { return }
@@ -545,7 +575,7 @@ public enum LegacyConversationConverter {
                 "type": .string(type), "id": .string(id), "parentId": parent.map { .string($0.id) } ?? .null,
                 "timestamp": .string(ConversationTimestamp.string(milliseconds: ms)),
             ]
-            if let pts = parent?.ms { fields["fd"] = .object(["pts": .int(pts)]) }
+            if !guessed, let pts = parentTime(parent) { fields["fd"] = .object(["pts": .int(pts)]) }
             if var message {
                 message["timestamp"] = .int(ms)
                 fields["message"] = .object(message)
@@ -663,12 +693,15 @@ public enum LegacyConversationConverter {
         }
 
         /// A group with no assistant row on this device (not synced here): its calls in `<group>.call`, 1 ms before the
-        /// group's first row. A removed assistant row owns its group instead (erased with the calls kept, see `Group`).
+        /// group's first row, a stand-in for the reply (`standIns`). A removed assistant row owns its group instead (erased
+        /// with the calls kept, see `Group`).
         mutating func appendGroupCall(group: String, _ value: Group, time: Int64) throws {
             let content = callBlocks(value.calls)
             let rev = value.toolRows.map(\.modifiedMs).max() ?? 0
             let message = PIAssistantMessage(content: content, api: "", provider: "", model: "", stopReason: "toolUse", timestamp: time, fd: MessageFD(toolCallGroup: group))
-            try append(id: group.lowercased() + ".call", ms: time, rev: rev, body: .message(.assistant(message)))
+            let id = group.lowercased() + ".call"
+            try append(id: id, ms: time, rev: rev, body: .message(.assistant(message)))
+            standIns.insert(id)
         }
 
         /// toolHint and webSearch rows: the toolResult (row id), and for rows outside a group the assistant record

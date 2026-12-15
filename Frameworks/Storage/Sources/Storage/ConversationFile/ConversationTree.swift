@@ -9,6 +9,21 @@ public struct ConversationTree: Sendable {
     /// Lines in file order.
     public let lines: [ConversationLine]
     public let entries: [ConversationEntry]
+    /// The active leaf: the last entry in the canonical line order (`ConversationMerge.ordered`: a parent before its
+    /// children, then by (timestamp, id)) that is neither a side entry nor erased. When every candidate is erased, the
+    /// last entry that is not a side entry (deterministic; nothing on that branch is shown or sent). Worked out once,
+    /// when the tree is built.
+    ///
+    /// Timestamps grow down a branch, so this is the latest (timestamp, id) entry, except that an entry written in the
+    /// same millisecond as its parent comes after it whatever the ids: a reply never loses to the hint it hangs on.
+    ///
+    /// pi opens a file at its last line. That line is on this branch only when the file is in canonical order (as the
+    /// converter and merging write it) and the newest entries are not erased on another branch. Two cases where it is
+    /// not: a file appended to without sorting again, whose last line can be older than an entry above it; and a file
+    /// whose latest retry was deleted (its erased line, or a title under it, is the last line: pi stops there, FlowDown
+    /// at the reply before it). A writer that leaves the last line off this branch appends a `flowdown.select` under
+    /// this leaf, so pi opens the file on the same branch (mapping v4).
+    public let activeLeafId: String?
     private let indexById: [String: Int]
     private let childIndexes: [String: [Int]]
 
@@ -32,6 +47,7 @@ public struct ConversationTree: Sendable {
             if let parent = entry.parentId { children[parent, default: []].append(position) }
         }
         childIndexes = children
+        activeLeafId = Self.activeLeaf(lines: lines, entries: entries, indexById: index)
     }
 
     public init(data: Data) { self.init(contents: .parse(data)) }
@@ -72,21 +88,26 @@ public struct ConversationTree: Sendable {
     /// Takes part in the projection and the view: not erased, or an erased assistant that keeps its tool calls.
     public static func isInContext(_ entry: ConversationEntry) -> Bool { !entry.isErased || keepsToolCalls(entry) }
 
+    /// An assistant message (raw JSON) whose content is tool calls and nothing else: no text, no reasoning. Such a
+    /// message is "hollow" where none of its calls is answered in its window (see `pairToolCalls`): it is then neither
+    /// shown nor sent, and it makes no fork (`entriesWithLiveSubtree`). Two records end up like that after merging:
+    /// the stand-in `<group>.call` of a device that never got the reply, once the results hang under the real reply;
+    /// and an erased reply that a device took for a group's owner by position, if its version wins.
+    static func isCallOnly(_ message: ConversationJSON) -> Bool {
+        guard message["role"]?.stringValue == "assistant", let content = message["content"]?.arrayValue, !content.isEmpty else { return false }
+        return content.allSatisfy { $0["type"]?.stringValue == "toolCall" }
+    }
+
     static func timeKey(_ entry: ConversationEntry) -> ConversationMerge.SortKey {
         ConversationMerge.SortKey(time: ConversationTimestamp.milliseconds(of: entry.timestamp) ?? .min, id: Array(entry.id.utf8))
     }
 
-    /// The active leaf: the last entry in the canonical line order (`ConversationMerge.ordered`: a parent before its
-    /// children, then by (timestamp, id)) that is neither a side entry nor erased. When every candidate is erased, the
-    /// last entry that is not a side entry (deterministic; nothing on that branch is shown or sent).
-    /// Timestamps grow down a branch, so this is the latest (timestamp, id) entry, except that an entry written in the
-    /// same millisecond as its parent comes after it whatever the ids: a reply never loses to the hint it hangs on. A
-    /// file we write is in this order, so pi, which opens a file at its last line, takes the same branch.
-    public var activeLeafId: String? {
+    /// See `activeLeafId`.
+    static func activeLeaf(lines: [ConversationLine], entries: [ConversationEntry], indexById: [String: Int]) -> String? {
         var lastErased: String?
         for line in ConversationMerge.ordered(lines).reversed() {
-            guard let id = line.id, let entry = entry(id: id), !Self.isSideEntry(entry) else { continue }
-            if !entry.isErased { return id }
+            guard let id = line.id, let position = indexById[id], !isSideEntry(entries[position]) else { continue }
+            if !entries[position].isErased { return id }
             if lastErased == nil { lastErased = id }
         }
         return lastErased
@@ -107,7 +128,7 @@ public struct ConversationTree: Sendable {
     public var activePath: [ConversationEntry] { path(to: activeLeafId) }
 
     /// Entries on the path with two or more children that lead somewhere: a child counts unless it is a side entry, or
-    /// it and everything below it (side entries aside) are erased.
+    /// it and everything below it (side entries aside) are erased or hollow.
     public func branchPoints(on path: [ConversationEntry]) -> [String] {
         let live = entriesWithLiveSubtree()
         return path.filter { entry in
@@ -115,16 +136,37 @@ public struct ConversationTree: Sendable {
         }.map(\.id)
     }
 
-    /// Ids of the entries whose subtree (the entry included) holds an entry that is neither erased nor a side entry.
+    /// Ids of the entries whose subtree (the entry included) holds an entry that is not erased, not a side entry and not
+    /// a hollow assistant (`isHollow`).
     func entriesWithLiveSubtree() -> Set<String> {
         var live: Set<String> = []
-        for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !entry.isErased && !Self.isSideEntry(entry) {
+        for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !entry.isErased && !Self.isSideEntry(entry) && !isHollow(entry) {
             var current: ConversationEntry? = entry
             while let node = current, live.insert(node.id).inserted {
                 current = node.parentId.flatMap { self.entry(id: $0) }
             }
         }
         return live
+    }
+
+    /// A call-only assistant (`isCallOnly`) in the context none of whose calls is answered below it, on any branch: no
+    /// tool result in the context with one of its call ids comes after it before the next assistant in the context. The
+    /// tree form of the hollow rule in `pairToolCalls`, for forks.
+    func isHollow(_ entry: ConversationEntry) -> Bool {
+        guard Self.isInContext(entry), let message = line(id: entry.id)?.json["message"], Self.isCallOnly(message) else { return false }
+        let calls = Set((message["content"]?.arrayValue ?? []).compactMap { $0["id"]?.stringValue })
+        var stack = children(of: entry.id)
+        var seen: Set<String> = [entry.id]
+        while let node = stack.popLast() {
+            guard seen.insert(node.id).inserted else { continue }
+            if Self.isInContext(node), let reply = line(id: node.id)?.json["message"] {
+                let role = reply["role"]?.stringValue
+                if role == "assistant" { continue }
+                if role == "toolResult", let id = reply["toolCallId"]?.stringValue, calls.contains(id) { return false }
+            }
+            stack += children(of: node.id)
+        }
+        return true
     }
 
     /// The last (in file order) session_info name that is not erased.
@@ -170,6 +212,9 @@ public struct ConversationTree: Sendable {
         public let model: (provider: String, modelId: String)?
         public let droppedToolCallIds: [String]
         public let droppedToolResultIds: [String]
+        /// Hollow assistants left out (`isCallOnly`, none of their calls answered in their window). Their calls are not
+        /// in `droppedToolCallIds`.
+        public let hollowAssistantIds: [String]
         /// Compactions on the path that break a format rule (`ConversationTree.compactionProblem`); they are left out.
         public let invalidCompactionIds: [String]
 
@@ -206,6 +251,7 @@ public struct ConversationTree: Sendable {
             model: settings.model,
             droppedToolCallIds: paired.droppedCalls,
             droppedToolResultIds: paired.droppedResults,
+            hollowAssistantIds: paired.hollowGroups.map { projected[$0].entry.id },
             invalidCompactionIds: invalidCompactions,
         )
     }
@@ -362,8 +408,11 @@ public struct ConversationTree: Sendable {
     /// result comes after its call and before the next assistant). A call stays only when such a result is in the
     /// projection, and a result only when its call stays. Ids are matched within that window only, so providers that
     /// reuse ids such as `call_0` every turn are never paired across turns. Messages keep their slots; only content
-    /// blocks or whole results go.
-    static func pairToolCalls(_ groups: [[ConversationJSON]]) -> (messages: [[ConversationJSON]], droppedCalls: [String], droppedResults: [String]) {
+    /// blocks or whole results go, except a hollow assistant: one that holds only tool calls (`isCallOnly`) none of
+    /// which is answered in its window goes as a whole (nothing empty is shown or sent), and its calls are not counted
+    /// as dropped. Its window still ends the window before it.
+    /// - Returns: `hollowGroups`, the index in `groups` of every hollow assistant left out.
+    static func pairToolCalls(_ groups: [[ConversationJSON]]) -> (messages: [[ConversationJSON]], droppedCalls: [String], droppedResults: [String], hollowGroups: [Int]) {
         // The window of every message: the position (group, index) of the closest assistant before it.
         var windows: [[Int?]] = []
         var answered: [Int: Set<String>] = [:]
@@ -388,14 +437,19 @@ public struct ConversationTree: Sendable {
         }
         var keptCalls: [Int: Set<String>] = [:]
         var droppedCalls: [String] = []
+        var hollowGroups: [Int] = []
         position = 0
-        let withCalls: [[ConversationJSON]] = groups.map { messages in
-            messages.map { message in
+        let withCalls: [[ConversationJSON?]] = groups.enumerated().map { groupIndex, messages in
+            messages.map { message -> ConversationJSON? in
                 defer { position += 1 }
                 guard message["role"]?.stringValue == "assistant", case var .object(fields) = message,
                       let content = fields["content"]?.arrayValue
                 else { return message }
                 let answers = answered[position] ?? []
+                if Self.isCallOnly(message), !content.contains(where: { answers.contains($0["id"]?.stringValue ?? "") }) {
+                    hollowGroups.append(groupIndex)
+                    return nil
+                }
                 var changed = false
                 let kept = content.filter { block in
                     guard block["type"]?.stringValue == "toolCall" else { return true }
@@ -415,15 +469,16 @@ public struct ConversationTree: Sendable {
         }
         var droppedResults: [String] = []
         let paired: [[ConversationJSON]] = zip(withCalls, windows).map { messages, rowWindows in
-            zip(messages, rowWindows).filter { message, window in
-                guard message["role"]?.stringValue == "toolResult" else { return true }
+            zip(messages, rowWindows).compactMap { message, window in
+                guard let message else { return nil }
+                guard message["role"]?.stringValue == "toolResult" else { return message }
                 let id = message["toolCallId"]?.stringValue ?? ""
-                if let window, keptCalls[window]?.contains(id) == true { return true }
+                if let window, keptCalls[window]?.contains(id) == true { return message }
                 droppedResults.append(id)
-                return false
-            }.map { $0.0 }
+                return nil
+            }
         }
-        return (paired, droppedCalls, droppedResults)
+        return (paired, droppedCalls, droppedResults, hollowGroups)
     }
 
     // MARK: Display
@@ -432,8 +487,8 @@ public struct ConversationTree: Sendable {
     /// assistant that keeps its tool calls shows just the calls), not side entries and not context edits. Messages show
     /// their latest context edit (mapping v2 section 6: our view shows the edited text; a `null` replacement hides the
     /// message, as it leaves pi's context). Assistant tool calls and tool results are paired the same way as the
-    /// projection (no compaction cut for display). Other entries (hints, legacy steps, select markers, …) come with
-    /// `message == nil` and their data on `entry`.
+    /// projection (no compaction cut for display), so a hollow assistant is not shown. Other entries (hints, legacy
+    /// steps, select markers, …) come with `message == nil` and their data on `entry`.
     public struct DisplayItem: Sendable {
         public let entry: ConversationEntry
         public let message: PIAgentMessage?
