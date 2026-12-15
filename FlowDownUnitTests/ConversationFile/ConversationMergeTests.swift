@@ -157,38 +157,54 @@ struct ConversationMergeTests {
         #expect(ConversationErasure.erase(ids: ["a1"], rev: 99, in: file) == erased)
     }
 
-    /// Review round 5: two devices erase the same reply at the same time (same `fd.rev` and `fd.pts`), one keeping the
-    /// calls (the converter rebuilt them from its tool rows) and an empty model, the other the model but no calls. The
-    /// version with the calls wins, though its empty `api` sorts below the other's, so the results under the reply keep
-    /// their calls; with a later deletion the rev still decides.
+    /// Review rounds 5 and 6: devices erase the same reply at the same time (same `fd.rev` and `fd.pts`) and differ only
+    /// in what they could keep: the calls the converter rebuilt from their tool rows (all, some or none) and the model
+    /// (from metadata one device had already cleared). The copy that kept more calls wins, whatever its bytes: by bytes
+    /// the model's copy (no calls) would beat the empty `api`, a copy with just `call-1` would beat `[call-1, call-2]`
+    /// (`]` after `call-1` sorts above `,`), and one with just `call-2` would too. So the results under the reply keep
+    /// their calls. With the same number of calls the bytes decide; a later deletion still wins by rev.
     @Test
-    func `between two erasures of a reply at the same rev, the one that kept its tool calls wins`() throws {
-        func reply(api: String, calls: Bool) -> ConversationEntry {
-            let call = PIToolCallContent(id: "call-1", name: "search", arguments: .object([:]), fd: BlockFD(argumentsText: "{}"))
+    func `between erasures of a reply at the same rev, the one that kept more tool calls wins`() throws {
+        func reply(api: String, calls: [String]) -> ConversationEntry {
+            let blocks = calls.map { PIContentBlock.toolCall(PIToolCallContent(id: $0, name: "search", arguments: .object([:]), fd: BlockFD(argumentsText: "{}"))) }
             return ConversationEntry(
                 id: "r", parentId: "u", timestamp: Self.ts(5), fd: EntryFD(rev: 5, pts: 1),
                 body: .message(.assistant(PIAssistantMessage(
-                    content: [.text(PITextContent(text: "reply"))] + (calls ? [.toolCall(call)] : []), api: api, provider: api, model: api,
-                    stopReason: calls ? "toolUse" : "stop", timestamp: 5, fd: calls ? MessageFD(toolCallGroup: "g") : nil,
+                    content: [.text(PITextContent(text: "reply"))] + blocks, api: api, provider: api, model: api,
+                    stopReason: calls.isEmpty ? "stop" : "toolUse", timestamp: 5, fd: calls.isEmpty ? nil : MessageFD(toolCallGroup: "g"),
                 ))),
             )
         }
+        func result(_ id: String, call: String, parent: String, ms: Int64) -> ConversationEntry {
+            ConversationEntry(
+                id: id, parentId: parent, timestamp: Self.ts(ms), fd: EntryFD(rev: ms),
+                body: .message(.toolResult(PIToolResultMessage(toolCallId: call, toolName: "search", content: [.text(PITextContent(text: "found \(call)"))], isError: false, timestamp: ms))),
+            )
+        }
         let user = Self.message("u", parent: nil, ms: 1, text: "question", rev: 1)
-        let result = ConversationEntry(
-            id: "t", parentId: "r", timestamp: Self.ts(6), fd: EntryFD(rev: 6),
-            body: .message(.toolResult(PIToolResultMessage(toolCallId: "call-1", toolName: "search", content: [.text(PITextContent(text: "found"))], isError: false, timestamp: 6))),
-        )
-        let withCalls = ConversationErasure.erase(ids: ["r"], rev: 50, in: try Self.file([user, reply(api: "", calls: true), result]))
-        let withModel = ConversationErasure.erase(ids: ["r"], rev: 50, in: try Self.file([user, reply(api: "openai-completions", calls: false)]))
-        let callsLine = try #require(FDConv.entry(withCalls, id: "r"))
-        let modelLine = try #require(FDConv.entry(withModel, id: "r"))
-        #expect(callsLine.canonicalData().lexicographicallyPrecedes(modelLine.canonicalData()), "by bytes the model's version would win")
-        let merged = try Self.expectAlgebra([withCalls, withModel])
-        #expect(FDConv.entry(merged, id: "r") == callsLine)
-        #expect(FDConv.orphanToolResults(ConversationTree(data: merged)).isEmpty)
+        func erased(_ entries: [ConversationEntry], rev: Int64 = 50) throws -> Data { ConversationErasure.erase(ids: ["r"], rev: rev, in: try Self.file([user] + entries)) }
+        let both = try erased([reply(api: "", calls: ["call-1", "call-2"]), result("t1", call: "call-1", parent: "r", ms: 6), result("t2", call: "call-2", parent: "t1", ms: 7)])
+        let first = try erased([reply(api: "", calls: ["call-1"]), result("t1", call: "call-1", parent: "r", ms: 6)])
+        let second = try erased([reply(api: "", calls: ["call-2"]), result("t2", call: "call-2", parent: "r", ms: 7)])
+        let none = try erased([reply(api: "openai-completions", calls: [])])
+        let bothLine = try #require(FDConv.entry(both, id: "r"))
+        for (name, other) in [("call-1 only", first), ("call-2 only", second), ("no calls", none)] {
+            let line = try #require(FDConv.entry(other, id: "r"))
+            #expect(bothLine.canonicalData().lexicographicallyPrecedes(line.canonicalData()), "by bytes the copy with \(name) would win")
+        }
+        for files in [[both, first], [both, second], [both, none], [both, first, second], [both, first, second, none]] {
+            let merged = try Self.expectAlgebra(files)
+            #expect(FDConv.entry(merged, id: "r") == bothLine, "\(files.count) copies")
+            let tree = ConversationTree(data: merged)
+            #expect(FDConv.orphanToolResults(tree).isEmpty)
+            #expect(tree.projection(leafId: "t2").droppedToolResultIds.isEmpty)
+        }
+        // One call each against none: the copy with a call wins. One call each: the bytes decide (call-2 sorts above).
+        #expect(FDConv.entry(try Self.expectAlgebra([first, none]), id: "r") == FDConv.entry(first, id: "r"))
+        #expect(FDConv.entry(try Self.expectAlgebra([first, second]), id: "r") == FDConv.entry(second, id: "r"))
         // A later deletion still wins by rev, calls or not.
-        let later = ConversationErasure.erase(ids: ["r"], rev: 60, in: try Self.file([user, reply(api: "openai-completions", calls: false)]))
-        #expect(FDConv.entry(try Self.expectAlgebra([withCalls, later]), id: "r")?["message"]?["content"] == .array([]))
+        let later = try erased([reply(api: "openai-completions", calls: [])], rev: 60)
+        #expect(FDConv.entry(try Self.expectAlgebra([both, later]), id: "r")?["message"]?["content"] == .array([]))
     }
 
     @Test

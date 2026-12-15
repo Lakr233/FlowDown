@@ -33,8 +33,10 @@ public struct ConversationTree: Sendable {
     private let childIndexes: [String: [Int]]
     /// Per entry (by position): the leaf its branch opens at (see `activeLeafId`, from that entry down), or -1.
     private var branchLeaf: [Int] = []
-    /// Per entry (by position): whether its branch leads somewhere (see `branchPoints`).
+    /// Per entry (by position): whether its branch leads somewhere (see `branches(at:)`).
     private var leadsSomewhere: [Bool] = []
+    /// Per entry (by position): its place in the canonical line order (`ConversationMerge.ordered`), or -1.
+    private var canonicalRank: [Int] = []
 
     public init(contents: ConversationFileContents) {
         header = contents.header
@@ -59,6 +61,7 @@ public struct ConversationTree: Sendable {
         let branches = indexBranches()
         branchLeaf = branches.leaf
         leadsSomewhere = branches.leads
+        canonicalRank = branches.rank
         activeLeafId = branches.activeLeaf
     }
 
@@ -130,17 +133,35 @@ public struct ConversationTree: Sendable {
 
     public var activePath: [ConversationEntry] { path(to: activeLeafId) }
 
-    /// Entries on the path with two or more children that lead somewhere. A child leads somewhere when the view at the
-    /// leaf its branch opens at (`leafId(below:)`) shows that child or an entry below it: a branch that is erased, a
-    /// side entry, a hollow reply, or a reply a context edit left hollow shows nothing of its own, so it is no fork.
+    /// Entries on the path with two or more branches (`branches(at:)`).
     public func branchPoints(on path: [ConversationEntry]) -> [String] {
         path.filter { entry in
             (childIndexes[entry.id] ?? []).filter { leadsSomewhere[$0] }.count >= 2
         }.map(\.id)
     }
 
+    /// A branch a switch can open: a child of the entry it hangs on, and the leaf to select for it.
+    public struct Branch: Sendable, Equatable {
+        /// The child the branch starts with.
+        public let entryId: String
+        /// The leaf the branch opens at (`leafId(below: entryId)`).
+        public let leafId: String
+    }
+
+    /// The branches at an entry, what a switch there offers: its children that lead somewhere, oldest first (canonical
+    /// line order). A child leads somewhere when the view at the leaf its branch opens at shows that child or an entry
+    /// below it. A branch that is erased, a side entry, a hollow reply, or a reply a context edit left hollow shows
+    /// nothing of its own: it is left out, even where `leafId(below:)` names a leaf under it (a context edit below a
+    /// reply it emptied). An entry with two or more branches is a branch point (`branchPoints`).
+    public func branches(at entryId: String) -> [Branch] {
+        (childIndexes[entryId] ?? [])
+            .filter { leadsSomewhere[$0] }
+            .sorted { canonicalRank[$0] < canonicalRank[$1] }
+            .map { Branch(entryId: entries[$0].id, leafId: entries[branchLeaf[$0]].id) }
+    }
+
     /// The leaf the branch from `entryId` opens at: as `activeLeafId`, from that entry down. Nil when nothing below it
-    /// (the entry included) is live.
+    /// (the entry included) is live. A leaf here does not make the entry a branch (see `branches(at:)`).
     public func leafId(below entryId: String) -> String? {
         guard let position = indexById[entryId], branchLeaf[position] >= 0 else { return nil }
         return entries[branchLeaf[position]].id
@@ -157,7 +178,7 @@ public struct ConversationTree: Sendable {
     /// active leaf from the roots. Context edits and results that answer nothing are rare: the view is built (once per
     /// leaf) only for a leaf with a context edit on its path, or a tool result; any other live entry is shown at the end
     /// of its own branch.
-    func indexBranches() -> (leaf: [Int], leads: [Bool], activeLeaf: String?) {
+    func indexBranches() -> (leaf: [Int], leads: [Bool], rank: [Int], activeLeaf: String?) {
         let count = entries.count
         var rank = [Int](repeating: -1, count: count)
         var byRank: [Int] = []
@@ -220,12 +241,12 @@ public struct ConversationTree: Sendable {
         for position in byRank where parentPosition(position) == nil {
             if leads[position], pick < 0 || latest[position] > latest[pick] { pick = position }
         }
-        if pick >= 0 { return (leaf, leads, entries[leaf[pick]].id) }
+        if pick >= 0 { return (leaf, leads, rank, entries[leaf[pick]].id) }
         // No root leads somewhere: the latest live entry.
-        if let latestLive = latest.max(), latestLive >= 0 { return (leaf, leads, entries[byRank[latestLive]].id) }
+        if let latestLive = latest.max(), latestLive >= 0 { return (leaf, leads, rank, entries[byRank[latestLive]].id) }
         // Nothing live: the last entry that is not a side entry.
         let fallback = byRank.last { !Self.isSideEntry(entries[$0]) }
-        return (leaf, leads, fallback.map { entries[$0].id })
+        return (leaf, leads, rank, fallback.map { entries[$0].id })
     }
 
     /// Whether the view at the end of a live entry's own branch shows it, for a branch without a context edit (decided

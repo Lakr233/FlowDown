@@ -460,7 +460,8 @@ public enum LegacyConversationConverter {
                         if let name = info.group, let value = groups[name], value.owner == nil, value.removedOwner === info, !value.calls.isEmpty {
                             // The deleted reply owned the group: its calls, rebuilt from the tool rows, stay on the erased
                             // record, as when a reply is deleted today. The results hang under this record on every device,
-                            // so a device that kept the reply merges with this one without a fork.
+                            // so a device that kept the reply merges with this one without a fork. A device missing some of
+                            // the tool rows rebuilds fewer calls: its copy loses to one with more (`ConversationMerge`).
                             message["content"] = try .array(callBlocks(value.calls).map { try ConversationJSONCoding.encode($0) })
                             message["fd"] = .object(["toolCallGroup": .string(name)])
                             keepsCalls = true
@@ -471,8 +472,8 @@ public enum LegacyConversationConverter {
                         // then hangs on it without `fd.pts` (`parentTime`): a device with the real reply, or with a
                         // stand-in further down, wins with that row, and this reply, left without results, is hollow. It
                         // keeps its calls, so the rows that hang on it in the merge always find them: against the same
-                        // deletion from a device that kept the model but has no calls, the version with the calls wins
-                        // (`ConversationMerge.keepsCallsErased`).
+                        // deletion from a device with fewer of the group's rows (fewer calls, or none and the model), the
+                        // version with more calls wins (`ConversationMerge.keptCallCount`).
                         if keepsCalls, info.groupByPosition { guessedOwners.insert(info.recordId) }
                         continue
                     }

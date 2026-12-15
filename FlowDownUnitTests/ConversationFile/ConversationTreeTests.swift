@@ -546,6 +546,7 @@ struct ConversationTreeTests {
         #expect(tree.displayItems().map(\.entry.id) == ["u1", "a1"])
         #expect(Self.roles(tree.projection().messages) == ["user", "assistant"])
         #expect(tree.branchPoints(on: tree.activePath).isEmpty, "the hollow assistant is no fork")
+        #expect(tree.branches(at: "u1") == [ConversationTree.Branch(entryId: "a1", leafId: "a1")], "a switch at u1 offers only a1")
         try FDConv.export("hollow-reply-written-last", jsonl: M.file(entries), conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
 
         let deeper = try Self.tree([
@@ -583,10 +584,19 @@ struct ConversationTreeTests {
         #expect(nulled.activeLeafId == "a1")
         #expect(nulled.branchPoints(on: nulled.activePath).isEmpty, "x's branch shows nothing: no fork")
         #expect(nulled.displayItems().map(\.entry.id) == ["u1", "a1"])
+        // Review round 6, item 2: below x there is a leaf, but x is no branch a switch at u1 can offer.
+        #expect(nulled.leafId(below: "x") == "e")
+        #expect(nulled.branches(at: "u1").map(\.entryId) == ["a1"])
+        #expect(nulled.branches(at: "u1") == [ConversationTree.Branch(entryId: "a1", leafId: "a1")])
         try FDConv.export("context-edit-leaves-reply-hollow", jsonl: M.file(nulledEntries), conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
 
         let edited = try Self.tree(base + [Self.entry("e", parent: "r", ms: 5, .contextEdit(targetId: "r", replacement: ConversationContextReplacement(content: .text("short"))))])
         #expect(edited.activeLeafId == "e" && edited.branchPoints(on: edited.activePath) == ["u1"])
+        #expect(edited.branches(at: "u1") == [
+            ConversationTree.Branch(entryId: "a1", leafId: "a1"), ConversationTree.Branch(entryId: "x", leafId: "e"),
+        ], "oldest first, each with the leaf to select")
+        #expect(edited.branches(at: "x") == [ConversationTree.Branch(entryId: "r", leafId: "e")])
+        #expect(edited.branches(at: "e").isEmpty && edited.branches(at: "missing").isEmpty)
         #expect(edited.displayItems().map(\.entry.id) == ["u1", "x", "r"])
         #expect(edited.projection().hollowAssistantIds.isEmpty)
     }

@@ -845,7 +845,7 @@ struct LegacyConverterTests {
     /// device that misses the tool rows would win with a version that holds no calls, Ato's examples below); the row hung
     /// on it has no `fd.pts`, so the device with the rows wins with its version of the row: after merging, in any order,
     /// the results hang under the real reply and nothing empty is shown or sent. The deleted reply keeps the guessed
-    /// calls (equal ranks: the version that keeps tool calls wins) and is left hollow: out of the view and the request,
+    /// calls (equal ranks: the version that kept more tool calls wins) and is left hollow: out of the view and the request,
     /// no fork, no call dropped. Each call id is then in the file twice, once on the hollow reply. The same when the
     /// guessing device deleted the reply later.
     @Test
@@ -1103,12 +1103,131 @@ struct LegacyConverterTests {
         Self.expectResultsKept(tree, calls: ["call_1", "call_2"], "split")
         #expect(tree.branchPoints(on: tree.activePath) == ids([a1]), "u2's branch is a fork at a1")
         #expect(tree.children(of: u2.lowercased()).map(\.id) == ["group-t.call"])
+        // Review round 6, item 2: what a switch at a1 offers, oldest first, with the leaf to select; nothing at u2, whose
+        // only child is the hollow stand-in.
+        #expect(tree.branches(at: a1.lowercased()) == [
+            ConversationTree.Branch(entryId: u2.lowercased(), leafId: u2.lowercased()),
+            ConversationTree.Branch(entryId: r.lowercased(), leafId: next.lowercased()),
+        ])
+        #expect(tree.branches(at: u2.lowercased()).isEmpty)
         // Switched to: the view shows the question; the stand-in below it is hollow, neither shown nor sent.
         for leaf in [u2.lowercased(), "group-t.call"] {
             #expect(tree.displayItems(leafId: leaf).map(\.entry.id) == ids([u1, a1, u2]))
             #expect(tree.projection(leafId: leaf).messages.compactMap { $0["role"]?.stringValue } == ["user", "assistant", "user"])
         }
         try FDConv.export("split-turn-merged", jsonl: merged, conversationId: convertedA.conversationId, creationMilliseconds: convertedA.creationMilliseconds)
+    }
+
+    // MARK: Review Round 6
+
+    /// Ato round 6: a reply r that called two tools (t1, t2), deleted on every device at the same time with its metadata
+    /// kept (r still names its group) or cleared (the owner is then found by position), then the answer and a follow-up.
+    static func deletedTwoCallReplyRows(clearMetadata: Bool) -> (factory: LegacyFactory, ids: [String: String]) {
+        var f = LegacyFactory(title: "Deleted reply with two calls")
+        var ids: [String: String] = [:]
+        ids["u1"] = f.add("user", "Look up two things.")
+        ids["r"] = f.add("assistant", "Looking them up.", metadata: ["tool_call_group": "GROUP-T", "model_id": "cloud-model"])
+        ids["t1"] = toolRow(&f, call: "call_1", index: 0)
+        ids["t2"] = toolRow(&f, call: "call_2", index: 1)
+        ids["answer"] = f.add("assistant", "Here are both.", metadata: ["model_id": "cloud-model"])
+        ids["next"] = f.add("user", "Thanks.")
+        f.remove(ids["r"]!, at: deletionTime(f), clearMetadata: clearMetadata)
+        return (f, ids)
+    }
+
+    /// Ato round 6: copies of a deleted reply that each kept the calls their device could rebuild. A has every row and
+    /// keeps [call_1, call_2]; B misses t2 and keeps [call_1]; C misses t1 and keeps [call_2]. By bytes B's copy beats A's
+    /// (`]` after call_1 sorts above `,`) and so does C's (call_2 above call_1), which left a result of A's without its
+    /// call. The copy with more calls wins: merged with A in any order and grouping, the merge is A's file and both
+    /// results stay paired, metadata kept or cleared. B and C alone cannot keep both (neither copy has both calls): one
+    /// result is left on a branch of its own under the reply, which shows nothing, and the active branch sends the other.
+    @Test
+    func `round 6: of copies of a deleted reply, the one that kept more calls wins`() throws {
+        for clearMetadata in [false, true] {
+            let (a, ids) = Self.deletedTwoCallReplyRows(clearMetadata: clearMetadata)
+            let id = ids.mapValues { $0.lowercased() }
+            var b = a
+            b.drop(ids["t2"]!)
+            var c = a
+            c.drop(ids["t1"]!)
+            let label = "metadata \(clearMetadata ? "cleared" : "kept")"
+            let convertedA = try Self.convert(a)
+            let fileA = convertedA.jsonl
+            let fileB = try Self.convert(b).jsonl
+            let fileC = try Self.convert(c).jsonl
+            let lines = try [fileA, fileB, fileC].map { try Self.line($0, ids["r"]!) }
+            #expect(lines.map { Self.blocks($0, type: "toolCall").compactMap { $0["id"]?.stringValue } } == [["call_1", "call_2"], ["call_1"], ["call_2"]], "\(label)")
+            #expect(Set(lines.map { $0["fd"]?["rev"] }).count == 1 && Set(lines.map { $0["fd"]?["pts"] }).count == 1, "same deletion, same place (\(label))")
+            #expect(lines[0].canonicalData().lexicographicallyPrecedes(lines[1].canonicalData()), "by bytes B's copy would win (\(label))")
+            #expect(lines[0].canonicalData().lexicographicallyPrecedes(lines[2].canonicalData()), "by bytes C's copy would win (\(label))")
+            for (name, files) in [("A and B", [fileA, fileB]), ("A and C", [fileA, fileC]), ("A, B and C", [fileA, fileB, fileC])] {
+                let merged = try ConversationMergeTests.expectAlgebra(files)
+                #expect(merged == fileA, "A has every row: the merge is A's file (\(name), \(label))")
+                let tree = ConversationTree(data: merged)
+                Self.expectResultsKept(tree, calls: ["call_1", "call_2"], "\(name), \(label)")
+                #expect(tree.activePath.map(\.id) == ["u1", "r", "t1", "t2", "answer", "next"].map { id[$0]! }, "\(name), \(label)")
+                if files.count == 3, !clearMetadata {
+                    try FDConv.export("round6-more-calls-win-merged", jsonl: merged, conversationId: convertedA.conversationId, creationMilliseconds: convertedA.creationMilliseconds)
+                }
+            }
+            let partial = try ConversationMergeTests.expectAlgebra([fileB, fileC])
+            let partialTree = ConversationTree(data: partial)
+            let projection = partialTree.projection()
+            let sent = projection.messages.filter { $0["role"]?.stringValue == "toolResult" }.compactMap { $0["toolCallId"]?.stringValue }
+            #expect(sent.count == 1 && projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty, "B and C: sent \(sent) (\(label))")
+            Self.expectPaired(projection.messages)
+            #expect(FDConv.orphanToolResults(partialTree).count == 1, "B and C: the other result has no call (\(label))")
+            #expect(partialTree.branchPoints(on: partialTree.activePath).isEmpty, "B and C: its branch shows nothing (\(label))")
+        }
+    }
+
+    /// Ato round 6: a group's rev is the latest change of its tool rows, for the real reply and for a stand-in
+    /// `<group>.call` alike, so the reply on one device and the stand-in on another (which never got the reply) have the
+    /// same rev when their tool rows are the same. The rows then rank by `fd.pts`: the results hang under the real reply
+    /// and the stand-in is hollow. Pinned as it is, also with the tool rows changed later on either device: newer rows on
+    /// the device with the reply change nothing; newer rows on the stand-in's device win, the results hang under the
+    /// stand-in, and the real reply, its calls answered nowhere on its branch, shows its text alone as a branch of its own.
+    @Test
+    func `round 6: the real reply and a stand-in at the same group rev, and newer tool rows on either device`() throws {
+        for newer in ["neither", "the reply's device", "the stand-in's device"] {
+            let scenario = LegacyScenarios.toolGroup()
+            let ids = scenario.ids
+            let id = ids.mapValues { $0.lowercased() }
+            var b = scenario.factory
+            var a = b
+            a.drop(ids["owner"]!)
+            let later = b.base.addingTimeInterval(500)
+            for row in ["first", "second"] {
+                if newer == "the reply's device" { b.update(ids[row]!) { $0.modified = later } }
+                if newer == "the stand-in's device" { a.update(ids[row]!) { $0.modified = later } }
+            }
+            let fileA = try Self.convert(a).jsonl
+            let fileB = try Self.convert(b).jsonl
+            let standIn = "group-t.call"
+            let standInRev = try Self.line(fileA, standIn)["fd"]?["rev"]?.int64Value
+            let replyRev = try Self.line(fileB, ids["owner"]!)["fd"]?["rev"]?.int64Value
+            if newer == "neither" {
+                #expect(standInRev != nil && standInRev == replyRev, "the same group rev")
+            }
+            let merged = try ConversationMergeTests.expectAlgebra([fileA, fileB])
+            let tree = ConversationTree(data: merged)
+            let standInWins = newer == "the stand-in's device"
+            let holder = standInWins ? standIn : id["owner"]!
+            #expect(try Self.line(merged, ids["first"]!)["parentId"]?.stringValue == holder, "\(newer)")
+            #expect(tree.activePath.map(\.id) == [id["turn"]!, holder] + ["first", "second", "answer", "next"].map { id[$0]! }, "\(newer)")
+            let projection = tree.projection()
+            #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty && projection.hollowAssistantIds.isEmpty, "\(newer)")
+            Self.expectPaired(projection.messages)
+            #expect(FDConv.orphanToolResults(tree).isEmpty, "\(newer)")
+            if standInWins {
+                #expect(tree.branchPoints(on: tree.activePath) == [id["turn"]!], "the real reply's text is a branch of its own")
+                #expect(tree.displayItems(leafId: id["owner"]!).map(\.entry.id) == [id["turn"]!, id["owner"]!])
+                #expect(tree.projection(leafId: id["owner"]!).droppedToolCallIds == ["call_1", "call_2"])
+            } else {
+                #expect(tree.branchPoints(on: tree.activePath).isEmpty, "\(newer)")
+                #expect(tree.leafId(below: standIn) == nil, "the stand-in is hollow (\(newer))")
+            }
+        }
     }
 
     @Test
