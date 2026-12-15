@@ -15,11 +15,15 @@
 //
 // For each file it checks:
 // - the first line is a version 3 session header and every other line parses;
-// - pi's active path from the last line (how pi opens a file) gives the same messages as from FlowDown's leaf;
+// - pi's active path from the last line (how pi opens a file) gives the same messages as from FlowDown's leaf, erased
+//   entries left out;
 // - pi's projection with FlowDown's erased entries removed equals FlowDown's projection before tool pairing
 //   (`unpairedMessages`), and the entries it comes from are the same;
-// - it counts the erased entries pi would show as empty messages, and the calls FlowDown's pairing drops.
-// Exit status 1 when any file differs.
+// - every tool result pi sends from an entry that is not erased answers a toolCall sent before it (no orphan results,
+//   no empty toolCallId), and every `flowdown.legacyStep` entry stays out of pi's messages;
+// - it counts the erased entries pi would show as empty messages, the legacy steps, and the calls FlowDown's pairing
+//   drops.
+// A package without its projection dump fails. Exit status 1 when any file fails or nothing was checked.
 
 import { plugin } from "bun";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -67,8 +71,9 @@ function findFiles(root: string, name: string, found: string[] = []): string[] {
 	return found;
 }
 
-type Projected = { sourceEntry: { id: string; fd?: { erased?: boolean } }; messages: unknown[] };
-const isErased = (entry: Projected) => entry.sourceEntry.fd?.erased === true;
+type Projected = { sourceEntry: { id: string; type?: string; fd?: { erased?: boolean } }; messages: unknown[] };
+// As in FlowDown: a compaction never counts as erased (it cannot be erased; pi would still compact with it).
+const isErased = (entry: Projected) => entry.sourceEntry.fd?.erased === true && entry.sourceEntry.type !== "compaction";
 
 const results: Record<string, unknown>[] = [];
 let failures = 0;
@@ -80,7 +85,8 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	try {
 		dump = JSON.parse(readFileSync(`${packageDir}.projection.json`, "utf8"));
 	} catch {
-		results.push({ file: name, skipped: "no projection dump" });
+		failures += 1;
+		results.push({ file: name, ok: false, problems: ["no projection dump next to the package"] });
 		continue;
 	}
 	const content = readFileSync(file, "utf8");
@@ -92,11 +98,15 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	if (header?.type !== "session" || header.version !== 3) problems.push("first line is not a version 3 session header");
 	const entries = fileEntries.filter((entry: { type: string }) => entry.type !== "session");
 
-	// How pi opens the file: the last line is the leaf.
-	const piContext = pi.buildSessionContext(entries);
+	// How pi opens the file: the last line is the leaf. That branch must be FlowDown's once erased entries are left out:
+	// when the newest entries are erased, pi's path still runs through them (the last line hangs below them), while
+	// FlowDown's leaf is the newest entry that is not erased.
+	const fromLastLine = pi.buildSessionProjection(entries);
+	const piContext = { messages: fromLastLine.messages, model: fromLastLine.model, thinkingLevel: fromLastLine.thinkingLevel };
 	const fromOurLeaf = pi.buildSessionProjection(entries, dump.leafId ?? null);
-	if (canonical(piContext.messages) !== canonical(fromOurLeaf.messages)) {
-		problems.push("pi's context from the last line differs from the context at FlowDown's leaf");
+	const liveMessages = (projection: { entries: Projected[] }) => projection.entries.filter((entry) => !isErased(entry)).flatMap((entry) => entry.messages);
+	if (canonical(liveMessages(fromLastLine)) !== canonical(liveMessages(fromOurLeaf))) {
+		problems.push("pi's context from the last line differs from the context at FlowDown's leaf (erased entries left out)");
 	}
 	const kept = (fromOurLeaf.entries as Projected[]).filter((entry) => !isErased(entry));
 	const piMessages = kept.flatMap((entry) => entry.messages);
@@ -115,7 +125,26 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 		const piPath = (fromOurLeaf.entries as Projected[]).map((entry) => entry.sourceEntry.id);
 		if (canonical(piPath) !== canonical(dump.pathIds)) problems.push("active path differs");
 	}
-	const erasedShownByPi = (fromOurLeaf.entries as Projected[]).filter(isErased).reduce((sum, entry) => sum + entry.messages.length, 0);
+	// What pi sends (from the last line): tool results answer a call sent before them (erased stubs aside: pi shows
+	// those as empty results), and legacy steps are never in it.
+	const sentCalls = new Set<string>();
+	const orphanResults: string[] = [];
+	for (const entry of fromLastLine.entries as Projected[]) {
+		for (const message of entry.messages as Record<string, any>[]) {
+			if (message.role === "assistant" && Array.isArray(message.content)) {
+				for (const block of message.content) if (block?.type === "toolCall" && block.id) sentCalls.add(block.id);
+			}
+			if (message.role === "toolResult" && !isErased(entry) && !(message.toolCallId && sentCalls.has(message.toolCallId))) {
+				orphanResults.push(entry.sourceEntry.id);
+			}
+		}
+	}
+	if (orphanResults.length > 0) problems.push(`orphan tool results in pi's context: ${orphanResults.slice(0, 5).join(", ")}`);
+	const legacySteps = entries.filter((entry: { type: string; customType?: string }) => entry.type === "custom" && entry.customType === "flowdown.legacyStep");
+	const legacyStepIds = new Set(legacySteps.map((entry: { id: string }) => entry.id));
+	const sentSteps = (fromLastLine.entries as Projected[]).filter((entry) => legacyStepIds.has(entry.sourceEntry.id) && entry.messages.length > 0);
+	if (sentSteps.length > 0) problems.push(`legacy steps in pi's messages: ${sentSteps.map((entry) => entry.sourceEntry.id).join(", ")}`);
+	const erasedShownByPi = (fromLastLine.entries as Projected[]).filter(isErased).reduce((sum, entry) => sum + entry.messages.length, 0);
 	if (problems.length > 0) failures += 1;
 	results.push({
 		file: name,
@@ -124,6 +153,7 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 		piMessages: piContext.messages.length,
 		comparedMessages: piMessages.length,
 		erasedEntriesPiShowsAsEmptyMessages: erasedShownByPi,
+		legacySteps: legacySteps.length,
 		flowdownPairingDroppedCalls: (dump.droppedToolCallIds ?? []).length,
 		flowdownPairingDroppedResults: (dump.droppedToolResultIds ?? []).length,
 		piModel: piContext.model,
@@ -133,17 +163,18 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 }
 
 for (const result of results) {
-	if (result.skipped) {
-		console.log(`SKIP ${result.file}: ${result.skipped}`);
-		continue;
+	if (result.lines === undefined) {
+		console.log(`FAIL ${result.file}`);
+	} else {
+		console.log(
+			`${result.ok ? "OK  " : "FAIL"} ${result.file}: ${result.lines} lines, pi ${result.piMessages} messages, compared ${result.comparedMessages}, ` +
+				`erased shown by pi ${result.erasedEntriesPiShowsAsEmptyMessages}, legacy steps ${result.legacySteps}, ` +
+				`FlowDown pairing drops ${result.flowdownPairingDroppedCalls}/${result.flowdownPairingDroppedResults}`,
+		);
 	}
-	console.log(
-		`${result.ok ? "OK  " : "FAIL"} ${result.file}: ${result.lines} lines, pi ${result.piMessages} messages, compared ${result.comparedMessages}, ` +
-			`erased shown by pi ${result.erasedEntriesPiShowsAsEmptyMessages}, FlowDown pairing drops ${result.flowdownPairingDroppedCalls}/${result.flowdownPairingDroppedResults}`,
-	);
 	for (const problem of result.problems as string[]) console.log(`     ${problem}`);
 }
-const checked = results.filter((result) => !result.skipped).length;
+const checked = results.length;
 console.log(`fdconv pi compatibility: ${checked - failures}/${checked} files match`);
 if (reportPath) writeFileSync(reportPath, `${JSON.stringify(results, null, 2)}\n`);
 process.exit(failures > 0 || checked === 0 ? 1 : 0);
