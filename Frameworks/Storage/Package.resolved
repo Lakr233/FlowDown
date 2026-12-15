@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/DisplayLink.git",
       "state" : {
-        "revision" : "41bea2661e04bebcb1c4f15fc0b6197850100fdd",
-        "version" : "3.0.1"
+        "revision" : "dbe72cc026bed8996c3a0c01f1ad12720770afbd",
+        "version" : "3.0.2"
       }
     },
     {
@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/Litext",
       "state" : {
-        "revision" : "a1702d0ac4ec802f60737f81167b6601b496c526",
-        "version" : "3.8.1"
+        "revision" : "859169f17344a4a8232e73d6809704c9cc655c7d",
+        "version" : "3.8.2"
       }
     },
     {
@@ -32,8 +32,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/MarkdownView",
       "state" : {
-        "revision" : "028d78bc11d66051d371b89d6c3e6774df3319e9",
-        "version" : "4.9.1"
+        "revision" : "a6d30031b5515ce41646f04576619ea0d360a4dc",
+        "version" : "4.9.2"
       }
     },
     {
