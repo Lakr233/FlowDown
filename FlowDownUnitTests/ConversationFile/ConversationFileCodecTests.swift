@@ -208,5 +208,23 @@ struct ConversationFileCodecTests {
         }
         let after = try ConversationPackage.read(package: package)
         #expect(after.jsonl == merged && after.attachments.isEmpty)
+
+        // Review item 2: a jsonl on disk whose first line is broken does not block later writes. The bad line is dropped,
+        // the file takes the new header, and its entries stay.
+        let damagedPackage = folder.appendingPathComponent("2025-12/2025-12-15/00-00-01-mergeses.fdconv", isDirectory: true)
+        try FileManager.default.createDirectory(at: damagedPackage, withIntermediateDirectories: true)
+        var damaged = Data(#"{"cwd":"","id":"merge-sess"#.utf8)
+        damaged.append(0x0A)
+        damaged.append(try ConversationLine(encoding: M.message("m0", parent: nil, ms: 0, text: "zero")).raw)
+        damaged.append(0x0A)
+        try damaged.write(to: ConversationPackage.jsonlURL(package: damagedPackage))
+        try ConversationPackage.write(jsonl: first, attachments: [:], to: damagedPackage)
+        let repaired = try ConversationPackage.read(package: damagedPackage).jsonl
+        #expect(ConversationFileContents.parse(repaired).header?.id == M.sessionId)
+        #expect(ConversationFileContents.parse(repaired).skippedLineNumbers.isEmpty)
+        #expect(Set(M.ids(repaired)) == ["m0", "m1", "m2"])
+        // Writing again changes nothing.
+        try ConversationPackage.write(jsonl: first, attachments: [:], to: damagedPackage)
+        #expect(try ConversationPackage.read(package: damagedPackage).jsonl == repaired)
     }
 }

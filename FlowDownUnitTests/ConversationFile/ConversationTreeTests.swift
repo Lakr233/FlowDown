@@ -260,4 +260,154 @@ struct ConversationTreeTests {
         }
         #expect(shownCalls == ["c1"])
     }
+
+    static func roles(_ messages: [ConversationJSON]) -> [String?] { messages.map { $0["role"]?.stringValue } }
+
+    static func blockTypes(_ message: PIAgentMessage?) -> [String] {
+        guard case let .assistant(assistant)? = message else { return [] }
+        return assistant.content.map { block -> String in
+            switch block {
+            case .toolCall: "toolCall"
+            case .text: "text"
+            case .thinking: "thinking"
+            default: "other"
+            }
+        }
+    }
+
+    /// Review item 1: deleting an assistant that called tools clears its text and reasoning only. Its calls stay, so
+    /// they and their results still reach the model and the view (pi reads the same erased line with its calls).
+    @Test
+    func `an erased assistant keeps its tool calls in the projection and the view, without its text`() throws {
+        let entries = [
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "calling", calls: ["c1", "c2"]),
+            Self.result("r1", parent: "a1", ms: 3, call: "c1"),
+            Self.result("r2", parent: "r1", ms: 4, call: "c2"),
+            Self.assistant("a2", parent: "r2", ms: 5, text: "done"),
+        ]
+        let file = ConversationErasure.erase(ids: ["a1"], rev: 9, in: try M.file(entries))
+        let tree = ConversationTree(data: file)
+        let erasedEntry = try #require(tree.entry(id: "a1"))
+        #expect(erasedEntry.isErased && ConversationTree.keepsToolCalls(erasedEntry) && ConversationTree.isInContext(erasedEntry))
+        let projection = tree.projection()
+        #expect(projection.entries.map(\.entry.id) == ["u1", "a1", "r1", "r2", "a2"])
+        #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty)
+        #expect(Self.roles(projection.messages) == ["user", "assistant", "toolResult", "toolResult", "assistant"])
+        let erased = projection.messages[1]
+        #expect(erased["content"]?.arrayValue?.map { $0["type"]?.stringValue } == ["toolCall", "toolCall"], "no text, no reasoning")
+        #expect(erased["stopReason"]?.stringValue == "toolUse" && erased["model"]?.stringValue == "ma1")
+        #expect(projection.unpairedMessages == projection.messages)
+        let display = tree.displayItems()
+        #expect(display.map(\.entry.id) == ["u1", "a1", "r1", "r2", "a2"])
+        #expect(Self.blockTypes(display[1].message) == ["toolCall", "toolCall"])
+        try FDConv.export("erased-assistant-keeps-calls", jsonl: file, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
+        // Erased with its calls dropped: the calls and their results leave together; the erased reply is not shown.
+        let droppedFile = ConversationErasure.erase(ids: ["a1"], rev: 9, in: try M.file(entries), dropToolCalls: ["a1"])
+        let dropped = ConversationTree(data: droppedFile)
+        #expect(dropped.entry(id: "a1").map(ConversationTree.isInContext) == false)
+        #expect(Self.roles(dropped.projection().messages) == ["user", "assistant"])
+        #expect(dropped.projection().droppedToolResultIds == ["c1", "c2"])
+        #expect(dropped.displayItems().map(\.entry.id) == ["u1", "a2"])
+    }
+
+    /// Review item 3: a result pairs only with a call of the closest assistant before it (after its call, before the
+    /// next assistant). Providers that number calls `call_0` every turn are never paired across turns.
+    @Test
+    func `tool results pair with the closest assistant before them, so ids reused across turns never pair across turns`() throws {
+        let entries = [
+            M.message("u1", parent: nil, ms: 1, text: "first turn"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "calling", calls: ["call_0"]),
+            Self.result("r1", parent: "a1", ms: 3, call: "call_0"),
+            Self.assistant("a1b", parent: "r1", ms: 4, text: "first done"),
+            M.message("u2", parent: "a1b", ms: 5, text: "second turn"),
+            Self.assistant("a2", parent: "u2", ms: 6, text: "calling again", calls: ["call_0"]),
+            Self.result("r2", parent: "a2", ms: 7, call: "call_0"),
+            Self.assistant("a2b", parent: "r2", ms: 8, text: "second done"),
+        ]
+        let file = try M.file(entries)
+        let live = ConversationTree(data: file).projection()
+        #expect(live.droppedToolCallIds.isEmpty && live.droppedToolResultIds.isEmpty)
+        #expect(Self.roles(live.messages) == ["user", "assistant", "toolResult", "assistant", "user", "assistant", "toolResult", "assistant"])
+
+        // The first turn's result is erased: its call goes (it has no result in its own turn), the second turn keeps both.
+        let erasedFile = ConversationErasure.erase(ids: ["r1"], rev: 9, in: file)
+        let tree = ConversationTree(data: erasedFile)
+        let projection = tree.projection()
+        #expect(projection.droppedToolCallIds == ["call_0"] && projection.droppedToolResultIds.isEmpty)
+        let a1 = try #require(projection.entries.first { $0.entry.id == "a1" }?.messages.first)
+        #expect(a1["content"]?.arrayValue?.map { $0["type"]?.stringValue } == ["text"], "the first turn's call is not sent")
+        let a2 = try #require(projection.entries.first { $0.entry.id == "a2" }?.messages.first)
+        #expect(a2["content"]?.arrayValue?.compactMap { $0["id"]?.stringValue } == ["call_0"])
+        #expect(projection.entries.first { $0.entry.id == "r2" }?.messages.count == 1)
+        #expect(Self.blockTypes(tree.displayItems().first { $0.entry.id == "a1" }?.message) == ["text"])
+        try FDConv.export("duplicate-call-ids-across-turns", jsonl: erasedFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
+        // A result after the next assistant answers nothing: the call and the result both go.
+        let late = try Self.tree([
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "calling", calls: ["c1"]),
+            Self.assistant("a2", parent: "a1", ms: 3, text: "talking"),
+            Self.result("r1", parent: "a2", ms: 4, call: "c1"),
+        ]).projection()
+        #expect(late.droppedToolCallIds == ["c1"] && late.droppedToolResultIds == ["c1"])
+        #expect(Self.roles(late.messages) == ["user", "assistant", "assistant"])
+    }
+
+    /// Review item 5: the compaction rules are part of the format. `systemMessage` is required, `firstKeptEntryId` must
+    /// not name a tool result, and an empty summary sends no summary message.
+    @Test
+    func `a compaction needs its system message, never keeps from a tool result, and sends no empty summary`() throws {
+        let system = PISystemMessage(content: .text("compacted system prompt"), timestamp: 50)
+        let file = try M.file([
+            M.message("u1", parent: nil, ms: 1, text: "old question"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "calling", calls: ["c1"]),
+            Self.result("r1", parent: "a1", ms: 3, call: "c1"),
+            Self.assistant("a2", parent: "r1", ms: 4, text: "answer"),
+            M.message("u2", parent: "a2", ms: 5, text: "kept question"),
+        ])
+        let uncompacted = ConversationTree(data: file).projection().messages
+        #expect(Self.roles(uncompacted) == ["user", "assistant", "toolResult", "assistant", "user"])
+
+        // No systemMessage: the line is not a compaction (an unknown entry, kept as it is): nothing is cut or sent.
+        let noSystem = #"{"firstKeptEntryId":"u2","id":"c1","parentId":"u2","summary":"summary","timestamp":"\#(M.ts(6))","tokensBefore":10,"type":"compaction"}"#
+        let noSystemFile = file + Data((noSystem + "\n").utf8)
+        let noSystemTree = ConversationTree(data: noSystemFile)
+        var isUnknown = false
+        if case let .unknown(type, _)? = noSystemTree.entry(id: "c1")?.body { isUnknown = type == "compaction" }
+        #expect(isUnknown, "a compaction without a system message does not decode as one")
+        #expect(noSystemTree.projection().messages == uncompacted)
+        #expect(throws: (any Error).self) { try ConversationJSONCoding.decode(ConversationCompaction.self, from: ConversationJSON.parse(Data(noSystem.utf8))) }
+        try FDConv.export("compaction-without-system-message", jsonl: noSystemFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
+        // firstKeptEntryId names a toolResult: the writer refuses it (in memory and on disk); written by hand, it is not applied.
+        let keepsResult = Self.entry("c2", parent: "u2", ms: 6, .compaction(ConversationCompaction(summary: "summary", firstKeptEntryId: "r1", tokensBefore: 10, systemMessage: system)))
+        #expect(throws: ConversationTree.CompactionProblem.firstKeptIsToolResult("r1")) { try ConversationFileWriter.appending(keepsResult, to: file) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-compaction-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try file.write(to: url)
+        #expect(throws: ConversationTree.CompactionProblem.firstKeptIsToolResult("r1")) { try ConversationFileWriter.append(keepsResult, toFileAt: url) }
+        #expect(try Data(contentsOf: url) == file, "nothing written")
+        var handWritten = file
+        handWritten.append(try ConversationLine(encoding: keepsResult).raw)
+        handWritten.append(0x0A)
+        let handTree = ConversationTree(data: handWritten)
+        #expect(handTree.projection().invalidCompactionIds == ["c2"])
+        #expect(handTree.projection().messages == uncompacted)
+        try FDConv.export("compaction-keeps-tool-result", jsonl: handWritten, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+        // Kept from the assistant that made the call instead: written and applied.
+        let fromCall = Self.entry("c3", parent: "u2", ms: 6, .compaction(ConversationCompaction(summary: "summary", firstKeptEntryId: "a1", tokensBefore: 10, systemMessage: system)))
+        let fromCallTree = ConversationTree(data: try ConversationFileWriter.appending(fromCall, to: file))
+        #expect(fromCallTree.projection().invalidCompactionIds.isEmpty)
+        #expect(Self.roles(fromCallTree.projection().messages) == ["system", "compactionSummary", "assistant", "toolResult", "assistant", "user"])
+
+        // An empty summary: the system message, and no summary message.
+        let empty = Self.entry("c4", parent: "u2", ms: 6, .compaction(ConversationCompaction(summary: "", firstKeptEntryId: "u2", tokensBefore: 10, systemMessage: system)))
+        let emptyFile = try ConversationFileWriter.appending(empty, to: file)
+        let emptyMessages = ConversationTree(data: emptyFile).projection().messages
+        #expect(Self.roles(emptyMessages) == ["system", "user"])
+        #expect(emptyMessages.first?["content"] == .string("compacted system prompt"))
+        try FDConv.export("compaction-empty-summary", jsonl: emptyFile, conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+    }
 }

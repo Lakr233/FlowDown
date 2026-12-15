@@ -56,7 +56,7 @@ struct ConversationMergeTests {
     }
 
     @Test
-    func `headers must match, the smaller header bytes win, and entries without a header are rejected`() throws {
+    func `headers must match, the smaller header bytes win, and a file without a readable header takes the other header`() throws {
         let a = try Self.file([Self.message("m1", parent: nil, ms: 1, text: "a")])
         let otherHeader = #"{"cwd":"","id":"merge-session","timestamp":"2025-12-15T00:00:00.000Z","type":"session","version":3,"x":1}"#
         let b = try Self.file([Self.message("m2", parent: "m1", ms: 2, text: "b")], header: otherHeader)
@@ -65,8 +65,21 @@ struct ConversationMergeTests {
         #expect(FDConv.lines(merged).first == otherHeader)
         let foreign = try Self.file([], header: #"{"cwd":"","id":"other","timestamp":"2025-12-15T00:00:00.000Z","type":"session","version":3}"#)
         #expect(throws: ConversationMerge.MergeError.headerMismatch(["merge-session", "other"])) { try ConversationMerge.merge([a, foreign]) }
+        // Review item 2: a side whose first line is missing or broken (parsing drops the bad line) does not block the
+        // merge: its entries merge under the other side's header, in either order. Only when no side has one is it an error.
         let headless = Data((try ConversationLine(encoding: Self.message("x", parent: nil, ms: 1, text: "x")).raw) + Data([0x0A]))
-        #expect(throws: ConversationMerge.MergeError.missingHeader) { try ConversationMerge.merge([a, headless]) }
+        let brokenHeader = Data(#"{"cwd":"","id":"merge-sess"#.utf8) + Data([0x0A]) + headless
+        #expect(ConversationFileContents.parse(brokenHeader).header == nil && ConversationFileContents.parse(brokenHeader).skippedLineNumbers == [1])
+        for damaged in [headless, brokenHeader] {
+            let repaired = try Self.expectAlgebra([a, damaged])
+            #expect(FDConv.lines(repaired).first == Self.header)
+            #expect(Set(Self.ids(repaired)) == ["m1", "x"])
+            #expect(try ConversationMerge.merge([damaged, a]).data == repaired)
+        }
+        #expect(throws: ConversationMerge.MergeError.missingHeader) { try ConversationMerge.merge([headless, brokenHeader]) }
+        #expect(throws: ConversationMerge.MergeError.missingHeader) { try ConversationMerge.merge([headless]) }
+        // A header alone with a headless side from another session cannot be told apart: the header decides.
+        #expect(throws: ConversationMerge.MergeError.headerMismatch(["merge-session", "other"])) { try ConversationMerge.merge([a, headless, foreign]) }
     }
 
     @Test

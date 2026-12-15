@@ -2,7 +2,8 @@ import Foundation
 
 /// The entry tree of one conversation file (mapping v2 section 5) and pi's projection of the active branch
 /// (`buildSessionPath`, `buildContextEntries`, `buildSessionProjection` in pi's session-manager.ts), minus erased
-/// entries, plus the tool call/result pairing FlowDown needs (Ato 5186 point 3).
+/// entries (an erased assistant still brings its tool calls, see `keepsToolCalls`), plus the tool call/result pairing
+/// FlowDown needs (Ato 5186 point 3).
 public struct ConversationTree: Sendable {
     public let header: ConversationLine?
     /// Lines in file order.
@@ -49,6 +50,27 @@ public struct ConversationTree: Sendable {
         default: false
         }
     }
+
+    /// An erased assistant that still holds toolCall blocks. Deleting an assistant clears its text and reasoning only:
+    /// its calls, and so their results, stay in the projection and the view, as pi reads the same line (`content`
+    /// holds just the calls).
+    public static func keepsToolCalls(_ entry: ConversationEntry) -> Bool {
+        guard entry.isErased else { return false }
+        switch entry.body {
+        case let .message(.assistant(message)):
+            return message.content.contains { block in
+                if case .toolCall = block { return true }
+                return false
+            }
+        case let .message(.unknown(raw)):
+            return raw["role"]?.stringValue == "assistant" && (raw["content"]?.arrayValue ?? []).contains { $0["type"]?.stringValue == "toolCall" }
+        default:
+            return false
+        }
+    }
+
+    /// Takes part in the projection and the view: not erased, or an erased assistant that keeps its tool calls.
+    public static func isInContext(_ entry: ConversationEntry) -> Bool { !entry.isErased || keepsToolCalls(entry) }
 
     static func timeKey(_ entry: ConversationEntry) -> ConversationMerge.SortKey {
         ConversationMerge.SortKey(time: ConversationTimestamp.milliseconds(of: entry.timestamp) ?? .min, id: Array(entry.id.utf8))
@@ -148,6 +170,8 @@ public struct ConversationTree: Sendable {
         public let model: (provider: String, modelId: String)?
         public let droppedToolCallIds: [String]
         public let droppedToolResultIds: [String]
+        /// Compactions on the path that break a format rule (`ConversationTree.compactionProblem`); they are left out.
+        public let invalidCompactionIds: [String]
 
         public var messages: [ConversationJSON] { entries.flatMap(\.messages) }
         public func agentMessages() -> [PIAgentMessage] {
@@ -161,6 +185,10 @@ public struct ConversationTree: Sendable {
         let path = path(to: leafId)
         let settings = Self.contextSettings(path)
         let contextEntries = Self.contextEntries(path)
+        let invalidCompactions = path.indices.filter { index in
+            if case let .compaction(compaction) = path[index].body { return Self.compactionProblem(compaction, before: path[..<index]) != nil }
+            return false
+        }.map { path[$0].id }
         let edits = Self.latestEdits(contextEntries)
         var projected: [(entry: ConversationEntry, messages: [ConversationJSON])] = []
         for (index, entry) in contextEntries.enumerated() {
@@ -178,6 +206,7 @@ public struct ConversationTree: Sendable {
             model: settings.model,
             droppedToolCallIds: paired.droppedCalls,
             droppedToolResultIds: paired.droppedResults,
+            invalidCompactionIds: invalidCompactions,
         )
     }
 
@@ -196,14 +225,39 @@ public struct ConversationTree: Sendable {
         return (thinkingLevel, model)
     }
 
-    /// pi's `buildContextEntries` on the active path, then erased entries removed (a compaction is never erased).
+    /// Why a compaction breaks the format, or nil. A compaction that does is not applied (no cut, no messages):
+    /// - `systemMessage` is required: a compaction line without one does not decode as a compaction at all
+    ///   (`ConversationCompaction`), so it is an unknown entry here;
+    /// - `firstKeptEntryId` must not name a toolResult: the kept range would open with a result whose call was summarized
+    ///   away (`ConversationFileWriter` refuses to write such a compaction).
+    /// A `firstKeptEntryId` that is not on the path before the compaction keeps nothing before it, as in pi.
+    /// - Parameter path: the entries on the path before the compaction.
+    public static func compactionProblem(_ compaction: ConversationCompaction, before path: ArraySlice<ConversationEntry>) -> CompactionProblem? {
+        guard let first = path.first(where: { $0.id == compaction.firstKeptEntryId }) else { return nil }
+        if case .message(.toolResult) = first.body { return .firstKeptIsToolResult(first.id) }
+        if case let .message(.unknown(raw)) = first.body, raw["role"]?.stringValue == "toolResult" { return .firstKeptIsToolResult(first.id) }
+        return nil
+    }
+
+    public enum CompactionProblem: Error, Equatable, CustomStringConvertible {
+        case firstKeptIsToolResult(String)
+
+        public var description: String {
+            switch self {
+            case let .firstKeptIsToolResult(id): "the compaction keeps entries from the tool result \(id), whose call it summarizes away"
+            }
+        }
+    }
+
+    /// pi's `buildContextEntries` on the active path (the latest valid compaction), then erased entries removed except
+    /// assistants that keep their tool calls (a compaction is never erased).
     static func contextEntries(_ path: [ConversationEntry]) -> [ConversationEntry] {
         var compactionIndex: Int?
         for (index, entry) in path.enumerated() where !entry.isErased {
-            if case .compaction = entry.body { compactionIndex = index }
+            if case let .compaction(compaction) = entry.body, compactionProblem(compaction, before: path[..<index]) == nil { compactionIndex = index }
         }
         guard let compactionIndex, case let .compaction(compaction) = path[compactionIndex].body else {
-            return path.filter { !$0.isErased }
+            return path.filter(isInContext)
         }
         var result: [ConversationEntry] = [path[compactionIndex]]
         var foundFirstKept = false
@@ -215,7 +269,7 @@ public struct ConversationTree: Sendable {
             result.append(entry)
         }
         result.append(contentsOf: path[(compactionIndex + 1)...])
-        return result.filter { !$0.isErased }
+        return result.filter(isInContext)
     }
 
     /// pi's `latestEdits`: per target, the last `context_edit` among `entries`, erased edits skipped (in pi an erased
@@ -287,37 +341,67 @@ public struct ConversationTree: Sendable {
                 "fromId": raw["fromId"] ?? .null, "timestamp": timestamp,
             ])]
         case T.compaction:
-            let summary: ConversationJSON = .object([
-                "role": .string("compactionSummary"), "summary": raw["summary"] ?? .null,
-                "tokensBefore": raw["tokensBefore"] ?? .null, "timestamp": timestamp,
-            ])
-            if let system = raw["systemMessage"], system != .null, system != .bool(false) { return [system, summary] }
-            return [summary]
+            // Only a line that decodes as a compaction (with its system message) is one. The system message, then the
+            // summary; an empty summary sends nothing (pi would send an empty summary message).
+            guard case .compaction = entry.body else { return [] }
+            var messages: [ConversationJSON] = []
+            if let system = raw["systemMessage"], system != .null, system != .bool(false) { messages.append(system) }
+            if let summary = raw["summary"]?.stringValue, !summary.isEmpty {
+                messages.append(.object([
+                    "role": .string("compactionSummary"), "summary": .string(summary),
+                    "tokensBefore": raw["tokensBefore"] ?? .null, "timestamp": timestamp,
+                ]))
+            }
+            return messages
         default:
             return []
         }
     }
 
-    /// Ato 5186 point 3: a toolCall stays only when a toolResult with its id is in the projection, and a toolResult
-    /// stays only when its call does. Messages keep their slots; only content blocks or whole results go.
+    /// Ato 5186 point 3, by position: a toolResult answers a toolCall of the closest assistant message before it (the
+    /// result comes after its call and before the next assistant). A call stays only when such a result is in the
+    /// projection, and a result only when its call stays. Ids are matched within that window only, so providers that
+    /// reuse ids such as `call_0` every turn are never paired across turns. Messages keep their slots; only content
+    /// blocks or whole results go.
     static func pairToolCalls(_ groups: [[ConversationJSON]]) -> (messages: [[ConversationJSON]], droppedCalls: [String], droppedResults: [String]) {
-        var resultIds: Set<String> = []
-        for message in groups.joined() where message["role"]?.stringValue == "toolResult" {
-            if let id = message["toolCallId"]?.stringValue { resultIds.insert(id) }
+        // The window of every message: the position (group, index) of the closest assistant before it.
+        var windows: [[Int?]] = []
+        var answered: [Int: Set<String>] = [:]
+        var position = 0
+        var currentAssistant: Int?
+        for messages in groups {
+            var row: [Int?] = []
+            for message in messages {
+                switch message["role"]?.stringValue {
+                case "assistant":
+                    currentAssistant = position
+                    row.append(position)
+                case "toolResult":
+                    row.append(currentAssistant)
+                    if let window = currentAssistant, let id = message["toolCallId"]?.stringValue { answered[window, default: []].insert(id) }
+                default:
+                    row.append(currentAssistant)
+                }
+                position += 1
+            }
+            windows.append(row)
         }
-        var keptCalls: Set<String> = []
+        var keptCalls: [Int: Set<String>] = [:]
         var droppedCalls: [String] = []
+        position = 0
         let withCalls: [[ConversationJSON]] = groups.map { messages in
             messages.map { message in
+                defer { position += 1 }
                 guard message["role"]?.stringValue == "assistant", case var .object(fields) = message,
                       let content = fields["content"]?.arrayValue
                 else { return message }
+                let answers = answered[position] ?? []
                 var changed = false
                 let kept = content.filter { block in
                     guard block["type"]?.stringValue == "toolCall" else { return true }
                     let id = block["id"]?.stringValue ?? ""
-                    if resultIds.contains(id) {
-                        keptCalls.insert(id)
+                    if answers.contains(id) {
+                        keptCalls[position, default: []].insert(id)
                         return true
                     }
                     droppedCalls.append(id)
@@ -330,25 +414,26 @@ public struct ConversationTree: Sendable {
             }
         }
         var droppedResults: [String] = []
-        let paired: [[ConversationJSON]] = withCalls.map { messages in
-            messages.filter { message in
+        let paired: [[ConversationJSON]] = zip(withCalls, windows).map { messages, rowWindows in
+            zip(messages, rowWindows).filter { message, window in
                 guard message["role"]?.stringValue == "toolResult" else { return true }
                 let id = message["toolCallId"]?.stringValue ?? ""
-                if keptCalls.contains(id) { return true }
+                if let window, keptCalls[window]?.contains(id) == true { return true }
                 droppedResults.append(id)
                 return false
-            }
+            }.map { $0.0 }
         }
         return (paired, droppedCalls, droppedResults)
     }
 
     // MARK: Display
 
-    /// What the conversation view shows for the active branch, in place: entries that are not erased, not side entries
-    /// and not context edits. Messages show their latest context edit (mapping v2 section 6: our view shows the edited
-    /// text; a `null` replacement hides the message, as it leaves pi's context). Assistant tool calls and tool results
-    /// are paired the same way as the projection (no compaction cut for display). Other entries (hints, legacy steps,
-    /// select markers, …) come with `message == nil` and their data on `entry`.
+    /// What the conversation view shows for the active branch, in place: entries that are not erased (an erased
+    /// assistant that keeps its tool calls shows just the calls), not side entries and not context edits. Messages show
+    /// their latest context edit (mapping v2 section 6: our view shows the edited text; a `null` replacement hides the
+    /// message, as it leaves pi's context). Assistant tool calls and tool results are paired the same way as the
+    /// projection (no compaction cut for display). Other entries (hints, legacy steps, select markers, …) come with
+    /// `message == nil` and their data on `entry`.
     public struct DisplayItem: Sendable {
         public let entry: ConversationEntry
         public let message: PIAgentMessage?
@@ -365,7 +450,7 @@ public struct ConversationTree: Sendable {
         let edits = Self.latestEdits(fullPath)
         var path: [ConversationEntry] = []
         var raw: [[ConversationJSON]] = []
-        for entry in fullPath where !entry.isErased && !Self.isSideEntry(entry) {
+        for entry in fullPath where Self.isInContext(entry) && !Self.isSideEntry(entry) {
             if case .contextEdit = entry.body { continue }
             guard entry.message != nil, var message = line(id: entry.id)?.json["message"] else {
                 path.append(entry)

@@ -275,13 +275,15 @@ struct LegacyConverterTests {
         let reasoningOnly = try Self.line(data, ids["reasoningOnly"]!)
         #expect(Self.blocks(reasoningOnly).map { $0["type"]?.stringValue } == ["thinking"] && reasoningOnly["message"]?["fd"]?["thinkingMs"] == .int(2000))
 
-        // A group whose assistant row was removed: `<group>.call` 1 ms before the group's earliest row.
-        let orphanCall = try Self.line(data, "group-2.call")
-        #expect(orphanCall["timestamp"]?.stringValue == ConversationTimestamp.string(milliseconds: Self.ms(Self.row(factory, ids["orphanCall"]!).creation) - 1))
-        #expect(Self.blocks(orphanCall, type: "toolCall").map { $0["id"]?.stringValue } == ["call_orphan"])
-        #expect(orphanCall["message"]?["fd"] == .object(["toolCallGroup": .string("GROUP-2")]))
+        // A group whose assistant row was removed: the erased reply keeps the group's calls (no text), as deleting a
+        // reply does today, and no `<group>.call` is synthesized (review item 6: no fake fork with a device that kept it).
+        #expect(FDConv.entry(data, id: "group-2.call") == nil)
         let orphanOwner = try Self.line(data, ids["orphanOwner"]!)
-        #expect(Self.isErased(orphanOwner) && Self.blocks(orphanOwner).isEmpty && orphanOwner["message"]?["role"]?.stringValue == "assistant")
+        #expect(Self.isErased(orphanOwner) && orphanOwner["message"]?["role"]?.stringValue == "assistant")
+        #expect(Self.blocks(orphanOwner).map { $0["type"]?.stringValue } == ["toolCall"])
+        #expect(Self.blocks(orphanOwner, type: "toolCall").map { $0["id"]?.stringValue } == ["call_orphan"])
+        #expect(orphanOwner["message"]?["fd"] == .object(["toolCallGroup": .string("GROUP-2")]))
+        #expect(orphanOwner["message"]?["stopReason"]?.stringValue == "toolUse")
 
         // Removed rows: erased in place, attachments gone, rev = deletion time.
         let removedTurn = try Self.line(data, ids["removedTurn"]!)
@@ -310,7 +312,7 @@ struct LegacyConverterTests {
         Self.expectPaired(projection.messages)
         #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty)
         let liveRows = factory.messages.filter { !$0.removed && !["hint", "userAttachmentHint"].contains($0.role) }
-        let synthesized = 4 // web, oldTool, running `.call` records and `group-2.call`
+        let synthesized = 4 // web, oldTool, running `.call` records and the erased GROUP-2 reply that keeps its call
         #expect(projection.messages.count == liveRows.count + synthesized)
         #expect(projection.model?.modelId == "deepseek-chat")
     }
@@ -386,7 +388,18 @@ struct LegacyConverterTests {
             "webSearch": ConversationJSON.parse(LegacyConversationConverter.Builder.webSearchJSON(LegacyScenarios.webSearchStatus).canonicalData()),
         ]))
         let status = try #require(search["data"]?["webSearch"])
-        #expect(status["queries"] == .array([.string("flowdown news"), .string("flowdown 6")]) && status["proccessProgress"] == .int(1))
+        #expect(status["queries"] == .array([.string("flowdown news"), .string("flowdown 6")]) && status["proccessProgressPermille"] == .int(1000))
+        #expect(status["proccessProgress"] == nil, "no fractional number in the file")
+        let readBack = try #require(LegacyConversationConverter.webSearchStatus(status))
+        #expect(readBack.queries == LegacyScenarios.webSearchStatus.queries && readBack.proccessProgress == 1 && readBack.searchResults.count == 2)
+        // Fractional and failed (-1) progress go through permille and back.
+        for (progress, permille) in [(0.4567, Int64(457)), (-1, -1000), (0, 0)] {
+            var partial = LegacyScenarios.webSearchStatus
+            partial.proccessProgress = progress
+            let json = try ConversationJSON.parse(LegacyConversationConverter.Builder.webSearchJSON(partial).canonicalData())
+            #expect(json["proccessProgressPermille"] == .int(permille))
+            #expect(LegacyConversationConverter.webSearchStatus(json)?.proccessProgress == Double(permille) / 1000)
+        }
         #expect(status["searchResults"]?.arrayValue?.first == .object(["title": .string(#"FlowDown "6" / news"#), "url": .string("https://flowdown.ai/news?a=1&b=2")]))
 
         // Older tool rows: status, text and model output; a running one is interrupted, as opening it does today.
@@ -643,6 +656,46 @@ struct LegacyConverterTests {
         let lateDeletion = late.base.addingTimeInterval(400)
         late.replaceAttachments { $0.modified = lateDeletion }
         #expect(try Self.line(Self.convert(late).jsonl, ids["turn"]!)["fd"]?["rev"]?.int64Value == Self.ms(late.base.addingTimeInterval(400)))
+    }
+
+    /// Review item 6: one device deleted a reply that called tools, the other did not. The deleting device erases the
+    /// reply with its calls kept (no synthesized `<group>.call`), so the results hang under the same record on both
+    /// devices: after merging, in both orders, there is no fork and no call without its result. With the row's metadata
+    /// kept, and cleared by the launch clean-up (the group is then found by position).
+    @Test
+    func `A deletes a reply that called tools and B does not: no fork and no call without its result after merging`() throws {
+        for clearMetadata in [true, false] {
+            let (b, ids) = LegacyScenarios.toolGroup()
+            var a = b
+            a.remove(ids["owner"]!, at: a.base.addingTimeInterval(300), clearMetadata: clearMetadata)
+            let convertedA = try Self.convert(a)
+            let fileA = convertedA.jsonl
+            let fileB = try Self.convert(b).jsonl
+            #expect(ConversationFileContents.parse(fileA).lines.allSatisfy { !($0.id ?? "").hasSuffix(".call") }, "no synthesized call (clearMetadata \(clearMetadata))")
+            let ownerA = try Self.line(fileA, ids["owner"]!)
+            #expect(Self.isErased(ownerA) && Self.blocks(ownerA).map { $0["type"]?.stringValue } == ["toolCall", "toolCall"])
+            #expect(Self.blocks(ownerA, type: "toolCall").map { $0["id"]?.stringValue } == ["call_1", "call_2"])
+            #expect(ownerA["message"]?["fd"] == .object(["toolCallGroup": .string("GROUP-T")]))
+            for id in ["first", "second", "answer", "next"] {
+                #expect(try Self.line(fileA, ids[id]!) == Self.line(fileB, ids[id]!), "\(id) is the same record on both devices")
+            }
+
+            let merged = try ConversationMergeTests.expectAlgebra([fileA, fileB])
+            let tree = ConversationTree(data: merged)
+            #expect(tree.branchPoints(on: tree.activePath).isEmpty, "no fork (clearMetadata \(clearMetadata))")
+            #expect(tree.activePath.map(\.id) == ["turn", "owner", "first", "second", "answer", "next"].map { ids[$0]!.lowercased() })
+            #expect(FDConv.orphanToolResults(tree).isEmpty)
+            let owner = try Self.line(merged, ids["owner"]!)
+            #expect(Self.isErased(owner) && Self.blocks(owner, type: "toolCall").count == 2, "the deletion wins and keeps the calls")
+            let projection = tree.projection()
+            #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty)
+            Self.expectPaired(projection.messages)
+            #expect(projection.messages.compactMap { $0["role"]?.stringValue } == ["user", "assistant", "toolResult", "toolResult", "assistant", "user"])
+            #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree))
+            if clearMetadata {
+                try FDConv.export("ato-item6-deleted-reply-one-device", jsonl: merged, conversationId: convertedA.conversationId, creationMilliseconds: convertedA.creationMilliseconds)
+            }
+        }
     }
 
     @Test

@@ -16,9 +16,12 @@
 // For each file it checks:
 // - the first line is a version 3 session header and every other line parses;
 // - pi's active path from the last line (how pi opens a file) gives the same messages as from FlowDown's leaf, erased
-//   entries left out;
+//   entries left out (an erased assistant that kept its tool calls stays: FlowDown sends those calls, as pi does);
 // - pi's projection with FlowDown's erased entries removed equals FlowDown's projection before tool pairing
-//   (`unpairedMessages`), and the entries it comes from are the same;
+//   (`unpairedMessages`), and the entries it comes from are the same. FlowDown's compaction rules are applied to pi's
+//   side first, and counted: a compaction without a system message, or whose firstKeptEntryId names a tool result, is
+//   not applied (FlowDown never writes one; pi would apply it), and an empty summary sends no summary message (pi
+//   would send an empty one);
 // - every tool result pi sends from an entry that is not erased answers a toolCall sent before it (no orphan results,
 //   no empty toolCallId), and every `flowdown.legacyStep` entry stays out of pi's messages;
 // - it counts the erased entries pi would show as empty messages, the legacy steps, and the calls FlowDown's pairing
@@ -71,9 +74,46 @@ function findFiles(root: string, name: string, found: string[] = []): string[] {
 	return found;
 }
 
-type Projected = { sourceEntry: { id: string; type?: string; fd?: { erased?: boolean } }; messages: unknown[] };
-// As in FlowDown: a compaction never counts as erased (it cannot be erased; pi would still compact with it).
-const isErased = (entry: Projected) => entry.sourceEntry.fd?.erased === true && entry.sourceEntry.type !== "compaction";
+type Projected = {
+	sourceEntry: { id: string; type?: string; fd?: { erased?: boolean }; message?: { role?: string; content?: unknown } };
+	messages: unknown[];
+};
+// As in FlowDown (`ConversationTree.isInContext`): a compaction never counts as erased (it cannot be erased; pi would
+// still compact with it), and an erased assistant that kept its tool calls stays in the context with just those calls.
+const keepsToolCalls = (entry: Projected["sourceEntry"]) =>
+	entry.type === "message" &&
+	entry.message?.role === "assistant" &&
+	Array.isArray(entry.message.content) &&
+	entry.message.content.some((block: { type?: string } | null) => block?.type === "toolCall");
+const isErased = (entry: Projected) =>
+	entry.sourceEntry.fd?.erased === true && entry.sourceEntry.type !== "compaction" && !keepsToolCalls(entry.sourceEntry);
+
+// FlowDown's compaction rules (ConversationTree.compactionProblem, ConversationCompaction): a compaction that breaks one
+// is not a compaction for FlowDown, so on pi's side it becomes an entry without messages; returns the ids changed.
+function applyCompactionRules(entries: Record<string, any>[]): string[] {
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
+	const ignored: string[] = [];
+	for (const [index, entry] of entries.entries()) {
+		if (entry.type !== "compaction") continue;
+		const system = entry.systemMessage;
+		const noSystem = !system || typeof system !== "object" || system.role !== "system";
+		const kept = byId.get(entry.firstKeptEntryId);
+		const keepsResult = kept?.type === "message" && kept.message?.role === "toolResult";
+		if (!noSystem && !keepsResult) continue;
+		ignored.push(entry.id);
+		entries[index] = { type: "custom", customType: "flowdown.ignoredCompaction", id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp };
+	}
+	return ignored;
+}
+// An empty compaction summary sends nothing in FlowDown.
+const isEmptySummary = (message: Record<string, any>) => message?.role === "compactionSummary" && !message.summary;
+let emptySummariesDropped = 0;
+const flowdownMessages = (messages: unknown[]) =>
+	messages.filter((message) => {
+		if (!isEmptySummary(message as Record<string, any>)) return true;
+		emptySummariesDropped += 1;
+		return false;
+	});
 
 const results: Record<string, unknown>[] = [];
 let failures = 0;
@@ -97,6 +137,8 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	const header = fileEntries[0];
 	if (header?.type !== "session" || header.version !== 3) problems.push("first line is not a version 3 session header");
 	const entries = fileEntries.filter((entry: { type: string }) => entry.type !== "session");
+	const ignoredCompactions = applyCompactionRules(entries);
+	emptySummariesDropped = 0;
 
 	// How pi opens the file: the last line is the leaf. That branch must be FlowDown's once erased entries are left out:
 	// when the newest entries are erased, pi's path still runs through them (the last line hangs below them), while
@@ -104,12 +146,14 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	const fromLastLine = pi.buildSessionProjection(entries);
 	const piContext = { messages: fromLastLine.messages, model: fromLastLine.model, thinkingLevel: fromLastLine.thinkingLevel };
 	const fromOurLeaf = pi.buildSessionProjection(entries, dump.leafId ?? null);
-	const liveMessages = (projection: { entries: Projected[] }) => projection.entries.filter((entry) => !isErased(entry)).flatMap((entry) => entry.messages);
+	const liveMessages = (projection: { entries: Projected[] }) => flowdownMessages(projection.entries.filter((entry) => !isErased(entry)).flatMap((entry) => entry.messages));
 	if (canonical(liveMessages(fromLastLine)) !== canonical(liveMessages(fromOurLeaf))) {
 		problems.push("pi's context from the last line differs from the context at FlowDown's leaf (erased entries left out)");
 	}
 	const kept = (fromOurLeaf.entries as Projected[]).filter((entry) => !isErased(entry));
-	const piMessages = kept.flatMap((entry) => entry.messages);
+	emptySummariesDropped = 0;
+	const piMessages = flowdownMessages(kept.flatMap((entry) => entry.messages));
+	const emptySummaries = emptySummariesDropped;
 	if (canonical(piMessages) !== canonical(dump.unpairedMessages)) {
 		const ours = dump.unpairedMessages as unknown[];
 		const index = piMessages.findIndex((message, i) => canonical(message) !== canonical(ours[i]));
@@ -154,6 +198,8 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 		comparedMessages: piMessages.length,
 		erasedEntriesPiShowsAsEmptyMessages: erasedShownByPi,
 		legacySteps: legacySteps.length,
+		flowdownIgnoredCompactions: ignoredCompactions,
+		flowdownEmptySummariesNotSent: emptySummaries,
 		flowdownPairingDroppedCalls: (dump.droppedToolCallIds ?? []).length,
 		flowdownPairingDroppedResults: (dump.droppedToolResultIds ?? []).length,
 		piModel: piContext.model,
@@ -169,7 +215,9 @@ for (const result of results) {
 		console.log(
 			`${result.ok ? "OK  " : "FAIL"} ${result.file}: ${result.lines} lines, pi ${result.piMessages} messages, compared ${result.comparedMessages}, ` +
 				`erased shown by pi ${result.erasedEntriesPiShowsAsEmptyMessages}, legacy steps ${result.legacySteps}, ` +
-				`FlowDown pairing drops ${result.flowdownPairingDroppedCalls}/${result.flowdownPairingDroppedResults}`,
+				`FlowDown pairing drops ${result.flowdownPairingDroppedCalls}/${result.flowdownPairingDroppedResults}` +
+				((result.flowdownIgnoredCompactions as string[]).length > 0 ? `, compactions FlowDown does not apply ${(result.flowdownIgnoredCompactions as string[]).join(" ")}` : "") +
+				((result.flowdownEmptySummariesNotSent as number) > 0 ? `, empty summaries not sent ${result.flowdownEmptySummariesNotSent}` : ""),
 		);
 	}
 	for (const problem of result.problems as string[]) console.log(`     ${problem}`);

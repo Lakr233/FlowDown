@@ -487,6 +487,10 @@ public struct ConversationContextReplacement: Codable, Hashable, Sendable {
     public init(content: PIMessageContent) { self.content = content }
 }
 
+/// pi's `CompactionEntry` with FlowDown's rules (mapping v2): `systemMessage` is required (the prompt in effect at the
+/// cut, since the system messages before it are left out), so a compaction line without a decodable one is not a
+/// compaction; `firstKeptEntryId` must not name a toolResult (`ConversationTree.compactionProblem`, checked by
+/// `ConversationFileWriter`); an empty `summary` sends no summary message.
 public struct ConversationCompaction: Codable, Hashable, Sendable {
     public var summary: String
     public var firstKeptEntryId: String
@@ -494,9 +498,9 @@ public struct ConversationCompaction: Codable, Hashable, Sendable {
     public var details: ConversationJSON?
     public var usage: PIUsage?
     public var fromHook: Bool?
-    public var systemMessage: PISystemMessage?
+    public var systemMessage: PISystemMessage
 
-    public init(summary: String, firstKeptEntryId: String, tokensBefore: Int64, systemMessage: PISystemMessage?) {
+    public init(summary: String, firstKeptEntryId: String, tokensBefore: Int64, systemMessage: PISystemMessage) {
         self.summary = summary
         self.firstKeptEntryId = firstKeptEntryId
         self.tokensBefore = tokensBefore
@@ -513,8 +517,11 @@ public struct ConversationCompaction: Codable, Hashable, Sendable {
         details = try container.decodeIfPresent(ConversationJSON.self, forKey: .details)
         usage = try container.decodeIfPresent(PIUsage.self, forKey: .usage)
         fromHook = try container.decodeIfPresent(Bool.self, forKey: .fromHook)
-        systemMessage = try container.decodeIfPresent(ConversationJSON.self, forKey: .systemMessage)
-            .flatMap { try? ConversationJSONCoding.decode(PISystemMessage.self, from: $0) }
+        let system = try container.decode(ConversationJSON.self, forKey: .systemMessage)
+        guard system["role"]?.stringValue == "system" else {
+            throw DecodingError.dataCorruptedError(forKey: .systemMessage, in: container, debugDescription: "a compaction needs a system message")
+        }
+        systemMessage = try ConversationJSONCoding.decode(PISystemMessage.self, from: system)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -525,7 +532,7 @@ public struct ConversationCompaction: Codable, Hashable, Sendable {
         try container.encodeIfPresent(details, forKey: .details)
         try container.encodeIfPresent(usage, forKey: .usage)
         try container.encodeIfPresent(fromHook, forKey: .fromHook)
-        if let systemMessage { try container.encode(PIAgentMessage.system(systemMessage), forKey: .systemMessage) }
+        try container.encode(PIAgentMessage.system(systemMessage), forKey: .systemMessage)
     }
 }
 

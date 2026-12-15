@@ -65,8 +65,10 @@ enum FDConv {
         try dump.canonicalData().write(to: url, options: .atomic)
     }
 
-    /// Tool results (not erased) without their call: no assistant above them on their own branch that is not erased
-    /// carries a toolCall with their `toolCallId`, or the id is empty. A converted file has none (Ato 5198).
+    /// Tool results (not erased) without their call: the closest assistant above them on their own branch that takes
+    /// part in the context (not erased, or erased with its calls kept) does not carry a toolCall with their
+    /// `toolCallId`, or the id is empty. Pairing is by position (review item 3), so a call further up does not count.
+    /// A converted file has none (Ato 5198).
     static func orphanToolResults(_ tree: ConversationTree) -> [String] {
         var orphans: [String] = []
         for entry in tree.entries where !entry.isErased {
@@ -74,12 +76,13 @@ enum FDConv {
             var found = false
             var seen: Set<String> = []
             var current = entry.parentId.flatMap { tree.entry(id: $0) }
-            while !found, let node = current, seen.insert(node.id).inserted {
-                if !node.isErased, case let .message(.assistant(message)) = node.body {
+            while let node = current, seen.insert(node.id).inserted {
+                if ConversationTree.isInContext(node), case let .message(.assistant(message)) = node.body {
                     found = message.content.contains { block in
                         if case let .toolCall(call) = block { return call.id == result.toolCallId }
                         return false
                     }
+                    break
                 }
                 current = node.parentId.flatMap { tree.entry(id: $0) }
             }

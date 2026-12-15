@@ -132,6 +132,24 @@ enum LegacyScenarios {
         return (f, ids)
     }
 
+    /// Two turns whose replies each called one tool with the same id (`call_0`), as providers that number calls per
+    /// response do.
+    static func duplicateCallIds() -> (factory: LegacyFactory, ids: [String: String]) {
+        var f = LegacyFactory(title: "Duplicate Call Ids")
+        var ids: [String: String] = [:]
+        for turn in 1 ... 2 {
+            let group = "GROUP-D\(turn)"
+            ids["turn\(turn)"] = f.add("user", "Look up thing \(turn).")
+            ids["owner\(turn)"] = f.add("assistant", "Looking up thing \(turn).", metadata: ["tool_call_group": group, "model_id": "cloud-model"])
+            ids["call\(turn)"] = f.add("toolHint", metadata: [
+                "tool_request": FDConv.toolRequest(id: "call_0", name: "lookup", args: #"{"q":"\#(turn)"}"#),
+                "tool_call_group": group, "tool_call_index": 0, "model_output": "output \(turn)",
+            ], toolStatus: .init(name: "lookup", state: 1, message: "Looked up \(turn)"))
+            ids["answer\(turn)"] = f.add("assistant", "Here is thing \(turn).", metadata: ["model_id": "cloud-model"])
+        }
+        return (f, ids)
+    }
+
     /// Rows that have a result but no call (Ato 5198): a web search recorded before searching was a tool call (no
     /// metadata), older tool rows without `tool_request` (finished, still running, and one inside a group next to a real
     /// call), and removed ones (metadata kept, and cleared).

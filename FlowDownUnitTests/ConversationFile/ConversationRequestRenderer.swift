@@ -19,7 +19,10 @@ import Storage
 /// - other assistants: skipped when the document is empty; a placeholder right before a legacy call sends only its
 ///   reasoning; else `.assistant(text, reasoning)`. A reasoning-only reply is sent as "Empty message." because
 ///   `refreshContentsFromDatabase` puts that text on such rows in memory.
-/// - toolResult records are sent only with their call (Ato 5186 point 3); hints never.
+/// - toolResult records are sent only with their call (Ato 5186 point 3), and a call takes its result from the records
+///   after it and before the next assistant only (review item 3: ids such as `call_0` repeat across turns); hints never.
+/// - an erased assistant that kept its tool calls (a deleted reply) has only those calls: it replays like a group whose
+///   assistant row is gone, with no text and no reasoning.
 struct ConversationRequestRenderer {
     var placement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage
     var includeDynamicSystemInfo = true
@@ -40,19 +43,11 @@ struct ConversationRequestRenderer {
             if projected.messages.isEmpty { items.append(Item(entry: projected.entry, message: nil)) }
             for message in projected.messages { items.append(Item(entry: projected.entry, message: message)) }
         }
-        var results: [String: ConversationJSON] = [:]
         var holders: [String: [ConversationJSON]] = [:]
         for item in items {
-            guard let message = item.message else { continue }
-            switch message["role"]?.stringValue {
-            case "toolResult":
-                if let id = message["toolCallId"]?.stringValue, results[id] == nil { results[id] = message }
-            case "user":
-                if message["fd"]?["attachmentHolder"]?.boolValue == true, let group = message["fd"]?["toolCallGroup"]?.stringValue {
-                    holders[group, default: []].append(message)
-                }
-            default:
-                break
+            guard let message = item.message, message["role"]?.stringValue == "user" else { continue }
+            if message["fd"]?["attachmentHolder"]?.boolValue == true, let group = message["fd"]?["toolCallGroup"]?.stringValue {
+                holders[group, default: []].append(message)
             }
         }
 
@@ -80,6 +75,7 @@ struct ConversationRequestRenderer {
             case "assistant":
                 let calls = (message["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "toolCall" }
                 let group = message["fd"]?["toolCallGroup"]?.stringValue
+                let results = Self.results(answering: items, at: index)
                 if !calls.isEmpty, let group {
                     replayedGroups.insert(group)
                     output.append(contentsOf: await groupReplay(message, calls: calls, group: group, results: results, holders: holders[group] ?? [], sent: &sentResults))
@@ -138,6 +134,19 @@ struct ConversationRequestRenderer {
             }
         }
         return replay
+    }
+
+    /// The tool results that answer the assistant at `index`: those after it and before the next assistant, as the
+    /// projection pairs them (the first one for an id).
+    private static func results(answering items: [Item], at index: Int) -> [String: ConversationJSON] {
+        var results: [String: ConversationJSON] = [:]
+        for item in items[(index + 1)...] {
+            guard let message = item.message else { continue }
+            let role = message["role"]?.stringValue
+            if role == "assistant" { break }
+            if role == "toolResult", let id = message["toolCallId"]?.stringValue, results[id] == nil { results[id] = message }
+        }
+        return results
     }
 
     /// `replaysStoredToolCall(stored[index + 1])`: the next record carries a call (the synthesized `<row>.call`, or a

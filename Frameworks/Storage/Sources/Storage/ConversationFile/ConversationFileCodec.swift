@@ -218,9 +218,18 @@ public struct ConversationFileContents: Sendable {
 }
 
 public enum ConversationFileWriter {
+    /// A compaction that breaks a format rule is never written (`ConversationTree.compactionProblem`): checked against
+    /// the path the entry hangs on.
+    static func validate(_ entry: ConversationEntry, in file: Data) throws {
+        guard case let .compaction(compaction) = entry.body else { return }
+        let tree = ConversationTree(data: file)
+        if let problem = ConversationTree.compactionProblem(compaction, before: tree.path(to: entry.parentId)[...]) { throw problem }
+    }
+
     /// Appends one entry to a file's bytes. A file that does not end with a newline gets one first, as pi repairs a
-    /// trailing partial line.
+    /// trailing partial line. Throws for a compaction that breaks a format rule.
     public static func appending(_ entry: ConversationEntry, to file: Data) throws -> Data {
+        try validate(entry, in: file)
         var data = file
         if let last = data.last, last != 0x0A { data.append(0x0A) }
         data.append(try ConversationLine(encoding: entry).raw)
@@ -229,6 +238,7 @@ public enum ConversationFileWriter {
     }
 
     public static func append(_ entry: ConversationEntry, toFileAt url: URL) throws {
+        if case .compaction = entry.body { try validate(entry, in: Data(contentsOf: url)) }
         let line = try ConversationLine(encoding: entry).raw
         let handle = try FileHandle(forUpdating: url)
         defer { try? handle.close() }

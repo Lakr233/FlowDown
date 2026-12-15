@@ -226,6 +226,71 @@ struct ConversationRequestParityTests {
         try await Self.expectSame("legacy-step-after-placeholder", placeholder)
     }
 
+    /// Review item 1: a deleted reply that called tools. Today the group is replayed from its tool rows (no text); the
+    /// file erases the reply with its calls kept, and the request built from it is the same, metadata kept or cleared.
+    @Test @MainActor
+    func `a deleted reply that called tools: the file request still sends its calls and results, as today`() async throws {
+        for clearMetadata in [true, false] {
+            var deleted = LegacyScenarios.toolGroup()
+            deleted.factory.remove(deleted.ids["owner"]!, at: deleted.factory.base.addingTimeInterval(300), clearMetadata: clearMetadata)
+            try await Self.expectSame("tool-group-deleted-reply\(clearMetadata ? "" : "-metadata-kept")", deleted.factory)
+        }
+
+        // Deleting the reply in the file (how FlowDown 6 deletes): the rendered request keeps the calls and the results.
+        let (factory, ids) = LegacyScenarios.toolGroup()
+        let file = try LegacyConversationConverter.convert(factory.snapshot, models: FDConv.models)
+        let erased = ConversationErasure.erase(ids: [ids["owner"]!.lowercased()], rev: Int64(Date().timeIntervalSince1970 * 1000), in: file.jsonl)
+        let renderer = ConversationRequestRenderer(renderAttachments: { _ in [] }, normalizeLegacyCall: { $0 })
+        let messages = await renderer.render(ConversationTree(data: erased).projection())
+        let bytes = Self.elements(try ConversationRequestRenderer.encoded(messages))
+        #expect(bytes.count == 6, "user, the replayed calls, two results, the answer, the next user message")
+        guard messages.count == 6, case let .assistant(content, toolCalls, reasoning) = messages[1] else {
+            Issue.record("the erased reply's calls are not sent: \(bytes)")
+            return
+        }
+        #expect(content == nil && reasoning == nil, "the deleted text and reasoning are not sent")
+        #expect((toolCalls ?? []).map(\.id) == ["call_1", "call_2"])
+        var results: [String] = []
+        for message in messages {
+            if case let .tool(_, toolCallID) = message { results.append(toolCallID) }
+        }
+        #expect(results == ["call_1", "call_2"])
+        #expect(!bytes.joined().contains("Looking them up."))
+    }
+
+    /// Review item 3: providers that reuse `call_0` every turn. Today's request and the file request agree, each turn's
+    /// call gets its own turn's result, and erasing one turn's result drops that turn's call only.
+    @Test @MainActor
+    func `ids reused across turns: each call gets its own turn's result, and an erased result drops only its turn's call`() async throws {
+        let (factory, ids) = LegacyScenarios.duplicateCallIds()
+        try await Self.expectSame("duplicate-call-ids", factory)
+
+        let file = try LegacyConversationConverter.convert(factory.snapshot, models: FDConv.models)
+        let renderer = ConversationRequestRenderer(renderAttachments: { _ in [] }, normalizeLegacyCall: { $0 })
+        func toolTexts(_ messages: [ChatRequestBody.Message]) -> [String] {
+            messages.compactMap { message in
+                guard case let .tool(content, _) = message, case let .text(text) = content else { return nil }
+                return text
+            }
+        }
+        func callCounts(_ messages: [ChatRequestBody.Message]) -> [Int] {
+            messages.compactMap { message in
+                guard case let .assistant(_, toolCalls, _) = message else { return nil }
+                return toolCalls?.count ?? 0
+            }
+        }
+        let live = await renderer.render(ConversationTree(data: file.jsonl).projection())
+        #expect(toolTexts(live) == ["output 1", "output 2"], "each turn's call gets its own result")
+
+        let erased = ConversationErasure.erase(ids: [ids["call1"]!.lowercased()], rev: Int64(Date().timeIntervalSince1970 * 1000), in: file.jsonl)
+        let projection = ConversationTree(data: erased).projection()
+        #expect(projection.droppedToolCallIds == ["call_0"] && projection.droppedToolResultIds.isEmpty)
+        let messages = await renderer.render(projection)
+        #expect(toolTexts(messages) == ["output 2"])
+        #expect(callCounts(messages) == [0, 0, 1, 0], "the first turn's reply goes out as text, without its call")
+        try FDConv.export("duplicate-call-ids-erased-result", jsonl: erased, conversationId: file.conversationId, creationMilliseconds: file.creationMilliseconds)
+    }
+
     @Test @MainActor
     func `safety net: the renderer never sends a call without its result or a result without its call`() async throws {
         let (factory, ids) = LegacyScenarios.toolGroup()

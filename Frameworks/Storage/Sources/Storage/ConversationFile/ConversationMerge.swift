@@ -122,7 +122,8 @@ public enum ConversationErasure {
 
 /// Deterministic merge of conversation files (mapping v2 section 7).
 ///
-/// 1. Headers must share the session id; the smaller header bytes win.
+/// 1. Headers must share the session id; the smaller header bytes win. An input whose first line is missing or
+///    unreadable (parsing drops the bad line) takes the header of the others; only when no input has one is it an error.
 /// 2. Entries are united by id. For one id the winner is chosen by, in order: directly erased wins; larger `fd.rev`;
 ///    larger `fd.pts` (time of the parent, written into migrated entries); larger bytes.
 /// 3. Closure (Ato 5186): an entry whose `message.fd.versionOf` target is erased is erased too (`fd.erasedBy`).
@@ -142,7 +143,7 @@ public enum ConversationMerge {
         public var description: String {
             switch self {
             case let .headerMismatch(ids): "conversation files belong to different sessions: \(ids.joined(separator: ", "))"
-            case .missingHeader: "a conversation file has entries but no session header"
+            case .missingHeader: "no conversation file has a session header"
             }
         }
     }
@@ -161,11 +162,8 @@ public enum ConversationMerge {
     public static func merge(contents inputs: [ConversationFileContents]) throws -> Result {
         let dropped = inputs.reduce(0) { $0 + $1.skippedLineNumbers.count }
         if dropped > 0 { Logger.database.infoFile("[ConversationMerge] dropped \(dropped) unreadable line(s)") }
-        var headers: [ConversationLine] = []
-        for input in inputs {
-            if let header = input.header { headers.append(header) }
-            else if !input.lines.isEmpty { throw MergeError.missingHeader }
-        }
+        let headers = inputs.compactMap(\.header)
+        if headers.isEmpty, inputs.contains(where: { !$0.lines.isEmpty }) { throw MergeError.missingHeader }
         let sessionIds = Set(headers.compactMap(\.id))
         if sessionIds.count > 1 { throw MergeError.headerMismatch(sessionIds.sorted()) }
         let header = headers.min { lessBytes($0.raw, $1.raw) }

@@ -60,9 +60,10 @@ public enum ConversationPackage {
     }
 
     /// Writes a package: any attachment file that is not there yet (names are content hashes), then the jsonl. A jsonl
-    /// already in the package is never overwritten: it must have the same session id (`WriteError.sessionMismatch`
-    /// otherwise, before anything is written), and the new file is merged into it (`ConversationMerge`), so writing
-    /// over a package that already synced in loses nothing.
+    /// already in the package is never overwritten: when both have a header they must have the same session id
+    /// (`WriteError.sessionMismatch` otherwise, before anything is written), and the new file is merged into it
+    /// (`ConversationMerge`), so writing over a package that already synced in loses nothing. A jsonl on disk whose first
+    /// line is broken takes the new file's header; it does not block later writes.
     public static func write(jsonl: Data, attachments: [String: Data], to package: URL) throws {
         let manager = FileManager.default
         let url = jsonlURL(package: package)
@@ -75,7 +76,7 @@ public enum ConversationPackage {
             if existingContents.header != nil || !existingContents.lines.isEmpty {
                 let existingId = existingContents.header?.id
                 let writingId = ConversationFileContents.parse(jsonl).header?.id
-                guard existingId == writingId else { throw WriteError.sessionMismatch(existing: existingId, writing: writingId) }
+                if let existingId, let writingId, existingId != writingId { throw WriteError.sessionMismatch(existing: existingId, writing: writingId) }
                 output = try ConversationMerge.merge([data, jsonl]).data
             }
         }
