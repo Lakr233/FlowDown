@@ -9,7 +9,7 @@ import UIKit
 /// /tmp/fdseed/fdseed_enabled is present, with the scripted server's endpoint in /tmp/fdseed/fdseed.endpoint
 /// (airbuild script `fdseed`). The output lands in /tmp/fdseed-out/{seed,large}/: database.db and manifest.json.
 /// The fixture tests generate the seed database themselves when there is no copy on disk (`FDSeedGenerated`).
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct FDConvSeedTests {
     /// Drives the real conversation pipeline against the scripted server, one conversation per scenario, adds the
     /// shapes the pipeline no longer writes through Storage, and exports only the rows this run created.

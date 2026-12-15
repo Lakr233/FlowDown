@@ -8,7 +8,7 @@ import UIKit
 
 /// Review test 5: the request built from a converted conversation file must be byte-for-byte the request
 /// `buildInitialRequestMessages` builds from the same rows today, for every model capability and context option.
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationRequestParityTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 

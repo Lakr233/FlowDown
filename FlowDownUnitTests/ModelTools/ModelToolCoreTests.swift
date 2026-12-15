@@ -66,7 +66,7 @@ private final class StubTool: ModelTool, @unchecked Sendable {
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput { .init(text: arguments.json) }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ModelToolExecutionTests {
     @Test
     func `toolSet injects strips preserves reason and resolves offered tools`() throws {

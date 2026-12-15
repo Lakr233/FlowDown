@@ -123,7 +123,7 @@ struct LocalInferenceQueueTests {
     }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ModelManagerOnDeviceQueueTests {
     @Test
     func `concurrent on-device streams are serialized`() async throws {

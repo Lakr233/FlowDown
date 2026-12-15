@@ -5,6 +5,7 @@ import Storage
 import Testing
 import UIKit
 
+@Suite(.globalAppState)
 @MainActor
 struct SettingsInfoRowValueTests {
     private let endpointDescription = "The URL endpoint for this MCP server. Most of them requires /mcp/ suffix."

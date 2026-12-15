@@ -6,7 +6,7 @@ import Storage
 import Testing
 import UniformTypeIdentifiers
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ShortcutOverhaulTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 

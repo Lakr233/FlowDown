@@ -3,7 +3,7 @@ import Foundation
 @testable import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct OnlineModelBackedE2ETests {
     static let responseFormats = OnlineE2ETestSupport.responseFormats
 

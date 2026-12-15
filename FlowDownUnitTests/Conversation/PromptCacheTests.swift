@@ -9,7 +9,7 @@ import Testing
 import UIKit
 import UniformTypeIdentifiers
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct PromptCacheTests {
     private typealias Harness = PromptCacheHarness
 
