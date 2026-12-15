@@ -536,7 +536,9 @@ extension ChatView {
             conv = identifier
             let conversation = ConversationManager.shared.conversation(identifier: identifier)
             icon.image = conversation?.interfaceImage
-            doWithAnimation { self.textLabel.text = conversation?.title ?? String(localized: "Untitled") }
+            // Blank until a conversation is selected, so launch goes straight to its title instead of rolling through the fallback.
+            let title = identifier.map { _ in conversation?.title ?? String(localized: "Untitled") }
+            doWithAnimation { self.textLabel.text = title }
         }
 
         private func buildMenu() -> UIMenu? {
