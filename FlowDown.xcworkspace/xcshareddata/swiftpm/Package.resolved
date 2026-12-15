@@ -32,8 +32,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/unixzii/Choreographer",
       "state" : {
-        "revision" : "04dc84bfe380b8c5910ed7d0607765fddedd0460",
-        "version" : "0.2.0"
+        "revision" : "c8265c4fae5408666c176967858d50f02b812c73",
+        "version" : "0.3.0"
       }
     },
     {
@@ -41,17 +41,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ColorfulX",
       "state" : {
-        "revision" : "059c2b45f4279e59ab05a1b88e0b8b661650a86e",
-        "version" : "6.3.0"
-      }
-    },
-    {
-      "identity" : "colorvector",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Lakr233/ColorVector.git",
-      "state" : {
-        "revision" : "6dc3839b6060b835aed8dc82d2d620cc3b4ebe33",
-        "version" : "2.0.0"
+        "revision" : "5f3af64f6bd3f4cf1e48d4ae988c24741b9dd8ad",
+        "version" : "7.0.0"
       }
     },
     {
@@ -104,8 +95,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ktiays/GlyphixTextFx/",
       "state" : {
-        "revision" : "0905b4b32a0eb5ef1937b79e5a39aec51ae50c2f",
-        "version" : "2.3.7"
+        "revision" : "0b5cff0ee0d0a063e47dfd160b66dd50e97e69ac",
+        "version" : "2.3.9"
       }
     },
     {
@@ -221,8 +212,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/SpringInterpolation.git",
       "state" : {
-        "revision" : "c98d56c895abc41b3f78097dae7ab6dfb015e147",
-        "version" : "3.0.1"
+        "revision" : "2f3f600248a2610d99123e036ae42bf0f1bb4b7f",
+        "version" : "3.0.2"
       }
     },
     {
