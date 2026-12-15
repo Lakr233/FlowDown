@@ -76,20 +76,20 @@ public struct ConversationTree: Sendable {
         ConversationMerge.SortKey(time: ConversationTimestamp.milliseconds(of: entry.timestamp) ?? .min, id: Array(entry.id.utf8))
     }
 
-    /// The active leaf: the latest (timestamp, id) entry that is neither a side entry nor erased. When every candidate
-    /// is erased, the latest entry that is not a side entry (deterministic; nothing on that branch is shown or sent).
+    /// The active leaf: the last entry in the canonical line order (`ConversationMerge.ordered`: a parent before its
+    /// children, then by (timestamp, id)) that is neither a side entry nor erased. When every candidate is erased, the
+    /// last entry that is not a side entry (deterministic; nothing on that branch is shown or sent).
+    /// Timestamps grow down a branch, so this is the latest (timestamp, id) entry, except that an entry written in the
+    /// same millisecond as its parent comes after it whatever the ids: a reply never loses to the hint it hangs on. A
+    /// file we write is in this order, so pi, which opens a file at its last line, takes the same branch.
     public var activeLeafId: String? {
-        var best: (key: ConversationMerge.SortKey, id: String)?
-        var bestErased: (key: ConversationMerge.SortKey, id: String)?
-        for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !Self.isSideEntry(entry) {
-            let key = Self.timeKey(entry)
-            if entry.isErased {
-                if bestErased == nil || bestErased!.key < key { bestErased = (key, entry.id) }
-            } else if best == nil || best!.key < key {
-                best = (key, entry.id)
-            }
+        var lastErased: String?
+        for line in ConversationMerge.ordered(lines).reversed() {
+            guard let id = line.id, let entry = entry(id: id), !Self.isSideEntry(entry) else { continue }
+            if !entry.isErased { return id }
+            if lastErased == nil { lastErased = id }
         }
-        return (best ?? bestErased)?.id
+        return lastErased
     }
 
     /// Root first. Stops at a missing parent or a cycle.

@@ -55,6 +55,20 @@ struct ConversationTreeTests {
         // Same timestamp: the larger id wins.
         tree = try Self.tree([M.message("x", parent: nil, ms: 5, text: "x"), M.message("y", parent: nil, ms: 5, text: "y")])
         #expect(tree.activeLeafId == "y")
+
+        // A reply written in the same millisecond as the hint it hangs on, with a smaller id, is still the leaf: the
+        // parent comes first in the file, and pi opens the file at the reply (seen in a generated seed conversation).
+        let sameMillisecond = [
+            M.message("u1", parent: nil, ms: 5, text: "q"),
+            Self.custom("h9", parent: "u1", ms: 7, type: ConversationFileFormat.CustomType.hint, data: .object(["text": .string("trimmed")])),
+            M.message("a1", parent: "h9", ms: 7, text: "reply", role: "assistant"),
+            Self.entry("title", parent: "a1", ms: 8, .sessionInfo(name: "T")),
+        ]
+        let file = try ConversationMerge.normalize(M.file(sameMillisecond))
+        tree = ConversationTree(data: file)
+        #expect(ConversationFileContents.parse(file).lines.compactMap(\.id) == ["u1", "h9", "a1", "title"])
+        #expect(tree.activeLeafId == "a1" && tree.activePath.map(\.id) == ["u1", "h9", "a1"])
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree))
     }
 
     @Test
