@@ -1,5 +1,4 @@
 import AlertController
-import GlyphixTextFx
 import SnapKit
 import UIKit
 
@@ -345,11 +344,10 @@ private final class EvaluationSuiteHeaderView: UICollectionReusableView {
         $0.font = .preferredFont(forTextStyle: .headline)
         $0.textColor = .label
     }
-    private let progressLabel = GlyphixTextLabel().with {
+    private let progressLabel = AnimatedTextLabel().with {
         $0.font = .preferredFont(forTextStyle: .body)
         $0.textColor = .accent
-        $0.textAlignment = .trailing
-        $0.isBlurEffectEnabled = false
+        $0.textAlignment = .right
         $0.clipsToBounds = true
         $0.setContentHuggingPriority(.required, for: .horizontal)
         $0.setContentCompressionResistancePriority(.required, for: .horizontal)

@@ -1,6 +1,5 @@
 import Combine
 import ConfigurableKit
-import GlyphixTextFx
 import SnapKit
 import Storage
 import UIKit
@@ -416,13 +415,12 @@ extension ChatView {
             override open func point(inside point: CGPoint, with _: UIEvent?) -> Bool { bounds.inset(by: easyHitInsets).contains(point) }
         }
 
-        let textLabel = GlyphixTextLabel().with {
+        let textLabel = AnimatedTextLabel().with {
             #if targetEnvironment(macCatalyst)
                 $0.font = .preferredFont(forTextStyle: .body).bold
             #else
                 $0.font = .systemFont(ofSize: 17, weight: .semibold)
             #endif
-            $0.isBlurEffectEnabled = false
             $0.textColor = .label
             $0.textAlignment = .center
             $0.clipsToBounds = false

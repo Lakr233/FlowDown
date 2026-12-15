@@ -1,9 +1,8 @@
 import Combine
-import GlyphixTextFx
 import Storage
 import UIKit
 
-class BrandingLabel: GlyphixTextLabel {
+class BrandingLabel: AnimatedTextLabel {
     nonisolated static var brandingName: String {
         String(localized: "FlowDown", comment: "The product name: 浮望 in zh-Hans and zh-Hant, FlowDown in every other language.")
     }
@@ -17,7 +16,6 @@ class BrandingLabel: GlyphixTextLabel {
         super.init(frame: .zero)
         textColor = .label
         font = .systemFont(ofSize: UIFont.labelFontSize, weight: .semibold)
-        isBlurEffectEnabled = true
         countsDown = true
         setContentHuggingPriority(.required, for: .vertical)
         setContentCompressionResistancePriority(.required, for: .vertical)

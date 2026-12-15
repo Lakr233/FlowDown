@@ -28,15 +28,6 @@
       }
     },
     {
-      "identity" : "choreographer",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/unixzii/Choreographer",
-      "state" : {
-        "revision" : "c8265c4fae5408666c176967858d50f02b812c73",
-        "version" : "0.3.0"
-      }
-    },
-    {
       "identity" : "colorfulx",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ColorfulX",
@@ -88,15 +79,6 @@
       "state" : {
         "revision" : "86b5096ac59ab46e66bd1f6377c604bc1dab0bc2",
         "version" : "1.5.1"
-      }
-    },
-    {
-      "identity" : "glyphixtextfx",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/ktiays/GlyphixTextFx/",
-      "state" : {
-        "revision" : "0b5cff0ee0d0a063e47dfd160b66dd50e97e69ac",
-        "version" : "2.3.9"
       }
     },
     {
@@ -358,15 +340,6 @@
       "state" : {
         "revision" : "1d6f5c5389bfb86d08976b69d1eb3d7ef4672f53",
         "version" : "2.1.26102501"
-      }
-    },
-    {
-      "identity" : "with",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/ktiays/With",
-      "state" : {
-        "revision" : "98edf55b91436b2c13a76fc2b66dc3b34627d8d4",
-        "version" : "2.1.5"
       }
     },
     {

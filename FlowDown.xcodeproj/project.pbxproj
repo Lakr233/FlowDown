@@ -7,7 +7,6 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		50014D7F2D8A9B3C00C10932 /* GlyphixTextFx in Frameworks */ = {isa = PBXBuildFile; productRef = 50014D7E2D8A9B3C00C10932 /* GlyphixTextFx */; };
 		500373C52D62757700585574 /* ScrubberKit in Frameworks */ = {isa = PBXBuildFile; productRef = 500373C42D62757700585574 /* ScrubberKit */; };
 		5017A3EF2EED53FD0023F420 /* FlowDownTranslationProvider.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 5017A3E82EED53FD0023F420 /* FlowDownTranslationProvider.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		502272D22EB3DE3200AF9D28 /* UIEffectKit in Frameworks */ = {isa = PBXBuildFile; productRef = 502272D12EB3DE3200AF9D28 /* UIEffectKit */; };
@@ -266,7 +265,6 @@
 				ED16359C2D5C5BDA0081BD0B /* ChatClientKit in Frameworks */,
 				50B5149B2D2316EC0092284C /* SwifterSwift in Frameworks */,
 				86B4FDC22E1190C000C6DC8F /* MCP in Frameworks */,
-				50014D7F2D8A9B3C00C10932 /* GlyphixTextFx in Frameworks */,
 				50B492942D4F609E00F4D2B3 /* ZIPFoundation in Frameworks */,
 				509038622FB0EB8500110DDB /* iCalendarParser in Frameworks */,
 				50CB4E752DE30A57009C58E1 /* Digger in Frameworks */,
@@ -424,7 +422,6 @@
 				50E3FA082D6D7FB8000405BD /* GPTEncoder */,
 				5081A0132D6DBBBA0079ECBE /* RunestoneEditor */,
 				505535BB2D72F38900F54B28 /* AlignedCollectionViewFlowLayout */,
-				50014D7E2D8A9B3C00C10932 /* GlyphixTextFx */,
 				50DDB1702DDF16F200351E46 /* ListViewKit */,
 				50CB4E742DE30A57009C58E1 /* Digger */,
 				86B4FDC12E1190C000C6DC8F /* MCP */,
@@ -563,7 +560,6 @@
 				50E3FA072D6D7F6A000405BD /* XCRemoteSwiftPackageReference "GPTEncoder" */,
 				50014D7B2D8A98F900C10932 /* XCRemoteSwiftPackageReference "ScrubberKit" */,
 				50014D7C2D8A996300C10932 /* XCRemoteSwiftPackageReference "AlertController" */,
-				50014D7D2D8A9B0000C10932 /* XCRemoteSwiftPackageReference "GlyphixTextFx" */,
 				50DDB16F2DDF16F200351E46 /* XCRemoteSwiftPackageReference "ListViewKit" */,
 				50CB4E732DE30A57009C58E1 /* XCRemoteSwiftPackageReference "Digger" */,
 				50A350B92DE4B5C3008F094E /* XCRemoteSwiftPackageReference "MarkdownView" */,
@@ -1314,14 +1310,6 @@
 				minimumVersion = 3.0.1;
 			};
 		};
-		50014D7D2D8A9B0000C10932 /* XCRemoteSwiftPackageReference "GlyphixTextFx" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/ktiays/GlyphixTextFx/";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 2.3.9;
-			};
-		};
 		502272D02EB3DE3200AF9D28 /* XCRemoteSwiftPackageReference "UIEffectKit" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/Lakr233/UIEffectKit";
@@ -1485,11 +1473,6 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		50014D7E2D8A9B3C00C10932 /* GlyphixTextFx */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 50014D7D2D8A9B0000C10932 /* XCRemoteSwiftPackageReference "GlyphixTextFx" */;
-			productName = GlyphixTextFx;
-		};
 		500373C42D62757700585574 /* ScrubberKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = ScrubberKit;

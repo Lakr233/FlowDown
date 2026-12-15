@@ -71,7 +71,6 @@ The decoupled libraries used to build, or extracted from FlowDown are listed bel
 - [ColorfulX](https://github.com/Lakr233/ColorfulX) - MIT License
 - [ListViewKit](https://github.com/Lakr233/ListViewKit) - MIT License
 - [MarkdownView](https://github.com/Lakr233/MarkdownView) - MIT License
-- [GlyphixTextFx](https://github.com/ktiays/GlyphixTextFx/) - MIT License
 - [LanguageModelChatUI](https://github.com/Lakr233/LanguageModelChatUI) - MIT License
 
 Please note that while the code is open source, the FlowDown name, icon, and artwork are proprietary. For commercial licensing inquiries, please contact us.

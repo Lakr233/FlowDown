@@ -1,4 +1,3 @@
-import GlyphixTextFx
 import SnapKit
 import Storage
 import UIKit
@@ -148,8 +147,8 @@ class ConversationCaptureView: UIView {
         var stack: [UIView] = [self]
         while let view = stack.popLast() {
             stack.append(contentsOf: view.subviews)
-            if let label = view as? GlyphixTextLabel {
-                label.textColor = .label
+            if let label = view as? AnimatedTextLabel {
+                label.textColor = label.textColor.resolvedColor(with: traitCollection)
             } else if let label = view as? UILabel {
                 label.textColor = label.textColor.resolvedColor(with: traitCollection)
             }
