@@ -1,5 +1,4 @@
 import Combine
-import GlyphixTextFx
 import SnapKit
 import Storage
 import UIKit
@@ -122,11 +121,10 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
 
 class SidebarSyncLabel: UIView {
     private static let formatter = RelativeDateTimeFormatter().with { $0.unitsStyle = .short }
-    let textLabel = GlyphixTextLabel().with {
+    let textLabel = AnimatedTextLabel().with {
         $0.font = .preferredFont(forTextStyle: .caption1)
         $0.textColor = .secondaryLabel
         $0.alpha = 0.5
-        $0.isBlurEffectEnabled = true
         $0.textAlignment = .center
         $0.clipsToBounds = true
     }
