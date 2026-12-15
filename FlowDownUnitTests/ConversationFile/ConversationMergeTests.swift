@@ -261,6 +261,6 @@ struct ConversationMergeTests {
             }
             #expect(try ConversationMerge.normalize(files[0]) == files[0])
         }
-        print("fdconv randomized merge: 60 seeds, \(totalMerges) merges")
+        FDConv.report("fdconv randomized merge: 60 seeds, \(totalMerges) merges")
     }
 }

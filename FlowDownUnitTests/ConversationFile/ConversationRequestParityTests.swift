@@ -185,7 +185,7 @@ struct ConversationRequestParityTests {
             Issue.record("\(name): \(mismatch)", sourceLocation: sourceLocation)
         }
         let identical = Configuration.all.count - result.mismatches.count - result.keyOrderOnly
-        print("fdconv parity \(name): \(identical)/\(Configuration.all.count) configurations byte-identical, \(result.keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(result.mismatches.count) different")
+        FDConv.report("fdconv parity \(name): \(identical)/\(Configuration.all.count) configurations byte-identical, \(result.keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(result.mismatches.count) different")
     }
 
     // MARK: Tests

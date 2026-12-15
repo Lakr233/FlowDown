@@ -695,7 +695,8 @@ final class FDSeedPipeline {
 enum FDSeedGenerated {
     private static var generation: Task<URL, any Error>?
 
-    /// The folder holding the generated database.db and manifest.json (/tmp/fdseed-out/seed).
+    /// The folder holding the generated database.db and manifest.json: always /tmp/fdseed-out/seed, which the Test
+    /// workflow uploads when the job fails.
     static func directory() async throws -> URL {
         if let generation { return try await generation.value }
         let task = Task { try await generate() }
@@ -721,14 +722,15 @@ enum FDSeedGenerated {
                 return try await pipeline.export()
             }
         } catch {
-            print("fdconv seed: generation failed after \(server.requests.count) requests: \(error); last requests: \(server.requests.suffix(8))")
+            FDConv.report("fdconv seed: generation failed after \(server.requests.count) requests: \(error); last requests: \(server.requests.suffix(8))")
             throw error
         }
         guard result.integrity == "ok", result.missing.isEmpty else {
             throw FDSeedScriptedServer.Failure(description: "generated seed database: integrity \(result.integrity), coverage items missing \(result.missing)")
         }
         let seconds = ConversationFixtureTests.seconds(start)
-        print("fdconv seed: generated in the test process in \(ConversationFixtureTests.format(seconds)) s, \(pipeline.entries.count) conversations, \(server.requests.count) requests to the scripted server")
-        return result.file.deletingLastPathComponent()
+        let directory = result.file.deletingLastPathComponent()
+        FDConv.report("fdconv seed: generated in the test process in \(ConversationFixtureTests.format(seconds)) s, \(pipeline.entries.count) conversations, \(server.requests.count) requests to the scripted server, written to \(directory.path)")
+        return directory
     }
 }

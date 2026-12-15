@@ -8,6 +8,28 @@ enum FDConv {
     /// Sample packages and projection dumps; the `fdconv` entry copies this folder into its artifacts.
     static let outputRoot = URL(fileURLWithPath: "/tmp/fdconv-out", isDirectory: true)
 
+    /// The result lines of the fdconv tests, one test process per file: CI shows this file, because xcbeautify drops
+    /// what tests print.
+    static let summaryURL: URL = {
+        try? FileManager.default.createDirectory(at: outputRoot, withIntermediateDirectories: true)
+        let url = outputRoot.appendingPathComponent("summary.log")
+        try? Data().write(to: url)
+        return url
+    }()
+
+    private static let summaryLock = NSLock()
+
+    /// Prints a result line and appends it to `summaryURL`. Suites run in parallel, so appends take a lock.
+    static func report(_ line: String) {
+        print(line)
+        summaryLock.lock()
+        defer { summaryLock.unlock() }
+        guard let handle = try? FileHandle(forWritingTo: summaryURL) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data((line + "\n").utf8))
+    }
+
     static func outputDirectory(_ name: String) -> URL {
         let url = outputRoot.appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

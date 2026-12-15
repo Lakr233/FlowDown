@@ -178,7 +178,7 @@ struct ConversationFixtureTests {
         let coverage = Set(listed.flatMap { $0["coverage"] as? [String] ?? [] })
         #expect(safetyNetDrops == 0, "no call without its result and no result without its call")
         #expect(legacySteps > 0, "the seed has web search rows from before searching was a tool call")
-        print("fdconv seed: \(ids.count) conversations, \(packages) packages, \(deleted) deletion markers, \(lines) lines, \(legacySteps) legacy steps, safety-net drops \(safetyNetDrops), manifest coverage items \(coverage.count)")
+        FDConv.report("fdconv seed: \(ids.count) conversations, \(packages) packages, \(deleted) deletion markers, \(lines) lines, \(legacySteps) legacy steps, safety-net drops \(safetyNetDrops), manifest coverage items \(coverage.count)")
     }
 
     @Test @MainActor
@@ -205,7 +205,8 @@ struct ConversationFixtureTests {
             }
         }
         for mismatch in mismatches { Issue.record(Comment(rawValue: mismatch)) }
-        print("fdconv seed parity: \(compared) conversations x \(ConversationRequestParityTests.Configuration.all.count) configurations, \(keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(mismatches.count) mismatching, skipped \(skipped)")
+        let configurations = ConversationRequestParityTests.Configuration.all.count
+        FDConv.report("fdconv seed parity: \(compared) conversations x \(configurations) configurations = \(compared * configurations) requests compared byte for byte, \(keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(mismatches.count) mismatching, skipped \(skipped)")
     }
 
     /// Why today's request builder would hit an `assertionFailure` on these rows, if it would.
@@ -239,7 +240,7 @@ struct ConversationFixtureTests {
     func `large library: migration time and the time to open a conversation with 1000+ messages`() throws {
         // Local only (a few hundred MB, made by fd6-seed): without it the test passes and says so.
         guard FDConv.fixtureDirectory("large") != nil else {
-            print("fdconv large: skipped, no large library in /tmp/fdconv-fixtures/large, .airbuild/fd6-fixtures/large or .fd6-fixtures/large")
+            FDConv.report("fdconv large: skipped, no large library in /tmp/fdconv-fixtures/large, .airbuild/fd6-fixtures/large or .fd6-fixtures/large")
             return
         }
         let copyStart = ContinuousClock.now
@@ -371,8 +372,8 @@ struct ConversationFixtureTests {
         #expect(offBranch.isEmpty, "pi's last line off the active branch: \(offBranch.prefix(5))", sourceLocation: sourceLocation)
         if let largest { sample.append((largest.converted, largest.snapshot)) }
         let mergeCheck = try checkMerges(sample, models: lookup, sourceLocation: sourceLocation)
-        print("fdconv \(label) checks: rows match COUNT(*) (\(direct.messages) messages, \(direct.attachments) attachments); \(legacySteps) legacy steps, 0 tool results without a call, 0 safety-net drops; \(mergeCheck)")
-        print("fdconv \(label) migration: \(ids.count) conversations, \(messages) message rows, \(attachments) attachment rows, \(format(Double(bytes) / 1_048_576)) MB written; total \(format(totalSeconds)) s (read \(format(readSeconds)) s, convert \(format(convertSeconds)) s, write \(format(writeSeconds)) s); \(setup)")
+        FDConv.report("fdconv \(label) checks: rows match COUNT(*) (\(direct.messages) messages, \(direct.attachments) attachments); \(legacySteps) legacy steps, 0 tool results without a call, 0 safety-net drops; \(mergeCheck)")
+        FDConv.report("fdconv \(label) migration: \(ids.count) conversations, \(messages) message rows, \(attachments) attachment rows, \(format(Double(bytes) / 1_048_576)) MB written; total \(format(totalSeconds)) s (read \(format(readSeconds)) s, convert \(format(convertSeconds)) s, write \(format(writeSeconds)) s); \(setup)")
 
         let biggest = try #require(largest, sourceLocation: sourceLocation)
         #expect(biggest.count >= 1000, "the library has a conversation with 1000+ rows", sourceLocation: sourceLocation)
@@ -405,7 +406,7 @@ struct ConversationFixtureTests {
         #expect(merged == data, sourceLocation: sourceLocation)
         let medians = steps.map { $0.sorted()[$0.count / 2] * 1000 }
         let breakdown = zip(["read", "parse", "tree", "projection", "display"], medians).map { "\($0) \(format($1))" }.joined(separator: ", ")
-        print("fdconv \(label) open: \(biggest.count) rows, \(data.count / 1024) KB jsonl, \(projected) projected messages, \(displayed) display items; open median \(format(medians[5])) ms (\(breakdown) ms), max \(format((steps[5].max() ?? 0) * 1000)) ms; merge with itself \(format(mergeSeconds * 1000)) ms")
+        FDConv.report("fdconv \(label) open: \(biggest.count) rows, \(data.count / 1024) KB jsonl, \(projected) projected messages, \(displayed) display items; open median \(format(medians[5])) ms (\(breakdown) ms), max \(format((steps[5].max() ?? 0) * 1000)) ms; merge with itself \(format(mergeSeconds * 1000)) ms")
         try FDConv.export("\(label)-biggest", jsonl: data, attachments: biggest.converted.attachments, conversationId: biggest.converted.conversationId, creationMilliseconds: biggest.converted.creationMilliseconds)
     }
 
