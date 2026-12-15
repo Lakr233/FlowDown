@@ -1,16 +1,21 @@
 import Foundation
 import Testing
 
-/// App-wide state some suites change while they run: the cloud model list, `ModelManager.includeDynamicSystemInfo` and
-/// `chatServiceFactory`, `ModelToolsManager.toolSetProvider`, which tools are turned on, and
-/// `ModelToolAuthorization.requiresConfirmation`. The seed generation (`FDSeedPipeline`, run by `FDSeedGenerated` and
-/// `FDConvSeedTests`) sets most of them, the tool tests turn tools on and off, and the request parity tests drive
-/// conversation sessions that read them.
+/// App-wide state some suites change while they run: the cloud model list, `ModelManager.includeDynamicSystemInfo`,
+/// `chatServiceFactory`, `privateCloudComputeEnabled` and `appleIntelligenceEnabled`, the stored default models,
+/// `ModelToolsManager.toolSetProvider`, which tools are turned on, `ModelToolAuthorization.requiresConfirmation`, and
+/// `MCPService.shared` (its servers, enabled store, connection factory and OAuth manager). The seed generation
+/// (`FDSeedPipeline`, run by `FDSeedGenerated` and `FDConvSeedTests`) sets most of them, the tool and MCP tests turn
+/// tools and servers on and off, and the request parity tests drive conversation sessions that read them.
 ///
 /// A test of a suite marked `.globalAppState` starts only when no other such test is running, and the others wait. The
 /// test plan already runs one test at a time (`parallelizable: false` in FlowDownUnitTests.xctestplan and the schemes);
 /// the gate keeps these suites apart even if that changes, or if they are run in parallel from the command line.
 /// Suites that only read the state and are not listed rely on the plan.
+///
+/// The gate is not reentrant: `enter` while holding it waits for the holder, that is for itself, forever. A test behind
+/// the gate must not enter it again, neither directly nor by running another gated test, and every `enter` needs exactly
+/// one `leave` on every path, errors and cancellation included.
 actor GlobalAppStateGate {
     static let shared = GlobalAppStateGate()
 
@@ -99,15 +104,18 @@ struct GlobalAppStateGateTests {
                 group.addTask {
                     await gate.enter("test \(index)")
                     await probe.begin("test \(index)")
-                    try await Task.sleep(for: .milliseconds(5))
+                    // Not `try`: a cancelled sleep must not skip `leave()`, or the tests behind this one wait forever.
+                    // (`defer` cannot await, so the sleep's error is dropped instead.)
+                    try? await Task.sleep(for: .milliseconds(5))
                     await probe.end()
                     await gate.leave()
                 }
             }
-            // The other three wait while the first holds the gate.
+            // The other three wait while the first holds the gate. A cancelled sleep only ends the wait early: the first
+            // still leaves below, so the group always finishes.
             let deadline = ContinuousClock.now + .seconds(10)
-            while await gate.waitingCount < 3, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(1))
+            while await gate.waitingCount < 3, ContinuousClock.now < deadline, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1))
             }
             #expect(await gate.waitingCount == 3)
             #expect(await probe.inside == 1)

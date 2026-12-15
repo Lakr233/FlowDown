@@ -7,7 +7,8 @@
 // (FlowDownUnitTests/ConversationFile, the `fdconv` airbuild entry exports them to .airbuild/artifacts/fdconv).
 //
 // Usage:
-//   git clone --depth 1 https://github.com/earendil-works/pi /tmp/pi-repo
+//   git clone https://github.com/earendil-works/pi /tmp/pi-repo && git -C /tmp/pi-repo checkout 1b90f0ea
+//   (the pi commit the check was written and last run against; a newer pi may change what it computes)
 //   bun Resources/DevKit/scripts/fdconv_pi_compat.ts /tmp/pi-repo <folder with .fdconv packages> [report.json]
 //
 // Nothing needs installing: the two runtime imports session-manager.ts pulls from outside its package are shimmed
@@ -15,11 +16,13 @@
 //
 // For each file it checks:
 // - the first line is a version 3 session header and every other line parses;
-// - whether pi's active path from the last line (how pi opens a file) gives the same messages as from FlowDown's leaf,
-//   erased entries left out (an erased assistant that kept its tool calls stays: FlowDown sends those calls, as pi
-//   does). It need not: the last line can be off FlowDown's branch (the latest retry deleted, or a file appended to
-//   without sorting). Such files are counted, and the answer must match the dump's `piLastLineOnActiveBranch` (what
-//   FlowDown expects of pi; a dump without it expects the same branch);
+// - whether pi's path from the last line (how pi opens a file) is FlowDown's active path, both as entry ids with erased
+//   and side entries (session_info, label, flowdown.meta) left out: the comparison FlowDown's tests make
+//   (`FDConv.piLastLinePath`, `livePath`), so records without messages count the same on both sides. It need not be:
+//   the last line can be off FlowDown's branch (the latest retry deleted, or a file appended to without sorting). Such
+//   files are counted, and the answer must match the dump's `piLastLineOnActiveBranch` (what FlowDown expects of pi; a
+//   dump without it expects the same branch). The ids themselves must match the dump's `piLastLinePathIds` and
+//   `livePathIds` when it has them;
 // - pi's projection with FlowDown's erased entries removed equals FlowDown's projection before tool pairing
 //   (`unpairedMessages`), and the entries it comes from are the same. FlowDown's compaction rules are applied to pi's
 //   side first, and counted: a compaction without a system message (none, or one whose role is not "system"), or whose
@@ -58,6 +61,29 @@ plugin({
 });
 
 const pi = await import(join(piRoot, "packages/coding-agent/src/core/session-manager.ts"));
+
+// pi's path to a leaf (`buildSessionPath` in session-manager.ts, which is not exported): the entry with that id, or the
+// last line when there is none, then its parents; a later line with the same id replaces an earlier one. A null leaf
+// is an empty path, as in pi. Unlike pi, a parent cycle ends the walk instead of hanging it.
+function piPath(entries: Record<string, any>[], leafId?: string | null): Record<string, any>[] {
+	if (leafId === null) return [];
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
+	const path: Record<string, any>[] = [];
+	const seen = new Set<string>();
+	let current = (leafId ? byId.get(leafId) : undefined) ?? entries[entries.length - 1];
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		current = current.parentId ? byId.get(current.parentId) : undefined;
+	}
+	return path.reverse();
+}
+// As FlowDown's tests compare paths (`FDConv.piLastLinePath`, `livePath`): ids, without erased entries (a compaction
+// is never erased) and side entries (`ConversationTree.isSideEntry`).
+const isSideEntry = (entry: Record<string, any>) =>
+	entry.type === "session_info" || entry.type === "label" || (entry.type === "custom" && entry.customType === "flowdown.meta");
+const liveIds = (path: Record<string, any>[]) =>
+	path.filter((entry) => !(entry.fd?.erased === true && entry.type !== "compaction") && !isSideEntry(entry)).map((entry) => entry.id as string);
 
 function canonical(value: unknown): string {
 	if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -154,22 +180,29 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	const ignoredCompactions = applyCompactionRules(entries);
 	emptySummariesDropped = 0;
 
-	// How pi opens the file: the last line is the leaf. Once erased entries are left out, that is usually FlowDown's
-	// branch: when the newest entries are erased, pi's path still runs through them (the last line hangs below them),
-	// while FlowDown's leaf is the newest entry that is not erased. It is not when the last line is on another branch
-	// (the latest retry deleted: pi stops at it, FlowDown at the reply before it). Counted, and checked against what
-	// FlowDown expects of pi (`piLastLineOnActiveBranch` in the dump); a writer appends a select to avoid it.
+	// How pi opens the file: the last line is the leaf. Once erased and side entries are left out, that is usually
+	// FlowDown's branch: when the newest entries are erased, pi's path still runs through them (the last line hangs below
+	// them), while FlowDown's leaf is the newest entry shown. It is not when the last line is on another branch (the
+	// latest retry deleted: pi stops at it, FlowDown at the reply before it). Counted, and checked against what FlowDown
+	// expects of pi (`piLastLineOnActiveBranch` in the dump); a writer appends a select to avoid it.
 	const fromLastLine = pi.buildSessionProjection(entries);
 	const piContext = { messages: fromLastLine.messages, model: fromLastLine.model, thinkingLevel: fromLastLine.thinkingLevel };
 	const fromOurLeaf = pi.buildSessionProjection(entries, dump.leafId ?? null);
-	const liveMessages = (projection: { entries: Projected[] }) => flowdownMessages(projection.entries.filter((entry) => !isErased(entry)).flatMap((entry) => entry.messages));
-	const lastLineOnBranch = canonical(liveMessages(fromLastLine)) === canonical(liveMessages(fromOurLeaf));
+	const lastLineIds = liveIds(piPath(entries));
+	const leafIds = liveIds(piPath(entries, dump.leafId ?? null));
+	if (dump.piLastLinePathIds && canonical(lastLineIds) !== canonical(dump.piLastLinePathIds)) {
+		problems.push("pi's path from the last line (erased and side entries left out) differs from the one FlowDown computes");
+	}
+	if (dump.livePathIds && canonical(leafIds) !== canonical(dump.livePathIds)) {
+		problems.push("pi's path to FlowDown's leaf (erased and side entries left out) differs from FlowDown's active path");
+	}
+	const lastLineOnBranch = canonical(lastLineIds) === canonical(leafIds);
 	const expectedOnBranch = dump.piLastLineOnActiveBranch ?? true;
 	if (lastLineOnBranch !== expectedOnBranch) {
 		problems.push(
 			lastLineOnBranch
-				? "pi's context from the last line is the context at FlowDown's leaf, but FlowDown expected pi off its branch"
-				: "pi's context from the last line differs from the context at FlowDown's leaf (erased entries left out), and FlowDown expected the same",
+				? "pi's path from the last line is FlowDown's active path, but FlowDown expected pi off its branch"
+				: "pi's path from the last line is not FlowDown's active path (erased and side entries left out), and FlowDown expected it to be",
 		);
 	}
 	const kept = (fromOurLeaf.entries as Projected[]).filter((entry) => !isErased(entry));

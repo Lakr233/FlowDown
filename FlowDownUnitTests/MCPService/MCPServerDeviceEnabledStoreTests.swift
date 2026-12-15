@@ -3,7 +3,7 @@ import Foundation
 @testable import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct MCPServerDeviceEnabledStoreTests {
     private let key = "MCP.Server.EnabledByID.Test"
 

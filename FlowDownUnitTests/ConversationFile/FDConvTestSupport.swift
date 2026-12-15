@@ -84,8 +84,11 @@ enum FDConv {
             "droppedToolResultIds": .array(projection.droppedToolResultIds.map(ConversationJSON.string)),
             "hollowAssistantIds": .array(projection.hollowAssistantIds.map(ConversationJSON.string)),
             // What we expect of pi: whether opening the file at its last line takes FlowDown's branch (the check
-            // compares this with what pi does, and counts the files where it does not).
+            // compares this with what pi does, and counts the files where it does not), and the two paths compared,
+            // as ids without erased and side entries (the check computes them the same way from pi's path).
             "piLastLineOnActiveBranch": .bool(piLastLinePath(tree) == livePath(tree)),
+            "piLastLinePathIds": .array(piLastLinePath(tree).map(ConversationJSON.string)),
+            "livePathIds": .array(livePath(tree).map(ConversationJSON.string)),
             "title": tree.title.map(ConversationJSON.string) ?? .null,
         ])
         let url = packageURL.deletingLastPathComponent().appendingPathComponent(packageURL.lastPathComponent + ".projection.json")
