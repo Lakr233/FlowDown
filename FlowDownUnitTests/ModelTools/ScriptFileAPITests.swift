@@ -96,6 +96,69 @@ enum ScriptFileFixtures {
         return CGImageDestinationFinalize(destination) ? output as Data : Data()
     }
 
+    /// A small PNG whose header claims `width` by `height` pixels; its pixel data is that of a far smaller picture.
+    static func pngClaiming(width: UInt32, height: UInt32) -> Data {
+        var bytes = [UInt8](png(width: 8, height: 8))
+        func put(_ value: UInt32, at offset: Int) {
+            for index in 0 ..< 4 {
+                bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (24 - 8 * UInt32(index)))
+            }
+        }
+        // The header chunk: its type at 12, width at 16 and height at 20, and the checksum of type and data at 29.
+        put(width, at: 16)
+        put(height, at: 20)
+        let checksum = bytes[12 ..< 29].withUnsafeBufferPointer { ScriptFileAPI.crc32($0) }
+        put(checksum, at: 29)
+        return Data(bytes)
+    }
+
+    /// A grey PNG of `width` by `height` black pixels whose data is really compressed, as a flat picture from an editor
+    /// is: one literal zero, then runs of 258 zeros at distance 1, in one block with the fixed codes.
+    static func flatPNG(width: Int, height: Int) -> Data {
+        // Every row starts with its filter byte, 0 here too.
+        let total = height * (width + 1)
+        var stream: [UInt8] = [0x78, 0x01]
+        var buffer: UInt32 = 0
+        var count = 0
+        // Bits go in from the lowest; the codes below are already reversed, as codes are read from their highest bit.
+        func bits(_ value: UInt32, _ length: Int) {
+            buffer |= value << UInt32(count)
+            count += length
+            while count >= 8 {
+                stream.append(UInt8(truncatingIfNeeded: buffer))
+                buffer >>= 8
+                count -= 8
+            }
+        }
+        bits(0b011, 3) // the last block, with fixed codes
+        bits(0x0C, 8) // literal 0
+        var left = total - 1
+        while left >= 258 {
+            bits(0xA3, 13) // length 258, then distance 1
+            left -= 258
+        }
+        for _ in 0 ..< left {
+            bits(0x0C, 8)
+        }
+        bits(0, 7) // end of block
+        if count > 0 { stream.append(UInt8(truncatingIfNeeded: buffer)) }
+        stream += bigEndian(UInt32(total % 65521) << 16 | 1)
+        return pngFile(width: width, height: height, colorType: 0, data: stream)
+    }
+
+    static func pngFile(width: Int, height: Int, colorType: UInt8, data: [UInt8]) -> Data {
+        func chunk(_ type: String, _ body: [UInt8]) -> [UInt8] {
+            let typed = Array(type.utf8) + body
+            return bigEndian(UInt32(body.count)) + typed + bigEndian(typed.withUnsafeBufferPointer { ScriptFileAPI.crc32($0) })
+        }
+        let header = bigEndian(UInt32(width)) + bigEndian(UInt32(height)) + [8, colorType, 0, 0, 0]
+        return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + chunk("IHDR", header) + chunk("IDAT", data) + chunk("IEND", []))
+    }
+
+    static func bigEndian(_ value: UInt32) -> [UInt8] {
+        [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: value >> UInt32($0)) }
+    }
+
     static func pixelSize(of data: Data) -> CGSize? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -298,18 +361,22 @@ struct ScriptFileAPITests {
         #expect(try api.readText(["bom.txt"])["text"] as? String == "bom first\nsecond")
         #expect(try api.readText(["utf16.txt"])["text"] as? String == "utf16 line\nnext")
 
-        // GB 18030 text, common for Chinese files, reads as text; bytes no text encoding here explains are refused by name.
-        let chinese = "\u{7B2C}\u{4E00}\u{884C}\n\u{7B2C}\u{4E8C}\u{884C}\n"
-        let gb = try #require(chinese.data(using: ScriptFileAPI.gb18030))
-        #expect(String(data: gb, encoding: .utf8) == nil)
-        try F.write(gb, to: "gb.txt", in: root)
-        try F.write(Data("Hello ".utf8) + Data([0xFF]) + Data(" world".utf8), to: "latin.txt", in: root)
-        #expect(try api.readText(["gb.txt"])["text"] as? String == "\u{7B2C}\u{4E00}\u{884C}\n\u{7B2C}\u{4E8C}\u{884C}")
-        #expect(try api.readDocument(["gb.txt", ["startLine": 2]])["text"] as? String == "\u{7B2C}\u{4E8C}\u{884C}")
-        let notText = "latin.txt is not UTF-8, UTF-16 or GB 18030 text, so it cannot be read as text."
-        #expect(F.message { try api.readText(["latin.txt"]) } == notText)
-        #expect(F.message { try api.readDocument(["latin.txt"]) } == notText)
-        #expect(F.message { try api.replaceText(["latin.txt", "Hello", "Hi"]) } == notText)
+        // Only UTF-8 and UTF-16 are read. Text in another encoding, such as GB 18030, Big5, Shift-JIS or EUC-KR, is refused
+        // by name rather than guessed, since a guess can read it as the wrong characters and replaceText would write them back.
+        let others: [(name: String, bytes: [UInt8])] = [
+            ("gb.txt", [0xB5, 0xDA, 0xD2, 0xBB, 0xD0, 0xD0, 0x0A, 0xB5, 0xDA, 0xB6, 0xFE, 0xD0, 0xD0, 0x0A]),
+            ("big5.txt", [0xA4, 0xA4, 0xA4, 0xE5, 0x0A]), ("sjis.txt", [0x93, 0xFA, 0x96, 0x7B, 0x0A]), ("euckr.txt", [0xC7, 0xD1, 0xB1, 0xB9, 0x0A]),
+            ("latin.txt", Array("Hello ".utf8) + [0xFF] + Array(" world".utf8)),
+        ]
+        for other in others {
+            #expect(String(data: Data(other.bytes), encoding: .utf8) == nil, "\(other.name)")
+            try F.write(Data(other.bytes), to: other.name, in: root)
+            let notText = "\(other.name) is not UTF-8 or UTF-16 text, so it cannot be read as text."
+            #expect(F.message { try api.readText([other.name]) } == notText)
+            #expect(F.message { try api.readDocument([other.name]) } == notText)
+            #expect(F.message { try api.replaceText([other.name, "Hello", "Hi"]) } == notText)
+            #expect(try Data(contentsOf: root.appendingPathComponent(other.name)) == Data(other.bytes))
+        }
     }
 
     @Test
@@ -361,7 +428,7 @@ struct ScriptFileAPITests {
         #expect(F.read("a.txt", in: root) == changed && replaced["size"] as? Int == Data(changed.utf8).count)
 
         #expect(F.message { try api.replaceText(["a.txt", "Fourth paragraph.", "x"]) } == "The text to replace was not found in a.txt. Read the file and copy the text exactly.")
-        #expect(F.message { try api.replaceText(["a.txt", "paragraph", "x"]) } == "The text to replace occurs 4 times in a.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(F.message { try api.replaceText(["a.txt", "paragraph", "x"]) } == "The text to replace occurs more than once in a.txt. Include more of the text around it so it occurs exactly once.")
         #expect(F.message { try api.replaceText(["a.txt", "", "x"]) } == "replaceText needs the text to replace as a non-empty string.")
         #expect(F.message { try api.replaceText(["a.txt", "First"]) } == "replaceText needs the new text as a string; pass '' to remove the old text.")
         #expect(F.read("a.txt", in: root) == changed)
@@ -380,24 +447,51 @@ struct ScriptFileAPITests {
         // Overlapping occurrences count, so "exactly once" means once.
         try F.write("aaa", to: "overlap.txt", in: root)
         try F.write("a\n\n\nb", to: "blank.txt", in: root)
-        #expect(F.message { try api.replaceText(["overlap.txt", "aa", "b"]) } == "The text to replace occurs 2 times in overlap.txt. Include more of the text around it so it occurs exactly once.")
-        #expect(F.message { try api.replaceText(["blank.txt", "\n\n", "\n"]) } == "The text to replace occurs 2 times in blank.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(F.message { try api.replaceText(["overlap.txt", "aa", "b"]) } == "The text to replace occurs more than once in overlap.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(F.message { try api.replaceText(["blank.txt", "\n\n", "\n"]) } == "The text to replace occurs more than once in blank.txt. Include more of the text around it so it occurs exactly once.")
         #expect(F.read("overlap.txt", in: root) == "aaa" && F.read("blank.txt", in: root) == "a\n\n\nb")
         #expect(try api.replaceText(["overlap.txt", "aaa", "b"])["size"] as? Int == 1)
         #expect(ScriptFileAPI.occurrences(of: "aa", in: "aaaa").count == 3 && ScriptFileAPI.occurrences(of: "x", in: "").isEmpty)
+        #expect(ScriptFileAPI.occurrences(of: "aa", in: "aaaa", limit: 2).count == 2 && ScriptFileAPI.occurrences(of: "a", in: "ab", limit: 2).count == 1)
 
         // With mixed line breaks, a match written with plain ones and one with Windows ones count together.
         try F.write("x\r\ny\nx\ny\n", to: "mixed.txt", in: root)
-        #expect(F.message { try api.replaceText(["mixed.txt", "x\ny", "z"]) } == "The text to replace occurs 2 times in mixed.txt. Include more of the text around it so it occurs exactly once.")
+        #expect(F.message { try api.replaceText(["mixed.txt", "x\ny", "z"]) } == "The text to replace occurs more than once in mixed.txt. Include more of the text around it so it occurs exactly once.")
         #expect(try api.replaceText(["mixed.txt", "y\nx\ny", "y\nw"])["line"] as? Int == 2)
         #expect(F.read("mixed.txt", in: root) == "x\r\ny\nw\n")
 
-        // GB 18030 text is written back in GB 18030.
-        let gb = try #require("\u{7B2C}\u{4E00}\u{884C}\n\u{7B2C}\u{4E8C}\u{884C}\n".data(using: ScriptFileAPI.gb18030))
-        try F.write(gb, to: "gb.txt", in: root)
-        let changedGB = try #require("\u{7B2C}\u{4E00}\u{884C}\n\u{6539}\u{597D}\u{4E86}\n".data(using: ScriptFileAPI.gb18030))
-        #expect(try api.replaceText(["gb.txt", "\u{7B2C}\u{4E8C}\u{884C}", "\u{6539}\u{597D}\u{4E86}"]) as NSDictionary == ["path": "gb.txt", "line": 2, "size": changedGB.count])
-        #expect(try Data(contentsOf: root.appendingPathComponent("gb.txt")) == changedGB)
+        // UTF-16 text is written back as UTF-16.
+        try F.write(Data("one\ntwo\n".utf16BigEndianWithMark), to: "utf16.txt", in: root)
+        #expect(try api.replaceText(["utf16.txt", "two", "zwei"])["line"] as? Int == 2)
+        let utf16 = try Data(contentsOf: root.appendingPathComponent("utf16.txt"))
+        #expect(String(data: utf16, encoding: .utf16) == "one\nzwei\n")
+    }
+
+    @Test
+    func `replaceText stops at the second match, so a short text that occurs everywhere in a large file is refused right away`() throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        let lines = 300_000
+        try F.write(String(repeating: "log line\n", count: lines) + "THE END\n", to: "big.log", in: root)
+        try F.write(String(repeating: "a\r\n", count: lines), to: "windows.log", in: root)
+        let api = ScriptFileAPI(root: { root })
+        let several = { (path: String) in "The text to replace occurs more than once in \(path). Include more of the text around it so it occurs exactly once." }
+
+        let elapsed = ContinuousClock().measure {
+            #expect(F.message { try api.replaceText(["big.log", "\n", ""]) } == several("big.log"))
+            #expect(F.message { try api.replaceText(["big.log", "line", "row"]) } == several("big.log"))
+            // Text with plain line breaks also matches the Windows ones, which occur on every line.
+            #expect(F.message { try api.replaceText(["windows.log", "\n", ""]) } == several("windows.log"))
+            #expect(F.message { try api.replaceText(["windows.log", "a\na", "b"]) } == several("windows.log"))
+            #expect(F.message { try api.replaceText(["big.log", "missing", "x"]) } == "The text to replace was not found in big.log. Read the file and copy the text exactly.")
+        }
+        #expect(elapsed < .seconds(20), "\(elapsed)")
+        #expect(try Data(contentsOf: root.appendingPathComponent("windows.log")).count == lines * 3)
+
+        // A text that occurs once is still found and replaced at the end of the file.
+        let replaced = try api.replaceText(["big.log", "THE END", "Done"])
+        #expect(replaced["line"] as? Int == lines + 1 && replaced["size"] as? Int == lines * 9 + 5)
+        #expect(F.read("big.log", in: root)?.hasSuffix("log line\nDone\n") == true)
     }
 
     // MARK: Paths
@@ -492,6 +586,104 @@ struct ScriptFileAPITests {
     }
 
     @Test
+    func `a slash followed by a combining mark, a joiner or a prefix sign still splits the path, so dot-dot parts behind it are refused`() async throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        let parent = root.deletingLastPathComponent()
+        try F.write("a", to: "a.txt", in: root)
+        try F.write("b", to: "notes/b.txt", in: root)
+        let before = try FileManager.default.contentsOfDirectory(atPath: parent.path).sorted()
+        let api = ScriptFileAPI(root: { root })
+
+        // Split by characters, "/" and the mark after it are one character, so ".." would not stand alone; the system
+        // splits on the "/" byte, and ".." would take the path out of the folder.
+        for mark in ["\u{301}", "\u{200D}", "\u{600}"] {
+            for path in ["../\(mark)x", "notes/../../\(mark)x", "../\(mark)x/inner.txt", "a/../\(mark)../\(mark)x"] {
+                let calls: [(String, () throws -> Any)] = [
+                    ("writeText", { try api.writeText([path, "x"]) }),
+                    ("createFolder", { try api.createFolder([path]) }),
+                    ("moveItem to", { try api.moveItem(["notes", path]) }),
+                    ("moveItem from", { try api.moveItem([path, "moved"]) }),
+                    ("readText", { try api.readText([path]) }),
+                    ("readDocument", { try api.readDocument([path]) }),
+                    ("readImage", { try api.readImage([path]) }),
+                    ("replaceText", { try api.replaceText([path, "a", "b"]) }),
+                    ("deleteItem", { try api.deleteItem([path]) }),
+                    ("listFolder", { try api.listFolder([path]) }),
+                ]
+                for (label, call) in calls {
+                    #expect(F.message(call) == ScriptFileAPI.relativePathMessage, "\(label) \(path.unicodeScalars.map { String($0.value, radix: 16) })")
+                }
+            }
+        }
+        // The same through the tool, with the marks written as JavaScript escapes.
+        for mark in ["0301", "200D", "0600"] {
+            let output = try await F.run("try { FlowDown.moveItem('notes', '../\\u\(mark)x'); 'moved' } catch (e) { e.message }", root: root)
+            #expect(output.text == "Result: \(ScriptFileAPI.relativePathMessage)", "\(mark)")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: parent.path).sorted() == before)
+        #expect(F.read("notes/b.txt", in: root) == "b" && F.read("a.txt", in: root) == "a" && api.changedFolders.isEmpty)
+
+        // Inside the folder, a name that starts with such a mark is an ordinary name, and its real path is found inside.
+        let marked = "\u{301}x/\u{200D}y.txt"
+        #expect(try api.writeText([marked, "inside"])["created"] as? Bool == true)
+        #expect(try api.readText([marked])["text"] as? String == "inside" && F.read(marked, in: root) == "inside")
+        #expect(try api.moveItem([marked, "\u{600}z.txt"])["newPath"] as? String == "\u{600}z.txt")
+        #expect(F.read("\u{600}z.txt", in: root) == "inside")
+
+        // The last check, on the whole path with its dot parts worked out by name, compares bytes, not characters.
+        #expect(ScriptFileAPI.isWithin(root, root: root) && ScriptFileAPI.isWithin(root.appendingPathComponent("\u{301}x"), root: root))
+        #expect(ScriptFileAPI.isWithin(root.appendingPathComponent("notes/../a.txt"), root: root))
+        #expect(!ScriptFileAPI.isWithin(root.appendingPathComponent("../\u{301}x"), root: root))
+        #expect(!ScriptFileAPI.isWithin(root.appendingPathComponent("notes/../../FlowDown2"), root: root))
+        #expect(!ScriptFileAPI.isWithin(parent.appendingPathComponent("FlowDown2"), root: root) && !ScriptFileAPI.isWithin(parent, root: root))
+    }
+
+    @Test
+    func `names that start with a dot, which Files hides, are refused by every function and left out of listings`() throws {
+        let root = try F.makeRoot()
+        defer { F.remove(root) }
+        try F.write("secret", to: ".secret", in: root)
+        try F.write("config", to: ".config/settings.txt", in: root)
+        try F.write(F.png(width: 4, height: 4), to: ".photo.png", in: root)
+        try F.write("a", to: "a.txt", in: root)
+        let api = ScriptFileAPI(root: { root })
+
+        let calls: [(String, () throws -> Any)] = [
+            ("read", { try api.readText([".secret"]) }),
+            ("read inside", { try api.readText([".config/settings.txt"]) }),
+            ("write", { try api.writeText([".new", "x"]) }),
+            ("write into", { try api.writeText([".config/new.txt", "x"]) }),
+            ("write below", { try api.writeText(["notes/.draft/a.txt", "x"]) }),
+            ("replace", { try api.replaceText([".secret", "secret", "x"]) }),
+            ("move from", { try api.moveItem([".secret", "visible.txt"]) }),
+            ("move to", { try api.moveItem(["a.txt", ".a.txt"]) }),
+            ("move into", { try api.moveItem(["a.txt", ".config/a.txt"]) }),
+            ("delete", { try api.deleteItem([".secret"]) }),
+            ("create", { try api.createFolder([".git"]) }),
+            ("create below", { try api.createFolder(["projects/.cache"]) }),
+            ("image", { try api.readImage([".photo.png"]) }),
+            ("document", { try api.readDocument([".secret"]) }),
+            ("list", { try api.listFolder([".config"]) }),
+            ("three dots", { try api.readText(["..."]) }),
+            ("dot and mark", { try api.writeText([".\u{301}x", "x"]) }),
+        ]
+        for (label, call) in calls {
+            #expect(F.message(call) == ScriptFileAPI.hiddenNameMessage, "\(label)")
+        }
+        #expect(ScriptFileAPI.hiddenNameMessage == "Names that start with a dot are hidden in the Files app, so they cannot be used in the shared folder.")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == [".config", ".photo.png", ".secret", "a.txt"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(".config").path) == ["settings.txt"])
+        #expect(F.read(".secret", in: root) == "secret" && api.images.isEmpty && api.changedFolders.isEmpty)
+
+        // Listings leave them out, a "." part still means the folder it is in, and a dot further on in a name is fine.
+        #expect(try api.listFolder([]).map { $0["name"] as? String } == ["a.txt"])
+        #expect(try api.readText(["./a.txt"])["text"] as? String == "a")
+        #expect(try api.writeText(["notes/./v1.2.txt", "x"])["path"] as? String == "notes/v1.2.txt")
+        #expect(try api.listFolder(["notes"]).map { $0["name"] as? String } == ["v1.2.txt"])
+    }
+
+    @Test
     func `without a shared folder every file function throws the same fixed error and does nothing else`() async throws {
         let api = ScriptFileAPI(root: { nil })
         let calls: [() throws -> Any] = [
@@ -559,6 +751,20 @@ struct ScriptFileAPITests {
         #expect(api.images.count == 2 && ScriptFileAPI.decodes(png) && ScriptFileAPI.decodes(jpeg))
         #expect(ScriptFileAPI.pngChunksIntact(png) && !ScriptFileAPI.pngChunksIntact(garbled) && !ScriptFileAPI.pngChunksIntact(Data(png.prefix(png.count - 4))))
         #expect(Data("IEND".utf8).withUnsafeBytes { ScriptFileAPI.crc32($0.bindMemory(to: UInt8.self)) } == 0xAE42_6082)
+
+        // A JPEG with more data after its end, as motion photos carry their video, is attached as it is.
+        let motion = jpeg + Data([0xFF, 0xDA, 0x00, 0x0C]) + Data(repeating: 0x42, count: 64)
+        try F.write(motion, to: "photos/motion.jpg", in: root)
+        #expect(try api.readImage(["photos/motion.jpg"]) as NSDictionary == ["path": "photos/motion.jpg", "width": 80, "height": 120])
+        #expect(api.images.count == 3 && api.images.last?.data == motion)
+
+        // A picture over the pixel limit is refused by the size its header gives, before it is decoded. ImageIO itself
+        // already refuses a header that claims far more pixels than its file could hold.
+        try F.write(F.flatPNG(width: 10001, height: 10001), to: "photos/flat.png", in: root)
+        #expect(F.message { try api.readImage(["photos/flat.png"]) } == "photos/flat.png is 10001 by 10001 pixels, too large to attach as a picture.")
+        try F.write(F.pngClaiming(width: 30000, height: 30000), to: "photos/huge.png", in: root)
+        #expect(F.message { try api.readImage(["photos/huge.png"]) } == "photos/huge.png is not a picture that can be read.")
+        #expect(ScriptFileAPI.maxPicturePixels == 100_000_000 && api.images.count == 3)
 
         // Through the tool, the picture goes with the call's output; a run that fails takes none.
         let output = try await F.run("var info = FlowDown.readImage('photos/cutout.png');\ninfo.width + 'x' + info.height", root: root)
@@ -726,7 +932,7 @@ struct ScriptFileAPITests {
             #expect(description.contains("- \(signature) "), "\(signature)")
         }
         #expect(description.contains("Word, Excel, PowerPoint, Pages, Numbers and Keynote files, rich text and archives are not supported yet.") && description.contains("on a Mac every one of them throws"))
-        #expect(description.contains("At most \(ScriptFileAPI.maxPicturesPerRun) pictures are attached per run, readImage and PDF pages together.") && description.contains("UTF-8, UTF-16 and GB 18030 text up to 32 MB"))
+        #expect(description.contains("At most \(ScriptFileAPI.maxPicturesPerRun) pictures are attached per run, readImage and PDF pages together.") && description.contains("It reads UTF-8 and UTF-16 text up to 32 MB.") && !description.contains("GB 18030"))
         #expect(!description.contains("\u{00B7}") && !description.contains("\u{2022}") && !F.containsCJK(description.replacingOccurrences(of: "\u{6D6E}\u{671B}", with: "")))
 
         let example = try #require(description.components(separatedBy: "\n").first { $0.hasPrefix("FlowDown.writeText(") })
@@ -763,7 +969,7 @@ struct ScriptFileAPITests {
         let messages = try #require(try JSONSerialization.jsonObject(with: Data(output.text.dropFirst("Result: ".count).utf8)) as? [String])
         #expect(messages.count == 12 && !messages.contains("no error"), "\(messages)")
         let extra = [
-            ScriptFileAPI.noFolderMessage, ScriptFileAPI.outsideMessage, ScriptFileAPI.pictureLimitMessage,
+            ScriptFileAPI.noFolderMessage, ScriptFileAPI.outsideMessage, ScriptFileAPI.pictureLimitMessage, ScriptFileAPI.hiddenNameMessage,
             ScriptFileAPI.scannedNote(path: "scan.pdf", first: 1, last: 10, of: 30), ScriptFileAPI.textlessPagesNote(path: "a.pdf", pages: [2], of: 3),
         ]
         for message in messages + extra {
@@ -776,7 +982,7 @@ struct ScriptFileAPITests {
             _ = try await F.run("FlowDown.replaceText('a.txt', 'a', 'b')", root: root)
             Issue.record("expected the run to fail")
         } catch {
-            #expect(error.localizedDescription.hasPrefix("Error: The text to replace occurs 2 times in a.txt."))
+            #expect(error.localizedDescription.hasPrefix("Error: The text to replace occurs more than once in a.txt."))
         }
     }
 

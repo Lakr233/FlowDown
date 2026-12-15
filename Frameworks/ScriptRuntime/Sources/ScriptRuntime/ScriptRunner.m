@@ -299,7 +299,7 @@ static bool FDShouldTerminate(JSContextRef context, void *info) {
         }
     }
     context.exception = nil;
-    return line ? [NSString stringWithFormat:@"%@ (line %@)", message, line] : message;
+    return line ? [NSString stringWithFormat:@"%@ (code line %@)", message, line] : message;
 }
 
 - (NSString *)consoleSnapshot {

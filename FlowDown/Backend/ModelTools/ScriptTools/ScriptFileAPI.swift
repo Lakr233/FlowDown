@@ -8,7 +8,8 @@ import UniformTypeIdentifiers
 /// The file functions of the `FlowDown` global a `flowdown_script` run gets: list a folder, read, write and change
 /// text files, move, delete and create, read a picture and read a document, all inside the shared folder (FlowDown in
 /// the Files app). Paths are relative to that folder; absolute paths, `..` parts and anything that resolves outside it,
-/// links included, are refused. Without a folder, as on a Mac, every function throws `noFolderMessage` and does nothing else.
+/// links included, are refused, and so are names that start with a dot, which Files hides. Without a folder, as on a
+/// Mac, every function throws `noFolderMessage` and does nothing else.
 ///
 /// Every message is fixed English, like everything else only the model reads. Pictures a run reads (`readImage`, and the
 /// pages of a PDF without text) collect in `images`, at most `maxPicturesPerRun` of them; they go out with the call's
@@ -20,6 +21,7 @@ final class ScriptFileAPI: @unchecked Sendable {
     static let unsupportedFormatMessage = "This file format is not supported yet."
     static let relativePathMessage = "Use a path relative to the shared folder, such as notes/a.txt, without a leading / or .. parts."
     static let outsideMessage = "This path leads outside the shared folder."
+    static let hiddenNameMessage = "Names that start with a dot are hidden in the Files app, so they cannot be used in the shared folder."
     static let rootChangeMessage = "The shared folder itself cannot be moved or deleted."
     /// Pictures one run attaches, those of `readImage` and the pages of PDFs without text together.
     static let maxPicturesPerRun = 10
@@ -28,10 +30,11 @@ final class ScriptFileAPI: @unchecked Sendable {
     static let maxTextBytes = 32 * 1024 * 1024
     /// The largest file `readImage` attaches.
     static let maxPictureBytes = 32 * 1024 * 1024
+    /// The most pixels `readImage` attaches, more than phone cameras and panoramas take. Checked on the size the
+    /// picture's header gives, so a larger picture is refused before any of it is decoded.
+    static let maxPicturePixels = 100_000_000
     /// Room for the text of one read, measured as JSON writes it, so the result stays within the 64K characters a tool's output keeps.
     static let textBudget = ConversationReader.maxBodyBytes
-    /// GB 18030, the Chinese national encoding, which also covers GBK and GB 2312 text.
-    static let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
 
     /// One path inside the shared folder: `path` as the script sees it ("" for the folder itself), `url` where it is.
     struct Location {
@@ -138,7 +141,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         }
         let realRoot = Self.realPath(root.path)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey]
-        return names.filter { !$0.hasPrefix(".") }
+        return names.filter { !Self.isHidden($0) }
             .sorted(by: Self.listingOrder)
             .map { name in
                 var item: [String: Any] = ["name": name, "path": location.child(name)]
@@ -198,7 +201,8 @@ final class ScriptFileAPI: @unchecked Sendable {
 
     /// `FlowDown.replaceText(path, oldText, newText)`: `oldText` must occur exactly once, overlapping occurrences
     /// counted. A file with Windows line breaks also matches `oldText` written with plain ones, since that is how
-    /// `readText` shows it, and both forms count together.
+    /// `readText` shows it, and both forms count together. The search stops at the second match, which already breaks
+    /// the rule, so a short text that occurs everywhere in a large file is refused right away.
     func replaceText(_ arguments: [Any]) throws -> [String: Any] {
         let root = try requireRoot()
         let location = try locate(arguments.first, in: root, allowsRoot: false)
@@ -216,7 +220,7 @@ final class ScriptFileAPI: @unchecked Sendable {
         }
         var matches: [(range: Range<String.Index>, replacement: String)] = []
         for form in forms {
-            for range in Self.occurrences(of: form.target, in: file.text) where !matches.contains(where: { $0.range == range }) {
+            for range in Self.occurrences(of: form.target, in: file.text, limit: 2) where matches.count < 2 && !matches.contains(where: { $0.range == range }) {
                 matches.append((range, form.replacement))
             }
         }
@@ -224,7 +228,7 @@ final class ScriptFileAPI: @unchecked Sendable {
             if matches.isEmpty {
                 throw Self.failure("The text to replace was not found in \(location.path). Read the file and copy the text exactly.")
             }
-            throw Self.failure("The text to replace occurs \(matches.count) times in \(location.path). Include more of the text around it so it occurs exactly once.")
+            throw Self.failure("The text to replace occurs more than once in \(location.path). Include more of the text around it so it occurs exactly once.")
         }
         let line = file.text[..<match.range.lowerBound].reduce(1) { $1 == "\n" || $1 == "\r\n" ? $0 + 1 : $0 }
         var updated = file.text
@@ -234,11 +238,11 @@ final class ScriptFileAPI: @unchecked Sendable {
         return ["path": location.path, "line": line, "size": size]
     }
 
-    /// Every range where `target` occurs in `text`, overlapping ones included, so "aa" occurs twice in "aaa".
-    static func occurrences(of target: String, in text: String) -> [Range<String.Index>] {
+    /// The first `limit` ranges where `target` occurs in `text`, overlapping ones included, so "aa" occurs twice in "aaa".
+    static func occurrences(of target: String, in text: String, limit: Int = .max) -> [Range<String.Index>] {
         var found: [Range<String.Index>] = []
         var start = text.startIndex
-        while start < text.endIndex, let range = text[start...].firstRange(of: target) {
+        while found.count < limit, start < text.endIndex, let range = text[start...].firstRange(of: target) {
             found.append(range)
             start = text.index(after: range.lowerBound)
         }
@@ -334,6 +338,9 @@ final class ScriptFileAPI: @unchecked Sendable {
         }
         let data = try readData(location, mapped: false)
         guard let picture = Self.picture(in: data) else { throw notPicture }
+        guard picture.width * picture.height <= Self.maxPicturePixels else {
+            throw Self.failure("\(location.path) is \(picture.width) by \(picture.height) pixels, too large to attach as a picture.")
+        }
         guard Self.decodes(data) else {
             throw Self.failure("\(location.path) could not be decoded as a picture. The file may be damaged or incomplete.")
         }
@@ -482,9 +489,12 @@ final class ScriptFileAPI: @unchecked Sendable {
         return root
     }
 
-    /// Checks a path the script passed and finds it inside `root`. Every part of it that exists is resolved, links
-    /// included, and must stay inside the folder; parts that do not exist yet cannot lead anywhere else. Without
-    /// `followsLeaf`, a link as the last part is taken as itself, so it can be moved or deleted wherever it leads.
+    /// Checks a path the script passed and finds it inside `root`. The path is split on the "/" byte itself, as the
+    /// system reads it: split by characters, a "/" followed by a combining mark or a joiner would stay inside one part
+    /// and hide a `..` from the check. Every part of it that exists is resolved, links included, and must stay inside
+    /// the folder; parts that do not exist yet cannot lead anywhere else, and the whole path, its `.` and `..` parts
+    /// worked out, must still be inside the folder. Without `followsLeaf`, a link as the last part is taken as itself,
+    /// so it can be moved or deleted wherever it leads.
     func locate(_ value: Any?, in root: URL, allowsRoot: Bool, name: String = "path", followsLeaf: Bool = true) throws -> Location {
         let raw: String
         switch value {
@@ -492,9 +502,15 @@ final class ScriptFileAPI: @unchecked Sendable {
         case let text as String: raw = text
         default: throw Self.failure("\(name) must be a string, such as 'notes/a.txt'.")
         }
-        guard !raw.hasPrefix("/"), raw != "~", !raw.hasPrefix("~/"), !raw.contains("\0") else { throw Self.failure(Self.relativePathMessage) }
-        let components = raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init).filter { $0 != "." }
-        guard !components.contains("..") else { throw Self.failure(Self.relativePathMessage) }
+        let scalars = raw.unicodeScalars
+        guard scalars.first != "/", raw != "~", !scalars.starts(with: "~/".unicodeScalars), !scalars.contains("\0") else {
+            throw Self.failure(Self.relativePathMessage)
+        }
+        let components = scalars.split(separator: "/", omittingEmptySubsequences: true)
+            .map { String(String.UnicodeScalarView($0)) }
+            .filter { !$0.utf8.elementsEqual(".".utf8) }
+        guard !components.contains(where: { $0.utf8.elementsEqual("..".utf8) }) else { throw Self.failure(Self.relativePathMessage) }
+        guard !components.contains(where: Self.isHidden) else { throw Self.failure(Self.hiddenNameMessage) }
         guard allowsRoot || !components.isEmpty else {
             throw Self.failure("\(name) must name a file inside the shared folder, such as 'notes/a.txt'.")
         }
@@ -512,7 +528,19 @@ final class ScriptFileAPI: @unchecked Sendable {
             current = real
         }
         let url = components.reduce(root) { $0.appendingPathComponent($1) }
+        guard Self.isWithin(url, root: root) else { throw Self.failure(Self.outsideMessage) }
         return Location(path: components.joined(separator: "/"), components: components, url: url)
+    }
+
+    /// Whether `url` is `root` or inside it once the `.` and `..` parts of both are worked out by name, compared byte
+    /// by byte as the system compares paths.
+    static func isWithin(_ url: URL, root: URL) -> Bool {
+        isInside(url.standardized.path, root.standardized.path)
+    }
+
+    /// A name Files hides: one that starts with a dot.
+    static func isHidden(_ name: String) -> Bool {
+        name.utf8.first == UInt8(ascii: ".")
     }
 
     static func realPath(_ path: String) -> String? {
@@ -521,8 +549,13 @@ final class ScriptFileAPI: @unchecked Sendable {
         return String(cString: resolved)
     }
 
-    private static func isInside(_ real: String, _ realRoot: String) -> Bool {
-        real == realRoot || real.hasPrefix(realRoot + "/")
+    /// Byte by byte: compared as text, a "/" followed by a combining mark is a different character from "/".
+    private static func isInside(_ path: String, _ root: String) -> Bool {
+        let path = Array(path.utf8)
+        var prefix = Array(root.utf8)
+        if path == prefix { return true }
+        if prefix.last != UInt8(ascii: "/") { prefix.append(UInt8(ascii: "/")) }
+        return path.starts(with: prefix)
     }
 
     /// The existing item a new name in `components` would differ from only in letter case, as a path, or nil. Parts
@@ -656,14 +689,14 @@ final class ScriptFileAPI: @unchecked Sendable {
     }
 
     private static func notTextEncoding(_ location: Location) -> NSError {
-        failure("\(location.path) is not UTF-8, UTF-16 or GB 18030 text, so it cannot be read as text.")
+        failure("\(location.path) is not UTF-8 or UTF-16 text, so it cannot be read as text.")
     }
 
     private static func megabytes(_ bytes: Int) -> String {
         "\(bytes / 1024 / 1024) MB"
     }
 
-    /// Writes `text` back the way `file` was stored: UTF-8 with or without a byte order mark, UTF-16 or GB 18030.
+    /// Writes `text` back the way `file` was stored: UTF-8 with or without a byte order mark, or UTF-16.
     private func write(_ text: String, like file: TextFile, to location: Location) throws -> Int {
         guard var data = file.encoding == .utf8 ? Optional(Data(text.utf8)) : text.data(using: file.encoding) else {
             throw Self.failure("The new text cannot be stored in the text encoding of \(location.path).")
@@ -677,8 +710,9 @@ final class ScriptFileAPI: @unchecked Sendable {
         return data.count
     }
 
-    /// UTF-8 text without NUL characters, UTF-16 text that starts with a byte order mark, or GB 18030 text that turns
-    /// back into exactly the same bytes, so writing it back changes only what was replaced.
+    /// UTF-8 text without NUL characters, or UTF-16 text that starts with a byte order mark. Other encodings are not
+    /// guessed: text in one of them often decodes in another as the wrong characters, and replaceText would write
+    /// those back over the file.
     static func decodeText(_ data: Data) -> TextFile? {
         if data.starts(with: [0xEF, 0xBB, 0xBF]) {
             return String(data: data.dropFirst(3), encoding: .utf8).map { TextFile(text: $0, encoding: .utf8, byteOrderMark: true) }
@@ -687,11 +721,7 @@ final class ScriptFileAPI: @unchecked Sendable {
             return String(data: data, encoding: .utf16).map { TextFile(text: $0, encoding: .utf16, byteOrderMark: true) }
         }
         guard !containsNUL(data) else { return nil }
-        if let text = String(data: data, encoding: .utf8) { return TextFile(text: text, encoding: .utf8, byteOrderMark: false) }
-        if let text = String(data: data, encoding: gb18030), text.data(using: gb18030) == data {
-            return TextFile(text: text, encoding: gb18030, byteOrderMark: false)
-        }
-        return nil
+        return String(data: data, encoding: .utf8).map { TextFile(text: $0, encoding: .utf8, byteOrderMark: false) }
     }
 
     private static func containsNUL(_ data: Data) -> Bool {
@@ -794,22 +824,16 @@ final class ScriptFileAPI: @unchecked Sendable {
         return (type.preferredMIMEType, turned ? height : width, turned ? width : height)
     }
 
-    /// Whether the picture decodes whole, checked on a small thumbnail made from its full image, so a damaged or
-    /// cut-off file is refused before it is stored and sent on every later turn. Every chunk of a PNG must also carry
-    /// the checksum of its data up to the end chunk, since ImageIO draws a PNG damaged in the middle anyway, and a
-    /// JPEG must reach its end marker after its last scan, which a cut-off file never does.
+    /// Whether the picture decodes, as ImageIO reports it and checked on a small thumbnail made from its full image, so
+    /// a damaged file is refused before it is stored and sent on every later turn. Every chunk of a PNG must also carry
+    /// the checksum of its data up to the end chunk, since ImageIO draws a PNG damaged in the middle anyway. The
+    /// thumbnail asks ImageIO for 64 pixels, and `readImage` refuses a picture over `maxPicturePixels` before this.
     static func decodes(_ data: Data) -> Bool {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetStatus(source) == .statusComplete, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { return false }
-        let type = CGImageSourceGetType(source).flatMap { UTType($0 as String) }
-        if type == .png, !pngChunksIntact(data) {
+        if CGImageSourceGetType(source).flatMap({ UTType($0 as String) }) == .png, !pngChunksIntact(data) {
             return false
-        }
-        if type == .jpeg {
-            guard let scan = data.range(of: Data([0xFF, 0xDA]), options: .backwards),
-                  data.range(of: Data([0xFF, 0xD9]), in: scan.upperBound ..< data.endIndex) != nil
-            else { return false }
         }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 64,
