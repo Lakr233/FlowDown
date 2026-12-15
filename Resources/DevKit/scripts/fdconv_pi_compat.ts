@@ -7,7 +7,7 @@
 // (FlowDownUnitTests/ConversationFile, the `fdconv` airbuild entry exports them to .airbuild/artifacts/fdconv).
 //
 // Usage:
-//   git clone https://github.com/earendil-works/pi /tmp/pi-repo && git -C /tmp/pi-repo checkout 1b90f0ea
+//   git clone https://github.com/earendil-works/pi /tmp/pi-repo && git -C /tmp/pi-repo checkout 1b90f0ea608bd989628467b7f00320e58948ba4d
 //   (the pi commit the check was written and last run against; a newer pi may change what it computes)
 //   bun Resources/DevKit/scripts/fdconv_pi_compat.ts /tmp/pi-repo <folder with .fdconv packages> [report.json]
 //
@@ -31,7 +31,10 @@
 // - every tool result pi sends from an entry that is not erased answers a toolCall sent before it (no orphan results,
 //   no empty toolCallId), and every `flowdown.legacyStep` entry stays out of pi's messages;
 // - it counts the erased entries pi would show as empty messages, the legacy steps, the calls FlowDown's pairing
-//   drops, and the hollow replies FlowDown leaves out (tool calls only, none answered: pi sends them).
+//   drops, and the hollow replies FlowDown leaves out (tool calls only, none answered: pi sends them);
+// - it counts (no failure) the tool call ids that more than one entry of the file carries, and those pi sends more
+//   than once: a deleted reply the converter guessed as a group's owner keeps calls the real reply in another file also
+//   has. FlowDown's pairing drops the copy that is not answered in its window; pi sends both, the first unanswered.
 // A package without its projection dump fails. Exit status 1 when any file fails or nothing was checked.
 
 import { plugin } from "bun";
@@ -61,6 +64,18 @@ plugin({
 });
 
 const pi = await import(join(piRoot, "packages/coding-agent/src/core/session-manager.ts"));
+
+// The toolCall ids of assistant messages that occur more than once: across `messages`, counted per message.
+function repeatedCallIds(messages: Record<string, any>[]): string[] {
+	const counts = new Map<string, number>();
+	for (const message of messages) {
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (block?.type === "toolCall" && typeof block.id === "string") counts.set(block.id, (counts.get(block.id) ?? 0) + 1);
+		}
+	}
+	return [...counts].filter(([, count]) => count > 1).map(([id]) => id).sort();
+}
 
 // pi's path to a leaf (`buildSessionPath` in session-manager.ts, which is not exported): the entry with that id, or the
 // last line when there is none, then its parents; a later line with the same id replaces an earlier one. A null leaf
@@ -244,6 +259,10 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 	const sentSteps = (fromLastLine.entries as Projected[]).filter((entry) => legacyStepIds.has(entry.sourceEntry.id) && entry.messages.length > 0);
 	if (sentSteps.length > 0) problems.push(`legacy steps in pi's messages: ${sentSteps.map((entry) => entry.sourceEntry.id).join(", ")}`);
 	const erasedShownByPi = (fromLastLine.entries as Projected[]).filter(isErased).reduce((sum, entry) => sum + entry.messages.length, 0);
+	// The same call id in more than one entry (pi's index: the last line with an id) and in what pi sends. Counted only.
+	const lastLineById = new Map(entries.map((entry: Record<string, any>) => [entry.id, entry]));
+	const duplicateCallIdsInFile = repeatedCallIds([...lastLineById.values()].filter((entry) => entry.type === "message").map((entry) => entry.message));
+	const duplicateCallIdsPiSends = repeatedCallIds(piContext.messages as Record<string, any>[]);
 	if (problems.length > 0) failures += 1;
 	results.push({
 		file: name,
@@ -258,6 +277,8 @@ for (const file of findFiles(folder, "conversation.jsonl").sort()) {
 		flowdownPairingDroppedCalls: (dump.droppedToolCallIds ?? []).length,
 		flowdownPairingDroppedResults: (dump.droppedToolResultIds ?? []).length,
 		flowdownHollowRepliesLeftOut: (dump.hollowAssistantIds ?? []).length,
+		duplicateCallIdsInFile,
+		duplicateCallIdsPiSends,
 		lastLineOffFlowDownBranch: !lastLineOnBranch,
 		piModel: piContext.model,
 		piThinkingLevel: piContext.thinkingLevel,
@@ -274,6 +295,8 @@ for (const result of results) {
 				`erased shown by pi ${result.erasedEntriesPiShowsAsEmptyMessages}, legacy steps ${result.legacySteps}, ` +
 				`FlowDown pairing drops ${result.flowdownPairingDroppedCalls}/${result.flowdownPairingDroppedResults}` +
 				((result.flowdownHollowRepliesLeftOut as number) > 0 ? `, hollow replies FlowDown leaves out ${result.flowdownHollowRepliesLeftOut}` : "") +
+				((result.duplicateCallIdsInFile as string[]).length > 0 ? `, call ids in more than one entry ${(result.duplicateCallIdsInFile as string[]).join(" ")}` : "") +
+				((result.duplicateCallIdsPiSends as string[]).length > 0 ? `, call ids pi sends twice ${(result.duplicateCallIdsPiSends as string[]).join(" ")}` : "") +
 				(result.lastLineOffFlowDownBranch ? ", last line off FlowDown's branch (expected)" : "") +
 				((result.flowdownIgnoredCompactions as string[]).length > 0 ? `, compactions FlowDown does not apply ${(result.flowdownIgnoredCompactions as string[]).join(" ")}` : "") +
 				((result.flowdownEmptySummariesNotSent as number) > 0 ? `, empty summaries not sent ${result.flowdownEmptySummariesNotSent}` : ""),
@@ -285,5 +308,11 @@ const checked = results.length;
 const offBranch = results.filter((result) => result.lastLineOffFlowDownBranch).map((result) => result.file);
 console.log(`fdconv pi compatibility: ${checked - failures}/${checked} files match`);
 console.log(`pi's last line off FlowDown's branch, as FlowDown expects: ${offBranch.length} file(s)${offBranch.length > 0 ? ` (${offBranch.join(", ")})` : ""}`);
+const duplicateTotal = (key: string) => {
+	const files = results.filter((result) => ((result[key] as string[] | undefined) ?? []).length > 0);
+	const ids = files.reduce((sum, result) => sum + (result[key] as string[]).length, 0);
+	return `${ids} in ${files.length} file(s)${files.length > 0 ? ` (${files.map((result) => result.file).join(", ")})` : ""}`;
+};
+console.log(`duplicate tool call ids (counted, not failures): in more than one entry ${duplicateTotal("duplicateCallIdsInFile")}, sent more than once by pi ${duplicateTotal("duplicateCallIdsPiSends")}`);
 if (reportPath) writeFileSync(reportPath, `${JSON.stringify(results, null, 2)}\n`);
 process.exit(failures > 0 || checked === 0 ? 1 : 0);

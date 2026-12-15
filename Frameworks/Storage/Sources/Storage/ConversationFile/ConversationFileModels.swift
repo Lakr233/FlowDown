@@ -1,7 +1,7 @@
 import Foundation
 
-// Swift mirrors of pi's session format v3 (earendil-works/pi 1b90f0ea, the commit the Test workflow checks the files
-// against: packages/coding-agent/src/core/session-manager.ts,
+// Swift mirrors of pi's session format v3 (earendil-works/pi 1b90f0ea608bd989628467b7f00320e58948ba4d, the commit
+// the Test workflow checks the files against: packages/coding-agent/src/core/session-manager.ts,
 // packages/ai/src/types.ts, packages/coding-agent/src/core/messages.ts). Field names and value types follow pi; FlowDown
 // keeps its own data in `fd` objects that pi ignores. Unknown entry types, roles and content blocks are kept as raw JSON.
 
