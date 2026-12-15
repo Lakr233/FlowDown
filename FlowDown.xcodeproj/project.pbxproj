@@ -1319,7 +1319,7 @@
 			repositoryURL = "https://github.com/ktiays/GlyphixTextFx/";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 2.3.6;
+				minimumVersion = 2.3.9;
 			};
 		};
 		502272D02EB3DE3200AF9D28 /* XCRemoteSwiftPackageReference "UIEffectKit" */ = {
@@ -1375,7 +1375,7 @@
 			repositoryURL = "https://github.com/Lakr233/ColorfulX";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 6.3.0;
+				minimumVersion = 7.0.0;
 			};
 		};
 		509038602FB0EB8500110DDB /* XCRemoteSwiftPackageReference "iCalendarParser" */ = {
