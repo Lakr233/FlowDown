@@ -125,8 +125,10 @@ public enum ConversationErasure {
 /// 1. Headers must share the session id; the smaller header bytes win. An input whose first line is missing or
 ///    unreadable (parsing drops the bad line) takes the header of the others; only when no input has one is it an error.
 /// 2. Entries are united by id. For one id the winner is chosen by, in order: directly erased wins; larger `fd.rev`;
-///    larger `fd.pts` (time of the parent, written into migrated entries; left out where the converter had to guess the
-///    place, so the version of a device that has the real parent wins); larger bytes.
+///    larger `fd.pts` (written into migrated entries: the time of the parent; under a stand-in tool-call group, the
+///    stand-in's own pts; left out under an assistant the converter had to guess. So the version of a device that has
+///    the real parent wins, then the stand-in's place, then the guess); between two directly erased versions, the one
+///    that kept toolCall blocks (`keepsCallsErased`); larger bytes.
 /// 3. Closure (Ato 5186): an entry whose `message.fd.versionOf` target is erased is erased too (`fd.erasedBy`).
 /// 4. Order: parents before children; among entries ready to be written, smaller (timestamp, id) first; entries whose
 ///    parent is missing are roots.
@@ -200,11 +202,24 @@ public enum ConversationMerge {
         if lhsRev != rhsRev { return lhsRev > rhsRev }
         let lhsPts = line.pts ?? .min, rhsPts = other.pts ?? .min
         if lhsPts != rhsPts { return lhsPts > rhsPts }
+        let lhsCalls = keepsCallsErased(line), rhsCalls = keepsCallsErased(other)
+        if lhsCalls != rhsCalls { return lhsCalls }
         let lhsKey = comparisonBytes(line), rhsKey = comparisonBytes(other)
         if lhsKey != rhsKey { return lessBytes(rhsKey, lhsKey) }
         let lhsStub = line.erasedBy != nil, rhsStub = other.erasedBy != nil
         if lhsStub != rhsStub { return lhsStub }
         return lessBytes(other.raw, line.raw)
+    }
+
+    /// A directly erased assistant that kept toolCall blocks. Two devices can erase the same reply at the same time and
+    /// differ only in what they could keep: one rebuilt the calls from its tool rows (the results hang under the reply),
+    /// the other kept the model from metadata the first had cleared. Neither is shown, but the calls are what the results
+    /// pair with, so that version wins whatever its bytes. Only directly erased lines count: a closure-erased line keeps
+    /// no calls and ranks like its live original, which never counts either, so the closure still never reorders.
+    static func keepsCallsErased(_ line: ConversationLine) -> Bool {
+        guard line.isErasedDirectly, line.json["message"]?["role"]?.stringValue == "assistant",
+              let content = line.json["message"]?["content"]?.arrayValue else { return false }
+        return content.contains { $0["type"]?.stringValue == "toolCall" }
     }
 
     static func comparisonBytes(_ line: ConversationLine) -> Data {

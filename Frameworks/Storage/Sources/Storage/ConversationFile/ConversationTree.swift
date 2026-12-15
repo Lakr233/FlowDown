@@ -9,23 +9,32 @@ public struct ConversationTree: Sendable {
     /// Lines in file order.
     public let lines: [ConversationLine]
     public let entries: [ConversationEntry]
-    /// The active leaf: the last entry in the canonical line order (`ConversationMerge.ordered`: a parent before its
-    /// children, then by (timestamp, id)) that is neither a side entry nor erased. When every candidate is erased, the
-    /// last entry that is not a side entry (deterministic; nothing on that branch is shown or sent). Worked out once,
-    /// when the tree is built.
+    /// The active leaf, worked out once when the tree is built. From the roots down, at every fork the branch whose
+    /// latest live entry comes last in the canonical line order (`ConversationMerge.ordered`: a parent before its
+    /// children, then by (timestamp, id)), among the branches that lead somewhere (`branchPoints`); where none below an
+    /// entry does, the latest live entry below it. Live: not erased, not a side entry, and not a call-only assistant
+    /// (`isCallOnly`: at the end of its branch nothing answers it, so the view leaves it out as hollow; a result that
+    /// answers it is live itself). When every branch leads somewhere, as in a file without hollow replies or context
+    /// edits, this is simply the latest live entry. With no live entry at all, the last entry that is not a side entry
+    /// (deterministic; nothing on that branch is shown or sent).
     ///
-    /// Timestamps grow down a branch, so this is the latest (timestamp, id) entry, except that an entry written in the
-    /// same millisecond as its parent comes after it whatever the ids: a reply never loses to the hint it hangs on.
+    /// Timestamps grow down a branch, so the latest entry is the latest (timestamp, id), except that an entry written in
+    /// the same millisecond as its parent comes after it whatever the ids: a reply never loses to the hint it hangs on.
     ///
     /// pi opens a file at its last line. That line is on this branch only when the file is in canonical order (as the
-    /// converter and merging write it) and the newest entries are not erased on another branch. Two cases where it is
-    /// not: a file appended to without sorting again, whose last line can be older than an entry above it; and a file
-    /// whose latest retry was deleted (its erased line, or a title under it, is the last line: pi stops there, FlowDown
-    /// at the reply before it). A writer that leaves the last line off this branch appends a `flowdown.select` under
-    /// this leaf, so pi opens the file on the same branch (mapping v4).
-    public let activeLeafId: String?
+    /// converter and merging write it) and the newest entries are neither erased nor hollow on another branch. Cases
+    /// where it is not: a file appended to without sorting again, whose last line can be older than an entry above it;
+    /// a file whose latest retry was deleted (its erased line, or a title under it, is the last line: pi stops there,
+    /// FlowDown at the reply before it); and a file whose newest entry is a hollow reply beside the real one. A writer
+    /// that leaves the last line off this branch appends a `flowdown.select` under this leaf, so pi opens the file on the
+    /// same branch (mapping v4).
+    public private(set) var activeLeafId: String?
     private let indexById: [String: Int]
     private let childIndexes: [String: [Int]]
+    /// Per entry (by position): the leaf its branch opens at (see `activeLeafId`, from that entry down), or -1.
+    private var branchLeaf: [Int] = []
+    /// Per entry (by position): whether its branch leads somewhere (see `branchPoints`).
+    private var leadsSomewhere: [Bool] = []
 
     public init(contents: ConversationFileContents) {
         header = contents.header
@@ -44,10 +53,13 @@ public struct ConversationTree: Sendable {
         indexById = index
         var children: [String: [Int]] = [:]
         for (position, entry) in entries.enumerated() where index[entry.id] == position {
-            if let parent = entry.parentId { children[parent, default: []].append(position) }
+            if let parent = entry.parentId, parent != entry.id { children[parent, default: []].append(position) }
         }
         childIndexes = children
-        activeLeafId = Self.activeLeaf(lines: lines, entries: entries, indexById: index)
+        let branches = indexBranches()
+        branchLeaf = branches.leaf
+        leadsSomewhere = branches.leads
+        activeLeafId = branches.activeLeaf
     }
 
     public init(data: Data) { self.init(contents: .parse(data)) }
@@ -89,10 +101,12 @@ public struct ConversationTree: Sendable {
     public static func isInContext(_ entry: ConversationEntry) -> Bool { !entry.isErased || keepsToolCalls(entry) }
 
     /// An assistant message (raw JSON) whose content is tool calls and nothing else: no text, no reasoning. Such a
-    /// message is "hollow" where none of its calls is answered in its window (see `pairToolCalls`): it is then neither
-    /// shown nor sent, and it makes no fork (`entriesWithLiveSubtree`). Two records end up like that after merging:
-    /// the stand-in `<group>.call` of a device that never got the reply, once the results hang under the real reply;
-    /// and an erased reply that a device took for a group's owner by position, if its version wins.
+    /// message is hollow on a branch where none of its calls is answered in its window (see `pairToolCalls`): it is then
+    /// neither shown nor sent. That is the one rule for hollow replies: the view (`displayItems`) and the request
+    /// (`projection`) apply it on their branch, after context edits; forks and the leaf go by the view (`branchPoints`,
+    /// `activeLeafId`). Records that end up like that after merging: the stand-in `<group>.call` of a device that never
+    /// got the reply, once the results hang under the real reply; and an erased reply that a device took for a group's
+    /// owner by position, when the results hang elsewhere.
     static func isCallOnly(_ message: ConversationJSON) -> Bool {
         guard message["role"]?.stringValue == "assistant", let content = message["content"]?.arrayValue, !content.isEmpty else { return false }
         return content.allSatisfy { $0["type"]?.stringValue == "toolCall" }
@@ -100,17 +114,6 @@ public struct ConversationTree: Sendable {
 
     static func timeKey(_ entry: ConversationEntry) -> ConversationMerge.SortKey {
         ConversationMerge.SortKey(time: ConversationTimestamp.milliseconds(of: entry.timestamp) ?? .min, id: Array(entry.id.utf8))
-    }
-
-    /// See `activeLeafId`.
-    static func activeLeaf(lines: [ConversationLine], entries: [ConversationEntry], indexById: [String: Int]) -> String? {
-        var lastErased: String?
-        for line in ConversationMerge.ordered(lines).reversed() {
-            guard let id = line.id, let position = indexById[id], !isSideEntry(entries[position]) else { continue }
-            if !entries[position].isErased { return id }
-            if lastErased == nil { lastErased = id }
-        }
-        return lastErased
     }
 
     /// Root first. Stops at a missing parent or a cycle.
@@ -127,46 +130,123 @@ public struct ConversationTree: Sendable {
 
     public var activePath: [ConversationEntry] { path(to: activeLeafId) }
 
-    /// Entries on the path with two or more children that lead somewhere: a child counts unless it is a side entry, or
-    /// it and everything below it (side entries aside) are erased or hollow.
+    /// Entries on the path with two or more children that lead somewhere. A child leads somewhere when the view at the
+    /// leaf its branch opens at (`leafId(below:)`) shows that child or an entry below it: a branch that is erased, a
+    /// side entry, a hollow reply, or a reply a context edit left hollow shows nothing of its own, so it is no fork.
     public func branchPoints(on path: [ConversationEntry]) -> [String] {
-        let live = entriesWithLiveSubtree()
-        return path.filter { entry in
-            children(of: entry.id).filter { !Self.isSideEntry($0) && live.contains($0.id) }.count >= 2
+        path.filter { entry in
+            (childIndexes[entry.id] ?? []).filter { leadsSomewhere[$0] }.count >= 2
         }.map(\.id)
     }
 
-    /// Ids of the entries whose subtree (the entry included) holds an entry that is not erased, not a side entry and not
-    /// a hollow assistant (`isHollow`).
-    func entriesWithLiveSubtree() -> Set<String> {
-        var live: Set<String> = []
-        for (position, entry) in entries.enumerated() where indexById[entry.id] == position && !entry.isErased && !Self.isSideEntry(entry) && !isHollow(entry) {
-            var current: ConversationEntry? = entry
-            while let node = current, live.insert(node.id).inserted {
-                current = node.parentId.flatMap { self.entry(id: $0) }
-            }
-        }
-        return live
+    /// The leaf the branch from `entryId` opens at: as `activeLeafId`, from that entry down. Nil when nothing below it
+    /// (the entry included) is live.
+    public func leafId(below entryId: String) -> String? {
+        guard let position = indexById[entryId], branchLeaf[position] >= 0 else { return nil }
+        return entries[branchLeaf[position]].id
     }
 
-    /// A call-only assistant (`isCallOnly`) in the context none of whose calls is answered below it, on any branch: no
-    /// tool result in the context with one of its call ids comes after it before the next assistant in the context. The
-    /// tree form of the hollow rule in `pairToolCalls`, for forks.
-    func isHollow(_ entry: ConversationEntry) -> Bool {
-        guard Self.isInContext(entry), let message = line(id: entry.id)?.json["message"], Self.isCallOnly(message) else { return false }
-        let calls = Set((message["content"]?.arrayValue ?? []).compactMap { $0["id"]?.stringValue })
-        var stack = children(of: entry.id)
-        var seen: Set<String> = [entry.id]
-        while let node = stack.popLast() {
-            guard seen.insert(node.id).inserted else { continue }
-            if Self.isInContext(node), let reply = line(id: node.id)?.json["message"] {
-                let role = reply["role"]?.stringValue
-                if role == "assistant" { continue }
-                if role == "toolResult", let id = reply["toolCallId"]?.stringValue, calls.contains(id) { return false }
-            }
-            stack += children(of: node.id)
+    /// Live (see `activeLeafId`): not erased, not a side entry, not a call-only assistant.
+    func isLive(_ position: Int) -> Bool {
+        let entry = entries[position]
+        guard !entry.isErased, !Self.isSideEntry(entry) else { return false }
+        return !(lines[position].json["message"].map(Self.isCallOnly) ?? false)
+    }
+
+    /// Works out, bottom-up in canonical order, the leaf every branch opens at and whether it leads somewhere, then the
+    /// active leaf from the roots. Context edits and results that answer nothing are rare: the view is built (once per
+    /// leaf) only for a leaf with a context edit on its path, or a tool result; any other live entry is shown at the end
+    /// of its own branch.
+    func indexBranches() -> (leaf: [Int], leads: [Bool], activeLeaf: String?) {
+        let count = entries.count
+        var rank = [Int](repeating: -1, count: count)
+        var byRank: [Int] = []
+        for line in ConversationMerge.ordered(lines) {
+            guard let id = line.id, let position = indexById[id], rank[position] < 0 else { continue }
+            rank[position] = byRank.count
+            byRank.append(position)
         }
-        return true
+        func parentPosition(_ position: Int) -> Int? {
+            guard let parent = entries[position].parentId, let index = indexById[parent], index != position else { return nil }
+            return index
+        }
+        // Whether a context edit that is not erased is on the path to the entry (the entry included).
+        var editOnPath = [Bool](repeating: false, count: count)
+        for position in byRank {
+            var edit = false
+            if !entries[position].isErased, case .contextEdit = entries[position].body { edit = true }
+            if let parent = parentPosition(position), editOnPath[parent] { edit = true }
+            editOnPath[position] = edit
+        }
+        // Per leaf: the deepest index on its path of an entry the view shows there (-1: none), and the path's indexes.
+        var views: [Int: (deepest: Int, indexes: [String: Int])] = [:]
+        var shownAtEnd: [Int: Bool] = [:]
+        func shows(leaf: Int, below position: Int) -> Bool {
+            if !editOnPath[leaf] {
+                let shown = shownAtEnd[leaf] ?? showsItself(entries[leaf])
+                shownAtEnd[leaf] = shown
+                // The leaf is the entry or below it.
+                if shown { return true }
+            }
+            if views[leaf] == nil {
+                let branch = self.path(to: entries[leaf].id)
+                let shown = Set(shownEntries(on: branch).map(\.entry.id))
+                var indexes: [String: Int] = [:]
+                var deepest = -1
+                for (index, entry) in branch.enumerated() {
+                    indexes[entry.id] = index
+                    if shown.contains(entry.id) { deepest = index }
+                }
+                views[leaf] = (deepest, indexes)
+            }
+            guard let view = views[leaf], let index = view.indexes[entries[position].id] else { return false }
+            return index <= view.deepest
+        }
+        var latest = [Int](repeating: -1, count: count)
+        var leaf = [Int](repeating: -1, count: count)
+        var leads = [Bool](repeating: false, count: count)
+        for position in byRank.reversed() {
+            var latestHere = isLive(position) ? rank[position] : -1
+            var pick = -1
+            for child in childIndexes[entries[position].id] ?? [] {
+                latestHere = max(latestHere, latest[child])
+                if leads[child], pick < 0 || latest[child] > latest[pick] { pick = child }
+            }
+            latest[position] = latestHere
+            leaf[position] = pick >= 0 ? leaf[pick] : (latestHere >= 0 ? byRank[latestHere] : -1)
+            leads[position] = leaf[position] >= 0 && shows(leaf: leaf[position], below: position)
+        }
+        var pick = -1
+        for position in byRank where parentPosition(position) == nil {
+            if leads[position], pick < 0 || latest[position] > latest[pick] { pick = position }
+        }
+        if pick >= 0 { return (leaf, leads, entries[leaf[pick]].id) }
+        // No root leads somewhere: the latest live entry.
+        if let latestLive = latest.max(), latestLive >= 0 { return (leaf, leads, entries[byRank[latestLive]].id) }
+        // Nothing live: the last entry that is not a side entry.
+        let fallback = byRank.last { !Self.isSideEntry(entries[$0]) }
+        return (leaf, leads, fallback.map { entries[$0].id })
+    }
+
+    /// Whether the view at the end of a live entry's own branch shows it, for a branch without a context edit (decided
+    /// without building the view): every live entry is shown there except a tool result that answers no call of the
+    /// closest assistant above it in the view (its window, see `pairToolCalls`).
+    func showsItself(_ entry: ConversationEntry) -> Bool {
+        guard entry.message != nil else { return true }
+        guard let message = line(id: entry.id)?.json["message"] else { return false }
+        guard message["role"]?.stringValue == "toolResult" else { return true }
+        guard let callId = message["toolCallId"]?.stringValue else { return false }
+        var seen: Set<String> = [entry.id]
+        var current = entry.parentId.flatMap { self.entry(id: $0) }
+        while let node = current, seen.insert(node.id).inserted {
+            if node.message != nil, Self.isInContext(node), !Self.isSideEntry(node), let raw = line(id: node.id)?.json["message"],
+               raw["role"]?.stringValue == "assistant"
+            {
+                return (raw["content"]?.arrayValue ?? []).contains { $0["type"]?.stringValue == "toolCall" && ($0["id"]?.stringValue ?? "") == callId }
+            }
+            current = node.parentId.flatMap { self.entry(id: $0) }
+        }
+        return false
     }
 
     /// The last (in file order) session_info name that is not erased.
@@ -501,7 +581,14 @@ public struct ConversationTree: Sendable {
     }
 
     public func displayItems(leafId: String? = nil) -> [DisplayItem] {
-        let fullPath = path(to: leafId ?? activeLeafId)
+        shownEntries(on: path(to: leafId ?? activeLeafId)).map { entry, message in
+            DisplayItem(entry: entry, message: message.flatMap { try? ConversationJSONCoding.decode(PIAgentMessage.self, from: $0) })
+        }
+    }
+
+    /// The view's rule on a path, before decoding: the entries shown, with the message each shows (raw JSON, latest
+    /// edit applied, tool calls paired) or nil for an entry that is not a message.
+    func shownEntries(on fullPath: [ConversationEntry]) -> [(entry: ConversationEntry, message: ConversationJSON?)] {
         let edits = Self.latestEdits(fullPath)
         var path: [ConversationEntry] = []
         var raw: [[ConversationJSON]] = []
@@ -520,15 +607,15 @@ public struct ConversationTree: Sendable {
             raw.append([message])
         }
         let paired = Self.pairToolCalls(raw).messages
-        var items: [DisplayItem] = []
+        var shown: [(entry: ConversationEntry, message: ConversationJSON?)] = []
         for (entry, messages) in zip(path, paired) {
             if entry.message != nil {
                 guard let message = messages.first else { continue }
-                items.append(DisplayItem(entry: entry, message: try? ConversationJSONCoding.decode(PIAgentMessage.self, from: message)))
+                shown.append((entry, message))
             } else {
-                items.append(DisplayItem(entry: entry, message: nil))
+                shown.append((entry, nil))
             }
         }
-        return items
+        return shown
     }
 }

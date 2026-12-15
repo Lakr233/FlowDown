@@ -346,9 +346,12 @@ public enum LegacyConversationConverter {
         /// Last record of the chain: (id, timestamp ms).
         var chainEnd: (id: String, ms: Int64)?
         var recordTimes: [String: Int64] = [:]
-        /// Synthesized `<group>.call` records: stand-ins for a reply this device does not have. The record after one gets
-        /// no `fd.pts` (see `parentTime`).
-        var standIns: Set<String> = []
+        /// Records that hold a group's calls in a place the converter guessed, by how sure the guess is. A synthesized
+        /// `<group>.call`, the stand-in for a reply this device does not have, sits where the reply would be: it maps to
+        /// its own `fd.pts` (see `parentTime`). A deleted reply taken for the group's owner by position (its metadata
+        /// cleared) may be a turn too early: in `guessedOwners`.
+        var standIns: [String: Int64?] = [:]
+        var guessedOwners: Set<String> = []
 
         init(conversationId: String, models: @escaping ModelLookup, encode: @escaping (ConversationEntry) throws -> ConversationLine) {
             self.conversationId = conversationId
@@ -356,13 +359,17 @@ public enum LegacyConversationConverter {
             self.encode = encode
         }
 
-        /// `fd.pts` of a record hung on `parent`: the parent's time, except under a stand-in `<group>.call`. That place
-        /// is a guess (the real reply is on another device), so it gets no `fd.pts`: when the rows are otherwise the
-        /// same, the version from a device that has the reply (whose `fd.pts` is the reply's time) wins the merge, and
-        /// the results hang under the real reply. The stand-in is then left with no results: a hollow assistant, neither
-        /// shown nor sent (`ConversationTree.isCallOnly`).
+        /// `fd.pts` of a record hung on `parent`: the parent's time, except under a record that holds a group's calls in a
+        /// guessed place. The group's first row then ranks below the version of a device that has the reply (whose
+        /// `fd.pts` is the reply's time), so when the rows are otherwise the same the results hang under the real reply:
+        /// - under a stand-in `<group>.call` it gets the stand-in's own `fd.pts` (the time of the record before it);
+        /// - under a guessed owner it gets none, so it also ranks below a stand-in, which sits at least as far down.
+        /// The stand-in and the guessed owner keep their calls (and their own `fd.pts`): whichever version of the group's
+        /// rows wins, the record they hang under holds their calls. One left with no results is a hollow assistant,
+        /// neither shown nor sent (`ConversationTree.isCallOnly`).
         func parentTime(_ parent: (id: String, ms: Int64)?) -> Int64? {
-            guard let parent, !standIns.contains(parent.id) else { return nil }
+            guard let parent, !guessedOwners.contains(parent.id) else { return nil }
+            if let place = standIns[parent.id] { return place }
             return parent.ms
         }
 
@@ -458,11 +465,15 @@ public enum LegacyConversationConverter {
                             message["fd"] = .object(["toolCallGroup": .string(name)])
                             keepsCalls = true
                         }
+                        appendErased(info, message: message, keepToolCalls: keepsCalls)
                         // Owner by position only (metadata cleared): a guess, which is wrong when the rows between it and
-                        // the group (the next turn and the real reply) never reached this device. No `fd.pts` then, so a
-                        // device that has those rows, where this reply holds no calls, wins the merge when the deletion
-                        // time is the same, and no call id is left twice in the file.
-                        appendErased(info, message: message, keepToolCalls: keepsCalls, guessed: keepsCalls && info.groupByPosition)
+                        // the group (the next turn and the real reply) never reached this device. The group's first row
+                        // then hangs on it without `fd.pts` (`parentTime`): a device with the real reply, or with a
+                        // stand-in further down, wins with that row, and this reply, left without results, is hollow. It
+                        // keeps its calls, so the rows that hang on it in the merge always find them: against the same
+                        // deletion from a device that kept the model but has no calls, the version with the calls wins
+                        // (`ConversationMerge.keepsCallsErased`).
+                        if keepsCalls, info.groupByPosition { guessedOwners.insert(info.recordId) }
                         continue
                     }
                     let group = info.group.flatMap { groups[$0] }
@@ -564,9 +575,8 @@ public enum LegacyConversationConverter {
             recordTimes[id] = ms
         }
 
-        /// A removed row: the erased form of a record with its id, parent, time and role. `guessed`: the record's content
-        /// is a guess (see the removed assistant in `build`), so it gets no `fd.pts`.
-        mutating func appendErased(_ info: RowInfo, id: String? = nil, ms: Int64? = nil, rev: Int64? = nil, type: String = ConversationFileFormat.EntryType.message, message: [String: ConversationJSON]? = nil, extra: [String: ConversationJSON] = [:], keepToolCalls: Bool = false, guessed: Bool = false) {
+        /// A removed row: the erased form of a record with its id, parent, time and role.
+        mutating func appendErased(_ info: RowInfo, id: String? = nil, ms: Int64? = nil, rev: Int64? = nil, type: String = ConversationFileFormat.EntryType.message, message: [String: ConversationJSON]? = nil, extra: [String: ConversationJSON] = [:], keepToolCalls: Bool = false) {
             let id = id ?? info.recordId
             let ms = ms ?? info.ms
             guard usedIds.insert(id).inserted else { return }
@@ -575,7 +585,7 @@ public enum LegacyConversationConverter {
                 "type": .string(type), "id": .string(id), "parentId": parent.map { .string($0.id) } ?? .null,
                 "timestamp": .string(ConversationTimestamp.string(milliseconds: ms)),
             ]
-            if !guessed, let pts = parentTime(parent) { fields["fd"] = .object(["pts": .int(pts)]) }
+            if let pts = parentTime(parent) { fields["fd"] = .object(["pts": .int(pts)]) }
             if var message {
                 message["timestamp"] = .int(ms)
                 fields["message"] = .object(message)
@@ -700,8 +710,9 @@ public enum LegacyConversationConverter {
             let rev = value.toolRows.map(\.modifiedMs).max() ?? 0
             let message = PIAssistantMessage(content: content, api: "", provider: "", model: "", stopReason: "toolUse", timestamp: time, fd: MessageFD(toolCallGroup: group))
             let id = group.lowercased() + ".call"
+            let place = parentTime(chainEnd)
             try append(id: id, ms: time, rev: rev, body: .message(.assistant(message)))
-            standIns.insert(id)
+            standIns[id] = place
         }
 
         /// toolHint and webSearch rows: the toolResult (row id), and for rows outside a group the assistant record

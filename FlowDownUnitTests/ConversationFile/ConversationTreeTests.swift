@@ -529,4 +529,65 @@ struct ConversationTreeTests {
         #expect(Self.roles(late.projection().messages) == ["user", "assistant"])
         #expect(late.displayItems().map(\.entry.id) == ["u1", "a1"])
     }
+
+    /// Review round 5, item 1: a hollow assistant written last (a stand-in left without results after merging, or a
+    /// reply cut off between its calls and their results) does not take the leaf: the reply beside it stays on the
+    /// active branch, and the hollow one is no fork. Also further down, and with only side entries below it.
+    @Test
+    func `a hollow assistant written last does not hide the reply beside it`() throws {
+        let entries = [
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            M.message("a1", parent: "u1", ms: 2, text: "first", role: "assistant"),
+            Self.callOnly("h", parent: "u1", ms: 3, calls: ["c1"]),
+        ]
+        let tree = try Self.tree(entries)
+        #expect(tree.activeLeafId == "a1")
+        #expect(tree.activePath.map(\.id) == ["u1", "a1"])
+        #expect(tree.displayItems().map(\.entry.id) == ["u1", "a1"])
+        #expect(Self.roles(tree.projection().messages) == ["user", "assistant"])
+        #expect(tree.branchPoints(on: tree.activePath).isEmpty, "the hollow assistant is no fork")
+        try FDConv.export("hollow-reply-written-last", jsonl: M.file(entries), conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
+        let deeper = try Self.tree([
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "answer"),
+            M.message("u2", parent: "a1", ms: 3, text: "again"),
+            Self.assistant("a2", parent: "u2", ms: 4, text: "second answer"),
+            Self.callOnly("h", parent: "u2", ms: 5, calls: ["c1"]),
+            Self.entry("label", parent: "h", ms: 6, .label(targetId: "h", label: "x")),
+            Self.custom("meta", parent: "h", ms: 7, type: ConversationFileFormat.CustomType.meta, data: .object([:])),
+        ])
+        #expect(deeper.activeLeafId == "a2")
+        #expect(deeper.activePath.map(\.id) == ["u1", "a1", "u2", "a2"])
+        #expect(deeper.branchPoints(on: deeper.activePath).isEmpty)
+        #expect(deeper.displayItems().map(\.entry.id) == ["u1", "a1", "u2", "a2"])
+    }
+
+    /// Review round 5: one rule for what is hollow, the view's. A context edit that replaces the only result of a
+    /// call-only reply with null leaves the reply hollow on that branch (the view and the request leave it out): the
+    /// branch shows nothing, so it is no fork and not the leaf. Replaced with text instead, the result still answers the
+    /// call: a fork, and the leaf (the edit is the latest entry).
+    @Test
+    func `a branch that a context edit leaves hollow is no fork and not the leaf`() throws {
+        let base = [
+            M.message("u1", parent: nil, ms: 1, text: "q"),
+            Self.assistant("a1", parent: "u1", ms: 2, text: "first"),
+            Self.callOnly("x", parent: "u1", ms: 3, calls: ["c1"]),
+            Self.result("r", parent: "x", ms: 4, call: "c1"),
+        ]
+        let nulledEntries = base + [Self.entry("e", parent: "r", ms: 5, .contextEdit(targetId: "r", replacement: nil))]
+        let nulled = try Self.tree(nulledEntries)
+        // On its own branch the view shows nothing below u1: x is hollow once r is gone.
+        #expect(nulled.displayItems(leafId: "e").map(\.entry.id) == ["u1"])
+        #expect(nulled.projection(leafId: "e").hollowAssistantIds == ["x"])
+        #expect(nulled.activeLeafId == "a1")
+        #expect(nulled.branchPoints(on: nulled.activePath).isEmpty, "x's branch shows nothing: no fork")
+        #expect(nulled.displayItems().map(\.entry.id) == ["u1", "a1"])
+        try FDConv.export("context-edit-leaves-reply-hollow", jsonl: M.file(nulledEntries), conversationId: M.sessionId, creationMilliseconds: 1_765_756_800_000)
+
+        let edited = try Self.tree(base + [Self.entry("e", parent: "r", ms: 5, .contextEdit(targetId: "r", replacement: ConversationContextReplacement(content: .text("short"))))])
+        #expect(edited.activeLeafId == "e" && edited.branchPoints(on: edited.activePath) == ["u1"])
+        #expect(edited.displayItems().map(\.entry.id) == ["u1", "x", "r"])
+        #expect(edited.projection().hollowAssistantIds.isEmpty)
+    }
 }

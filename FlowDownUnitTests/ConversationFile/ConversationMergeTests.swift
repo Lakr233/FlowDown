@@ -157,6 +157,40 @@ struct ConversationMergeTests {
         #expect(ConversationErasure.erase(ids: ["a1"], rev: 99, in: file) == erased)
     }
 
+    /// Review round 5: two devices erase the same reply at the same time (same `fd.rev` and `fd.pts`), one keeping the
+    /// calls (the converter rebuilt them from its tool rows) and an empty model, the other the model but no calls. The
+    /// version with the calls wins, though its empty `api` sorts below the other's, so the results under the reply keep
+    /// their calls; with a later deletion the rev still decides.
+    @Test
+    func `between two erasures of a reply at the same rev, the one that kept its tool calls wins`() throws {
+        func reply(api: String, calls: Bool) -> ConversationEntry {
+            let call = PIToolCallContent(id: "call-1", name: "search", arguments: .object([:]), fd: BlockFD(argumentsText: "{}"))
+            return ConversationEntry(
+                id: "r", parentId: "u", timestamp: Self.ts(5), fd: EntryFD(rev: 5, pts: 1),
+                body: .message(.assistant(PIAssistantMessage(
+                    content: [.text(PITextContent(text: "reply"))] + (calls ? [.toolCall(call)] : []), api: api, provider: api, model: api,
+                    stopReason: calls ? "toolUse" : "stop", timestamp: 5, fd: calls ? MessageFD(toolCallGroup: "g") : nil,
+                ))),
+            )
+        }
+        let user = Self.message("u", parent: nil, ms: 1, text: "question", rev: 1)
+        let result = ConversationEntry(
+            id: "t", parentId: "r", timestamp: Self.ts(6), fd: EntryFD(rev: 6),
+            body: .message(.toolResult(PIToolResultMessage(toolCallId: "call-1", toolName: "search", content: [.text(PITextContent(text: "found"))], isError: false, timestamp: 6))),
+        )
+        let withCalls = ConversationErasure.erase(ids: ["r"], rev: 50, in: try Self.file([user, reply(api: "", calls: true), result]))
+        let withModel = ConversationErasure.erase(ids: ["r"], rev: 50, in: try Self.file([user, reply(api: "openai-completions", calls: false)]))
+        let callsLine = try #require(FDConv.entry(withCalls, id: "r"))
+        let modelLine = try #require(FDConv.entry(withModel, id: "r"))
+        #expect(callsLine.canonicalData().lexicographicallyPrecedes(modelLine.canonicalData()), "by bytes the model's version would win")
+        let merged = try Self.expectAlgebra([withCalls, withModel])
+        #expect(FDConv.entry(merged, id: "r") == callsLine)
+        #expect(FDConv.orphanToolResults(ConversationTree(data: merged)).isEmpty)
+        // A later deletion still wins by rev, calls or not.
+        let later = ConversationErasure.erase(ids: ["r"], rev: 60, in: try Self.file([user, reply(api: "openai-completions", calls: false)]))
+        #expect(FDConv.entry(try Self.expectAlgebra([withCalls, later]), id: "r")?["message"]?["content"] == .array([]))
+    }
+
     @Test
     func `versions of an erased reply are erased by merging, commutatively, associatively and idempotently`() throws {
         let user = Self.message("u", parent: nil, ms: 1, text: "question", rev: 1)
