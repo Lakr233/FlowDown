@@ -125,6 +125,34 @@ public enum FDConvDisplayRows {
         return row
     }
 
+    /// A copy of `row` with every stored field, that nothing changes once it is made. The message list builds its rows
+    /// off the main thread; the 6.0 path hands it copies, so the rows it changes on the main thread (a reply streaming,
+    /// its thinking time, a tool's status) are never read while they change.
+    public static func snapshot(of row: Message) -> Message {
+        let copy = Message(deviceId: row.deviceId)
+        copy.objectId = row.objectId
+        copy.conversationId = row.conversationId
+        copy.creation = row.creation
+        copy.role = row.role
+        copy.thinkingDuration = row.thinkingDuration
+        copy.reasoningContent = row.reasoningContent
+        copy.isThinkingFold = row.isThinkingFold
+        copy.document = row.document
+        copy.documentNodes = row.documentNodes
+        copy.webSearchStatus = row.webSearchStatus
+        copy.toolStatus = row.toolStatus
+        copy.removed = row.removed
+        copy.modified = row.modified
+        copy.metadata = row.metadata
+        return copy
+    }
+
+    /// `snapshot` still shows `row` as it is now (every stored field the same), so it can be handed out again.
+    public static func isSnapshot(_ snapshot: Message, of row: Message) -> Bool {
+        snapshot == row && snapshot.toolStatus == row.toolStatus && snapshot.metadata == row.metadata
+            && snapshot.documentNodes.count == row.documentNodes.count
+    }
+
     /// An attachment row in memory, never saved.
     public static func makeAttachment(
         id: String, messageId: String, type: String, name: String, previewImageData: Data, imageRepresentation: Data,

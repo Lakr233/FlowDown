@@ -39,14 +39,23 @@ extension ConversationSession {
         }
         Logger.app.infoFile("cancel current task for conversation: \(id)")
         task.cancel()
+        let readsOnMain = engine != nil
         Task.detached { [self] in
-            while currentTask != nil { try? await Task.sleep(for: .milliseconds(100)) }
+            while await hasCurrentTask(readingOnMain: readsOnMain) { try? await Task.sleep(for: .milliseconds(100)) }
             Logger.app.infoFile("current task cancelled for conversation: \(id)")
             await MainActor.run {
                 ConversationSessionManager.shared.markSessionCompleted(self.id)
                 completion()
             }
         }
+    }
+
+    /// Whether a task still runs. The 6.0 path (`FDConvSession`) sets `currentTask` on the main thread only, so it is read
+    /// there too: read from this detached task, it raced with the send that ends (Thread Sanitizer, commit 8). Today's
+    /// path sets it from its own task and reads it as it did.
+    private func hasCurrentTask(readingOnMain: Bool) async -> Bool {
+        guard readingOnMain else { return currentTask != nil }
+        return await MainActor.run { currentTask != nil }
     }
 
     func checkCancellation() throws {

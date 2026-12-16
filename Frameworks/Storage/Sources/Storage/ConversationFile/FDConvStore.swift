@@ -215,6 +215,41 @@ public final class FDConvStore {
         try keepLastLineOnActiveBranch()
     }
 
+    /// The records erasing `ids` would leave with nothing below them to show: the select records under an erased record
+    /// (they open a branch that is gone), and, up from each erased record, the system records a turn wrote for itself
+    /// (the sections or tools that changed before its reply) that keep no live entry below. A retry writes one when the
+    /// sections changed, under the message beside the other replies: left behind, it would be the newest branch there and
+    /// the turn would open on it, showing no reply and no switcher (commit 7 retest, A1). A system record with anything
+    /// live below it stays, as do the records above it.
+    public func recordsLeftBehind(erasing ids: Set<String>) -> Set<String> {
+        var gone = ids
+        func dropSelects(under id: String) {
+            for child in tree.children(of: id) where Self.isSelect(child) && !child.isErased { gone.insert(child.id) }
+        }
+        for id in ids { dropSelects(under: id) }
+        /// Whether something live hangs below `id` once `gone` is erased (a side entry or a select shows nothing; what hangs
+        /// below an erased record still counts).
+        func keepsSomething(_ id: String, seen: inout Set<String>) -> Bool {
+            for child in tree.children(of: id) where seen.insert(child.id).inserted {
+                let shows = !gone.contains(child.id) && !ConversationTree.isSideEntry(child) && !Self.isSelect(child) && ConversationTree.isInContext(child)
+                if shows || keepsSomething(child.id, seen: &seen) { return true }
+            }
+            return false
+        }
+        var frontier = Array(ids)
+        while let id = frontier.popLast() {
+            guard let parentId = tree.entry(id: id)?.parentId, !gone.contains(parentId), let parent = tree.entry(id: parentId), !parent.isErased,
+                  case .message(.system(_)) = parent.body
+            else { continue }
+            var seen: Set<String> = []
+            guard !keepsSomething(parentId, seen: &seen) else { continue }
+            gone.insert(parentId)
+            dropSelects(under: parentId)
+            frontier.append(parentId)
+        }
+        return gone.subtracting(ids)
+    }
+
     /// "Delete this and after" (Ato 5291): erases the record and every entry below it on every branch, tool calls
     /// included, so no branch is left hanging under an erased record. The conversation's own side entries below it
     /// (title `session_info`, `flowdown.meta`) are kept: they describe the conversation, not the branch, and never make
@@ -258,6 +293,96 @@ public final class FDConvStore {
         let written = try write([Record(id: id, parentId: interrupted.parentId, body: .message(.assistant(reply)))])
         try keepLastLineOnActiveBranch()
         return written[0]
+    }
+
+    // MARK: Reply Draft
+
+    /// The reply being received, kept beside the file while it streams so that a crash keeps what arrived (commit 7
+    /// retest, A2). The session writes it at most every couple of seconds and as the app goes to the background, and
+    /// removes it once the reply is in the file (finished, stopped, failed or dropped). A draft a process that is gone
+    /// left behind becomes, on the next open, the record a stopped reply gets (`appendInterruptedReply`), written once
+    /// (`recoverReplyDraft`).
+    public struct ReplyDraft: Codable, Hashable, Sendable {
+        /// The record the reply goes under.
+        public var parentId: String?
+        /// The id its record gets.
+        public var id: String
+        /// The interrupted record written for the reply as the app went to the background: the draft replaces it.
+        public var interruptedId: String?
+        /// What arrived so far, as its interrupted record holds it.
+        public var reply: PIAssistantMessage
+        /// The process that wrote it (`FDConvStore.launchId`): a draft of the running process belongs to a reply that is
+        /// still streaming, and is never recovered.
+        public var launchId: String
+
+        public init(parentId: String?, id: String, interruptedId: String?, reply: PIAssistantMessage, launchId: String = FDConvStore.launchId) {
+            self.parentId = parentId
+            self.id = id
+            self.interruptedId = interruptedId
+            self.reply = reply
+            self.launchId = launchId
+        }
+    }
+
+    /// This process, in the drafts it writes.
+    public static let launchId = UUID().uuidString.lowercased()
+    /// In the package, hidden: it is not part of the conversation and never synced as one.
+    public static let replyDraftFileName = ".reply-draft.json"
+    public var replyDraftURL: URL { packageURL.appendingPathComponent(Self.replyDraftFileName, isDirectory: false) }
+
+    /// Writes the draft over the one before it, whole (atomically).
+    public func writeReplyDraft(_ draft: ReplyDraft) throws {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(draft).write(to: replyDraftURL, options: .atomic)
+    }
+
+    /// The draft in the package, nil when there is none or it cannot be read.
+    public func readReplyDraft() -> ReplyDraft? {
+        guard let data = try? Data(contentsOf: replyDraftURL) else { return nil }
+        return try? JSONDecoder().decode(ReplyDraft.self, from: data)
+    }
+
+    public func removeReplyDraft() {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: replyDraftURL.path) else { return }
+        try? manager.removeItem(at: replyDraftURL)
+    }
+
+    /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, in
+    /// place of the one written as the app went to the background when there is one, then removed. Nothing is written
+    /// when the reply's record is in the file already, when nothing had arrived, or when the record it goes under is gone;
+    /// the draft is removed then too. A draft that cannot be read is removed; one that cannot be written stays for the
+    /// next open. Returns the record written.
+    @discardableResult
+    public func recoverReplyDraft() throws -> ConversationEntry? {
+        guard !isClosed, FileManager.default.fileExists(atPath: replyDraftURL.path) else { return nil }
+        guard let draft = readReplyDraft() else {
+            removeReplyDraft()
+            return nil
+        }
+        guard draft.launchId != Self.launchId else { return nil }
+        func live(_ id: String?) -> ConversationEntry? { id.flatMap { tree.entry(id: $0) }.flatMap { $0.isErased ? nil : $0 } }
+        let received = draft.reply.content.contains {
+            switch $0 {
+            case let .text(text): !text.text.isEmpty
+            case let .thinking(thinking): !thinking.thinking.isEmpty
+            default: false
+            }
+        }
+        var written: ConversationEntry?
+        if tree.entry(id: draft.id) == nil, received {
+            if let interrupted = live(draft.interruptedId), case let .message(.assistant(message)) = interrupted.body,
+               message.stopReason == Self.interruptedStopReason
+            {
+                do { written = try replaceInterruptedReply(interrupted.id, with: draft.reply, id: draft.id) } catch StoreError.interruptedReplyContinued(_) {}
+            } else if draft.parentId == nil || live(draft.parentId) != nil {
+                written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
+            }
+        }
+        removeReplyDraft()
+        return written
     }
 
     // MARK: Attachments

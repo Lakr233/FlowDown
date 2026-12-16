@@ -76,6 +76,8 @@ final class FDConvSession: @unchecked Sendable {
     private var latestSendId: UUID?
     /// Attachment bytes by file name: names are content hashes, so a name always holds the same bytes.
     private var attachmentCache: [String: Data] = [:]
+    /// The copies of the rows last handed to the message list (`publishedRows`), by the row they copy.
+    private var published: [ObjectIdentifier: (row: Row, copy: Row)] = [:]
     private var backgroundObserver: NSObjectProtocol?
     /// The conversation is being deleted (`close()`).
     private var isDeleted = false
@@ -151,6 +153,8 @@ final class FDConvSession: @unchecked Sendable {
         var partial: KWWKAI.AssistantMessage?
         var interruptedId: String?
         var shownCount = 0
+        /// When the reply received so far was last kept beside the file (`writeDraft`).
+        var draftWrittenAt: Date?
 
         init(row: Row) { self.row = row }
     }
@@ -172,6 +176,13 @@ final class FDConvSession: @unchecked Sendable {
         do {
             let store = try FDConvStore.open(conversationId: session.id, creation: creation, root: root, storage: sdb, localModels: localModelNames())
             Logger.app.infoFile("[KWWK] conversation \(session.id) opened from \(store.packageURL.lastPathComponent)")
+            do {
+                if let kept = try store.recoverReplyDraft() {
+                    Logger.app.infoFile("[KWWK] kept the reply that was streaming when the app stopped, as interrupted reply \(kept.id)")
+                }
+            } catch {
+                Logger.app.errorFile("[KWWK] cannot keep the reply that was streaming when the app stopped: \(error)")
+            }
             return FDConvSession(session: session, store: store, openError: nil)
         } catch {
             let package = FDConvStore.packageURL(conversationId: session.id, creation: creation, root: root)
@@ -268,6 +279,27 @@ final class FDConvSession: @unchecked Sendable {
 
     private func notify() { session?.notifyMessagesDidChange() }
 
+    /// The rows as the message list gets them (`ConversationSession.notifyMessagesDidChange`): copies made here on the
+    /// main thread, where this path changes its rows, since the list reads them on a queue of its own. A row unchanged
+    /// since the last call keeps its copy, so only the rows that changed (as a rule the reply streaming) are copied again.
+    func publishedRows(_ rows: [Row]) -> [Row] {
+        assert(Thread.isMainThread)
+        var next: [ObjectIdentifier: (row: Row, copy: Row)] = [:]
+        next.reserveCapacity(rows.count)
+        let copies = rows.map { row in
+            let key = ObjectIdentifier(row)
+            if let known = published[key], known.row === row, FDConvDisplayRows.isSnapshot(known.copy, of: row) {
+                next[key] = known
+                return known.copy
+            }
+            let copy = FDConvDisplayRows.snapshot(of: row)
+            next[key] = (row, copy)
+            return copy
+        }
+        published = next
+        return copies
+    }
+
     private func attachmentData(_ name: String) -> Data? {
         if let cached = attachmentCache[name] { return cached }
         let data = store.attachmentData(name)
@@ -279,7 +311,7 @@ final class FDConvSession: @unchecked Sendable {
         FDConvDisplayRows.makeRow(id: id, conversationId: conversationId, role: role, creation: Date())
     }
 
-    private static func onMain(_ work: @escaping () -> Void) {
+    static func onMain(_ work: @escaping () -> Void) {
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
@@ -389,6 +421,9 @@ final class FDConvSession: @unchecked Sendable {
                 if store.tree.entry(id: row.objectId) != nil { ids.insert(row.objectId) }
             }
         }
+        // A version deleted among several goes with the system record its turn wrote and the select that opened it, so
+        // the turn opens on a remaining version (the newest), with the switcher when two or more remain.
+        ids.formUnion(store.recordsLeftBehind(erasing: ids))
         do { try store.erase(ids) } catch {
             Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
         }
@@ -851,6 +886,7 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         turn.ended = true
+        store.removeReplyDraft()
         if self.turn === turn { self.turn = nil }
         shownUpTo = nil
         if unsaved != nil, let resent = turn.resent {
@@ -999,8 +1035,8 @@ final class FDConvSession: @unchecked Sendable {
         )
         bridge.install(into: &options)
         installTrim(
-            into: &options, modelID: modelID, capabilities: capabilities, systemPrompt: output.systemPrompt, messages: output.messages, tools: bridge.definitions,
-            turn: turn,
+            into: &options, modelID: modelID, capabilities: capabilities, systemParts: output.systemParts, historyCount: output.historyCount,
+            tools: bridge.definitions, turn: turn,
         )
         let agent = Agent(options: options)
         let unsubscribe = agent.subscribe { [weak self] event, _ in await self?.receive(event, turn: turn) }
@@ -1022,8 +1058,8 @@ final class FDConvSession: @unchecked Sendable {
     /// (`KWWKPromptCache`), otherwise the trim hint when the request made a new cut.
     @MainActor
     private func installTrim(
-        into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>, systemPrompt: String,
-        messages: [KWWKAI.Message], tools: [ChatRequestBody.Tool]?, turn: Turn,
+        into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>, systemParts: [String],
+        historyCount: Int, tools: [ChatRequestBody.Tool]?, turn: Turn,
     ) {
         let manager = ModelManager.shared
         let contextLength = manager.modelContextLength(identifier: modelID)
@@ -1034,8 +1070,8 @@ final class FDConvSession: @unchecked Sendable {
         let resendsLastMessage = turn.resendsLastMessage
         let keepCut: @MainActor (ContextCut?) -> Void = { [weak self] cut in self?.session?.contextCuts[key] = cut }
         let trim = KWWKContextTrim(
-            contextLength: contextLength, preservesThinking: preservesReasoning, historyCount: KWWKContextTrim.historyCount(of: messages),
-            systemPrompt: systemPrompt, tools: tools ?? [], reusing: session?.contextCuts[key],
+            contextLength: contextLength, preservesThinking: preservesReasoning, historyCount: historyCount,
+            systemParts: systemParts, tools: tools ?? [], reusing: session?.contextCuts[key],
         ) { cut in await keepCut(cut) }
         options.transformContext = { messages, _ in await trim.transform(messages) }
         guard let stream = options.streamFn else { return }
@@ -1143,7 +1179,10 @@ final class FDConvSession: @unchecked Sendable {
             startReply(message, turn: turn)
         case let .messageUpdate(message, _):
             if turn.live == nil { startReply(message, turn: turn) }
-            if let live = turn.live { update(live, with: message) }
+            if let live = turn.live {
+                update(live, with: message)
+                writeDraft(live, turn: turn)
+            }
         case let .messageEnd(message):
             switch message {
             case let .assistant(reply): endReply(reply, turn: turn)
@@ -1162,6 +1201,8 @@ final class FDConvSession: @unchecked Sendable {
             live.row.update(\.thinkingDuration, to: 0)
             live.partial = nil
             live.shownCount = 0
+            live.draftWrittenAt = nil
+            store.removeReplyDraft()
             notify()
         case let .toolExecutionStart(id, name, args):
             startTool(id: id, name: name, args: args, turn: turn)
@@ -1223,6 +1264,8 @@ final class FDConvSession: @unchecked Sendable {
     private func endReply(_ reply: KWWKAI.AssistantMessage, turn: Turn) {
         let live = turn.live
         turn.live = nil
+        // Written (or dropped) below: the draft has done its work.
+        defer { store.removeReplyDraft() }
         let earlier = live?.partial
         if let live {
             update(live, with: reply)
@@ -1334,6 +1377,7 @@ final class FDConvSession: @unchecked Sendable {
     /// as received; calls that had not finished are left out). Replaces the record written when the app went to the
     /// background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
+        defer { store.removeReplyDraft() }
         guard let received = final ?? live.partial, Self.hasReceived(received) else {
             dropRow(live.row)
             if let stale = live.interruptedId {
@@ -1377,8 +1421,29 @@ final class FDConvSession: @unchecked Sendable {
             live.interruptedId = id
             turn.written.append(id)
             Logger.app.infoFile("[KWWK] wrote the reply received so far as the app went to the background")
+            // The draft now replaces that record, should the app not come back.
+            writeDraft(live, turn: turn, now: true)
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the reply received so far: \(error)")
+        }
+    }
+
+    /// How often at most the reply received so far is kept beside the file while it streams.
+    static var draftInterval: TimeInterval = 2
+
+    /// Keeps the reply received so far beside the file (`FDConvStore.ReplyDraft`), at most every `draftInterval` seconds
+    /// unless `now`, so a crash mid-reply keeps it: the next open writes it as the record a stopped reply gets (commit 7
+    /// retest, A2). Removed once the reply is written (`endReply`, `interrupt`) or dropped (`streamRewind`).
+    private func writeDraft(_ live: Live, turn: Turn, now: Bool = false) {
+        guard !store.isClosed, let partial = live.partial, Self.hasReceived(partial) else { return }
+        let date = Date()
+        if !now, let last = live.draftWrittenAt, date.timeIntervalSince(last) < Self.draftInterval { return }
+        live.draftWrittenAt = date
+        let message = Self.interrupted(partial, modelID: turn.modelID, thinkingDuration: live.row.thinkingDuration)
+        do {
+            try store.writeReplyDraft(.init(parentId: turn.parentId, id: live.row.objectId, interruptedId: live.interruptedId, reply: message))
+        } catch {
+            Logger.app.errorFile("[KWWK] cannot keep the reply received so far beside the file: \(error)")
         }
     }
 

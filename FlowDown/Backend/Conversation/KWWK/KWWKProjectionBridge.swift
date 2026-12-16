@@ -34,10 +34,16 @@ import Storage
 struct KWWKProjectionBridge {
     struct Output {
         var systemPrompt: String
+        /// The parts `systemPrompt` joins, each as it is stored (untrimmed), in its order: today's request messages hold
+        /// them as separate system messages, and today's size estimate counts them so (`KWWKContextTrim`).
+        var systemParts: [String] = []
         var messages: [KWWKAI.Message]
         /// What the projection holds that kwwk's messages cannot carry, also logged. Empty for what FlowDown writes, except
         /// in the cases `Loss` names.
         var losses: [String]
+        /// The non-system messages before the last user record's (its attachments, then its text): the earlier turns a
+        /// context cut may leave out, as today's `historyCount` counts the rows before the message being sent.
+        var historyCount = 0
     }
 
     /// Kinds of what the bridge cannot carry, in `Output.losses`.
@@ -87,7 +93,9 @@ struct KWWKProjectionBridge {
         for loss in run.losses {
             logger.errorFile("[KWWK] not sent: \(loss)")
         }
-        return Output(systemPrompt: run.systemPrompt(), messages: run.output, losses: run.losses)
+        let turnStart = run.lastUserStart ?? run.output.count
+        let historyCount = run.output[..<turnStart].count { if case .system = $0 { false } else { true } }
+        return Output(systemPrompt: run.systemPrompt(), systemParts: run.systemParts(), messages: run.output, losses: run.losses, historyCount: historyCount)
     }
 }
 
@@ -107,6 +115,8 @@ private extension KWWKProjectionBridge {
         /// Holder messages by group, as indexes into `items`.
         var holders: [String: [Int]] = [:]
         var replayedGroups: Set<String> = []
+        /// Where the messages of the last user record (not a holder) start in `output`.
+        var lastUserStart: Int?
 
         init(bridge: KWWKProjectionBridge, projection: ConversationTree.Projection) {
             self.bridge = bridge
@@ -158,12 +168,15 @@ private extension KWWKProjectionBridge {
         }
 
         func systemPrompt() -> String {
+            systemParts().map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: "\n\n")
+        }
+
+        /// The stored prompts before the first sent message, the sections in today's order, then the later stored prompts;
+        /// the empty ones left out.
+        func systemParts() -> [String] {
             let known = SystemSection.order.compactMap { sections[$0] }
             let others = sections.keys.filter { !SystemSection.order.contains($0) }.sorted().compactMap { sections[$0] }
-            return (leadingPrompts + known + others + laterPrompts)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n\n")
+            return (leadingPrompts + known + others + laterPrompts).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         }
 
         // MARK: User
@@ -171,6 +184,7 @@ private extension KWWKProjectionBridge {
         func user(_ message: ConversationJSON) async {
             let isHolder = message.isAttachmentHolder
             if isHolder, let group = message.toolCallGroup, replayedGroups.contains(group) { return }
+            if !isHolder { lastUserStart = output.count }
             for rendered in await renderedAttachments(of: message) {
                 if case let .user(content, _) = rendered {
                     output.append(.user(KWWKAI.UserMessage(content: KWWKProjectionBridge.userBlocks(content), timestamp: message.timestamp)))

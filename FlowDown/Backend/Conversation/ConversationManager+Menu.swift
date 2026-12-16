@@ -73,6 +73,13 @@ extension ConversationManager {
         onConversationCreated: @escaping (Conversation.ID) -> Void,
         completion: @escaping (Result<Conversation.ID, Error>) -> Void,
     ) {
+        // The menu calls this from a background task: the export reads the session, and the new conversation, its
+        // session (which opens or makes its file on the 6.0 path) and its rows are made on the main thread.
+        guard Thread.isMainThread else {
+            return DispatchQueue.main.async {
+                self.compressConversation(identifier: identifier, model: model, onConversationCreated: onConversationCreated, completion: completion)
+            }
+        }
         guard let source = conversation(identifier: identifier) else {
             assertionFailure()
             return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
@@ -113,8 +120,10 @@ extension ConversationManager {
                 .user(content: .text(text), name: String(localized: "Previous Conversation")),
             ]
 
-            Task.detached {
-                await MainActor.run { onConversationCreated(conv.id) }
+            // The summary's row is changed on the main thread only, as a send changes its rows: the chat view reads it there
+            // while it streams.
+            Task { @MainActor in
+                onConversationCreated(conv.id)
                 var summary: Message?
                 do {
                     let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody)
@@ -136,17 +145,15 @@ extension ConversationManager {
                     sess.engine?.finishFilling(mess)
                     sess.notifyMessagesDidChange()
                     sess.save()
-                    await MainActor.run { completion(.success(conv.id)) }
+                    completion(.success(conv.id))
                 } catch {
-                    await MainActor.run { [summary] in
-                        // The 6.0 path writes no part of a summary that failed (review item 9 of commit 7): it is dropped
-                        // before the error row, which would otherwise end its filling and write it.
-                        if let engine = sess.engine, let summary { engine.discard(summary.objectId) }
-                        sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
-                        sess.notifyMessagesDidChange()
-                        sess.save()
-                        completion(.failure(error))
-                    }
+                    // The 6.0 path writes no part of a summary that failed (review item 9 of commit 7): it is dropped before
+                    // the error row, which would otherwise end its filling and write it.
+                    if let engine = sess.engine, let summary { engine.discard(summary.objectId) }
+                    sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
+                    sess.notifyMessagesDidChange()
+                    sess.save()
+                    completion(.failure(error))
                 }
             }
         }

@@ -154,7 +154,15 @@ final class ConversationSession: Identifiable {
     private(set) var engine: FDConvSession?
 
     private(set) var messages: [Message] = []
-    private(set) var attachments: [Message.ID: [Attachment]] = [:]
+    /// Read off the main thread too: the message list builds its rows on a queue of its own (`MessageListView`), while
+    /// the rows are replaced on the main thread. The lock keeps each read and each change whole.
+    private(set) var attachments: [Message.ID: [Attachment]] {
+        get { attachmentsLock.withLock { lockedAttachments } }
+        set { attachmentsLock.withLock { lockedAttachments = newValue } }
+    }
+
+    private var lockedAttachments: [Message.ID: [Attachment]] = [:]
+    private let attachmentsLock = NSLock()
     private var thinkingDurationTimer: [Message.ID: Timer] = [:]
     private lazy var messagesSubject: CurrentValueSubject<([Message], Bool), Never> = .init((messages, false))
     private lazy var userDidSendMessageSubject = PassthroughSubject<Message, Never>()
@@ -275,7 +283,11 @@ final class ConversationSession: Identifiable {
         await requestUpdate()
     }
 
-    func notifyMessagesDidChange(scrolling: Bool = true) { messagesSubject.send((messages, scrolling)) }
+    func notifyMessagesDidChange(scrolling: Bool = true) {
+        guard let engine else { return messagesSubject.send((messages, scrolling)) }
+        // The 6.0 path changes its rows on the main thread as a reply streams; the list reads copies made there.
+        FDConvSession.onMain { [self] in messagesSubject.send((engine.publishedRows(messages), scrolling)) }
+    }
 
     /// The 6.0 path's rows (`FDConvSession`), built from the conversation file: shown as today's rows read from the
     /// database are. `sent` is a user message just added, as `appendNewMessage` announces one.
@@ -293,9 +305,10 @@ final class ConversationSession: Identifiable {
         messages = sdb.listMessages(within: id)
         linkedContents.removeAll()
         var interrupted: [Message] = []
+        var loaded: [Message.ID: [Attachment]] = [:]
         for message in messages {
             let list = sdb.attachment(for: message.objectId)
-            if !list.isEmpty { attachments[message.objectId] = list }
+            if !list.isEmpty { loaded[message.objectId] = list }
             if !message.reasoningContent.isEmpty, message.document.nilIfEmpty == nil {
                 message.update(\.document, to: String(localized: "Empty message."))
             }
@@ -308,6 +321,7 @@ final class ConversationSession: Identifiable {
                 interrupted.append(message)
             }
         }
+        attachments = loaded
         if !interrupted.isEmpty { sdb.messagePut(messages: interrupted) }
         #if DEBUG
             assert(messages.allSatisfy { $0.conversationId == id })

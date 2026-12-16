@@ -7,9 +7,9 @@ import KWWKAI
 /// Today's context cut (`ConversationSession.trimmedRequest`, `applying`, `makeContextCut`) on the 6.0 path. kwwk runs it
 /// before every request of a run (`AgentOptions.transformContext`, on kwwk's messages before FlowDown's `convertToLlm`),
 /// and the run's stream function adds the cut's note after the system prompt (`systemPrompt(_:)`). As today:
-/// - only the earlier turns can be left out (`historyCount`: the non-system messages before the user message the run
-///   answers), oldest first, until the estimate is about 70% of the context length (`ContextCut.targetRatio`), never
-///   leaving a tool result first;
+/// - only the earlier turns can be left out (`historyCount`: the non-system messages before those of the user message the
+///   run answers, its attachments included, `KWWKProjectionBridge.Output.historyCount`), oldest first, until the
+///   estimate is about 70% of the context length (`ContextCut.targetRatio`), never leaving a tool result first;
 /// - the note lists the first line of what was left out (`ContextCut.notePrefix`), when it fits;
 /// - a cut is kept per model and context length in the session's memory (`ConversationSession.contextCuts`, `ContextCut.key`)
 ///   and reused as it is while a request fits with it, so the requests after it keep its prefix;
@@ -19,8 +19,11 @@ import KWWKAI
 /// - the hint is written by the run's stream function, which compares the request with the last one sent first (today's
 ///   prompt cache reset hint replaces it, `KWWKPromptCache`).
 ///
-/// The estimate is today's (`calculateEstimateTokensUsingCommonEncoder`), on each message as today's request shape gives
-/// it (`ChatServiceBridgeRequest`), counted once per message and summed, off the main thread.
+/// The estimate is today's, on the request messages today builds: whether a request fits is
+/// `calculateEstimateTokensUsingCommonEncoder` on the whole list (each system part its own system message, the cut's
+/// note after them, then each message as today's request shape gives it, `ChatServiceBridgeRequest`) with the tools, as
+/// `trimmedRequest` decides; where to cut sums each message counted once, as `makeContextCut` does. Off the main thread.
+/// So for the same conversation and model both paths send, cut or fail alike (commit 7 retest, A4).
 final class KWWKContextTrim: @unchecked Sendable {
     /// What the hook decided for the request about to go out: the cut it goes with, whether the request made it, and
     /// whether it is the first request of a turn that does not fit with nothing left to cut (it then fails).
@@ -38,7 +41,8 @@ final class KWWKContextTrim: @unchecked Sendable {
     let contextLength: Int
     let preservesThinking: Bool
     let historyCount: Int
-    let systemPrompt: String
+    /// The system prompt's parts, each a system message of today's request (`KWWKProjectionBridge.Output.systemParts`).
+    let systemParts: [String]
     let tools: [ChatRequestBody.Tool]
     /// Told of the cut each request goes out with (nil: none), to keep it for the next run.
     let onCut: @Sendable (ContextCut?) async -> Void
@@ -48,22 +52,16 @@ final class KWWKContextTrim: @unchecked Sendable {
     private var pending: Request?
 
     init(
-        contextLength: Int, preservesThinking: Bool, historyCount: Int, systemPrompt: String, tools: [ChatRequestBody.Tool], reusing cut: ContextCut?,
+        contextLength: Int, preservesThinking: Bool, historyCount: Int, systemParts: [String], tools: [ChatRequestBody.Tool], reusing cut: ContextCut?,
         onCut: @escaping @Sendable (ContextCut?) async -> Void,
     ) {
         self.contextLength = contextLength
         self.preservesThinking = preservesThinking
         self.historyCount = max(0, historyCount)
-        self.systemPrompt = systemPrompt
+        self.systemParts = systemParts
         self.tools = tools
         self.cut = cut
         self.onCut = onCut
-    }
-
-    /// The non-system messages before the last user message (the one a run answers): what a cut may leave out.
-    static func historyCount(of messages: [KWWKAI.Message]) -> Int {
-        let turnStart = messages.lastIndex { if case .user = $0 { true } else { false } } ?? messages.count
-        return messages[..<turnStart].filter { !isSystem($0) }.count
     }
 
     /// The hook kwwk runs before a request: the messages without the cut's, the cut kept for the next request. A first
@@ -119,14 +117,11 @@ final class KWWKContextTrim: @unchecked Sendable {
     /// of a turn fails, one after tool calls goes out whole).
     func trimmed(_ messages: [KWWKAI.Message], reusing cut: ContextCut?) -> (messages: [KWWKAI.Message], cut: ContextCut?, overflow: Bool) {
         assert(!Thread.isMainThread)
-        let costs = messages.map(cost)
-        let base = toolsCost + cost(ofSystem: systemPrompt)
-        if let cut, let kept = applying(cut, to: messages) {
-            let keptCost = costs.indices.filter { kept.keptIndices.contains($0) }.map { costs[$0] }.reduce(0, +)
-            if base + keptCost + (Self.text(of: cut.note).map(cost(ofSystem:)) ?? 0) <= contextLength { return (kept.messages, cut, false) }
-        }
-        let estimated = base + costs.reduce(0, +)
+        if let cut, let kept = applying(cut, to: messages), estimate(kept.messages, note: cut.note) <= contextLength { return (kept.messages, cut, false) }
+        let estimated = estimate(messages, note: nil)
         guard estimated > contextLength else { return (messages, nil, false) }
+        let costs = messages.map(cost)
+        let base = toolsCost + systemParts.map(cost(ofSystem:)).reduce(0, +)
         guard let fresh = makeCut(messages, costs: costs, base: base), let kept = applying(fresh, to: messages) else {
             Logger.model.errorFile("[KWWK] unable to remove any more messages, estimated token count: \(estimated)")
             return (messages, nil, true)
@@ -193,6 +188,17 @@ final class KWWKContextTrim: @unchecked Sendable {
     // MARK: Estimate
 
     private let digestEncoder = CommonTokenEncoder.digestEncoder()
+
+    /// Today's estimate of a request (`trimmedRequest`'s `estimate`): its messages as today's list holds them, the system
+    /// parts first, then the cut's note, then the rest, with the tools.
+    func estimate(_ messages: [KWWKAI.Message], note: ChatRequestBody.Message?) -> Int {
+        var request = systemParts.map { ChatRequestBody.Message.system(content: .text($0)) }
+        if let note { request.append(note) }
+        request += ChatServiceBridgeRequest.messages(
+            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns(messages)), input: [.text, .image, .audio], placement: .finalUserMessage,
+        )
+        return ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: request, tools: tools, includingReasoning: preservesThinking)
+    }
 
     private var toolsCost: Int {
         tools.isEmpty ? 0 : ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: [], tools: tools, includingReasoning: preservesThinking)
