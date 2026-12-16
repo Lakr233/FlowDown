@@ -432,11 +432,14 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         // A version deleted among several goes with the system record its turn wrote, the selects that opened it, the
-        // edits of it (every one below it: review of commit 8, S1; of commit 9, H-1) and the hints below it (a stop:
-        // review of commit 10, L-1), so the turn opens on a remaining version (the newest), with the switcher when two or
-        // more remain, and the next message goes below it.
-        ids.formUnion(store.recordsLeftBehind(erasing: ids))
-        do { try store.erase(ids) } catch {
+        // edits of it (every one below it: review of commit 8, S1; of commit 9, H-1), the hints below it (a stop:
+        // review of commit 10, L-1) and the rest of its version above it (review of commit 11, M-1): the prompt cache's
+        // hint before the tool rows, and for the text of a reply that used tools, the calls and results before it (the
+        // calls taken out too, so no call is left unanswered). The turn opens on a remaining version (the newest), with
+        // the switcher when two or more remain, and the next message goes below it.
+        let left = store.recordsLeftBehind(erasing: ids)
+        ids.formUnion(left)
+        do { try store.erase(ids, dropToolCalls: left) } catch {
             Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
         }
         Logger.app.infoFile("[KWWK] erased \(ids.count) records in \(conversationId)")
@@ -445,9 +448,10 @@ final class FDConvSession: @unchecked Sendable {
 
     /// Delete and after (Ato 5291, 5314): today's delete of the record (with the hints right before it), then the record
     /// and everything below it on every branch erased (`eraseSubtree`, the conversation's title and meta kept), with the
-    /// system record a retry wrote for it (review of commit 10, H-A). The active branch then ends at the record before
-    /// it, on through the replies left there. For the message Redo (Edit) took back to the composer
-    /// (`noteResending`) nothing is erased: the rows from it are left out until the edited message is sent beside it.
+    /// system record a retry wrote for it (review of commit 10, H-A) and the rest of a retried reply's version: its prompt
+    /// cache hint and its tool steps (review of commit 11, M-1). The active branch then ends at the record before it, on
+    /// through the replies left there. For the message Redo (Edit) took back to the composer (`noteResending`) nothing is
+    /// erased: the rows from it are left out until the edited message is sent beside it.
     func deleteCurrentAndAfter(_ messageIdentifier: Row.ID) {
         if resending == messageIdentifier, store.tree.entry(id: messageIdentifier) != nil {
             shownUpTo = (messageIdentifier, false)

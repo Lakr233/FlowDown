@@ -149,6 +149,14 @@ public class Storage {
         try db.run(transaction: { [unowned self] in try pendingUploadRestToPendingState(handle: $0) })
     }
 
+    #if DEBUG
+        /// Tests: every statement the database runs from now on, with the connection it ran on (WCDB's handle id), in
+        /// place of the trace `init` sets (review of commit 11, L-c: the order of the steps of a transaction).
+        func traceStatements(_ trace: @escaping @Sendable (_ connection: String, _ sql: String) -> Void) {
+            db.traceSQL { _, _, handle, sql, _ in trace("\(handle)", sql) }
+        }
+    #endif
+
     func setup(db: Database) throws {
         var version = existsDatabaseFile ? try currentVersion() : initVersion
         // A shrink used to reset user_version to 0; recover it from the existing tables.

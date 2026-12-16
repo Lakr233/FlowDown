@@ -25,30 +25,31 @@ extension Storage {
     }
 
     /// The files `conversations` have under `conversationFilesRoot`, as the list's entries (marked deleted), and the list
-    /// they go on. Nil without a root, or when it does not exist. A conversation's file is the package its creation time
-    /// names (`FDConvStore.packageURL`); when there is none there, the one under the root whose header names the
-    /// conversation, found by the end of its name (`-<id8>.fdconv`), so that a file named from another time is not missed
-    /// (review of commit 10). The app names a file from the creation time its row has in the database, which no change
-    /// of the row sets again; but a session opened for a conversation whose row could not be read names it from the time
-    /// it opened, and a time read back from iCloud is decoded from milliseconds. The root is looked through once, and only
-    /// when a named package is missing.
+    /// they go on. Nil without a root, or when it does not exist. A conversation's files are the package its creation
+    /// time names (`FDConvStore.packageURL`) and every package under the root whose header names the conversation, found
+    /// by the end of its name (`-<id8>.fdconv`), so that a file named from another time is not missed (review of commit
+    /// 10), nor a second one beside the first (review of commit 11, L-b: one was listed, the other stayed for good). The
+    /// app names a file from the creation time its row has in the database, which no change of the row sets again; but a
+    /// session opened for a conversation whose row could not be read names it from the time it opened, and a time read
+    /// back from iCloud is decoded from milliseconds. The root is looked through once per call, in the transaction that
+    /// removes the rows (a few hundred folders read with thousands of conversations).
     func filesOfDeletedConversations(_ conversations: [DeletedConversation]) -> (list: URL, entries: [FDConvStore.PendingDeletion])? {
         guard !conversations.isEmpty, let root = conversationFilesRoot?() else { return nil }
         let manager = FileManager.default
         guard manager.fileExists(atPath: root.path) else { return nil }
-        var packages: [URL]?
-        let entries = conversations.compactMap { conversation -> FDConvStore.PendingDeletion? in
+        let packages = FDConvStore.packages(root: root)
+        var entries: [FDConvStore.PendingDeletion] = []
+        for conversation in conversations {
             let id = conversation.id.lowercased()
-            var package = FDConvStore.packageURL(conversationId: id, creation: conversation.creation, root: root)
-            if !manager.fileExists(atPath: package.path) {
-                if packages == nil { packages = FDConvStore.packages(root: root) }
-                let ending = "-" + ConversationPackage.shortId(id) + "." + ConversationFileFormat.packageExtension
-                guard let found = packages?.last(where: { $0.lastPathComponent.hasSuffix(ending) && FDConvStore.conversationId(ofPackage: $0) == id })
-                else { return nil }
-                package = found
+            let named = FDConvStore.packageURL(conversationId: id, creation: conversation.creation, root: root)
+            let ending = "-" + ConversationPackage.shortId(id) + "." + ConversationFileFormat.packageExtension
+            let found = (manager.fileExists(atPath: named.path) ? [named] : [])
+                + packages.filter { $0.lastPathComponent.hasSuffix(ending) && FDConvStore.conversationId(ofPackage: $0) == id }
+            var paths: Set<String> = []
+            for package in found {
+                guard let path = FDConvStore.relativePath(ofPackage: package, root: root), paths.insert(path).inserted else { continue }
+                entries.append(FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true))
             }
-            guard let path = FDConvStore.relativePath(ofPackage: package, root: root) else { return nil }
-            return FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true)
         }
         return (FDConvStore.pendingDeletionsURL(root: root), entries)
     }

@@ -293,20 +293,23 @@ public final class FDConvStore {
     }
 
     /// The records erasing `ids` would leave with nothing below them to show: the selects and context edits left pointing
-    /// at nothing (`pointersLeft(erasing:)`), the hints left at the end of a deleted reply's branch beside another reply
-    /// (`hintsLeftBehind(erasing:)`), and, up from each erased record (through records erased before), the system records
-    /// a turn wrote for itself (the sections or tools that changed before its reply, `isTurnSystemRecord`) that keep no
-    /// live entry below. A retry writes one when the sections changed, under the message beside the other replies: left
-    /// behind, it would be the newest branch there and the turn would open on it, showing no reply and no switcher
-    /// (commit 7 retest, A1). A system record with a message or a reply live below it stays, as do the records above it; a
-    /// select or an edit below it keeps nothing (an Edit or a Rewrite of the reply, then its delete, left the turn empty:
-    /// review of commit 9, H-1), nor does a hint taken with the reply. The walk goes on up past a record erased before
-    /// ("delete this and after" erases the hints shown right before the record first: review of commit 10, H-A).
-    /// A system prompt (a system record with text: the conversation's base prompt, written once as it is made, or one
-    /// converted from the database) is never taken: no later turn writes it again, so every later request would go out
-    /// without it (review of commit 8, H1).
+    /// at nothing (`pointersLeft(erasing:)`), the tool steps and hints of a deleted reply left as all its version shows
+    /// beside another version (`versionLeftBehind(erasing:)`), the hints left at the end of a deleted reply's branch beside
+    /// another reply (`hintsLeftBehind(erasing:)`), and, up from each erased record (through records erased before), the
+    /// system records a turn wrote for itself (the sections or tools that changed before its reply, `isTurnSystemRecord`)
+    /// that keep no live entry below. A retry writes one when the sections changed, under the message beside the other
+    /// replies: left behind, it would be the newest branch there and the turn would open on it, showing no reply and no
+    /// switcher (commit 7 retest, A1). A system record with a message or a reply live below it stays, as do the records
+    /// above it; a select or an edit below it keeps nothing (an Edit or a Rewrite of the reply, then its delete, left the
+    /// turn empty: review of commit 9, H-1), nor does a hint taken with the reply. The walk goes on up past a record
+    /// erased before ("delete this and after" erases the hints shown right before the record first: review of commit 10,
+    /// H-A). A system prompt (a system record with text: the conversation's base prompt, written once as it is made, or
+    /// one converted from the database) is never taken: no later turn writes it again, so every later request would go
+    /// out without it (review of commit 8, H1). A tool step taken is erased with its calls (`erase`'s `dropToolCalls`),
+    /// as its results go with it.
     public func recordsLeftBehind(erasing ids: Set<String>) -> Set<String> {
-        var gone = ids.union(hintsLeftBehind(erasing: ids))
+        let erasing = ids.union(versionLeftBehind(erasing: ids))
+        var gone = erasing.union(hintsLeftBehind(erasing: erasing))
         /// Whether something live hangs below `id` once `gone` is erased (a side entry, a select or a context edit shows
         /// nothing; what hangs below an erased record still counts).
         func keepsSomething(_ id: String, seen: inout Set<String>) -> Bool {
@@ -374,6 +377,92 @@ public final class FDConvStore {
         return taken
     }
 
+    /// What a deleted reply leaves of its version above it, when another version of its turn is there to open (review of
+    /// commit 11, M-1). Everything a version has from the fork down is its own: the system record a retry writes, the
+    /// prompt cache's hint a retry writes before its request (tools switched on, say: "the available tools changed"), the
+    /// steps of a reply that used tools (its calls, a reply that only calls tools, their results, one round or more), and
+    /// the reply's text last; only the text has a row the user can delete. Deleting the text of a retried reply left the
+    /// rest as all its branch showed: the turn opened on the hint and the tool rows with no reply and no switcher, the
+    /// reply before the retry could not be reached, and the next message went on below the results, the model still
+    /// seeing the calls. Taken, as the hints of L-1: the version's tool steps (`isToolStep`: replies that only call tools,
+    /// their results, the messages holding a tool's files, legacy steps) and hints from the erased reply (one with no
+    /// calls of its own) up to the fork, the closest record above that shows something else (the turn's message), with
+    /// the hints below them (a stop), when only those and records that show nothing (selects, edits, the turn's system
+    /// record, which `recordsLeftBehind` then takes) are on the way up, nothing else below them shows (a message the user
+    /// wrote below: the conversation went on), and the fork has another branch that shows something. A turn with one
+    /// version keeps its tool rows and hints, as today, and so does a version whose reply before the calls has text (it
+    /// still shows, with the switcher).
+    func versionLeftBehind(erasing ids: Set<String>) -> Set<String> {
+        var taken: Set<String> = []
+        for id in ids {
+            guard let entry = tree.entry(id: id), !entry.isErased, case let .message(.assistant(reply)) = entry.body,
+                  !reply.content.contains(where: { if case .toolCall = $0 { true } else { false } })
+            else { continue }
+            var way: Set<String> = [id]
+            var steps: [String] = []
+            var hints: [String] = []
+            var top = id
+            var fork: String?
+            var current = entry.parentId
+            while let parentId = current, let parent = tree.entry(id: parentId), way.insert(parentId).inserted {
+                if Self.isToolStep(parent) {
+                    if !ids.contains(parentId) { steps.append(parentId) }
+                } else if Self.isHint(parent), !parent.isErased {
+                    if !ids.contains(parentId) { hints.append(parentId) }
+                } else if !ids.contains(parentId), Self.shows(parent) {
+                    way.remove(parentId)
+                    fork = parentId
+                    break
+                }
+                top = parentId
+                current = parent.parentId
+            }
+            guard !steps.isEmpty || !hints.isEmpty else { continue }
+            // Below the version: what shows besides the steps and the records erased, the hints apart.
+            var keeps = false
+            var seen: Set<String> = [top]
+            var frontier = [top]
+            while !keeps, let current = frontier.popLast() {
+                for child in tree.children(of: current) where seen.insert(child.id).inserted {
+                    frontier.append(child.id)
+                    guard !way.contains(child.id), !ids.contains(child.id), ConversationTree.isInContext(child) else { continue }
+                    if Self.isHint(child) {
+                        hints.append(child.id)
+                    } else if !Self.isSelect(child), !Self.isContextEdit(child), !ConversationTree.isSideEntry(child) {
+                        keeps = true
+                        break
+                    }
+                }
+            }
+            let branches = fork.map { tree.branches(at: $0) } ?? tree.rootBranches()
+            guard !keeps, branches.contains(where: { $0.entryId != top }) else { continue }
+            taken.formUnion(steps)
+            taken.formUnion(hints)
+        }
+        return taken
+    }
+
+    /// A record that is one step of a reply's use of tools, with no row of its own the user can delete: a reply (in the
+    /// conversation, an erased one keeping its calls included) that calls tools with no text, thinking or placeholder, a
+    /// tool's result, a message holding a tool's files, or a legacy step.
+    static func isToolStep(_ entry: ConversationEntry) -> Bool {
+        guard ConversationTree.isInContext(entry) else { return false }
+        switch entry.body {
+        case let .message(.assistant(reply)):
+            let calls = reply.content.contains { if case .toolCall = $0 { true } else { false } }
+            return calls && FDConvDisplayRows.texts(reply.content).isEmpty && FDConvDisplayRows.thinkingText(reply.content).isEmpty
+                && reply.fd?.placeholder == nil
+        case .message(.toolResult):
+            return true
+        case let .message(.user(user)):
+            return user.fd?.attachmentHolder == true
+        case let .custom(customType, _):
+            return customType == ConversationFileFormat.CustomType.legacyStep
+        default:
+            return false
+        }
+    }
+
     /// Whether the fork above `id` (the closest record above it that shows something, `shownAncestor`; the roots when
     /// there is none) has a branch that shows something besides the one `id` is on.
     func hasAnotherBranch(beside id: String, erasing ids: Set<String>) -> Bool {
@@ -410,17 +499,21 @@ public final class FDConvStore {
     /// (title `session_info`, `flowdown.meta`) are kept: they describe the conversation, not the branch, and never make
     /// a branch. The records the erase leaves with nothing below them go too (`recordsLeftBehind`): the system record a
     /// retry wrote for the reply erased (review of commit 10, H-A: it stayed, and the turn opened on it, with no reply and
-    /// no switcher). Afterwards the active branch ends at the closest record above that shows something
-    /// (`shownAncestor`: past the records erased, and the selects, edits and system records a retry writes before its
-    /// reply, such as the edits of earlier messages carried to its branch), on through the leaf its remaining branches
-    /// open at (`leafId(below:)`): a select record there when another branch would open otherwise. A select under that
-    /// record itself would make a branch beside the replies it keeps; one under a record that shows nothing would make
-    /// a branch of it (the edit a retry carried to its branch, H-A), so a select goes under a record that shows nothing
-    /// only when no branch below the record shows anything (the edits hanging there stay on the branch).
+    /// no switcher), and the rest of a retried reply's version (its prompt cache hint, its tool steps with their calls:
+    /// review of commit 11, M-1).
+    /// Afterwards the active branch ends at the closest record above that shows something (`shownAncestor`: past the
+    /// records erased, and the selects, edits and system records a retry writes before its reply, such as the edits of
+    /// earlier messages carried to its branch), on through the leaf its remaining branches open at (`leafId(below:)`): a
+    /// select record there when another branch would open otherwise. A select under that record itself would make a
+    /// branch beside the replies it keeps; one under a record that shows nothing would make a branch of it (the edit a
+    /// retry carried to its branch, H-A), so a select goes under a record that shows nothing only when no branch below
+    /// the record shows anything (the edits hanging there stay on the branch). The select goes under the leaf below the
+    /// anchor, never beside existing children.
     public func eraseSubtree(from recordId: String) throws {
         guard tree.entry(id: recordId) != nil else { throw StoreError.unknownEntry(recordId) }
         let ids = Set(subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id))
-        try eraseInFile(ids.union(recordsLeftBehind(erasing: ids)), dropToolCalls: ids)
+        let erased = ids.union(recordsLeftBehind(erasing: ids))
+        try eraseInFile(erased, dropToolCalls: erased)
         if let anchor = shownAncestor(of: recordId) {
             let leaf = tree.leafId(below: anchor) ?? anchor
             if tree.activeLeafId != leaf { try write([Self.select(under: leaf)]) }
@@ -779,18 +872,20 @@ public final class FDConvStore {
         }
     }
 
-    /// Adds a conversation to the list (written whole, atomically), in place of an entry it had.
+    /// Adds a conversation to the list (written whole, atomically), in place of the entries it had.
     public static func addPendingDeletion(_ deletion: PendingDeletion, in file: URL) throws {
         try addPendingDeletions([deletion], in: file)
     }
 
-    /// Adds conversations to the list in one write, each in place of an entry it had.
+    /// Adds conversations to the list in one write, in place of the entries they had. A conversation can come with more
+    /// than one package (`Storage.filesOfDeletedConversations`): each is an entry of its own.
     public static func addPendingDeletions(_ deletions: [PendingDeletion], in file: URL) throws {
         guard !deletions.isEmpty else { return }
         try pendingDeletionsLock.withLock {
             var list = try readPendingDeletions(file)
-            for deletion in deletions {
-                list.removeAll { $0.conversationId == deletion.conversationId }
+            let ids = Set(deletions.map(\.conversationId))
+            list.removeAll { ids.contains($0.conversationId) }
+            for deletion in deletions where !list.contains(deletion) {
                 list.append(deletion)
             }
             try writePendingDeletions(list, to: file)

@@ -294,9 +294,10 @@ public enum FDConvDisplayRows {
     /// (`ConversationTree.branchPoints`, and the roots when there are two or more), the reply row it goes on and the other
     /// branches there, newest first. The row is the last reply the branch shows for the turn that starts below the fork
     /// (up to the next message the user wrote; a branch that starts with the user's message is that message's turn), as
-    /// today's versions go on the last reply of the turn. Each other branch is a version in `previous_versions`' shape:
-    /// `id` is the leaf to select to open it, the rest is the reply it shows for the same turn (or, with none, its first
-    /// message), so a branch made by retrying or by writing a message again reads as today's version.
+    /// today's versions go on the last reply of the turn; a turn with no reply row left has no switcher. Each other branch
+    /// is a version in `previous_versions`' shape: `id` is the leaf to select to open it, the rest is the reply it shows
+    /// for the same turn (or, with none, the message its turn starts with), so a branch made by retrying or by writing a
+    /// message again reads as today's version.
     public static func branchVersions(of tree: ConversationTree, leafId: String? = nil, emptyMessage: String = "Empty message.") -> [String: [[String: Any]]] {
         let path = tree.path(to: leafId ?? tree.activeLeafId)
         var forks: [(start: Int, branches: [ConversationTree.Branch])] = []
@@ -331,15 +332,10 @@ public enum FDConvDisplayRows {
                         "thinkingDuration": reply.row.thinkingDuration, "createdAt": Double(reply.timestamp),
                     ]
                 }
-                // The branch's message: its first user message (edits carried to the branch and a system record can come
-                // before it).
-                guard let user = entries.lazy.compactMap({ entry -> PIUserMessage? in
-                    guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, edits: edits),
-                          shown["role"]?.stringValue == "user"
-                    else { return nil }
-                    return try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
-                }).first
-                else { return nil }
+                // The branch's message: the user's message its turn starts with (edits carried to the branch and a system
+                // record can come before it). A branch whose turn starts otherwise (a reply deleted, a hint) has none: a
+                // message after that is the next turn's (review of commit 11, L-a).
+                guard let user = turnMessage(entries, tree: tree, edits: edits) else { return nil }
                 return ["id": branch.leafId, "document": texts(user.content.blocks), "reasoningContent": "", "thinkingDuration": 0.0, "createdAt": Double(user.timestamp)]
             }
             guard !versions.isEmpty else { continue }
@@ -351,13 +347,21 @@ public enum FDConvDisplayRows {
     /// The last reply row `entries` (a branch from a fork down) show for the turn below the fork: up to the next message
     /// the user wrote, the first message of the branch left out of that when it is the user's message itself. Records
     /// that are not a message of the user or a reply (edits carried to the branch, a system record) do not start the turn
-    /// (review item 2 of commit 7: a branch made after a content edit starts with the edit).
+    /// (review item 2 of commit 7: a branch made after a content edit starts with the edit). The turn starts at the first
+    /// record that `beginsTurn` (a reply deleted, or a hint, too), and a message of the user after it, deleted or not, is
+    /// the next turn (review of commit 11, L-a: a retry stopped, a message sent and answered below its stop hint, then the
+    /// stopped reply deleted; the walk went past the deleted reply and the message, and the first turn's switcher went on
+    /// the next turn's reply). Nil when the turn has no reply row left: it shows no switcher, as a turn with no reply.
     /// - Parameter edits: the latest context edits of the branch (`ConversationTree.latestEdits` of its path).
     static func turnReply(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String) -> (row: Message, timestamp: Int64)? {
         var found: (row: Message, timestamp: Int64)?
         var started = false
-        for entry in entries where ConversationTree.isInContext(entry) {
-            guard let shown = tree.shownMessage(of: entry.id, edits: edits) else { continue }
+        for entry in entries {
+            guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, edits: edits) else {
+                if started, isUserMessage(entry) { return found }
+                if beginsTurn(entry) { started = true }
+                continue
+            }
             switch shown["role"]?.stringValue {
             case "user":
                 let holder = shown["fd"]?["attachmentHolder"] == .bool(true)
@@ -370,10 +374,47 @@ public enum FDConvDisplayRows {
                 else { continue }
                 found = (row, reply.timestamp)
             default:
-                continue
+                if beginsTurn(entry) { started = true }
             }
         }
         return found
+    }
+
+    /// The message of the user a branch from a fork down starts its turn with (`turnReply`'s turn): the first record that
+    /// `beginsTurn`, when it is a message of the user it shows. Nil when the turn starts otherwise (a reply, deleted or
+    /// not, or a hint): a message after that is the next turn's.
+    static func turnMessage(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry]) -> PIUserMessage? {
+        guard let first = entries.first(where: beginsTurn), ConversationTree.isInContext(first),
+              let shown = tree.shownMessage(of: first.id, edits: edits), shown["role"]?.stringValue == "user"
+        else { return nil }
+        return try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
+    }
+
+    /// Whether a record starts the turn below a fork when it is the first of its branch to: a message of the user, a reply
+    /// or a tool's result (erased ones too: a reply deleted was the turn's), a hint, or a legacy step. Edits carried to
+    /// the branch, selects, system records and side entries do not.
+    static func beginsTurn(_ entry: ConversationEntry) -> Bool {
+        switch entry.body {
+        case let .message(message):
+            switch message {
+            case .user, .assistant, .toolResult: return true
+            case let .unknown(raw): return ["user", "assistant", "toolResult"].contains(raw["role"]?.stringValue ?? "")
+            default: return false
+            }
+        case let .custom(customType, _):
+            return customType == ConversationFileFormat.CustomType.hint || customType == ConversationFileFormat.CustomType.legacyStep
+        default:
+            return false
+        }
+    }
+
+    /// A message of the user (a holder of a tool's files left out), erased ones too.
+    static func isUserMessage(_ entry: ConversationEntry) -> Bool {
+        switch entry.body {
+        case let .message(.user(user)): user.fd?.attachmentHolder != true
+        case let .message(.unknown(raw)): raw["role"]?.stringValue == "user"
+        default: false
+        }
     }
 
     // MARK: Helpers
