@@ -137,12 +137,18 @@ class ConversationManager: NSObject {
     }
 
     func duplicateConversation(identifier: Conversation.ID) -> Conversation.ID? {
+        switch duplicateConversationFile(identifier: identifier) {
+        case let .copied(copy): return copy
+        case .failed: return nil
+        case .noFile: break
+        }
         let ans = sdb.conversationDuplicate(identifier: identifier) { $0.update(\.title, to: String(localized: "\($0.title) Copy")) }
         scanAll()
         return ans
     }
 
     func deleteConversation(identifier: Conversation.ID) {
+        if usesConversationFile(identifier) { return deleteConversationAndFile(identifier: identifier) }
         ConversationSessionManager.shared.session(for: identifier).cancelCurrentTask {}
         sdb.conversationRemove(conversationWith: identifier)
         try? Storage.db().deleteSummary(forConversation: identifier.description)

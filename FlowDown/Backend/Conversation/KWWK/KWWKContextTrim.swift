@@ -1,0 +1,220 @@
+import ChatClientKit
+import CryptoKit
+import Foundation
+import KWWKAgent
+import KWWKAI
+
+/// Today's context cut (`ConversationSession.trimmedRequest`, `applying`, `makeContextCut`) on the 6.0 path. kwwk runs it
+/// before every request of a run (`AgentOptions.transformContext`, on kwwk's messages before FlowDown's `convertToLlm`),
+/// and the run's stream function adds the cut's note after the system prompt (`systemPrompt(_:)`). As today:
+/// - only the earlier turns can be left out (`historyCount`: the non-system messages before the user message the run
+///   answers), oldest first, until the estimate is about 70% of the context length (`ContextCut.targetRatio`), never
+///   leaving a tool result first;
+/// - the note lists the first line of what was left out (`ContextCut.notePrefix`), when it fits;
+/// - a cut is kept per model and context length in the session's memory (`ConversationSession.contextCuts`, `ContextCut.key`)
+///   and reused as it is while a request fits with it, so the requests after it keep its prefix;
+/// - a request that makes a new cut writes the hint "Some messages have been removed to fit the model context length."
+///   (`onCut`).
+///
+/// The estimate is today's (`calculateEstimateTokensUsingCommonEncoder`), on each message as today's request shape gives
+/// it (`ChatServiceBridgeRequest`), counted once per message and summed, off the main thread. Not as today: a request
+/// that does not fit with nothing left to cut is sent whole (the first request of a turn failed with an error), and the
+/// prompt cache reset hints are not written.
+final class KWWKContextTrim: @unchecked Sendable {
+    let contextLength: Int
+    let preservesThinking: Bool
+    let historyCount: Int
+    let systemPrompt: String
+    let tools: [ChatRequestBody.Tool]
+    /// Told of the cut each request goes out with (nil: none), and whether the request made it.
+    let onCut: @Sendable (ContextCut?, Bool) async -> Void
+
+    private let lock = NSLock()
+    private var cut: ContextCut?
+
+    init(
+        contextLength: Int, preservesThinking: Bool, historyCount: Int, systemPrompt: String, tools: [ChatRequestBody.Tool], reusing cut: ContextCut?,
+        onCut: @escaping @Sendable (ContextCut?, Bool) async -> Void,
+    ) {
+        self.contextLength = contextLength
+        self.preservesThinking = preservesThinking
+        self.historyCount = max(0, historyCount)
+        self.systemPrompt = systemPrompt
+        self.tools = tools
+        self.cut = cut
+        self.onCut = onCut
+    }
+
+    /// The non-system messages before the last user message (the one a run answers): what a cut may leave out.
+    static func historyCount(of messages: [KWWKAI.Message]) -> Int {
+        let turnStart = messages.lastIndex { if case .user = $0 { true } else { false } } ?? messages.count
+        return messages[..<turnStart].filter { !isSystem($0) }.count
+    }
+
+    /// The hook kwwk runs before a request: the messages without the cut's, the cut kept for the next request.
+    func transform(_ messages: [KWWKAI.Message]) async -> [KWWKAI.Message] {
+        let previous = lock.withLock { cut }
+        let result = await Task.detached(priority: .userInitiated) { [self] in trimmed(messages, reusing: previous) }.value
+        lock.withLock { cut = result.cut }
+        let made = result.cut.map { $0.id != previous?.id } ?? false
+        if made, let cut = result.cut {
+            Logger.model.infoFile("[KWWK] context cut: left out \(cut.evictedCount) messages, note \(cut.note == nil ? "skipped" : "added")")
+        }
+        await onCut(result.cut, made)
+        return result.messages
+    }
+
+    /// The system prompt a request goes out with: the cut's note after it, as today's note follows the system messages
+    /// (`RequestSanitizer` joins system messages with a blank line).
+    func systemPrompt(_ prompt: String?) -> String? {
+        guard let note = lock.withLock({ cut.flatMap { Self.text(of: $0.note) } }) else { return prompt }
+        guard let prompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { return note }
+        return prompt + "\n\n" + note
+    }
+
+    /// Today's `trimmedRequest`: reuses `cut` while the request fits with it; otherwise cuts again from the whole list, or
+    /// sends it whole when it fits (or when nothing can be left out).
+    func trimmed(_ messages: [KWWKAI.Message], reusing cut: ContextCut?) -> (messages: [KWWKAI.Message], cut: ContextCut?) {
+        assert(!Thread.isMainThread)
+        let costs = messages.map(cost)
+        let base = toolsCost + cost(ofSystem: systemPrompt)
+        if let cut, let kept = applying(cut, to: messages) {
+            let keptCost = costs.indices.filter { kept.keptIndices.contains($0) }.map { costs[$0] }.reduce(0, +)
+            if base + keptCost + (Self.text(of: cut.note).map(cost(ofSystem:)) ?? 0) <= contextLength { return (kept.messages, cut) }
+        }
+        let estimated = base + costs.reduce(0, +)
+        guard estimated > contextLength else { return (messages, nil) }
+        guard let fresh = makeCut(messages, costs: costs, base: base), let kept = applying(fresh, to: messages) else {
+            Logger.model.errorFile("[KWWK] unable to remove any more messages, estimated token count: \(estimated); sent whole")
+            return (messages, nil)
+        }
+        return (kept.messages, fresh)
+    }
+
+    /// Today's `applying`: leaves out the first `evictedCount` non-system messages when they are still the ones the cut
+    /// was made from, all from earlier turns, and the first message kept is not a tool result.
+    func applying(_ cut: ContextCut, to messages: [KWWKAI.Message]) -> (messages: [KWWKAI.Message], keptIndices: Set<Int>)? {
+        guard cut.evictedCount <= historyCount else { return nil }
+        var kept: [KWWKAI.Message] = []
+        var keptIndices: Set<Int> = []
+        var evicted: [KWWKAI.Message] = []
+        for (index, message) in messages.enumerated() {
+            if evicted.count < cut.evictedCount, !Self.isSystem(message) {
+                evicted.append(message)
+            } else {
+                kept.append(message)
+                keptIndices.insert(index)
+            }
+        }
+        guard evicted.count == cut.evictedCount, let first = kept.first(where: { !Self.isSystem($0) }), !Self.isToolResult(first),
+              Self.digest(evicted) == cut.evictedDigest
+        else { return nil }
+        return (kept, keptIndices)
+    }
+
+    /// Today's `makeContextCut`: leaves out the oldest messages of earlier turns until the estimate is about 70% of the
+    /// context, and a tool result with its call; the note lists the first line of each, within a tenth of the context, when
+    /// the request still fits with it. Nil when nothing can be left out.
+    func makeCut(_ messages: [KWWKAI.Message], costs: [Int], base: Int) -> ContextCut? {
+        let target = Int(Double(contextLength) * ContextCut.targetRatio)
+        var total = base + costs.reduce(0, +)
+        let history = Array(messages.indices.filter { !Self.isSystem(messages[$0]) }.prefix(historyCount))
+        var evictedCount = 0
+        while evictedCount < history.count, total > target || Self.isToolResult(messages[history[evictedCount]]) {
+            total -= costs[history[evictedCount]]
+            evictedCount += 1
+        }
+        guard evictedCount > 0 else { return nil }
+        if total > contextLength { Logger.model.infoFile("[KWWK] the current turn alone is over the context length (\(total) > \(contextLength)), sending it whole") }
+        let evicted = history.prefix(evictedCount).map { messages[$0] }
+        let summaryBudget = contextLength / 10
+        var lines: [String] = []
+        var used = 0
+        for message in evicted {
+            let (role, text) = Self.summaryLine(message)
+            guard !text.isEmpty else { continue }
+            let line = "\(role): \(text)"
+            let lineCost = cost(ofSystem: line)
+            guard used + lineCost <= summaryBudget else { continue }
+            lines.append(line)
+            used += lineCost
+        }
+        var note: ChatRequestBody.Message?
+        if !lines.isEmpty {
+            let text = ContextCut.notePrefix + lines.joined(separator: "\n")
+            if total + cost(ofSystem: text) <= contextLength { note = .system(content: .text(text)) }
+        }
+        return ContextCut(evictedCount: evictedCount, evictedDigest: Self.digest(evicted), note: note)
+    }
+
+    // MARK: Estimate
+
+    private let digestEncoder = CommonTokenEncoder.digestEncoder()
+
+    private var toolsCost: Int {
+        tools.isEmpty ? 0 : ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: [], tools: tools, includingReasoning: preservesThinking)
+    }
+
+    /// A message as today's estimate counts it: as the request messages it goes out as (a failed reply as its row is
+    /// sent), each counted once.
+    func cost(_ message: KWWKAI.Message) -> Int {
+        let sent = ChatServiceBridgeRequest.messages(
+            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns([message])), input: [.text, .image, .audio], placement: .finalUserMessage,
+        )
+        return sent.reduce(0) { $0 + ModelManager.shared.estimateTokensUsingCommonEncoder(message: $1, includingReasoning: preservesThinking, digestEncoder: digestEncoder) }
+    }
+
+    func cost(ofSystem text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        return ModelManager.shared.estimateTokensUsingCommonEncoder(message: .system(content: .text(text)), includingReasoning: preservesThinking, digestEncoder: digestEncoder)
+    }
+
+    // MARK: Helpers
+
+    static func isSystem(_ message: KWWKAI.Message) -> Bool {
+        if case .system = message { return true }
+        return false
+    }
+
+    static func isToolResult(_ message: KWWKAI.Message) -> Bool {
+        if case .toolResult = message { return true }
+        return false
+    }
+
+    static func text(of note: ChatRequestBody.Message?) -> String? {
+        guard case let .system(content, _)? = note else { return nil }
+        switch content {
+        case let .text(text): return text
+        case let .parts(parts): return parts.joined(separator: "\n")
+        }
+    }
+
+    static func digest(_ messages: [KWWKAI.Message]) -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return Data(SHA256.hash(data: (try? encoder.encode(messages)) ?? Data()))
+    }
+
+    /// Today's `summaryLine`: the role and the first line of the text (a user message without its context section).
+    static func summaryLine(_ message: KWWKAI.Message) -> (String, String) {
+        func firstLine(_ text: String) -> String {
+            text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+        }
+        switch message {
+        case let .user(user):
+            var text = user.content.compactMap { block -> String? in
+                if case let .text(text) = block { return text.text }
+                return nil
+            }.joined()
+            let closing = ConversationSystemPromptBuilder.contextSectionClosing
+            if text.hasPrefix(ConversationSystemPromptBuilder.contextSectionOpening), let end = text.range(of: closing) { text = String(text[end.upperBound...]) }
+            return ("user", firstLine(text))
+        case let .assistant(reply):
+            return ("assistant", firstLine(FDConvSession.text(of: reply.content)))
+        case let .toolResult(result):
+            return ("tool", firstLine(FDConvSession.text(of: result.content)))
+        case .system:
+            return ("system", "")
+        }
+    }
+}

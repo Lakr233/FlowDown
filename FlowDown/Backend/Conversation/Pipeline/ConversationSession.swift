@@ -62,6 +62,12 @@ final class ConversationSessionManager {
     }
 
     private func refreshSafely(_ session: Session) {
+        if session.engine != nil, session.currentTask != nil {
+            // The 6.0 path: a send still ending (stopped, not done) writes its last rows; rebuilding now would drop them.
+            logger.debugFile("Defer refresh for session \(String(describing: session.id)) until its send ends")
+            pendingRefresh.insert(session.id)
+            return
+        }
         if let task = session.currentTask, !task.isCancelled {
             logger.debugFile("Defer refresh for session \(String(describing: session.id)) due to active task")
             pendingRefresh.insert(session.id)
@@ -325,7 +331,7 @@ final class ConversationSession: Identifiable {
     }
 
     func delete(messageIdentifier: Message.ID) {
-        if let engine { return engine.delete(messageIdentifier) }
+        if let engine { return cancelCurrentTask { engine.delete(messageIdentifier) } }
         cancelCurrentTask { [self] in
             sdb.deleteSupplementMessage(nextTo: messageIdentifier)
             sdb.delete(messageIdentifier: messageIdentifier)
@@ -334,7 +340,7 @@ final class ConversationSession: Identifiable {
     }
 
     func discard(messageIdentifier: Message.ID) {
-        if engine != nil { return FDConvSession.notYet("discard") }
+        if let engine { return engine.discard(messageIdentifier) }
         sdb.delete(messageIdentifier: messageIdentifier)
         messages.removeAll { $0.objectId == messageIdentifier }
         attachments[messageIdentifier] = nil
@@ -342,7 +348,12 @@ final class ConversationSession: Identifiable {
     }
 
     func deleteCurrentAndAfter(messageIdentifier: Message.ID, completion: @escaping () -> Void = {}) {
-        if engine != nil { return FDConvSession.notYet("delete and after") }
+        if let engine {
+            return cancelCurrentTask {
+                engine.deleteCurrentAndAfter(messageIdentifier)
+                completion()
+            }
+        }
         cancelCurrentTask { [self] in
             sdb.deleteAfter(messageIdentifier: messageIdentifier)
             delete(messageIdentifier: messageIdentifier)
@@ -357,7 +368,7 @@ final class ConversationSession: Identifiable {
     }
 
     func update(messageIdentifier: Message.ID, content: String) {
-        if engine != nil { return FDConvSession.notYet("edit") }
+        if let engine { return cancelCurrentTask { engine.edit(messageIdentifier, text: content) } }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier) else { return }
             message.update(\.document, to: content.nilIfEmpty == nil ? String(localized: "Empty message.") : content)
@@ -367,7 +378,7 @@ final class ConversationSession: Identifiable {
     }
 
     func update(messageIdentifier: Message.ID, reasoningContent: String) {
-        if engine != nil { return FDConvSession.notYet("edit") }
+        if let engine { return engine.edit(messageIdentifier, thinking: reasoningContent) }
         guard let message = self.message(for: messageIdentifier) else { return }
         message.update(\.reasoningContent, to: reasoningContent)
         sdb.messagePut(messages: [message])
@@ -392,7 +403,7 @@ final class ConversationSession: Identifiable {
     }
 
     func retry(byClearAfter messageIdentifier: Message.ID) {
-        if engine != nil { return FDConvSession.notYet("retry") }
+        if let engine { return engine.retry(from: messageIdentifier, modelID: models.chat, object: ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()) }
         guard let nearest = nearestUserMessage(beforeOrEqual: messageIdentifier), let modelID = models.chat else { return assertionFailure() }
         var editorObject = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
         editorObject.text = nearest.document

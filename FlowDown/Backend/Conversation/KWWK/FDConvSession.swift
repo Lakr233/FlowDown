@@ -23,7 +23,15 @@ import UIKit
 ///   write what was received as one record with stop reason "aborted"; a reply that completes after the app went to
 ///   the background replaces its record (`replaceInterruptedReply`).
 /// - Hints, the system prompt and the rows other features add (`appendNewMessage`) go to the file too: a hint or
-///   system row at once, others at `save()`.
+///   system row at once, others at `save()` (a row made empty and filled in later when its filler says it is done,
+///   `finishFilling`).
+/// - Actions on what was written (commit 7): Retry is a new reply to the user's message on a new branch below it, a
+///   message written again (Redo) a new message beside it, each run from the projection of its branch; Edit is a
+///   `context_edit`; Delete erases in place, Delete and after erases the subtree; the previous versions button switches
+///   between the file's branches (`FDConvDisplayRows.branchVersions`, a select record). The context cut of today runs as
+///   kwwk's `transformContext` (`KWWKContextTrim`).
+/// - A conversation whose file exists but cannot be opened is not read from the database (`unavailable`): it shows the
+///   error and takes no message.
 final class FDConvSession: @unchecked Sendable {
     /// Where conversation packages are kept: `FDConvStore.defaultRoot()`. Tests use a folder of their own.
     static var packageRoot: () throws -> URL = { try FDConvStore.defaultRoot() }
@@ -40,10 +48,18 @@ final class FDConvSession: @unchecked Sendable {
     /// Starts the agent's run (`continue()`). Tests stand in for it to make a run fail after part of a reply arrived.
     static var runAgent: @MainActor (Agent) async throws -> Void = { try await $0.continue() }
 
+    /// Shown in place of the rows of a conversation whose file cannot be opened.
+    static func unavailableText(_ error: Error) -> String {
+        String(localized: "This conversation's file cannot be opened: \(String(describing: error))")
+    }
+
     let store: FDConvStore
     let conversationId: Conversation.ID
     /// Where kwwk sends a cloud model's requests; tests script it.
     var httpClient: any HTTPClient = URLSessionHTTPClient.shared
+    /// Why the conversation's file could not be opened: the session then shows this and writes nothing (`store` is
+    /// closed), and is not read from the database either.
+    let openError: Error?
 
     private weak var session: ConversationSession?
     private var baseRows: [Row] = []
@@ -53,10 +69,6 @@ final class FDConvSession: @unchecked Sendable {
     private var tailAttachments: [Row.ID: [Attachment]] = [:]
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
-    /// Rows other features made empty to fill in later, with what `save()` last found in them. Any thread: the rows are
-    /// filled in and saved off the main thread (compressing a conversation streams its summary into one).
-    private let fillingLock = NSLock()
-    private var filling: [Row.ID: (row: Row, signature: String?)] = [:]
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
     /// they were sent for, never to this.
     private var turn: Turn?
@@ -65,11 +77,17 @@ final class FDConvSession: @unchecked Sendable {
     /// Attachment bytes by file name: names are content hashes, so a name always holds the same bytes.
     private var attachmentCache: [String: Data] = [:]
     private var backgroundObserver: NSObjectProtocol?
+    /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
+    private var resending: String?
+    /// The rows are shown up to this one only (including it or not), until the send that replaces what follows it ends:
+    /// the message taken back by Redo and what follows it, the reply being retried and what follows it.
+    private var shownUpTo: (id: String, including: Bool)?
 
     private struct Pending {
         var files: [RichEditorView.Object.Attachment] = []
-        /// Made empty to be filled in later: written by the `save()` that finds it as the one before left it, so it goes
-        /// in whole (see `filling`).
+        /// Made empty to be filled in later (compressing a conversation streams its summary into one, saving as it goes):
+        /// `save()` leaves it, so a save mid-stream never writes half of it (review item 12). It is written whole when its
+        /// filler says it is done (`finishFilling`), or when a row is added after it.
         let fillsLater: Bool
     }
 
@@ -92,8 +110,22 @@ final class FDConvSession: @unchecked Sendable {
         var generatedImage = false
         /// The send has ended: events still on their way from its agent change nothing.
         var ended = false
+        /// Retry: the user message the new reply answers (`retry`).
+        var retrying: String?
+        /// Redo (Edit): the user message the new one was written beside.
+        var resent: String?
+        /// The records the send wrote, in order.
+        var written: [String] = []
 
         init(modelID: ModelManager.ModelIdentifier) { self.modelID = modelID }
+
+        /// Whether a reply of the send is in the file (finished, interrupted or an error).
+        func wroteReply(in tree: ConversationTree) -> Bool {
+            written.contains { id in
+                guard let entry = tree.entry(id: id), !entry.isErased, case .message(.assistant) = entry.body else { return false }
+                return true
+            }
+        }
     }
 
     /// The reply being received: its row (whose id its record gets), what kwwk sent so far, and the record written for it
@@ -110,16 +142,30 @@ final class FDConvSession: @unchecked Sendable {
     // MARK: Opening
 
     /// The engine of a session made while the switch is on: its package under `packageRoot`, converted from the database
-    /// rows on the conversation's first open (they are only read). Nil when the file cannot be opened; the session then
-    /// stays on today's path.
+    /// rows on the conversation's first open (they are only read). Nil when there was no file yet and none could be made;
+    /// the session then stays on today's path. A file that exists but cannot be opened is never left for the database:
+    /// the engine is then `unavailable` (review item 8).
     static func open(for session: ConversationSession) -> FDConvSession? {
         let creation = ConversationManager.shared.conversation(identifier: session.id)?.creation ?? Date()
+        let root: URL
+        do { root = try packageRoot() } catch {
+            Logger.app.errorFile("[KWWK] no folder for conversation files, \(session.id) stays on today's path: \(error)")
+            return nil
+        }
+        let hadPackage = FDConvStore.hasPackage(conversationId: session.id, creation: creation, root: root)
         do {
-            let store = try FDConvStore.open(conversationId: session.id, creation: creation, root: packageRoot(), storage: sdb, localModels: localModelNames())
+            let store = try FDConvStore.open(conversationId: session.id, creation: creation, root: root, storage: sdb, localModels: localModelNames())
             Logger.app.infoFile("[KWWK] conversation \(session.id) opened from \(store.packageURL.lastPathComponent)")
-            return FDConvSession(session: session, store: store)
+            return FDConvSession(session: session, store: store, openError: nil)
         } catch {
-            Logger.app.errorFile("[KWWK] cannot open the conversation file of \(session.id), it stays on today's path: \(error)")
+            let package = FDConvStore.packageURL(conversationId: session.id, creation: creation, root: root)
+            if hadPackage {
+                Logger.app.errorFile("[KWWK] the conversation file of \(session.id) cannot be opened; it is not read from the database: \(error)")
+                return FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package), openError: error)
+            }
+            // Nothing was converted: what a failed conversion left is removed, so the next open starts again from the rows.
+            if FileManager.default.fileExists(atPath: package.path) { try? FileManager.default.removeItem(at: package) }
+            Logger.app.errorFile("[KWWK] cannot make the conversation file of \(session.id), it stays on today's path: \(error)")
             return nil
         }
     }
@@ -138,9 +184,10 @@ final class FDConvSession: @unchecked Sendable {
         return names
     }
 
-    private init(session: ConversationSession, store: FDConvStore) {
+    private init(session: ConversationSession, store: FDConvStore, openError: Error?) {
         self.session = session
         self.store = store
+        self.openError = openError
         conversationId = session.id
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.writeReplyReceivedSoFar()
@@ -160,16 +207,47 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     private func rebuild() {
-        let built = FDConvDisplayRows.rows(of: store.tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message."), attachmentData: attachmentData)
+        if let openError {
+            // The file cannot be opened: its error, in today's red error row, and nothing else (review item 8).
+            let row = newRow(.assistant, id: "\(conversationId).unavailable")
+            row.update(\.document, to: ReplyErrorDocument.document(for: Self.unavailableText(openError)))
+            baseRows = [row]
+            baseAttachments = [:]
+            tail.removeAll()
+            show()
+            return
+        }
+        let tree = store.tree
+        let built = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message."), attachmentData: attachmentData)
+        // The previous versions button switches between the file's branches: each row's versions are the other branches
+        // where the conversation forks above it (`branchVersions`), never the converted `fd.versionOf` siblings on their
+        // own (they are branches too).
+        let switches = FDConvDisplayRows.branchVersions(of: tree, emptyMessage: String(localized: "Empty message."))
+        for row in built.messages where row.role == .assistant {
+            if let versions = switches[row.objectId] {
+                session?.encodeAdditionalInfoAndAttachToMessage(row, dic: [FDConvDisplayRows.Key.previousVersions: versions])
+            } else {
+                session?.removeAdditionalInfoKeys([FDConvDisplayRows.Key.previousVersions], from: row)
+            }
+        }
         baseRows = built.messages
         baseAttachments = built.attachments
-        tail.removeAll { pending[$0.objectId] == nil }
-        tailAttachments = tailAttachments.filter { pending[$0.key] != nil }
+        // Rows not in the file stay: those other features added that are not written yet, and the rows of a send in
+        // progress not written yet (the reply being received, a tool running), which a rebuild mid-send must not drop
+        // (review item 13).
+        let running = turn.map { !$0.ended } ?? false
+        tail.removeAll { row in pending[row.objectId] == nil && !(running && tree.entry(id: row.objectId) == nil) }
+        let kept = Set(tail.map(\.objectId))
+        tailAttachments = tailAttachments.filter { kept.contains($0.key) }
         show()
     }
 
     private func show(sent: Row? = nil) {
-        session?.showRows(baseRows + tail, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
+        var rows = baseRows
+        if let shownUpTo, let index = rows.firstIndex(where: { $0.objectId == shownUpTo.id }) {
+            rows.removeSubrange((shownUpTo.including ? index + 1 : index)...)
+        }
+        session?.showRows(rows + tail, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
     }
 
     private func notify() { session?.notifyMessagesDidChange() }
@@ -198,9 +276,14 @@ final class FDConvSession: @unchecked Sendable {
         let row = newRow(role)
         block?(row)
         row.update(\.role, to: role)
+        guard openError == nil else {
+            Logger.app.errorFile("[KWWK] a \(role.rawValue) row was not kept: the conversation's file cannot be opened")
+            return row
+        }
         let fillsLater = (role == .user || role == .assistant) && !Self.hasContent(row, files: [])
-        if fillsLater { fillingLock.withLock { filling[row.objectId] = (row, nil) } }
         Self.onMain { [self] in
+            // A row being filled in is done once another row follows it.
+            writeFilledRows()
             tail.append(row)
             switch role {
             case .hint, .system:
@@ -240,52 +323,199 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
-    /// `save()` on this path: writes the rows other features added that are not in the file yet, in order. A row made
-    /// empty and filled in later is written once a `save()` finds it as the `save()` before left it; what each found is
-    /// taken as `save()` is called, not when the main thread gets to it.
+    /// `save()` on this path: writes the rows other features added that are not in the file yet, in order, except a row
+    /// being filled in (see `Pending.fillsLater`).
     func save() {
-        let filled: Set<Row.ID> = fillingLock.withLock {
-            var done: Set<Row.ID> = []
-            for (id, value) in filling {
-                let signature = Self.signature(of: value.row)
-                if Self.hasContent(value.row, files: []), value.signature == signature { done.insert(id) } else { filling[id]?.signature = signature }
-            }
-            for id in done { filling[id] = nil }
-            return done
-        }
         Self.onMain { [self] in
             for row in tail {
-                guard let entry = pending[row.objectId] else { continue }
-                if entry.fillsLater { guard filled.contains(row.objectId) else { continue } } else { guard Self.hasContent(row, files: entry.files) else { continue } }
+                guard let entry = pending[row.objectId], !entry.fillsLater, Self.hasContent(row, files: entry.files) else { continue }
                 pending[row.objectId] = nil
                 write(row, files: entry.files)
             }
         }
     }
 
-    /// Delete on this path: only a system row (a template replacing the app's prompt). Deleting what the user sees is
-    /// commit 7.
-    func delete(_ messageIdentifier: Row.ID) {
-        guard let row = session?.message(for: messageIdentifier), row.role == .system, store.tree.entry(id: messageIdentifier) != nil else {
-            return Self.notYet("delete")
+    /// A row made empty and filled in is done (compressing a conversation, at the end of the summary): written whole, or
+    /// left out when nothing was filled in.
+    func finishFilling(_ row: Row) {
+        Self.onMain { [self] in
+            writeFilledRows(only: row.objectId)
+            show()
         }
-        do { try store.erase([messageIdentifier]) } catch {
-            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
-        }
-        rebuild()
     }
 
-    /// Retry, edit, delete after, previous versions: commit 7.
-    static func notYet(_ action: String) {
-        Logger.app.infoFile("[KWWK] \(action) is not on the 6.0 path yet (commit 7); nothing was changed")
+    private func writeFilledRows(only id: Row.ID? = nil) {
+        for row in tail {
+            guard let entry = pending[row.objectId], entry.fillsLater, id == nil || id == row.objectId else { continue }
+            pending[row.objectId] = nil
+            if Self.hasContent(row, files: entry.files) { write(row, files: entry.files) } else { tail.removeAll { $0 === row } }
+        }
     }
 
     private static func hasContent(_ row: Row, files: [RichEditorView.Object.Attachment]) -> Bool {
         !row.document.isEmpty || !row.reasoningContent.isEmpty || !files.isEmpty
     }
 
-    private static func signature(of row: Row) -> String {
-        "\(row.document.count):\(row.reasoningContent.count):\(row.document.hashValue):\(row.reasoningContent.hashValue)"
+    // MARK: Actions
+
+    /// Delete (review: Ato 5184, 5219): the record erased in place, with the hints and steps shown right before it as
+    /// today deletes the supplement rows before a message (`deleteSupplementMessage`); its files go with it. A reply that
+    /// called tools keeps its calls, so their results stay answered. Deleting one of several replies to a message opens
+    /// the reply that remains (the tree's active branch); the message itself when none does.
+    func delete(_ messageIdentifier: Row.ID) {
+        clearRedo()
+        if dropUnwritten(messageIdentifier) { return show() }
+        guard store.tree.entry(id: messageIdentifier) != nil else { return Logger.app.errorFile("[KWWK] delete: no record \(messageIdentifier)") }
+        var ids: Set<String> = [messageIdentifier]
+        if let index = baseRows.firstIndex(where: { $0.objectId == messageIdentifier }) {
+            for row in baseRows[..<index].reversed() {
+                guard row.role.isSupplementKind else { break }
+                if store.tree.entry(id: row.objectId) != nil { ids.insert(row.objectId) }
+            }
+        }
+        do { try store.erase(ids) } catch {
+            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
+        }
+        Logger.app.infoFile("[KWWK] erased \(ids.count) records in \(conversationId)")
+        rebuild()
+    }
+
+    /// Delete and after (Ato 5291, 5314): today's delete of the record (with the hints right before it), then the record
+    /// and everything below it on every branch erased (`eraseSubtree`, the conversation's title and meta kept). The
+    /// active branch then ends at the record before it. For the message Redo (Edit) took back to the composer
+    /// (`noteResending`) nothing is erased: the rows from it are left out until the edited message is sent beside it.
+    func deleteCurrentAndAfter(_ messageIdentifier: Row.ID) {
+        if resending == messageIdentifier, store.tree.entry(id: messageIdentifier) != nil {
+            shownUpTo = (messageIdentifier, false)
+            return show()
+        }
+        clearRedo()
+        if let index = tail.firstIndex(where: { $0.objectId == messageIdentifier }), store.tree.entry(id: messageIdentifier) == nil {
+            for row in tail[index...] where pending[row.objectId] != nil || store.tree.entry(id: row.objectId) == nil {
+                pending[row.objectId] = nil
+                tailAttachments[row.objectId] = nil
+                session?.stopThinking(for: row.objectId)
+            }
+            tail.removeSubrange(index...)
+            return show()
+        }
+        guard store.tree.entry(id: messageIdentifier) != nil else { return Logger.app.errorFile("[KWWK] delete and after: no record \(messageIdentifier)") }
+        var before: Set<String> = []
+        if let index = baseRows.firstIndex(where: { $0.objectId == messageIdentifier }) {
+            for row in baseRows[..<index].reversed() {
+                guard row.role.isSupplementKind else { break }
+                if store.tree.entry(id: row.objectId) != nil { before.insert(row.objectId) }
+            }
+        }
+        do {
+            if !before.isEmpty { try store.erase(before) }
+            try store.eraseSubtree(from: messageIdentifier)
+        } catch {
+            Logger.app.errorFile("[KWWK] cannot erase from \(messageIdentifier): \(error)")
+        }
+        // Rows not written yet that followed it go with it.
+        for row in tail where pending[row.objectId] != nil { pending[row.objectId] = nil }
+        Logger.app.infoFile("[KWWK] erased from \(messageIdentifier) in \(conversationId)")
+        rebuild()
+    }
+
+    /// `discard` on this path: as today, the row goes at once, with nothing else; a row already written is erased.
+    func discard(_ messageIdentifier: Row.ID) {
+        session?.stopThinking(for: messageIdentifier)
+        if dropUnwritten(messageIdentifier) { return show() }
+        guard store.tree.entry(id: messageIdentifier) != nil else { return }
+        do { try store.erase([messageIdentifier]) } catch {
+            Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
+        }
+        rebuild()
+    }
+
+    /// Edit (text or thinking) without sending again: a `context_edit` record (mapping v2 section 6); the view and the
+    /// model see the edited message on this branch and on branches started below it. Empty text is today's "Empty
+    /// message.". A row not written yet is edited in place, as today.
+    func edit(_ messageIdentifier: Row.ID, text: String? = nil, thinking: String? = nil) {
+        let text = text.map { $0.isEmpty ? String(localized: "Empty message.") : $0 }
+        if store.tree.entry(id: messageIdentifier) == nil, let row = tail.first(where: { $0.objectId == messageIdentifier }) {
+            if let text { row.update(\.document, to: text) }
+            if let thinking { row.update(\.reasoningContent, to: thinking) }
+            return notify()
+        }
+        clearRedo()
+        do { try store.editMessage(messageIdentifier, text: text, thinking: thinking) } catch {
+            Logger.app.errorFile("[KWWK] cannot edit \(messageIdentifier): \(error)")
+        }
+        rebuild()
+    }
+
+    /// The previous versions button's choice: the branch that ends at `leafId` (`FDConvDisplayRows.branchVersions`)
+    /// opened with a select record. It stays open when the conversation is opened again.
+    func selectBranch(_ leafId: String) {
+        clearRedo()
+        guard store.tree.entry(id: leafId) != nil else { return Logger.app.errorFile("[KWWK] no branch ends at \(leafId)") }
+        do { try store.select(leaf: leafId) } catch {
+            Logger.app.errorFile("[KWWK] cannot open the branch at \(leafId): \(error)")
+        }
+        rebuild()
+    }
+
+    /// Redo (Edit) of a user message: the next send writes the edited message beside it, as a new branch.
+    func noteResending(_ messageIdentifier: Row.ID) {
+        clearRedo()
+        guard let entry = store.tree.entry(id: messageIdentifier), case .message(.user) = entry.body else { return }
+        resending = messageIdentifier
+    }
+
+    /// Retry: a new reply to the closest message the user wrote at or before `messageIdentifier`, on a new branch below
+    /// it; nothing new is written for the message, and the reply it had stays on its branch. The request is the one that
+    /// message was sent with (its time included).
+    func retry(from messageIdentifier: Row.ID, modelID: ModelManager.ModelIdentifier?, object: RichEditorView.Object) {
+        clearRedo()
+        let shown = session?.nearestUserMessage(beforeOrEqual: messageIdentifier)?.objectId
+        guard let modelID, let user = userMessage(atOrBefore: messageIdentifier) ?? shown.flatMap({ store.tree.entry(id: $0) != nil ? $0 : nil }) else {
+            return Logger.app.errorFile("[KWWK] retry: no model, or no message of the user at or before \(messageIdentifier)")
+        }
+        send(modelID: modelID, object: object, retrying: user) {}
+    }
+
+    /// The closest user message (not a holder of a tool's files) at or before the record on the active branch.
+    func userMessage(atOrBefore messageIdentifier: Row.ID) -> String? {
+        let path = store.tree.activePath
+        guard let index = path.firstIndex(where: { $0.id == messageIdentifier }) else { return nil }
+        return path[...index].last { entry in
+            guard !entry.isErased, case let .message(.user(user)) = entry.body else { return false }
+            return user.fd?.attachmentHolder != true
+        }?.id
+    }
+
+    private func clearRedo() {
+        resending = nil
+        if shownUpTo != nil, turn == nil { shownUpTo = nil }
+    }
+
+    /// Drops a row that is not in the file (one other features added, not saved yet, or a row only shown); true when it
+    /// was one.
+    private func dropUnwritten(_ messageIdentifier: Row.ID) -> Bool {
+        guard store.tree.entry(id: messageIdentifier) == nil, let row = tail.first(where: { $0.objectId == messageIdentifier }) else { return false }
+        pending[messageIdentifier] = nil
+        tailAttachments[messageIdentifier] = nil
+        tail.removeAll { $0 === row }
+        return true
+    }
+
+    /// Closes the conversation's file (the conversation is being deleted): a send still ending writes nothing more.
+    func close() {
+        store.close()
+        Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
+    }
+
+    /// Whether a conversation shows a message of the user or a reply, read without opening a session (the conversation
+    /// list's menu): from its file when it has one, nil when it has none.
+    static func showsMessages(conversationId: Conversation.ID, creation: Date) -> Bool? {
+        guard let root = try? packageRoot(), FDConvStore.hasPackage(conversationId: conversationId, creation: creation, root: root),
+              let data = try? Data(contentsOf: ConversationPackage.jsonlURL(package: FDConvStore.packageURL(conversationId: conversationId, creation: creation, root: root)))
+        else { return nil }
+        let rows = FDConvDisplayRows.rows(of: ConversationTree(data: data), conversationId: conversationId, attachmentData: { _ in nil })
+        return rows.messages.contains { $0.role == .user || $0.role == .assistant }
     }
 
     /// A row other features added, as its record: under the send's last record during a send, otherwise under the active
@@ -323,6 +553,9 @@ final class FDConvSession: @unchecked Sendable {
     /// for the end of the send; outside a send (nil) under the given parent with the rule applied.
     @discardableResult
     private func append(_ record: FDConvStore.Record, in turn: Turn?) -> Bool {
+        // Closed: the conversation is being deleted (a send still ending writes nothing into it), or its file cannot be
+        // opened.
+        guard !store.isClosed else { return false }
         do {
             try appendOrThrow(record, in: turn)
             return true
@@ -335,6 +568,7 @@ final class FDConvSession: @unchecked Sendable {
     private func appendOrThrow(_ record: FDConvStore.Record, in turn: Turn?) throws {
         try store.append(record, keepingLastLineOnActiveBranch: turn == nil)
         turn?.parentId = record.id
+        turn?.written.append(record.id)
     }
 
     private static func now() -> Int64 { ConversationTimestamp.milliseconds(of: Date()) }
@@ -397,10 +631,18 @@ final class FDConvSession: @unchecked Sendable {
     /// the new send's task is the session's `currentTask` at once (so Stop, and a send right after it, see it before it
     /// starts), it stops the send before it and starts when that one has ended, as a send that came after the earlier
     /// one had started always did. A model the 6.0 path cannot run (one that makes images) is refused here, before
-    /// anything is written.
-    func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, completion: @escaping () -> Void) {
+    /// anything is written. With `retrying`, the send is a new reply to that user message (Retry, see `retry`); otherwise
+    /// it writes `object` as a new message, beside the one Redo (Edit) took back when there is one (`noteResending`).
+    func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String? = nil, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
         guard let session else { return }
+        if let openError {
+            Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
+            Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
+            if retrying == nil { restoreComposer(with: object) }
+            completion()
+            return
+        }
         if KWWKModelRegistry.unsupported(modelID) == .generatesImages {
             Logger.app.infoFile("[KWWK] refused a send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID)), which makes images")
             Self.presentUnsupportedModelNotice()
@@ -423,7 +665,7 @@ final class FDConvSession: @unchecked Sendable {
                 // Stopped (or followed by another send) before it started: nothing was written or sent; the message
                 // goes back to the composer, as one that could not be written does.
                 Logger.app.infoFile("[KWWK] a send in \(conversationId) was stopped before it started; nothing was written")
-                restoreComposer(with: object)
+                if retrying == nil { restoreComposer(with: object) }
             } else {
                 Logger.app.infoFile("[KWWK] send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID))")
                 backgroundTask = UIApplication.shared.beginBackgroundTask { [weak session] in
@@ -435,7 +677,7 @@ final class FDConvSession: @unchecked Sendable {
                 ConversationSessionManager.shared.markSessionExecuting(conversationId)
                 session.showActivity()
                 notify()
-                await perform(modelID: modelID, object: object)
+                await perform(modelID: modelID, object: object, retrying: retrying)
             }
             if latestSendId == sendId {
                 session.currentTask = nil
@@ -452,11 +694,26 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     @MainActor
-    private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object) async {
+    private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String?) async {
         guard let session else { return }
         let turn = Turn(modelID: modelID)
         turn.parentId = store.activeLeafId
+        turn.retrying = retrying
+        let tree = store.tree
+        if let retrying, tree.entry(id: retrying) != nil {
+            // Retry: the new reply goes on a new branch below the message (Ato 5291); what follows the message on the
+            // branch shown now is left out until the turn ends.
+            turn.parentId = carryEdits(toBranchAt: retrying, turn: turn)
+            shownUpTo = (retrying, true)
+        } else if let resent = resending.flatMap({ tree.entry(id: $0) }), tree.activePath.contains(where: { $0.id == resent.id }) {
+            // Redo (Edit): the edited message goes beside the one taken back, as a new branch.
+            turn.parentId = carryEdits(toBranchAt: resent.parentId, turn: turn)
+            turn.resent = resent.id
+            shownUpTo = (resent.id, false)
+        }
+        resending = nil
         self.turn = turn
+        show()
         UIApplication.shared.isIdleTimerDisabled = true
         var ran = false
         var unsaved: UnsavedMessage?
@@ -486,12 +743,30 @@ final class FDConvSession: @unchecked Sendable {
         }
         if let summary = turn.summary, KWWKToolBridge.reachedRoundLimit(summary) { appendHint(KWWKToolBridge.roundLimitHint) }
         if turn.generatedImage { appendHint(Self.unsupportedModelNotice) }
-        if turn.cancelled { appendHint(InferenceUserCancellationError().localizedDescription) }
-        do { try store.keepLastLineOnActiveBranch() } catch {
-            Logger.app.errorFile("[KWWK] cannot keep the last line on the active branch: \(error)")
+        if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree) {
+            // A retry stopped before any of its reply arrived: undone (what it wrote is erased), so the reply it was for
+            // stays shown, as nothing replaced it.
+            if !turn.written.isEmpty, !store.isClosed {
+                do { try store.erase(Set(turn.written)) } catch {
+                    Logger.app.errorFile("[KWWK] cannot undo the stopped retry: \(error)")
+                }
+            }
+        } else if turn.cancelled {
+            appendHint(InferenceUserCancellationError().localizedDescription)
+        }
+        if !store.isClosed {
+            do { try store.keepLastLineOnActiveBranch() } catch {
+                Logger.app.errorFile("[KWWK] cannot keep the last line on the active branch: \(error)")
+            }
         }
         turn.ended = true
         if self.turn === turn { self.turn = nil }
+        shownUpTo = nil
+        if unsaved != nil, let resent = turn.resent {
+            // The edited message could not be written: back in the composer, still to go beside the one taken back.
+            resending = resent
+            shownUpTo = (resent, false)
+        }
         session.stopThinkingForAll()
         rebuild()
         if let unsaved { showUnsaved(unsaved, object: object) }
@@ -503,6 +778,23 @@ final class FDConvSession: @unchecked Sendable {
 
     private func appendHint(_ text: String) {
         _ = session?.appendNewMessage(role: .hint) { $0.update(\.document, to: text) }
+    }
+
+    /// The latest context edits of what a new branch below `parentId` keeps (`FDConvStore.carryEdits`), written under it;
+    /// the record the branch goes on under.
+    private func carryEdits(toBranchAt parentId: String?, turn: Turn) -> String? {
+        do {
+            let parent = try store.carryEdits(toBranchAt: parentId)
+            var id = parent
+            while let current = id, current != parentId, let entry = store.tree.entry(id: current) {
+                turn.written.append(current)
+                id = entry.parentId
+            }
+            return parent
+        } catch {
+            Logger.app.errorFile("[KWWK] cannot carry the edits to the new branch: \(error)")
+            return parentId
+        }
     }
 
     /// The user's message or one of its files could not be written (the disk is full, say): nothing was sent.
@@ -551,10 +843,21 @@ final class FDConvSession: @unchecked Sendable {
 
         try checkCancelled()
         session.showActivity()
-        let sentTimestamp = Date().promptDateTime()
-        let attachments = object.attachments.map(ConversationSession.withSendableImage)
-        try writeUserMessage(object.text, attachments: attachments, timestamp: sentTimestamp, placement: placement, dependencies: dependencies, turn: turn)
-        session.applyFallbackTitleIfNeeded()
+        let attachments: [RichEditorView.Object.Attachment]
+        let sentTimestamp: String
+        if let retrying = turn.retrying {
+            // Retry: the message is in the file already; the request is the one it was sent with, its time included.
+            let message = store.tree.entry(id: retrying).flatMap { entry -> PIUserMessage? in
+                if case let .message(.user(user)) = entry.body { user } else { nil }
+            }
+            sentTimestamp = message?.fd?.promptTimestamp ?? ""
+            attachments = session.attachments(for: retrying).compactMap(\.editorAttachment)
+        } else {
+            sentTimestamp = Date().promptDateTime()
+            attachments = object.attachments.map(ConversationSession.withSendableImage)
+            try writeUserMessage(object.text, attachments: attachments, timestamp: sentTimestamp, placement: placement, dependencies: dependencies, turn: turn)
+            session.applyFallbackTitleIfNeeded()
+        }
 
         try checkCancelled()
         await session.noteImagesRequiringVisualInput(attachments, modelCapabilities: capabilities)
@@ -585,8 +888,11 @@ final class FDConvSession: @unchecked Sendable {
             target: model, capabilities: capabilities, placement: placement, includeDynamicSystemInfo: manager.includeDynamicSystemInfo,
             tools: bridge.definitions, attachmentData: { [store] in store.attachmentData($0) },
         )
+        // The branch the send goes on: what it wrote, and above it (a retry's or a message written again's new branch is
+        // not the one shown until its reply is written).
         let tree = store.tree
-        let output = await Task.detached { await projection.convert(tree) }.value
+        let leaf = turn.parentId
+        let output = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
         let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager) { [weak turn] signal in
             guard case .generatedImage = signal else { return }
@@ -596,6 +902,7 @@ final class FDConvSession: @unchecked Sendable {
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
         )
         bridge.install(into: &options)
+        installTrim(into: &options, modelID: modelID, capabilities: capabilities, systemPrompt: output.systemPrompt, messages: output.messages, tools: bridge.definitions)
         let agent = Agent(options: options)
         let unsubscribe = agent.subscribe { [weak self] event, _ in await self?.receive(event, turn: turn) }
         defer { unsubscribe() }
@@ -607,6 +914,34 @@ final class FDConvSession: @unchecked Sendable {
             agent.abort()
         }
         return true
+    }
+
+    /// Today's context cut as kwwk's `transformContext` (`KWWKContextTrim`): the session's cut for this model and context
+    /// length reused, a new cut kept in its place and told with today's hint, its note after the system prompt.
+    @MainActor
+    private func installTrim(
+        into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>, systemPrompt: String,
+        messages: [KWWKAI.Message], tools: [ChatRequestBody.Tool]?,
+    ) {
+        let contextLength = ModelManager.shared.modelContextLength(identifier: modelID)
+        let key = ContextCut.key(model: modelID, contextLength: contextLength)
+        let noteCut: @MainActor (ContextCut?, Bool) -> Void = { [weak self] cut, made in
+            guard let self else { return }
+            session?.contextCuts[key] = cut
+            if made { appendHint(String(localized: "Some messages have been removed to fit the model context length.")) }
+        }
+        let trim = KWWKContextTrim(
+            contextLength: contextLength, preservesThinking: capabilities.contains(.preservedThinking), historyCount: KWWKContextTrim.historyCount(of: messages),
+            systemPrompt: systemPrompt, tools: tools ?? [], reusing: session?.contextCuts[key],
+        ) { cut, made in await noteCut(cut, made) }
+        options.transformContext = { messages, _ in await trim.transform(messages) }
+        if let stream = options.streamFn {
+            options.streamFn = { model, context, streamOptions in
+                var context = context
+                context.systemPrompt = trim.systemPrompt(context.systemPrompt)
+                return try await stream(model, context, streamOptions)
+            }
+        }
     }
 
     /// The user's message: its files in the package, the context block holding the timestamp prefix it is sent with (when
@@ -641,7 +976,7 @@ final class FDConvSession: @unchecked Sendable {
     private func writeSystemRecordIfChanged(sections: [String: String], tools: [KWWKAI.Tool], turn: Turn) {
         var recorded: [String: String] = [:]
         var declarations: [KWWKAI.Message] = []
-        for message in store.tree.projection().messages where message["role"]?.stringValue == "system" {
+        for message in store.tree.projection(leafId: turn.parentId).messages where message["role"]?.stringValue == "system" {
             for (key, value) in message["sections"]?.objectValue ?? [:] {
                 if let text = value.stringValue { recorded[key] = text } else if value.isNull { recorded.removeValue(forKey: key) }
             }
@@ -843,6 +1178,7 @@ final class FDConvSession: @unchecked Sendable {
             do {
                 try store.replaceInterruptedReply(interruptedId, with: message, id: row.objectId)
                 turn.parentId = row.objectId
+                turn.written.append(row.objectId)
             } catch {
                 Logger.app.errorFile("[KWWK] cannot replace the interrupted reply \(interruptedId): \(error)")
                 append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
@@ -880,6 +1216,7 @@ final class FDConvSession: @unchecked Sendable {
             return
         }
         let message = Self.interrupted(received, modelID: turn.modelID, thinkingDuration: live.row.thinkingDuration)
+        guard !store.isClosed else { return }
         do {
             if let interruptedId = live.interruptedId {
                 try store.replaceInterruptedReply(interruptedId, with: message, id: live.row.objectId)
@@ -888,6 +1225,7 @@ final class FDConvSession: @unchecked Sendable {
             }
             live.interruptedId = nil
             turn.parentId = live.row.objectId
+            turn.written.append(live.row.objectId)
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the interrupted reply: \(error)")
         }
@@ -896,7 +1234,7 @@ final class FDConvSession: @unchecked Sendable {
     /// The app went to the background mid-reply: what arrived so far, written now as one interrupted record (the app may
     /// not come back). Written again in its place if it goes to the background again; replaced when the reply ends.
     private func writeReplyReceivedSoFar() {
-        guard let turn, let live = turn.live, let partial = live.partial, Self.hasReceived(partial) else { return }
+        guard !store.isClosed, let turn, let live = turn.live, let partial = live.partial, Self.hasReceived(partial) else { return }
         let message = Self.interrupted(partial, modelID: turn.modelID, thinkingDuration: live.row.thinkingDuration)
         do {
             let id = FDConvStore.newId()
@@ -906,6 +1244,7 @@ final class FDConvSession: @unchecked Sendable {
                 try store.appendInterruptedReply(message, parentId: turn.parentId, id: id)
             }
             live.interruptedId = id
+            turn.written.append(id)
             Logger.app.infoFile("[KWWK] wrote the reply received so far as the app went to the background")
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the reply received so far: \(error)")

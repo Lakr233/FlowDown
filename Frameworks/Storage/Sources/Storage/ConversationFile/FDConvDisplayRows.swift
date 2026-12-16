@@ -258,6 +258,74 @@ public enum FDConvDisplayRows {
         }
     }
 
+    // MARK: Branch Switcher
+
+    /// The branch switcher on the rows of the branch that ends at `leafId` (the active branch when nil), as today's
+    /// "previous versions" button shows it: for every entry of the branch where the conversation forks
+    /// (`ConversationTree.branchPoints`, and the roots when there are two or more), the reply row it goes on and the other
+    /// branches there, newest first. The row is the last reply the branch shows for the turn that starts below the fork
+    /// (up to the next message the user wrote; a branch that starts with the user's message is that message's turn), as
+    /// today's versions go on the last reply of the turn. Each other branch is a version in `previous_versions`' shape:
+    /// `id` is the leaf to select to open it, the rest is the reply it shows for the same turn (or, with none, its first
+    /// message), so a branch made by retrying or by writing a message again reads as today's version.
+    public static func branchVersions(of tree: ConversationTree, leafId: String? = nil, emptyMessage: String = "Empty message.") -> [String: [[String: Any]]] {
+        let path = tree.path(to: leafId ?? tree.activeLeafId)
+        var forks: [(start: Int, branches: [ConversationTree.Branch])] = []
+        let roots = tree.rootBranches()
+        if roots.count >= 2, !path.isEmpty { forks.append((0, roots)) }
+        for (index, entry) in path.enumerated().dropLast() {
+            let branches = tree.branches(at: entry.id)
+            if branches.count >= 2 { forks.append((index + 1, branches)) }
+        }
+        var result: [String: [[String: Any]]] = [:]
+        for fork in forks {
+            let child = path[fork.start].id
+            guard fork.branches.contains(where: { $0.entryId == child }),
+                  let target = turnReply(Array(path[fork.start...]), tree: tree, leafId: path.last?.id, emptyMessage: emptyMessage)
+            else { continue }
+            let versions = fork.branches.filter { $0.entryId != child }.reversed().compactMap { branch -> [String: Any]? in
+                let branchPath = tree.path(to: branch.leafId)
+                guard let start = branchPath.firstIndex(where: { $0.id == branch.entryId }) else { return nil }
+                let entries = Array(branchPath[start...])
+                if let reply = turnReply(entries, tree: tree, leafId: branch.leafId, emptyMessage: emptyMessage) {
+                    return [
+                        "id": branch.leafId, "document": reply.row.document, "reasoningContent": reply.row.reasoningContent,
+                        "thinkingDuration": reply.row.thinkingDuration, "createdAt": Double(reply.timestamp),
+                    ]
+                }
+                guard let first = entries.first, let shown = tree.shownMessage(of: first.id, leafId: branch.leafId),
+                      let user = try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
+                else { return nil }
+                return ["id": branch.leafId, "document": texts(user.content.blocks), "reasoningContent": "", "thinkingDuration": 0.0, "createdAt": Double(user.timestamp)]
+            }
+            guard !versions.isEmpty else { continue }
+            result[target.row.objectId, default: []] += versions
+        }
+        return result
+    }
+
+    /// The last reply row `entries` (a branch from a fork down) show for the turn below the fork: up to the next message
+    /// the user wrote, the first entry left out of that when it is the user's message itself.
+    static func turnReply(_ entries: [ConversationEntry], tree: ConversationTree, leafId: String?, emptyMessage: String) -> (row: Message, timestamp: Int64)? {
+        var found: (row: Message, timestamp: Int64)?
+        for (index, entry) in entries.enumerated() where ConversationTree.isInContext(entry) {
+            guard let shown = tree.shownMessage(of: entry.id, leafId: leafId) else { continue }
+            switch shown["role"]?.stringValue {
+            case "user":
+                let holder = shown["fd"]?["attachmentHolder"] == .bool(true)
+                if index > 0, !holder { return found }
+            case "assistant":
+                guard let reply = try? ConversationJSONCoding.decode(PIAssistantMessage.self, from: shown),
+                      let row = assistantRow(reply, entry: entry, tree: tree, conversationId: "", emptyMessage: emptyMessage)
+                else { continue }
+                found = (row, reply.timestamp)
+            default:
+                continue
+            }
+        }
+        return found
+    }
+
     // MARK: Helpers
 
     static func date(of entry: ConversationEntry) -> Date {

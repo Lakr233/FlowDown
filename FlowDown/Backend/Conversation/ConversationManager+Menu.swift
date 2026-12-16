@@ -130,6 +130,8 @@ extension ConversationManager {
                         sess.notifyMessagesDidChange()
                         sess.save()
                     }
+                    // The 6.0 path writes the summary once it is whole (review item 12), not as it streams.
+                    sess.engine?.finishFilling(mess)
                     sess.notifyMessagesDidChange()
                     sess.save()
                     await MainActor.run { completion(.success(conv.id)) }
@@ -147,11 +149,23 @@ extension ConversationManager {
 
     func menu(forConversation identifier: Conversation.ID?, view: UIView) -> UIMenu? {
         guard let controller = view.parentViewController, let conv = conversation(identifier: identifier) else { return nil }
-        let session = ConversationSessionManager.shared.session(for: conv.id)
-        let isEmpty = !session.messages.contains { $0.role == .user || $0.role == .assistant }
+        // On the 6.0 path the menu does not open the conversation (which would convert it, review item 11): the session
+        // when it is open already, the file (or the rows) read for whether it is empty, and a session made only by an
+        // action that needs one.
+        let cachedSession = ConversationSessionManager.shared.cachedSession(for: conv.id)
+        let openedSession: ConversationSession? = usesConversationFile(conv.id) ? cachedSession : ConversationSessionManager.shared.session(for: conv.id)
+        func session() -> ConversationSession { openedSession ?? ConversationSessionManager.shared.session(for: conv.id) }
+        let chatModel: ModelManager.ModelIdentifier? = openedSession.map(\.models.chat) ?? .defaultModelForConversation
+        let isEmpty: Bool = if let openedSession {
+            !openedSession.messages.contains { $0.role == .user || $0.role == .assistant }
+        } else if let shows = FDConvSession.showsMessages(conversationId: conv.id, creation: conv.creation) {
+            !shows
+        } else {
+            !message(within: conv.id).contains { $0.role == .user || $0.role == .assistant }
+        }
 
         func confirmWithModel(title: String.LocalizationValue, message: (String) -> String.LocalizationValue, confirmTitle: String.LocalizationValue, onConfirm: @escaping (ModelManager.ModelIdentifier) -> Void) {
-            let model = session.models.chat
+            let model = chatModel
             let name = ModelManager.shared.modelName(identifier: model)
             guard let model, !name.isEmpty else {
                 return controller.presentNotice(title: "Model Not Available", message: "Please select a model to generate chat template.")
@@ -201,7 +215,7 @@ extension ConversationManager {
 
         let saveImageMenu = UIMenu(title: String(localized: "Save Image"), image: UIImage(systemName: "text.below.photo"), children: ConversationCaptureView.LayoutPreset.allCases.map { preset in
             UIAction(title: preset.displayName, image: UIImage(systemName: "text.below.photo")) { _ in
-                let captureView = ConversationCaptureView(session: session, preset: preset)
+                let captureView = ConversationCaptureView(session: session(), preset: preset)
                 Indicator.progress(title: "Rendering Content", controller: controller) { completion in
                     let image = await withCheckedContinuation { cont in Task { @MainActor in captureView.capture(controller: controller) { cont.resume(returning: $0) } } }
                     guard let png = image?.pngData() else { throw NSError() }
@@ -211,7 +225,7 @@ extension ConversationManager {
             }
         })
 
-        let canGenerateTitle = (session.models.auxiliary ?? session.models.chat).map { ModelManager.shared.modelCapabilities(identifier: $0).contains(.tool) } ?? false
+        let canGenerateTitle = chatModel.map { ModelManager.shared.modelCapabilities(identifier: $0).contains(.tool) } ?? false
         let automationMenu = UIMenu(title: String(localized: "Automation"), options: [.displayInline], children: [
             UIAction(title: String(localized: "Generate New Title"), image: UIImage(systemName: "arrow.clockwise"), attributes: canGenerateTitle ? [] : [.disabled]) { _ in
                 Indicator.progress(title: "Generating New Title", controller: controller) { completion in
@@ -244,7 +258,7 @@ extension ConversationManager {
                         }
                     }
                 },
-                UIAction(title: String(localized: "Generate Chat Template"), image: UIImage(systemName: "wind"), attributes: ChatTemplateManager.modelSupportsToolCalls(session.models.chat) ? [] : [.disabled]) { _ in
+                UIAction(title: String(localized: "Generate Chat Template"), image: UIImage(systemName: "wind"), attributes: ChatTemplateManager.modelSupportsToolCalls(chatModel) ? [] : [.disabled]) { _ in
                     confirmWithModel(title: "Generate Chat Template", message: { "This will extract your requests from the current conversation using \($0) and save it as a template for later use. This may take some time." }, confirmTitle: "Generate") { model in
                         Indicator.progress(title: "Generating Template", controller: controller) { completion in
                             let result = await withCheckedContinuation { cont in ChatTemplateManager.shared.createTemplateFromConversation(conv, model: model) { cont.resume(returning: $0) } }
@@ -281,9 +295,9 @@ extension ConversationManager {
 
         let management = UIMenu(title: String(localized: "Other"), image: UIImage(systemName: "ellipsis.circle"), options: managementGroup.count <= 3 ? .displayInline : [], children: managementGroup)
         var finalChildren: [UIMenuElement] = []
-        if session.currentTask != nil {
+        if let running = openedSession ?? cachedSession, running.currentTask != nil {
             finalChildren.append(UIMenu(options: [.displayInline], children: [
-                UIAction(title: String(localized: "Terminate"), image: UIImage(systemName: "stop.circle"), attributes: [.destructive]) { _ in session.cancelCurrentTask {} },
+                UIAction(title: String(localized: "Terminate"), image: UIImage(systemName: "stop.circle"), attributes: [.destructive]) { _ in running.cancelCurrentTask {} },
             ]))
         }
         finalChildren.append(mainMenu)
@@ -338,8 +352,16 @@ enum RewriteAction: String, CaseIterable, Hashable {
             } catch {
                 message.update(\.document, to: original)
                 session.notifyMessagesDidChange(scrolling: false)
-                session.save()
+                if session.engine == nil { session.save() }
                 throw error
+            }
+            if let engine = session.engine {
+                // The 6.0 path (review item 9): the rewritten text is an edit of the message (a context_edit record);
+                // what streamed in was only shown.
+                let id = message.objectId
+                message.update(\.document, to: original)
+                await completionHandler { engine.edit(id, text: rewritten) }
+                return
             }
             session.save()
             await completionHandler { session.notifyMessagesDidChange(scrolling: false) }

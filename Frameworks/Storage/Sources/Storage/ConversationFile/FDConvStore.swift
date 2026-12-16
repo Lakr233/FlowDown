@@ -32,6 +32,10 @@ public final class FDConvStore {
         /// Records other than selects and side entries hang below the interrupted reply: replacing it would leave them
         /// under an erased record.
         case interruptedReplyContinued(String)
+        /// The store was closed (its conversation is being deleted): nothing more is written.
+        case closed(String)
+        /// Not a message that can be edited (a user or assistant message on the active branch).
+        case notEditable(String)
 
         public var description: String {
             switch self {
@@ -40,6 +44,8 @@ public final class FDConvStore {
             case let .unknownEntry(id): "no entry \(id) in the conversation file"
             case let .notAnInterruptedReply(id): "entry \(id) is not an interrupted reply"
             case let .interruptedReplyContinued(id): "the conversation continues below the interrupted reply \(id)"
+            case let .closed(id): "the file of conversation \(id) is closed"
+            case let .notEditable(id): "entry \(id) is not a message that can be edited"
             }
         }
     }
@@ -68,6 +74,8 @@ public final class FDConvStore {
     public private(set) var contents: ConversationFileContents
     public private(set) var tree: ConversationTree
     public var activeLeafId: String? { tree.activeLeafId }
+    /// Closed (`close()`): every write throws `StoreError.closed`.
+    public private(set) var isClosed = false
 
     /// The lines whose entry decodes, and those entries (what the tree is built from), kept beside `contents`.
     private var treeLines: [ConversationLine] = []
@@ -82,6 +90,24 @@ public final class FDConvStore {
     public static func defaultRoot() throws -> URL {
         try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("Conversations", isDirectory: true)
+    }
+
+    /// Where the package of a conversation goes under `root` (named after its creation time, see `ConversationPackage`).
+    public static func packageURL(conversationId: String, creation: Date, root: URL) -> URL {
+        ConversationPackage.packageURL(root: root, conversationId: conversationId.lowercased(), creationMilliseconds: ConversationTimestamp.milliseconds(of: creation))
+    }
+
+    /// Whether the conversation has a package under `root` already (it was opened on the 6.0 path before).
+    public static func hasPackage(conversationId: String, creation: Date, root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: packageURL(conversationId: conversationId, creation: creation, root: root)).path)
+    }
+
+    /// A store for a package that exists but cannot be opened: empty and closed (every write throws `closed`), so nothing
+    /// is written over the file and nothing else stands in for it.
+    public static func unavailable(conversationId: String, packageURL: URL) -> FDConvStore {
+        let store = FDConvStore(conversationId: conversationId.lowercased(), packageURL: packageURL, data: Data(), now: { Date() })
+        store.close()
+        return store
     }
 
     private init(conversationId: String, packageURL: URL, data: Data, now: @escaping () -> Date) {
@@ -225,6 +251,7 @@ public final class FDConvStore {
     /// nothing and give nil, as the converter leaves out an empty file.
     @discardableResult
     public func storeAttachment(_ data: Data, type: ConversationAttachmentFile.FileType) throws -> String? {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
         guard !data.isEmpty else { return nil }
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
@@ -240,6 +267,110 @@ public final class FDConvStore {
     public func attachmentData(_ fileName: String) -> Data? {
         guard !fileName.isEmpty, !fileName.contains("/") else { return nil }
         return try? Data(contentsOf: ConversationPackage.attachmentURL(package: packageURL, fileName: fileName))
+    }
+
+    // MARK: Content Edits
+
+    /// "Edit" without sending again (mapping v2 section 6): a `context_edit` record under the active leaf whose
+    /// replacement is the message as the branch shows it (its latest edit applied), with its text (the text blocks that
+    /// are not attachments or context, as one block where the first was) and/or its thinking replaced. Its other blocks
+    /// (attachments, the context it was sent with, tool calls) stay as they are. The view and the model then see the
+    /// edited message on this branch and on branches started below it.
+    @discardableResult
+    public func editMessage(_ entryId: String, text: String? = nil, thinking: String? = nil) throws -> ConversationEntry {
+        guard let entry = tree.entry(id: entryId), !entry.isErased, let shown = tree.shownMessage(of: entryId),
+              let role = shown["role"]?.stringValue, role == "user" || role == "assistant"
+        else { throw StoreError.notEditable(entryId) }
+        let raw: [ConversationJSON] = switch shown["content"] {
+        case let .string(value)?: [.object(["type": .string("text"), "text": .string(value)])]
+        case let .array(blocks)?: blocks
+        default: []
+        }
+        var blocks: [PIContentBlock] = []
+        var placedText = false
+        var placedThinking = false
+        for block in raw {
+            let type = block["type"]?.stringValue
+            if let text, type == "text", block["fd"]?["kind"] == nil {
+                if !placedText { blocks.append(.text(PITextContent(text: text))) }
+                placedText = true
+            } else if let thinking, type == "thinking" {
+                if !placedThinking, !thinking.isEmpty { blocks.append(.thinking(PIThinkingContent(thinking: thinking))) }
+                placedThinking = true
+            } else {
+                blocks.append(.unknown(block))
+            }
+        }
+        if let thinking, !placedThinking, !thinking.isEmpty { blocks.insert(.thinking(PIThinkingContent(thinking: thinking)), at: 0) }
+        if let text, !placedText {
+            let firstCall = blocks.firstIndex { if case let .unknown(block) = $0 { block["type"]?.stringValue == "toolCall" } else { false } }
+            blocks.insert(.text(PITextContent(text: text)), at: role == "assistant" ? (firstCall ?? blocks.count) : blocks.count)
+        }
+        let edit = Record(parentId: tree.activeLeafId, body: .contextEdit(targetId: entryId, replacement: ConversationContextReplacement(content: .blocks(blocks))))
+        return try append(edit)
+    }
+
+    /// Starts a branch below `parentId` (an entry on the active branch: retry from a message, a message written again
+    /// beside another): the latest context edit of each entry at or above it that the active branch makes below it is
+    /// written again under it, so the new branch shows and sends those entries as edited. Returns the record the branch
+    /// goes on under: the last edit written, or `parentId` when none was needed.
+    @discardableResult
+    public func carryEdits(toBranchAt parentId: String?) throws -> String? {
+        let path = tree.activePath
+        let start = parentId.flatMap { id in path.firstIndex { $0.id == id } } ?? -1
+        let above = Set(path.prefix(start + 1).map(\.id))
+        var latest: [(targetId: String, replacement: ConversationContextReplacement?)] = []
+        for entry in path.dropFirst(start + 1) where !entry.isErased {
+            guard case let .contextEdit(targetId, replacement) = entry.body, above.contains(targetId) else { continue }
+            latest.removeAll { $0.targetId == targetId }
+            latest.append((targetId, replacement))
+        }
+        guard !latest.isEmpty else { return parentId }
+        var records: [Record] = []
+        var parent = parentId
+        for edit in latest {
+            let record = Record(parentId: parent, body: .contextEdit(targetId: edit.targetId, replacement: edit.replacement))
+            records.append(record)
+            parent = record.id
+        }
+        // Not kept on the active branch yet: the turn that follows makes the branch.
+        try append(records, keepingLastLineOnActiveBranch: false)
+        return parent
+    }
+
+    // MARK: The Package
+
+    /// Writes a copy of the conversation as the package of another one (Duplicate): the same lines under a header with
+    /// the copy's id and creation time, and the same attachment files. Returns the copy's package.
+    @discardableResult
+    public func duplicate(as copyId: String, creation: Date, root: URL) throws -> URL {
+        let id = copyId.lowercased()
+        let package = Self.packageURL(conversationId: id, creation: creation, root: root)
+        let manager = FileManager.default
+        guard !manager.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path) else {
+            throw StoreError.sessionMismatch(existing: ConversationFileContents.parse((try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))) ?? Data()).header?.id, expected: id)
+        }
+        var header: [String: ConversationJSON] = contents.header?.json.objectValue ?? (try? ConversationJSONCoding.encode(PISessionHeader(id: id, timestamp: "")))?.objectValue ?? [:]
+        header["id"] = .string(id)
+        header["timestamp"] = .string(ConversationTimestamp.string(milliseconds: ConversationTimestamp.milliseconds(of: creation)))
+        var copy = contents
+        copy.header = ConversationLine(json: .object(header))
+        try manager.createDirectory(at: package, withIntermediateDirectories: true)
+        let folder = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+        if manager.fileExists(atPath: folder.path) {
+            try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+        }
+        try copy.serialized().write(to: ConversationPackage.jsonlURL(package: package), options: .atomic)
+        return package
+    }
+
+    /// Nothing more is written (the conversation is being deleted): every write throws `StoreError.closed`.
+    public func close() { isClosed = true }
+
+    /// Closes the store and removes its package (deleting the conversation; local only, step 3 adds the deletion marker).
+    public func deletePackage() throws {
+        close()
+        if FileManager.default.fileExists(atPath: packageURL.path) { try FileManager.default.removeItem(at: packageURL) }
     }
 
     // MARK: Internals
@@ -288,6 +419,7 @@ public final class FDConvStore {
     /// same call is older than the latest time, so the time rule holds without the tree.
     @discardableResult
     private func write(_ records: [Record]) throws -> [ConversationEntry] {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
         var written: [ConversationEntry] = []
         var writtenIds: Set<String> = []
         defer { if !written.isEmpty { rebuildTree() } }
@@ -311,6 +443,7 @@ public final class FDConvStore {
     }
 
     private func eraseInFile(_ ids: Set<String>, dropToolCalls: Set<String>) throws {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
         guard !ids.isEmpty else { return }
         let rev = ConversationTimestamp.milliseconds(of: now())
         let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: jsonlURL), dropToolCalls: dropToolCalls)

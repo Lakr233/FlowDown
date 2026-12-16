@@ -73,12 +73,12 @@ struct FDConvSessionTests {
     @MainActor
     static func run(
         tools: [any ModelTool] = [], requiresConfirmation: Bool = false, dynamicInfo: Bool = false, capabilities: Set<ModelCapabilities> = [.tool, .visual],
-        bodyFields: String = "", script: Script, _ body: @MainActor (Harness) async throws -> Void,
+        bodyFields: String = "", context: ModelContextLength = .medium_64k, script: Script, _ body: @MainActor (Harness) async throws -> Void,
     ) async throws {
         let manager = ModelManager.shared
         let model = CloudModel(
             deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, bodyFields: bodyFields,
-            context: .medium_64k, capabilities: capabilities, response_format: .chatCompletions,
+            context: context, capabilities: capabilities, response_format: .chatCompletions,
         )
         manager.insertCloudModel(model)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-session-\(UUID().uuidString)", isDirectory: true)
@@ -678,7 +678,8 @@ struct FDConvSessionTests {
     // MARK: Rows Other Features Add
 
     /// The system prompt, a hint, and an assistant row made empty and filled in later (compression): written to the
-    /// file, the filled row once and whole, and none to the database.
+    /// file, the filled row once and whole when it is done (`finishFilling`, review item 12; no `save()` while it is
+    /// filled in writes it, however often it finds it unchanged), and none to the database.
     @Test @MainActor
     func `rows other features add go to the file`() async throws {
         try await Self.run(script: Script([])) { h in
@@ -690,10 +691,13 @@ struct FDConvSessionTests {
             h.session.save()
             summary.update(\.document, to: "Part one")
             h.session.save()
+            h.session.save()
             summary.update(\.document, to: "Part one, part two.")
             h.session.save()
-            #expect(h.records == ["system", "hint A hint."], "not written while it is being filled in")
             h.session.save()
+            h.session.save()
+            #expect(h.records == ["system", "hint A hint."], "not written while it is being filled in")
+            h.engine.finishFilling(summary)
             #expect(h.records == ["system", "hint A hint.", "assistant stop Part one, part two."], "\(h.records)")
             h.session.save()
             #expect(h.records.count == 3)

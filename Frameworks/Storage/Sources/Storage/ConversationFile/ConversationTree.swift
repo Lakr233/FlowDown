@@ -14,9 +14,11 @@ public struct ConversationTree: Sendable {
     /// children, then by (timestamp, id)), among the branches that lead somewhere (`branchPoints`); where none below an
     /// entry does, the latest live entry below it. Live: not erased, not a side entry, and not a call-only assistant
     /// (`isCallOnly`: at the end of its branch nothing answers it, so the view leaves it out as hollow; a result that
-    /// answers it is live itself). When every branch leads somewhere, as in a file without hollow replies or context
+    /// answers it is live itself), nor a compaction whose closest ancestor that is not a compaction is erased
+    /// (`isStranded`). When every branch leads somewhere, as in a file without hollow replies or context
     /// edits, this is simply the latest live entry. With no live entry at all, the last entry that is not a side entry
-    /// (deterministic; nothing on that branch is shown or sent).
+    /// (deterministic; nothing on that branch is shown or sent), skipping a compaction left in an erased subtree
+    /// (`isStranded`) and what hangs below it.
     ///
     /// Timestamps grow down a branch, so the latest entry is the latest (timestamp, id), except that an entry written in
     /// the same millisecond as its parent comes after it whatever the ids: a reply never loses to the hint it hangs on.
@@ -179,11 +181,47 @@ public struct ConversationTree: Sendable {
         return entries[branchLeaf[position]].id
     }
 
-    /// Live (see `activeLeafId`): not erased, not a side entry, not a call-only assistant.
+    /// The branches that start at a root (an entry with no parent, such as a message written beside the first one): as
+    /// `branches(at:)` for the roots. Two or more make the conversation's first entry a branch point of its own.
+    public func rootBranches() -> [Branch] {
+        entries.indices
+            .filter { indexById[entries[$0].id] == $0 && leadsSomewhere[$0] && (entries[$0].parentId.flatMap { indexById[$0] } == nil || entries[$0].parentId == entries[$0].id) }
+            .sorted { canonicalRank[$0] < canonicalRank[$1] }
+            .map { Branch(entryId: entries[$0].id, leafId: entries[branchLeaf[$0]].id) }
+    }
+
+    /// The message an entry shows on the branch that ends at `leafId` (the active branch when nil): its raw JSON with the
+    /// latest context edit on that branch applied. Nil when it is not a message, or an edit hides it.
+    public func shownMessage(of entryId: String, leafId: String? = nil) -> ConversationJSON? {
+        guard let message = line(id: entryId)?.json["message"] else { return nil }
+        guard let edit = Self.latestEdits(path(to: leafId ?? activeLeafId))[entryId] else { return message }
+        return replacementContent(of: edit).map { Self.applying($0, to: message) }
+    }
+
+    /// Live (see `activeLeafId`): not erased, not a side entry, not a call-only assistant, and not a compaction left in
+    /// an erased subtree (`isStranded`).
     func isLive(_ position: Int) -> Bool {
         let entry = entries[position]
         guard !entry.isErased, !Self.isSideEntry(entry) else { return false }
+        if case .compaction = entry.body { return !isStranded(position) }
         return !(lines[position].json["message"].map(Self.isCallOnly) ?? false)
+    }
+
+    /// A compaction whose closest ancestor that is not a compaction is erased: what it summarizes was deleted with it
+    /// ("delete this and after" erases a whole subtree, and `ConversationErasure` never erases a compaction line, so pi
+    /// reads the file as before). It is not live, so it never makes a branch or a leaf on its own; it still applies to a
+    /// live entry below it, as before.
+    func isStranded(_ position: Int) -> Bool {
+        var seen: Set<Int> = [position]
+        var current = position
+        while let parent = entries[current].parentId, let index = indexById[parent], seen.insert(index).inserted {
+            if case .compaction = entries[index].body {
+                current = index
+                continue
+            }
+            return entries[index].isErased
+        }
+        return false
     }
 
     /// Works out, bottom-up in canonical order, the leaf every branch opens at and whether it leads somewhere, then the
@@ -280,8 +318,18 @@ public struct ConversationTree: Sendable {
         if pick >= 0 { return (leaf, leads, rank, entries[leaf[pick]].id) }
         // No root leads somewhere: the latest live entry.
         if let latestLive = latest.max(), latestLive >= 0 { return (leaf, leads, rank, entries[byRank[latestLive]].id) }
-        // Nothing live: the last entry that is not a side entry.
-        let fallback = byRank.last { !Self.isSideEntry(entries[$0]) }
+        // Nothing live: the last entry that is not a side entry, nor a compaction or below one stranded in an erased
+        // subtree (what is written next would hang there and send its summary).
+        let fallback = byRank.last { position in
+            guard !Self.isSideEntry(entries[position]) else { return false }
+            var seen: Set<Int> = []
+            var current: Int? = position
+            while let index = current, seen.insert(index).inserted {
+                if case .compaction = entries[index].body, isStranded(index) { return false }
+                current = parentPosition(index)
+            }
+            return true
+        }
         return (leaf, leads, rank, fallback.map { entries[$0].id })
     }
 
