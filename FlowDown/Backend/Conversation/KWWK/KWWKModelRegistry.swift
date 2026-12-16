@@ -49,7 +49,7 @@ enum KWWKModelRegistry {
     /// (`fd.<CloudModel.id>`), and the bridge under the MLX, Apple Intelligence and Private Cloud Compute scopes. `tools`
     /// are the run's definitions (MCP tools make every tool strict, as today).
     static func registry(
-        cloudModels: [CloudModel], tools: [ChatRequestBody.Tool]?, client: any HTTPClient = URLSessionHTTPClient.shared,
+        cloudModels: [CloudModel], tools: [ChatRequestBody.Tool]?, client: any HTTPClient = KWWKModelFactory.httpClient,
         manager: ModelManager = .shared, onSignal: (@Sendable (ChatServiceBridgeProvider.Signal) -> Void)? = nil,
     ) async -> APIRegistry {
         let registry = APIRegistry()

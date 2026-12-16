@@ -8,8 +8,9 @@ import WCDBSwift
 /// switch empties the synced tables. So where the database removes the row of a deleted conversation (a delete or Erase
 /// All Data on another device, which arrive as the rows' removal; rows marked deleted and purged after 30 days or at a
 /// sign-out, such as those deleted with the switch off), the conversation's file goes on the list first, as deleted
-/// (`PendingDeletion.marked`). Erase All Data here lists every file too. Only when the root exists and the conversation
-/// has a file there; with the switch off nothing else changes.
+/// (`PendingDeletion.marked`), in the transaction that removes the rows, before they go (review of commit 10, L-2).
+/// Erase All Data here lists every file too. Only when the root exists and the conversation has a file there; with the
+/// switch off nothing else changes.
 extension Storage {
     /// A conversation whose row goes: its id and its creation time, which names its file.
     package struct DeletedConversation: Sendable {
@@ -23,22 +24,44 @@ extension Storage {
         return rows.map { DeletedConversation(id: $0.objectId, creation: $0.creation) }
     }
 
-    /// Puts the files `conversations` have under `conversationFilesRoot` on the list of deletions, as deleted. Throws when
-    /// the list cannot be written. Returns how many were listed: none without a root, or without a file there.
+    /// The files `conversations` have under `conversationFilesRoot`, as the list's entries (marked deleted), and the list
+    /// they go on. Nil without a root, or when it does not exist. A conversation's file is the package its creation time
+    /// names (`FDConvStore.packageURL`); when there is none there, the one under the root whose header names the
+    /// conversation, found by the end of its name (`-<id8>.fdconv`), so that a file named from another time is not missed
+    /// (review of commit 10). The app names a file from the creation time its row has in the database, which no change
+    /// of the row sets again; but a session opened for a conversation whose row could not be read names it from the time
+    /// it opened, and a time read back from iCloud is decoded from milliseconds. The root is looked through once, and only
+    /// when a named package is missing.
+    func filesOfDeletedConversations(_ conversations: [DeletedConversation]) -> (list: URL, entries: [FDConvStore.PendingDeletion])? {
+        guard !conversations.isEmpty, let root = conversationFilesRoot?() else { return nil }
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: root.path) else { return nil }
+        var packages: [URL]?
+        let entries = conversations.compactMap { conversation -> FDConvStore.PendingDeletion? in
+            let id = conversation.id.lowercased()
+            var package = FDConvStore.packageURL(conversationId: id, creation: conversation.creation, root: root)
+            if !manager.fileExists(atPath: package.path) {
+                if packages == nil { packages = FDConvStore.packages(root: root) }
+                let ending = "-" + ConversationPackage.shortId(id) + "." + ConversationFileFormat.packageExtension
+                guard let found = packages?.last(where: { $0.lastPathComponent.hasSuffix(ending) && FDConvStore.conversationId(ofPackage: $0) == id })
+                else { return nil }
+                package = found
+            }
+            guard let path = FDConvStore.relativePath(ofPackage: package, root: root) else { return nil }
+            return FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true)
+        }
+        return (FDConvStore.pendingDeletionsURL(root: root), entries)
+    }
+
+    /// Puts the files `conversations` have under `conversationFilesRoot` on the list of deletions, as deleted
+    /// (`filesOfDeletedConversations`). Throws when the list cannot be written. Returns how many were listed: none
+    /// without a root, or without a file there.
     @discardableResult
     func listFilesOfDeletedConversations(_ conversations: [DeletedConversation]) throws -> Int {
-        guard !conversations.isEmpty, let root = conversationFilesRoot?() else { return 0 }
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: root.path) else { return 0 }
-        let deletions = conversations.compactMap { conversation -> FDConvStore.PendingDeletion? in
-            let package = FDConvStore.packageURL(conversationId: conversation.id, creation: conversation.creation, root: root)
-            guard manager.fileExists(atPath: package.path), let path = FDConvStore.relativePath(ofPackage: package, root: root) else { return nil }
-            return FDConvStore.PendingDeletion(conversationId: conversation.id, package: path, marked: true)
-        }
-        guard !deletions.isEmpty else { return 0 }
-        try FDConvStore.addPendingDeletions(deletions, in: FDConvStore.pendingDeletionsURL(root: root))
-        Logger.database.infoFile("[KWWK] listed the files of \(deletions.count) deleted conversations for the next launch to remove")
-        return deletions.count
+        guard let files = filesOfDeletedConversations(conversations), !files.entries.isEmpty else { return 0 }
+        try FDConvStore.addPendingDeletions(files.entries, in: files.list)
+        Logger.database.infoFile("[KWWK] listed the files of \(files.entries.count) deleted conversations for the next launch to remove")
+        return files.entries.count
     }
 
     /// `listFilesOfDeletedConversations`, an error logged (the rows are gone already, or go anyway).

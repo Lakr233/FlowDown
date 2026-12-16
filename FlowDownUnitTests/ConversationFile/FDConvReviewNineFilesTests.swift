@@ -173,9 +173,10 @@ struct FDConvReviewNineFilesTests {
 
     /// Ato's L-b: a list that could not be decoded read as empty, and the next change wrote over it, its entries gone.
     /// Now it is moved aside (`.pending-deletions.json.corrupt-<ms>-<random>`, its bytes kept) and the list starts again;
-    /// one that cannot be read now (here, no permission) is not written over: the change throws, and a read finds nothing
-    /// without moving it. A list written before is read as it was (no `marked`: written before the mark), and `marked` is
-    /// in the file only when true.
+    /// one that cannot be read now is not written over: the change throws, and a read finds nothing without moving it.
+    /// Unreadable here as a folder in its place, which no one can read, root included (review of commit 10, L-3: a file
+    /// without permission is read by root, and the check was skipped). A list written before is read as it was (no
+    /// `marked`: written before the mark), and `marked` is in the file only when true.
     @Test
     func `a damaged list of deletions is moved aside, never written over`() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-list-\(UUID().uuidString)", isDirectory: true)
@@ -197,16 +198,17 @@ struct FDConvReviewNineFilesTests {
         #expect(FDConvStore.pendingDeletions(in: list).isEmpty)
         #expect(try aside().count == 2 && !Self.exists(list))
 
+        try FileManager.default.createDirectory(at: list, withIntermediateDirectories: true)
+        let inside = list.appendingPathComponent("inside")
+        try Data("kept".utf8).write(to: inside)
+        #expect(throws: (any Error).self) { try FDConvStore.addPendingDeletion(.init(conversationId: "c", package: "p.fdconv"), in: list) }
+        #expect(throws: (any Error).self) { try FDConvStore.removePendingDeletion(conversationId: "B", in: list) }
+        #expect(FDConvStore.pendingDeletions(in: list).isEmpty)
+        #expect(try aside().count == 2, "a list that cannot be read now is not moved aside")
+        #expect((try? Data(contentsOf: inside)) == Data("kept".utf8), "nor written over")
+        try FileManager.default.removeItem(at: list)
         try JSONEncoder().encode([added]).write(to: list)
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: list.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: list.path) }
-        if !FileManager.default.isReadableFile(atPath: list.path) {
-            #expect(throws: (any Error).self) { try FDConvStore.addPendingDeletion(.init(conversationId: "c", package: "p.fdconv"), in: list) }
-            #expect(FDConvStore.pendingDeletions(in: list).isEmpty)
-            #expect(try aside().count == 2, "a list that cannot be read now is not moved aside")
-            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: list.path)
-            #expect(FDConvStore.pendingDeletions(in: list) == [added], "nor written over")
-        }
+        #expect(FDConvStore.pendingDeletions(in: list) == [added], "read again once it can be")
 
         let earlier = Data("[{\"conversationId\":\"d\",\"package\":\"2026-01/2026-01-01/00-00-00-d.fdconv\"}]".utf8)
         let read = try JSONDecoder().decode([FDConvStore.PendingDeletion].self, from: earlier)

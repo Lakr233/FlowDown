@@ -150,9 +150,13 @@ enum KWWKModelFactory {
         return components.url
     }
 
+    /// Where a cloud model's requests go: each on a session of its own, as today's (`KWWKPerRequestHTTPClient`), never
+    /// kwwk's `URLSessionHTTPClient.shared`, whose pool reuses connections left idle.
+    static let httpClient: any HTTPClient = KWWKPerRequestHTTPClient()
+
     /// The provider for one model and one tool set. `tools` are the request's definitions: those FlowDown sends strict
     /// (MCP tools) make every tool strict, as `RequestSanitizer` does.
-    static func provider(_ configuration: Configuration, tools: [ChatRequestBody.Tool]?, client: any HTTPClient = URLSessionHTTPClient.shared) throws -> any APIProvider {
+    static func provider(_ configuration: Configuration, tools: [ChatRequestBody.Tool]?, client: any HTTPClient = KWWKModelFactory.httpClient) throws -> any APIProvider {
         // The error today's client throws for the same endpoint.
         guard let url = requestURL(endpoint: configuration.endpoint) else {
             if configuration.responseFormat == .responses { throw RemoteResponsesChatClient.Error.invalidURL }
@@ -186,7 +190,7 @@ enum KWWKModelFactory {
     }
 
     /// A registry of its own holding only this model's provider, so nothing registered elsewhere answers for it.
-    static func registry(_ configuration: Configuration, tools: [ChatRequestBody.Tool]?, client: any HTTPClient = URLSessionHTTPClient.shared) async throws -> APIRegistry {
+    static func registry(_ configuration: Configuration, tools: [ChatRequestBody.Tool]?, client: any HTTPClient = KWWKModelFactory.httpClient) async throws -> APIRegistry {
         let registry = APIRegistry()
         let made = try provider(configuration, tools: tools, client: client)
         await registry.register(made, scope: configuration.providerScope)
@@ -296,8 +300,8 @@ struct KWWKRequestRewrite: Sendable {
     }
 
     func apply(toHeaders target: inout [String: String]) {
-        // kwwk asks for `accept: text/event-stream`; today's client sends no Accept (URLSession's default applies). A
-        // model's own Accept header is set again below.
+        // kwwk asks for `accept: text/event-stream`; today's request has no Accept, its session adds `text/event-stream`
+        // (`EventSource`), as `KWWKPerRequestHTTPClient`'s does. A model's own Accept header is set again below.
         for key in Array(target.keys) where key.caseInsensitiveCompare("accept") == .orderedSame {
             target.removeValue(forKey: key)
         }

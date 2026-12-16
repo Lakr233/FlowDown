@@ -33,8 +33,17 @@ import UIKit
 /// - A conversation whose file exists but cannot be opened is not read from the database (`unavailable`): it shows the
 ///   error and takes no message.
 final class FDConvSession: @unchecked Sendable {
-    /// Where conversation packages are kept: `FDConvStore.defaultRoot()`. Tests use a folder of their own.
-    static var packageRoot: () throws -> URL = { try FDConvStore.defaultRoot() }
+    /// Where conversation packages are kept: `FDConvStore.defaultRoot()`. Tests use a folder of their own. Read from any
+    /// thread (the sync actor and the database's queues through `Storage.conversationFilesRoot`, the launch clean-up on
+    /// a queue, the main thread) and set by tests, so it is kept under a lock (review of commit 10): the closure is read
+    /// under it and called outside it.
+    static var packageRoot: () throws -> URL {
+        get { packageRootLock.withLock { packageRootValue } }
+        set { packageRootLock.withLock { packageRootValue = newValue } }
+    }
+
+    private static let packageRootLock = NSLock()
+    private nonisolated(unsafe) static var packageRootValue: () throws -> URL = { try FDConvStore.defaultRoot() }
 
     /// Shown instead of sending to a model the 6.0 path cannot run yet: one that makes images (PM decision 3).
     static var unsupportedModelNotice: String { String(localized: "This model isn't supported yet in the new conversation engine.") }
@@ -55,8 +64,9 @@ final class FDConvSession: @unchecked Sendable {
 
     let store: FDConvStore
     let conversationId: Conversation.ID
-    /// Where kwwk sends a cloud model's requests; tests script it.
-    var httpClient: any HTTPClient = URLSessionHTTPClient.shared
+    /// Where kwwk sends a cloud model's requests (each on a session of its own, `KWWKModelFactory.httpClient`); tests
+    /// script it.
+    var httpClient: any HTTPClient = KWWKModelFactory.httpClient
     /// Why the conversation's file could not be opened: the session then shows this and writes nothing (`store` is
     /// closed), and is not read from the database either.
     let openError: Error?
@@ -421,9 +431,10 @@ final class FDConvSession: @unchecked Sendable {
                 if store.tree.entry(id: row.objectId) != nil { ids.insert(row.objectId) }
             }
         }
-        // A version deleted among several goes with the system record its turn wrote, the selects that opened it, and the
-        // edits of it (every one below it: review of commit 8, S1; of commit 9, H-1), so the turn opens on a remaining
-        // version (the newest), with the switcher when two or more remain, and the next message goes below it.
+        // A version deleted among several goes with the system record its turn wrote, the selects that opened it, the
+        // edits of it (every one below it: review of commit 8, S1; of commit 9, H-1) and the hints below it (a stop:
+        // review of commit 10, L-1), so the turn opens on a remaining version (the newest), with the switcher when two or
+        // more remain, and the next message goes below it.
         ids.formUnion(store.recordsLeftBehind(erasing: ids))
         do { try store.erase(ids) } catch {
             Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
@@ -433,8 +444,9 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Delete and after (Ato 5291, 5314): today's delete of the record (with the hints right before it), then the record
-    /// and everything below it on every branch erased (`eraseSubtree`, the conversation's title and meta kept). The
-    /// active branch then ends at the record before it. For the message Redo (Edit) took back to the composer
+    /// and everything below it on every branch erased (`eraseSubtree`, the conversation's title and meta kept), with the
+    /// system record a retry wrote for it (review of commit 10, H-A). The active branch then ends at the record before
+    /// it, on through the replies left there. For the message Redo (Edit) took back to the composer
     /// (`noteResending`) nothing is erased: the rows from it are left out until the edited message is sent beside it.
     func deleteCurrentAndAfter(_ messageIdentifier: Row.ID) {
         if resending == messageIdentifier, store.tree.entry(id: messageIdentifier) != nil {
