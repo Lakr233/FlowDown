@@ -330,4 +330,69 @@ struct FDConvStoreTests {
         let reopened = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage)
         #expect(reopened.activeLeafId == "new-user" && reopened.contents.serialized() == store.contents.serialized())
     }
+
+    /// Review item 10 of commit 7: a first open that fails leaves no package it made, and a package folder that was there
+    /// before it (files without a jsonl) stays as it was; once the rows can be read, the open converts into it.
+    @Test @MainActor
+    func `a first open that fails leaves nothing it made and keeps a folder that was there`() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-store-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = directory.appendingPathComponent("Conversations", isDirectory: true)
+        let storage = try Storage.makeForTesting(name: "FDConvStoreFail", databaseDir: directory)
+        let conversation = storage.conversationMake { $0.update(\.title, to: "First open fails") }
+        ConversationRequestParityTests.insert(LegacyScenarios.rich().factory.snapshot, into: conversation.id, storage: storage)
+        let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        let creation = snapshot.conversation.creation
+        let package = FDConvStore.packageURL(conversationId: conversation.id, creation: creation, root: root)
+        let web = try #require(snapshot.messages.first { $0.role == "webSearch" }).objectId
+        let direct = try ConversationFixtureTests.DirectCounts(storage)
+        try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'7B6E6F74' WHERE objectId = '\(web)'")
+
+        #expect(throws: (any Error).self) { try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage) }
+        #expect(!FileManager.default.fileExists(atPath: package.path), "no package is left")
+
+        let kept = package.appendingPathComponent("attachments/kept.bin", isDirectory: false)
+        try FileManager.default.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("kept".utf8).write(to: kept)
+        #expect(throws: (any Error).self) { try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage) }
+        #expect(try Data(contentsOf: kept) == Data("kept".utf8), "the folder that was there stays")
+        #expect(!FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path))
+
+        try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'' WHERE objectId = '\(web)'")
+        let store = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage)
+        #expect(store.packageURL == package && FileManager.default.fileExists(atPath: store.jsonlURL.path))
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+    }
+
+    /// Review item 7 of commit 7: a copy that fails part way (an attachment that cannot be read) leaves no folder behind;
+    /// the same copy made once it can be read is whole.
+    @Test
+    func `a duplicate that fails leaves no folder behind`() throws {
+        let root = try Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try Self.open(root)
+        try store.append(Self.record(M.message("u1", parent: nil, ms: 0, text: "q")))
+        let name = try #require(try store.storeAttachment(Data("secret".utf8), type: ConversationAttachmentFile.text))
+        let file = ConversationPackage.attachmentURL(package: store.packageURL, fileName: name)
+        let copyCreation = Self.creation.addingTimeInterval(86400 * 40)
+        let copy = FDConvStore.packageURL(conversationId: "copy-of-it", creation: copyCreation, root: root)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path) }
+        if !FileManager.default.isReadableFile(atPath: file.path) {
+            #expect(throws: (any Error).self) { try store.duplicate(as: "copy-of-it", creation: copyCreation, root: root) }
+            #expect(!FileManager.default.fileExists(atPath: copy.path), "the copy's folder is removed")
+        } else {
+            Issue.record("the attachment stays readable (running as root?): the failing copy was not tried")
+        }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        let made = try store.duplicate(as: "copy-of-it", creation: copyCreation, root: root)
+        #expect(made.standardizedFileURL.path == copy.standardizedFileURL.path)
+        let copied = try FDConvStore.open(conversationId: "copy-of-it", creation: copyCreation, root: root)
+        #expect(copied.attachmentData(name) == Data("secret".utf8) && copied.contents.lines.count == store.contents.lines.count)
+        #expect(FDConvStore.conversationId(ofPackage: made) == "copy-of-it")
+        #expect(FDConvStore.packages(root: root).map(\.lastPathComponent).sorted() == [copy.lastPathComponent, store.packageURL.lastPathComponent].sorted())
+    }
 }

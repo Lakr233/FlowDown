@@ -293,8 +293,14 @@ public enum FDConvDisplayRows {
                         "thinkingDuration": reply.row.thinkingDuration, "createdAt": Double(reply.timestamp),
                     ]
                 }
-                guard let first = entries.first, let shown = tree.shownMessage(of: first.id, leafId: branch.leafId),
-                      let user = try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
+                // The branch's message: its first user message (edits carried to the branch and a system record can come
+                // before it).
+                guard let user = entries.lazy.compactMap({ entry -> PIUserMessage? in
+                    guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, leafId: branch.leafId),
+                          shown["role"]?.stringValue == "user"
+                    else { return nil }
+                    return try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
+                }).first
                 else { return nil }
                 return ["id": branch.leafId, "document": texts(user.content.blocks), "reasoningContent": "", "thinkingDuration": 0.0, "createdAt": Double(user.timestamp)]
             }
@@ -305,16 +311,21 @@ public enum FDConvDisplayRows {
     }
 
     /// The last reply row `entries` (a branch from a fork down) show for the turn below the fork: up to the next message
-    /// the user wrote, the first entry left out of that when it is the user's message itself.
+    /// the user wrote, the first message of the branch left out of that when it is the user's message itself. Records
+    /// that are not a message of the user or a reply (edits carried to the branch, a system record) do not start the turn
+    /// (review item 2 of commit 7: a branch made after a content edit starts with the edit).
     static func turnReply(_ entries: [ConversationEntry], tree: ConversationTree, leafId: String?, emptyMessage: String) -> (row: Message, timestamp: Int64)? {
         var found: (row: Message, timestamp: Int64)?
-        for (index, entry) in entries.enumerated() where ConversationTree.isInContext(entry) {
+        var started = false
+        for entry in entries where ConversationTree.isInContext(entry) {
             guard let shown = tree.shownMessage(of: entry.id, leafId: leafId) else { continue }
             switch shown["role"]?.stringValue {
             case "user":
                 let holder = shown["fd"]?["attachmentHolder"] == .bool(true)
-                if index > 0, !holder { return found }
+                if started, !holder { return found }
+                started = true
             case "assistant":
+                started = true
                 guard let reply = try? ConversationJSONCoding.decode(PIAssistantMessage.self, from: shown),
                       let row = assistantRow(reply, entry: entry, tree: tree, conversationId: "", emptyMessage: emptyMessage)
                 else { continue }

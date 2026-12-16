@@ -115,9 +115,11 @@ extension ConversationManager {
 
             Task.detached {
                 await MainActor.run { onConversationCreated(conv.id) }
+                var summary: Message?
                 do {
                     let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody)
                     let mess = sess.appendNewMessage(role: .assistant)
+                    summary = mess
                     var compressed = ""
                     for try await chunk in stream {
                         switch chunk {
@@ -136,7 +138,10 @@ extension ConversationManager {
                     sess.save()
                     await MainActor.run { completion(.success(conv.id)) }
                 } catch {
-                    await MainActor.run {
+                    await MainActor.run { [summary] in
+                        // The 6.0 path writes no part of a summary that failed (review item 9 of commit 7): it is dropped
+                        // before the error row, which would otherwise end its filling and write it.
+                        if let engine = sess.engine, let summary { engine.discard(summary.objectId) }
                         sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
                         sess.notifyMessagesDidChange()
                         sess.save()
@@ -360,7 +365,7 @@ enum RewriteAction: String, CaseIterable, Hashable {
                 // what streamed in was only shown.
                 let id = message.objectId
                 message.update(\.document, to: original)
-                await completionHandler { engine.edit(id, text: rewritten) }
+                await completionHandler { engine.applyRewrite(id, text: rewritten) }
                 return
             }
             session.save()

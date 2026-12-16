@@ -331,7 +331,7 @@ final class ConversationSession: Identifiable {
     }
 
     func delete(messageIdentifier: Message.ID) {
-        if let engine { return cancelCurrentTask { engine.delete(messageIdentifier) } }
+        if let engine { return engine.afterStopping { engine.delete(messageIdentifier) } }
         cancelCurrentTask { [self] in
             sdb.deleteSupplementMessage(nextTo: messageIdentifier)
             sdb.delete(messageIdentifier: messageIdentifier)
@@ -349,7 +349,7 @@ final class ConversationSession: Identifiable {
 
     func deleteCurrentAndAfter(messageIdentifier: Message.ID, completion: @escaping () -> Void = {}) {
         if let engine {
-            return cancelCurrentTask {
+            return engine.afterStopping {
                 engine.deleteCurrentAndAfter(messageIdentifier)
                 completion()
             }
@@ -368,7 +368,7 @@ final class ConversationSession: Identifiable {
     }
 
     func update(messageIdentifier: Message.ID, content: String) {
-        if let engine { return cancelCurrentTask { engine.edit(messageIdentifier, text: content) } }
+        if let engine { return engine.afterStopping { engine.edit(messageIdentifier, text: content) } }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier) else { return }
             message.update(\.document, to: content.nilIfEmpty == nil ? String(localized: "Empty message.") : content)
@@ -378,7 +378,7 @@ final class ConversationSession: Identifiable {
     }
 
     func update(messageIdentifier: Message.ID, reasoningContent: String) {
-        if let engine { return engine.edit(messageIdentifier, thinking: reasoningContent) }
+        if let engine { return engine.afterStopping { engine.edit(messageIdentifier, thinking: reasoningContent) } }
         guard let message = self.message(for: messageIdentifier) else { return }
         message.update(\.reasoningContent, to: reasoningContent)
         sdb.messagePut(messages: [message])

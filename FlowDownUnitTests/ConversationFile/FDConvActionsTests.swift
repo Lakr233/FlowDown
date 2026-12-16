@@ -449,12 +449,13 @@ struct FDConvActionsTests {
     }
 
     /// Today's context cut on the 6.0 path: a request that does not fit leaves out the oldest turns, and today's hint
-    /// is written once; the next requests keep the same cut, so each extends the one before.
+    /// is written once (the prompt cache reset hint, as the cut request no longer starts with the one before it); the
+    /// next requests keep the same cut, so each extends the one before.
     @Test @MainActor
     func `context cut: the oldest turns are left out, one hint, and the requests after it keep the cut`() async throws {
         try await S.run(context: .short_4k, script: Script([])) { h in
             let filler = String(repeating: "lorem ipsum dolor sit amet consectetur ", count: 120)
-            let hint = String(localized: "Some messages have been removed to fit the model context length.")
+            let hint = PromptCacheResetReason.contextTrimmed.hintText
             var cutAt: Int?
             for turn in 1 ... 8 where cutAt == nil {
                 try await h.sendAndWait("Turn \(turn).\n\(filler)")

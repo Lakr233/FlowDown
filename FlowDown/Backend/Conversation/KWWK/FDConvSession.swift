@@ -77,6 +77,8 @@ final class FDConvSession: @unchecked Sendable {
     /// Attachment bytes by file name: names are content hashes, so a name always holds the same bytes.
     private var attachmentCache: [String: Data] = [:]
     private var backgroundObserver: NSObjectProtocol?
+    /// The conversation is being deleted (`close()`).
+    private var isDeleted = false
     /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
     private var resending: String?
     /// The rows are shown up to this one only (including it or not), until the send that replaces what follows it ends:
@@ -107,13 +109,18 @@ final class FDConvSession: @unchecked Sendable {
         var cancelled = false
         var failed = false
         var followsToolResults = false
-        var generatedImage = false
+        /// A model of the run made an image (the 6.0 path cannot keep it): set by the registry's signal as it comes, from
+        /// any thread, so it is set before the run ends (review item 10 of commit 7).
+        let generatedImage = Flag()
         /// The send has ended: events still on their way from its agent change nothing.
         var ended = false
         /// Retry: the user message the new reply answers (`retry`).
         var retrying: String?
         /// Redo (Edit): the user message the new one was written beside.
         var resent: String?
+        /// The send repeats the last user message (Retry of it, or Redo (Edit) of it): its first request only has to keep
+        /// the history before it for the prompt cache (`KWWKPromptCache`).
+        var resendsLastMessage = false
         /// The records the send wrote, in order.
         var written: [String] = []
 
@@ -126,6 +133,15 @@ final class FDConvSession: @unchecked Sendable {
                 return true
             }
         }
+    }
+
+    /// A flag set from any thread.
+    final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var raised = false
+
+        var value: Bool { lock.withLock { raised } }
+        func raise() { lock.withLock { raised = true } }
     }
 
     /// The reply being received: its row (whose id its record gets), what kwwk sent so far, and the record written for it
@@ -163,8 +179,7 @@ final class FDConvSession: @unchecked Sendable {
                 Logger.app.errorFile("[KWWK] the conversation file of \(session.id) cannot be opened; it is not read from the database: \(error)")
                 return FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package), openError: error)
             }
-            // Nothing was converted: what a failed conversion left is removed, so the next open starts again from the rows.
-            if FileManager.default.fileExists(atPath: package.path) { try? FileManager.default.removeItem(at: package) }
+            // Nothing was converted: `FDConvStore.open` removed what it had made, so the next open starts again from the rows.
             Logger.app.errorFile("[KWWK] cannot make the conversation file of \(session.id), it stays on today's path: \(error)")
             return nil
         }
@@ -466,8 +481,10 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Retry: a new reply to the closest message the user wrote at or before `messageIdentifier`, on a new branch below
-    /// it; nothing new is written for the message, and the reply it had stays on its branch. The request is the one that
-    /// message was sent with (its time included).
+    /// it; nothing new is written for the message, and the reply it had stays on its branch. The message goes out as it
+    /// was sent (its text, files and time); the tools and the system prompt are those of now, as today's retry takes the
+    /// composer's settings at the time of the retry (`retry(byClearAfter:)`), so a retry after the tools were switched
+    /// writes a system record on its branch.
     func retry(from messageIdentifier: Row.ID, modelID: ModelManager.ModelIdentifier?, object: RichEditorView.Object) {
         clearRedo()
         let shown = session?.nearestUserMessage(beforeOrEqual: messageIdentifier)?.objectId
@@ -475,6 +492,11 @@ final class FDConvSession: @unchecked Sendable {
             return Logger.app.errorFile("[KWWK] retry: no model, or no message of the user at or before \(messageIdentifier)")
         }
         send(modelID: modelID, object: object, retrying: user) {}
+    }
+
+    /// The last user message (not a holder of a tool's files) on the active branch: today's `isLastUserMessage`.
+    private var activeLastUserMessage: String? {
+        store.tree.activePath.last.flatMap { userMessage(atOrBefore: $0.id) }
     }
 
     /// The closest user message (not a holder of a tool's files) at or before the record on the active branch.
@@ -502,10 +524,45 @@ final class FDConvSession: @unchecked Sendable {
         return true
     }
 
-    /// Closes the conversation's file (the conversation is being deleted): a send still ending writes nothing more.
+    /// Closes the conversation's file (the conversation is being deleted): a send still ending writes nothing more, and
+    /// puts nothing back in the composer.
     func close() {
+        isDeleted = true
         store.close()
         Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
+    }
+
+    /// Removes a conversation's package (deleting the conversation). Tests stand in for it to check the order of a delete.
+    static var removePackage: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+
+    /// At launch with the switch on (review item 5 of commit 7): removes the packages whose conversation is deleted or has
+    /// no row, which a delete killed between marking the row and removing the file, or a file that could not be removed,
+    /// leaves behind. Nothing is removed when the database cannot say which conversations it has, nor a package whose
+    /// header cannot be read. The packages are listed before the database is read: a conversation is made before its
+    /// package, so one made meanwhile is never taken for deleted. Returns the packages removed.
+    @discardableResult
+    static func removeOrphanPackages(storage: Storage = sdb) -> [URL] {
+        let packages: [URL]
+        let kept: Set<String>
+        do {
+            packages = FDConvStore.packages(root: try packageRoot())
+            kept = Set(try storage.conversationActiveIdentifiers().map { $0.lowercased() })
+        } catch {
+            Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error)")
+            return []
+        }
+        var removed: [URL] = []
+        for package in packages {
+            guard let id = FDConvStore.conversationId(ofPackage: package), !kept.contains(id) else { continue }
+            do {
+                try FileManager.default.removeItem(at: package)
+                removed.append(package)
+            } catch {
+                Logger.app.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
+            }
+        }
+        if !removed.isEmpty { Logger.app.infoFile("[KWWK] removed \(removed.count) files of deleted conversations") }
+        return removed
     }
 
     /// Whether a conversation shows a message of the user or a reply, read without opening a session (the conversation
@@ -679,18 +736,48 @@ final class FDConvSession: @unchecked Sendable {
                 notify()
                 await perform(modelID: modelID, object: object, retrying: retrying)
             }
-            if latestSendId == sendId {
-                session.currentTask = nil
-                latestSendId = nil
-            }
-            ConversationSessionManager.shared.markSessionCompleted(conversationId)
-            ConversationSessionManager.shared.resolvePendingRefresh(for: conversationId)
+            // Only the last of the queue ends the session's task: a send followed by another, or by an action, leaves the
+            // state to it, so Stop and "in progress" do not flicker in between (review item 10 of commit 7).
+            if latestSendId == sendId { endQueue(session) }
             completion()
             if backgroundTask != .invalid {
                 UIApplication.shared.endBackgroundTask(backgroundTask)
                 backgroundTask = .invalid
             }
         }
+    }
+
+    /// Actions on what was written (delete, delete and after, edit, rewrite, the switcher, Redo (Edit)) go in the same
+    /// queue as sends (review item 4 of commit 7): the send in progress is stopped, the action runs once it has ended and
+    /// before any send that comes after it, which waits for the action. With nothing running it runs at once.
+    func afterStopping(_ action: @escaping () -> Void) {
+        assert(Thread.isMainThread)
+        guard let session, let previous = session.currentTask else { return action() }
+        previous.cancel()
+        let id = UUID()
+        latestSendId = id
+        Logger.app.infoFile("[KWWK] an action in \(conversationId) waits for the send before it to stop")
+        session.currentTask = Task { @MainActor [weak self, weak session] in
+            await previous.value
+            action()
+            guard let self, let session, latestSendId == id else { return }
+            endQueue(session)
+        }
+    }
+
+    /// The last task of the queue ended: the session is idle.
+    @MainActor
+    private func endQueue(_ session: ConversationSession) {
+        session.currentTask = nil
+        latestSendId = nil
+        ConversationSessionManager.shared.markSessionCompleted(conversationId)
+        ConversationSessionManager.shared.resolvePendingRefresh(for: conversationId)
+    }
+
+    /// The rewrite of a message (the message menu's Rewrite): written as an edit once the send in progress has stopped,
+    /// so it never goes on the branch of a send still running (review item 3 of commit 7).
+    func applyRewrite(_ messageIdentifier: Row.ID, text: String) {
+        afterStopping { [self] in edit(messageIdentifier, text: text) }
     }
 
     @MainActor
@@ -700,15 +787,18 @@ final class FDConvSession: @unchecked Sendable {
         turn.parentId = store.activeLeafId
         turn.retrying = retrying
         let tree = store.tree
+        let lastMessage = activeLastUserMessage
         if let retrying, tree.entry(id: retrying) != nil {
             // Retry: the new reply goes on a new branch below the message (Ato 5291); what follows the message on the
             // branch shown now is left out until the turn ends.
             turn.parentId = carryEdits(toBranchAt: retrying, turn: turn)
+            turn.resendsLastMessage = retrying == lastMessage
             shownUpTo = (retrying, true)
         } else if let resent = resending.flatMap({ tree.entry(id: $0) }), tree.activePath.contains(where: { $0.id == resent.id }) {
             // Redo (Edit): the edited message goes beside the one taken back, as a new branch.
             turn.parentId = carryEdits(toBranchAt: resent.parentId, turn: turn)
             turn.resent = resent.id
+            turn.resendsLastMessage = resent.id == lastMessage
             shownUpTo = (resent.id, false)
         }
         resending = nil
@@ -742,7 +832,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
         }
         if let summary = turn.summary, KWWKToolBridge.reachedRoundLimit(summary) { appendHint(KWWKToolBridge.roundLimitHint) }
-        if turn.generatedImage { appendHint(Self.unsupportedModelNotice) }
+        if turn.generatedImage.value { appendHint(Self.unsupportedModelNotice) }
         if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree) {
             // A retry stopped before any of its reply arrived: undone (what it wrote is erased), so the reply it was for
             // stays shown, as nothing replaced it.
@@ -817,7 +907,11 @@ final class FDConvSession: @unchecked Sendable {
     /// through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new message there stays.
     private func restoreComposer(with object: RichEditorView.Object) {
         let id = conversationId
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            // A deleted conversation (its file closed, its row gone) gets nothing back (review item 10 of commit 7).
+            guard self?.isDeleted == false, ConversationManager.shared.conversation(identifier: id) != nil else {
+                return Logger.app.infoFile("[KWWK] the conversation was deleted; the message not sent is not put back")
+            }
             let current = ConversationManager.shared.getRichEditorObject(identifier: id)
             guard (current?.hasEmptyContent ?? true) || current?.text == object.text else {
                 return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
@@ -894,15 +988,19 @@ final class FDConvSession: @unchecked Sendable {
         let leaf = turn.parentId
         let output = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
-        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager) { [weak turn] signal in
+        let generatedImage = turn.generatedImage
+        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager) { signal in
             guard case .generatedImage = signal else { return }
-            Task { @MainActor in turn?.generatedImage = true }
+            generatedImage.raise()
         }
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
         )
         bridge.install(into: &options)
-        installTrim(into: &options, modelID: modelID, capabilities: capabilities, systemPrompt: output.systemPrompt, messages: output.messages, tools: bridge.definitions)
+        installTrim(
+            into: &options, modelID: modelID, capabilities: capabilities, systemPrompt: output.systemPrompt, messages: output.messages, tools: bridge.definitions,
+            turn: turn,
+        )
         let agent = Agent(options: options)
         let unsubscribe = agent.subscribe { [weak self] event, _ in await self?.receive(event, turn: turn) }
         defer { unsubscribe() }
@@ -917,30 +1015,62 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Today's context cut as kwwk's `transformContext` (`KWWKContextTrim`): the session's cut for this model and context
-    /// length reused, a new cut kept in its place and told with today's hint, its note after the system prompt.
+    /// length reused, a new cut kept in its place, its note after the system prompt. The stream function then fails a first
+    /// request that does not fit with nothing left to cut (today's error, never asked again), and writes the hint before the
+    /// request goes: today's prompt cache reset hint for a cloud model whose request no longer starts with the last one sent
+    /// (`KWWKPromptCache`), otherwise the trim hint when the request made a new cut.
     @MainActor
     private func installTrim(
         into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>, systemPrompt: String,
-        messages: [KWWKAI.Message], tools: [ChatRequestBody.Tool]?,
+        messages: [KWWKAI.Message], tools: [ChatRequestBody.Tool]?, turn: Turn,
     ) {
-        let contextLength = ModelManager.shared.modelContextLength(identifier: modelID)
+        let manager = ModelManager.shared
+        let contextLength = manager.modelContextLength(identifier: modelID)
         let key = ContextCut.key(model: modelID, contextLength: contextLength)
-        let noteCut: @MainActor (ContextCut?, Bool) -> Void = { [weak self] cut, made in
-            guard let self else { return }
-            session?.contextCuts[key] = cut
-            if made { appendHint(String(localized: "Some messages have been removed to fit the model context length.")) }
-        }
+        let preservesReasoning = capabilities.contains(.preservedThinking)
+        // Today's `prepareRequestForSending`: only the requests of a cloud model are compared.
+        let cacheModel = manager.cloudModel(identifier: modelID) == nil ? nil : manager.promptCacheModelKey(for: modelID)
+        let resendsLastMessage = turn.resendsLastMessage
+        let keepCut: @MainActor (ContextCut?) -> Void = { [weak self] cut in self?.session?.contextCuts[key] = cut }
         let trim = KWWKContextTrim(
-            contextLength: contextLength, preservesThinking: capabilities.contains(.preservedThinking), historyCount: KWWKContextTrim.historyCount(of: messages),
+            contextLength: contextLength, preservesThinking: preservesReasoning, historyCount: KWWKContextTrim.historyCount(of: messages),
             systemPrompt: systemPrompt, tools: tools ?? [], reusing: session?.contextCuts[key],
-        ) { cut, made in await noteCut(cut, made) }
+        ) { cut in await keepCut(cut) }
         options.transformContext = { messages, _ in await trim.transform(messages) }
-        if let stream = options.streamFn {
-            options.streamFn = { model, context, streamOptions in
-                var context = context
-                context.systemPrompt = trim.systemPrompt(context.systemPrompt)
-                return try await stream(model, context, streamOptions)
+        guard let stream = options.streamFn else { return }
+        let noteRequest: @MainActor (PromptCacheSnapshot?, Bool, Bool) -> Void = { [weak self, weak turn] snapshot, madeCut, resending in
+            guard let turn, !turn.ended else { return }
+            self?.noteRequest(snapshot, madeCut: madeCut, resendingTurn: resending)
+        }
+        options.streamFn = { model, context, streamOptions in
+            let request = trim.takeRequest()
+            if request.overflow { throw KWWKContextTrim.overflowError }
+            let snapshot = cacheModel.map { key in
+                KWWKPromptCache.snapshot(context, model: key, tools: tools, contextCut: request.cutId, preservesReasoning: preservesReasoning)
             }
+            await noteRequest(snapshot, request.made, resendsLastMessage && !KWWKContextTrim.followsToolCalls(context.messages))
+            var context = context
+            context.systemPrompt = trim.systemPrompt(context.systemPrompt)
+            return try await stream(model, context, streamOptions)
+        }
+    }
+
+    /// Today's hints before a request (`prepareRequestForSending`): the cloud request compared with the last one sent and
+    /// kept in its place; one prompt cache reset hint when it no longer starts with it, otherwise the trim hint when the
+    /// request made a new cut.
+    @MainActor
+    private func noteRequest(_ snapshot: PromptCacheSnapshot?, madeCut: Bool, resendingTurn: Bool) {
+        guard let session else { return }
+        var reset: PromptCacheResetReason?
+        if let snapshot {
+            reset = session.lastSentRequest.flatMap { snapshot.resetReason(since: $0, resendingTurn: resendingTurn) }
+            session.lastSentRequest = snapshot
+        }
+        if let reset {
+            Logger.model.infoFile("[KWWK] prompt cache reset for conversation \(conversationId): \(reset)")
+            appendHint(reset.hintText)
+        } else if madeCut {
+            appendHint(String(localized: "Some messages have been removed to fit the model context length."))
         }
     }
 

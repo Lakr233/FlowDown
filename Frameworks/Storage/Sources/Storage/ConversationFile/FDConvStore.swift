@@ -138,21 +138,33 @@ public final class FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
         var package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
         let manager = FileManager.default
-        if !manager.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path) {
-            if let storage, let snapshot = try storage.legacyConversationSnapshot(identifier: conversationId) {
-                let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup(localModels: localModels))
-                if converted.isDeleted { throw StoreError.conversationDeleted(id) }
-                try converted.write(toRoot: root)
-                package = root.appendingPathComponent(converted.relativePath, isDirectory: true)
-            } else {
-                let header = PISessionHeader(id: id, timestamp: ConversationTimestamp.string(milliseconds: creationMs))
-                try ConversationPackage.write(jsonl: ConversationFileWriter.newFile(header: header), attachments: [:], to: package)
+        // The package folders this open makes: removed again when it fails, wherever the conversion put them, so the next
+        // open starts again; a folder that was there before (attachments without a jsonl, say) stays.
+        var made: [URL] = []
+        func making(_ folder: URL) { if !manager.fileExists(atPath: folder.path) { made.append(folder) } }
+        do {
+            if !manager.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path) {
+                if let storage, let snapshot = try storage.legacyConversationSnapshot(identifier: conversationId) {
+                    let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup(localModels: localModels))
+                    if converted.isDeleted { throw StoreError.conversationDeleted(id) }
+                    let target = root.appendingPathComponent(converted.relativePath, isDirectory: true)
+                    making(target)
+                    try converted.write(toRoot: root)
+                    package = target
+                } else {
+                    making(package)
+                    let header = PISessionHeader(id: id, timestamp: ConversationTimestamp.string(milliseconds: creationMs))
+                    try ConversationPackage.write(jsonl: ConversationFileWriter.newFile(header: header), attachments: [:], to: package)
+                }
             }
+            let data = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+            let header = ConversationFileContents.parse(data).header?.id
+            if let header, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
+            return FDConvStore(conversationId: id, packageURL: package, data: data, now: now)
+        } catch {
+            for folder in made { try? manager.removeItem(at: folder) }
+            throw error
         }
-        let data = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
-        let header = ConversationFileContents.parse(data).header?.id
-        if let header, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
-        return FDConvStore(conversationId: id, packageURL: package, data: data, now: now)
     }
 
     // MARK: Writing
@@ -355,13 +367,42 @@ public final class FDConvStore {
         header["timestamp"] = .string(ConversationTimestamp.string(milliseconds: ConversationTimestamp.milliseconds(of: creation)))
         var copy = contents
         copy.header = ConversationLine(json: .object(header))
-        try manager.createDirectory(at: package, withIntermediateDirectories: true)
-        let folder = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-        if manager.fileExists(atPath: folder.path) {
-            try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+        // A copy that fails leaves nothing behind (review item 7 of commit 7): the folder is removed when this made it.
+        let existed = manager.fileExists(atPath: package.path)
+        do {
+            try manager.createDirectory(at: package, withIntermediateDirectories: true)
+            let folder = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+            if manager.fileExists(atPath: folder.path) {
+                try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+            }
+            try copy.serialized().write(to: ConversationPackage.jsonlURL(package: package), options: .atomic)
+        } catch {
+            if !existed { try? manager.removeItem(at: package) }
+            throw error
         }
-        try copy.serialized().write(to: ConversationPackage.jsonlURL(package: package), options: .atomic)
         return package
+    }
+
+    /// Every package under `root` (`yyyy-MM/yyyy-MM-dd/<name>.fdconv`).
+    public static func packages(root: URL) -> [URL] {
+        let manager = FileManager.default
+        func folders(_ url: URL) -> [URL] {
+            ((try? manager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }
+        }
+        return folders(root).flatMap(folders).flatMap(folders).filter { $0.pathExtension == ConversationFileFormat.packageExtension }.sorted { $0.path < $1.path }
+    }
+
+    /// The conversation id a package's header names (lowercased), read from its first line; nil when there is none.
+    public static func conversationId(ofPackage package: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: ConversationPackage.jsonlURL(package: package)) else { return nil }
+        defer { try? handle.close() }
+        var head = Data()
+        while head.count < 1 << 20, let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
+            head.append(chunk)
+            if chunk.contains(UInt8(ascii: "\n")) { break }
+        }
+        let firstLine = head.split(separator: UInt8(ascii: "\n"), maxSplits: 1, omittingEmptySubsequences: false).first.map { Data($0) } ?? Data()
+        return ConversationFileContents.parse(firstLine + Data("\n".utf8)).header?.id?.lowercased()
     }
 
     /// Nothing more is written (the conversation is being deleted): every write throws `StoreError.closed`.

@@ -21,12 +21,25 @@ final class FDSeedScriptedServer: @unchecked Sendable {
     private var attempts: [String: Int] = [:]
     private var labelCounts: [String: Int] = [:]
     private var log: [String] = []
+    private var captured: [Captured] = []
     private var stopped = false
     private(set) var port: UInt16 = 0
 
     var endpoint: String { "http://127.0.0.1:\(port)/v1/chat/completions" }
     /// One line per chat completions request: scenario, turn, round, attempt, model and message count.
     var requests: [String] { lock.withLock { log } }
+    /// Every chat completions request as it arrived: its line in `requests` and its body, byte for byte.
+    var bodies: [Captured] { lock.withLock { captured } }
+
+    struct Captured {
+        let label: String
+        let body: Data
+
+        /// The scenario its marker names (`scenario=<name>` in the label), nil for a request without one.
+        var scenario: String? {
+            label.split(separator: " ").first { $0.hasPrefix("scenario=") }.map { String($0.dropFirst("scenario=".count)) }
+        }
+    }
     private var isStopped: Bool { lock.withLock { stopped } }
 
     init(fixtureDirectory: URL = FDSeedEnvironment.fixtureDirectory, seed: UInt64 = 0x5EED_5E2F_2026) throws {
@@ -203,7 +216,10 @@ final class FDSeedScriptedServer: @unchecked Sendable {
         let (scripted, label) = plan(for: body)
         let messageCount = (body["messages"] as? [Any])?.count ?? 0
         var random = requestRandom(label)
-        lock.withLock { log.append("\(label) model=\(model) messages=\(messageCount)") }
+        lock.withLock {
+            log.append("\(label) model=\(model) messages=\(messageCount)")
+            captured.append(Captured(label: label, body: request.body))
+        }
         if let error = scripted.httpError {
             sendJSON(fd, error.0, error.1)
             return

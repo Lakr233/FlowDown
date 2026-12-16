@@ -351,7 +351,7 @@ extension ConversationSession {
     }
 
     func restorePreviousVersion(id versionID: String, for messageIdentifier: Message.ID) {
-        if let engine { return cancelCurrentTask { engine.selectBranch(versionID) } }
+        if let engine { return engine.afterStopping { engine.selectBranch(versionID) } }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier), message.role == .assistant else { return }
             var versions = previousVersions(of: message)

@@ -13,28 +13,43 @@ import KWWKAI
 /// - the note lists the first line of what was left out (`ContextCut.notePrefix`), when it fits;
 /// - a cut is kept per model and context length in the session's memory (`ConversationSession.contextCuts`, `ContextCut.key`)
 ///   and reused as it is while a request fits with it, so the requests after it keep its prefix;
-/// - a request that makes a new cut writes the hint "Some messages have been removed to fit the model context length."
-///   (`onCut`).
+/// - a request that makes a new cut writes the hint "Some messages have been removed to fit the model context length.";
+/// - a request that does not fit with nothing left to cut fails the turn with today's error (`overflowError`) when it is
+///   the first of the turn, and goes out whole after tool calls (`Request.overflow`, thrown by the run's stream function);
+/// - the hint is written by the run's stream function, which compares the request with the last one sent first (today's
+///   prompt cache reset hint replaces it, `KWWKPromptCache`).
 ///
 /// The estimate is today's (`calculateEstimateTokensUsingCommonEncoder`), on each message as today's request shape gives
-/// it (`ChatServiceBridgeRequest`), counted once per message and summed, off the main thread. Not as today: a request
-/// that does not fit with nothing left to cut is sent whole (the first request of a turn failed with an error), and the
-/// prompt cache reset hints are not written.
+/// it (`ChatServiceBridgeRequest`), counted once per message and summed, off the main thread.
 final class KWWKContextTrim: @unchecked Sendable {
+    /// What the hook decided for the request about to go out: the cut it goes with, whether the request made it, and
+    /// whether it is the first request of a turn that does not fit with nothing left to cut (it then fails).
+    struct Request: Sendable {
+        var cutId: UUID?
+        var made = false
+        var overflow = false
+    }
+
+    /// Today's error for a first request that does not fit with nothing left to cut (`trimmedRequest`), never asked again.
+    static var overflowError: ProviderFailure {
+        ProviderFailure(message: NSError(domain: String(localized: "Inference Service"), code: 1).localizedDescription, shouldRetry: false)
+    }
+
     let contextLength: Int
     let preservesThinking: Bool
     let historyCount: Int
     let systemPrompt: String
     let tools: [ChatRequestBody.Tool]
-    /// Told of the cut each request goes out with (nil: none), and whether the request made it.
-    let onCut: @Sendable (ContextCut?, Bool) async -> Void
+    /// Told of the cut each request goes out with (nil: none), to keep it for the next run.
+    let onCut: @Sendable (ContextCut?) async -> Void
 
     private let lock = NSLock()
     private var cut: ContextCut?
+    private var pending: Request?
 
     init(
         contextLength: Int, preservesThinking: Bool, historyCount: Int, systemPrompt: String, tools: [ChatRequestBody.Tool], reusing cut: ContextCut?,
-        onCut: @escaping @Sendable (ContextCut?, Bool) async -> Void,
+        onCut: @escaping @Sendable (ContextCut?) async -> Void,
     ) {
         self.contextLength = contextLength
         self.preservesThinking = preservesThinking
@@ -51,17 +66,44 @@ final class KWWKContextTrim: @unchecked Sendable {
         return messages[..<turnStart].filter { !isSystem($0) }.count
     }
 
-    /// The hook kwwk runs before a request: the messages without the cut's, the cut kept for the next request.
+    /// The hook kwwk runs before a request: the messages without the cut's, the cut kept for the next request. A first
+    /// request of a turn that does not fit with nothing left to cut goes on as it is, marked to fail (`takeRequest`).
     func transform(_ messages: [KWWKAI.Message]) async -> [KWWKAI.Message] {
         let previous = lock.withLock { cut }
         let result = await Task.detached(priority: .userInitiated) { [self] in trimmed(messages, reusing: previous) }.value
-        lock.withLock { cut = result.cut }
+        if result.overflow {
+            if !Self.followsToolCalls(messages) {
+                Logger.model.errorFile("[KWWK] the first request of the turn does not fit and nothing can be left out: the turn fails")
+                lock.withLock { pending = Request(cutId: previous?.id, overflow: true) }
+                return messages
+            }
+            Logger.model.errorFile("[KWWK] a request after tool calls does not fit and nothing can be left out: sent whole")
+        }
         let made = result.cut.map { $0.id != previous?.id } ?? false
+        lock.withLock {
+            cut = result.cut
+            pending = Request(cutId: result.cut?.id, made: made)
+        }
         if made, let cut = result.cut {
             Logger.model.infoFile("[KWWK] context cut: left out \(cut.evictedCount) messages, note \(cut.note == nil ? "skipped" : "added")")
         }
-        await onCut(result.cut, made)
+        await onCut(result.cut)
         return result.messages
+    }
+
+    /// What `transform` decided for the request about to go out, once: kwwk asking again for the same request (it runs
+    /// the hook once per request, the stream function once per attempt) gets the cut it goes with and nothing made.
+    func takeRequest() -> Request {
+        lock.withLock {
+            defer { pending = nil }
+            return pending ?? Request(cutId: cut?.id)
+        }
+    }
+
+    /// Whether the request answers tool calls (its last message other than a system one is a tool result): one that does
+    /// not fit then goes out whole, as today.
+    static func followsToolCalls(_ messages: [KWWKAI.Message]) -> Bool {
+        messages.last { !isSystem($0) }.map(isToolResult) ?? false
     }
 
     /// The system prompt a request goes out with: the cut's note after it, as today's note follows the system messages
@@ -73,22 +115,23 @@ final class KWWKContextTrim: @unchecked Sendable {
     }
 
     /// Today's `trimmedRequest`: reuses `cut` while the request fits with it; otherwise cuts again from the whole list, or
-    /// sends it whole when it fits (or when nothing can be left out).
-    func trimmed(_ messages: [KWWKAI.Message], reusing cut: ContextCut?) -> (messages: [KWWKAI.Message], cut: ContextCut?) {
+    /// sends it whole when it fits. `overflow` when it does not fit and nothing can be left out (today: the first request
+    /// of a turn fails, one after tool calls goes out whole).
+    func trimmed(_ messages: [KWWKAI.Message], reusing cut: ContextCut?) -> (messages: [KWWKAI.Message], cut: ContextCut?, overflow: Bool) {
         assert(!Thread.isMainThread)
         let costs = messages.map(cost)
         let base = toolsCost + cost(ofSystem: systemPrompt)
         if let cut, let kept = applying(cut, to: messages) {
             let keptCost = costs.indices.filter { kept.keptIndices.contains($0) }.map { costs[$0] }.reduce(0, +)
-            if base + keptCost + (Self.text(of: cut.note).map(cost(ofSystem:)) ?? 0) <= contextLength { return (kept.messages, cut) }
+            if base + keptCost + (Self.text(of: cut.note).map(cost(ofSystem:)) ?? 0) <= contextLength { return (kept.messages, cut, false) }
         }
         let estimated = base + costs.reduce(0, +)
-        guard estimated > contextLength else { return (messages, nil) }
+        guard estimated > contextLength else { return (messages, nil, false) }
         guard let fresh = makeCut(messages, costs: costs, base: base), let kept = applying(fresh, to: messages) else {
-            Logger.model.errorFile("[KWWK] unable to remove any more messages, estimated token count: \(estimated); sent whole")
-            return (messages, nil)
+            Logger.model.errorFile("[KWWK] unable to remove any more messages, estimated token count: \(estimated)")
+            return (messages, nil, true)
         }
-        return (kept.messages, fresh)
+        return (kept.messages, fresh, false)
     }
 
     /// Today's `applying`: leaves out the first `evictedCount` non-system messages when they are still the ones the cut

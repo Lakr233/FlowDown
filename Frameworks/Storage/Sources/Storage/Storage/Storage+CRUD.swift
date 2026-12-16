@@ -184,6 +184,13 @@ public extension Storage {
         return Set(ids?.map(\.stringValue) ?? [])
     }
 
+    /// The ids of the conversations that are not deleted; throws when the database cannot be read (unlike
+    /// `conversationListAllIdentifiers`, whose empty set cannot be told from a failed read).
+    func conversationActiveIdentifiers() throws -> Set<Conversation.ID> {
+        let ids = try db.getColumn(on: Conversation.Properties.objectId, fromTable: Conversation.tableName, where: Conversation.Properties.removed == false)
+        return Set(ids.map(\.stringValue))
+    }
+
     func conversationMake(skipSave: Bool = false, _ block: ConversationMakeInitDataBlock?) -> Conversation {
         insertSyncable(Conversation(deviceId: Self.deviceId), skipSave: skipSave, configure: block)
     }

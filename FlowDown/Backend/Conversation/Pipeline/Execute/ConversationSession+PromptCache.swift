@@ -144,7 +144,7 @@ extension ConversationSession {
     /// the history before it. Main thread only; `doInfere` takes it and passes it down with the turn.
     func noteResending(_ userMessageID: Message.ID) {
         assert(Thread.isMainThread)
-        if let engine { return engine.noteResending(userMessageID) }
+        if let engine { return engine.afterStopping { engine.noteResending(userMessageID) } }
         resendsLastMessageOnNextSend = isLastUserMessage(userMessageID)
     }
 
