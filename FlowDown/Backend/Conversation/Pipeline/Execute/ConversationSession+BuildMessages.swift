@@ -415,21 +415,34 @@ extension ConversationSession {
     }
 
     func normalizeStoredToolRequest(_ request: ToolRequest) async -> ToolRequest {
+        await Self.normalizeStoredToolRequest(request)
+    }
+
+    /// A call replayed from a row without a group: arguments trimmed, or rebuilt from the tool's schema when empty.
+    static func normalizeStoredToolRequest(_ request: ToolRequest) async -> ToolRequest {
         let definition = await ModelToolsManager.shared.makeToolSet().definition(named: request.name)
         return ToolCallArgumentRepair.normalize(request: request, using: definition.map { [$0] })
     }
 
     func makeMessageFromAttachments(_ attachments: [RichEditorView.Object.Attachment], modelCapabilities: Set<ModelCapabilities>) async -> [ChatRequestBody.Message] {
+        await ConversationAttachmentRenderer.messages(for: attachments, modelCapabilities: modelCapabilities)
+    }
+}
+
+/// How each attachment goes into a request: one user message per attachment, or nothing. Shared by the session and the
+/// kwwk bridge (`KWWKProjectionBridge`), so both send the same bytes.
+enum ConversationAttachmentRenderer {
+    static func messages(for attachments: [RichEditorView.Object.Attachment], modelCapabilities: Set<ModelCapabilities>) async -> [ChatRequestBody.Message] {
         let supportsVision = modelCapabilities.contains(.visual)
         let supportsAudio = modelCapabilities.contains(.auditory)
         var result: [ChatRequestBody.Message] = []
         for attach in attachments {
-            if let message = await processAttachments(attach, supportsVision: supportsVision, supportsAudio: supportsAudio) { result.append(message) }
+            if let rendered = await message(for: attach, supportsVision: supportsVision, supportsAudio: supportsAudio) { result.append(rendered) }
         }
         return result
     }
 
-    private func processAttachments(_ attachment: RichEditorView.Object.Attachment, supportsVision: Bool, supportsAudio: Bool) async -> ChatRequestBody.Message? {
+    static func message(for attachment: RichEditorView.Object.Attachment, supportsVision: Bool, supportsAudio: Bool) async -> ChatRequestBody.Message? {
         func namedText(_ body: String) -> String { "[\(attachment.name)]\n\(body)" }
         switch attachment.type {
         case .text: return .user(content: .text(namedText(attachment.textRepresentation)))

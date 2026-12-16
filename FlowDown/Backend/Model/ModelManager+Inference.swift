@@ -235,7 +235,7 @@ extension ModelManager {
             }
         }
         if let model = cloudModel(identifier: identifier) {
-            let endpoint = resolveEndpointComponents(from: model.endpoint)
+            let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
             let deps = Self.remoteChatClientDependencies
             return switch model.response_format {
             case .chatCompletions: RemoteCompletionsChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
@@ -246,7 +246,8 @@ extension ModelManager {
         throw NSError.localized(String(localized: "Model not found."))
     }
 
-    private func resolveEndpointComponents(from endpoint: String) -> (baseURL: String?, path: String?) {
+    /// The endpoint split the way `RemoteRequestBuilder` joins it again: the URL a cloud model's request goes to.
+    static func resolveEndpointComponents(from endpoint: String) -> (baseURL: String?, path: String?) {
         guard !endpoint.isEmpty, let c = URLComponents(string: endpoint), c.host != nil else {
             return (endpoint.isEmpty ? nil : endpoint, endpoint.isEmpty ? nil : "/")
         }
