@@ -39,6 +39,9 @@ public struct ConversationTree: Sendable {
     private var leadsSomewhere: [Bool] = []
     /// Per entry (by position): its place in the canonical line order (`ConversationMerge.ordered`), or -1.
     private var canonicalRank: [Int] = []
+    /// The migrated previous versions of each reply (`versions(of:)`), by position, oldest first: worked out once, as the
+    /// rows ask for every reply's.
+    private let versionIndexes: [String: [Int]]
 
     /// How `indexBranches` finds what the view at a leaf shows. `.sharedWalk` (the default) works it out for every leaf
     /// in one walk from the roots; `.viewPerLeaf` builds the whole view once per leaf, as step 1 did (quadratic with many
@@ -72,6 +75,11 @@ public struct ConversationTree: Sendable {
             if let parent = entry.parentId, parent != entry.id { children[parent, default: []].append(position) }
         }
         childIndexes = children
+        var versions: [String: [Int]] = [:]
+        for (position, entry) in entries.enumerated() where !entry.isErased {
+            if let replyId = entry.message?.fd?.versionOf { versions[replyId, default: []].append(position) }
+        }
+        versionIndexes = versions.mapValues { positions in positions.sorted { Self.timeKey(entries[$0]) < Self.timeKey(entries[$1]) } }
         let branches = indexBranches(indexing)
         branchLeaf = branches.leaf
         leadsSomewhere = branches.leads
@@ -147,6 +155,20 @@ public struct ConversationTree: Sendable {
 
     public var activePath: [ConversationEntry] { path(to: activeLeafId) }
 
+    /// The entries from `entryId` down to `leafId` (both included, `entryId` first): the end of `path(to: leafId)` from
+    /// `entryId` on, without walking up to the root. Nil when `entryId` is not above `leafId`.
+    func segment(from entryId: String, to leafId: String) -> [ConversationEntry]? {
+        guard var current = entry(id: leafId) else { return nil }
+        var segment = [current]
+        var seen: Set<String> = [current.id]
+        while current.id != entryId {
+            guard let parent = current.parentId, let next = entry(id: parent), seen.insert(next.id).inserted else { return nil }
+            segment.append(next)
+            current = next
+        }
+        return segment.reversed()
+    }
+
     /// Entries on the path with two or more branches (`branches(at:)`).
     public func branchPoints(on path: [ConversationEntry]) -> [String] {
         path.filter { entry in
@@ -193,8 +215,14 @@ public struct ConversationTree: Sendable {
     /// The message an entry shows on the branch that ends at `leafId` (the active branch when nil): its raw JSON with the
     /// latest context edit on that branch applied. Nil when it is not a message, or an edit hides it.
     public func shownMessage(of entryId: String, leafId: String? = nil) -> ConversationJSON? {
+        shownMessage(of: entryId, edits: Self.latestEdits(path(to: leafId ?? activeLeafId)))
+    }
+
+    /// The same with the branch's latest edits (`latestEdits` of its path) worked out once by the caller, for a caller
+    /// that asks about many entries of one branch.
+    func shownMessage(of entryId: String, edits: [String: ConversationEntry]) -> ConversationJSON? {
         guard let message = line(id: entryId)?.json["message"] else { return nil }
-        guard let edit = Self.latestEdits(path(to: leafId ?? activeLeafId))[entryId] else { return message }
+        guard let edit = edits[entryId] else { return message }
         return replacementContent(of: edit).map { Self.applying($0, to: message) }
     }
 
@@ -469,8 +497,7 @@ public struct ConversationTree: Sendable {
 
     /// Migrated previous versions of a reply (`fd.versionOf`), oldest first.
     public func versions(of replyId: String) -> [ConversationEntry] {
-        entries.filter { !$0.isErased && $0.message?.fd?.versionOf == replyId }
-            .sorted { Self.timeKey($0) < Self.timeKey($1) }
+        (versionIndexes[replyId] ?? []).map { entries[$0] }
     }
 
     // MARK: Projection

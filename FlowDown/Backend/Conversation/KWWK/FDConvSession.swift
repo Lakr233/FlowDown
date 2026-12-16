@@ -241,7 +241,8 @@ final class FDConvSession: @unchecked Sendable {
         for row in built.messages where row.role == .assistant {
             if let versions = switches[row.objectId] {
                 session?.encodeAdditionalInfoAndAttachToMessage(row, dic: [FDConvDisplayRows.Key.previousVersions: versions])
-            } else {
+            } else if !tree.versions(of: row.objectId).isEmpty {
+                // Only a reply with converted versions has the key (`FDConvDisplayRows.assistantRow`).
                 session?.removeAdditionalInfoKeys([FDConvDisplayRows.Key.previousVersions], from: row)
             }
         }

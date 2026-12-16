@@ -278,16 +278,25 @@ public enum FDConvDisplayRows {
             if branches.count >= 2 { forks.append((index + 1, branches)) }
         }
         var result: [String: [[String: Any]]] = [:]
+        // The latest context edits of a branch are worked out once per branch, not once per entry asked about: a long
+        // conversation with many forks would otherwise walk its whole path for every entry of every turn.
+        let pathEdits = ConversationTree.latestEdits(path)
+        // A branch's path is the active path up to its fork, then its own entries: only those are walked (from its
+        // leaf up to the fork), and the edits of the shared part are carried along the forks in order.
+        var sharedEdits: [String: ConversationEntry] = [:]
+        var sharedEnd = 0
         for fork in forks {
+            sharedEdits.merge(ConversationTree.latestEdits(Array(path[sharedEnd ..< fork.start]))) { $1 }
+            sharedEnd = fork.start
             let child = path[fork.start].id
             guard fork.branches.contains(where: { $0.entryId == child }),
-                  let target = turnReply(Array(path[fork.start...]), tree: tree, leafId: path.last?.id, emptyMessage: emptyMessage)
+                  let target = turnReply(path[fork.start...], tree: tree, edits: pathEdits, emptyMessage: emptyMessage)
             else { continue }
             let versions = fork.branches.filter { $0.entryId != child }.reversed().compactMap { branch -> [String: Any]? in
-                let branchPath = tree.path(to: branch.leafId)
-                guard let start = branchPath.firstIndex(where: { $0.id == branch.entryId }) else { return nil }
-                let entries = Array(branchPath[start...])
-                if let reply = turnReply(entries, tree: tree, leafId: branch.leafId, emptyMessage: emptyMessage) {
+                guard let segment = tree.segment(from: branch.entryId, to: branch.leafId) else { return nil }
+                let entries = segment[...]
+                let edits = sharedEdits.merging(ConversationTree.latestEdits(segment)) { $1 }
+                if let reply = turnReply(entries, tree: tree, edits: edits, emptyMessage: emptyMessage) {
                     return [
                         "id": branch.leafId, "document": reply.row.document, "reasoningContent": reply.row.reasoningContent,
                         "thinkingDuration": reply.row.thinkingDuration, "createdAt": Double(reply.timestamp),
@@ -296,7 +305,7 @@ public enum FDConvDisplayRows {
                 // The branch's message: its first user message (edits carried to the branch and a system record can come
                 // before it).
                 guard let user = entries.lazy.compactMap({ entry -> PIUserMessage? in
-                    guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, leafId: branch.leafId),
+                    guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, edits: edits),
                           shown["role"]?.stringValue == "user"
                     else { return nil }
                     return try? ConversationJSONCoding.decode(PIUserMessage.self, from: shown)
@@ -314,11 +323,12 @@ public enum FDConvDisplayRows {
     /// the user wrote, the first message of the branch left out of that when it is the user's message itself. Records
     /// that are not a message of the user or a reply (edits carried to the branch, a system record) do not start the turn
     /// (review item 2 of commit 7: a branch made after a content edit starts with the edit).
-    static func turnReply(_ entries: [ConversationEntry], tree: ConversationTree, leafId: String?, emptyMessage: String) -> (row: Message, timestamp: Int64)? {
+    /// - Parameter edits: the latest context edits of the branch (`ConversationTree.latestEdits` of its path).
+    static func turnReply(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String) -> (row: Message, timestamp: Int64)? {
         var found: (row: Message, timestamp: Int64)?
         var started = false
         for entry in entries where ConversationTree.isInContext(entry) {
-            guard let shown = tree.shownMessage(of: entry.id, leafId: leafId) else { continue }
+            guard let shown = tree.shownMessage(of: entry.id, edits: edits) else { continue }
             switch shown["role"]?.stringValue {
             case "user":
                 let holder = shown["fd"]?["attachmentHolder"] == .bool(true)

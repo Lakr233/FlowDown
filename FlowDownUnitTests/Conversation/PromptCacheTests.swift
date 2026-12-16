@@ -1248,16 +1248,19 @@ enum PromptCacheTools {
     final class StubTool: ModelTool, @unchecked Sendable {
         let name: String
         let access: ModelToolAccess
+        /// The definition's `strict`: nil leaves it out; the app's own tools all say false.
+        let strict: Bool?
         let run: @Sendable (ModelToolArguments) async throws -> ModelToolOutput
 
-        init(_ name: String, access: ModelToolAccess = .general, run: @escaping @Sendable (ModelToolArguments) async throws -> ModelToolOutput) {
+        init(_ name: String, access: ModelToolAccess = .general, strict: Bool? = nil, run: @escaping @Sendable (ModelToolArguments) async throws -> ModelToolOutput) {
             self.name = name
             self.access = access
+            self.strict = strict
             self.run = run
         }
 
         var definition: ChatRequestBody.Tool {
-            .function(name: name, description: "Unit test tool \(name).", parameters: ["type": "object", "properties": ["query": ["type": "string"]], "additionalProperties": false], strict: nil)
+            .function(name: name, description: "Unit test tool \(name).", parameters: ["type": "object", "properties": ["query": ["type": "string"]], "additionalProperties": false], strict: strict)
         }
 
         var interfaceName: String { name }

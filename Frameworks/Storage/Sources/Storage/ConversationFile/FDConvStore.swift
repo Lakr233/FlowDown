@@ -110,13 +110,17 @@ public final class FDConvStore {
         return store
     }
 
-    private init(conversationId: String, packageURL: URL, data: Data, now: @escaping () -> Date) {
+    private convenience init(conversationId: String, packageURL: URL, data: Data, now: @escaping () -> Date) {
+        self.init(conversationId: conversationId, packageURL: packageURL, contents: .parse(data), now: now)
+    }
+
+    private init(conversationId: String, packageURL: URL, contents: ConversationFileContents, now: @escaping () -> Date) {
         self.conversationId = conversationId
         self.packageURL = packageURL
         self.now = now
-        contents = ConversationFileContents(header: nil, lines: [])
-        tree = ConversationTree(contents: contents)
-        load(data)
+        self.contents = ConversationFileContents(header: nil, lines: [])
+        tree = ConversationTree(contents: self.contents)
+        load(contents)
     }
 
     /// Opens a conversation's package under `root`. When there is none yet: converted from the conversation's database
@@ -157,10 +161,10 @@ public final class FDConvStore {
                     try ConversationPackage.write(jsonl: ConversationFileWriter.newFile(header: header), attachments: [:], to: package)
                 }
             }
-            let data = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
-            let header = ConversationFileContents.parse(data).header?.id
-            if let header, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
-            return FDConvStore(conversationId: id, packageURL: package, data: data, now: now)
+            // Parsed once: the header check and the store read the same contents.
+            let contents = try ConversationFileContents.parse(Data(contentsOf: ConversationPackage.jsonlURL(package: package)))
+            if let header = contents.header?.id, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
+            return FDConvStore(conversationId: id, packageURL: package, contents: contents, now: now)
         } catch {
             for folder in made { try? manager.removeItem(at: folder) }
             throw error
@@ -492,8 +496,10 @@ public final class FDConvStore {
         load(erased)
     }
 
-    private func load(_ data: Data) {
-        contents = .parse(data)
+    private func load(_ data: Data) { load(.parse(data)) }
+
+    private func load(_ parsed: ConversationFileContents) {
+        contents = parsed
         treeLines = []
         treeEntries = []
         var latest = contents.header?.timestampMilliseconds

@@ -28,12 +28,20 @@ final class FDSeedScriptedServer: @unchecked Sendable {
     var endpoint: String { "http://127.0.0.1:\(port)/v1/chat/completions" }
     /// One line per chat completions request: scenario, turn, round, attempt, model and message count.
     var requests: [String] { lock.withLock { log } }
-    /// Every chat completions request as it arrived: its line in `requests` and its body, byte for byte.
+    /// Every chat completions request as it arrived: its line in `requests` and its body, byte for byte, with the reply
+    /// it got once that is sent.
     var bodies: [Captured] { lock.withLock { captured } }
 
     struct Captured {
         let label: String
         let body: Data
+        /// What the reply streamed (its text and the ids of its calls); nil for an error, a stall or a reply not yet sent.
+        var reply: Reply?
+
+        struct Reply {
+            let content: String
+            let callIds: [String]
+        }
 
         /// The scenario its marker names (`scenario=<name>` in the label), nil for a request without one.
         var scenario: String? {
@@ -216,19 +224,26 @@ final class FDSeedScriptedServer: @unchecked Sendable {
         let (scripted, label) = plan(for: body)
         let messageCount = (body["messages"] as? [Any])?.count ?? 0
         var random = requestRandom(label)
-        lock.withLock {
+        let index = lock.withLock {
             log.append("\(label) model=\(model) messages=\(messageCount)")
             captured.append(Captured(label: label, body: request.body))
+            return captured.count - 1
         }
         if let error = scripted.httpError {
             sendJSON(fd, error.0, error.1)
             return
         }
+        let reply: Captured.Reply?
         if body["stream"] as? Bool == true {
-            stream(scripted, model: model, reasoner: model.contains("reasoner"), body: body, fd: fd, random: &random)
+            reply = stream(scripted, model: model, reasoner: model.contains("reasoner"), body: body, fd: fd, random: &random)
         } else {
-            sendJSON(fd, 200, nonStream(scripted, model: model, random: &random))
+            let response = nonStream(scripted, model: model, random: &random)
+            let message = ((response["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]) ?? [:]
+            let calls = (message["tool_calls"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            reply = Captured.Reply(content: message["content"] as? String ?? "", callIds: calls)
+            sendJSON(fd, 200, response)
         }
+        lock.withLock { captured[index].reply = reply }
     }
 
     private func nextAttempt(_ key: String) -> Int {
@@ -277,9 +292,11 @@ final class FDSeedScriptedServer: @unchecked Sendable {
 
     static let fingerprint = "73542ed2c8053d571c85d712aa4ac397"
 
-    private func stream(_ plan: Plan, model: String, reasoner: Bool, body: [String: Any], fd: Int32, random: inout FDSeedRandom) {
+    /// Streams the plan; returns what was sent when the reply ended normally.
+    @discardableResult
+    private func stream(_ plan: Plan, model: String, reasoner: Bool, body: [String: Any], fd: Int32, random: inout FDSeedRandom) -> Captured.Reply? {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-        guard Self.write(fd, Data(head.utf8)) else { return }
+        guard Self.write(fd, Data(head.utf8)) else { return nil }
         let completionId = Self.uuid(&random)
         let created = Int(FDSeedClock.now.timeIntervalSince1970)
         func envelope(_ delta: [String: Any], finish: String? = nil, usage: Any = NSNull()) -> [String: Any] {
@@ -296,10 +313,12 @@ final class FDSeedScriptedServer: @unchecked Sendable {
         }
 
         let first: [String: Any] = reasoner ? ["role": "assistant", "content": NSNull(), "reasoning_content": ""] : ["role": "assistant", "content": ""]
-        guard send(envelope(first)) else { return }
+        guard send(envelope(first)) else { return nil }
         let reasoningPieces = plan.pieces.filter { $0.kind == "r" }.count
         let pause = reasoningPieces > 0 ? plan.reasoningSeconds / Double(reasoningPieces) : 0
         var completionText = ""
+        var content = ""
+        var callIds: [String] = []
         for (index, piece) in plan.pieces.enumerated() {
             if let stall = plan.stallAfter, index >= stall { break }
             let delta: [String: Any]
@@ -310,35 +329,38 @@ final class FDSeedScriptedServer: @unchecked Sendable {
                 delta = reasoner ? ["content": piece.text, "reasoning_content": NSNull()] : ["content": piece.text]
             }
             completionText += piece.text
-            guard send(envelope(delta)) else { return }
+            if piece.kind == "c" { content += piece.text }
+            guard send(envelope(delta)) else { return nil }
         }
         if plan.stallAfter != nil {
             // Keep the connection open, as a stalled upstream would, until the client cancels.
             let deadline = Date().addingTimeInterval(120)
             while Date() < deadline, !isStopped {
                 Thread.sleep(forTimeInterval: 0.5)
-                guard Self.write(fd, Data(": keep-alive\n\n".utf8)) else { return }
+                guard Self.write(fd, Data(": keep-alive\n\n".utf8)) else { return nil }
             }
-            return
+            return nil
         }
         for image in plan.images {
-            guard send(envelope(["content": "", "images": [["type": "image_url", "image_url": ["url": image]]]])) else { return }
+            guard send(envelope(["content": "", "images": [["type": "image_url", "image_url": ["url": image]]]])) else { return nil }
         }
         for (index, call) in plan.toolCalls.enumerated() {
-            var head: [String: Any] = ["index": index, "id": Self.toolCallID(index, &random), "type": "function", "function": ["name": call.name, "arguments": ""]]
+            let id = Self.toolCallID(index, &random)
+            callIds.append(id)
+            var head: [String: Any] = ["index": index, "id": id, "type": "function", "function": ["name": call.name, "arguments": ""]]
             if call.gemini {
                 let signature = Data("seed-thought-signature-\(index)-\(Self.uuid(&random))".utf8).base64EncodedString()
                 head["extra_content"] = ["google": ["thought_signature": signature]]
             }
-            guard send(envelope(["tool_calls": [head]])) else { return }
+            guard send(envelope(["tool_calls": [head]])) else { return nil }
             for piece in Self.splitArguments(call.arguments) {
-                guard send(envelope(["tool_calls": [["index": index, "function": ["arguments": piece]]]])) else { return }
+                guard send(envelope(["tool_calls": [["index": index, "function": ["arguments": piece]]]])) else { return nil }
             }
             completionText += call.arguments
         }
         if let error = plan.streamError {
             _ = send(error)
-            return
+            return nil
         }
         let promptTokens = max(1, Self.pythonJSONLength(body["messages"] ?? [Any]()) / 4)
         let completionTokens = max(1, completionText.unicodeScalars.count / 3)
@@ -351,8 +373,9 @@ final class FDSeedScriptedServer: @unchecked Sendable {
             usage["completion_tokens_details"] = ["reasoning_tokens": max(0, reasoning / 3)]
         }
         let last: [String: Any] = reasoner ? ["content": "", "reasoning_content": NSNull()] : ["content": ""]
-        guard send(envelope(last, finish: plan.finish, usage: usage)) else { return }
+        guard send(envelope(last, finish: plan.finish, usage: usage)) else { return nil }
         _ = send("[DONE]")
+        return Captured.Reply(content: content, callIds: callIds)
     }
 
     private func nonStream(_ plan: Plan, model: String, random: inout FDSeedRandom) -> [String: Any] {
@@ -611,6 +634,40 @@ final class FDSeedScriptedServer: @unchecked Sendable {
             return Plan().say("Turn \(ctx.turn): noted. The cache state is whatever the client decided.")
         case "template":
             return Plan().say("Bonjour ! \u{2192} Hello! (translated by the seed template)")
+        // Commit 8's acceptance runs (FDConvAcceptanceTests): the same replies on today's path and the 6.0 path.
+        case "accept-tools":
+            if ctx.round > 0 {
+                let summaries = ["Kyoto and Osaka are both sunny, and the ping came back.", "The notes stay private, as you declined.", "Neither call worked: one failed and the other tool does not exist."]
+                return Plan().say(ctx.turn <= summaries.count ? summaries[ctx.turn - 1] : "Done.")
+            }
+            switch ctx.turn {
+            case 1:
+                return Plan().say("Looking up both cities and pinging.")
+                    .call("lookup", Self.pythonJSON([("query", "Kyoto")])).call("lookup", Self.pythonJSON([("query", "Osaka")])).call("ping", "{}")
+            case 2: return Plan().call("private_notes", "{}")
+            case 3: return Plan().call("broken", "{}").call("missing_tool", Self.pythonJSON([("city", "Tokyo")]))
+            default: return Plan().say("Turn \(ctx.turn): " + Self.loremEN)
+            }
+        case "accept-errors":
+            switch ctx.turn {
+            case 1:
+                let plan = Plan()
+                plan.httpError = (400, ["error": ["message": "Bad request (seed scenario)", "type": "invalid_request_error", "param": NSNull(), "code": "invalid_request"]])
+                return plan
+            case 2:
+                // Part of a reply, then an error kwwk does not retry (`invalid_argument` is an invalid request), so both
+                // paths send this request once.
+                let plan = Plan().say("Here is the first half of the answer, and then")
+                plan.streamError = ["error": ["message": "Stream interrupted (seed scenario)", "type": "invalid_request_error", "param": NSNull(), "code": "invalid_argument"]]
+                return plan
+            case 3:
+                let plan = Plan().say("This answer stops halfway because the user stops it")
+                plan.stallAfter = plan.pieces.count
+                return plan
+            default: return Plan().say("Turn \(ctx.turn) after an error and a stop. " + Self.loremEN)
+            }
+        case "accept-retry", "accept-edit", "accept-delete":
+            return Plan().say("Reply \(ctx.turn), attempt \(ctx.attempt). " + Self.loremEN + Self.loremEN)
         default:
             return Plan().template(recorded(ctx.turn % 2 == 1 ? "chat_en" : "chat_zh_markdown"))
         }
