@@ -50,7 +50,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         sdb.clearDeletedRecords()
         // The 6.0 path (switch on): files of conversations deleted before the app could remove them.
-        if ConversationSessionManager.usesConversationFile() { DispatchQueue.global(qos: .utility).async { FDConvSession.removeOrphanPackages() } }
+        if ConversationSessionManager.usesConversationFile() { DispatchQueue.global(qos: .utility).async { FDConvSession.removeDeletedPackages() } }
         DatabaseShrinkScheduler.install()
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()

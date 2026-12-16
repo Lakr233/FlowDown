@@ -421,8 +421,9 @@ final class FDConvSession: @unchecked Sendable {
                 if store.tree.entry(id: row.objectId) != nil { ids.insert(row.objectId) }
             }
         }
-        // A version deleted among several goes with the system record its turn wrote and the select that opened it, so
-        // the turn opens on a remaining version (the newest), with the switcher when two or more remain.
+        // A version deleted among several goes with the system record its turn wrote and the selects that opened it
+        // (every one below it, review of commit 8, S1), so the turn opens on a remaining version (the newest), with the
+        // switcher when two or more remain, and the next message goes below it.
         ids.formUnion(store.recordsLeftBehind(erasing: ids))
         do { try store.erase(ids) } catch {
             Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
@@ -571,31 +572,85 @@ final class FDConvSession: @unchecked Sendable {
     /// Removes a conversation's package (deleting the conversation). Tests stand in for it to check the order of a delete.
     static var removePackage: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
 
-    /// At launch with the switch on (review item 5 of commit 7): removes the packages whose conversation is deleted or has
-    /// no row, which a delete killed between marking the row and removing the file, or a file that could not be removed,
-    /// leaves behind. Nothing is removed when the database cannot say which conversations it has, nor a package whose
-    /// header cannot be read. The packages are listed before the database is read: a conversation is made before its
-    /// package, so one made meanwhile is never taken for deleted. Returns the packages removed.
+    /// Marks a conversation's row deleted (deleting the conversation), throwing when it cannot (review of commit 8, L4).
+    /// Tests stand in for it to make it fail.
+    static var markConversationRemoved: (Conversation.ID) throws -> Void = { try sdb.conversationMarkRemoved(conversationWith: $0) }
+
+    /// The list of the conversations being deleted (`FDConvStore.pendingDeletions`), in the root.
+    static func pendingDeletionsURL(root: URL) -> URL {
+        root.appendingPathComponent(FDConvStore.pendingDeletionsFileName, isDirectory: false)
+    }
+
+    /// How long a reply draft a process that is gone left stays in a conversation not opened since (review of commit 8,
+    /// L6): the next open writes it as the stopped reply; one not opened for this long drops it.
+    static let staleDraftAge: TimeInterval = 3 * 24 * 60 * 60
+
+    /// At launch with the switch on: removes the packages of the conversations deleted on purpose that a delete could not
+    /// remove (the app killed between marking the row and removing the file, or a file that could not be removed; review
+    /// item 5 of commit 7). A package goes when its conversation is on the list of deletions in progress
+    /// (`FDConvStore.pendingDeletions`) and is not active, or when its row is marked deleted (a delete on another device,
+    /// Erase All Data). A package whose conversation has no row stays (review of commit 8, H2): a sign-out or an account
+    /// switch empties the synced tables, `clearDeletedRecords` purges rows deleted long ago, a database restored may lack
+    /// some, and the messages since 6.0 are in the file alone. An entry whose conversation is active (a delete that stopped
+    /// before it marked the row) comes off the list with its package kept. Nothing is removed when the database cannot be
+    /// read, nor a package whose header names another conversation, nor one marked deleted whose header cannot be read.
+    /// The packages are listed before the database is read: a conversation is made before its package, so one made
+    /// meanwhile is never taken for deleted. Reply drafts a process that is gone left more than `staleDraftAge` ago go
+    /// too. Returns the packages removed.
     @discardableResult
-    static func removeOrphanPackages(storage: Storage = sdb) -> [URL] {
-        let packages: [URL]
-        let kept: Set<String>
+    static func removeDeletedPackages(storage: Storage = sdb, now: Date = Date()) -> [URL] {
+        let manager = FileManager.default
+        let root: URL
+        do { root = try packageRoot() } catch {
+            Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error)")
+            return []
+        }
+        let packages = FDConvStore.packages(root: root)
+        let drafts = packages.count { FDConvStore.removeStaleReplyDraft(in: $0, olderThan: staleDraftAge, now: now) }
+        if drafts > 0 { Logger.app.infoFile("[KWWK] removed \(drafts) reply drafts of conversations not opened since") }
+        let list = pendingDeletionsURL(root: root)
+        let pending = FDConvStore.pendingDeletions(in: list)
+        let active: Set<String>
+        let markedRemoved: Set<String>
         do {
-            packages = FDConvStore.packages(root: try packageRoot())
-            kept = Set(try storage.conversationActiveIdentifiers().map { $0.lowercased() })
+            let rows = try storage.conversationIdentifiersByRemoval()
+            active = Set(rows.active.map { $0.lowercased() })
+            markedRemoved = Set(rows.removed.map { $0.lowercased() })
         } catch {
             Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error)")
             return []
         }
         var removed: [URL] = []
-        for package in packages {
-            guard let id = FDConvStore.conversationId(ofPackage: package), !kept.contains(id) else { continue }
+        /// Removes a package; true when it is gone.
+        func remove(_ package: URL, of id: String) -> Bool {
+            guard manager.fileExists(atPath: package.path) else { return true }
             do {
-                try FileManager.default.removeItem(at: package)
+                try manager.removeItem(at: package)
                 removed.append(package)
+                return true
             } catch {
                 Logger.app.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
+                return false
             }
+        }
+        for entry in pending {
+            let package = root.appendingPathComponent(entry.package, isDirectory: true).standardizedFileURL
+            var done = true
+            if active.contains(entry.conversationId) {
+                Logger.app.infoFile("[KWWK] conversation \(entry.conversationId) was not deleted, its file stays")
+            } else if package.pathExtension != ConversationFileFormat.packageExtension
+                || FDConvStore.relativePath(ofPackage: package, root: root) != entry.package
+                || FDConvStore.conversationId(ofPackage: package).map({ $0 != entry.conversationId }) == true
+            {
+                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(entry.conversationId) is not its, it stays")
+            } else {
+                done = remove(package, of: entry.conversationId)
+            }
+            if done { try? FDConvStore.removePendingDeletion(conversationId: entry.conversationId, in: list) }
+        }
+        for package in packages where manager.fileExists(atPath: package.path) {
+            guard let id = FDConvStore.conversationId(ofPackage: package), markedRemoved.contains(id), !active.contains(id) else { continue }
+            _ = remove(package, of: id)
         }
         if !removed.isEmpty { Logger.app.infoFile("[KWWK] removed \(removed.count) files of deleted conversations") }
         return removed
@@ -1035,7 +1090,8 @@ final class FDConvSession: @unchecked Sendable {
         )
         bridge.install(into: &options)
         installTrim(
-            into: &options, modelID: modelID, capabilities: capabilities, systemParts: output.systemParts, historyCount: output.historyCount,
+            into: &options, modelID: modelID, capabilities: capabilities, placement: placement, systemParts: output.systemParts,
+            historyCount: output.historyCount, turnUserMessages: KWWKPromptCache.turnUserMessages(output.messages, historyCount: output.historyCount),
             tools: bridge.definitions, turn: turn,
         )
         let agent = Agent(options: options)
@@ -1058,8 +1114,9 @@ final class FDConvSession: @unchecked Sendable {
     /// (`KWWKPromptCache`), otherwise the trim hint when the request made a new cut.
     @MainActor
     private func installTrim(
-        into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>, systemParts: [String],
-        historyCount: Int, tools: [ChatRequestBody.Tool]?, turn: Turn,
+        into options: inout AgentOptions, modelID: ModelManager.ModelIdentifier, capabilities: Set<ModelCapabilities>,
+        placement: ConversationSystemPromptBuilder.ContextPlacement, systemParts: [String], historyCount: Int, turnUserMessages: Int,
+        tools: [ChatRequestBody.Tool]?, turn: Turn,
     ) {
         let manager = ModelManager.shared
         let contextLength = manager.modelContextLength(identifier: modelID)
@@ -1071,7 +1128,7 @@ final class FDConvSession: @unchecked Sendable {
         let keepCut: @MainActor (ContextCut?) -> Void = { [weak self] cut in self?.session?.contextCuts[key] = cut }
         let trim = KWWKContextTrim(
             contextLength: contextLength, preservesThinking: preservesReasoning, historyCount: historyCount,
-            systemParts: systemParts, tools: tools ?? [], reusing: session?.contextCuts[key],
+            systemParts: systemParts, tools: tools ?? [], placement: placement, reusing: session?.contextCuts[key],
         ) { cut in await keepCut(cut) }
         options.transformContext = { messages, _ in await trim.transform(messages) }
         guard let stream = options.streamFn else { return }
@@ -1083,7 +1140,9 @@ final class FDConvSession: @unchecked Sendable {
             let request = trim.takeRequest()
             if request.overflow { throw KWWKContextTrim.overflowError }
             let snapshot = cacheModel.map { key in
-                KWWKPromptCache.snapshot(context, model: key, tools: tools, contextCut: request.cutId, preservesReasoning: preservesReasoning)
+                KWWKPromptCache.snapshot(
+                    context, turnUserMessages: turnUserMessages, model: key, tools: tools, contextCut: request.cutId, preservesReasoning: preservesReasoning,
+                )
             }
             await noteRequest(snapshot, request.made, resendsLastMessage && !KWWKContextTrim.followsToolCalls(context.messages))
             var context = context
@@ -1411,12 +1470,19 @@ final class FDConvSession: @unchecked Sendable {
 
     /// The app went to the background mid-reply: what arrived so far, written now as one interrupted record (the app may
     /// not come back). Written again in its place if it goes to the background again; replaced when the reply ends.
+    ///
+    /// The draft names the record first, then the record is written (review of commit 8, L2): a crash in between leaves a
+    /// draft that replaces the record before it (`previousInterruptedId`) or, the first time, goes under the turn as the
+    /// record would have; a crash after leaves one that replaces the record written. Either way the reply is kept once.
     private func writeReplyReceivedSoFar() {
         guard !store.isClosed, let turn, let live = turn.live, let partial = live.partial, Self.hasReceived(partial) else { return }
         let message = Self.interrupted(partial, modelID: turn.modelID, thinkingDuration: live.row.thinkingDuration)
+        let id = FDConvStore.newId()
+        let previous = live.interruptedId
+        writeDraft(live, turn: turn, now: true, interruptedId: id, previousInterruptedId: previous)
+        Self.afterBackgroundDraft?()
         do {
-            let id = FDConvStore.newId()
-            if let previous = live.interruptedId {
+            if let previous {
                 try store.replaceInterruptedReply(previous, with: message, id: id)
             } else {
                 try store.appendInterruptedReply(message, parentId: turn.parentId, id: id)
@@ -1424,12 +1490,16 @@ final class FDConvSession: @unchecked Sendable {
             live.interruptedId = id
             turn.written.append(id)
             Logger.app.infoFile("[KWWK] wrote the reply received so far as the app went to the background")
-            // The draft now replaces that record, should the app not come back.
-            writeDraft(live, turn: turn, now: true)
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the reply received so far: \(error)")
+            // The draft goes back to what is in the file.
+            writeDraft(live, turn: turn, now: true)
         }
     }
+
+    /// Tests copy the package between the draft and the record `writeReplyReceivedSoFar` writes, as a crash there leaves
+    /// it (review of commit 8, L2).
+    static var afterBackgroundDraft: (() -> Void)?
 
     /// How often at most the reply received so far is kept beside the file while it streams.
     static var draftInterval: TimeInterval = 2
@@ -1437,14 +1507,19 @@ final class FDConvSession: @unchecked Sendable {
     /// Keeps the reply received so far beside the file (`FDConvStore.ReplyDraft`), at most every `draftInterval` seconds
     /// unless `now`, so a crash mid-reply keeps it: the next open writes it as the record a stopped reply gets (commit 7
     /// retest, A2). Removed once the reply is written (`endReply`, `interrupt`) or dropped (`streamRewind`).
-    private func writeDraft(_ live: Live, turn: Turn, now: Bool = false) {
+    /// The draft names the reply's interrupted record (`live.interruptedId`), or the one about to be written and the one
+    /// it replaces when they are given (`writeReplyReceivedSoFar`).
+    private func writeDraft(_ live: Live, turn: Turn, now: Bool = false, interruptedId: String? = nil, previousInterruptedId: String? = nil) {
         guard !store.isClosed, let partial = live.partial, Self.hasReceived(partial) else { return }
         let date = Date()
         if !now, let last = live.draftWrittenAt, date.timeIntervalSince(last) < Self.draftInterval { return }
         live.draftWrittenAt = date
         let message = Self.interrupted(partial, modelID: turn.modelID, thinkingDuration: live.row.thinkingDuration)
         do {
-            try store.writeReplyDraft(.init(parentId: turn.parentId, id: live.row.objectId, interruptedId: live.interruptedId, reply: message))
+            try store.writeReplyDraft(.init(
+                parentId: turn.parentId, id: live.row.objectId, interruptedId: interruptedId ?? live.interruptedId,
+                previousInterruptedId: interruptedId == nil ? nil : previousInterruptedId, reply: message,
+            ))
         } catch {
             Logger.app.errorFile("[KWWK] cannot keep the reply received so far beside the file: \(error)")
         }

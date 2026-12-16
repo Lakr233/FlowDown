@@ -23,7 +23,10 @@ import KWWKAI
 /// `calculateEstimateTokensUsingCommonEncoder` on the whole list (each system part its own system message, the cut's
 /// note after them, then each message as today's request shape gives it, `ChatServiceBridgeRequest`) with the tools, as
 /// `trimmedRequest` decides; where to cut sums each message counted once, as `makeContextCut` does. Off the main thread.
-/// So for the same conversation and model both paths send, cut or fail alike (commit 7 retest, A4).
+/// So for the same conversation and model both paths send, cut or fail alike (commit 7 retest, A4). The messages are
+/// shaped for the model's context placement (review of commit 8, L6): with `.systemMessages` (Apple Intelligence,
+/// Private Cloud Compute) a user message goes without the context it was written with, and the last one's goes in a
+/// system message of its own, as today's request for those models holds them (`appendMessages`).
 final class KWWKContextTrim: @unchecked Sendable {
     /// What the hook decided for the request about to go out: the cut it goes with, whether the request made it, and
     /// whether it is the first request of a turn that does not fit with nothing left to cut (it then fails).
@@ -41,6 +44,8 @@ final class KWWKContextTrim: @unchecked Sendable {
     let contextLength: Int
     let preservesThinking: Bool
     let historyCount: Int
+    /// Where the context a user message was written with goes (`ConversationSystemPromptBuilder.contextPlacement`).
+    let placement: ConversationSystemPromptBuilder.ContextPlacement
     /// The system prompt's parts, each a system message of today's request (`KWWKProjectionBridge.Output.systemParts`).
     let systemParts: [String]
     let tools: [ChatRequestBody.Tool]
@@ -52,12 +57,14 @@ final class KWWKContextTrim: @unchecked Sendable {
     private var pending: Request?
 
     init(
-        contextLength: Int, preservesThinking: Bool, historyCount: Int, systemParts: [String], tools: [ChatRequestBody.Tool], reusing cut: ContextCut?,
+        contextLength: Int, preservesThinking: Bool, historyCount: Int, systemParts: [String], tools: [ChatRequestBody.Tool],
+        placement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage, reusing cut: ContextCut?,
         onCut: @escaping @Sendable (ContextCut?) async -> Void,
     ) {
         self.contextLength = contextLength
         self.preservesThinking = preservesThinking
         self.historyCount = max(0, historyCount)
+        self.placement = placement
         self.systemParts = systemParts
         self.tools = tools
         self.cut = cut
@@ -121,7 +128,7 @@ final class KWWKContextTrim: @unchecked Sendable {
         let estimated = estimate(messages, note: nil)
         guard estimated > contextLength else { return (messages, nil, false) }
         let costs = messages.map(cost)
-        let base = toolsCost + systemParts.map(cost(ofSystem:)).reduce(0, +)
+        let base = toolsCost + systemParts.map(cost(ofSystem:)).reduce(0, +) + movedContextCost(messages)
         guard let fresh = makeCut(messages, costs: costs, base: base), let kept = applying(fresh, to: messages) else {
             Logger.model.errorFile("[KWWK] unable to remove any more messages, estimated token count: \(estimated)")
             return (messages, nil, true)
@@ -195,7 +202,7 @@ final class KWWKContextTrim: @unchecked Sendable {
         var request = systemParts.map { ChatRequestBody.Message.system(content: .text($0)) }
         if let note { request.append(note) }
         request += ChatServiceBridgeRequest.messages(
-            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns(messages)), input: [.text, .image, .audio], placement: .finalUserMessage,
+            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns(messages)), input: [.text, .image, .audio], placement: placement,
         )
         return ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: request, tools: tools, includingReasoning: preservesThinking)
     }
@@ -205,11 +212,22 @@ final class KWWKContextTrim: @unchecked Sendable {
     }
 
     /// A message as today's estimate counts it: as the request messages it goes out as (a failed reply as its row is
-    /// sent), each counted once.
+    /// sent), each counted once. With `.systemMessages` a user message goes without its context; the last one's system
+    /// message is counted apart (`movedContextCost`).
     func cost(_ message: KWWKAI.Message) -> Int {
         let sent = ChatServiceBridgeRequest.messages(
-            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns([message])), input: [.text, .image, .audio], placement: .finalUserMessage,
-        )
+            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns([message])), input: [.text, .image, .audio], placement: placement,
+        ).filter { !$0.isSystemMessage }
+        return sent.reduce(0) { $0 + ModelManager.shared.estimateTokensUsingCommonEncoder(message: $1, includingReasoning: preservesThinking, digestEncoder: digestEncoder) }
+    }
+
+    /// With `.systemMessages`, the system message the last user message's context goes in, counted with the system
+    /// parts: it is never left out. Nothing with `.finalUserMessage`.
+    func movedContextCost(_ messages: [KWWKAI.Message]) -> Int {
+        guard placement == .systemMessages else { return 0 }
+        let sent = ChatServiceBridgeRequest.messages(
+            KWWKAI.Context(messages: KWWKRequestPasses.rewritingFailedTurns(messages)), input: [.text, .image, .audio], placement: placement,
+        ).filter(\.isSystemMessage)
         return sent.reduce(0) { $0 + ModelManager.shared.estimateTokensUsingCommonEncoder(message: $1, includingReasoning: preservesThinking, digestEncoder: digestEncoder) }
     }
 

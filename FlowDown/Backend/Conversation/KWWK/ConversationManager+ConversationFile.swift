@@ -64,26 +64,53 @@ extension ConversationManager {
 
     /// Delete on the 6.0 path: as today, and the conversation's file removed (local only: the deletion marker other
     /// devices read is step 3). A session that is not open is not made for it; a send still running in it is stopped
-    /// with its file closed first, so it writes nothing more there (not what it received, nor the stop hint). The row is
-    /// marked deleted before the file goes (review item 5 of commit 7): an app killed in between, or a file that cannot
-    /// be removed, leaves a file without a conversation, which the next launch removes (`removeOrphanPackages`), never a
-    /// conversation without its file (which the next open would convert again from the rows it had before 6.0).
+    /// with its file closed first, so it writes nothing more there (not what it received, nor the stop hint).
+    ///
+    /// The file goes on the list of deletions in progress (`FDConvStore.pendingDeletions`) before anything changes, then
+    /// the row is marked deleted, then the file goes and comes off the list (review of commit 8, H2; review item 5 of
+    /// commit 7). An app killed in between, or a file that cannot be removed, leaves a listed file of a deleted
+    /// conversation, which the next launch removes (`FDConvSession.removeDeletedPackages`), never a conversation without
+    /// its file (which the next open would convert again from the rows it had before 6.0). A row that cannot be marked
+    /// deleted stops the delete there (review of commit 8, L4): the conversation stays, with its file and its session,
+    /// and comes off the list.
     func deleteConversationAndFile(identifier: Conversation.ID) {
         let session = ConversationSessionManager.shared.cachedSession(for: identifier)
+        let root = try? FDConvSession.packageRoot()
         var package = session?.engine?.store.packageURL
-        if package == nil, let creation = conversation(identifier: identifier)?.creation, let root = try? FDConvSession.packageRoot() {
+        if package == nil, let creation = conversation(identifier: identifier)?.creation, let root {
             package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
+        }
+        let list = root.map(FDConvSession.pendingDeletionsURL(root:))
+        var listed = false
+        if let package, let root, let list, FileManager.default.fileExists(atPath: package.path),
+           let path = FDConvStore.relativePath(ofPackage: package, root: root)
+        {
+            do {
+                try FDConvStore.addPendingDeletion(.init(conversationId: identifier, package: path), in: list)
+                listed = true
+            } catch {
+                Logger.app.errorFile("[KWWK] cannot list the file of conversation \(identifier) for deletion: \(error)")
+            }
+        }
+        do {
+            try FDConvSession.markConversationRemoved(identifier)
+        } catch {
+            Logger.app.errorFile("[KWWK] cannot mark conversation \(identifier) deleted, it stays with its file: \(error)")
+            if listed, let list { try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list) }
+            return
         }
         session?.engine?.close()
         session?.cancelCurrentTask {}
-        sdb.conversationRemove(conversationWith: identifier)
         if let package, FileManager.default.fileExists(atPath: package.path) {
             do {
                 try FDConvSession.removePackage(package)
                 Logger.app.infoFile("[KWWK] removed the file of conversation \(identifier)")
+                if listed, let list { try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list) }
             } catch {
                 Logger.app.errorFile("[KWWK] cannot remove the file of conversation \(identifier), the next launch removes it: \(error)")
             }
+        } else if listed, let list {
+            try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list)
         }
         try? Storage.db().deleteSummary(forConversation: identifier.description)
         setRichEditorObject(identifier: identifier, nil)

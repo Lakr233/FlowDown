@@ -305,8 +305,9 @@ struct FDConvReviewTests {
     // MARK: Item 5: Deleting a Conversation
 
     /// The conversation row is marked deleted before its file goes: an app killed in between (here, a file that cannot
-    /// be removed) leaves a file without a conversation, never a conversation without its file (which would be
-    /// converted again from its old rows). The next launch removes such files and keeps the others.
+    /// be removed) leaves a file of a deleted conversation, on the list of deletions in progress, never a conversation
+    /// without its file (which would be converted again from its old rows). The next launch removes that file and keeps
+    /// the others: one of a conversation that is not deleted, and one whose header cannot be read.
     @Test @MainActor
     func `delete marks the conversation deleted before its file goes, and the next launch removes a file left behind`() async throws {
         try await S.run(script: Script([])) { h in
@@ -331,13 +332,16 @@ struct FDConvReviewTests {
             #expect(markedFirst == true, "the row was marked deleted before the file was removed")
             #expect(FileManager.default.fileExists(atPath: package.path), "the file is left behind")
             #expect(ConversationManager.shared.conversation(identifier: id) == nil)
+            let list = FDConvSession.pendingDeletionsURL(root: root)
+            #expect(FDConvStore.pendingDeletions(in: list).map(\.conversationId) == [id.lowercased()], "it stays listed")
             FDConvSession.removePackage = remove
 
-            let removed = FDConvSession.removeOrphanPackages()
+            let removed = FDConvSession.removeDeletedPackages()
             #expect(removed.map(\.lastPathComponent) == [package.lastPathComponent], "\(removed)")
             #expect(!FileManager.default.fileExists(atPath: package.path))
             #expect(FileManager.default.fileExists(atPath: kept.path) && FileManager.default.fileExists(atPath: unreadable.path))
-            #expect(FDConvSession.removeOrphanPackages().isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: list.path), "the list is empty, and its file gone")
+            #expect(FDConvSession.removeDeletedPackages().isEmpty)
         }
     }
 

@@ -191,6 +191,18 @@ public extension Storage {
         return Set(ids.map(\.stringValue))
     }
 
+    /// The ids of the conversation rows, those not deleted and those marked deleted (`removed`), read at once; throws
+    /// when the database cannot be read. A conversation in neither has no row.
+    func conversationIdentifiersByRemoval() throws -> (active: Set<Conversation.ID>, removed: Set<Conversation.ID>) {
+        let select = StatementSelect().select(Conversation.Properties.objectId, Conversation.Properties.removed).from(Conversation.tableName)
+        var active: Set<Conversation.ID> = []
+        var removed: Set<Conversation.ID> = []
+        for row in try db.getRows(from: select) {
+            if row[1].int64Value != 0 { removed.insert(row[0].stringValue) } else { active.insert(row[0].stringValue) }
+        }
+        return (active, removed)
+    }
+
     func conversationMake(skipSave: Bool = false, _ block: ConversationMakeInitDataBlock?) -> Conversation {
         insertSyncable(Conversation(deviceId: Self.deviceId), skipSave: skipSave, configure: block)
     }
@@ -211,8 +223,14 @@ public extension Storage {
     }
 
     func conversationRemove(conversationWith identifier: Conversation.ID) {
+        try? conversationMarkRemoved(conversationWith: identifier)
+    }
+
+    /// `conversationRemove` that throws when the row cannot be marked deleted: the 6.0 path then keeps the conversation's
+    /// file (review of commit 8, L4).
+    func conversationMarkRemoved(conversationWith identifier: Conversation.ID) throws {
         guard !identifier.isEmpty else { return }
-        try? runTransaction { [self] in try conversationMarkDelete(conversationId: identifier, handle: $0) }
+        try runTransaction { [self] in try conversationMarkDelete(conversationId: identifier, handle: $0) }
     }
 
     @discardableResult

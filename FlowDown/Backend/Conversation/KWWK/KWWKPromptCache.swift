@@ -14,12 +14,17 @@ import KWWKAI
 /// - the first request after a launch has nothing to compare with.
 enum KWWKPromptCache {
     /// The request as `PromptCacheSnapshot` reads it: kwwk's context without the cut's note (`contextCut` stands for it),
-    /// as today's request messages; the earlier turns are the messages before the last user message.
+    /// as today's request messages; the earlier turns are the messages before those of the user message the run answers.
+    /// That message is one user message for each of its attachments, then one for its text (`turnUserMessages` in all):
+    /// they all start the turn, as today's `historyCount` leaves them out of the history (review of commit 8, L1).
+    /// FlowDown's `convertToLlm` merges or adds messages of other roles only, and kwwk adds none during the run, so the
+    /// turn starts at the `turnUserMessages`-th user message from the end.
     static func snapshot(
-        _ context: KWWKAI.Context, model: (model: String, options: String), tools: [ChatRequestBody.Tool]?, contextCut: UUID?, preservesReasoning: Bool,
+        _ context: KWWKAI.Context, turnUserMessages: Int, model: (model: String, options: String), tools: [ChatRequestBody.Tool]?, contextCut: UUID?,
+        preservesReasoning: Bool,
     ) -> PromptCacheSnapshot {
         let input: [KWWKAI.InputModality] = [.text, .image, .audio]
-        let turnStart = context.messages.lastIndex { if case .user = $0 { true } else { false } } ?? context.messages.count
+        let turnStart = turnStart(context.messages, turnUserMessages: turnUserMessages)
         let earlier = ChatServiceBridgeRequest.messages(
             KWWKAI.Context(systemPrompt: context.systemPrompt, messages: Array(context.messages[..<turnStart])), input: input, placement: .finalUserMessage,
         )
@@ -28,5 +33,35 @@ enum KWWKPromptCache {
             model: model.model, options: model.options, tools: ChatServiceBridgeRequest.tools(context.tools, definitions: tools), messages: earlier + current,
             noteIndex: nil, contextCut: contextCut, historyCount: earlier.filter { !$0.isSystemMessage }.count, preservesReasoning: preservesReasoning,
         )
+    }
+
+    /// Where the turn starts in `messages`: at the `turnUserMessages`-th user message from the end; at the end when the
+    /// turn has none.
+    static func turnStart(_ messages: [KWWKAI.Message], turnUserMessages: Int) -> Int {
+        guard turnUserMessages > 0 else { return messages.count }
+        var found = 0
+        for index in messages.indices.reversed() where isUser(messages[index]) {
+            found += 1
+            if found == turnUserMessages { return index }
+        }
+        return messages.startIndex
+    }
+
+    /// The user messages of the run's turn in the projection it starts from (`KWWKProjectionBridge.Output`): those after
+    /// its first `historyCount` messages that are not system ones, the attachments and the text of the user message the
+    /// run answers.
+    static func turnUserMessages(_ messages: [KWWKAI.Message], historyCount: Int) -> Int {
+        var history = 0
+        var index = messages.startIndex
+        while index < messages.endIndex, history < historyCount {
+            if !KWWKContextTrim.isSystem(messages[index]) { history += 1 }
+            index += 1
+        }
+        return messages[index...].count(where: isUser)
+    }
+
+    static func isUser(_ message: KWWKAI.Message) -> Bool {
+        if case .user = message { return true }
+        return false
     }
 }

@@ -353,17 +353,13 @@ enum RewriteAction: String, CaseIterable, Hashable {
             let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody, failsOnCollectedErrors: true)
             var rewritten = ""
             do {
-                for try await resp in stream {
-                    if case let .text(value) = resp {
-                        rewritten += value
-                        message.update(\.document, to: rewritten)
-                    }
-                    session.notifyMessagesDidChange(scrolling: false)
-                }
+                rewritten = try await Self.show(stream, in: message, of: session)
                 guard rewritten.nilIfEmpty != nil else { throw NSError.localized(String(localized: "No response from model."), domain: "Inference Service") }
             } catch {
-                message.update(\.document, to: original)
-                session.notifyMessagesDidChange(scrolling: false)
+                await Self.change(in: session) {
+                    message.update(\.document, to: original)
+                    session.notifyMessagesDidChange(scrolling: false)
+                }
                 if session.engine == nil { session.save() }
                 throw error
             }
@@ -371,12 +367,36 @@ enum RewriteAction: String, CaseIterable, Hashable {
                 // The 6.0 path (review item 9): the rewritten text is an edit of the message (a context_edit record);
                 // what streamed in was only shown.
                 let id = message.objectId
-                message.update(\.document, to: original)
+                await MainActor.run { _ = message.update(\.document, to: original) }
                 await completionHandler { engine.applyRewrite(id, text: rewritten) }
                 return
             }
             session.save()
             await completionHandler { session.notifyMessagesDidChange(scrolling: false) }
         }
+    }
+
+    /// Shows the rewritten text in the message's row as it streams in, and returns it whole.
+    static func show(_ stream: AsyncThrowingStream<ChatResponseChunk, Error>, in message: Message, of session: ConversationSession) async throws -> String {
+        var rewritten = ""
+        for try await resp in stream {
+            var shown: String?
+            if case let .text(value) = resp {
+                rewritten += value
+                shown = rewritten
+            }
+            await change(in: session) {
+                if let shown { message.update(\.document, to: shown) }
+                session.notifyMessagesDidChange(scrolling: false)
+            }
+        }
+        return rewritten
+    }
+
+    /// Changes the row being rewritten. On the 6.0 path its rows change on the main thread only, where the message list
+    /// copies them (review of commit 8, M1): a row changed here, off it, while the list copies it is the crash of a
+    /// streaming reply of commit 7 (A2). Today's path changes it where the rewrite runs, as today.
+    private static func change(in session: ConversationSession, _ body: @escaping () -> Void) async {
+        if session.engine != nil { await MainActor.run { body() } } else { body() }
     }
 }

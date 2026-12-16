@@ -155,7 +155,8 @@ final class ConversationSession: Identifiable {
 
     private(set) var messages: [Message] = []
     /// Read off the main thread too: the message list builds its rows on a queue of its own (`MessageListView`), while
-    /// the rows are replaced on the main thread. The lock keeps each read and each change whole.
+    /// the rows are replaced on the main thread. The lock keeps each read and each change whole; a change of part of it
+    /// is made in place under the lock (`changeAttachments`), so two at once both stay (review of commit 8, L5).
     private(set) var attachments: [Message.ID: [Attachment]] {
         get { attachmentsLock.withLock { lockedAttachments } }
         set { attachmentsLock.withLock { lockedAttachments = newValue } }
@@ -163,6 +164,11 @@ final class ConversationSession: Identifiable {
 
     private var lockedAttachments: [Message.ID: [Attachment]] = [:]
     private let attachmentsLock = NSLock()
+
+    /// Changes the attachments in place, under the lock: read whole and written back, a change made meanwhile is lost.
+    private func changeAttachments(_ change: (inout [Message.ID: [Attachment]]) -> Void) {
+        attachmentsLock.withLock { change(&lockedAttachments) }
+    }
     private var thinkingDurationTimer: [Message.ID: Timer] = [:]
     private lazy var messagesSubject: CurrentValueSubject<([Message], Bool), Never> = .init((messages, false))
     private lazy var userDidSendMessageSubject = PassthroughSubject<Message, Never>()
@@ -264,7 +270,7 @@ final class ConversationSession: Identifiable {
         let messageID = message.objectId
         let mapped = attachments.map { obj in sdb.attachmentMake(with: messageID, skipSave: true) { self.updateAttachment($0, using: obj) } }
         sdb.attachmentsUpdate(mapped)
-        self.attachments[messageID, default: []].append(contentsOf: mapped)
+        changeAttachments { $0[messageID, default: []].append(contentsOf: mapped) }
     }
 
     func updateAttachments(_ attachments: [RichEditorView.Object.Attachment], for message: Message) {
@@ -301,7 +307,7 @@ final class ConversationSession: Identifiable {
     func refreshContentsFromDatabase(sanitizeInterrupted: Bool = false) {
         assert(Thread.isMainThread, "refreshContentsFromDatabase must be called on main thread for UI coherence")
         if let engine { return engine.reload() }
-        attachments.removeAll()
+        changeAttachments { $0.removeAll() }
         messages = sdb.listMessages(within: id)
         linkedContents.removeAll()
         var interrupted: [Message] = []
@@ -357,7 +363,7 @@ final class ConversationSession: Identifiable {
         if let engine { return engine.discard(messageIdentifier) }
         sdb.delete(messageIdentifier: messageIdentifier)
         messages.removeAll { $0.objectId == messageIdentifier }
-        attachments[messageIdentifier] = nil
+        changeAttachments { $0[messageIdentifier] = nil }
         stopThinking(for: messageIdentifier)
     }
 

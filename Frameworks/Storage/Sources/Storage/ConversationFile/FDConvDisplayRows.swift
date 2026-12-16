@@ -147,10 +147,11 @@ public enum FDConvDisplayRows {
         return copy
     }
 
-    /// `snapshot` still shows `row` as it is now (every stored field the same), so it can be handed out again.
+    /// `snapshot` still shows `row` as it is now (every stored field the same, `documentNodes` too, not only their count:
+    /// review of commit 8, L6), so it can be handed out again.
     public static func isSnapshot(_ snapshot: Message, of row: Message) -> Bool {
         snapshot == row && snapshot.toolStatus == row.toolStatus && snapshot.metadata == row.metadata
-            && snapshot.documentNodes.count == row.documentNodes.count
+            && snapshot.documentNodes == row.documentNodes
     }
 
     /// An attachment row in memory, never saved.
