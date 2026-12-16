@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/Litext",
       "state" : {
-        "revision" : "859169f17344a4a8232e73d6809704c9cc655c7d",
-        "version" : "3.8.2"
+        "revision" : "14c1b3048d5cf85cda275926936d8fd053fc460e",
+        "version" : "3.8.3"
       }
     },
     {
