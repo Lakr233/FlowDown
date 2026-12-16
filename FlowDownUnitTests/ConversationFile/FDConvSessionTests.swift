@@ -160,7 +160,8 @@ struct FDConvSessionTests {
 
     /// kwwk's HTTP seam with a scripted chat completions model: request `n` gets reply `n`, then "Done.". A held reply
     /// sends its first chunks and waits for `release()` before the rest. A lost reply sends its chunks and then the
-    /// connection drops (a transport error, which kwwk asks again for: `streamRewind`, then the next reply).
+    /// connection drops (a transport error, which kwwk asks again for when a run allows it, `allowingOneRetry`:
+    /// `streamRewind`, then the next reply).
     final class Script: HTTPClient, @unchecked Sendable {
         enum Reply {
             case stream([String])
@@ -435,10 +436,40 @@ struct FDConvSessionTests {
         }
     }
 
+    /// FlowDown sends a request once (`KWWKModelFactory.providerAttempts`), so kwwk does not ask again; the session still
+    /// handles kwwk asking again (`streamRewind`), and the runs of the tests below allow one more attempt to cover it.
+    /// Returns what puts the run back.
+    @MainActor
+    static func allowingOneRetry() -> @MainActor () -> Void {
+        let original = FDConvSession.runAgent
+        FDConvSession.runAgent = { agent in
+            agent.maxProviderAttempts = 2
+            try await agent.continue()
+        }
+        return { FDConvSession.runAgent = original }
+    }
+
+    /// The connection drops before anything arrives: today's error at once, after one request (kwwk's default would ask
+    /// again for over a minute before the error shows).
+    @Test @MainActor
+    func `a dropped connection is not asked again: one request, the error at once`() async throws {
+        let script = Script([.lost([]), .stream(Script.text("Never sent."))])
+        try await Self.run(script: script) { h in
+            try await h.sendAndWait("Say hello.")
+            #expect(h.script.bodies.count == 1, "not asked again")
+            let records = h.records
+            #expect(records.count == 2 && records.first == "user Say hello." && records.last?.hasPrefix("assistant error ") == true, "\(records)")
+            let row = try #require(h.session.messages.last)
+            #expect(row.role == .assistant && ReplyErrorDocument.description(in: row.document) != nil, "\(row.document)")
+        }
+    }
+
     /// kwwk asks again after the connection dropped mid-reply (`streamRewind`): the half that arrived is dropped and
     /// never written; the reply asked for again is the one reply.
     @Test @MainActor
     func `kwwk asks again mid-reply: the half that arrived is never written`() async throws {
+        let restore = Self.allowingOneRetry()
+        defer { restore() }
         let script = Script([.lost([Script.chunk(["role": "assistant", "content": "Hel"])]), .stream(Script.text("Hello world"))])
         try await Self.run(script: script) { h in
             try await h.sendAndWait("Say hello.")
@@ -455,6 +486,8 @@ struct FDConvSessionTests {
     /// half, and a reopened session shows the one.
     @Test @MainActor
     func `kwwk asks again after a background write: the reply replaces it in place`() async throws {
+        let restore = Self.allowingOneRetry()
+        defer { restore() }
         let script = Script([.heldThenLost([Script.chunk(["role": "assistant", "content": "Hello"])]), .stream(Script.text("Hello world"))])
         try await Self.run(script: script) { h in
             let finished = h.send("Say hello.")
@@ -480,6 +513,8 @@ struct FDConvSessionTests {
     /// background is erased (it was dropped), and the error follows the message.
     @Test @MainActor
     func `kwwk asks again after a background write and nothing arrives: the half is erased`() async throws {
+        let restore = Self.allowingOneRetry()
+        defer { restore() }
         let script = Script([
             .heldThenLost([Script.chunk(["role": "assistant", "content": "Hello"])]),
             .status(400, #"{"error":{"message":"Bad request from the scripted model."}}"#),
@@ -567,6 +602,30 @@ struct FDConvSessionTests {
             #expect(h.script.bodies.isEmpty)
             #expect(ConversationManager.shared.conversation(identifier: h.conversation.id)?.title == title)
             #expect(h.session.currentTask == nil)
+            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
+        }
+    }
+
+    /// A model that is not flagged as making images sends one anyway (OpenRouter's `images` in a chunk, which kwwk keeps
+    /// as an image block since yellowplushq/kwwk#392): nothing fails, the reply's text is written and shown, and the image
+    /// is left out of the file and of the next request, with no note in its place (step 3 keeps them).
+    @Test @MainActor
+    func `a generated image the model was not flagged for: the text is written, the image left out until step 3`() async throws {
+        let image: [String: Any] = ["type": "image_url", "image_url": ["url": "data:image/png;base64,iVBORw0KGgo="]]
+        let painted = [Script.chunk(["role": "assistant", "content": "Here is a cat.", "images": [image]]), Script.chunk([:], finish: "stop"), Script.done]
+        let script = Script([.stream(painted), .stream(Script.text("You are welcome."))])
+        try await Self.run(script: script) { h in
+            try await h.sendAndWait("Draw a cat.")
+            #expect(h.records == ["user Draw a cat.", "assistant stop Here is a cat."], "\(h.records)")
+            #expect(h.rows == ["user Draw a cat.", "assistant Here is a cat."], "\(h.rows)")
+            let reply = try #require(Self.replies(h.store.tree).last)
+            #expect(reply.content.allSatisfy { if case .text = $0 { true } else { false } }, "\(reply.content)")
+
+            try await h.sendAndWait("Thanks.")
+            let next = try #require(h.script.bodies.last)
+            let sent = KWWKBridgeTests.messages(next).filter { $0["role"] as? String == "assistant" }
+            #expect(sent.count == 1 && sent.first?["content"] as? String == "Here is a cat.", "\(sent)")
+            #expect(!String(decoding: next, as: UTF8.self).contains("image omitted"))
             #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
         }
     }

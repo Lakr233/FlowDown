@@ -120,8 +120,6 @@ struct KWWKWireComparison {
     /// The known, harmless differences (`impl-report-c3.md`): all deterministic, so the prompt prefix is stable again
     /// from the first kwwk request on.
     enum Allowance: String, CaseIterable {
-        /// kwwk writes `/` as `\/` (`JSONSerialization` without `.withoutEscapingSlashes`): same JSON, other bytes.
-        case slashEscaping = "slash escaping"
         /// kwwk re-serializes tool-call arguments from JSON (sorted keys, no spaces): same JSON value, other text.
         case toolArguments = "tool arguments re-serialized"
         /// kwwk gives DeepSeek tool turns `reasoning_content: " "` (by model id or host, no compat switch).
@@ -153,8 +151,7 @@ struct KWWKWireComparison {
 
     static func compare(today: Data, kwwk: Data, deepSeek: Bool, developerRole: Bool = false) -> KWWKWireComparison {
         var result = KWWKWireComparison()
-        let escaped = occurrences(of: Array(#"\/"#.utf8), in: Array(kwwk))
-        if escaped > 0 { result.allowed[.slashEscaping] = escaped }
+        result.compareEscapedSlashes(today: today, kwwk: kwwk)
         guard var todayRoot = (try? JSONSerialization.jsonObject(with: today)) as? [String: Any],
               var kwwkRoot = (try? JSONSerialization.jsonObject(with: kwwk)) as? [String: Any]
         else {
@@ -202,12 +199,10 @@ struct KWWKWireComparison {
     /// top-level keys and then `input` item by item. The allow-list here: kwwk's tool media carriers
     /// (`toolMediaCarrier`), re-serialized tool-call arguments (`toolArguments`), and today's web search key order
     /// (`searchResultKeyOrder`). The prompt (`instructions`), `store`, item ids, `annotations` and image `detail` are
-    /// made today's by the rewrite, so a developer-role model has no `developerPromptFirst` here; nor is there
-    /// `slashEscaping`: the rewrite writes the body as today's encoder does.
+    /// made today's by the rewrite, so a developer-role model has no `developerPromptFirst` here.
     static func compareResponses(today: Data, kwwk: Data) -> KWWKWireComparison {
         var result = KWWKWireComparison()
-        let escaped = writerEscapedSlashes(kwwk) - writerEscapedSlashes(today)
-        if escaped != 0 { result.differences.append("escaped slashes: kwwk's writer escaped \(escaped) more than today's") }
+        result.compareEscapedSlashes(today: today, kwwk: kwwk)
         guard var todayRoot = (try? JSONSerialization.jsonObject(with: today)) as? [String: Any],
               var kwwkRoot = (try? JSONSerialization.jsonObject(with: kwwk)) as? [String: Any]
         else {
@@ -372,24 +367,9 @@ struct KWWKWireComparison {
         return result.count > 1200 ? String(result.prefix(1200)) + "…" : result
     }
 
-    static func occurrences(of needle: [UInt8], in haystack: [UInt8]) -> Int {
-        guard !needle.isEmpty, haystack.count >= needle.count else { return 0 }
-        var count = 0
-        var index = 0
-        while index <= haystack.count - needle.count {
-            if haystack[index ..< index + needle.count].elementsEqual(needle) {
-                count += 1
-                index += needle.count
-            } else {
-                index += 1
-            }
-        }
-        return count
-    }
-
-    /// The slashes the JSON writer wrote as `\/`: those after an odd run of backslashes. A `\/` inside a string (kwwk's
-    /// re-serialized arguments) is written `\\/`, or `\\\/` by a writer that escapes slashes, and counts as what the
-    /// writer did with its slash.
+    /// The slashes the JSON writer wrote as `\/`: those after an odd run of backslashes. A `\/` inside a string (arguments
+    /// a model wrote with escaped slashes) is written `\\/`, or `\\\/` by a writer that escapes slashes, and counts as what
+    /// the writer did with its slash.
     static func writerEscapedSlashes(_ data: Data) -> Int {
         var count = 0
         var backslashes = 0
@@ -400,9 +380,12 @@ struct KWWKWireComparison {
         return count
     }
 
-    /// kwwk's bytes with every `\/` written back as `/`.
-    static func unescapingSlashes(_ data: Data) -> Data {
-        Data(String(decoding: data, as: UTF8.self).replacingOccurrences(of: #"\/"#, with: "/").utf8)
+    /// `/` is written as today's writer writes it, on both APIs: left as it is (kwwk since yellowplushq/kwwk#391, today's
+    /// `JSONEncoder.stableRequestEncoder`), or `\/` with body fields (today's client and `KWWKRewritingHTTPClient` write the
+    /// body again with `JSONSerialization`). Not on the allow-list: any other count is a difference.
+    private mutating func compareEscapedSlashes(today: Data, kwwk: Data) {
+        let escaped = Self.writerEscapedSlashes(kwwk) - Self.writerEscapedSlashes(today)
+        if escaped != 0 { differences.append("escaped slashes: kwwk's writer escaped \(escaped) more than today's") }
     }
 }
 

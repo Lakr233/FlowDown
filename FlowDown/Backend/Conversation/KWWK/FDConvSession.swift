@@ -1333,6 +1333,9 @@ final class FDConvSession: @unchecked Sendable {
                 callIndex += 1
             case .fallback:
                 continue
+            case .image:
+                // A generated image (yellowplushq/kwwk#392) is not kept yet: step 3 decides how FlowDown stores and shows it.
+                continue
             }
         }
         let text = Self.text(of: content)

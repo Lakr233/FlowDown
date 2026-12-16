@@ -65,8 +65,9 @@ enum KWWKModelFactory {
 
     /// A model the kwwk path does not run in step 2 (PM decision 3). Commit 6 shows a notice for it.
     enum Unsupported: Equatable, Sendable {
-        /// kwwk's assistant message has no image block, so a generated image would be lost. Before step 3 kwwk must carry
-        /// them (yellowplushq/kwwk#392) or FlowDown stores them in its own fields.
+        /// kwwk carries the images a model generates since yellowplushq/kwwk#392 (`AssistantBlock.image`), but FlowDown
+        /// does not keep them yet: the path ignores them (`FDConvSession`, `KWWKRequestPasses`), so a generated image
+        /// would be lost. FlowDown wires them into its storage and rows in step 3.
         case generatesImages
     }
 
@@ -162,8 +163,12 @@ enum KWWKModelFactory {
         let token = configuration.token.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         switch configuration.responseFormat {
         case .chatCompletions:
+            // kwwk writes the body with `/` left as it is (yellowplushq/kwwk#391), as today's client does, except that with
+            // body fields today's client writes it again with `JSONSerialization` and `/` becomes `\/`: that body goes through
+            // the rewriting client, which writes it as today's (the rewrite gives the same result run twice).
             return OpenAICompletionsProvider(
-                api: completionsAPI, client: client, defaultAPIKey: token,
+                api: completionsAPI, client: rewrite.bodyFields == nil ? client : KWWKRewritingHTTPClient(inner: client, rewrite: rewrite),
+                defaultAPIKey: token,
                 urlBuilder: { _, _, _ in url },
                 bodyDecorator: { root, _, context, _ in
                     KWWKRequestRewrite.restoringUnparsedArguments(in: &root, context: context)
@@ -199,14 +204,12 @@ enum KWWKModelFactory {
 
     // MARK: Agent
 
-    /// Provider attempts per assistant turn, the first included: what kwwk does for a failed request.
-    ///
-    /// TODO(yellowplushq/kwwk#390): kwwk at the pinned revision always builds `ProviderRetryPolicy(maxAttempts: 8)` and
-    /// offers no setting, so this reads kwwk's default and nothing passes it on. #390 adds `AgentOptions.maxProviderAttempts`;
-    /// once the pin has it, set this to 1 (today's client sends once, PM decision 3) and pass it in `agentOptions`. Until
-    /// then kwwk retries a retryable cloud failure (timeout, transport, rate limit, server) up to this many times, behind
-    /// the internal switch only. Bridge failures are never retried (`ChatServiceBridgeProvider`, `shouldRetry: false`).
-    static var providerAttempts: Int { ProviderRetryPolicy().maxAttempts }
+    /// Provider attempts per assistant turn, the first included, passed as `AgentOptions.maxProviderAttempts`
+    /// (yellowplushq/kwwk#390). One, as today's client sends a request once (PM decision 3): a retryable cloud failure
+    /// (timeout, transport, rate limit, server) ends the turn with its error at once, with no `streamRetry`, where kwwk's
+    /// default would ask up to 8 times (5 for a timeout) over about a minute and a half. Bridge failures are never retried
+    /// either (`ChatServiceBridgeProvider`, `shouldRetry: false`).
+    static let providerAttempts = 1
 
     /// The agent around one cloud model, see `agentOptions(model:capabilities:registry:systemPrompt:messages:tools:)`.
     static func agentOptions(
@@ -220,7 +223,7 @@ enum KWWKModelFactory {
 
     /// The agent around one model (a cloud model, or one the bridge runs): no compaction (it rewrites history), no tool
     /// catalog (it changes the tools and the system prompt as tools load; `AgentState.toolCatalog` stays nil), no thinking
-    /// level, no session id (see `streamFn`), FlowDown's `convertToLlm`. Attempts: see `providerAttempts`.
+    /// level, no session id (see `streamFn`), FlowDown's `convertToLlm`, one attempt per turn (`providerAttempts`).
     static func agentOptions(
         model: KWWKAI.Model, capabilities: Set<ModelCapabilities>, registry: APIRegistry, systemPrompt: String,
         messages: [KWWKAI.Message], tools: [AgentTool],
@@ -228,6 +231,7 @@ enum KWWKModelFactory {
         AgentOptions(
             initialState: AgentInitialState(systemPrompt: systemPrompt, model: model, thinkingLevel: .off, tools: tools, messages: messages),
             streamFn: streamFn(registry: registry),
+            maxProviderAttempts: providerAttempts,
             convertToLlm: KWWKRequestPasses.convertToLlm(preservesThinking: capabilities.contains(.preservedThinking)),
             compaction: nil,
         )
@@ -256,8 +260,9 @@ struct KWWKRequestRewrite: Sendable {
 
     init(_ configuration: KWWKModelFactory.Configuration, tools: [ChatRequestBody.Tool]?) {
         let fields = configuration.bodyFields.nilIfEmpty.flatMap { $0.data(using: .utf8) }
-        // `ModelManager.modelBodyFields(for:)`: only a JSON object counts.
-        let isObject = (fields.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) != nil
+        // `ModelManager.modelBodyFields(for:)`: only a JSON object counts, and an empty one adds nothing (today's client then
+        // does not write the body again).
+        let isObject = (fields.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?.isEmpty == false
         self.init(
             strictToolNames: KWWKToolConversion.strictToolNames(in: tools ?? []),
             bodyFields: isObject ? fields : nil,
@@ -382,8 +387,8 @@ struct KWWKRewritingHTTPClient: HTTPClient {
         rewrite.apply(toHeaders: &headers)
         guard rewrite.changesBody, let body, var root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return (headers, body) }
         rewrite.apply(toBody: &root)
-        // Written as today's client writes it: `JSONEncoder.stableRequestEncoder` (sorted keys, `/` left as it is), or,
-        // with body fields, `JSONSerialization` with sorted keys, which writes `/` as `\/` as kwwk does.
+        // Written as today's client writes it: `JSONEncoder.stableRequestEncoder` (sorted keys, `/` left as it is, as kwwk
+        // writes it too), or, with body fields, `JSONSerialization` with sorted keys, which writes `/` as `\/`.
         let options: JSONSerialization.WritingOptions = rewrite.bodyFields == nil ? [.sortedKeys, .withoutEscapingSlashes] : [.sortedKeys]
         return (headers, (try? JSONSerialization.data(withJSONObject: root, options: options)) ?? body)
     }

@@ -140,10 +140,10 @@ struct KWWKBridgeTests {
         }
     }
 
-    /// PM decision 1: a reply that failed or was cancelled is sent as today sends its row, and the bytes are today's once
-    /// kwwk's `\/` is written back as `/`.
+    /// PM decision 1: a reply that failed or was cancelled is sent as today sends its row, byte for byte (kwwk leaves `/`
+    /// as it is since yellowplushq/kwwk#391, as today's encoder does).
     @Test @MainActor
-    func `errors and cancelled replies: kwwk's bytes are today's once its escaped slashes are undone`() async throws {
+    func `errors and cancelled replies: kwwk sends today's bytes`() async throws {
         let seed = try await Self.seed()
         for scenario in ["errors", "cancel-stream"] {
             let snapshot = try seed.snapshot(scenario)
@@ -151,7 +151,7 @@ struct KWWKBridgeTests {
             KWWKParity.expectNoOtherDifferences(scenario, pairs)
             #expect(pairs.count == Self.configurations.count)
             for pair in pairs {
-                #expect(KWWKWireComparison.unescapingSlashes(pair.kwwk.body) == pair.today.body, "\(scenario) \(pair.configuration): \(pair.comparison)")
+                #expect(pair.kwwk.body == pair.today.body, "\(scenario) \(pair.configuration): \(pair.comparison)")
             }
             // The failed replies are there, with today's error document.
             let sent = Self.messages(try #require(pairs.first).kwwk.body).compactMap { $0["content"] as? String }
@@ -171,7 +171,7 @@ struct KWWKBridgeTests {
         let pairs = try await KWWKParity.pairs("failed-replies", factory.snapshot, model: "gpt-4.1", tools: nil, configurations: Self.configurations, models: FDConv.models)
         KWWKParity.expectNoOtherDifferences("failed-replies", pairs)
         for pair in pairs {
-            #expect(KWWKWireComparison.unescapingSlashes(pair.kwwk.body) == pair.today.body, "failed-replies \(pair.configuration): \(pair.comparison)")
+            #expect(pair.kwwk.body == pair.today.body, "failed-replies \(pair.configuration): \(pair.comparison)")
         }
     }
 
@@ -303,7 +303,7 @@ struct KWWKBridgeTests {
         for pair in pairs {
             #expect(Self.images(pair.kwwk.body) == 14, "\(pair.configuration)")
             #expect(Self.images(pair.today.body) == 14, "\(pair.configuration)")
-            #expect(KWWKWireComparison.unescapingSlashes(pair.kwwk.body) == pair.today.body, "\(pair.configuration): \(pair.comparison)")
+            #expect(pair.kwwk.body == pair.today.body, "\(pair.configuration): \(pair.comparison)")
         }
     }
 
@@ -370,7 +370,9 @@ struct KWWKBridgeTests {
     }
 
     /// A model's body fields are merged into the body as today (`modelBodyFields`): today's client then re-serializes
-    /// the body with `JSONSerialization`, as kwwk does, so the bytes are the same.
+    /// the body with `JSONSerialization`, which writes `/` as `\/`, and so does `KWWKRewritingHTTPClient` for kwwk's body
+    /// (kwwk leaves `/` as it is since yellowplushq/kwwk#391), so the bytes are the same. An empty object adds nothing:
+    /// neither writes the body again.
     @Test @MainActor
     func `body fields: merged as today, and the same bytes as today`() async throws {
         var factory = LegacyFactory(title: "Body Fields")
@@ -385,15 +387,16 @@ struct KWWKBridgeTests {
             let body = Self.object(pair.kwwk.body)
             #expect(body["enable_search"] as? Bool == true && body["temperature"] as? Double == 0.3 && (body["web"] as? [String: Any])?["url"] as? String == "https://example.org/a")
             #expect(pair.kwwk.body == pair.today.body, "\(pair.configuration): \(pair.comparison)")
+            #expect(KWWKWireComparison.writerEscapedSlashes(pair.kwwk.body) > 0, "\(pair.configuration): `/` written as `\\/`, as today")
         }
 
-        // What is not a JSON object adds nothing, as today.
-        for ignored in ["[1,2]", "not json", "  "] {
+        // What is not a JSON object, or an empty one, adds nothing, as today.
+        for ignored in ["[1,2]", "not json", "  ", "{}"] {
             let pairs = try await KWWKParity.pairs("body-fields-ignored", factory.snapshot, model: "qwen-plus", tools: nil, configurations: [Configuration.all[0]], models: FDConv.models, bodyFields: ignored)
             KWWKParity.expectNoOtherDifferences("body-fields-ignored \(ignored)", pairs)
             for pair in pairs {
                 #expect(Set(Self.object(pair.kwwk.body).keys) == ["messages", "model", "stream"])
-                #expect(KWWKWireComparison.unescapingSlashes(pair.kwwk.body) == pair.today.body)
+                #expect(pair.kwwk.body == pair.today.body && KWWKWireComparison.writerEscapedSlashes(pair.kwwk.body) == 0, "\(ignored)")
             }
         }
     }
@@ -437,7 +440,7 @@ struct KWWKBridgeTests {
             for (key, header) in item.headers {
                 #expect(value(captured.headers, key) == [header] && value(today.headers, key) == [header], "\(key)")
             }
-            #expect(KWWKWireComparison.unescapingSlashes(captured.body) == today.body)
+            #expect(captured.body == today.body)
         }
     }
 
@@ -478,14 +481,49 @@ struct KWWKBridgeTests {
         }
     }
 
+    /// A reply with images the model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) in a live transcript (a
+    /// reply that also called a tool): FlowDown keeps no generated image until step 3, so `convertToLlm` leaves them out
+    /// and the request is the one the written reply gives, byte for byte, without kwwk's "(generated image omitted)".
+    @Test @MainActor
+    func `generated images: left out of the request, as the written reply leaves them out`() async throws {
+        let configuration = KWWKModelFactory.Configuration(identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, capabilities: [.visual, .tool])
+        let model = KWWKModelFactory.model(configuration)
+        let image = KWWKAI.ImageContent(data: "iVBORw0KGgo=", mimeType: "image/png")
+        let call = KWWKAI.ToolCall(id: "call_1", name: "lookup", arguments: .object(["q": .string("cat")]))
+        func transcript(_ content: [KWWKAI.AssistantBlock]) -> [KWWKAI.Message] {
+            [
+                .user(KWWKAI.UserMessage(text: "Draw a cat, then look it up.", timestamp: 1)),
+                .assistant(KWWKAI.AssistantMessage(content: content, api: model.api, provider: model.provider, model: model.id, stopReason: .toolUse, timestamp: 2)),
+                .toolResult(KWWKAI.ToolResultMessage(toolCallId: "call_1", toolName: "lookup", content: [.text(KWWKAI.TextContent(text: "A cat."))], timestamp: 3)),
+            ]
+        }
+        let painted = transcript([.text(KWWKAI.TextContent(text: "Here it is.")), .image(image), .image(image), .toolCall(call)])
+        let written = transcript([.text(KWWKAI.TextContent(text: "Here it is.")), .toolCall(call)])
+        for preservesThinking in [false, true] {
+            #expect(KWWKRequestPasses.apply(painted, preservesThinking: preservesThinking) == KWWKRequestPasses.apply(written, preservesThinking: preservesThinking))
+        }
+        // kwwk alone would send a note in the images' place.
+        #expect(KWWKAI.TransformMessages.downgradeAssistantImages(painted, model: model) != painted)
+
+        var bodies: [Data] = []
+        for messages in [painted, written] {
+            let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: KWWKRequestPasses.apply(messages, preservesThinking: false))
+            bodies.append(try await KWWKSend.capture(configuration, context: context, tools: nil).body)
+        }
+        #expect(bodies[0] == bodies[1])
+        #expect(!String(decoding: bodies[0], as: UTF8.self).contains("image omitted"))
+        let reply = try #require(Self.messages(bodies[0]).first { $0["role"] as? String == "assistant" })
+        #expect(reply["content"] as? String == "Here it is." && (reply["tool_calls"] as? [[String: Any]])?.count == 1, "\(reply)")
+    }
+
     @Test
-    func `agent options: the pinned model, no compaction, thinking off, FlowDown's convertToLlm`() async throws {
+    func `agent options: the pinned model, no compaction, thinking off, one attempt, FlowDown's convertToLlm`() async throws {
         let configuration = KWWKModelFactory.Configuration(
             identifier: "deepseek-chat", endpoint: KWWKParity.endpoint, token: KWWKParity.token, capabilities: [.developerRole, .visual, .tool], contextWindow: 100_000,
         )
         let registry = try await KWWKModelFactory.registry(configuration, tools: nil, client: KWWKCapturingHTTPClient())
         let options = KWWKModelFactory.agentOptions(configuration, registry: registry, systemPrompt: "You are FlowDown.", messages: [], tools: [])
-        #expect(options.compaction == nil)
+        #expect(options.compaction == nil && options.maxProviderAttempts == 1)
         #expect(options.convertToLlm != nil && options.streamFn != nil)
         #expect(options.toolChoice == nil && options.parallelToolCalls == nil)
         #expect(options.initialState.thinkingLevel == .off && options.initialState.systemPrompt == "You are FlowDown.")

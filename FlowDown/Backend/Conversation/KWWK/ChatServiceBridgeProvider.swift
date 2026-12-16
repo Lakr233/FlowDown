@@ -331,7 +331,8 @@ enum ChatServiceBridgeRequest {
             case let .text(content): text += content.text
             case let .thinking(content): reasoning.append(content.thinking)
             case let .toolCall(call): calls.append(.init(id: call.id, function: .init(name: call.name, arguments: call.unparsedArguments ?? argumentsText(call.arguments))))
-            case .fallback: break
+            // A generated image (yellowplushq/kwwk#392) is not sent back: FlowDown does not keep them until step 3.
+            case .fallback, .image: break
             }
         }
         let thinking = reasoning.joined(separator: "\n")

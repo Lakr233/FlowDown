@@ -66,7 +66,7 @@ struct KWWKModelsTests {
         let totals = KWWKParity.allowedTotals(all)
         FDConv.report("kwwk responses seed: \(seed.snapshots.count) conversations, \(all.count) requests, allowed [\(KWWKParity.describe(totals))], \(all.filter { !$0.comparison.differences.isEmpty }.count) with other differences, \(all.filter { $0.kwwk.body == $0.today.body }.count) byte-identical")
         // What the rewrite makes today's leaves nothing of the chat-completions allowances that do not apply here.
-        for allowance in [KWWKWireComparison.Allowance.slashEscaping, .developerPromptFirst, .nullCallContent, .deepSeekReasoning] {
+        for allowance in [KWWKWireComparison.Allowance.developerPromptFirst, .nullCallContent, .deepSeekReasoning] {
             #expect(totals[allowance] == nil, "\(allowance.rawValue)")
         }
         for pair in all {
@@ -93,8 +93,9 @@ struct KWWKModelsTests {
     // MARK: Cloud Requests
 
     /// For each API, with and without the model's body fields and headers: today's URL, today's headers (kwwk's
-    /// `accept` is not sent, as today), and today's bytes. Chat completions keeps its known `\/` (no body fields; the
-    /// allow-list of `KWWKWireComparison.compare`); the Responses API is rewritten to today's encoder.
+    /// `accept` is not sent, as today), and today's bytes: `/` as it is, or `\/` with body fields, as today's client
+    /// writes it (kwwk leaves it as it is since yellowplushq/kwwk#391; with body fields, and on the Responses API, the body
+    /// is written again by `KWWKRewritingHTTPClient`).
     @Test @MainActor
     func `cloud requests on both APIs: today's URL, headers and bytes, with and without body fields and headers`() async throws {
         let prompt = "You are FlowDown. See https://flowdown.ai/docs for help."
@@ -117,11 +118,8 @@ struct KWWKModelsTests {
                 let label = "\(format) \(setting.bodyFields) \(setting.headers)"
                 #expect(captured.url == today.url && captured.url.absoluteString == endpoint, "\(label)")
                 #expect(Self.lowercased(captured.headers) == Self.lowercased(today.headers), "\(label): kwwk \(captured.headers), today \(today.headers)")
-                if format == .chatCompletions, setting.bodyFields.isEmpty {
-                    #expect(KWWKWireComparison.unescapingSlashes(captured.body) == today.body, "\(label)")
-                } else {
-                    #expect(captured.body == today.body, "\(label): kwwk \(String(decoding: captured.body, as: UTF8.self)), today \(String(decoding: today.body, as: UTF8.self))")
-                }
+                #expect(captured.body == today.body, "\(label): kwwk \(String(decoding: captured.body, as: UTF8.self)), today \(String(decoding: today.body, as: UTF8.self))")
+                #expect((KWWKWireComparison.writerEscapedSlashes(captured.body) > 0) == !setting.bodyFields.isEmpty, "\(label)")
             }
         }
 
@@ -152,7 +150,7 @@ struct KWWKModelsTests {
             let today = try TodayWire.request(TodayWire.body(todayMessages, capabilities: [], tools: nil), configuration)
             #expect(!Self.lowercased(captured.headers).keys.contains("x-grok-conv-id"), "\(format)")
             #expect(Self.lowercased(captured.headers) == Self.lowercased(today.headers), "\(format)")
-            #expect(KWWKWireComparison.unescapingSlashes(captured.body) == today.body, "\(format)")
+            #expect(captured.body == today.body, "\(format)")
             // Why it stays nil: with one, the header goes out.
             let named = try await KWWKSend.capture(configuration, context: context, tools: nil, options: StreamOptions(sessionId: "conversation-1"))
             #expect(Self.lowercased(named.headers)["x-grok-conv-id"] == "conversation-1", "\(format)")
@@ -588,7 +586,7 @@ struct KWWKModelsTests {
     }
 
     /// A bridge failure is sent once: a real kwwk agent on the bridge, a failure kwwk would otherwise retry (a timeout),
-    /// one request and no retry event. Cloud attempts stay kwwk's until #390 (`providerAttempts`).
+    /// one request and no retry event. The bridge marks its failures not to be retried whatever the attempt budget.
     @Test
     func `bridge attempts: a failed local request is sent once, with no retry`() async throws {
         let attempts = ModelTest.Locked(0)
@@ -618,7 +616,86 @@ struct KWWKModelsTests {
         #expect(reply.stopReason == .error && reply.errorMessage == "The request timed out." && reply.failure?.shouldRetry == false)
         // kwwk would retry the same failure without the flag.
         #expect(ProviderFailure(message: "The request timed out.").isRetryable)
-        // TODO(yellowplushq/kwwk#390): 1 once the pin has `AgentOptions.maxProviderAttempts`.
-        #expect(KWWKModelFactory.providerAttempts == 8)
+    }
+
+    /// A cloud request is sent once, as today's client sends it (`KWWKModelFactory.providerAttempts`, yellowplushq/kwwk#390):
+    /// a timeout, an unreachable server, a dropped connection, a server error or a rate limit, each of which kwwk's default
+    /// budget would ask again for (8 attempts over 68–91 s, 5 for a timeout), ends the turn with its error at once, on both
+    /// APIs. One request, no `streamRetry`, and the reply is the error.
+    @Test
+    func `cloud attempts: a timeout, an unreachable server or a server error is sent once, with no retry`() async throws {
+        #expect(KWWKModelFactory.providerAttempts == 1)
+        let failures: [(label: String, failure: KWWKFailingHTTPClient.Failure)] = [
+            ("timeout", .thrown(URLError(.timedOut))),
+            ("unreachable server", .thrown(URLError(.cannotConnectToHost))),
+            ("dropped connection", .thrown(URLError(.networkConnectionLost))),
+            ("server error", .status(503, #"{"error":{"message":"The server is overloaded."}}"#)),
+            ("rate limit", .status(429, #"{"error":{"message":"Too many requests."}}"#)),
+        ]
+        for format in [CloudModel.ResponseFormat.chatCompletions, .responses] {
+            for (label, failure) in failures {
+                let client = KWWKFailingHTTPClient(failure)
+                let configuration = KWWKModelFactory.Configuration(
+                    identifier: "gpt-4.1", endpoint: format == .responses ? KWWKParity.responsesEndpoint : KWWKParity.endpoint, token: KWWKParity.token,
+                    responseFormat: format,
+                )
+                let registry = try await KWWKModelFactory.registry(configuration, tools: nil, client: client)
+                let options = KWWKModelFactory.agentOptions(configuration, registry: registry, systemPrompt: "You are FlowDown.", messages: [], tools: [])
+                #expect(options.maxProviderAttempts == 1)
+                let agent = Agent(options: options)
+                let retries = ModelTest.Locked(0)
+                let unsubscribe = agent.subscribe { event, _ in
+                    if case .streamRetry = event { retries.withLock { $0 += 1 } }
+                }
+                let started = ContinuousClock.now
+                try await ModelTest.withTimeout(.seconds(20)) {
+                    try await agent.prompt("Hi")
+                    await agent.waitForIdle()
+                }
+                let elapsed = ContinuousClock.now - started
+                unsubscribe()
+                let name = "\(format) \(label)"
+                #expect(client.requests == 1 && retries.value == 0, "\(name): \(client.requests) requests, \(retries.value) retries")
+                #expect(elapsed < .seconds(5), "\(name): the error after \(elapsed)")
+                guard case let .assistant(reply) = agent.state.messages.last else {
+                    Issue.record("\(name): no reply: \(agent.state.messages)")
+                    continue
+                }
+                #expect(reply.stopReason == .error && reply.errorMessage?.isEmpty == false, "\(name): \(reply.stopReason) \(reply.errorMessage ?? "")")
+                // kwwk's default budget would have asked again for it.
+                #expect(reply.failure?.isRetryable == true, "\(name): \(String(describing: reply.failure))")
+            }
+        }
+    }
+}
+
+/// kwwk's HTTP seam failing every request the same way: a thrown error (before any response) or an error status with
+/// its body. Counts the requests.
+final class KWWKFailingHTTPClient: HTTPClient, @unchecked Sendable {
+    enum Failure {
+        case thrown(any Error)
+        case status(Int, String)
+    }
+
+    private let lock = NSLock()
+    private let failure: Failure
+    private var count = 0
+
+    init(_ failure: Failure) { self.failure = failure }
+
+    var requests: Int { lock.withLock { count } }
+
+    func stream(url: URL, method _: String, headers _: [String: String], body _: Data?, cancellation _: CancellationHandle?) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Swift.Error>) {
+        lock.withLock { count += 1 }
+        switch failure {
+        case let .thrown(error):
+            throw error
+        case let .status(code, text):
+            let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            return (response, AsyncThrowingStream { continuation in
+                continuation.yield(Data(text.utf8))
+                continuation.finish()
+            })
+        }
     }
 }

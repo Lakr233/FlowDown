@@ -15,10 +15,21 @@ enum KWWKRequestPasses {
     }
 
     /// The passes in today's order: failed turns as their rows are sent, adjacent assistants merged, a result for every
-    /// call, and thinking removed for a model that does not take it back.
+    /// call, and thinking removed for a model that does not take it back. Generated images are left out first.
     static func apply(_ messages: [KWWKAI.Message], preservesThinking: Bool) -> [KWWKAI.Message] {
-        let sent = ensuringToolResults(mergingAdjacentAssistants(rewritingFailedTurns(messages)))
+        let sent = ensuringToolResults(mergingAdjacentAssistants(rewritingFailedTurns(droppingGeneratedImages(messages))))
         return preservesThinking ? sent : strippingThinking(sent)
+    }
+
+    /// The images a model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) left out of a live transcript: FlowDown
+    /// does not keep them until step 3, so the reply is sent as the file sends it after a reopen, without the image and
+    /// without the note kwwk would send in its place ("(generated image omitted)").
+    static func droppingGeneratedImages(_ messages: [KWWKAI.Message]) -> [KWWKAI.Message] {
+        messages.map { message in
+            guard case var .assistant(turn) = message, turn.content.contains(where: isImage) else { return message }
+            turn.content.removeAll(where: isImage)
+            return .assistant(turn)
+        }
     }
 
     /// A turn that ended in error or abort goes out as the reply today's row holds (its text, which carries the error
@@ -122,5 +133,9 @@ enum KWWKRequestPasses {
 
     private static func calls(of turn: KWWKAI.AssistantMessage) -> [KWWKAI.ToolCall] {
         turn.content.compactMap { if case let .toolCall(call) = $0 { call } else { nil } }
+    }
+
+    private static func isImage(_ block: KWWKAI.AssistantBlock) -> Bool {
+        if case .image = block { true } else { false }
     }
 }
