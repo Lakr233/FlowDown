@@ -271,7 +271,8 @@ struct KWWKBridgeTests {
                 }
                 #expect(sent.output.losses.isEmpty)
                 let headers = Set(sent.captured.headers.keys.map { $0.lowercased() })
-                #expect(headers == ["content-type", "accept", "authorization"], "\(endpoint) \(capabilities): headers \(headers.sorted())")
+                // No `accept`: today's client sends none (`KWWKRequestRewrite.apply(toHeaders:)`).
+                #expect(headers == ["content-type", "authorization"], "\(endpoint) \(capabilities): headers \(headers.sorted())")
                 #expect(sent.captured.url.absoluteString == endpoint)
                 let roles = Self.messages(sent.captured.body).compactMap { $0["role"] as? String }
                 #expect(roles.first == (capabilities.contains(.developerRole) ? "developer" : "system"))
@@ -359,7 +360,7 @@ struct KWWKBridgeTests {
         let body = Self.object(captured.body)
         #expect(body["service_tier"] as? String == "flex" && body["temperature"] as? Double == 0.2)
         #expect(captured.headers["X-Title"] == "FlowDown")
-        // Built-in tools alone are not touched: kwwk's Responses body goes out as kwwk wrote it.
+        // Built-in tools alone are not made strict.
         let plain = try await KWWKSend.capture(
             KWWKModelFactory.Configuration(identifier: "gpt-4.1", endpoint: "http://127.0.0.1:8080/v1/responses", token: KWWKParity.token, responseFormat: .responses),
             context: KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Hi"))], tools: KWWKToolConversion.tools(from: builtIn)),

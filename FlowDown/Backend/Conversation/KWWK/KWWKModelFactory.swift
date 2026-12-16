@@ -8,11 +8,16 @@ import Storage
 /// (the pin list of the step-2 request spike, `spike-req-report.md`), the provider that sends it, and the agent
 /// options around them. Nothing uses it until the kwwk path is switched on.
 enum KWWKModelFactory {
-    /// `Model.provider` of every FlowDown cloud model. It names no vendor, so none of kwwk's vendor defaults apply (image
-    /// limit, tool-call id length, developer role, cache keys); the compat below sets each of them anyway.
+    /// `Model.provider` of a cloud model built from loose values (the tests). It names no vendor, so none of kwwk's vendor
+    /// defaults apply (image limit, tool-call id length, developer role, cache keys); the compat below sets each of them
+    /// anyway. A model of the settings gets `providerScope(for:)` instead.
     static let providerName = "flowdown"
     static let completionsAPI = "openai-completions"
     static let responsesAPI = "openai-responses"
+
+    /// `Model.provider` of a cloud model of the settings, and the scope its provider is registered under, so that every
+    /// model in one registry answers for itself. kwwk matches no vendor by a prefix or a part of the name.
+    static func providerScope(for id: CloudModel.ID) -> String { "fd.\(id)" }
 
     /// What a request needs from a FlowDown cloud model.
     struct Configuration {
@@ -25,11 +30,13 @@ enum KWWKModelFactory {
         var capabilities: Set<ModelCapabilities>
         var contextWindow: Int
         var responseFormat: CloudModel.ResponseFormat
+        /// `Model.provider` and the registry scope of the model's provider.
+        var providerScope: String
 
         init(
             identifier: String, endpoint: String, token: String = "", headers: [String: String] = [:], bodyFields: String = "",
             capabilities: Set<ModelCapabilities> = [], contextWindow: Int = ModelContextLength.medium_64k.rawValue,
-            responseFormat: CloudModel.ResponseFormat = .chatCompletions,
+            responseFormat: CloudModel.ResponseFormat = .chatCompletions, providerScope: String = KWWKModelFactory.providerName,
         ) {
             self.identifier = identifier
             self.endpoint = endpoint
@@ -39,17 +46,45 @@ enum KWWKModelFactory {
             self.capabilities = capabilities
             self.contextWindow = contextWindow
             self.responseFormat = responseFormat
+            self.providerScope = providerScope
         }
 
         init(_ model: CloudModel) {
             self.init(
                 identifier: model.model_identifier, endpoint: model.endpoint, token: model.token, headers: model.headers,
                 bodyFields: model.bodyFields, capabilities: model.capabilities, contextWindow: model.context.rawValue,
-                responseFormat: model.response_format,
+                responseFormat: model.response_format, providerScope: KWWKModelFactory.providerScope(for: model.id),
             )
         }
 
         var api: String { responseFormat == .responses ? KWWKModelFactory.responsesAPI : KWWKModelFactory.completionsAPI }
+
+        /// Why the kwwk path cannot run this model yet; nil when it can.
+        var unsupported: KWWKModelFactory.Unsupported? { KWWKModelFactory.generatesImages(bodyFields: bodyFields) ? .generatesImages : nil }
+    }
+
+    /// A model the kwwk path does not run in step 2 (PM decision 3). Commit 6 shows a notice for it.
+    enum Unsupported: Equatable, Sendable {
+        /// kwwk's assistant message has no image block, so a generated image would be lost. Before step 3 kwwk must carry
+        /// them (yellowplushq/kwwk#392) or FlowDown stores them in its own fields.
+        case generatesImages
+    }
+
+    /// Whether the model is set up to answer with images. ModelCapabilities has no such capability; the only flag today
+    /// is in the body fields the model editor's Modalities menu writes (`BodyFieldsPreset.ModalityDirection`): "image" in
+    /// `output_modalities` (the menu's Output), or in `modalities` (the menu's Input, but the key OpenRouter and OpenAI
+    /// read as the output modalities: OpenRouter generates images for `"modalities": ["image", "text"]`). A model that
+    /// returns images without either field is not detected here; on-device models report theirs at run time
+    /// (`ChatServiceBridgeProvider.Signal.generatedImage`).
+    static func generatesImages(bodyFields: String) -> Bool {
+        guard let data = bodyFields.nilIfEmpty?.data(using: .utf8),
+              let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return false }
+        return ["output_modalities", "modalities"].contains { key in
+            let value = fields[key]
+            let values = (value as? [Any])?.compactMap { $0 as? String } ?? (value as? String).map { [$0] } ?? []
+            return values.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image" }
+        }
     }
 
     // MARK: Model
@@ -94,7 +129,7 @@ enum KWWKModelFactory {
         // `reasoning` adds nothing else to a chat-completions request. For the Responses API, `thinkingLevelMap["off"]`
         // set to null keeps it from sending `reasoning: {effort: "none"}` when no level is asked for.
         return KWWKAI.Model(
-            id: configuration.identifier, name: configuration.identifier, api: configuration.api, provider: providerName,
+            id: configuration.identifier, name: configuration.identifier, api: configuration.api, provider: configuration.providerScope,
             baseURL: configuration.endpoint, reasoning: configuration.capabilities.contains(.developerRole), input: input,
             contextWindow: configuration.contextWindow, compat: compat(capabilities: configuration.capabilities),
             thinkingLevelMap: ["off": String?.none],
@@ -146,31 +181,58 @@ enum KWWKModelFactory {
     static func registry(_ configuration: Configuration, tools: [ChatRequestBody.Tool]?, client: any HTTPClient = URLSessionHTTPClient.shared) async throws -> APIRegistry {
         let registry = APIRegistry()
         let made = try provider(configuration, tools: tools, client: client)
-        await registry.register(made, scope: providerName)
+        await registry.register(made, scope: configuration.providerScope)
         return registry
     }
 
+    /// `StreamFn` on a private registry. No `sessionId` is ever passed (`StreamOptions.sessionId` stays nil): with the
+    /// pinned compat it would add nothing for most hosts, but kwwk names the conversation in `x-grok-conv-id` for xAI
+    /// (api.x.ai, both APIs) and sends `x-opencode-session` to the OpenCode gateway whatever it is given, with no compat
+    /// switch for either; FlowDown sends neither today. kwwk uses it for nothing else FlowDown needs (no WebSocket, no
+    /// account routing).
     static func streamFn(registry: APIRegistry) -> StreamFn {
         { model, context, options in try await KWWKAI.stream(model: model, context: context, options: options, registry: registry) }
     }
 
     // MARK: Agent
 
-    /// The agent around one model: no compaction (it rewrites history), no tool catalog (it changes the tools and the
-    /// system prompt as tools load; `AgentState.toolCatalog` stays nil), no thinking level, FlowDown's `convertToLlm`.
+    /// Provider attempts per assistant turn, the first included: what kwwk does for a failed request.
+    ///
+    /// TODO(yellowplushq/kwwk#390): kwwk at the pinned revision always builds `ProviderRetryPolicy(maxAttempts: 8)` and
+    /// offers no setting, so this reads kwwk's default and nothing passes it on. #390 adds `AgentOptions.maxProviderAttempts`;
+    /// once the pin has it, set this to 1 (today's client sends once, PM decision 3) and pass it in `agentOptions`. Until
+    /// then kwwk retries a retryable cloud failure (timeout, transport, rate limit, server) up to this many times, behind
+    /// the internal switch only. Bridge failures are never retried (`ChatServiceBridgeProvider`, `shouldRetry: false`).
+    static var providerAttempts: Int { ProviderRetryPolicy().maxAttempts }
+
+    /// The agent around one cloud model, see `agentOptions(model:capabilities:registry:systemPrompt:messages:tools:)`.
     static func agentOptions(
         _ configuration: Configuration, registry: APIRegistry, systemPrompt: String, messages: [KWWKAI.Message], tools: [AgentTool],
     ) -> AgentOptions {
+        agentOptions(
+            model: model(configuration), capabilities: configuration.capabilities, registry: registry, systemPrompt: systemPrompt,
+            messages: messages, tools: tools,
+        )
+    }
+
+    /// The agent around one model (a cloud model, or one the bridge runs): no compaction (it rewrites history), no tool
+    /// catalog (it changes the tools and the system prompt as tools load; `AgentState.toolCatalog` stays nil), no thinking
+    /// level, no session id (see `streamFn`), FlowDown's `convertToLlm`. Attempts: see `providerAttempts`.
+    static func agentOptions(
+        model: KWWKAI.Model, capabilities: Set<ModelCapabilities>, registry: APIRegistry, systemPrompt: String,
+        messages: [KWWKAI.Message], tools: [AgentTool],
+    ) -> AgentOptions {
         AgentOptions(
-            initialState: AgentInitialState(systemPrompt: systemPrompt, model: model(configuration), thinkingLevel: .off, tools: tools, messages: messages),
+            initialState: AgentInitialState(systemPrompt: systemPrompt, model: model, thinkingLevel: .off, tools: tools, messages: messages),
             streamFn: streamFn(registry: registry),
-            convertToLlm: KWWKRequestPasses.convertToLlm(preservesThinking: configuration.capabilities.contains(.preservedThinking)),
+            convertToLlm: KWWKRequestPasses.convertToLlm(preservesThinking: capabilities.contains(.preservedThinking)),
             compaction: nil,
         )
     }
 }
 
-/// What FlowDown changes in kwwk's request, as today's `RequestSanitizer` and `RemoteRequestBuilder` do it.
+/// What FlowDown changes in kwwk's request, as today's `RequestSanitizer`, `RemoteRequestBuilder` and (for the Responses
+/// API) `ResponsesRequestTransformer` do it.
 struct KWWKRequestRewrite: Sendable {
     /// Tools FlowDown sends with `strict: true` (MCP tools).
     var strictToolNames: Set<String> = []
@@ -178,11 +240,15 @@ struct KWWKRequestRewrite: Sendable {
     var bodyFields: Data?
     /// `CloudModel.headers`, set after kwwk's own headers (they can replace `Authorization`, as today).
     var headers: [String: String] = [:]
+    /// The body is a Responses API body, written as today's `ResponsesRequestTransformer` writes it (see
+    /// `writingResponsesAsToday`).
+    var responses = false
 
-    init(strictToolNames: Set<String> = [], bodyFields: Data? = nil, headers: [String: String] = [:]) {
+    init(strictToolNames: Set<String> = [], bodyFields: Data? = nil, headers: [String: String] = [:], responses: Bool = false) {
         self.strictToolNames = strictToolNames
         self.bodyFields = bodyFields
         self.headers = headers
+        self.responses = responses
     }
 
     init(_ configuration: KWWKModelFactory.Configuration, tools: [ChatRequestBody.Tool]?) {
@@ -193,12 +259,15 @@ struct KWWKRequestRewrite: Sendable {
             strictToolNames: KWWKToolConversion.strictToolNames(in: tools ?? []),
             bodyFields: isObject ? fields : nil,
             headers: configuration.headers,
+            responses: configuration.responseFormat == .responses,
         )
     }
 
-    var changesBody: Bool { !strictToolNames.isEmpty || bodyFields != nil }
+    var changesBody: Bool { responses || !strictToolNames.isEmpty || bodyFields != nil }
 
     func apply(toBody root: inout [String: Any]) {
+        // First, so that body fields still win over what it writes (`store`, `instructions`), as they do today.
+        if responses { Self.writingResponsesAsToday(&root) }
         // kwwk sends `"tools": []` when no tools are on but the history has calls; today sends no `tools` then.
         if let tools = root["tools"] as? [Any], tools.isEmpty { root.removeValue(forKey: "tools") }
         if var tools = root["tools"] as? [[String: Any]], tools.contains(where: { strictToolNames.contains(Self.name(of: $0) ?? "") }) {
@@ -219,6 +288,11 @@ struct KWWKRequestRewrite: Sendable {
     }
 
     func apply(toHeaders target: inout [String: String]) {
+        // kwwk asks for `accept: text/event-stream`; today's client sends no Accept (URLSession's default applies). A
+        // model's own Accept header is set again below.
+        for key in Array(target.keys) where key.caseInsensitiveCompare("accept") == .orderedSame {
+            target.removeValue(forKey: key)
+        }
         // `URLRequest.setValue` replaces a header whatever its case.
         for (key, value) in headers.sorted(by: { $0.key < $1.key }) {
             let replaced = target.keys.filter { $0.caseInsensitiveCompare(key) == .orderedSame }
@@ -231,6 +305,57 @@ struct KWWKRequestRewrite: Sendable {
 
     private static func name(of tool: [String: Any]) -> String? {
         ((tool["function"] as? [String: Any])?["name"] ?? tool["name"]) as? String
+    }
+
+    // MARK: Responses
+
+    /// kwwk's Responses body as `ResponsesRequestTransformer` writes today's:
+    /// - the system prompt, which kwwk sends as the first input item (a `system` or `developer` message), goes in
+    ///   `instructions`, trimmed, as today joins the system and developer messages;
+    /// - no `store`: kwwk always sends `false`, today sends none (the server's default applies);
+    /// - every `function_call` and `function_call_output` gets today's item id (`fc_`/`fco_` and the call id's hash);
+    /// - reply text carries `annotations: []` and images `detail: "auto"`, as today encodes them.
+    /// The rest is kwwk's and today's alike; the seed comparison lists what still differs (`KWWKModelsTests`, Responses
+    /// API seed conversations).
+    static func writingResponsesAsToday(_ root: inout [String: Any]) {
+        root.removeValue(forKey: "store")
+        guard var input = root["input"] as? [[String: Any]] else { return }
+        if let first = input.first, first["type"] as? String == "message", ["system", "developer"].contains(first["role"] as? String ?? "") {
+            input.removeFirst()
+            let prompt = (first["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prompt.isEmpty { root["instructions"] = prompt }
+        }
+        for index in input.indices {
+            switch input[index]["type"] as? String {
+            case "function_call":
+                if let callID = input[index]["call_id"] as? String { input[index]["id"] = responsesItemID(prefix: "fc", callID: callID) }
+            case "function_call_output":
+                if let callID = input[index]["call_id"] as? String { input[index]["id"] = responsesItemID(prefix: "fco", callID: callID) }
+            case "message":
+                guard var parts = input[index]["content"] as? [[String: Any]] else { continue }
+                for part in parts.indices {
+                    switch parts[part]["type"] as? String {
+                    case "output_text" where parts[part]["annotations"] == nil: parts[part]["annotations"] = [Any]()
+                    case "input_image" where parts[part]["detail"] == nil: parts[part]["detail"] = "auto"
+                    default: break
+                    }
+                }
+                input[index]["content"] = parts
+            default:
+                break
+            }
+        }
+        root["input"] = input
+    }
+
+    /// `ResponsesRequestTransformer.makeResponsesItemID`: the prefix and the call id's FNV-1a 64-bit hash in hex.
+    static func responsesItemID(prefix: String, callID: String) -> String {
+        var hash: UInt64 = 1_469_598_103_934_665_603
+        for byte in callID.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
+        }
+        return "\(prefix)_\(String(hash, radix: 16))"
     }
 }
 
@@ -254,6 +379,9 @@ struct KWWKRewritingHTTPClient: HTTPClient {
         rewrite.apply(toHeaders: &headers)
         guard rewrite.changesBody, let body, var root = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return (headers, body) }
         rewrite.apply(toBody: &root)
-        return (headers, (try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])) ?? body)
+        // Written as today's client writes it: `JSONEncoder.stableRequestEncoder` (sorted keys, `/` left as it is), or,
+        // with body fields, `JSONSerialization` with sorted keys, which writes `/` as `\/` as kwwk does.
+        let options: JSONSerialization.WritingOptions = rewrite.bodyFields == nil ? [.sortedKeys, .withoutEscapingSlashes] : [.sortedKeys]
+        return (headers, (try? JSONSerialization.data(withJSONObject: root, options: options)) ?? body)
     }
 }

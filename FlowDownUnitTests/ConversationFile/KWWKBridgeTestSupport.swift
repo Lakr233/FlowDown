@@ -72,8 +72,8 @@ enum KWWKSend {
     }
 }
 
-/// What today's client sends for a request body: `RemoteCompletionsChatClient` built as `ModelManager.chatService`
-/// builds it, `makeURLRequest(resolve(body))`, without sending it.
+/// What today's client sends for a request body: `RemoteCompletionsChatClient` or `RemoteResponsesChatClient` built as
+/// `ModelManager.chatService` builds it, `makeURLRequest(resolve(body))`, without sending it.
 enum TodayWire {
     struct Request {
         let url: URL
@@ -84,11 +84,21 @@ enum TodayWire {
     static func request(_ body: ChatRequestBody, _ configuration: KWWKModelFactory.Configuration) throws -> Request {
         let endpoint = ModelManager.resolveEndpointComponents(from: configuration.endpoint)
         let fields = (try? JSONSerialization.jsonObject(with: Data(configuration.bodyFields.utf8))) as? [String: Any] ?? [:]
-        let client = RemoteCompletionsChatClient(
-            model: configuration.identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: configuration.token,
-            additionalHeaders: configuration.headers, additionalBodyField: fields,
-        )
-        let request = try client.makeURLRequest(body: client.resolve(body: body, stream: true))
+        let request: URLRequest
+        switch configuration.responseFormat {
+        case .chatCompletions:
+            let client = RemoteCompletionsChatClient(
+                model: configuration.identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: configuration.token,
+                additionalHeaders: configuration.headers, additionalBodyField: fields,
+            )
+            request = try client.makeURLRequest(body: client.resolve(body: body, stream: true))
+        case .responses:
+            let client = RemoteResponsesChatClient(
+                model: configuration.identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: configuration.token,
+                additionalHeaders: configuration.headers, additionalBodyField: fields,
+            )
+            request = try client.makeURLRequest(body: client.resolve(body: body, stream: true))
+        }
         return Request(url: try #require(request.url), headers: request.allHTTPHeaderFields ?? [:], body: request.httpBody ?? Data())
     }
 
@@ -119,7 +129,8 @@ struct KWWKWireComparison {
         /// kwwk writes `"content": null` on an assistant turn with only tool calls; today leaves the key out.
         case nullCallContent = "content null on call-only turns"
         /// Images and audio a tool returned go in kwwk's one carrier after the results (PM decision 1), where today sends
-        /// one user message per attachment: the same media in the same order, plus kwwk's carrier label.
+        /// one user message per attachment: the same media in the same order, plus kwwk's carrier label. On the Responses
+        /// API kwwk puts a carrier right after each result that has media, and today's messages come after all the results.
         case toolMediaCarrier = "tool media carrier"
         /// A `.developerRole` model: today's `RequestSanitizer` merges and moves only `system` messages, so the developer
         /// prompt stays where its rows are (after the welcome reply, say), untrimmed and one message per row; kwwk sends
@@ -161,21 +172,116 @@ struct KWWKWireComparison {
         }
         todayRoot["messages"] = todayMessages
         kwwkRoot["messages"] = kwwkMessages
-        for key in Set(todayRoot.keys).union(kwwkRoot.keys).sorted() where key != "messages" {
-            if canonical(todayRoot[key]) != canonical(kwwkRoot[key]) {
-                result.differences.append("$.\(key): today \(short(todayRoot[key])), kwwk \(short(kwwkRoot[key]))")
+        result.listDifferences(today: todayRoot, kwwk: kwwkRoot, items: "messages")
+        return result
+    }
+
+    /// What is left after the allow-list, key by key and then item by item of `items` (`messages`, or `input`).
+    private mutating func listDifferences(today todayRoot: [String: Any], kwwk kwwkRoot: [String: Any], items key: String) {
+        let todayMessages = todayRoot[key] as? [[String: Any]] ?? []
+        let kwwkMessages = kwwkRoot[key] as? [[String: Any]] ?? []
+        for other in Set(todayRoot.keys).union(kwwkRoot.keys).sorted() where other != key {
+            if Self.canonical(todayRoot[other]) != Self.canonical(kwwkRoot[other]) {
+                differences.append("$.\(other): today \(Self.short(todayRoot[other])), kwwk \(Self.short(kwwkRoot[other]))")
             }
         }
         if todayMessages.count != kwwkMessages.count {
-            let first = (0 ..< min(todayMessages.count, kwwkMessages.count)).first { canonical(todayMessages[$0]) != canonical(kwwkMessages[$0]) }
+            let first = (0 ..< min(todayMessages.count, kwwkMessages.count)).first { Self.canonical(todayMessages[$0]) != Self.canonical(kwwkMessages[$0]) }
                 ?? min(todayMessages.count, kwwkMessages.count)
-            result.differences.append("$.messages: today \(todayMessages.count) messages, kwwk \(kwwkMessages.count); first difference at \(first): today \(short(todayMessages[safe: first])), kwwk \(short(kwwkMessages[safe: first]))")
+            differences.append("$.\(key): today \(todayMessages.count) items, kwwk \(kwwkMessages.count); first difference at \(first): today \(Self.short(todayMessages[safe: first])), kwwk \(Self.short(kwwkMessages[safe: first]))")
         } else {
-            for index in todayMessages.indices where canonical(todayMessages[index]) != canonical(kwwkMessages[index]) {
-                result.differences.append("$.messages[\(index)]: today \(short(todayMessages[index])), kwwk \(short(kwwkMessages[index]))")
+            for index in todayMessages.indices where Self.canonical(todayMessages[index]) != Self.canonical(kwwkMessages[index]) {
+                differences.append("$.\(key)[\(index)]: today \(Self.short(todayMessages[index])), kwwk \(Self.short(kwwkMessages[index]))")
             }
         }
+    }
+
+    // MARK: Responses
+
+    /// A Responses API body: today's `ResponsesRequestTransformer` output against kwwk's after `KWWKRequestRewrite`, the
+    /// top-level keys and then `input` item by item. The allow-list here: kwwk's tool media carriers
+    /// (`toolMediaCarrier`), re-serialized tool-call arguments (`toolArguments`), and today's web search key order
+    /// (`searchResultKeyOrder`). The prompt (`instructions`), `store`, item ids, `annotations` and image `detail` are
+    /// made today's by the rewrite, so a developer-role model has no `developerPromptFirst` here; nor is there
+    /// `slashEscaping`: the rewrite writes the body as today's encoder does.
+    static func compareResponses(today: Data, kwwk: Data) -> KWWKWireComparison {
+        var result = KWWKWireComparison()
+        let escaped = writerEscapedSlashes(kwwk) - writerEscapedSlashes(today)
+        if escaped != 0 { result.differences.append("escaped slashes: kwwk's writer escaped \(escaped) more than today's") }
+        guard var todayRoot = (try? JSONSerialization.jsonObject(with: today)) as? [String: Any],
+              var kwwkRoot = (try? JSONSerialization.jsonObject(with: kwwk)) as? [String: Any]
+        else {
+            result.differences.append("a body is not a JSON object")
+            return result
+        }
+        var todayInput = todayRoot["input"] as? [[String: Any]] ?? []
+        var kwwkInput = result.expandingResponsesCarriers(kwwkRoot["input"] as? [[String: Any]] ?? [])
+        if todayInput.count == kwwkInput.count {
+            for index in todayInput.indices {
+                result.normalizeResponsesArguments(&kwwkInput[index], against: todayInput[index])
+                result.sortSearchResultKeysInOutput(&todayInput[index], against: kwwkInput[index])
+            }
+        }
+        todayRoot["input"] = todayInput
+        kwwkRoot["input"] = kwwkInput
+        result.listDifferences(today: todayRoot, kwwk: kwwkRoot, items: "input")
         return result
+    }
+
+    /// kwwk's carriers in today's layout: after the run of results, one user message per image or audio part.
+    private mutating func expandingResponsesCarriers(_ items: [[String: Any]]) -> [[String: Any]] {
+        func isResult(_ item: [String: Any]) -> Bool { item["type"] as? String == "function_call_output" }
+        func carrierMedia(_ item: [String: Any]) -> [[String: Any]]? {
+            guard item["type"] as? String == "message", item["role"] as? String == "user",
+                  let parts = item["content"] as? [[String: Any]], parts.count > 1,
+                  parts[0]["type"] as? String == "input_text", let label = parts[0]["text"] as? String, Self.carrierLabels.contains(label),
+                  parts.dropFirst().allSatisfy({ ["input_image", "input_audio"].contains($0["type"] as? String ?? "") })
+            else { return nil }
+            return Array(parts.dropFirst())
+        }
+        var result: [[String: Any]] = []
+        var index = 0
+        while index < items.count {
+            guard isResult(items[index]) else {
+                result.append(items[index])
+                index += 1
+                continue
+            }
+            var media: [[String: Any]] = []
+            while index < items.count {
+                if isResult(items[index]) {
+                    result.append(items[index])
+                } else if let parts = carrierMedia(items[index]) {
+                    allowed[.toolMediaCarrier, default: 0] += 1
+                    media += parts
+                } else {
+                    break
+                }
+                index += 1
+            }
+            result += media.map { ["type": "message", "role": "user", "content": [$0]] }
+        }
+        return result
+    }
+
+    private mutating func normalizeResponsesArguments(_ item: inout [String: Any], against today: [String: Any]) {
+        guard item["type"] as? String == "function_call", today["type"] as? String == "function_call",
+              let ours = item["arguments"] as? String, let theirs = today["arguments"] as? String, ours != theirs,
+              let a = try? JSONSerialization.jsonObject(with: Data(ours.utf8), options: [.fragmentsAllowed]),
+              let b = try? JSONSerialization.jsonObject(with: Data(theirs.utf8), options: [.fragmentsAllowed]),
+              Self.canonical(a) == Self.canonical(b)
+        else { return }
+        item["arguments"] = theirs
+        allowed[.toolArguments, default: 0] += 1
+    }
+
+    private mutating func sortSearchResultKeysInOutput(_ item: inout [String: Any], against kwwk: [String: Any]) {
+        guard item["type"] as? String == "function_call_output", kwwk["type"] as? String == "function_call_output",
+              let today = item["output"] as? String, let ours = kwwk["output"] as? String, today != ours, today.contains("<content>"),
+              ConversationRequestParityTests.sortingSearchResultKeys(today) == ConversationRequestParityTests.sortingSearchResultKeys(ours)
+        else { return }
+        item["output"] = ours
+        allowed[.searchResultKeyOrder, default: 0] += 1
     }
 
     /// Today's developer messages as kwwk sends the prompt: one message first, the rows trimmed and joined with a blank line.
@@ -281,6 +387,19 @@ struct KWWKWireComparison {
         return count
     }
 
+    /// The slashes the JSON writer wrote as `\/`: those after an odd run of backslashes. A `\/` inside a string (kwwk's
+    /// re-serialized arguments) is written `\\/`, or `\\\/` by a writer that escapes slashes, and counts as what the
+    /// writer did with its slash.
+    static func writerEscapedSlashes(_ data: Data) -> Int {
+        var count = 0
+        var backslashes = 0
+        for byte in data {
+            if byte == UInt8(ascii: "/"), backslashes % 2 == 1 { count += 1 }
+            backslashes = byte == UInt8(ascii: "\\") ? backslashes + 1 : 0
+        }
+        return count
+    }
+
     /// kwwk's bytes with every `\/` written back as `/`.
     static func unescapingSlashes(_ data: Data) -> Data {
         Data(String(decoding: data, as: UTF8.self).replacingOccurrences(of: #"\/"#, with: "/").utf8)
@@ -304,17 +423,23 @@ enum KWWKParity {
 
     static let token = "fdseed-local-token"
     static let endpoint = "http://127.0.0.1:8080/v1/chat/completions"
+    static let responsesEndpoint = "http://127.0.0.1:8080/v1/responses"
 
     static func flowDownTools() -> [ChatRequestBody.Tool]? {
         ModelToolSet(tools: [MTFlowDownScriptTool(sharedFolder: { nil }), MTWebScraperTool(), MTQueryCalendarTool()]).definitions
     }
 
+    /// Today's request and kwwk's for each configuration. With `.responses`, both go to the Responses API (today's
+    /// `RemoteResponsesChatClient`, kwwk's Responses provider) and are compared by `compareResponses`; the endpoint then
+    /// defaults to `responsesEndpoint`.
     @MainActor
     static func pairs(
         _ name: String, _ source: LegacyConversationSnapshot, model identifier: String, tools: [ChatRequestBody.Tool]?,
         configurations: [ConversationRequestParityTests.Configuration], models: LegacyConversationConverter.ModelLookup? = nil,
-        endpoint: String = endpoint, bodyFields: String = "", headers: [String: String] = [:],
+        endpoint: String? = nil, bodyFields: String = "", headers: [String: String] = [:],
+        responseFormat: CloudModel.ResponseFormat = .chatCompletions,
     ) async throws -> [Pair] {
+        let endpoint = endpoint ?? (responseFormat == .responses ? responsesEndpoint : Self.endpoint)
         var pairs: [Pair] = []
         try await ConvTest.withSession(title: "KWWK \(name)") { conversation, session in
             ConversationRequestParityTests.insert(source, into: conversation.id)
@@ -325,7 +450,7 @@ enum KWWKParity {
             for configuration in configurations {
                 let model = KWWKModelFactory.Configuration(
                     identifier: identifier, endpoint: endpoint, token: token, headers: headers, bodyFields: bodyFields,
-                    capabilities: configuration.capabilities, contextWindow: 100_000,
+                    capabilities: configuration.capabilities, contextWindow: 100_000, responseFormat: responseFormat,
                 )
                 var app: [ChatRequestBody.Message] = []
                 await session.buildInitialRequestMessages(&app, configuration.capabilities, contextPlacement: configuration.placement, includeDynamicSystemInfo: configuration.dynamicInfo)
@@ -335,12 +460,12 @@ enum KWWKParity {
                     dynamicInfo: configuration.dynamicInfo, tools: tools,
                 )
                 let deepSeek = identifier.lowercased().contains("deepseek") || endpoint.lowercased().contains("deepseek")
-                pairs.append(Pair(
-                    configuration: configuration, today: today, kwwk: sent.captured, output: sent.output,
-                    comparison: KWWKWireComparison.compare(
+                let comparison = responseFormat == .responses
+                    ? KWWKWireComparison.compareResponses(today: today.body, kwwk: sent.captured.body)
+                    : KWWKWireComparison.compare(
                         today: today.body, kwwk: sent.captured.body, deepSeek: deepSeek, developerRole: configuration.capabilities.contains(.developerRole),
-                    ),
-                ))
+                    )
+                pairs.append(Pair(configuration: configuration, today: today, kwwk: sent.captured, output: sent.output, comparison: comparison))
             }
         }
         return pairs
