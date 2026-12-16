@@ -218,6 +218,30 @@ public final class FDConvStore {
         return written[0]
     }
 
+    // MARK: Attachments
+
+    /// Puts bytes into the package's `attachments/` under their content name (`ConversationAttachmentFile.fileName`),
+    /// unless a file of that name is there already, and returns the name for a block's `fd.file`. Empty bytes store
+    /// nothing and give nil, as the converter leaves out an empty file.
+    @discardableResult
+    public func storeAttachment(_ data: Data, type: ConversationAttachmentFile.FileType) throws -> String? {
+        guard !data.isEmpty else { return nil }
+        let name = ConversationAttachmentFile.fileName(for: data, type: type)
+        let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
+        let manager = FileManager.default
+        if !manager.fileExists(atPath: url.path) {
+            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        }
+        return name
+    }
+
+    /// The bytes of an attachment file of the package; nil when there is none.
+    public func attachmentData(_ fileName: String) -> Data? {
+        guard !fileName.isEmpty, !fileName.contains("/") else { return nil }
+        return try? Data(contentsOf: ConversationPackage.attachmentURL(package: packageURL, fileName: fileName))
+    }
+
     // MARK: Internals
 
     static func select(under leafId: String) -> Record {

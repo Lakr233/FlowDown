@@ -202,15 +202,22 @@ enum InlineActivityStepsSetting {
 /// live in `.fdconv` files). Off by default and for internal testing only; it has no settings UI. While it is off the
 /// app behaves exactly as before.
 ///
-/// On when the stored value is true, or for one launch when the launch arguments contain `launchArgument` (simulator:
-/// `xcrun simctl launch <device> wiki.qaq.flow -FDKWWKPath`; Xcode: the scheme's or the test plan's arguments).
+/// On when the stored value is true, or for one launch when the launch arguments contain `launchArgument` (Xcode: the
+/// scheme's or the test plan's arguments; `xcrun simctl launch <device> wiki.qaq.flow -FDKWWKPath`) or the environment
+/// has `environmentVariable` set to 1 (the simulator tool passes only environment variables: `simulator launch
+/// wiki.qaq.flow --env FD_KWWK_PATH=1`).
 enum KWWKPathSwitch {
     static let storageKey = "app.development.kwwk.path"
     static let launchArgument = "-FDKWWKPath"
+    static let environmentVariable = "FD_KWWK_PATH"
     static let defaultValue = false
 
-    static func isEnabled(arguments: [String] = ProcessInfo.processInfo.arguments, storage: KeyValueStorage = ConfigurableKit.storage) -> Bool {
+    static func isEnabled(
+        arguments: [String] = ProcessInfo.processInfo.arguments, environment: [String: String] = ProcessInfo.processInfo.environment,
+        storage: KeyValueStorage = ConfigurableKit.storage,
+    ) -> Bool {
         if arguments.dropFirst().contains(launchArgument) { return true }
+        if environment[environmentVariable] == "1" { return true }
         return (ConfigurableKit.value(forKey: storageKey, storage: storage) as Bool?) ?? defaultValue
     }
 

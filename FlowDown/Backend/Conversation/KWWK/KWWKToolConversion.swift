@@ -59,4 +59,22 @@ enum KWWKToolConversion {
         let parameters = record["parameters"].map { jsonValue($0) } ?? .object([:])
         return KWWKAI.Tool(name: name, description: record["description"]?.stringValue ?? "", parameters: parameters)
     }
+
+    /// A tool as a system record's `toolsAdded` holds it, which `tool(fromRecord:)` reads back.
+    static func record(of tool: KWWKAI.Tool) -> ConversationJSON {
+        .object(["name": .string(tool.name), "description": .string(tool.description), "parameters": conversationJSON(tool.parameters)])
+    }
+
+    /// kwwk's `JSONValue` as a stored JSON value: integers stay integers, fractions stay fractions.
+    static func conversationJSON(_ value: JSONValue) -> ConversationJSON {
+        switch value {
+        case .null: .null
+        case let .bool(flag): .bool(flag)
+        case let .int(number): .int(Int64(number))
+        case let .double(number): .double(number)
+        case let .string(text): .string(text)
+        case let .array(items): .array(items.map { conversationJSON($0) })
+        case let .object(members): .object(members.mapValues { conversationJSON($0) })
+        }
+    }
 }

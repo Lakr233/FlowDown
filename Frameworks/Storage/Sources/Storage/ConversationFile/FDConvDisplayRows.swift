@@ -1,0 +1,299 @@
+import Foundation
+
+/// The rows today's conversation view reads (`Message` and `Attachment`), built in memory from a conversation file on the
+/// 6.0 path, so that the view and its cells stay as they are (component C5 of the step 2 design). Nothing here touches
+/// the database. It reads back what `LegacyConversationConverter` writes, so a converted conversation shows the rows the
+/// database gives today (`ConversationSession.refreshContentsFromDatabase`):
+/// - system: its text; a record with no text (the sections and tools of a request) makes no row;
+/// - user: the text blocks without `fd.kind`; the attachment blocks (images, `fd.kind` audio and document) become its
+///   attachments in block order; `fd.promptTimestamp`, `fd.attachmentHolder` and `fd.toolCallGroup` go back into the
+///   metadata under today's keys;
+/// - assistant: the thinking, and the text (the placeholder of `fd.placeholder`; `emptyMessage` for a reply with only
+///   thinking, as opening a conversation shows it today). A reply with no text, thinking or placeholder (one that only
+///   called tools, or a converted stand-in that holds the calls of rows without a reply) makes no row: the view shows
+///   nothing for it today either. Its previous versions (`fd.versionOf`) go into `previous_versions`, newest first;
+/// - toolResult: a toolHint row, or a webSearch row when `details.fd` holds a search, with the state and text of
+///   `details.fd` and the request of the call it answers (the closest assistant before it holds the call); a toolHint
+///   row keeps the text sent for it in `model_output` when it differs from the text shown;
+/// - `flowdown.legacyStep`: the step's toolHint or webSearch row; `flowdown.hint`: a hint row.
+/// Row ids are record ids. Attachment ids are the `fd.id` the blocks keep (today's attachment ids); the view shows only
+/// attachments whose id is a UUID, as today.
+public enum FDConvDisplayRows {
+    public struct Rows {
+        public var messages: [Message]
+        public var attachments: [String: [Attachment]]
+
+        public init(messages: [Message] = [], attachments: [String: [Attachment]] = [:]) {
+            self.messages = messages
+            self.attachments = attachments
+        }
+    }
+
+    /// Today's metadata keys (`ConversationSession`'s, and the converter's `Key`).
+    public enum Key {
+        public static let promptTimestamp = "prompt_timestamp"
+        public static let previousVersions = "previous_versions"
+        public static let versionCreatedAt = "version_created_at"
+        public static let modelId = "model_id"
+        public static let toolRequest = "tool_request"
+        public static let toolCallGroup = "tool_call_group"
+        public static let toolCallIndex = "tool_call_index"
+        public static let toolExtraFields = "tool_extra_fields"
+        public static let modelOutput = "model_output"
+        public static let placeholderDocument = "placeholder_document"
+        public static let attachmentHolder = "attachment_holder"
+    }
+
+    /// The rows of the branch that ends at `leafId` (the active branch when nil).
+    /// - Parameters:
+    ///   - emptyMessage: the app's "Empty message." in the app language.
+    ///   - attachmentData: the package's bytes by `fd.file`.
+    public static func rows(
+        of tree: ConversationTree,
+        conversationId: String,
+        leafId: String? = nil,
+        emptyMessage: String = "Empty message.",
+        attachmentData: (String) -> Data?
+    ) -> Rows {
+        var rows = Rows()
+        // The calls of the closest assistant shown so far, by id: (the block, its place among the calls, the group).
+        var calls: [String: (block: PIToolCallContent, index: Int, group: String?)] = [:]
+        for item in tree.displayItems(leafId: leafId) {
+            let entry = item.entry
+            let creation = date(of: entry)
+            if let message = item.message {
+                switch message {
+                case let .system(system):
+                    let text = texts(system.content.blocks)
+                    guard !text.isEmpty else { continue }
+                    let row = makeRow(id: entry.id, conversationId: conversationId, role: .system, creation: creation)
+                    row.document = text
+                    rows.messages.append(row)
+                case let .user(user):
+                    let row = makeRow(id: entry.id, conversationId: conversationId, role: .user, creation: creation)
+                    row.document = user.content.blocks.compactMap { block -> String? in
+                        guard case let .text(text) = block, text.fd?.kind == nil else { return nil }
+                        return text.text
+                    }.joined()
+                    var metadata: [String: Any] = [:]
+                    if let timestamp = user.fd?.promptTimestamp { metadata[Key.promptTimestamp] = timestamp }
+                    if user.fd?.attachmentHolder == true {
+                        metadata[Key.attachmentHolder] = true
+                        if let group = user.fd?.toolCallGroup { metadata[Key.toolCallGroup] = group }
+                    }
+                    row.metadata = encode(metadata)
+                    let attachments = self.attachments(of: user.content.blocks, rowId: entry.id, creation: creation, data: attachmentData)
+                    if !attachments.isEmpty { rows.attachments[entry.id] = attachments }
+                    rows.messages.append(row)
+                case let .assistant(reply):
+                    calls = [:]
+                    var index = 0
+                    for case let .toolCall(call) in reply.content {
+                        calls[call.id] = (call, index, reply.fd?.toolCallGroup)
+                        index += 1
+                    }
+                    guard let row = assistantRow(reply, entry: entry, tree: tree, conversationId: conversationId, emptyMessage: emptyMessage) else { continue }
+                    rows.messages.append(row)
+                case let .toolResult(result):
+                    rows.messages.append(toolRow(result, entry: entry, call: calls[result.toolCallId], conversationId: conversationId))
+                default:
+                    continue
+                }
+            } else if let step = item.legacyStep {
+                rows.messages.append(legacyStepRow(step, entry: entry, conversationId: conversationId))
+            } else if case let .custom(customType, data) = entry.body, customType == ConversationFileFormat.CustomType.hint {
+                let role: Message.Role = data?["kind"]?.stringValue == "legacyAttachment" ? .userAttachmentHint : .hint
+                let row = makeRow(id: entry.id, conversationId: conversationId, role: role, creation: creation)
+                row.document = data?["text"]?.stringValue ?? ""
+                rows.messages.append(row)
+            }
+        }
+        return rows
+    }
+
+    /// An empty row in memory, never saved: the id, role and creation time given, its status ids fixed by its id so that
+    /// building the same rows again gives equal rows.
+    public static func makeRow(id: String, conversationId: String, role: Message.Role, creation: Date) -> Message {
+        let row = Message(deviceId: Storage.deviceId)
+        row.objectId = id
+        row.conversationId = conversationId
+        row.role = role
+        row.creation = creation
+        row.modified = creation
+        row.toolStatus.id = stableUUID(id)
+        row.webSearchStatus.id = stableUUID(id)
+        return row
+    }
+
+    /// An attachment row in memory, never saved.
+    public static func makeAttachment(
+        id: String, messageId: String, type: String, name: String, previewImageData: Data, imageRepresentation: Data,
+        representedDocument: String, storageSuffix: String, creation: Date
+    ) -> Attachment {
+        let attachment = Attachment(deviceId: Storage.deviceId)
+        attachment.objectId = id
+        attachment.messageId = messageId
+        attachment.type = type
+        attachment.name = name
+        attachment.previewImageData = previewImageData
+        attachment.imageRepresentation = imageRepresentation
+        attachment.representedDocument = representedDocument
+        attachment.storageSuffix = storageSuffix
+        attachment.creation = creation
+        attachment.modified = creation
+        return attachment
+    }
+
+    // MARK: Rows
+
+    static func assistantRow(_ reply: PIAssistantMessage, entry: ConversationEntry, tree: ConversationTree, conversationId: String, emptyMessage: String) -> Message? {
+        let thinking = thinkingText(reply.content)
+        let text = texts(reply.content)
+        let placeholder = reply.fd?.placeholder
+        guard !text.isEmpty || !thinking.isEmpty || placeholder != nil else { return nil }
+        let row = makeRow(id: entry.id, conversationId: conversationId, role: .assistant, creation: date(of: entry))
+        if let placeholder {
+            row.document = placeholder
+        } else if !thinking.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            row.document = emptyMessage
+        } else {
+            row.document = text
+        }
+        row.reasoningContent = thinking
+        row.thinkingDuration = Double(reply.fd?.thinkingMs ?? 0) / 1000
+        row.isThinkingFold = reply.fd?.thinkingFolded ?? false
+        var metadata: [String: Any] = [:]
+        if let modelId = reply.fd?.modelId { metadata[Key.modelId] = modelId }
+        if let group = reply.fd?.toolCallGroup { metadata[Key.toolCallGroup] = group }
+        if let placeholder { metadata[Key.placeholderDocument] = placeholder }
+        if let entryMs = ConversationTimestamp.milliseconds(of: entry.timestamp), reply.timestamp != entryMs {
+            metadata[Key.versionCreatedAt] = Double(reply.timestamp)
+        }
+        let versions: [[String: Any]] = tree.versions(of: entry.id).reversed().compactMap { version in
+            guard case let .message(.assistant(message)) = version.body else { return nil }
+            return [
+                "id": version.id,
+                "document": texts(message.content),
+                "reasoningContent": thinkingText(message.content),
+                "thinkingDuration": Double(message.fd?.thinkingMs ?? 0) / 1000,
+                "createdAt": Double(message.timestamp),
+            ]
+        }
+        if !versions.isEmpty { metadata[Key.previousVersions] = versions }
+        row.metadata = encode(metadata)
+        return row
+    }
+
+    static func toolRow(_ result: PIToolResultMessage, entry: ConversationEntry, call: (block: PIToolCallContent, index: Int, group: String?)?, conversationId: String) -> Message {
+        let details = result.details?["fd"]
+        let output = texts(result.content)
+        let search = details?["webSearch"].flatMap(LegacyConversationConverter.webSearchStatus)
+        let row = makeRow(id: entry.id, conversationId: conversationId, role: search == nil ? .toolHint : .webSearch, creation: date(of: entry))
+        var status = Message.ToolStatus(
+            name: result.toolName,
+            state: details?["state"]?.int64Value.map { Int($0) } ?? (result.isError ? 2 : 1),
+            message: details?["displayText"]?.stringValue ?? output
+        )
+        status.id = row.toolStatus.id
+        row.toolStatus = status
+        if let search { row.webSearchStatus = search }
+        var metadata: [String: Any] = [:]
+        if let call {
+            let args = call.block.fd?.argumentsText ?? call.block.arguments.canonicalString()
+            metadata[Key.toolRequest] = ["id": call.block.id, "name": call.block.name, "args": args]
+            if let group = call.group {
+                metadata[Key.toolCallGroup] = group
+                metadata[Key.toolCallIndex] = call.index
+            }
+            if let fields = call.block.fd?.extraFields, let value = foundationValue(fields) { metadata[Key.toolExtraFields] = value }
+        }
+        // A web search's sent text is rebuilt from its status: today's webSearch rows keep no `model_output`.
+        if search == nil, output != status.message { metadata[Key.modelOutput] = output }
+        row.metadata = encode(metadata)
+        return row
+    }
+
+    static func legacyStepRow(_ step: ConversationJSON, entry: ConversationEntry, conversationId: String) -> Message {
+        let row = makeRow(id: entry.id, conversationId: conversationId, role: step["kind"]?.stringValue == "webSearch" ? .webSearch : .toolHint, creation: date(of: entry))
+        var status = Message.ToolStatus(
+            name: step["toolName"]?.stringValue ?? "",
+            state: step["state"]?.int64Value.map { Int($0) } ?? 0,
+            message: step["displayText"]?.stringValue ?? ""
+        )
+        status.id = step["toolStatusId"]?.stringValue.flatMap(UUID.init(uuidString:)) ?? row.toolStatus.id
+        row.toolStatus = status
+        if let search = step["webSearch"].flatMap(LegacyConversationConverter.webSearchStatus) { row.webSearchStatus = search }
+        var metadata: [String: Any] = [:]
+        if let output = step["modelOutput"]?.stringValue { metadata[Key.modelOutput] = output }
+        if let group = step["toolCallGroup"]?.stringValue { metadata[Key.toolCallGroup] = group }
+        row.metadata = encode(metadata)
+        return row
+    }
+
+    /// The attachment blocks of a user record, in block order.
+    static func attachments(of blocks: [PIContentBlock], rowId: String, creation: Date, data: (String) -> Data?) -> [Attachment] {
+        blocks.enumerated().compactMap { position, block -> Attachment? in
+            let type: String
+            let fd: BlockFD
+            switch block {
+            case let .image(image):
+                guard let blockFD = image.fd else { return nil }
+                type = "image"
+                fd = blockFD
+            case let .text(text) where text.fd?.kind == "audio" || text.fd?.kind == "document":
+                guard let blockFD = text.fd else { return nil }
+                type = blockFD.kind == "audio" ? "audio" : "text"
+                fd = blockFD
+            default:
+                return nil
+            }
+            let file = fd.file.flatMap(data) ?? Data()
+            return makeAttachment(
+                id: fd.id ?? "\(rowId).\(position)", messageId: rowId, type: type, name: fd.name ?? "",
+                previewImageData: fd.preview.flatMap(data) ?? Data(),
+                imageRepresentation: type == "text" ? Data() : file,
+                representedDocument: type == "text" ? String(decoding: file, as: UTF8.self) : (fd.description ?? ""),
+                storageSuffix: fd.storageSuffix ?? "", creation: creation
+            )
+        }
+    }
+
+    // MARK: Helpers
+
+    static func date(of entry: ConversationEntry) -> Date {
+        let ms = ConversationTimestamp.milliseconds(of: entry.timestamp) ?? 0
+        return Date(timeIntervalSince1970: Double(ms) / 1000)
+    }
+
+    /// The text blocks joined, attachment and context blocks (`fd.kind`) left out.
+    static func texts(_ blocks: [PIContentBlock]) -> String {
+        blocks.compactMap { block -> String? in
+            guard case let .text(text) = block, text.fd?.kind == nil else { return nil }
+            return text.text
+        }.joined()
+    }
+
+    static func thinkingText(_ blocks: [PIContentBlock]) -> String {
+        blocks.compactMap { block -> String? in
+            guard case let .thinking(thinking) = block else { return nil }
+            return thinking.thinking
+        }.joined()
+    }
+
+    static func encode(_ metadata: [String: Any]) -> Data? {
+        guard !metadata.isEmpty else { return nil }
+        return try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys, .fragmentsAllowed])
+    }
+
+    static func foundationValue(_ json: ConversationJSON) -> Any? {
+        try? JSONSerialization.jsonObject(with: json.canonicalData(), options: [.fragmentsAllowed])
+    }
+
+    /// The id itself when it is a UUID, otherwise a UUID made from its hash.
+    static func stableUUID(_ id: String) -> UUID {
+        if let uuid = UUID(uuidString: id) { return uuid }
+        let hex = Array(ConversationAttachmentFile.sha256Hex(Data(id.utf8)).prefix(32))
+        let text = [0 ..< 8, 8 ..< 12, 12 ..< 16, 16 ..< 20, 20 ..< 32].map { String(hex[$0]) }.joined(separator: "-")
+        return UUID(uuidString: text) ?? UUID()
+    }
+}

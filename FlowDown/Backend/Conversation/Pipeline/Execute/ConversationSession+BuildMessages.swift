@@ -351,6 +351,7 @@ extension ConversationSession {
     }
 
     func restorePreviousVersion(id versionID: String, for messageIdentifier: Message.ID) {
+        if engine != nil { return FDConvSession.notYet("restore a previous version") }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier), message.role == .assistant else { return }
             var versions = previousVersions(of: message)

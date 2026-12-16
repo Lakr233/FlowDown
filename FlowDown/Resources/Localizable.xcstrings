@@ -68513,6 +68513,52 @@
           }
         }
       }
+    },
+    "This model isn't supported yet in the new conversation engine." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This model isn't supported yet in the new conversation engine."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses Modell wird von der neuen Unterhaltungs-Engine noch nicht unterstützt."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este modelo aún no es compatible con el nuevo motor de conversación."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce modèle n’est pas encore pris en charge par le nouveau moteur de conversation."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルは新しい会話エンジンではまだサポートされていません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델은 아직 새 대화 엔진에서 지원되지 않습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新的对话引擎暂不支持此模型。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

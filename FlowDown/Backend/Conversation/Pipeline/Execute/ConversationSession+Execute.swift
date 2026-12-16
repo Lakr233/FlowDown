@@ -58,6 +58,7 @@ extension ConversationSession {
     /// `resendsLastMessage` says this turn sends the last user message again (Retry); nil takes what Redo (Edit) noted.
     func doInfere(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resendsLastMessage: Bool? = nil, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
+        if let engine { return engine.send(modelID: modelID, object: inputObject, completion: completion) }
         let resending = resendsLastMessage ?? resendsLastMessageOnNextSend
         resendsLastMessageOnNextSend = false
         cancelCurrentTask { [self] in

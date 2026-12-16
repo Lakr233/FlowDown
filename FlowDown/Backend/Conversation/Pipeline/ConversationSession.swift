@@ -12,6 +12,8 @@ final class ConversationSessionManager {
     let executingSessionsPublisher = CurrentValueSubject<Set<Conversation.ID>, Never>([])
     private(set) var streamingSessionTextCount = 0
     private var cancellables: Set<AnyCancellable> = []
+    /// Whether a session made now runs on the 6.0 path (`FDConvSession`): the development switch. Tests set their own.
+    static var usesConversationFile: () -> Bool = { KWWKPathSwitch.isEnabled() }
 
     private init() {
         NotificationCenter.default.publisher(for: SyncEngine.MessageChanged)
@@ -33,7 +35,7 @@ final class ConversationSessionManager {
         #if DEBUG
             ConversationSession.allowedInit = conversationID
         #endif
-        let newSession = Session(id: conversationID)
+        let newSession = Session(id: conversationID, usesConversationFile: Self.usesConversationFile())
         sessions[conversationID] = newSession
         return newSession
     }
@@ -141,6 +143,9 @@ final class ConversationSession: Identifiable {
     var lastSentRequest: PromptCacheSnapshot?
     /// Main thread only: Redo (Edit) of the last user message sets it, and the next `doInfere` takes it for that turn.
     var resendsLastMessageOnNextSend = false
+    /// The 6.0 path, when the session was made with the development switch on: the methods here that read or write
+    /// message rows hand over to it (`if let engine`). Nil on today's path.
+    private(set) var engine: FDConvSession?
 
     private(set) var messages: [Message] = []
     private(set) var attachments: [Message.ID: [Attachment]] = [:]
@@ -160,12 +165,13 @@ final class ConversationSession: Identifiable {
         set { ConversationManager.shared.editConversation(identifier: id) { $0.update(\.shouldAutoRename, to: newValue) } }
     }
 
-    init(id: Conversation.ID) {
+    init(id: Conversation.ID, usesConversationFile: Bool = false) {
         self.id = id
         #if DEBUG
             assert(Self.allowedInit == id)
             Self.allowedInit = nil
         #endif
+        if usesConversationFile { engine = FDConvSession.open(for: self) }
         refreshContentsFromDatabase(sanitizeInterrupted: true)
         updateModels()
     }
@@ -219,6 +225,7 @@ final class ConversationSession: Identifiable {
 
     @discardableResult
     func appendNewMessage(role: Message.Role, _ block: Storage.MessageMakeInitDataBlock? = nil) -> Message {
+        if let engine { return engine.appendRow(role: role, block) }
         let message = sdb.makeMessage(with: id) {
             block?($0)
             $0.update(\.role, to: role)
@@ -239,6 +246,7 @@ final class ConversationSession: Identifiable {
     }
 
     func addAttachments(_ attachments: [RichEditorView.Object.Attachment], to message: Message) {
+        if let engine { return engine.addAttachments(attachments, to: message) }
         let messageID = message.objectId
         let mapped = attachments.map { obj in sdb.attachmentMake(with: messageID, skipSave: true) { self.updateAttachment($0, using: obj) } }
         sdb.attachmentsUpdate(mapped)
@@ -246,6 +254,7 @@ final class ConversationSession: Identifiable {
     }
 
     func updateAttachments(_ attachments: [RichEditorView.Object.Attachment], for message: Message) {
+        if let engine { return engine.updateAttachments(attachments, for: message) }
         let current = self.attachments[message.objectId] ?? []
         for attachment in attachments {
             if let existing = current.first(where: { $0.objectId == attachment.id.uuidString }) { updateAttachment(existing, using: attachment) }
@@ -262,8 +271,18 @@ final class ConversationSession: Identifiable {
 
     func notifyMessagesDidChange(scrolling: Bool = true) { messagesSubject.send((messages, scrolling)) }
 
+    /// The 6.0 path's rows (`FDConvSession`), built from the conversation file: shown as today's rows read from the
+    /// database are. `sent` is a user message just added, as `appendNewMessage` announces one.
+    func showRows(_ rows: [Message], attachments: [Message.ID: [Attachment]], sent: Message?) {
+        messages = rows
+        self.attachments = attachments
+        if let sent { userDidSendMessageSubject.send(sent) }
+        notifyMessagesDidChange()
+    }
+
     func refreshContentsFromDatabase(sanitizeInterrupted: Bool = false) {
         assert(Thread.isMainThread, "refreshContentsFromDatabase must be called on main thread for UI coherence")
+        if let engine { return engine.reload() }
         attachments.removeAll()
         messages = sdb.listMessages(within: id)
         linkedContents.removeAll()
@@ -290,7 +309,11 @@ final class ConversationSession: Identifiable {
         notifyMessagesDidChange()
     }
 
-    @inlinable func save() { sdb.messagePut(messages: messages) }
+    @inlinable func save() {
+        if let engine { return engine.save() }
+        sdb.messagePut(messages: messages)
+    }
+
     @inlinable func message(for id: Message.ID) -> Message? { messages.first { $0.objectId == id } }
     @inlinable func attachments(for messageID: Message.ID) -> [Attachment] { attachments[messageID] ?? [] }
     func stopThinking(for id: Message.ID) { thinkingDurationTimer.removeValue(forKey: id)?.invalidate() }
@@ -302,6 +325,7 @@ final class ConversationSession: Identifiable {
     }
 
     func delete(messageIdentifier: Message.ID) {
+        if let engine { return engine.delete(messageIdentifier) }
         cancelCurrentTask { [self] in
             sdb.deleteSupplementMessage(nextTo: messageIdentifier)
             sdb.delete(messageIdentifier: messageIdentifier)
@@ -310,6 +334,7 @@ final class ConversationSession: Identifiable {
     }
 
     func discard(messageIdentifier: Message.ID) {
+        if engine != nil { return FDConvSession.notYet("discard") }
         sdb.delete(messageIdentifier: messageIdentifier)
         messages.removeAll { $0.objectId == messageIdentifier }
         attachments[messageIdentifier] = nil
@@ -317,6 +342,7 @@ final class ConversationSession: Identifiable {
     }
 
     func deleteCurrentAndAfter(messageIdentifier: Message.ID, completion: @escaping () -> Void = {}) {
+        if engine != nil { return FDConvSession.notYet("delete and after") }
         cancelCurrentTask { [self] in
             sdb.deleteAfter(messageIdentifier: messageIdentifier)
             delete(messageIdentifier: messageIdentifier)
@@ -331,6 +357,7 @@ final class ConversationSession: Identifiable {
     }
 
     func update(messageIdentifier: Message.ID, content: String) {
+        if engine != nil { return FDConvSession.notYet("edit") }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier) else { return }
             message.update(\.document, to: content.nilIfEmpty == nil ? String(localized: "Empty message.") : content)
@@ -340,6 +367,7 @@ final class ConversationSession: Identifiable {
     }
 
     func update(messageIdentifier: Message.ID, reasoningContent: String) {
+        if engine != nil { return FDConvSession.notYet("edit") }
         guard let message = self.message(for: messageIdentifier) else { return }
         message.update(\.reasoningContent, to: reasoningContent)
         sdb.messagePut(messages: [message])
@@ -364,6 +392,7 @@ final class ConversationSession: Identifiable {
     }
 
     func retry(byClearAfter messageIdentifier: Message.ID) {
+        if engine != nil { return FDConvSession.notYet("retry") }
         guard let nearest = nearestUserMessage(beforeOrEqual: messageIdentifier), let modelID = models.chat else { return assertionFailure() }
         var editorObject = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
         editorObject.text = nearest.document

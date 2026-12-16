@@ -7,26 +7,32 @@ import Testing
 
 struct KWWKPathSwitchTests {
     @Test
-    func `the development switch is off by default and turns on by the stored value or the launch argument`() throws {
+    func `the development switch is off by default and turns on by the stored value, the launch argument or FD_KWWK_PATH=1`() throws {
         let suiteName = "KWWKPathSwitchTests.\(UUID().uuidString)"
         let suite = try #require(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
         let storage = UserDefaultKeyValueStorage(suite: suite)
         let app = "/path/to/FlowDown"
 
-        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], storage: storage))
-        #expect(!KWWKPathSwitch.isEnabled(arguments: [], storage: storage))
-        // The test host itself is launched without the argument.
+        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], environment: [:], storage: storage))
+        #expect(!KWWKPathSwitch.isEnabled(arguments: [], environment: [:], storage: storage))
+        // The test host itself is launched without the argument and the variable.
         #expect(!KWWKPathSwitch.isEnabled(storage: storage))
-        #expect(KWWKPathSwitch.isEnabled(arguments: [app, "-FDKWWKPath"], storage: storage))
+        #expect(KWWKPathSwitch.isEnabled(arguments: [app, "-FDKWWKPath"], environment: [:], storage: storage))
         // Only an argument counts, not the executable path.
-        #expect(!KWWKPathSwitch.isEnabled(arguments: ["-FDKWWKPath"], storage: storage))
+        #expect(!KWWKPathSwitch.isEnabled(arguments: ["-FDKWWKPath"], environment: [:], storage: storage))
+        // The environment variable (the simulator tool passes only these), set to 1 and nothing else.
+        #expect(KWWKPathSwitch.isEnabled(arguments: [app], environment: ["FD_KWWK_PATH": "1"], storage: storage))
+        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], environment: ["FD_KWWK_PATH": "0"], storage: storage))
+        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], environment: ["FD_KWWK_PATH": ""], storage: storage))
+        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], environment: ["OTHER": "1"], storage: storage))
 
         KWWKPathSwitch.setEnabled(true, storage: storage)
-        #expect(KWWKPathSwitch.isEnabled(arguments: [app], storage: storage))
+        #expect(KWWKPathSwitch.isEnabled(arguments: [app], environment: [:], storage: storage))
         KWWKPathSwitch.setEnabled(false, storage: storage)
-        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], storage: storage))
-        #expect(KWWKPathSwitch.isEnabled(arguments: [app, "-FDKWWKPath"], storage: storage))
+        #expect(!KWWKPathSwitch.isEnabled(arguments: [app], environment: [:], storage: storage))
+        #expect(KWWKPathSwitch.isEnabled(arguments: [app, "-FDKWWKPath"], environment: [:], storage: storage))
+        #expect(KWWKPathSwitch.isEnabled(arguments: [app], environment: ["FD_KWWK_PATH": "1"], storage: storage))
     }
 
     /// The test target does not link kwwk itself: hosted tests import the modules the app links (one copy of kwwk, the

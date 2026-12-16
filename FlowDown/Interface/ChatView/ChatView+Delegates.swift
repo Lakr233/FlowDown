@@ -39,6 +39,12 @@ extension ChatView: RichEditorView.Delegate {
             return
         }
         let session = ConversationSessionManager.shared.session(for: conversationID)
+        if session.engine != nil, KWWKModelRegistry.unsupported(modelID) == .generatesImages {
+            // The 6.0 path cannot keep a generated image yet (PM decision 3): nothing is sent.
+            parentViewController?.presentNotice(title: "Not Supported", message: "This model isn't supported yet in the new conversation engine.")
+            completion(false)
+            return
+        }
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         completion(true)
         session.doInfere(modelID: modelID, inputObject: object) {}
