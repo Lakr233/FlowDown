@@ -27,7 +27,11 @@ struct ConversationTreeTests {
     }
 
     static func tree(_ entries: [ConversationEntry]) throws -> ConversationTree {
-        ConversationTree(data: try M.file(entries))
+        let file = try M.file(entries)
+        // Every tree built here is also indexed both ways (one walk, and a view per leaf as before): same result.
+        ConversationTreeIndexingTests.expectSameIndexing(file)
+        ConversationTreeIndexingTests.expectWalkMatchesViews(file)
+        return ConversationTree(data: file)
     }
 
     @Test

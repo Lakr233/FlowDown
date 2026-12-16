@@ -1,0 +1,315 @@
+import Foundation
+
+/// The 6.0 path's file store for one conversation: its `.fdconv` package, the file's parsed contents and its tree, and
+/// every write to it (component C1 of the step 2 design).
+///
+/// One writer per package: the session manager hands out one store per conversation and uses it from one place at a
+/// time (no file coordination until iCloud, step 3). The store keeps the file and its tree in step: every write goes to
+/// the file first, then into memory.
+///
+/// Writing rules (mapping v4 / v6):
+/// - A new record's timestamp is `max(now, latest in the file + 1 ms, parent + 1 ms)`, so the newest record is always
+///   the latest in the file and never earlier than its parent.
+/// - After every write, when the file's last line is not on the active branch (compared as `ConversationTree`
+///   describes: the paths without erased and side entries), a `flowdown.select` record is appended under the active
+///   leaf, so pi opens the file on the same branch as FlowDown. A turn that writes a reply with tool calls before
+///   their results defers this to the end of the turn (`append(_:keepingLastLineOnActiveBranch:)`): in between, the
+///   reply holds only unanswered calls, which the tree leaves out as hollow, and a select then would open a branch
+///   beside it.
+///
+/// The database is only read, once: the first open of a conversation that has no package yet converts its rows
+/// (`LegacyConversationConverter`) and leaves them as they are. New records go to the file only.
+public final class FDConvStore {
+    public enum StoreError: Error, Equatable, CustomStringConvertible {
+        /// The conversation was removed in the database: it gets a deletion marker, not a package.
+        case conversationDeleted(String)
+        /// The package's file holds another conversation.
+        case sessionMismatch(existing: String?, expected: String)
+        /// No entry with this id in the file (or, for a parent, earlier in the same write).
+        case unknownEntry(String)
+        /// Not an assistant record with `stopReason` "aborted" that is still there.
+        case notAnInterruptedReply(String)
+        /// Records other than selects and side entries hang below the interrupted reply: replacing it would leave them
+        /// under an erased record.
+        case interruptedReplyContinued(String)
+
+        public var description: String {
+            switch self {
+            case let .conversationDeleted(id): "conversation \(id) was deleted"
+            case let .sessionMismatch(existing, expected): "the package holds conversation \(existing ?? "<no header>"), not \(expected)"
+            case let .unknownEntry(id): "no entry \(id) in the conversation file"
+            case let .notAnInterruptedReply(id): "entry \(id) is not an interrupted reply"
+            case let .interruptedReplyContinued(id): "the conversation continues below the interrupted reply \(id)"
+            }
+        }
+    }
+
+    /// A record to write. The store sets its timestamp.
+    public struct Record: Sendable {
+        public var id: String
+        public var parentId: String?
+        public var fd: EntryFD?
+        public var body: ConversationEntryBody
+
+        public init(id: String = FDConvStore.newId(), parentId: String?, fd: EntryFD? = nil, body: ConversationEntryBody) {
+            self.id = id
+            self.parentId = parentId
+            self.fd = fd
+            self.body = body
+        }
+    }
+
+    public static let interruptedStopReason = "aborted"
+
+    /// Lowercased, as the file header holds it.
+    public let conversationId: String
+    public let packageURL: URL
+    public var jsonlURL: URL { ConversationPackage.jsonlURL(package: packageURL) }
+    public private(set) var contents: ConversationFileContents
+    public private(set) var tree: ConversationTree
+    public var activeLeafId: String? { tree.activeLeafId }
+
+    /// The lines whose entry decodes, and those entries (what the tree is built from), kept beside `contents`.
+    private var treeLines: [ConversationLine] = []
+    private var treeEntries: [ConversationEntry] = []
+    private var latestMilliseconds: Int64?
+    private let now: () -> Date
+
+    /// A new record id: a lowercase UUID.
+    public static func newId() -> String { UUID().uuidString.lowercased() }
+
+    /// `Application Support/Conversations/`. Step 3 moves the root to iCloud.
+    public static func defaultRoot() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("Conversations", isDirectory: true)
+    }
+
+    private init(conversationId: String, packageURL: URL, data: Data, now: @escaping () -> Date) {
+        self.conversationId = conversationId
+        self.packageURL = packageURL
+        self.now = now
+        contents = ConversationFileContents(header: nil, lines: [])
+        tree = ConversationTree(contents: contents)
+        load(data)
+    }
+
+    /// Opens a conversation's package under `root`. When there is none yet: converted from the conversation's database
+    /// rows when `storage` has the conversation (its first open on the 6.0 path; the rows are only read), otherwise a
+    /// new file holding just its header.
+    /// - Parameters:
+    ///   - conversationId: the conversation's id as the database holds it.
+    ///   - creation: the conversation's creation time; it names the package.
+    ///   - localModels: on-device model ids and their names, for the conversion (`legacyModelLookup`).
+    public static func open(
+        conversationId: String,
+        creation: Date,
+        root: URL,
+        storage: Storage? = nil,
+        localModels: [String: String] = [:],
+        now: @escaping () -> Date = { Date() }
+    ) throws -> FDConvStore {
+        let id = conversationId.lowercased()
+        let creationMs = ConversationTimestamp.milliseconds(of: creation)
+        var package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
+        let manager = FileManager.default
+        if !manager.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path) {
+            if let storage, let snapshot = try storage.legacyConversationSnapshot(identifier: conversationId) {
+                let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup(localModels: localModels))
+                if converted.isDeleted { throw StoreError.conversationDeleted(id) }
+                try converted.write(toRoot: root)
+                package = root.appendingPathComponent(converted.relativePath, isDirectory: true)
+            } else {
+                let header = PISessionHeader(id: id, timestamp: ConversationTimestamp.string(milliseconds: creationMs))
+                try ConversationPackage.write(jsonl: ConversationFileWriter.newFile(header: header), attachments: [:], to: package)
+            }
+        }
+        let data = try Data(contentsOf: ConversationPackage.jsonlURL(package: package))
+        let header = ConversationFileContents.parse(data).header?.id
+        if let header, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
+        return FDConvStore(conversationId: id, packageURL: package, data: data, now: now)
+    }
+
+    // MARK: Writing
+
+    /// Appends records in order (a record may hang on one written before it in the same call), then keeps the last
+    /// line on the active branch unless told not to (a turn in progress, see the type's notes; it calls
+    /// `keepLastLineOnActiveBranch()` when it ends). Returns the entries as written.
+    @discardableResult
+    public func append(_ records: [Record], keepingLastLineOnActiveBranch: Bool = true) throws -> [ConversationEntry] {
+        let written = try write(records)
+        if keepingLastLineOnActiveBranch { try keepLastLineOnActiveBranch() }
+        return written
+    }
+
+    @discardableResult
+    public func append(_ record: Record, keepingLastLineOnActiveBranch: Bool = true) throws -> ConversationEntry {
+        try append([record], keepingLastLineOnActiveBranch: keepingLastLineOnActiveBranch)[0]
+    }
+
+    /// The step 1 rule for writers: when pi would open the file somewhere else (its last line, without erased and side
+    /// entries, is not on FlowDown's active branch), a select record under the active leaf. Every write here applies it;
+    /// a turn that deferred it calls this when it ends.
+    public func keepLastLineOnActiveBranch() throws {
+        guard let leaf = tree.activeLeafId else { return }
+        func shown(_ path: [ConversationEntry]) -> [String] {
+            path.filter { !$0.isErased && !ConversationTree.isSideEntry($0) }.map(\.id)
+        }
+        guard shown(tree.path(to: contents.lines.last?.id)) != shown(tree.activePath) else { return }
+        try write([Self.select(under: leaf)])
+    }
+
+    /// Opens the branch that ends at `leafId` (a leaf from `ConversationTree.branches(at:)` or `leafId(below:)`): a
+    /// `flowdown.select` record under it, unless it is the active leaf already.
+    public func select(leaf leafId: String) throws {
+        guard tree.entry(id: leafId) != nil else { throw StoreError.unknownEntry(leafId) }
+        if tree.activeLeafId != leafId { try write([Self.select(under: leafId)]) }
+        try keepLastLineOnActiveBranch()
+    }
+
+    /// Erases entries in place (`ConversationErasure`): the file is rewritten with their content gone. An assistant
+    /// that called tools keeps its calls (and so its results stay answered) unless `dropToolCalls` holds its id.
+    public func erase(_ ids: Set<String>, dropToolCalls: Set<String> = []) throws {
+        try eraseInFile(ids, dropToolCalls: dropToolCalls)
+        try keepLastLineOnActiveBranch()
+    }
+
+    /// "Delete this and after" (Ato 5291): erases the record and every entry below it on every branch, tool calls
+    /// included, so no branch is left hanging under an erased record. The conversation's own side entries below it
+    /// (title `session_info`, `flowdown.meta`) are kept: they describe the conversation, not the branch, and never make
+    /// a branch. Afterwards the active branch ends at the record's parent: a select record under the parent when
+    /// another branch would open otherwise. When the parent keeps other replies (the record was one of several
+    /// branches there), the active branch goes on through the parent to the leaf its remaining branches open at
+    /// (`leafId(below:)`), since a select under the parent itself would make a branch beside them.
+    public func eraseSubtree(from recordId: String) throws {
+        guard let record = tree.entry(id: recordId) else { throw StoreError.unknownEntry(recordId) }
+        let ids = Set(subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id))
+        try eraseInFile(ids, dropToolCalls: ids)
+        if let parent = record.parentId, tree.entry(id: parent) != nil {
+            let leaf = tree.leafId(below: parent) ?? parent
+            if tree.activeLeafId != leaf { try write([Self.select(under: leaf)]) }
+        }
+        try keepLastLineOnActiveBranch()
+    }
+
+    /// Writes the reply received so far when it stops early (background, stop, error): one assistant record with
+    /// `stopReason` "aborted" and its content exactly as given.
+    @discardableResult
+    public func appendInterruptedReply(_ reply: PIAssistantMessage, parentId: String?, id: String = FDConvStore.newId()) throws -> ConversationEntry {
+        var message = reply
+        message.stopReason = Self.interruptedStopReason
+        return try append(Record(id: id, parentId: parentId, body: .message(.assistant(message))))
+    }
+
+    /// The same reply, completed after all: the interrupted record is erased in place (with any select under it) and
+    /// the complete reply written at the same parent, so there is one reply and no extra branch.
+    @discardableResult
+    public func replaceInterruptedReply(_ interruptedId: String, with reply: PIAssistantMessage, id: String = FDConvStore.newId()) throws -> ConversationEntry {
+        guard let interrupted = tree.entry(id: interruptedId), !interrupted.isErased,
+              case let .message(.assistant(message)) = interrupted.body, message.stopReason == Self.interruptedStopReason
+        else { throw StoreError.notAnInterruptedReply(interruptedId) }
+        let below = subtree(of: interruptedId).dropFirst()
+        guard below.allSatisfy({ ConversationTree.isSideEntry($0) || Self.isSelect($0) }) else {
+            throw StoreError.interruptedReplyContinued(interruptedId)
+        }
+        let ids = Set([interruptedId] + below.filter { !Self.describesConversation($0) }.map(\.id))
+        try eraseInFile(ids, dropToolCalls: [interruptedId])
+        let written = try write([Record(id: id, parentId: interrupted.parentId, body: .message(.assistant(reply)))])
+        try keepLastLineOnActiveBranch()
+        return written[0]
+    }
+
+    // MARK: Internals
+
+    static func select(under leafId: String) -> Record {
+        Record(parentId: leafId, body: .custom(customType: ConversationFileFormat.CustomType.select, data: nil))
+    }
+
+    static func isSelect(_ entry: ConversationEntry) -> Bool {
+        if case let .custom(customType, _) = entry.body { return customType == ConversationFileFormat.CustomType.select }
+        return false
+    }
+
+    /// Side entries about the whole conversation: its title and `flowdown.meta`.
+    static func describesConversation(_ entry: ConversationEntry) -> Bool {
+        switch entry.body {
+        case .sessionInfo: true
+        case let .custom(customType, _): customType == ConversationFileFormat.CustomType.meta
+        default: false
+        }
+    }
+
+    /// The entry and every entry below it, the entry first.
+    func subtree(of id: String) -> [ConversationEntry] {
+        guard let root = tree.entry(id: id) else { return [] }
+        var result: [ConversationEntry] = []
+        var seen: Set<String> = []
+        var stack = [root]
+        while let entry = stack.popLast() {
+            guard seen.insert(entry.id).inserted else { continue }
+            result.append(entry)
+            stack.append(contentsOf: tree.children(of: entry.id).reversed())
+        }
+        return result
+    }
+
+    /// `max(now, latest in the file + 1 ms, parent + 1 ms)`.
+    func nextTimestamp(parentId: String?) -> String {
+        var ms = ConversationTimestamp.milliseconds(of: now())
+        if let latestMilliseconds { ms = max(ms, latestMilliseconds + 1) }
+        if let parentId, let parentMs = tree.line(id: parentId)?.timestampMilliseconds { ms = max(ms, parentMs + 1) }
+        return ConversationTimestamp.string(milliseconds: ms)
+    }
+
+    /// Appends each record to the file, then to memory, and rebuilds the tree once. A parent written earlier in the
+    /// same call is older than the latest time, so the time rule holds without the tree.
+    @discardableResult
+    private func write(_ records: [Record]) throws -> [ConversationEntry] {
+        var written: [ConversationEntry] = []
+        var writtenIds: Set<String> = []
+        defer { if !written.isEmpty { rebuildTree() } }
+        for record in records {
+            if let parent = record.parentId, tree.entry(id: parent) == nil, !writtenIds.contains(parent) {
+                throw StoreError.unknownEntry(parent)
+            }
+            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
+            let line = try ConversationLine(encoding: entry)
+            try ConversationFileWriter.append(entry, toFileAt: jsonlURL)
+            contents.lines.append(line)
+            if let decoded = try? line.entry() {
+                treeLines.append(line)
+                treeEntries.append(decoded)
+            }
+            if let ms = line.timestampMilliseconds { latestMilliseconds = max(latestMilliseconds ?? ms, ms) }
+            written.append(entry)
+            writtenIds.insert(entry.id)
+        }
+        return written
+    }
+
+    private func eraseInFile(_ ids: Set<String>, dropToolCalls: Set<String>) throws {
+        guard !ids.isEmpty else { return }
+        let rev = ConversationTimestamp.milliseconds(of: now())
+        let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: jsonlURL), dropToolCalls: dropToolCalls)
+        try erased.write(to: jsonlURL, options: .atomic)
+        load(erased)
+    }
+
+    private func load(_ data: Data) {
+        contents = .parse(data)
+        treeLines = []
+        treeEntries = []
+        var latest = contents.header?.timestampMilliseconds
+        for line in contents.lines {
+            if let ms = line.timestampMilliseconds { latest = max(latest ?? ms, ms) }
+            guard let entry = try? line.entry() else { continue }
+            treeLines.append(line)
+            treeEntries.append(entry)
+        }
+        latestMilliseconds = latest
+        rebuildTree()
+    }
+
+    private func rebuildTree() {
+        tree = ConversationTree(header: contents.header, lines: treeLines, entries: treeEntries)
+    }
+}

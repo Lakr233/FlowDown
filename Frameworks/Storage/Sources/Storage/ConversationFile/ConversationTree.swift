@@ -38,8 +38,14 @@ public struct ConversationTree: Sendable {
     /// Per entry (by position): its place in the canonical line order (`ConversationMerge.ordered`), or -1.
     private var canonicalRank: [Int] = []
 
-    public init(contents: ConversationFileContents) {
-        header = contents.header
+    /// How `indexBranches` finds what the view at a leaf shows. `.sharedWalk` (the default) works it out for every leaf
+    /// in one walk from the roots; `.viewPerLeaf` builds the whole view once per leaf, as step 1 did (quadratic with many
+    /// leaves below a context edit). Both give the same result; tests compare them.
+    enum BranchIndexing { case sharedWalk, viewPerLeaf }
+
+    public init(contents: ConversationFileContents) { self.init(contents: contents, indexing: .sharedWalk) }
+
+    init(contents: ConversationFileContents, indexing: BranchIndexing) {
         var lines: [ConversationLine] = []
         var entries: [ConversationEntry] = []
         for line in contents.lines {
@@ -47,6 +53,12 @@ public struct ConversationTree: Sendable {
             lines.append(line)
             entries.append(entry)
         }
+        self.init(header: contents.header, lines: lines, entries: entries, indexing: indexing)
+    }
+
+    /// Lines already decoded: `entries[i]` is `lines[i].entry()`, and lines whose entry does not decode are left out.
+    init(header: ConversationLine?, lines: [ConversationLine], entries: [ConversationEntry], indexing: BranchIndexing = .sharedWalk) {
+        self.header = header
         self.lines = lines
         self.entries = entries
         var index: [String: Int] = [:]
@@ -58,7 +70,7 @@ public struct ConversationTree: Sendable {
             if let parent = entry.parentId, parent != entry.id { children[parent, default: []].append(position) }
         }
         childIndexes = children
-        let branches = indexBranches()
+        let branches = indexBranches(indexing)
         branchLeaf = branches.leaf
         leadsSomewhere = branches.leads
         canonicalRank = branches.rank
@@ -175,10 +187,12 @@ public struct ConversationTree: Sendable {
     }
 
     /// Works out, bottom-up in canonical order, the leaf every branch opens at and whether it leads somewhere, then the
-    /// active leaf from the roots. Context edits and results that answer nothing are rare: the view is built (once per
-    /// leaf) only for a leaf with a context edit on its path, or a tool result; any other live entry is shown at the end
-    /// of its own branch.
-    func indexBranches() -> (leaf: [Int], leads: [Bool], rank: [Int], activeLeaf: String?) {
+    /// active leaf from the roots. Context edits and results that answer nothing are rare: what the view shows is worked
+    /// out only for a leaf with a context edit on its path, or a tool result; any other live entry is shown at the end
+    /// of its own branch. For those leaves, one walk from the roots finds, per leaf, the deepest entry its view shows
+    /// (`deepestShownDepths`), instead of building the whole view once per leaf (`.viewPerLeaf`, step 1: many leaves
+    /// below a context edit made that quadratic).
+    func indexBranches(_ indexing: BranchIndexing = .sharedWalk) -> (leaf: [Int], leads: [Bool], rank: [Int], activeLeaf: String?) {
         let count = entries.count
         var rank = [Int](repeating: -1, count: count)
         var byRank: [Int] = []
@@ -199,7 +213,22 @@ public struct ConversationTree: Sendable {
             if let parent = parentPosition(position), editOnPath[parent] { edit = true }
             editOnPath[position] = edit
         }
-        // Per leaf: the deepest index on its path of an entry the view shows there (-1: none), and the path's indexes.
+        // Per entry: its depth on its path and, as a leaf, the depth of the deepest entry its view shows (worked out on
+        // first need, in one walk, for every entry a branch can open at: the latest live entry below some entry).
+        var walked: (depth: [Int], deepest: [Int])?
+        func walk() -> (depth: [Int], deepest: [Int]) {
+            var latestLive = [Int](repeating: -1, count: count)
+            var leaves = [Bool](repeating: false, count: count)
+            for position in byRank.reversed() {
+                var latestHere = isLive(position) ? rank[position] : -1
+                for child in childIndexes[entries[position].id] ?? [] { latestHere = max(latestHere, latestLive[child]) }
+                latestLive[position] = latestHere
+                if latestHere >= 0 { leaves[byRank[latestHere]] = true }
+            }
+            return deepestShownDepths(byRank: byRank, isRoot: { parentPosition($0) == nil }, leaves: leaves)
+        }
+        // `.viewPerLeaf`, and leaves the walk does not reach (a parent cycle, damaged files only): per leaf, the deepest
+        // index on its path of an entry the view shows there (-1: none), and the path's indexes.
         var views: [Int: (deepest: Int, indexes: [String: Int])] = [:]
         var shownAtEnd: [Int: Bool] = [:]
         func shows(leaf: Int, below position: Int) -> Bool {
@@ -208,6 +237,13 @@ public struct ConversationTree: Sendable {
                 shownAtEnd[leaf] = shown
                 // The leaf is the entry or below it.
                 if shown { return true }
+            }
+            if indexing == .sharedWalk {
+                if walked == nil { walked = walk() }
+                if let walked, walked.depth[leaf] >= 0, walked.deepest[leaf] >= -1 {
+                    // The entry is on the leaf's path (the leaf is the entry or below it).
+                    return walked.depth[position] <= walked.deepest[leaf]
+                }
             }
             if views[leaf] == nil {
                 let branch = self.path(to: entries[leaf].id)
@@ -270,7 +306,100 @@ public struct ConversationTree: Sendable {
         return false
     }
 
-    /// The last (in file order) session_info name that is not erased.
+    /// One walk from the roots, keeping the path and, per target, the context edits on it (`latestEdits` of the path to
+    /// the entry the walk is at is the last edit of each list). Per entry it reaches: its depth on its path; and for each
+    /// of `leaves`, the depth on its path of the deepest entry `shownEntries(on: path(to: leaf))` shows, or -1 (-2 for
+    /// the others: not worked out). An entry in a parent cycle (damaged files only) is not reached: depth -1.
+    func deepestShownDepths(byRank: [Int], isRoot: (Int) -> Bool, leaves: [Bool]) -> (depth: [Int], deepest: [Int]) {
+        var depth = [Int](repeating: -1, count: entries.count)
+        var deepest = [Int](repeating: -2, count: entries.count)
+        var path: [Int] = []
+        var edits: [String: [Int]] = [:]
+        func editTarget(_ position: Int) -> String? {
+            guard !entries[position].isErased, case let .contextEdit(targetId, _) = entries[position].body else { return nil }
+            return targetId
+        }
+        var work: [(position: Int, entering: Bool)] = byRank.filter(isRoot).reversed().map { ($0, true) }
+        while let step = work.popLast() {
+            let position = step.position
+            guard step.entering else {
+                path.removeLast()
+                if let target = editTarget(position) { edits[target]?.removeLast() }
+                continue
+            }
+            guard depth[position] < 0 else { continue }
+            depth[position] = path.count
+            path.append(position)
+            if let target = editTarget(position) { edits[target, default: []].append(position) }
+            if leaves[position] { deepest[position] = deepestShown(on: path, edits: edits) }
+            work.append((position, false))
+            for child in (childIndexes[entries[position].id] ?? []).reversed() { work.append((child, true)) }
+        }
+        return (depth, deepest)
+    }
+
+    /// `shownEntries(on:)` read from the end of the path up, as far as the deepest entry it shows: the depth of that
+    /// entry, or -1. Tool results are settled at the closest assistant above them (their window, `pairToolCalls`): a
+    /// result shows when that assistant keeps its call; the assistant shows unless it holds only calls and none of them
+    /// is answered below it.
+    /// - Parameters:
+    ///   - path: positions, root first.
+    ///   - edits: per target id, the positions of the context edits on the path that are not erased, the latest last.
+    func deepestShown(on path: [Int], edits: [String: [Int]]) -> Int {
+        var deepest = -1
+        // The results below, up to the next assistant down: their depth and call id; and the ids they answer.
+        var results: [(depth: Int, callId: String)] = []
+        var answered: Set<String> = []
+        for depth in path.indices.reversed() {
+            let position = path[depth]
+            let entry = entries[position]
+            guard Self.isInContext(entry), !Self.isSideEntry(entry) else { continue }
+            if case .contextEdit = entry.body { continue }
+            if entry.message != nil {
+                guard var message = lines[position].json["message"] else { continue }
+                if let edit = edits[entry.id]?.last {
+                    guard let replacement = replacementContent(of: entries[edit]) else { continue }
+                    message = Self.applying(replacement, to: message)
+                }
+                switch message["role"]?.stringValue {
+                case "toolResult":
+                    let callId = message["toolCallId"]?.stringValue
+                    results.append((depth, callId ?? ""))
+                    if let callId { answered.insert(callId) }
+                    continue
+                case "assistant":
+                    var hollow = false
+                    var kept: Set<String> = []
+                    if let content = message["content"]?.arrayValue {
+                        if Self.isCallOnly(message), !content.contains(where: { answered.contains($0["id"]?.stringValue ?? "") }) {
+                            hollow = true
+                        } else {
+                            for block in content where block["type"]?.stringValue == "toolCall" {
+                                let id = block["id"]?.stringValue ?? ""
+                                if answered.contains(id) { kept.insert(id) }
+                            }
+                        }
+                    }
+                    for result in results where kept.contains(result.callId) {
+                        deepest = max(deepest, result.depth)
+                    }
+                    if !hollow { deepest = max(deepest, depth) }
+                    if deepest >= 0 { return deepest }
+                    // A hollow reply: the results above it are in the window of the next assistant up.
+                    results.removeAll()
+                    answered.removeAll()
+                    continue
+                default:
+                    break
+                }
+            }
+            // Shown on any branch: an entry that is not a message, or a message that is neither a reply nor a result.
+            deepest = max(deepest, depth)
+            if results.isEmpty { return deepest }
+        }
+        // Results with no assistant above them answer nothing.
+        return deepest
+    }
     public var title: String? {
         for entry in entries.reversed() where !entry.isErased {
             if case let .sessionInfo(name) = entry.body { return name }
