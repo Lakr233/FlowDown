@@ -29948,6 +29948,12 @@
             "state" : "translated",
             "value" : "不支持"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支援"
+          }
         }
       }
     },
@@ -68556,6 +68562,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "新的对话引擎暂不支持此模型。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新的對話引擎尚不支援此模型。"
           }
         }
       }

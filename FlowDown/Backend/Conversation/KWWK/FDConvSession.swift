@@ -31,6 +31,15 @@ final class FDConvSession: @unchecked Sendable {
     /// Shown instead of sending to a model the 6.0 path cannot run yet: one that makes images (PM decision 3).
     static var unsupportedModelNotice: String { String(localized: "This model isn't supported yet in the new conversation engine.") }
 
+    /// Tells the user a send to such a model was refused. The composer asks before it sends (`ChatView`); a send that
+    /// reaches the engine another way (a link, a shortcut) gets this notice, and nothing is written. Tests count it.
+    static var presentUnsupportedModelNotice: () -> Void = {
+        Indicator.present(title: "Not Supported", message: "This model isn't supported yet in the new conversation engine.", preset: .error)
+    }
+
+    /// Starts the agent's run (`continue()`). Tests stand in for it to make a run fail after part of a reply arrived.
+    static var runAgent: @MainActor (Agent) async throws -> Void = { try await $0.continue() }
+
     let store: FDConvStore
     let conversationId: Conversation.ID
     /// Where kwwk sends a cloud model's requests; tests script it.
@@ -48,7 +57,11 @@ final class FDConvSession: @unchecked Sendable {
     /// filled in and saved off the main thread (compressing a conversation streams its summary into one).
     private let fillingLock = NSLock()
     private var filling: [Row.ID: (row: Row, signature: String?)] = [:]
+    /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
+    /// they were sent for, never to this.
     private var turn: Turn?
+    /// The latest send (`send`): only it clears the session's `currentTask` when it ends.
+    private var latestSendId: UUID?
     /// Attachment bytes by file name: names are content hashes, so a name always holds the same bytes.
     private var attachmentCache: [String: Data] = [:]
     private var backgroundObserver: NSObjectProtocol?
@@ -60,8 +73,9 @@ final class FDConvSession: @unchecked Sendable {
         let fillsLater: Bool
     }
 
-    /// One send, from the user's message to the end of the run. Main thread only.
-    private final class Turn {
+    /// One send, from the user's message to the end of the run. Main thread only (it is handed to kwwk's callbacks, which
+    /// hop to the main thread before they touch it).
+    private final class Turn: @unchecked Sendable {
         let modelID: ModelManager.ModelIdentifier
         /// The record the next one goes under: the send's last record, never the active leaf read again mid-run.
         var parentId: String?
@@ -76,6 +90,8 @@ final class FDConvSession: @unchecked Sendable {
         var failed = false
         var followsToolResults = false
         var generatedImage = false
+        /// The send has ended: events still on their way from its agent change nothing.
+        var ended = false
 
         init(modelID: ModelManager.ModelIdentifier) { self.modelID = modelID }
     }
@@ -296,20 +312,19 @@ final class FDConvSession: @unchecked Sendable {
         default:
             return
         }
-        append(FDConvStore.Record(id: row.objectId, parentId: nextParent, body: body))
+        append(FDConvStore.Record(id: row.objectId, parentId: nextParent, body: body), in: turn)
     }
 
     // MARK: Writing
 
     private var nextParent: String? { turn.map(\.parentId) ?? store.activeLeafId }
 
-    /// Appends a record under the send's last record during a send (and makes it the last), keeping the select rule for
-    /// the end of the send; outside a send under the given parent with the rule applied.
+    /// Appends a record of a send (`turn`) under the send's last record (and makes it the last), keeping the select rule
+    /// for the end of the send; outside a send (nil) under the given parent with the rule applied.
     @discardableResult
-    private func append(_ record: FDConvStore.Record) -> Bool {
+    private func append(_ record: FDConvStore.Record, in turn: Turn?) -> Bool {
         do {
-            try store.append(record, keepingLastLineOnActiveBranch: turn == nil)
-            turn?.parentId = record.id
+            try appendOrThrow(record, in: turn)
             return true
         } catch {
             Logger.app.errorFile("[KWWK] cannot write record \(record.id) of conversation \(conversationId): \(error)")
@@ -317,40 +332,50 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    private func appendOrThrow(_ record: FDConvStore.Record, in turn: Turn?) throws {
+        try store.append(record, keepingLastLineOnActiveBranch: turn == nil)
+        turn?.parentId = record.id
+    }
+
     private static func now() -> Int64 { ConversationTimestamp.milliseconds(of: Date()) }
 
-    /// An editor attachment as the user record's block, its bytes in the package, as the converter writes a row's.
+    /// An editor attachment as the user record's block, its bytes in the package, as the converter writes a row's. Nil
+    /// (logged) when the bytes cannot be stored.
     private func attachmentBlock(_ attachment: RichEditorView.Object.Attachment) -> PIContentBlock? {
         do {
-            let preview = try store.storeAttachment(attachment.previewImage, type: ConversationAttachmentFile.detectType(attachment.previewImage))
-            let suffix = attachment.storageSuffix.nilIfEmpty
-            let description = attachment.textRepresentation.nilIfEmpty
-            let id = attachment.id.uuidString
-            switch attachment.type {
-            case .image:
-                let type = ConversationAttachmentFile.detectType(attachment.imageRepresentation)
-                let fd = BlockFD(
-                    file: try store.storeAttachment(attachment.imageRepresentation, type: type), preview: preview, name: attachment.name,
-                    bytes: Int64(attachment.imageRepresentation.count), description: description, id: id, storageSuffix: suffix,
-                )
-                return .image(PIImageContent(data: "", mimeType: type.mimeType, fd: fd))
-            case .audio:
-                let type = ConversationAttachmentFile.detectType(attachment.imageRepresentation, preferAudio: true)
-                let fd = BlockFD(
-                    kind: "audio", file: try store.storeAttachment(attachment.imageRepresentation, type: type), preview: preview, name: attachment.name,
-                    bytes: Int64(attachment.imageRepresentation.count), description: description, id: id, storageSuffix: suffix,
-                )
-                return .text(PITextContent(text: "", fd: fd))
-            case .text:
-                let fd = BlockFD(
-                    kind: "document", file: try store.storeAttachment(Data(attachment.textRepresentation.utf8), type: ConversationAttachmentFile.text),
-                    preview: preview, name: attachment.name, id: id, storageSuffix: suffix,
-                )
-                return .text(PITextContent(text: "", fd: fd))
-            }
+            return try storedAttachmentBlock(attachment)
         } catch {
             Logger.app.errorFile("[KWWK] cannot store attachment \(attachment.name): \(error)")
             return nil
+        }
+    }
+
+    private func storedAttachmentBlock(_ attachment: RichEditorView.Object.Attachment) throws -> PIContentBlock {
+        let preview = try store.storeAttachment(attachment.previewImage, type: ConversationAttachmentFile.detectType(attachment.previewImage))
+        let suffix = attachment.storageSuffix.nilIfEmpty
+        let description = attachment.textRepresentation.nilIfEmpty
+        let id = attachment.id.uuidString
+        switch attachment.type {
+        case .image:
+            let type = ConversationAttachmentFile.detectType(attachment.imageRepresentation)
+            let fd = BlockFD(
+                file: try store.storeAttachment(attachment.imageRepresentation, type: type), preview: preview, name: attachment.name,
+                bytes: Int64(attachment.imageRepresentation.count), description: description, id: id, storageSuffix: suffix,
+            )
+            return .image(PIImageContent(data: "", mimeType: type.mimeType, fd: fd))
+        case .audio:
+            let type = ConversationAttachmentFile.detectType(attachment.imageRepresentation, preferAudio: true)
+            let fd = BlockFD(
+                kind: "audio", file: try store.storeAttachment(attachment.imageRepresentation, type: type), preview: preview, name: attachment.name,
+                bytes: Int64(attachment.imageRepresentation.count), description: description, id: id, storageSuffix: suffix,
+            )
+            return .text(PITextContent(text: "", fd: fd))
+        case .text:
+            let fd = BlockFD(
+                kind: "document", file: try store.storeAttachment(Data(attachment.textRepresentation.utf8), type: ConversationAttachmentFile.text),
+                preview: preview, name: attachment.name, id: id, storageSuffix: suffix,
+            )
+            return .text(PITextContent(text: "", fd: fd))
         }
     }
 
@@ -368,34 +393,60 @@ final class FDConvSession: @unchecked Sendable {
     // MARK: Sending
 
     /// `doInfere` on this path: stops a send in progress, then sends `object` to `modelID` in the session's task
-    /// (`currentTask`, which Stop and the background expiry cancel; cancelling it aborts the agent).
+    /// (`currentTask`, which Stop and the background expiry cancel; cancelling it aborts the agent). Sends never overlap:
+    /// the new send's task is the session's `currentTask` at once (so Stop, and a send right after it, see it before it
+    /// starts), it stops the send before it and starts when that one has ended, as a send that came after the earlier
+    /// one had started always did. A model the 6.0 path cannot run (one that makes images) is refused here, before
+    /// anything is written.
     func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
         guard let session else { return }
+        if KWWKModelRegistry.unsupported(modelID) == .generatesImages {
+            Logger.app.infoFile("[KWWK] refused a send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID)), which makes images")
+            Self.presentUnsupportedModelNotice()
+            completion()
+            return
+        }
         session.resendsLastMessageOnNextSend = false
-        session.cancelCurrentTask { [self] in
-            guard let session = self.session else { return }
-            Logger.app.infoFile("[KWWK] send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID))")
-            var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-            backgroundTask = UIApplication.shared.beginBackgroundTask { [weak session] in
-                Logger.app.errorFile("background task expired for conversation: \(session?.id.description ?? "unknown")")
-                session?.currentTask?.cancel()
-                UIApplication.shared.endBackgroundTask(backgroundTask)
-                backgroundTask = .invalid
+        let previous = session.currentTask
+        previous?.cancel()
+        let sendId = UUID()
+        latestSendId = sendId
+        session.currentTask = Task { @MainActor [weak self, weak session] in
+            if let previous {
+                Logger.app.infoFile("[KWWK] a send in \(String(describing: session?.id)) waits for the one before it to stop")
+                await previous.value
             }
-            session.currentTask = Task { @MainActor in
-                ConversationSessionManager.shared.markSessionExecuting(self.conversationId)
-                session.showActivity()
-                self.notify()
-                await self.perform(modelID: modelID, object: object)
-                session.currentTask = nil
-                ConversationSessionManager.shared.markSessionCompleted(self.conversationId)
-                ConversationSessionManager.shared.resolvePendingRefresh(for: self.conversationId)
-                completion()
-                if backgroundTask != .invalid {
+            guard let self, let session else { return }
+            var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+            if Task.isCancelled {
+                // Stopped (or followed by another send) before it started: nothing was written or sent; the message
+                // goes back to the composer, as one that could not be written does.
+                Logger.app.infoFile("[KWWK] a send in \(conversationId) was stopped before it started; nothing was written")
+                restoreComposer(with: object)
+            } else {
+                Logger.app.infoFile("[KWWK] send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID))")
+                backgroundTask = UIApplication.shared.beginBackgroundTask { [weak session] in
+                    Logger.app.errorFile("background task expired for conversation: \(session?.id.description ?? "unknown")")
+                    session?.currentTask?.cancel()
                     UIApplication.shared.endBackgroundTask(backgroundTask)
                     backgroundTask = .invalid
                 }
+                ConversationSessionManager.shared.markSessionExecuting(conversationId)
+                session.showActivity()
+                notify()
+                await perform(modelID: modelID, object: object)
+            }
+            if latestSendId == sendId {
+                session.currentTask = nil
+                latestSendId = nil
+            }
+            ConversationSessionManager.shared.markSessionCompleted(conversationId)
+            ConversationSessionManager.shared.resolvePendingRefresh(for: conversationId)
+            completion()
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
             }
         }
     }
@@ -408,15 +459,24 @@ final class FDConvSession: @unchecked Sendable {
         self.turn = turn
         UIApplication.shared.isIdleTimerDisabled = true
         var ran = false
+        var unsaved: UnsavedMessage?
         do {
             ran = try await run(turn, object: object, session: session)
         } catch is InferenceUserCancellationError {
             turn.cancelled = true
         } catch is CancellationError {
             turn.cancelled = true
+        } catch let error as UnsavedMessage {
+            Logger.app.errorFile("[KWWK] the message was not sent, it could not be written: \(error.underlying)")
+            unsaved = error
         } catch {
             Logger.app.errorFile("[KWWK] send failed: \(error)")
             turn.failed = true
+            // What arrived of the reply first, then the error, as for an error the model sends (`endReply`).
+            if let live = turn.live {
+                interrupt(live, turn: turn)
+                turn.live = nil
+            }
             writeError(error.localizedDescription, turn: turn, reply: nil)
         }
         if let live = turn.live {
@@ -430,9 +490,11 @@ final class FDConvSession: @unchecked Sendable {
         do { try store.keepLastLineOnActiveBranch() } catch {
             Logger.app.errorFile("[KWWK] cannot keep the last line on the active branch: \(error)")
         }
-        self.turn = nil
+        turn.ended = true
+        if self.turn === turn { self.turn = nil }
         session.stopThinkingForAll()
         rebuild()
+        if let unsaved { showUnsaved(unsaved, object: object) }
         UIApplication.shared.isIdleTimerDisabled = false
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
@@ -441,6 +503,36 @@ final class FDConvSession: @unchecked Sendable {
 
     private func appendHint(_ text: String) {
         _ = session?.appendNewMessage(role: .hint) { $0.update(\.document, to: text) }
+    }
+
+    /// The user's message or one of its files could not be written (the disk is full, say): nothing was sent.
+    struct UnsavedMessage: LocalizedError {
+        let underlying: Error
+        var errorDescription: String? { underlying.localizedDescription }
+    }
+
+    /// A message that could not be written, as today shows a send that failed: a red error row (in memory only: the file
+    /// cannot take it), and the message back in the composer (`restoreComposer`).
+    private func showUnsaved(_ error: UnsavedMessage, object: RichEditorView.Object) {
+        let row = newRow(.assistant)
+        row.update(\.document, to: ReplyErrorDocument.document(for: error.localizedDescription))
+        tail.append(row)
+        show()
+        restoreComposer(with: object)
+    }
+
+    /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went),
+    /// through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new message there stays.
+    private func restoreComposer(with object: RichEditorView.Object) {
+        let id = conversationId
+        DispatchQueue.main.async {
+            let current = ConversationManager.shared.getRichEditorObject(identifier: id)
+            guard (current?.hasEmptyContent ?? true) || current?.text == object.text else {
+                return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
+            }
+            ConversationManager.shared.setRichEditorObject(identifier: id, object)
+            NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: id)
+        }
     }
 
     private func checkCancelled() throws {
@@ -461,7 +553,7 @@ final class FDConvSession: @unchecked Sendable {
         session.showActivity()
         let sentTimestamp = Date().promptDateTime()
         let attachments = object.attachments.map(ConversationSession.withSendableImage)
-        writeUserMessage(object.text, attachments: attachments, timestamp: sentTimestamp, placement: placement, dependencies: dependencies, turn: turn)
+        try writeUserMessage(object.text, attachments: attachments, timestamp: sentTimestamp, placement: placement, dependencies: dependencies, turn: turn)
         session.applyFallbackTitleIfNeeded()
 
         try checkCancelled()
@@ -469,10 +561,6 @@ final class FDConvSession: @unchecked Sendable {
         if !attachments.isEmpty { session.showActivity(String(localized: "Processing Attachments")) }
         try await session.prepareMCPServersBeforeRun(checkingCancellation: { [self] in try checkCancelled() })
 
-        if KWWKModelRegistry.unsupported(modelID) == .generatesImages {
-            appendHint(Self.unsupportedModelNotice)
-            return false
-        }
         guard let model = KWWKModelRegistry.model(for: modelID) else { throw NSError.localized(String(localized: "Model not found.")) }
 
         let toolSet: ModelToolSet = modelWillExecuteTools ? await ModelToolsManager.shared.makeToolSet() : .empty
@@ -490,7 +578,7 @@ final class FDConvSession: @unchecked Sendable {
             sections[KWWKProjectionBridge.SystemSection.timestamp] = stamp
         }
         let tools = KWWKToolConversion.tools(from: bridge.definitions ?? [])
-        writeSystemRecordIfChanged(sections: sections, tools: tools)
+        writeSystemRecordIfChanged(sections: sections, tools: tools, turn: turn)
         try checkCancelled()
 
         let projection = KWWKProjectionBridge(
@@ -500,21 +588,21 @@ final class FDConvSession: @unchecked Sendable {
         let tree = store.tree
         let output = await Task.detached { await projection.convert(tree) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
-        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager) { [weak self] signal in
+        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager) { [weak turn] signal in
             guard case .generatedImage = signal else { return }
-            Task { @MainActor in self?.turn?.generatedImage = true }
+            Task { @MainActor in turn?.generatedImage = true }
         }
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
         )
         bridge.install(into: &options)
         let agent = Agent(options: options)
-        let unsubscribe = agent.subscribe { [weak self] event, _ in await self?.receive(event) }
+        let unsubscribe = agent.subscribe { [weak self] event, _ in await self?.receive(event, turn: turn) }
         defer { unsubscribe() }
         try checkCancelled()
         session.showActivity()
         try await withTaskCancellationHandler {
-            try await agent.continue()
+            try await Self.runAgent(agent)
         } onCancel: {
             agent.abort()
         }
@@ -523,11 +611,14 @@ final class FDConvSession: @unchecked Sendable {
 
     /// The user's message: its files in the package, the context block holding the timestamp prefix it is sent with (when
     /// the context goes in the user message), its text, and the timestamp in `fd.promptTimestamp` as today's row keeps it.
+    /// Throws `UnsavedMessage`, before the record is written, when a file cannot be stored, and when the record cannot be
+    /// written: the send then stops (`showUnsaved`).
     private func writeUserMessage(
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
         dependencies: ConversationSystemPromptBuilder.Dependencies, turn: Turn,
-    ) {
-        var blocks = attachments.compactMap(attachmentBlock)
+    ) throws {
+        var blocks: [PIContentBlock]
+        do { blocks = try attachments.map(storedAttachmentBlock) } catch { throw UnsavedMessage(underlying: error) }
         if placement == .finalUserMessage, let stamp = timestamp.nilIfEmpty.flatMap({ dependencies.messageTimestampProvider?($0).nilIfEmpty }) {
             let context = ConversationSystemPromptBuilder.contextSection([stamp])
             blocks.append(.text(PITextContent(text: context, fd: BlockFD(kind: KWWKProjectionBridge.contextBlockKind))))
@@ -537,7 +628,9 @@ final class FDConvSession: @unchecked Sendable {
         row.update(\.document, to: text)
         session?.recordPromptTimestamp(timestamp, on: row)
         let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(promptTimestamp: timestamp.nilIfEmpty))
-        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message))))
+        do { try appendOrThrow(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message))), in: turn) } catch {
+            throw UnsavedMessage(underlying: error)
+        }
         tail.append(row)
         if !attachments.isEmpty { tailAttachments[row.objectId] = displayAttachments(attachments, rowId: row.objectId, creation: row.creation) }
         show(sent: row)
@@ -545,7 +638,7 @@ final class FDConvSession: @unchecked Sendable {
 
     /// One system record when the sections or the tools of this request differ from what the file holds on the branch
     /// (mapping v6): the sections that changed (null for one no longer sent) and the tools added and removed.
-    private func writeSystemRecordIfChanged(sections: [String: String], tools: [KWWKAI.Tool]) {
+    private func writeSystemRecordIfChanged(sections: [String: String], tools: [KWWKAI.Tool], turn: Turn) {
         var recorded: [String: String] = [:]
         var declarations: [KWWKAI.Message] = []
         for message in store.tree.projection().messages where message["role"]?.stringValue == "system" {
@@ -568,14 +661,15 @@ final class FDConvSession: @unchecked Sendable {
             toolsRemoved: toolChanges.toolsRemoved.isEmpty ? nil : toolChanges.toolsRemoved.map(ConversationJSON.string),
             timestamp: Self.now(),
         )
-        append(FDConvStore.Record(parentId: nextParent, body: .message(.system(system))))
+        append(FDConvStore.Record(parentId: turn.parentId, body: .message(.system(system))), in: turn)
     }
 
     // MARK: Events
 
+    /// An event of the agent run for `turn` (the turn the run was started for, never whatever send is current).
     @MainActor
-    private func receive(_ event: AgentEvent) {
-        guard let turn, let session else { return }
+    private func receive(_ event: AgentEvent, turn: Turn) {
+        guard !turn.ended, let session else { return }
         switch event {
         case .turnStart:
             session.showActivity()
@@ -593,7 +687,9 @@ final class FDConvSession: @unchecked Sendable {
             }
         case .streamRewind:
             guard let live = turn.live else { return }
-            // kwwk retries the request: the half received is dropped from the screen (and never written).
+            // kwwk retries the request: the half received is dropped from the screen and never written. The reply goes on
+            // in the same row when kwwk asks again (`startReply`), and a record written for it as the app went to the
+            // background stays with it, to be replaced in place when the reply ends (or erased, see `interrupt`).
             session.stopThinking(for: live.row.objectId)
             live.row.update(\.document, to: "")
             live.row.update(\.reasoningContent, to: "")
@@ -619,6 +715,12 @@ final class FDConvSession: @unchecked Sendable {
 
     private func startReply(_ message: KWWKAI.AssistantMessage, turn: Turn) {
         if let live = turn.live {
+            guard let partial = live.partial, Self.hasReceived(partial) else {
+                // kwwk asks again after `streamRewind`: the same reply, in the same row, with the record written for it as
+                // the app went to the background (`interruptedId`), which its end replaces in place.
+                update(live, with: message)
+                return
+            }
             // A reply that never ended (a run that failed mid-stream): what arrived is kept.
             interrupt(live, turn: turn)
         }
@@ -743,10 +845,10 @@ final class FDConvSession: @unchecked Sendable {
                 turn.parentId = row.objectId
             } catch {
                 Logger.app.errorFile("[KWWK] cannot replace the interrupted reply \(interruptedId): \(error)")
-                append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))))
+                append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
             }
         } else {
-            append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))))
+            append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
         }
         // The row as the file shows it: a reply that only called tools shows nothing.
         let shownText = Self.text(of: content)
@@ -767,10 +869,12 @@ final class FDConvSession: @unchecked Sendable {
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
         guard let received = final ?? live.partial, Self.hasReceived(received) else {
             dropRow(live.row)
-            if let kept = live.interruptedId {
-                // Nothing arrived after kwwk retried the request: what was written as the app went to the background
-                // stays the reply, and the send goes on below it.
-                turn.parentId = kept
+            if let stale = live.interruptedId {
+                // What was written as the app went to the background was dropped when kwwk asked again (`streamRewind`),
+                // and nothing came after: that half is not kept either. The send goes on below the turn's last record.
+                do { try store.erase([stale]) } catch {
+                    Logger.app.errorFile("[KWWK] cannot erase the reply written before kwwk asked again: \(error)")
+                }
                 live.interruptedId = nil
             }
             return
@@ -841,7 +945,7 @@ final class FDConvSession: @unchecked Sendable {
             stopReason: "error", errorMessage: description, timestamp: Self.now(), fd: MessageFD(modelId: turn.modelID),
         )
         session?.encodeAdditionalInfoAndAttachToMessage(row, dic: [FDConvDisplayRows.Key.modelId: turn.modelID])
-        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))))
+        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.assistant(message))), in: turn)
         tail.append(row)
         show()
     }
@@ -898,7 +1002,7 @@ final class FDConvSession: @unchecked Sendable {
             toolCallId: result.toolCallId, toolName: shownName, content: [.text(PITextContent(text: modelText))], details: details,
             isError: outcome?.isError ?? result.isError, timestamp: Self.now(),
         )
-        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.toolResult(record))))
+        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.toolResult(record))), in: turn)
         row.update(\.toolStatus, to: .init(name: shownName, state: state, message: message))
         if modelText != message { session?.recordModelOutput(modelText, on: row) }
         if let outcome, !outcome.attachments.isEmpty {
@@ -917,7 +1021,7 @@ final class FDConvSession: @unchecked Sendable {
         if let group { session?.markToolCallGroup(group, on: row) }
         let blocks = files.compactMap(attachmentBlock) + [.text(PITextContent(text: summary))]
         let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(attachmentHolder: true, toolCallGroup: group))
-        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message))))
+        append(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message))), in: turn)
         tail.append(row)
         tailAttachments[row.objectId] = displayAttachments(files, rowId: row.objectId, creation: row.creation)
     }
@@ -929,7 +1033,7 @@ final class FDConvSession: @unchecked Sendable {
         guard !added.isEmpty || !removed.isEmpty else { return }
         Logger.app.infoFile("[KWWK] kwwk declared \(added.count) tools added and \(removed.count) removed")
         let record = PISystemMessage(content: .text(""), toolsAdded: added.isEmpty ? nil : added, toolsRemoved: removed.isEmpty ? nil : removed, timestamp: Self.now())
-        append(FDConvStore.Record(parentId: turn.parentId, body: .message(.system(record))))
+        append(FDConvStore.Record(parentId: turn.parentId, body: .message(.system(record))), in: turn)
     }
 
     // MARK: Helpers

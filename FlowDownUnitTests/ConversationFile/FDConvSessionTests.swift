@@ -73,12 +73,12 @@ struct FDConvSessionTests {
     @MainActor
     static func run(
         tools: [any ModelTool] = [], requiresConfirmation: Bool = false, dynamicInfo: Bool = false, capabilities: Set<ModelCapabilities> = [.tool, .visual],
-        script: Script, _ body: @MainActor (Harness) async throws -> Void,
+        bodyFields: String = "", script: Script, _ body: @MainActor (Harness) async throws -> Void,
     ) async throws {
         let manager = ModelManager.shared
         let model = CloudModel(
-            deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, context: .medium_64k,
-            capabilities: capabilities, response_format: .chatCompletions,
+            deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, bodyFields: bodyFields,
+            context: .medium_64k, capabilities: capabilities, response_format: .chatCompletions,
         )
         manager.insertCloudModel(model)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-session-\(UUID().uuidString)", isDirectory: true)
@@ -159,12 +159,15 @@ struct FDConvSessionTests {
     // MARK: Scripted Model
 
     /// kwwk's HTTP seam with a scripted chat completions model: request `n` gets reply `n`, then "Done.". A held reply
-    /// sends its first chunks and waits for `release()` before the rest.
+    /// sends its first chunks and waits for `release()` before the rest. A lost reply sends its chunks and then the
+    /// connection drops (a transport error, which kwwk asks again for: `streamRewind`, then the next reply).
     final class Script: HTTPClient, @unchecked Sendable {
         enum Reply {
             case stream([String])
             case held([String], then: [String])
             case status(Int, String)
+            case lost([String])
+            case heldThenLost([String])
         }
 
         private let lock = NSLock()
@@ -214,22 +217,33 @@ struct FDConvSessionTests {
                     for chunk in chunks { continuation.yield(Data(chunk.utf8)) }
                     continuation.finish()
                 })
+            case let .lost(chunks):
+                return (Self.ok(url), AsyncThrowingStream { continuation in
+                    for chunk in chunks { continuation.yield(Data(chunk.utf8)) }
+                    continuation.finish(throwing: URLError(.networkConnectionLost))
+                })
             case let .held(first, rest):
-                lock.withLock { released = false }
-                let stream = AsyncThrowingStream<Data, Swift.Error> { continuation in
-                    let task = Task {
-                        for chunk in first { continuation.yield(Data(chunk.utf8)) }
-                        await self.waitForRelease()
-                        if Task.isCancelled { return continuation.finish(throwing: CancellationError()) }
-                        for chunk in rest { continuation.yield(Data(chunk.utf8)) }
-                        continuation.finish()
-                    }
-                    continuation.onTermination = { [weak self] _ in
-                        task.cancel()
-                        self?.release()
-                    }
+                return (Self.ok(url), held(first, then: rest, lost: false))
+            case let .heldThenLost(first):
+                return (Self.ok(url), held(first, then: [], lost: true))
+            }
+        }
+
+        private func held(_ first: [String], then rest: [String], lost: Bool) -> AsyncThrowingStream<Data, Swift.Error> {
+            lock.withLock { released = false }
+            return AsyncThrowingStream<Data, Swift.Error> { continuation in
+                let task = Task {
+                    for chunk in first { continuation.yield(Data(chunk.utf8)) }
+                    await self.waitForRelease()
+                    if Task.isCancelled { return continuation.finish(throwing: CancellationError()) }
+                    for chunk in rest { continuation.yield(Data(chunk.utf8)) }
+                    if lost { return continuation.finish(throwing: URLError(.networkConnectionLost)) }
+                    continuation.finish()
                 }
-                return (Self.ok(url), stream)
+                continuation.onTermination = { [weak self] _ in
+                    task.cancel()
+                    self?.release()
+                }
             }
         }
 
@@ -421,6 +435,142 @@ struct FDConvSessionTests {
         }
     }
 
+    /// kwwk asks again after the connection dropped mid-reply (`streamRewind`): the half that arrived is dropped and
+    /// never written; the reply asked for again is the one reply.
+    @Test @MainActor
+    func `kwwk asks again mid-reply: the half that arrived is never written`() async throws {
+        let script = Script([.lost([Script.chunk(["role": "assistant", "content": "Hel"])]), .stream(Script.text("Hello world"))])
+        try await Self.run(script: script) { h in
+            try await h.sendAndWait("Say hello.")
+            #expect(h.script.bodies.count == 2, "kwwk asked again")
+            #expect(h.records == ["user Say hello.", "assistant stop Hello world"], "\(h.records)")
+            #expect(h.store.tree.entries.filter { Self.reply($0) != nil }.count == 1, "nothing else was ever written for the reply")
+            #expect(h.rows == ["user Say hello.", "assistant Hello world"], "\(h.rows)")
+            #expect(h.databaseRows.messages == 0)
+        }
+    }
+
+    /// The app went to the background mid-reply (what arrived is written), then the connection dropped and kwwk asked
+    /// again: the reply asked for again replaces the record in place. One reply under the message, no reply under the
+    /// half, and a reopened session shows the one.
+    @Test @MainActor
+    func `kwwk asks again after a background write: the reply replaces it in place`() async throws {
+        let script = Script([.heldThenLost([Script.chunk(["role": "assistant", "content": "Hello"])]), .stream(Script.text("Hello world"))])
+        try await Self.run(script: script) { h in
+            let finished = h.send("Say hello.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.role == .assistant && $0.document == "Hello" } }
+            Self.goToBackgroundAndBack()
+            try await ConvTest.waitUntil { h.records == ["user Say hello.", "assistant aborted Hello"] }
+            h.script.release()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            #expect(h.script.bodies.count == 2, "kwwk asked again")
+            #expect(h.records == ["user Say hello.", "assistant stop Hello world"], "\(h.records)")
+            let tree = h.store.tree
+            let live = tree.entries.filter { !$0.isErased && Self.reply($0) != nil }
+            #expect(live.count == 1, "one reply in the whole file: \(live.map(Self.describe))")
+            let user = try #require(tree.activePath.first { if case .message(.user) = $0.body { true } else { false } })
+            #expect(tree.children(of: user.id).filter { !$0.isErased }.count == 1, "no extra branch under the message")
+            #expect(h.rows == ["user Say hello.", "assistant Hello world"], "\(h.rows)")
+            h.reopen()
+            #expect(h.rows == ["user Say hello.", "assistant Hello world"], "\(h.rows)")
+        }
+    }
+
+    /// The same, but the request asked again fails before anything arrives: the half written as the app went to the
+    /// background is erased (it was dropped), and the error follows the message.
+    @Test @MainActor
+    func `kwwk asks again after a background write and nothing arrives: the half is erased`() async throws {
+        let script = Script([
+            .heldThenLost([Script.chunk(["role": "assistant", "content": "Hello"])]),
+            .status(400, #"{"error":{"message":"Bad request from the scripted model."}}"#),
+        ])
+        try await Self.run(script: script) { h in
+            let finished = h.send("Say hello.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.role == .assistant && $0.document == "Hello" } }
+            Self.goToBackgroundAndBack()
+            try await ConvTest.waitUntil { h.records == ["user Say hello.", "assistant aborted Hello"] }
+            h.script.release()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            #expect(h.script.bodies.count == 2, "kwwk asked again")
+            let records = h.records
+            #expect(records.count == 2 && records.first == "user Say hello." && records.last?.hasPrefix("assistant error ") == true, "\(records)")
+            let live = h.store.tree.entries.filter { !$0.isErased && Self.reply($0) != nil }
+            #expect(live.count == 1 && live.first.flatMap(Self.reply)?.stopReason == "error", "\(live.map(Self.describe))")
+        }
+    }
+
+    // MARK: Overlapping Sends
+
+    /// A send while another is in progress (a link sending as the composer does, a double tap): the first stops, its
+    /// half and the stop hint are written, then the second is sent and answered. Each run writes its own records.
+    @Test @MainActor
+    func `a send during a send: the first stops, then the second runs`() async throws {
+        let script = Script([
+            .held([Script.chunk(["role": "assistant", "content": "Hello"])], then: [Script.chunk([:], finish: "stop"), Script.done]),
+            .stream(Script.text("Second reply.")),
+        ])
+        try await Self.run(script: script) { h in
+            let first = h.send("First.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.role == .assistant && $0.document == "Hello" } }
+            let second = h.send("Second.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { first.value && second.value }
+            let cancelled = InferenceUserCancellationError().localizedDescription
+            #expect(
+                h.records == ["user First.", "assistant aborted Hello", "hint \(cancelled)", "user Second.", "assistant stop Second reply."],
+                "\(h.records)",
+            )
+            #expect(h.rows == ["user First.", "assistant Hello", "hint \(cancelled)", "user Second.", "assistant Second reply."], "\(h.rows)")
+            #expect(h.script.bodies.count == 2)
+            #expect(h.session.currentTask == nil)
+            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
+        }
+    }
+
+    /// Two sends at once: the first is stopped before it starts, so nothing of it is written or sent; its message goes
+    /// back to the composer. The second is sent.
+    @Test @MainActor
+    func `two sends at once: the first is not sent and goes back to the composer`() async throws {
+        try await Self.run(script: Script([.stream(Script.text("Second reply."))])) { h in
+            let id = h.conversation.id
+            ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+            defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+            let first = h.send("First.")
+            let second = h.send("Second.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { first.value && second.value }
+            #expect(h.records == ["user Second.", "assistant stop Second reply."], "\(h.records)")
+            #expect(h.script.bodies.count == 1)
+            #expect(h.session.currentTask == nil)
+            try await ConvTest.waitUntil { ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "First." }
+        }
+    }
+
+    // MARK: Models The Path Does Not Run
+
+    /// A send to a model that makes images that does not come through the composer's question (a link, a shortcut):
+    /// refused in the engine with the notice, before anything is written; no request, no title.
+    @Test @MainActor
+    func `an image model is refused in the engine and nothing is written`() async throws {
+        try await Self.run(bodyFields: #"{"modalities":["image","text"]}"#, script: Script([])) { h in
+            #expect(KWWKModelRegistry.unsupported(h.modelID) == .generatesImages)
+            final class Count { var value = 0 }
+            let notices = Count()
+            let original = FDConvSession.presentUnsupportedModelNotice
+            FDConvSession.presentUnsupportedModelNotice = { notices.value += 1 }
+            defer { FDConvSession.presentUnsupportedModelNotice = original }
+            let title = ConversationManager.shared.conversation(identifier: h.conversation.id)?.title
+            let finished = h.send("Draw a cat.")
+            try await ConvTest.waitUntil { finished.value }
+            #expect(notices.value == 1)
+            #expect(h.records.isEmpty, "\(h.records)")
+            #expect(h.store.tree.entries.filter { if case .message = $0.body { true } else { false } }.isEmpty)
+            #expect(h.rows.isEmpty, "\(h.rows)")
+            #expect(h.script.bodies.isEmpty)
+            #expect(ConversationManager.shared.conversation(identifier: h.conversation.id)?.title == title)
+            #expect(h.session.currentTask == nil)
+            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
+        }
+    }
+
     // MARK: Errors
 
     /// The model answers with an error: today's error reply is written (stop reason "error", the description in
@@ -437,6 +587,91 @@ struct FDConvSessionTests {
             let row = try #require(h.session.messages.last)
             #expect(row.role == .assistant && ReplyErrorDocument.description(in: row.document) != nil, "\(row.document)")
             #expect(h.script.bodies.count == 1, "no retry for a 400")
+        }
+    }
+
+    /// The run throws after part of the reply arrived: what arrived is written first, then the error under it, in the
+    /// order an error the model sends gets.
+    @Test @MainActor
+    func `a run that throws mid-reply: the half first, then the error`() async throws {
+        struct Broken: LocalizedError { var errorDescription: String? { "The run broke." } }
+        final class Running: @unchecked Sendable {
+            var agent: Agent?
+            var task: Task<Void, Error>?
+        }
+        let script = Script([.held([Script.chunk(["role": "assistant", "content": "Hello"])], then: [Script.chunk([:], finish: "stop"), Script.done])])
+        try await Self.run(script: script) { h in
+            let running = Running()
+            let original = FDConvSession.runAgent
+            FDConvSession.runAgent = { agent in
+                running.agent = agent
+                running.task = Task { try await agent.continue() }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.role == .assistant && $0.document == "Hello" } }
+                throw Broken()
+            }
+            defer { FDConvSession.runAgent = original }
+            try await h.sendAndWait("Say hello.")
+            running.agent?.abort()
+            h.script.release()
+            _ = await running.task?.result
+            let records = h.records
+            #expect(records.count == 3 && records.prefix(2) == ["user Say hello.", "assistant aborted Hello"], "\(records)")
+            #expect(records.last?.hasPrefix("assistant error ") == true, "\(records)")
+            #expect(Self.replies(h.store.tree).last?.errorMessage == "The run broke.")
+            #expect(h.store.tree.entries.filter { !$0.isErased && Self.reply($0) != nil }.count == 2)
+        }
+    }
+
+    /// The user's message cannot be written (the file refuses it): nothing is sent, a red error row says why, and the
+    /// message is back in the composer. It is not kept: the next send that works shows the file without it.
+    @Test @MainActor
+    func `the message cannot be written: not sent, an error row, back in the composer`() async throws {
+        try await Self.run(script: Script([])) { h in
+            let id = h.conversation.id
+            ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+            defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+            let file = h.store.jsonlURL
+            let manager = FileManager.default
+            try manager.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+            let finished = h.send("Hello.")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+            #expect(h.script.bodies.isEmpty, "nothing was sent")
+            #expect(h.records.isEmpty, "\(h.records)")
+            let row = try #require(h.session.messages.last)
+            #expect(h.session.messages.count == 1 && row.role == .assistant && ReplyErrorDocument.description(in: row.document) != nil, "\(h.rows)")
+            try await ConvTest.waitUntil { ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "Hello." }
+            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
+
+            try await h.sendAndWait("Hello.")
+            #expect(h.records == ["user Hello.", "assistant stop Done."], "\(h.records)")
+            #expect(h.rows == ["user Hello.", "assistant Done."], "\(h.rows)")
+        }
+    }
+
+    /// A file of the message cannot be stored: the same, the file back in the composer with the text.
+    @Test @MainActor
+    func `an attachment cannot be stored: not sent, an error row, back in the composer`() async throws {
+        try await Self.run(script: Script([])) { h in
+            let id = h.conversation.id
+            ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+            defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+            let folder = ConversationPackage.attachmentURL(package: h.store.packageURL, fileName: "x").deletingLastPathComponent()
+            let manager = FileManager.default
+            try? manager.removeItem(at: folder)
+            #expect(manager.createFile(atPath: folder.path, contents: Data()), "a file where the attachments folder goes")
+            defer { try? manager.removeItem(at: folder) }
+            let finished = h.send("Look.", attachments: [ConvTest.imageAttachment()])
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            #expect(h.script.bodies.isEmpty, "nothing was sent")
+            #expect(h.records.isEmpty, "\(h.records)")
+            let row = try #require(h.session.messages.last)
+            #expect(h.session.messages.count == 1 && row.role == .assistant && ReplyErrorDocument.description(in: row.document) != nil, "\(h.rows)")
+            try await ConvTest.waitUntil {
+                let object = ConversationManager.shared.getRichEditorObject(identifier: id)
+                return object?.text == "Look." && object?.attachments.count == 1
+            }
+            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
         }
     }
 
