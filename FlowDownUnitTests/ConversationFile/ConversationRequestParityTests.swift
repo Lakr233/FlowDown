@@ -42,10 +42,11 @@ struct ConversationRequestParityTests {
         return copy
     }
 
-    /// Inserts the rows into the app database under `conversationId` with fresh ids; times, roles, payloads, metadata
-    /// and removed flags are kept.
+    /// Inserts the rows into the app database under `conversationId` with fresh ids (the attachments keep theirs with
+    /// `keepingAttachmentIds`, which must then be new to the database); times, roles, payloads, metadata and removed
+    /// flags are kept, and the attachments go in in the snapshot's order.
     @MainActor
-    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, storage: Storage = sdb) {
+    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, storage: Storage = sdb, keepingAttachmentIds: Bool = false) {
         var ids: [String: String] = [:]
         var messages: [Message] = []
         for row in snapshot.messages {
@@ -70,7 +71,7 @@ struct ConversationRequestParityTests {
         for row in snapshot.attachments {
             guard let messageId = ids[row.messageId] else { continue }
             let attachment = storage.attachmentMake(with: messageId, skipSave: true)
-            attachment.objectId = UUID().uuidString
+            attachment.objectId = keepingAttachmentIds ? row.objectId : UUID().uuidString
             attachment.type = row.type
             attachment.name = row.name
             attachment.storageSuffix = row.storageSuffix
@@ -128,14 +129,18 @@ struct ConversationRequestParityTests {
         return result + rest
     }
 
-    /// Builds both requests for every configuration and returns where they differ. Writes both sides for inspection.
+    /// Builds both requests for every configuration and returns where they differ, and today's request bytes for each
+    /// configuration. Writes both sides for inspection.
     @MainActor
-    static func compare(_ name: String, _ source: LegacyConversationSnapshot) async throws -> (mismatches: [Mismatch], keyOrderOnly: Int, converted: ConvertedConversation) {
+    static func compare(
+        _ name: String, _ source: LegacyConversationSnapshot, keepingAttachmentIds: Bool = false,
+    ) async throws -> (mismatches: [Mismatch], keyOrderOnly: Int, converted: ConvertedConversation, today: [(configuration: Configuration, bytes: Data)]) {
         var mismatches: [Mismatch] = []
         var keyOrderOnly = 0
         var converted: ConvertedConversation?
+        var today: [(configuration: Configuration, bytes: Data)] = []
         try await ConvTest.withSession(title: "Parity \(name)") { conversation, session in
-            insert(source, into: conversation.id)
+            insert(source, into: conversation.id, keepingAttachmentIds: keepingAttachmentIds)
             // The snapshot is taken before the session sanitizes interrupted tools, as a migration would see the rows.
             let snapshot = try #require(try sdb.legacyConversationSnapshot(identifier: conversation.id))
             #expect(snapshot.messages.count == source.messages.count && snapshot.attachments.count == source.attachments.count)
@@ -158,6 +163,7 @@ struct ConversationRequestParityTests {
                 let ours = await renderer.render(projection)
                 let appBytes = try ConversationRequestRenderer.encoded(app)
                 let fileBytes = try ConversationRequestRenderer.encoded(ours)
+                today.append((configuration, appBytes))
                 try appBytes.write(to: directory.appendingPathComponent("\(configuration).app.json"))
                 try fileBytes.write(to: directory.appendingPathComponent("\(configuration).file.json"))
                 guard appBytes != fileBytes else { continue }
@@ -175,7 +181,7 @@ struct ConversationRequestParityTests {
                 ))
             }
         }
-        return (mismatches, keyOrderOnly, try #require(converted))
+        return (mismatches, keyOrderOnly, try #require(converted), today)
     }
 
     @MainActor
@@ -209,6 +215,36 @@ struct ConversationRequestParityTests {
         welcome.add("user", "Hi", metadata: ["prompt_timestamp": LegacyScenarios.promptTimestamp])
         welcome.add("assistant", "   ", reasoning: "Whitespace only.")
         try await Self.expectSame("welcome", welcome)
+    }
+
+    /// Ato 5332: an image and an audio clip of one message with the same creation time, the image inserted first and its
+    /// id sorting after the audio's. Today's request sends the image first (`attachment(for:)` leaves ties in database
+    /// order); the file keeps that order and its request is today's, byte for byte, in every configuration.
+    @Test @MainActor
+    func `attachments with the same time: the file and its request keep today's database order, not id order`() async throws {
+        // Fresh ids each run (the app database is shared), the image's sorting after the audio's.
+        let suffix = String(UUID().uuidString.dropFirst(8))
+        let (factory, ids) = LegacyScenarios.tiedAttachments(imageId: "FFFFFFFF" + suffix, audioId: "00000000" + suffix)
+        let expected = [ids["image"]!, ids["audio"]!]
+        let result = try await Self.compare("tied-attachments", Self.withRenderableImages(factory).snapshot, keepingAttachmentIds: true)
+        for mismatch in result.mismatches {
+            Issue.record("tied-attachments: \(mismatch)")
+        }
+        let lines = ConversationFileContents.parse(result.converted.jsonl).lines
+        let question = try #require(lines.first { $0.json["message"]?["role"]?.stringValue == "user" })
+        let blocks = question.json["message"]?["content"]?.arrayValue ?? []
+        #expect(blocks.compactMap { $0["fd"]?["id"]?.stringValue } == expected, "the file: the image, then the audio")
+        let projected = ConversationTree(data: result.converted.jsonl).projection().messages.first { $0["role"]?.stringValue == "user" }
+        #expect((projected?["content"]?.arrayValue ?? []).compactMap { $0["fd"]?["id"]?.stringValue } == expected, "the projection: the image, then the audio")
+        #expect(result.today.count == Configuration.all.count)
+        for (configuration, bytes) in result.today {
+            let elements = Self.elements(bytes)
+            let image = elements.firstIndex { $0.contains("tied-image") }
+            let audio = elements.firstIndex { $0.contains("tied-audio") }
+            #expect(image != nil && audio != nil && image! < audio!, "\(configuration): today sends the image first (image \(String(describing: image)), audio \(String(describing: audio)))")
+        }
+        let identical = Configuration.all.count - result.mismatches.count - result.keyOrderOnly
+        FDConv.report("fdconv parity tied-attachments: \(identical)/\(Configuration.all.count) configurations byte-identical, \(result.mismatches.count) different; image before audio in today's request and the file")
     }
 
     /// Ato 5198: today nothing is sent for a tool or web search row without a `tool_request`; the legacy step the file

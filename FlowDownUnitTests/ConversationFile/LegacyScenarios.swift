@@ -211,6 +211,22 @@ enum LegacyScenarios {
         return (f, ids)
     }
 
+    /// Ato 5332: a user message with an image and an audio clip of the same creation time, the image inserted first
+    /// (lower rowid) and its id sorting after the audio's. Today `attachment(for:)` gives the image first. The marks
+    /// `tied-image` / `tied-audio` are in whatever today's request sends for each (description or name).
+    static func tiedAttachments(
+        imageId: String = "FFFFFFFF-0000-4000-8000-000000000001", audioId: String = "00000000-0000-4000-8000-000000000002",
+    ) -> (factory: LegacyFactory, ids: [String: String]) {
+        var f = LegacyFactory(title: "Tied Attachments")
+        var ids: [String: String] = [:]
+        ids["question"] = f.add("user", "What is in the picture and the clip?")
+        let tied = f.nextDate()
+        ids["image"] = f.attach(to: ids["question"]!, type: "image", name: "tied-image.png", image: LegacyFactory.png, text: "tied-image", id: imageId, at: tied)
+        ids["audio"] = f.attach(to: ids["question"]!, type: "audio", name: "tied-audio.m4a", image: LegacyFactory.m4a, text: "tied-audio", id: audioId, at: tied)
+        ids["reply"] = f.add("assistant", "A cat, and a bird singing.")
+        return (f, ids)
+    }
+
     /// A long conversation shaped like heavy use, for timings: every turn is a question with the prompt time and a
     /// reply with reasoning; every 4th reply first calls two tools in one group, every 9th has two previous versions,
     /// every 15th question carries an image and a document, and every 25th reply was deleted.

@@ -25,12 +25,13 @@ public extension LegacyMessageRow {
 }
 
 public extension LegacyAttachmentRow {
-    init(_ attachment: Attachment) {
+    /// `rowId`: the row's SQLite rowid, which `Attachment` does not carry (it orders attachments with the same time).
+    init(_ attachment: Attachment, rowId: Int64) {
         self.init(
             objectId: attachment.objectId, messageId: attachment.messageId, type: attachment.type, name: attachment.name,
             storageSuffix: attachment.storageSuffix, previewImageData: attachment.previewImageData,
             imageRepresentation: attachment.imageRepresentation, representedDocument: attachment.representedDocument,
-            removed: attachment.removed, creation: attachment.creation, modified: attachment.modified,
+            removed: attachment.removed, creation: attachment.creation, modified: attachment.modified, rowId: rowId,
         )
     }
 }
@@ -133,10 +134,11 @@ public extension Storage {
 
     private func legacyAttachmentRows(messageIds: [Message.ID]) throws -> [LegacyAttachmentRow] {
         let a = Attachment.Properties.self
+        // `rowid` as well: attachments with the same creation time come out of `attachment(for:)` in rowid order today.
         let select = StatementSelect()
             .select(
                 a.objectId, a.messageId, a.type, a.name, a.storageSuffix, a.previewImageData, a.imageRepresentation,
-                a.representedDocument, a.removed, a.creation, a.modified,
+                a.representedDocument, a.removed, a.creation, a.modified, Column(named: "rowid"),
             )
             .from(Attachment.tableName)
             .where(a.messageId.in(messageIds))
@@ -148,6 +150,7 @@ public extension Storage {
                 representedDocument: row[7].stringValue, removed: row[8].int64Value != 0,
                 creation: Self.legacyDate(row[9], table: Attachment.tableName, objectId: objectId, column: "creation"),
                 modified: Self.legacyDate(row[10], table: Attachment.tableName, objectId: objectId, column: "modified"),
+                rowId: row[11].int64Value,
             )
         }
     }

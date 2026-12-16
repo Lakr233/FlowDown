@@ -227,16 +227,19 @@ struct LegacyFactory {
         return objectId
     }
 
+    /// An attachment row, by default one second after the previous row. Its rowid is its place in the insertion order,
+    /// as a database gives it (`ConversationRequestParityTests.insert` inserts the rows in this order).
     @discardableResult
     mutating func attach(
         to messageId: String, type: String, name: String, image: Data = Data(), preview: Data = Data(), text: String = "",
-        suffix: String = "", removed: Bool = false, id: String? = nil,
+        suffix: String = "", removed: Bool = false, id: String? = nil, at date: Date? = nil,
     ) -> String {
-        let creation = nextDate()
+        let creation = date ?? nextDate()
         let objectId = id ?? Self.id(attachments.count + 1, prefix: "0000BBBB")
         attachments.append(LegacyAttachmentRow(
             objectId: objectId, messageId: messageId, type: type, name: name, storageSuffix: suffix, previewImageData: preview,
             imageRepresentation: image, representedDocument: text, removed: removed, creation: creation, modified: creation.addingTimeInterval(5),
+            rowId: Int64(attachments.count + 1),
         ))
         return objectId
     }

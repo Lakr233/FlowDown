@@ -1259,4 +1259,65 @@ struct LegacyConverterTests {
         Self.expectPaired(orphaned.messages)
         #expect(ConversationTree(data: noCall).displayItems().allSatisfy { $0.message?.role != "toolResult" })
     }
+
+    // MARK: Attachment Order
+
+    /// The ids of a message's attachment blocks, in order.
+    static func attachmentIds(_ message: JSON?) -> [String] {
+        (message?["content"]?.arrayValue ?? []).compactMap { $0["fd"]?["id"]?.stringValue }
+    }
+
+    /// Ato 5332: attachments of one message with the same creation time keep today's order, the database's (rowid), not
+    /// the order of their ids: in the file, the projection and the view, whatever order the rows are read in.
+    @Test
+    func `attachments with the same time keep database order, not id order`() throws {
+        let (factory, ids) = LegacyScenarios.tiedAttachments()
+        let image = try #require(factory.attachments.first { $0.objectId == ids["image"]! })
+        let audio = try #require(factory.attachments.first { $0.objectId == ids["audio"]! })
+        // The repro: the same time, the image inserted first, its id sorting after the audio's.
+        #expect(image.creation == audio.creation && image.rowId < audio.rowId)
+        #expect(audio.objectId.utf8.lexicographicallyPrecedes(image.objectId.utf8))
+
+        let expected = [ids["image"]!, ids["audio"]!]
+        let question = ids["question"]!.lowercased()
+        let converted = try Self.convert(factory)
+        #expect(try Self.attachmentIds(Self.line(converted.jsonl, question)["message"]) == expected, "the file")
+        let tree = ConversationTree(data: converted.jsonl)
+        #expect(Self.attachmentIds(tree.projection().messages.first { $0["role"]?.stringValue == "user" }) == expected, "the projection")
+        #expect(Self.attachmentIds(tree.shownEntries(on: tree.activePath).first { $0.entry.id == question }?.message) == expected, "the view")
+
+        // Rows read in another order: the same bytes.
+        var reversed = factory.snapshot
+        reversed.attachments.reverse()
+        #expect(try LegacyConversationConverter.convert(reversed, models: FDConv.models).jsonl == converted.jsonl)
+
+        // Rows without a rowid (the same for both) fall back to the id, whatever their order.
+        var noRowIds = reversed
+        for index in noRowIds.attachments.indices { noRowIds.attachments[index].rowId = 0 }
+        #expect(try Self.attachmentIds(Self.line(LegacyConversationConverter.convert(noRowIds, models: FDConv.models).jsonl, question)["message"]) == [ids["audio"]!, ids["image"]!])
+    }
+
+    /// The same rows through a database: the snapshot reads each attachment's rowid, and the file has the order
+    /// `attachment(for:)` gives today.
+    @Test @MainActor
+    func `attachments with the same time from a database: the snapshot reads the rowid, the file has today's order`() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-tied-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = try Storage.makeForTesting(name: "FDConvTied", databaseDir: directory)
+        let (factory, ids) = LegacyScenarios.tiedAttachments()
+        let conversation = storage.conversationMake { $0.update(\.title, to: "Tied Attachments") }
+        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: storage, keepingAttachmentIds: true)
+
+        let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        let question = try #require(snapshot.messages.first { $0.role == "user" }).objectId
+        let today = storage.attachment(for: question).map(\.objectId)
+        #expect(today == [ids["image"]!, ids["audio"]!], "today: the image first")
+        let image = try #require(snapshot.attachments.first { $0.objectId == ids["image"]! })
+        let audio = try #require(snapshot.attachments.first { $0.objectId == ids["audio"]! })
+        #expect(image.creation == audio.creation && image.rowId > 0 && image.rowId < audio.rowId, "rowids \(image.rowId), \(audio.rowId)")
+
+        let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup())
+        #expect(try Self.attachmentIds(Self.line(converted.jsonl, question)["message"]) == today, "the file: today's order")
+    }
 }

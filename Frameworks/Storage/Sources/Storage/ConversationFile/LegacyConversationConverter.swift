@@ -74,10 +74,14 @@ public struct LegacyAttachmentRow: Hashable {
     public var removed: Bool
     public var creation: Date
     public var modified: Date
+    /// The row's SQLite `rowid`: the order the rows went into this device's database. `attachment(for:)` orders a
+    /// message's attachments by `creation` only, so rows with the same time come out in this order today, and the file
+    /// keeps it (Ato 5332). Rows that synced in another order have other rowids on another device, as they show today.
+    public var rowId: Int64
 
     public init(
         objectId: String, messageId: String, type: String, name: String = "", storageSuffix: String = "", previewImageData: Data = Data(),
-        imageRepresentation: Data = Data(), representedDocument: String = "", removed: Bool = false, creation: Date, modified: Date,
+        imageRepresentation: Data = Data(), representedDocument: String = "", removed: Bool = false, creation: Date, modified: Date, rowId: Int64 = 0,
     ) {
         self.objectId = objectId
         self.messageId = messageId
@@ -90,6 +94,7 @@ public struct LegacyAttachmentRow: Hashable {
         self.removed = removed
         self.creation = creation
         self.modified = modified
+        self.rowId = rowId
     }
 }
 
@@ -599,8 +604,12 @@ public enum LegacyConversationConverter {
 
         mutating func appendUser(_ info: RowInfo, attachments: [LegacyAttachmentRow], rev: Int64) throws {
             var blocks: [PIContentBlock] = []
+            // `attachment(for:)` today: by creation, rows with the same time in database order (rowid). The id only
+            // separates rows that share a rowid (rows built without one), so the order never depends on the array's.
             let ordered = attachments.sorted { lhs, rhs in
-                lhs.creation != rhs.creation ? lhs.creation < rhs.creation : lhs.objectId.utf8.lexicographicallyPrecedes(rhs.objectId.utf8)
+                if lhs.creation != rhs.creation { return lhs.creation < rhs.creation }
+                if lhs.rowId != rhs.rowId { return lhs.rowId < rhs.rowId }
+                return lhs.objectId.utf8.lexicographicallyPrecedes(rhs.objectId.utf8)
             }
             for attachment in ordered {
                 if let block = attachmentBlock(attachment) { blocks.append(block) }
