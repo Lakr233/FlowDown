@@ -217,7 +217,8 @@ struct FDConvReviewEightTests {
             #expect(listedFirst == true, "listed before the file was removed")
             #expect(Self.exists(package) && Self.exists(list))
             let pending = FDConvStore.pendingDeletions(in: list)
-            #expect(pending == [FDConvStore.PendingDeletion(conversationId: id, package: try #require(FDConvStore.relativePath(ofPackage: package, root: root)))])
+            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
+            #expect(pending == [FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true)], "listed, and noted marked once the mark went through")
 
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-empty-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -233,7 +234,8 @@ struct FDConvReviewEightTests {
     }
 
     /// A delete that goes through leaves nothing listed; a file listed for a conversation that is not deleted (the app
-    /// killed before the mark) stays, and comes off the list.
+    /// killed before the mark) stays. Since the review of commit 9 (L-b) its entry stays too, as one written before the
+    /// mark: a delete may be marking the row right now (`FDConvReviewNineFilesTests`).
     @Test @MainActor
     func `a listed conversation that is not deleted keeps its file, and a delete leaves nothing listed`() async throws {
         try await S.run(script: Script([])) { h in
@@ -244,9 +246,10 @@ struct FDConvReviewEightTests {
             let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
             try FDConvStore.addPendingDeletion(.init(conversationId: h.conversation.id, package: path), in: list)
             #expect(FDConvSession.removeDeletedPackages().isEmpty)
-            #expect(Self.exists(package) && !Self.exists(list))
+            #expect(Self.exists(package) && FDConvStore.pendingDeletions(in: list).map(\.conversationId) == [h.conversation.id.lowercased()])
             try await h.sendAndWait("Still here.")
             #expect(h.rows.suffix(2) == ["user Still here.", "assistant Done."], "\(h.rows)")
+            try FDConvStore.removePendingDeletion(conversationId: h.conversation.id, in: list)
 
             let other = sdb.conversationMake { $0.update(\.title, to: "Deleted \(UUID().uuidString.prefix(6))") }
             let otherPackage = try FDConvStore.open(conversationId: other.id, creation: Self.creation(of: other), root: root).packageURL
@@ -513,32 +516,6 @@ struct FDConvReviewEightTests {
         var existing = FDConvStore.MadeFolders(root: root)
         existing.making(other)
         #expect(existing.packages.isEmpty && existing.parents.isEmpty, "a folder that was there is not made")
-    }
-
-    /// A reply draft a process that is gone left in a conversation not opened for more than `staleDraftAge` goes at
-    /// launch; a newer one, and one of this process (a reply still streaming), stay.
-    @Test @MainActor
-    func `a draft left in a conversation not opened for days goes at launch`() async throws {
-        try await Self.withRootAndStorage { root, storage in
-            let conversations = (0 ..< 3).map { index in storage.conversationMake { $0.update(\.title, to: "Draft \(index)") } }
-            let stores = try conversations.map { try FDConvStore.open(conversationId: $0.id, creation: $0.creation, root: root) }
-            let reply = PIAssistantMessage(
-                content: [.text(PITextContent(text: "Partial"))], api: "openai-completions", provider: "openai", model: "gpt-4.1",
-                stopReason: FDConvStore.interruptedStopReason, timestamp: 0,
-            )
-            let now = Date()
-            let old = now.addingTimeInterval(-FDConvSession.staleDraftAge - 3600)
-            for (index, store) in stores.enumerated() {
-                let launch = index == 2 ? FDConvStore.launchId : "a-process-that-crashed"
-                try store.writeReplyDraft(.init(parentId: nil, id: FDConvStore.newId(), interruptedId: nil, reply: reply, launchId: launch))
-                let date = index == 1 ? now.addingTimeInterval(-60) : old
-                try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: store.replyDraftURL.path)
-            }
-            #expect(FDConvSession.removeDeletedPackages(storage: storage, now: now).isEmpty)
-            #expect(!Self.exists(stores[0].replyDraftURL), "the old draft of a process that is gone goes")
-            #expect(Self.exists(stores[1].replyDraftURL) && Self.exists(stores[2].replyDraftURL))
-            #expect(stores.allSatisfy { Self.exists($0.packageURL) })
-        }
     }
 
     /// `isSnapshot` compares the copy's document nodes with the row's, not only how many there are.

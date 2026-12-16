@@ -421,9 +421,9 @@ final class FDConvSession: @unchecked Sendable {
                 if store.tree.entry(id: row.objectId) != nil { ids.insert(row.objectId) }
             }
         }
-        // A version deleted among several goes with the system record its turn wrote and the selects that opened it
-        // (every one below it, review of commit 8, S1), so the turn opens on a remaining version (the newest), with the
-        // switcher when two or more remain, and the next message goes below it.
+        // A version deleted among several goes with the system record its turn wrote, the selects that opened it, and the
+        // edits of it (every one below it: review of commit 8, S1; of commit 9, H-1), so the turn opens on a remaining
+        // version (the newest), with the switcher when two or more remain, and the next message goes below it.
         ids.formUnion(store.recordsLeftBehind(erasing: ids))
         do { try store.erase(ids) } catch {
             Logger.app.errorFile("[KWWK] cannot erase \(messageIdentifier): \(error)")
@@ -577,28 +577,30 @@ final class FDConvSession: @unchecked Sendable {
     static var markConversationRemoved: (Conversation.ID) throws -> Void = { try sdb.conversationMarkRemoved(conversationWith: $0) }
 
     /// The list of the conversations being deleted (`FDConvStore.pendingDeletions`), in the root.
-    static func pendingDeletionsURL(root: URL) -> URL {
-        root.appendingPathComponent(FDConvStore.pendingDeletionsFileName, isDirectory: false)
-    }
-
-    /// How long a reply draft a process that is gone left stays in a conversation not opened since (review of commit 8,
-    /// L6): the next open writes it as the stopped reply; one not opened for this long drops it.
-    static let staleDraftAge: TimeInterval = 3 * 24 * 60 * 60
+    static func pendingDeletionsURL(root: URL) -> URL { FDConvStore.pendingDeletionsURL(root: root) }
 
     /// At launch with the switch on: removes the packages of the conversations deleted on purpose that a delete could not
     /// remove (the app killed between marking the row and removing the file, or a file that could not be removed; review
-    /// item 5 of commit 7). A package goes when its conversation is on the list of deletions in progress
-    /// (`FDConvStore.pendingDeletions`) and is not active, or when its row is marked deleted (a delete on another device,
-    /// Erase All Data). A package whose conversation has no row stays (review of commit 8, H2): a sign-out or an account
-    /// switch empties the synced tables, `clearDeletedRecords` purges rows deleted long ago, a database restored may lack
-    /// some, and the messages since 6.0 are in the file alone. An entry whose conversation is active (a delete that stopped
-    /// before it marked the row) comes off the list with its package kept. Nothing is removed when the database cannot be
-    /// read, nor a package whose header names another conversation, nor one marked deleted whose header cannot be read.
-    /// The packages are listed before the database is read: a conversation is made before its package, so one made
-    /// meanwhile is never taken for deleted. Reply drafts a process that is gone left more than `staleDraftAge` ago go
-    /// too. Returns the packages removed.
+    /// item 5 of commit 7), and of those whose rows the database removed for good (review of commit 9, M-1).
+    ///
+    /// A package on the list of deletions (`FDConvStore.pendingDeletions`) goes when its row is marked deleted, or when
+    /// the entry says the row was (`PendingDeletion.marked`: a delete here once the mark went through, a delete from
+    /// another device, which arrives as the row's removal (`Storage.handleRemoteDeleted`), Erase All Data, rows purged)
+    /// and the row is not active. A package not on the list goes when its row is marked deleted (a delete here, or Erase
+    /// All Data here, whose file is still there). A package whose conversation has no row and no such entry stays (review
+    /// of commit 8, H2): a sign-out or an account switch empties the synced tables, a database restored may lack some,
+    /// and the messages since 6.0 are in the file alone.
+    ///
+    /// An entry comes off the list only once its package is gone (review of commit 9, L-b), or when it names no package
+    /// of that conversation, or when it says the row was deleted and the row is active (the conversation came back:
+    /// restored, or made again with its id; its package stays). An entry written before the mark, with its row active or
+    /// gone, stays with its package: a delete may be marking the row right now, or one stopped before the mark, and
+    /// nothing says the conversation was deleted, even once a sign-out took the row. Nothing is removed when the database
+    /// cannot be read, nor a package whose header names another conversation, nor one marked deleted whose header cannot
+    /// be read. The packages are listed before the database is read: a conversation is made before its package, so one
+    /// made meanwhile is never taken for deleted. Returns the packages removed.
     @discardableResult
-    static func removeDeletedPackages(storage: Storage = sdb, now: Date = Date()) -> [URL] {
+    static func removeDeletedPackages(storage: Storage = sdb) -> [URL] {
         let manager = FileManager.default
         let root: URL
         do { root = try packageRoot() } catch {
@@ -606,8 +608,6 @@ final class FDConvSession: @unchecked Sendable {
             return []
         }
         let packages = FDConvStore.packages(root: root)
-        let drafts = packages.count { FDConvStore.removeStaleReplyDraft(in: $0, olderThan: staleDraftAge, now: now) }
-        if drafts > 0 { Logger.app.infoFile("[KWWK] removed \(drafts) reply drafts of conversations not opened since") }
         let list = pendingDeletionsURL(root: root)
         let pending = FDConvStore.pendingDeletions(in: list)
         let active: Set<String>
@@ -634,19 +634,34 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         for entry in pending {
+            let id = entry.conversationId
             let package = root.appendingPathComponent(entry.package, isDirectory: true).standardizedFileURL
-            var done = true
-            if active.contains(entry.conversationId) {
-                Logger.app.infoFile("[KWWK] conversation \(entry.conversationId) was not deleted, its file stays")
-            } else if package.pathExtension != ConversationFileFormat.packageExtension
-                || FDConvStore.relativePath(ofPackage: package, root: root) != entry.package
-                || FDConvStore.conversationId(ofPackage: package).map({ $0 != entry.conversationId }) == true
-            {
-                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(entry.conversationId) is not its, it stays")
+            let done: Bool
+            if package.pathExtension != ConversationFileFormat.packageExtension || FDConvStore.relativePath(ofPackage: package, root: root) != entry.package {
+                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(id) is not a conversation file, it stays")
+                done = true
+            } else if !manager.fileExists(atPath: package.path) {
+                done = true
+            } else if FDConvStore.conversationId(ofPackage: package).map({ $0 != id }) == true {
+                Logger.app.errorFile("[KWWK] the file listed for deleted conversation \(id) is not its, it stays")
+                done = true
+            } else if active.contains(id) {
+                if entry.marked {
+                    Logger.app.infoFile("[KWWK] conversation \(id) is back since its delete, its file stays")
+                } else {
+                    Logger.app.infoFile("[KWWK] conversation \(id) is not marked deleted (yet), its file stays listed")
+                }
+                done = entry.marked
+            } else if markedRemoved.contains(id) || entry.marked {
+                done = remove(package, of: id)
             } else {
-                done = remove(package, of: entry.conversationId)
+                Logger.app.infoFile("[KWWK] conversation \(id) has no row and was not marked deleted, its file stays listed")
+                done = false
             }
-            if done { try? FDConvStore.removePendingDeletion(conversationId: entry.conversationId, in: list) }
+            guard done else { continue }
+            do { try FDConvStore.removePendingDeletion(entry, in: list) } catch {
+                Logger.app.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error)")
+            }
         }
         for package in packages where manager.fileExists(atPath: package.path) {
             guard let id = FDConvStore.conversationId(ofPackage: package), markedRemoved.contains(id), !active.contains(id) else { continue }

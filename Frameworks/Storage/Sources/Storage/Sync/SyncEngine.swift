@@ -346,12 +346,16 @@ private extension SyncEngine {
 
         if !deletions.isEmpty {
             let deletedQueueIds = deletions.compactMap { UploadQueue.parseCKRecordID($0.recordID.recordName) }
+            var deletedConversations: [Storage.DeletedConversation] = []
             do {
                 try storage.runTransaction { handle in
-                    try self.storage.handleRemoteDeleted(deletions: deletions, handle: handle)
+                    deletedConversations = try self.storage.handleRemoteDeleted(deletions: deletions, handle: handle)
                     try self.storage.pendingUploadDequeueDeleted(by: deletedQueueIds, handle: handle)
                     try self.storage.syncDeferredDeletionRemove(recordNames: deletions.map(\.recordID.recordName), handle: handle)
                 }
+                // Conversations deleted on another device (or by its Erase All Data): their files here go on the list of
+                // deletions now their rows are gone, for the next launch to remove (review of commit 9, M-1).
+                storage.listFilesOfDeletedConversationsLoggingErrors(deletedConversations, "a delete from iCloud")
             } catch {
                 Logger.syncEngine.errorFile("HandleRemoteDeleted error \(error)")
             }

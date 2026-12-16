@@ -3,22 +3,30 @@ import Foundation
 import WCDBSwift
 
 package extension Storage {
+    /// Deletes the rows iCloud says were deleted. Returns the conversations among them that had a row here (their files go
+    /// on the list of deletions once the transaction the caller runs this in is through, review of commit 9, M-1).
+    @discardableResult
     func handleRemoteDeleted(
         deletions: [(recordID: CKRecord.ID, recordType: CKRecord.RecordType)],
         handle: Handle,
-    ) throws {
-        guard !deletions.isEmpty else { return }
+    ) throws -> [DeletedConversation] {
+        guard !deletions.isEmpty else { return [] }
+        var conversations: [DeletedConversation] = []
         try handle.run(transaction: { handle in
             for deletion in deletions {
                 let recordID = deletion.recordID
                 guard let (objectId, tableName) = UploadQueue.parseCKRecordID(recordID.recordName) else { continue }
                 if let table = Storage.syncableTable(named: tableName) {
+                    if table.tableName == Conversation.tableName {
+                        conversations += try self.deletedConversations(where: SyncColumn.objectId == objectId, handle: handle)
+                    }
                     try handle.delete(fromTable: table.tableName, where: SyncColumn.objectId == objectId)
                     Logger.syncEngine.infoFile("handleRemoteDeleted\(table.tableName) \(objectId)")
                 }
                 try handle.delete(fromTable: SyncMetadata.tableName, where: SyncMetadata.Properties.recordName == recordID.recordName)
             }
         })
+        return conversations
     }
 
     func handleRemoteUpsert(modifications: [CKRecord]) throws {

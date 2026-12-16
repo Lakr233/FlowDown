@@ -239,47 +239,71 @@ public final class FDConvStore {
 
     /// Erases entries in place (`ConversationErasure`): the file is rewritten with their content gone. An assistant
     /// that called tools keeps its calls (and so its results stay answered) unless `dropToolCalls` holds its id. The
-    /// select records below them go too (`selects(under:)`): they open a branch that is gone.
+    /// selects and context edits they leave pointing at nothing go too (`pointersLeft(erasing:)`).
     public func erase(_ ids: Set<String>, dropToolCalls: Set<String> = []) throws {
-        try eraseInFile(ids.union(selects(under: ids)), dropToolCalls: dropToolCalls)
+        try eraseInFile(ids.union(pointersLeft(erasing: ids)), dropToolCalls: dropToolCalls)
         try keepLastLineOnActiveBranch()
     }
 
-    /// The select records below `ids` that are not erased: those under them, and those written under those. A select
-    /// goes under the active leaf (`keepLastLineOnActiveBranch`), which can be a select itself, so selects can hang in
-    /// a chain under a reply ("Use This Version" on another reply, then a delete there, leaves one). Left behind when the
-    /// reply is erased, the last of the chain stays the newest entry of a branch that shows nothing: the turn opens
-    /// there with no reply and no switcher, and the next message goes there, beside the replies left (review of commit
-    /// 8, S1).
-    func selects(under ids: Set<String>) -> Set<String> {
-        var found: Set<String> = []
-        var frontier = Array(ids)
+    /// The selects and context edits erasing `ids` leaves pointing at nothing, not erased yet. Both are written under the
+    /// active leaf and show nothing themselves (a select opens a branch, an edit changes how a message above it shows), and
+    /// the active leaf can be either, so they hang in chains under a reply: "Use This Version" on another reply, an Edit,
+    /// Edit Thinking or Rewrite, and a delete elsewhere each write one under the one before. Left behind when the reply
+    /// is erased, the last of the chain is the newest entry of a branch that shows nothing: the turn opens there with no
+    /// reply and no switcher, and the next message goes there, beside the replies left (review of commit 8, S1; of
+    /// commit 9, H-1). Taken:
+    /// - every edit of an erased record (wherever it hangs, below its target): it edits nothing any more, and an erased
+    ///   reply that keeps its tool calls would show the edited text again;
+    /// - every select below an erased record, found walking down through selects and edits only: it opens a branch that
+    ///   is gone;
+    /// - every edit found that way whose target was erased before.
+    /// An edit of a message that stays is kept: that message still shows it on the branch (an earlier message edited,
+    /// then the last reply deleted, still shows the edit, as on today's path). Where such an edit is all that is left
+    /// below the erased records, it shows nothing of its own, so it opens no branch (`ConversationTree.branches(at:)`),
+    /// and the turn opens on a reply left.
+    func pointersLeft(erasing ids: Set<String>) -> Set<String> {
+        var gone = ids
+        for entry in tree.entries {
+            guard let current = tree.entry(id: entry.id), !current.isErased, !gone.contains(current.id),
+                  case let .contextEdit(targetId, _) = current.body, ids.contains(targetId)
+            else { continue }
+            gone.insert(current.id)
+        }
+        var seen = gone
+        var frontier = Array(gone)
         while let id = frontier.popLast() {
-            for child in tree.children(of: id) where Self.isSelect(child) && found.insert(child.id).inserted {
+            for child in tree.children(of: id) where seen.insert(child.id).inserted {
+                if Self.isSelect(child) {
+                    gone.insert(child.id)
+                } else if case let .contextEdit(targetId, _) = child.body {
+                    if tree.entry(id: targetId)?.isErased == true { gone.insert(child.id) }
+                } else {
+                    continue
+                }
                 frontier.append(child.id)
             }
         }
-        return found.filter { tree.entry(id: $0)?.isErased == false }
+        return gone.subtracting(ids).filter { tree.entry(id: $0)?.isErased == false }
     }
 
-    /// The records erasing `ids` would leave with nothing below them to show: the select records under an erased record
-    /// and those written under them (`selects(under:)`: they open a branch that is gone), and, up from each erased
-    /// record, the system records a turn wrote for itself (the sections or tools that changed before its reply,
-    /// `isTurnSystemRecord`) that keep no live entry below. A retry writes one when the sections changed, under the
-    /// message beside the other replies: left behind, it would be the newest branch there and the turn would open on it,
-    /// showing no reply and no switcher (commit 7 retest, A1). A system record with anything live below it stays, as do
-    /// the records above it. A system prompt (a system record with text:
-    /// the conversation's base prompt, written once as it is made, or one converted from the database) is never taken:
-    /// no later turn writes it again, so every later request would go out without it (review of commit 8, H1).
+    /// The records erasing `ids` would leave with nothing below them to show: the selects and context edits left pointing
+    /// at nothing (`pointersLeft(erasing:)`), and, up from each erased record, the system records a turn wrote for itself
+    /// (the sections or tools that changed before its reply, `isTurnSystemRecord`) that keep no live entry below. A retry
+    /// writes one when the sections changed, under the message beside the other replies: left behind, it would be the
+    /// newest branch there and the turn would open on it, showing no reply and no switcher (commit 7 retest, A1). A system
+    /// record with a message or a reply live below it stays, as do the records above it; a select or an edit below it
+    /// keeps nothing (an Edit or a Rewrite of the reply, then its delete, left the turn empty: review of commit 9, H-1).
+    /// A system prompt (a system record with text: the conversation's base prompt, written once as it is made, or one
+    /// converted from the database) is never taken: no later turn writes it again, so every later request would go out
+    /// without it (review of commit 8, H1).
     public func recordsLeftBehind(erasing ids: Set<String>) -> Set<String> {
         var gone = ids
-        func dropSelects(under id: String) { gone.formUnion(selects(under: [id])) }
-        for id in ids { dropSelects(under: id) }
-        /// Whether something live hangs below `id` once `gone` is erased (a side entry or a select shows nothing; what hangs
-        /// below an erased record still counts).
+        /// Whether something live hangs below `id` once `gone` is erased (a side entry, a select or a context edit shows
+        /// nothing; what hangs below an erased record still counts).
         func keepsSomething(_ id: String, seen: inout Set<String>) -> Bool {
             for child in tree.children(of: id) where seen.insert(child.id).inserted {
-                let shows = !gone.contains(child.id) && !ConversationTree.isSideEntry(child) && !Self.isSelect(child) && ConversationTree.isInContext(child)
+                let shows = !gone.contains(child.id) && !ConversationTree.isSideEntry(child) && !Self.isSelect(child) && !Self.isContextEdit(child)
+                    && ConversationTree.isInContext(child)
                 if shows || keepsSomething(child.id, seen: &seen) { return true }
             }
             return false
@@ -292,10 +316,9 @@ public final class FDConvStore {
             var seen: Set<String> = []
             guard !keepsSomething(parentId, seen: &seen) else { continue }
             gone.insert(parentId)
-            dropSelects(under: parentId)
             frontier.append(parentId)
         }
-        return gone.subtracting(ids)
+        return gone.union(pointersLeft(erasing: gone)).subtracting(ids)
     }
 
     /// "Delete this and after" (Ato 5291): erases the record and every entry below it on every branch, tool calls
@@ -599,57 +622,128 @@ public final class FDConvStore {
     // MARK: Deleting Conversations
 
     /// A conversation being deleted, as the list of deletions in progress keeps it (`pendingDeletions`): its id and its
-    /// package, under the root.
+    /// package, under the root, and whether its row is known to be deleted.
     public struct PendingDeletion: Codable, Hashable, Sendable {
         /// Lowercased, as the package's header holds it.
         public var conversationId: String
         /// The package's path under the root (`yyyy-MM/yyyy-MM-dd/<name>.fdconv`).
         public var package: String
+        /// The row was marked deleted, or the database removed it, before the entry was written (review of commit 9,
+        /// L-b): a delete here once the mark went through, and a conversation the database removes for good (a delete
+        /// from another device, rows purged; M-1). A delete here lists the conversation before it marks the row, without
+        /// this; such an entry alone never has the package removed (the delete may have stopped before the mark), only
+        /// with the row marked deleted. In the file only when true, so a list without it reads as before.
+        public var marked: Bool
 
-        public init(conversationId: String, package: String) {
+        public init(conversationId: String, package: String, marked: Bool = false) {
             self.conversationId = conversationId.lowercased()
             self.package = package
+            self.marked = marked
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case conversationId, package, marked
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            conversationId = try container.decode(String.self, forKey: .conversationId)
+            package = try container.decode(String.self, forKey: .package)
+            marked = try container.decodeIfPresent(Bool.self, forKey: .marked) ?? false
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(conversationId, forKey: .conversationId)
+            try container.encode(package, forKey: .package)
+            if marked { try container.encode(true, forKey: .marked) }
         }
     }
 
     /// The list of the conversations being deleted, in a file of its own (review of commit 8, H2): a conversation goes on
-    /// it before its row is marked deleted and its package removed, and comes off once the package is gone. A package is
-    /// removed at launch only when its conversation was deleted on purpose (`FDConvSession.removeDeletedPackages`): this
-    /// list says so even after the database lost the row (`clearDeletedRecords` purges removed rows, a sign-out or an
-    /// account switch empties the synced tables), where "no row" alone says nothing. Local, like the reply draft: step 3,
+    /// it before its row is marked deleted and its package removed, and comes off once the package is gone; the database
+    /// lists the conversations whose rows it removes for good (`Storage.listFilesOfDeletedConversations`, review of commit
+    /// 9, M-1). A package is removed at launch only when its conversation was deleted on purpose
+    /// (`FDConvSession.removeDeletedPackages`): this list says so even after the database lost the row
+    /// (`clearDeletedRecords` purges removed rows, a sign-out or an account switch empties the synced tables, a delete
+    /// from another device removes the row), where "no row" alone says nothing. Local, like the reply draft: step 3,
     /// which moves the root to iCloud, must keep it out of what syncs.
     public static let pendingDeletionsFileName = ".pending-deletions.json"
 
-    /// One change of the list at a time in this process (a delete on the main thread, the launch clean-up on a queue).
+    /// The list of the conversations being deleted under `root`.
+    public static func pendingDeletionsURL(root: URL) -> URL {
+        root.appendingPathComponent(pendingDeletionsFileName, isDirectory: false)
+    }
+
+    /// One change of the list at a time in this process (a delete on the main thread, the launch clean-up on a queue, the
+    /// database removing rows).
     private static let pendingDeletionsLock = NSLock()
 
-    /// The list in `file`; empty when there is none or it cannot be read.
+    /// The list in `file`; empty when there is none or it cannot be read now. A list that cannot be decoded is moved
+    /// aside first (`readPendingDeletions`).
     public static func pendingDeletions(in file: URL) -> [PendingDeletion] {
-        pendingDeletionsLock.withLock { readPendingDeletions(file) }
+        pendingDeletionsLock.withLock {
+            do { return try readPendingDeletions(file) } catch {
+                Logger.database.errorFile("[KWWK] cannot read the list of conversation files being deleted: \(error)")
+                return []
+            }
+        }
     }
 
     /// Adds a conversation to the list (written whole, atomically), in place of an entry it had.
     public static func addPendingDeletion(_ deletion: PendingDeletion, in file: URL) throws {
+        try addPendingDeletions([deletion], in: file)
+    }
+
+    /// Adds conversations to the list in one write, each in place of an entry it had.
+    public static func addPendingDeletions(_ deletions: [PendingDeletion], in file: URL) throws {
+        guard !deletions.isEmpty else { return }
         try pendingDeletionsLock.withLock {
-            var list = readPendingDeletions(file).filter { $0.conversationId != deletion.conversationId }
-            list.append(deletion)
+            var list = try readPendingDeletions(file)
+            for deletion in deletions {
+                list.removeAll { $0.conversationId == deletion.conversationId }
+                list.append(deletion)
+            }
             try writePendingDeletions(list, to: file)
         }
     }
 
     /// Takes a conversation off the list; the file goes once the list is empty.
     public static func removePendingDeletion(conversationId: String, in file: URL) throws {
+        try removePendingDeletions(in: file) { $0.conversationId == conversationId.lowercased() }
+    }
+
+    /// Takes an entry off the list if the list still holds it as it is (the launch clean-up: a delete may have listed the
+    /// conversation again meanwhile).
+    public static func removePendingDeletion(_ deletion: PendingDeletion, in file: URL) throws {
+        try removePendingDeletions(in: file) { $0 == deletion }
+    }
+
+    private static func removePendingDeletions(in file: URL, where matches: (PendingDeletion) -> Bool) throws {
         try pendingDeletionsLock.withLock {
-            let list = readPendingDeletions(file)
-            let kept = list.filter { $0.conversationId != conversationId.lowercased() }
+            let list = try readPendingDeletions(file)
+            let kept = list.filter { !matches($0) }
             guard kept.count != list.count else { return }
             try writePendingDeletions(kept, to: file)
         }
     }
 
-    private static func readPendingDeletions(_ file: URL) -> [PendingDeletion] {
-        guard let data = try? Data(contentsOf: file) else { return [] }
-        return (try? JSONDecoder().decode([PendingDeletion].self, from: data)) ?? []
+    /// The list in `file`, empty when there is none. A file that cannot be read now (locked before the first unlock, an
+    /// I/O error) throws, so nothing is written over it. One that reads but does not decode is moved aside as
+    /// `<name>.corrupt-<milliseconds>-<random>` (review of commit 9, L-b), with an error logged, and the list starts
+    /// again empty: its entries are no longer acted on, but they are kept, not written over by the next change. When it
+    /// cannot be moved aside, this throws.
+    private static func readPendingDeletions(_ file: URL) throws -> [PendingDeletion] {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: file.path) else { return [] }
+        let data = try Data(contentsOf: file)
+        do { return try JSONDecoder().decode([PendingDeletion].self, from: data) } catch {
+            let stamp = "\(ConversationTimestamp.milliseconds(of: Date()))-\(UUID().uuidString.prefix(8).lowercased())"
+            let aside = file.deletingLastPathComponent().appendingPathComponent("\(file.lastPathComponent).corrupt-\(stamp)", isDirectory: false)
+            try manager.moveItem(at: file, to: aside)
+            Logger.database.errorFile("[KWWK] the list of conversation files being deleted cannot be decoded (\(error)), moved aside as \(aside.lastPathComponent)")
+            return []
+        }
     }
 
     private static func writePendingDeletions(_ list: [PendingDeletion], to file: URL) throws {
@@ -671,22 +765,6 @@ public final class FDConvStore {
         return path.hasPrefix(top) ? String(path.dropFirst(top.count)) : nil
     }
 
-    /// Removes a reply draft a process that is gone left in `package` more than `age` ago: the conversation was not
-    /// opened since (an open writes it as the stopped reply), and may never be (review of commit 8, L6). A draft of this
-    /// process is a reply still streaming, and stays. Returns whether one was removed.
-    @discardableResult
-    public static func removeStaleReplyDraft(in package: URL, olderThan age: TimeInterval, now: Date = Date()) -> Bool {
-        let manager = FileManager.default
-        let url = package.appendingPathComponent(replyDraftFileName, isDirectory: false)
-        guard manager.fileExists(atPath: url.path),
-              let written = (try? manager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
-              now.timeIntervalSince(written) > age
-        else { return false }
-        let draft = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(ReplyDraft.self, from: $0) }
-        guard draft?.launchId != launchId else { return false }
-        return (try? manager.removeItem(at: url)) != nil
-    }
-
     /// Closes the store and removes its package (deleting the conversation; local only, step 3 adds the deletion marker).
     public func deletePackage() throws {
         close()
@@ -701,6 +779,11 @@ public final class FDConvStore {
 
     static func isSelect(_ entry: ConversationEntry) -> Bool {
         if case let .custom(customType, _) = entry.body { return customType == ConversationFileFormat.CustomType.select }
+        return false
+    }
+
+    static func isContextEdit(_ entry: ConversationEntry) -> Bool {
+        if case .contextEdit = entry.body { return true }
         return false
     }
 

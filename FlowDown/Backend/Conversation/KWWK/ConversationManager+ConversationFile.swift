@@ -67,12 +67,14 @@ extension ConversationManager {
     /// with its file closed first, so it writes nothing more there (not what it received, nor the stop hint).
     ///
     /// The file goes on the list of deletions in progress (`FDConvStore.pendingDeletions`) before anything changes, then
-    /// the row is marked deleted, then the file goes and comes off the list (review of commit 8, H2; review item 5 of
-    /// commit 7). An app killed in between, or a file that cannot be removed, leaves a listed file of a deleted
-    /// conversation, which the next launch removes (`FDConvSession.removeDeletedPackages`), never a conversation without
-    /// its file (which the next open would convert again from the rows it had before 6.0). A row that cannot be marked
-    /// deleted stops the delete there (review of commit 8, L4): the conversation stays, with its file and its session,
-    /// and comes off the list.
+    /// the row is marked deleted and the entry says so (`PendingDeletion.marked`), then the file goes and comes off the
+    /// list (review of commit 8, H2; review item 5 of commit 7). An app killed in between, or a file that cannot be
+    /// removed, leaves a listed file of a deleted conversation, which the next launch removes
+    /// (`FDConvSession.removeDeletedPackages`), never a conversation without its file (which the next open would convert
+    /// again from the rows it had before 6.0). A row that cannot be marked deleted stops the delete there (review of
+    /// commit 8, L4): the conversation stays, with its file and its session, and comes off the list; an entry that cannot
+    /// come off says the row was never marked, so it never has the file removed, even once a sign-out took the row
+    /// (review of commit 9, L-b).
     func deleteConversationAndFile(identifier: Conversation.ID) {
         let session = ConversationSessionManager.shared.cachedSession(for: identifier)
         let root = try? FDConvSession.packageRoot()
@@ -81,13 +83,14 @@ extension ConversationManager {
             package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
         }
         let list = root.map(FDConvSession.pendingDeletionsURL(root:))
-        var listed = false
+        var listed: FDConvStore.PendingDeletion?
         if let package, let root, let list, FileManager.default.fileExists(atPath: package.path),
            let path = FDConvStore.relativePath(ofPackage: package, root: root)
         {
+            let deletion = FDConvStore.PendingDeletion(conversationId: identifier, package: path)
             do {
-                try FDConvStore.addPendingDeletion(.init(conversationId: identifier, package: path), in: list)
-                listed = true
+                try FDConvStore.addPendingDeletion(deletion, in: list)
+                listed = deletion
             } catch {
                 Logger.app.errorFile("[KWWK] cannot list the file of conversation \(identifier) for deletion: \(error)")
             }
@@ -96,8 +99,18 @@ extension ConversationManager {
             try FDConvSession.markConversationRemoved(identifier)
         } catch {
             Logger.app.errorFile("[KWWK] cannot mark conversation \(identifier) deleted, it stays with its file: \(error)")
-            if listed, let list { try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list) }
+            if listed != nil, let list {
+                do { try FDConvStore.removePendingDeletion(conversationId: identifier, in: list) } catch {
+                    Logger.app.errorFile("[KWWK] cannot take conversation \(identifier) off the list of deletions, its file stays listed as not deleted: \(error)")
+                }
+            }
             return
+        }
+        if var deletion = listed, let list {
+            deletion.marked = true
+            do { try FDConvStore.addPendingDeletion(deletion, in: list) } catch {
+                Logger.app.errorFile("[KWWK] cannot note the delete of conversation \(identifier) on the list, its file goes while its row is marked deleted: \(error)")
+            }
         }
         session?.engine?.close()
         session?.cancelCurrentTask {}
@@ -105,11 +118,11 @@ extension ConversationManager {
             do {
                 try FDConvSession.removePackage(package)
                 Logger.app.infoFile("[KWWK] removed the file of conversation \(identifier)")
-                if listed, let list { try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list) }
+                if listed != nil, let list { try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list) }
             } catch {
                 Logger.app.errorFile("[KWWK] cannot remove the file of conversation \(identifier), the next launch removes it: \(error)")
             }
-        } else if listed, let list {
+        } else if listed != nil, let list {
             try? FDConvStore.removePendingDeletion(conversationId: identifier, in: list)
         }
         try? Storage.db().deleteSummary(forConversation: identifier.description)

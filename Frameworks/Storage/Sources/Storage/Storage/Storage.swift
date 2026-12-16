@@ -42,6 +42,16 @@ public class Storage {
     package var uploadQueueEnqueueHandler: UploadQueueEnqueueHandler?
     /// Keeps a database shrink apart from export and import.
     let maintenanceGate = MaintenanceGate()
+    private let conversationFilesRootLock = OSAllocatedUnfairLock<(@Sendable () -> URL?)?>(initialState: nil)
+
+    /// Where the 6.0 path keeps conversation files (`FDConvStore`), so that the files of conversations whose rows this
+    /// database removes for good go on the list the launch clean-up reads (`listFilesOfDeletedConversations`, review of
+    /// commit 9, M-1). The app points it at its root as it starts, switch on or off; nil (a database of its own, a test)
+    /// lists nothing.
+    public var conversationFilesRoot: (@Sendable () -> URL?)? {
+        get { conversationFilesRootLock.withLock { $0 } }
+        set { conversationFilesRootLock.withLock { $0 = newValue } }
+    }
 
     private let existsDatabaseFile: Bool
     private let migrations: [any DBMigration]
@@ -190,7 +200,16 @@ public class Storage {
             do {
                 Logger.database.infoFile("clearDeletedRecords begin")
                 try db.run(transaction: { handle in
-                    for table in Storage.syncableTables {
+                    // Conversations deleted long ago lose their rows here: their files go on the list of deletions first
+                    // (review of commit 9, M-1). When the list cannot be written, their rows stay, marked deleted, for the
+                    // next launch.
+                    let purged = try self.deletedConversations(where: SyncColumn.modified <= deleteAt && SyncColumn.removed == true, handle: handle)
+                    var listed = true
+                    do { try self.listFilesOfDeletedConversations(purged) } catch {
+                        listed = false
+                        Logger.database.errorFile("clearDeletedRecords keeps \(purged.count) conversation rows, their files cannot be listed: \(error)")
+                    }
+                    for table in Storage.syncableTables where listed || table.tableName != Conversation.tableName {
                         try handle.delete(fromTable: table.tableName, where: SyncColumn.modified <= deleteAt && SyncColumn.removed == true)
                     }
                     try handle.delete(fromTable: CloudModel.tableName, where: CloudModel.Properties.objectId == "")
@@ -210,9 +229,12 @@ public class Storage {
         }
     }
 
-    /// Marks every row of every synced table removed in one transaction and empties message/attachment payloads.
+    /// Marks every row of every synced table removed in one transaction and empties message/attachment payloads. The files
+    /// of the conversations go on the list of deletions once the rows are marked (review of commit 9, M-1).
     public func eraseAllData() throws {
+        var erased: [DeletedConversation] = []
         try db.run(transaction: { [self] handle in
+            erased = try deletedConversations(where: SyncColumn.objectId.isNotNull(), handle: handle)
             let order: [any Syncable.Type] = [
                 Conversation.self, Message.self, Attachment.self, ConversationSummary.self,
                 CloudModel.self, ModelContextServer.self, ChatTemplateRecord.self,
@@ -220,6 +242,7 @@ public class Storage {
             for table in order { try markAllRemoved(table, handle: handle) }
             try clearRemovedContent(modifiedAfter: .distantPast, handle: handle)
         })
+        listFilesOfDeletedConversationsLoggingErrors(erased, "Erase All Data")
     }
 
     private func markAllRemoved<T: Syncable>(_ type: T.Type, handle: Handle) throws {

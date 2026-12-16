@@ -2,9 +2,15 @@ import Foundation
 import WCDBSwift
 
 extension Storage {
-    /// Clears synced tables and account-bound sync state after sign-out or account switch.
+    /// Clears synced tables and account-bound sync state after sign-out or account switch. The files of the conversations
+    /// marked deleted (deleted with the 6.0 switch off, or before their files could be removed) go on the list of deletions
+    /// first (review of commit 9, M-1); those of the others stay, as the messages since 6.0 are in them alone.
     func clearLocalData(tables: [String]) throws {
         try db.run(transaction: { handle in
+            if tables.contains(Conversation.tableName) {
+                let deleted = try self.deletedConversations(where: SyncColumn.removed == true, handle: handle)
+                self.listFilesOfDeletedConversationsLoggingErrors(deleted, "a sign-out")
+            }
             for table in tables {
                 try handle.delete(fromTable: table)
             }
