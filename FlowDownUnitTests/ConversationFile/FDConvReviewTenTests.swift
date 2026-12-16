@@ -262,13 +262,11 @@ struct FDConvReviewTenTests {
         try body(store)
     }
 
-    /// Deletes `id` as the session does (`FDConvSession.delete`), with the records it leaves behind (the calls of those
-    /// taken out too); returns those.
+    /// Deletes `id` as the session does (`FDConvSession.delete`: `FDConvStore.erase(deleting:)`), with the records it
+    /// leaves behind (the calls of those taken out too, and its own when its version goes with it); returns those.
     @discardableResult
     static func delete(_ id: String, in store: FDConvStore) throws -> Set<String> {
-        let left = store.recordsLeftBehind(erasing: [id])
-        try store.erase(left.union([id]), dropToolCalls: left)
-        return left
+        try store.erase(deleting: [id])
     }
 
     /// The live records of the active branch, selects left out.

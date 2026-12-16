@@ -14,6 +14,10 @@ import Testing
 struct FDConvReviewElevenNetworkTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 
+    /// The switch for the 70 s test, off by default.
+    static let slowTestsFlag = "FLOWDOWN_ENABLE_SLOW_NETWORK_TESTS"
+    static var slowTestsEnabled: Bool { ProcessInfo.processInfo.environment[slowTestsFlag] == "1" }
+
     /// How a request ended: what arrived, the error it ended with, and when, from its start.
     struct Outcome: CustomStringConvertible {
         var text = ""
@@ -92,7 +96,12 @@ struct FDConvReviewElevenNetworkTests {
     /// 300 s that applies to it; kwwk's request carries 300 s itself. The control, a request with 50 s set on it, on a
     /// session of the same configuration, times out after 50 s: the pause trips a timeout shorter than itself, and a value
     /// set on the request applies.
-    @Test(.timeLimit(.minutes(3)))
+    ///
+    /// It takes over 70 s, and the test plan runs one test at a time, so it runs only when asked for (review of commit 12):
+    /// with `FLOWDOWN_ENABLE_SLOW_NETWORK_TESTS=1` in the test's environment (from `xcodebuild test`, set
+    /// `TEST_RUNNER_FLOWDOWN_ENABLE_SLOW_NETWORK_TESTS=1` in xcodebuild's own). The test below, with a 2 s timeout, shows
+    /// the same rule in every run.
+    @Test(.enabled(if: Self.slowTestsEnabled, "takes over 70 s: set FLOWDOWN_ENABLE_SLOW_NETWORK_TESTS=1"), .timeLimit(.minutes(3)))
     func `a streaming request waits more than 60 s for the next byte today and on the 6.0 path`() async throws {
         let server = KWWKPausingServer(pause: 70)
         try server.start()

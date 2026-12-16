@@ -54,7 +54,8 @@ struct FDConvReviewElevenFilesTests {
     /// database's own log of statements (WCDB's `traceSQL`, with the connection each ran on: `Storage.traceStatements`)
     /// shows the order and the connection: the file is listed, the read inside the listing on the connection that then
     /// deletes the row (WCDB gives a thread its transaction's connection), the row still there, and only then the row is
-    /// deleted. With the listing moved below the deletes, this test and commit 11's both fail (the read sees no row).
+    /// deleted. With the listing moved below the deletes, this test and commit 11's both fail (the read sees no row). The
+    /// listing's read is found by the delete's connection, between the listing and what it read (review of commit 12).
     @Test @MainActor
     func `a delete from iCloud lists the file before it deletes the row, on the transaction's connection`() async throws {
         try await R9F.withRoot { root in
@@ -80,8 +81,12 @@ struct FDConvReviewElevenFilesTests {
                 #expect(listing < delete, "the file is listed before the row is deleted: \(events)")
                 #expect(events.contains(.rowRead(there: true)), "\(events)")
                 // The read the listing made ran on the connection that deleted the row: it saw the transaction's state.
-                let read = events[listing...].first { $0.sqlText?.uppercased().hasPrefix("SELECT") == true }
-                #expect(read?.handle != nil && read?.handle == events[delete].handle, "\(events)")
+                // Its statement is found between the listing and what it read, by the connection: one on another
+                // connection in between changes nothing (review of commit 12).
+                let handle = events[delete].handle
+                let readEnd = events.indices.first { if case .rowRead = events[$0] { true } else { false } }
+                let reads = readEnd.map { events[listing ..< $0].filter { $0.selects(Conversation.tableName) } } ?? []
+                #expect(handle != nil && reads.contains { $0.handle == handle }, "\(events)")
                 #expect(FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root)) == [try R9F.entry(made.id, package, root: root, marked: true)])
             }
         }
@@ -98,6 +103,13 @@ struct FDConvReviewElevenFilesTests {
 
         var handle: String? { if case let .sql(handle, _) = self { handle } else { nil } }
         var sqlText: String? { if case let .sql(_, text) = self { text.trimmingCharacters(in: .whitespacesAndNewlines) } else { nil } }
+
+        /// A `SELECT` that names `table`.
+        func selects(_ table: String) -> Bool {
+            guard let text = sqlText else { return false }
+            let words = text.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map(String.init)
+            return words.first?.uppercased() == "SELECT" && words.contains(table)
+        }
 
         /// A `DELETE FROM table`.
         func deletes(_ table: String) -> Bool {

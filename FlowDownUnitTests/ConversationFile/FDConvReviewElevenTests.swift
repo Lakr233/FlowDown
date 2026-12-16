@@ -180,7 +180,9 @@ struct FDConvReviewElevenTests {
 
     /// No regression, as today: a retried reply that used a tool, the conversation gone on below it, then its text
     /// deleted (Delete; Delete This And After takes what is below too). The call and its result stay, with the message
-    /// and the reply below them, after a reopen too; the turn has no reply row left, so no switcher (L-a).
+    /// and the reply below them, after a reopen too; the turn has no reply row left, so no switcher (L-a). Then Delete This
+    /// And After on the message below (review of commit 12, M-a: the walk went from its reply past the message into the
+    /// turn above, erased B's call and result, and opened A): only the message's turn goes, the tool row stays.
     @Test @MainActor
     func `a retried reply that used a tool keeps its tool row when the conversation went on below it`() async throws {
         let script = Script([.stream(Script.text("A.")), Self.calling("call_1"), .stream(Script.text("B.")), .stream(Script.text("Two.")), .stream(Script.text("Next."))])
@@ -200,6 +202,15 @@ struct FDConvReviewElevenTests {
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "\(h.rows)")
             h.reopen()
             #expect(Self.rows(h) == expected, "\(h.rows)")
+
+            let second = try A.row(h, "user Second.").objectId
+            h.session.deleteCurrentAndAfter(messageIdentifier: second)
+            try await ConvTest.waitUntil { !h.session.messages.contains { $0.objectId == second } }
+            try await A.waitIdle(h)
+            #expect(Self.rows(h) == ["user Read my notes.", "toolHint "], "the turn above stays as it was: \(h.rows)")
+            #expect(A.liveRecords(h).filter { $0.hasPrefix("toolResult") || $0.contains(" calls ") }.count == 2, "\(A.liveRecords(h))")
+            h.reopen()
+            #expect(Self.rows(h) == ["user Read my notes.", "toolHint "], "\(h.rows)")
         }
     }
 

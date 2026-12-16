@@ -32,19 +32,20 @@ extension Storage {
     /// app names a file from the creation time its row has in the database, which no change of the row sets again; but a
     /// session opened for a conversation whose row could not be read names it from the time it opened, and a time read
     /// back from iCloud is decoded from milliseconds. The root is looked through once per call, in the transaction that
-    /// removes the rows (a few hundred folders read with thousands of conversations).
+    /// removes the rows (a few hundred folders read with thousands of conversations), and its packages are sorted by the
+    /// end of their name once (`packagesByShortId`): each conversation then looks up its own, not every package (review
+    /// of commit 12, L-2: Erase All Data passes every conversation).
     func filesOfDeletedConversations(_ conversations: [DeletedConversation]) -> (list: URL, entries: [FDConvStore.PendingDeletion])? {
         guard !conversations.isEmpty, let root = conversationFilesRoot?() else { return nil }
         let manager = FileManager.default
         guard manager.fileExists(atPath: root.path) else { return nil }
-        let packages = FDConvStore.packages(root: root)
+        let packages = Self.packagesByShortId(FDConvStore.packages(root: root))
         var entries: [FDConvStore.PendingDeletion] = []
         for conversation in conversations {
             let id = conversation.id.lowercased()
             let named = FDConvStore.packageURL(conversationId: id, creation: conversation.creation, root: root)
-            let ending = "-" + ConversationPackage.shortId(id) + "." + ConversationFileFormat.packageExtension
             let found = (manager.fileExists(atPath: named.path) ? [named] : [])
-                + packages.filter { $0.lastPathComponent.hasSuffix(ending) && FDConvStore.conversationId(ofPackage: $0) == id }
+                + (packages[ConversationPackage.shortId(id)] ?? []).filter { FDConvStore.conversationId(ofPackage: $0) == id }
             var paths: Set<String> = []
             for package in found {
                 guard let path = FDConvStore.relativePath(ofPackage: package, root: root), paths.insert(path).inserted else { continue }
@@ -52,6 +53,21 @@ extension Storage {
             }
         }
         return (FDConvStore.pendingDeletionsURL(root: root), entries)
+    }
+
+    /// `packages` (in their order) by the conversation id their name ends with (`-<id8>.fdconv`: the part after the last
+    /// "-", `ConversationPackage.shortId`). A package named otherwise is left out.
+    static func packagesByShortId(_ packages: [URL]) -> [String: [URL]] {
+        let ending = "." + ConversationFileFormat.packageExtension
+        var byShortId: [String: [URL]] = [:]
+        for package in packages {
+            let name = package.lastPathComponent
+            guard name.hasSuffix(ending), let dash = name.lastIndex(of: "-") else { continue }
+            let shortId = String(name[name.index(after: dash)...].dropLast(ending.count))
+            guard !shortId.isEmpty else { continue }
+            byShortId[shortId, default: []].append(package)
+        }
+        return byShortId
     }
 
     /// Puts the files `conversations` have under `conversationFilesRoot` on the list of deletions, as deleted
