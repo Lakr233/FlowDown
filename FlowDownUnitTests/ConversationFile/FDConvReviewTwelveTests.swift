@@ -61,6 +61,16 @@ struct FDConvReviewTwelveTests {
         h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }
     }
 
+    /// How a session test deletes, and with Dynamic System Info on or off (review of commit 13: both, for every session
+    /// test of commits 13 and 14).
+    struct Setup: Sendable, CustomTestStringConvertible {
+        let way: Way
+        let dynamicInfo: Bool
+
+        static let all = Way.allCases.flatMap { way in [true, false].map { Setup(way: way, dynamicInfo: $0) } }
+        var testDescription: String { "\(way.testDescription), Dynamic System Info \(dynamicInfo ? "on" : "off")" }
+    }
+
     // MARK: M-a: Delete This And After On The Message Below A Retry That Ended Without Text
 
     /// How the retry B above the message ended without text after its tools.
@@ -77,15 +87,16 @@ struct FDConvReviewTwelveTests {
     /// round limit), then a message "Second." answered below. Delete This And After on "Second." walked up from its reply
     /// past the message (erased too) into B's turn, erased B's calls, results and hints for good and opened A there. Now
     /// only the message's own turn goes (and the hint right before it, as today): the turn above keeps B's tool rows and
-    /// stays on B, after a reopen too, and the next message goes on below B's results, its request carrying them.
-    @Test(arguments: Ending.allCases) @MainActor
-    func `Delete This And After on a message keeps the turn above, a retry that ended without text`(ending: Ending) async throws {
+    /// stays on B, after a reopen too, and the next message goes on below B's results, its request carrying them. With
+    /// Dynamic System Info on and off (review of commit 13).
+    @Test(arguments: Ending.allCases, [true, false]) @MainActor
+    func `Delete This And After on a message keeps the turn above, a retry that ended without text`(ending: Ending, dynamicInfo: Bool) async throws {
         let rounds = ending == .stopped ? 1 : KWWKToolBridge.maxTurns
         var replies: [Script.Reply] = [.stream(Script.text("A."))] + (1 ... rounds).map { Self.calling("call_\($0)") }
         if ending == .stopped { replies.append(.held([], then: Script.text("Late."))) }
         replies += [.stream(Script.text("Two.")), .stream(Script.text("Next."))]
         let script = Script(replies)
-        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: true, script: script) { h in
+        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: dynamicInfo, script: script) { h in
             try await h.sendAndWait("Read my notes.", tools: true)
             let hint: String
             switch ending {
@@ -225,12 +236,12 @@ struct FDConvReviewTwelveTests {
     /// switcher, A could not be reached, and the next message went on below B's result with B's call in its request. Now
     /// the version has no reply row left, so it goes whole, the call reply's call too: A shows without a switcher, after
     /// a reopen too, and the next message goes on below A with none of B's tool steps in its request. Delete This And
-    /// After on the call reply the same.
-    @Test(arguments: Narration.allCases, Way.allCases) @MainActor
-    func `a retried reply that says something before its call, deleted after its text, shows the reply before the retry`(narration: Narration, way: Way) async throws {
+    /// After on the call reply the same. With Dynamic System Info on and off (review of commit 13).
+    @Test(arguments: Narration.allCases, Setup.all) @MainActor
+    func `a retried reply that says something before its call, deleted after its text, shows the reply before the retry`(narration: Narration, setup: Setup) async throws {
         let call = narration == .text ? Self.calling("call_1", text: "Let me look.") : Self.calling("call_1", thinking: "Which notes?")
         let script = Script([.stream(Script.text("A.")), call, .stream(Script.text("B.")), .stream(Script.text("Next."))])
-        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: true, script: script) { h in
+        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: setup.dynamicInfo, script: script) { h in
             try await h.sendAndWait("Read my notes.", tools: true)
             try await Self.retry(h, from: "assistant A.") { h.rows.contains("assistant B.") }
             let callRow = narration == .text ? "assistant Let me look." : "assistant \(String(localized: "Thinking finished without output any content."))"
@@ -248,7 +259,7 @@ struct FDConvReviewTwelveTests {
             #expect(try A.versions(h, callRow) == ["A."], "the switcher on the call reply, as in commit 12")
             #expect(Self.toolRecords(h).count == 2, "\(A.liveRecords(h))")
 
-            way.run(callReply, h)
+            setup.way.run(callReply, h)
             try await ConvTest.waitUntil { !h.session.messages.contains { $0.objectId == callReply } }
             try await A.waitIdle(h)
             #expect(h.rows == ["user Read my notes.", "assistant A."], "\(h.rows)")
@@ -315,10 +326,11 @@ struct FDConvReviewTwelveTests {
     /// with the stop hint counted as another version, so B's calls, results and system record were erased and the turn
     /// fell back to the old stop hint. That branch has no reply row: it is no version (the switcher lists none), so the
     /// turn is as one with a single version: B's tool row stays, after a reopen too, and the next request carries it.
-    @Test(arguments: Way.allCases) @MainActor
-    func `a retry beside a send stopped before any reply keeps its tool row when its text is deleted`(way: Way) async throws {
+    /// With Dynamic System Info on and off (review of commit 13).
+    @Test(arguments: Way.allCases, [true, false]) @MainActor
+    func `a retry beside a send stopped before any reply keeps its tool row when its text is deleted`(way: Way, dynamicInfo: Bool) async throws {
         let script = Script([.held([], then: Script.text("Late.")), Self.calling("call_1"), .stream(Script.text("B.")), .stream(Script.text("Next."))])
-        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: true, script: script) { h in
+        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: dynamicInfo, script: script) { h in
             let first = h.send("Read my notes.", tools: true)
             try await ConvTest.waitUntil(timeout: .seconds(30)) { h.script.bodies.count == 1 }
             h.session.cancelCurrentTask {}

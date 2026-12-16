@@ -437,7 +437,8 @@ final class FDConvSession: @unchecked Sendable {
         // in its turn, the rest of it (the PM's rule, review of commit 12): the hints (a stop: review of commit 10, L-1),
         // the prompt cache's hint and its tool steps (review of commit 11, M-1), and the calls of the reply deleted when
         // it said something before them (M-b), so no call is left unanswered. The turn opens on a remaining version (the
-        // newest), with the switcher when two or more remain, and the next message goes below it.
+        // newest with a reply row: review of commit 13, L-2), with the switcher when two or more remain, and the next
+        // message goes below it.
         do {
             let left = try store.erase(deleting: ids)
             ids.formUnion(left)
@@ -452,8 +453,10 @@ final class FDConvSession: @unchecked Sendable {
     /// and everything below it on every branch erased (`eraseSubtree`, the conversation's title and meta kept), with the
     /// system record a retry wrote for it (review of commit 10, H-A) and the rest of a retried reply's version: its prompt
     /// cache hint and its tool steps (review of commit 11, M-1). Nothing above the turn of the record goes: on a message
-    /// of the user, the turn above keeps its tool rows and its version (review of commit 12, M-a). The active branch then
-    /// ends at the record before it, on through the replies left there. For the message Redo (Edit) took back to the
+    /// of the user, the turn above keeps its tool rows and its version (review of commit 12, M-a), and the messages above
+    /// keep the edits they showed, even those made while the record's turn showed, which hang below it (review of commit
+    /// 13, M-1). The active branch then ends at the record before it, on through the replies left there (the newest
+    /// version with a reply row when the record's version goes: L-2). For the message Redo (Edit) took back to the
     /// composer (`noteResending`) nothing is erased: the rows from it are left out until the edited message is sent
     /// beside it.
     func deleteCurrentAndAfter(_ messageIdentifier: Row.ID) {

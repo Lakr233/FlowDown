@@ -182,11 +182,12 @@ struct FDConvReviewElevenTests {
     /// deleted (Delete; Delete This And After takes what is below too). The call and its result stay, with the message
     /// and the reply below them, after a reopen too; the turn has no reply row left, so no switcher (L-a). Then Delete This
     /// And After on the message below (review of commit 12, M-a: the walk went from its reply past the message into the
-    /// turn above, erased B's call and result, and opened A): only the message's turn goes, the tool row stays.
-    @Test @MainActor
-    func `a retried reply that used a tool keeps its tool row when the conversation went on below it`() async throws {
+    /// turn above, erased B's call and result, and opened A): only the message's turn goes, the tool row stays. With
+    /// Dynamic System Info on and off (review of commit 13).
+    @Test(arguments: [true, false]) @MainActor
+    func `a retried reply that used a tool keeps its tool row when the conversation went on below it`(dynamicInfo: Bool) async throws {
         let script = Script([.stream(Script.text("A.")), Self.calling("call_1"), .stream(Script.text("B.")), .stream(Script.text("Two.")), .stream(Script.text("Next."))])
-        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: true, script: script) { h in
+        try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: dynamicInfo, script: script) { h in
             try await h.sendAndWait("Read my notes.", tools: true)
             try await Self.retry(h, "A.", until: "B.")
             try await h.sendAndWait("Second.", tools: true)
