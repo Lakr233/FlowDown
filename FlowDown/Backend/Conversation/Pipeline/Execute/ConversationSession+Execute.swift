@@ -174,13 +174,7 @@ extension ConversationSession {
             requestMessages.append(contentsOf: await makeMessageFromAttachments(attachments, modelCapabilities: modelCapabilities))
             save()
         }
-        if MCPService.shared.hasEnabledServers {
-            showActivity(String(localized: "Preparing Model Context"))
-            let mcpErrors = await MCPService.shared.prepareForConversation { [weak self] in self?.showActivity($0) }
-            try checkCancellation()
-            await noteMCPAuthorizationProblems(mcpErrors)
-            showActivity(String(localized: "Preparing Model Context"))
-        }
+        try await prepareMCPServersBeforeRun()
 
         let toolSet: ModelToolSet = modelWillExecuteTools ? await ModelToolsManager.shared.makeToolSet() : .empty
         await ConversationSystemPromptBuilder.appendMessages(
@@ -199,7 +193,7 @@ extension ConversationSession {
             if shouldContinue {
                 toolRounds += 1
                 if toolRounds >= Self.toolRoundLimit {
-                    await appendHint(String(localized: "Stopped after \(toolRounds) rounds of tool calls."))
+                    await appendHint(Self.roundLimitHint(toolRounds))
                     shouldContinue = false
                 }
             }
@@ -209,6 +203,21 @@ extension ConversationSession {
         Logger.app.infoFile("inference done")
         try checkCancellation()
         if shouldAutoRename { await updateTitleAndIcon() }
+    }
+
+    /// The hint shown when a turn stops at `toolRoundLimit` rounds of tool calls.
+    static func roundLimitHint(_ rounds: Int) -> String { String(localized: "Stopped after \(rounds) rounds of tool calls.") }
+
+    /// Connects the enabled MCP servers before a run and notes the sign-in problems they report, as a turn does before its
+    /// first request. `checkingCancellation` replaces `checkCancellation()` (which needs `currentTask`) for a caller that
+    /// tracks cancellation itself.
+    func prepareMCPServersBeforeRun(checkingCancellation: (() throws -> Void)? = nil) async throws {
+        guard MCPService.shared.hasEnabledServers else { return }
+        showActivity(String(localized: "Preparing Model Context"))
+        let mcpErrors = await MCPService.shared.prepareForConversation { [weak self] in self?.showActivity($0) }
+        if let checkingCancellation { try checkingCancellation() } else { try checkCancellation() }
+        await noteMCPAuthorizationProblems(mcpErrors)
+        showActivity(String(localized: "Preparing Model Context"))
     }
 
     func noteMCPAuthorizationProblems(_ errors: [Swift.Error]) async {
@@ -340,8 +349,8 @@ extension ConversationSession {
             Logger.chatService.errorFile("unable to find tool for request: \(request.name)")
             let row = appendNewMessage(role: .toolHint)
             recordToolCall(request, group: group, index: index, on: row)
-            row.update(\.toolStatus, to: .init(name: request.name, state: ToolCallState.failed, message: String(localized: "Unable to process tool request with name: \(request.name)")))
-            let sent = "No tool named \(request.name) is available. Call one of the provided tools instead."
+            row.update(\.toolStatus, to: .init(name: request.name, state: ToolCallState.failed, message: Self.unknownToolMessage(request.name)))
+            let sent = Self.unknownToolModelText(request.name)
             recordModelOutput(sent, on: row)
             await requestUpdate()
             return (sent, [])
@@ -356,40 +365,32 @@ extension ConversationSession {
 
         do {
             if ModelToolAuthorization.needsApproval(tool) {
-                let approval = await ModelToolApprovalRequest(
-                    id: UUID(), toolName: tool.interfaceName, icon: tool.interfaceIcon,
-                    source: (tool as? MCPTool).flatMap { MCPService.shared.server(with: $0.toolInfo.serverID)?.displayName },
-                    reason: call.reason, summary: tool.approvalSummary(for: call.arguments),
-                    arguments: call.arguments.json, argumentOrder: call.argumentOrder,
-                    code: tool.approvalCode(for: call.arguments),
-                )
+                let approval = await Self.approvalRequest(for: call)
                 let decision = await toolApprovalGate.request(approval)
                 try checkCancellation()
                 guard decision == .approve else { throw ModelToolDenial() }
             }
             let output = try await tool.execute(call.arguments, context: .init(session: self, row: row))
-            var shown = output.text
-            var sent = output.text
+            var attachmentCount: Int?
             var attachmentMessages: [ChatRequestBody.Message] = []
             if !output.images.isEmpty || !output.audio.isEmpty {
                 let attachments = await collectAttachments(of: output, from: tool, group: group)
-                shown = [output.text, attachments.summary].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
-                sent = [output.text, Self.collectedAttachmentsModelText(attachments.objects.count, tool: request.name)].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
-                attachmentMessages = await makeMessageFromAttachments(attachments.objects, modelCapabilities: ModelManager.shared.modelCapabilities(identifier: modelID))
+                attachmentCount = attachments.count
+                attachmentMessages = await makeMessageFromAttachments(attachments, modelCapabilities: ModelManager.shared.modelCapabilities(identifier: modelID))
             }
-            let modelText = ModelToolOutput(text: sent).modelText
-            settleToolRow(row, state: ToolCallState.succeeded, message: ModelToolOutput(text: shown).truncatedText, modelText: modelText)
+            let texts = Self.succeededToolCallTexts(output, attachmentCount: attachmentCount, interfaceName: tool.interfaceName, calledName: request.name)
+            settleToolRow(row, state: ToolCallState.succeeded, message: texts.shown, modelText: texts.modelText)
             await requestUpdate()
-            return (modelText, attachmentMessages)
+            return (texts.modelText, attachmentMessages)
         } catch is ModelToolDenial {
-            let sent = "The user denied this call. Do not retry it unless the user asks you to."
-            settleToolRow(row, state: ToolCallState.failed, message: String(localized: "Tool call denied."), modelText: sent)
+            let sent = Self.deniedToolCallModelText
+            settleToolRow(row, state: ToolCallState.failed, message: Self.deniedToolCallMessage, modelText: sent)
             await requestUpdate()
             return (sent, [])
         } catch {
             let cancelled = error is CancellationError || error is InferenceUserCancellationError || Task.isCancelled
-            let sent = cancelled ? Self.cancelledToolCallModelText : "Tool execution failed. Reason: \(error.localizedDescription)"
-            settleToolRow(row, state: ToolCallState.failed, message: cancelled ? String(localized: "Cancelled by user.") : error.localizedDescription, modelText: sent)
+            let sent = cancelled ? Self.cancelledToolCallModelText : Self.failedToolCallModelText(error)
+            settleToolRow(row, state: ToolCallState.failed, message: cancelled ? Self.cancelledToolCallMessage : error.localizedDescription, modelText: sent)
             save()
             await requestUpdate()
             if cancelled { throw InferenceUserCancellationError() }
@@ -399,6 +400,44 @@ extension ConversationSession {
 
     /// What later turns replay for a call the user cancelled; fixed English so the app language never changes it.
     static let cancelledToolCallModelText = "Cancelled by user."
+    /// What the row of a cancelled call shows.
+    static var cancelledToolCallMessage: String { String(localized: "Cancelled by user.") }
+    /// What the model reads for a call the user denied.
+    static let deniedToolCallModelText = "The user denied this call. Do not retry it unless the user asks you to."
+    /// What the row of a denied call shows.
+    static var deniedToolCallMessage: String { String(localized: "Tool call denied.") }
+    /// What the model reads for a call to a name no offered tool has.
+    static func unknownToolModelText(_ name: String) -> String { "No tool named \(name) is available. Call one of the provided tools instead." }
+    /// What the row of a call to a name no offered tool has shows.
+    static func unknownToolMessage(_ name: String) -> String { String(localized: "Unable to process tool request with name: \(name)") }
+    /// What the model reads for a call whose tool threw.
+    static func failedToolCallModelText(_ error: Swift.Error) -> String { "Tool execution failed. Reason: \(error.localizedDescription)" }
+
+    /// The card the user approves a call on: the tool's name, icon and MCP server, the model's reason, and the arguments.
+    static func approvalRequest(for call: ModelToolSet.Call) async -> ModelToolApprovalRequest {
+        let tool = call.tool
+        return await ModelToolApprovalRequest(
+            id: UUID(), toolName: tool.interfaceName, icon: tool.interfaceIcon,
+            source: (tool as? MCPTool).flatMap { MCPService.shared.server(with: $0.toolInfo.serverID)?.displayName },
+            reason: call.reason, summary: tool.approvalSummary(for: call.arguments),
+            arguments: call.arguments.json, argumentOrder: call.argumentOrder,
+            code: tool.approvalCode(for: call.arguments),
+        )
+    }
+
+    /// A successful call's texts: what its row shows (`truncatedText`) and what the model reads (`modelText`).
+    /// `attachmentCount` is the number of files kept from what it returned, nil when it returned none: then both texts
+    /// get a line about them, the row's in the app language with the tool's display name, the model's in fixed English
+    /// with the name it called.
+    static func succeededToolCallTexts(_ output: ModelToolOutput, attachmentCount: Int?, interfaceName: String, calledName: String) -> (shown: String, modelText: String) {
+        guard let attachmentCount else { return (output.truncatedText, output.modelText) }
+        let shown = [output.text, collectedAttachmentsSummary(attachmentCount, tool: interfaceName)].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
+        let sent = [output.text, collectedAttachmentsModelText(attachmentCount, tool: calledName)].filter { $0.nilIfEmpty != nil }.joined(separator: "\n")
+        return (ModelToolOutput(text: shown).truncatedText, ModelToolOutput(text: sent).modelText)
+    }
+
+    /// What the holder row of a call's files shows.
+    static func collectedAttachmentsSummary(_ count: Int, tool interfaceName: String) -> String { String(localized: "Collected \(count) attachments from tool \(interfaceName).") }
     /// What later turns replay for a call that was still running when the app quit.
     static let interruptedToolCallModelText = "Tool call was interrupted."
 
@@ -417,27 +456,33 @@ extension ConversationSession {
         if modelText != message { recordModelOutput(modelText, on: row) }
     }
 
-    private func collectAttachments(of output: ModelToolOutput, from tool: any ModelTool, group: String) async -> (objects: [RichEditorView.Object.Attachment], summary: String) {
+    private func collectAttachments(of output: ModelToolOutput, from tool: any ModelTool, group: String) async -> [RichEditorView.Object.Attachment] {
         let collectorMessage = appendNewMessage(role: .user)
         markAsAttachmentHolder(collectorMessage)
         markToolCallGroup(group, on: collectorMessage)
+        let objects = await Self.toolOutputAttachments(output, toolName: tool.interfaceName) { [self] in showActivity($0) }
+        collectorMessage.update(\.document, to: Self.collectedAttachmentsSummary(objects.count, tool: tool.interfaceName))
+        addAttachments(objects, to: collectorMessage)
+        updateAttachments(objects, for: collectorMessage)
+        await requestUpdate()
+        return objects
+    }
+
+    /// The files a call returned, as its holder row keeps them: images processed for storage, audio transcoded (a clip that
+    /// fails is left out and logged). `progress` gets the text shown while each clip is transcoded.
+    static func toolOutputAttachments(_ output: ModelToolOutput, toolName interfaceName: String, progress: (String) -> Void) async -> [RichEditorView.Object.Attachment] {
         var objects: [RichEditorView.Object.Attachment] = output.images.map { image in
             let stored = ImageAttachmentProcessor.process(data: image.data)?.data ?? image.data
             return .init(type: .image, name: String(localized: "Tool Provided Image"), previewImage: ImageAttachmentProcessor.previewData(for: stored) ?? stored, imageRepresentation: stored, textRepresentation: "", storageSuffix: UUID().uuidString)
         }
         for (index, audio) in output.audio.enumerated() {
-            showActivity(String(localized: "Transcoding audio attachment \(index + 1)"))
+            progress(String(localized: "Transcoding audio attachment \(index + 1)"))
             do {
                 let ext = audio.mimeType.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension }
                 let transcoded = try await AudioTranscoder.transcode(data: audio.data, fileExtension: ext)
                 objects.append(try await RichEditorView.Object.Attachment.makeAudioAttachment(transcoded: transcoded, storage: nil, suggestedName: audio.name))
-            } catch { Logger.model.errorFile("failed to process audio attachment from tool \(tool.interfaceName): \(error.localizedDescription)") }
+            } catch { Logger.model.errorFile("failed to process audio attachment from tool \(interfaceName): \(error.localizedDescription)") }
         }
-        let count = objects.count
-        collectorMessage.update(\.document, to: String(localized: "Collected \(count) attachments from tool \(tool.interfaceName)."))
-        addAttachments(objects, to: collectorMessage)
-        updateAttachments(objects, for: collectorMessage)
-        await requestUpdate()
-        return (objects, collectorMessage.document)
+        return objects
     }
 }

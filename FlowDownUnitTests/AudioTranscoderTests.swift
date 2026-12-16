@@ -3,7 +3,9 @@ import AVFoundation
 import Foundation
 import Testing
 
-@Suite(.serialized)
+// Gated with the app-wide suites: each test wipes the shared AudioTranscoder working directory, which other suites
+// (KWWKToolBridgeTests' audio tool results, for one) transcode into at the same time.
+@Suite(.serialized, .globalAppState)
 struct AudioTranscoderTests {
     @Test
     func `m4a data and disk URLs transcode cleanly even with a wrong extension`() async throws {

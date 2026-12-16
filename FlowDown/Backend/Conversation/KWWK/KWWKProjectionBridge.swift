@@ -19,7 +19,8 @@ import Storage
 /// - assistant with toolCall blocks and a `fd.toolCallGroup`: one assistant (text unless it is a placeholder, trimmed
 ///   thinking, the calls), then the results in call order. The images and audio the calls returned (the group's
 ///   holders) go inside the result of the call before them, so kwwk sends them in its one carrier message after the
-///   results (PM decision 1): this replaces today's one user message per attachment.
+///   results (PM decision 1): this replaces today's one user message per attachment. The text today sends with those
+///   files (an audio caption, a skipped-file note) goes on new lines of that result's text (`addingFiles`).
 /// - assistant with toolCall blocks and no group (`<row>.call`): per call, the call normalized against the current
 ///   tools, then its result.
 /// - other assistants: skipped when the document is empty; a placeholder right before a replayed call sends only its
@@ -241,8 +242,10 @@ private extension KWWKProjectionBridge {
                     losses.append("\(Loss.toolResultAttachment): the files of holder \(message["fd"]?["toolCallGroup"]?.stringValue ?? "?") have no result to go in")
                     continue
                 }
-                let blocks = await toolResultBlocks(of: message)
-                replies[target].result.content += blocks
+                let files = await KWWKProjectionBridge.toolResultFiles(
+                    KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData), capabilities: bridge.capabilities,
+                )
+                replies[target].result.content = KWWKProjectionBridge.addingFiles(files, to: replies[target].result.content)
             }
             let isPlaceholder = message.fd["placeholder"] != nil
             let document = KWWKProjectionBridge.assistantDocument(of: message)
@@ -308,7 +311,7 @@ private extension KWWKProjectionBridge {
             if let parsed = try? ConversationJSON.parse(arguments), case .object = parsed {
                 call = KWWKAI.ToolCall(id: request.id, name: request.name, arguments: KWWKToolConversion.jsonValue(parsed))
             } else {
-                losses.append("\(Loss.toolCallArguments): call \(request.id) has arguments that are not a JSON object; kwwk sends {}")
+                losses.append("\(Loss.toolCallArguments): call \(request.id) has arguments that are not a JSON object; sent as today on chat completions, as {} on the Responses API")
                 call = KWWKAI.ToolCall(id: request.id, name: request.name, arguments: .object([:]), unparsedArguments: arguments)
             }
             guard let fields = extraFields?.objectValue, !fields.isEmpty else { return call }
@@ -342,24 +345,50 @@ private extension KWWKProjectionBridge {
             guard !attachments.isEmpty else { return [] }
             return await ConversationAttachmentRenderer.messages(for: attachments, modelCapabilities: bridge.capabilities)
         }
+    }
+}
 
-        /// A holder's files as tool result blocks: today's rendering, with the images and audio kept. kwwk's carrier has no
-        /// place for text, so a caption or a skipped-file note is not sent.
-        func toolResultBlocks(of holder: ConversationJSON) async -> [KWWKAI.ToolResultBlock] {
-            var blocks: [KWWKAI.ToolResultBlock] = []
-            for rendered in await renderedAttachments(of: holder) {
-                guard case let .user(content, _) = rendered else { continue }
-                for block in KWWKProjectionBridge.userBlocks(content) {
-                    switch block {
-                    case let .image(image): blocks.append(.image(image))
-                    case let .audio(audio): blocks.append(.audio(audio))
-                    case let .text(text):
-                        losses.append("\(Loss.toolResultAttachment): text \(text.text.debugDescription) of a file a tool returned")
-                    }
+// MARK: - Tool Result Files
+
+extension KWWKProjectionBridge {
+    /// The files a call returned, rendered for the model as today renders them (`ConversationAttachmentRenderer`) and split
+    /// for kwwk: the images and audio, which kwwk sends in its carrier after the results (PM decision 1), and the text today
+    /// sends with them (an audio clip's caption, a note that a file was skipped), which that carrier has no room for.
+    static func toolResultFiles(_ attachments: [RichEditorView.Object.Attachment], capabilities: Set<ModelCapabilities>) async -> (media: [KWWKAI.ToolResultBlock], notes: [String]) {
+        guard !attachments.isEmpty else { return ([], []) }
+        var media: [KWWKAI.ToolResultBlock] = []
+        var notes: [String] = []
+        for rendered in await ConversationAttachmentRenderer.messages(for: attachments, modelCapabilities: capabilities) {
+            guard case let .user(content, _) = rendered else { continue }
+            for block in userBlocks(content) {
+                switch block {
+                case let .image(image): media.append(.image(image))
+                case let .audio(audio): media.append(.audio(audio))
+                case let .text(text): notes.append(text.text)
                 }
             }
-            return blocks
         }
+        return (media, notes)
+    }
+
+    /// A tool result's content with the files of `toolResultFiles` added: the notes on new lines after the result's text
+    /// (kwwk sends a result's text blocks joined with a newline, so one block keeps the stored text what is sent), then the
+    /// images and audio.
+    static func addingFiles(_ files: (media: [KWWKAI.ToolResultBlock], notes: [String]), to content: [KWWKAI.ToolResultBlock]) -> [KWWKAI.ToolResultBlock] {
+        var result = content
+        if !files.notes.isEmpty {
+            if let index = result.firstIndex(where: { if case .text = $0 { true } else { false } }), case let .text(text) = result[index] {
+                result[index] = .text(KWWKAI.TextContent(text: toolResultText(text.text, notes: files.notes)))
+            } else {
+                result.insert(.text(KWWKAI.TextContent(text: toolResultText("", notes: files.notes))), at: 0)
+            }
+        }
+        return result + files.media
+    }
+
+    /// A result's text with the notes of the files it returned, each on its own line.
+    static func toolResultText(_ text: String, notes: [String]) -> String {
+        ([text] + notes).filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }
 

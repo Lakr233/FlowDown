@@ -165,7 +165,10 @@ enum KWWKModelFactory {
             return OpenAICompletionsProvider(
                 api: completionsAPI, client: client, defaultAPIKey: token,
                 urlBuilder: { _, _, _ in url },
-                bodyDecorator: { root, _, _, _ in rewrite.apply(toBody: &root) },
+                bodyDecorator: { root, _, context, _ in
+                    KWWKRequestRewrite.restoringUnparsedArguments(in: &root, context: context)
+                    rewrite.apply(toBody: &root)
+                },
                 headersDecorator: { headers, _, _, _ in rewrite.apply(toHeaders: &headers) },
             )
         case .responses:
