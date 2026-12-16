@@ -58,6 +58,8 @@
 		5A1C0D102F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D0F2F9B000100A0B1C2 /* ScriptRuntime */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		5A1C0D112F9B000100A0B1C2 /* ScriptRuntime in Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */; };
 		5A1C0D132F9B000100A0B1C2 /* ScriptRuntime in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		5FD6A0012FE1000000000004 /* KWWKAI in Frameworks */ = {isa = PBXBuildFile; productRef = 5FD6A0012FE1000000000002 /* KWWKAI */; };
+		5FD6A0012FE1000000000005 /* KWWKAgent in Frameworks */ = {isa = PBXBuildFile; productRef = 5FD6A0012FE1000000000003 /* KWWKAgent */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -283,6 +285,8 @@
 				5081A0142D6DBBBA0079ECBE /* RunestoneEditor in Frameworks */,
 				50AE75802EF436FC00D2C845 /* OrderedCollections in Frameworks */,
 				50B514782D23157A0092284C /* SnapKit in Frameworks */,
+				5FD6A0012FE1000000000004 /* KWWKAI in Frameworks */,
+				5FD6A0012FE1000000000005 /* KWWKAgent in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -434,6 +438,8 @@
 				506373A52EC0DC7900C8A9FB /* ColorfulX */,
 				50AE757F2EF436FC00D2C845 /* OrderedCollections */,
 				509038612FB0EB8500110DDB /* iCalendarParser */,
+				5FD6A0012FE1000000000002 /* KWWKAI */,
+				5FD6A0012FE1000000000003 /* KWWKAgent */,
 			);
 			productName = FlowDown;
 			productReference = 503498BD2D23053D004672BD /* FlowDown.app */;
@@ -576,6 +582,7 @@
 				50AE757C2EF436FC00D2C845 /* XCRemoteSwiftPackageReference "swift-collections" */,
 				509038602FB0EB8500110DDB /* XCRemoteSwiftPackageReference "iCalendarParser" */,
 				5081A0152FC5A1B200079ECB /* XCRemoteSwiftPackageReference "Runestone.xcframework" */,
+				5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 503498BE2D23053D004672BD /* Products */;
@@ -1482,6 +1489,14 @@
 				minimumVersion = 0.2.0;
 			};
 		};
+		5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/yellowplushq/kwwk.git";
+			requirement = {
+				kind = revision;
+				revision = 9c4018be7f7dc3c732b2eec28ce6c5f6515f04c5;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1670,6 +1685,16 @@
 		5A1C0D122F9B000100A0B1C2 /* ScriptRuntime */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = ScriptRuntime;
+		};
+		5FD6A0012FE1000000000002 /* KWWKAI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */;
+			productName = KWWKAI;
+		};
+		5FD6A0012FE1000000000003 /* KWWKAgent */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */;
+			productName = KWWKAgent;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

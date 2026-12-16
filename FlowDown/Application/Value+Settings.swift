@@ -198,6 +198,27 @@ enum InlineActivityStepsSetting {
     static var publisher: AnyPublisher<Bool, Never> { ConfigurableKit.boolPublisher(forKey: storageKey, default: defaultValue) }
 }
 
+/// Development switch for the FlowDown 6.0 conversation path (kwwk sends the requests and runs the tools, conversations
+/// live in `.fdconv` files). Off by default and for internal testing only; it has no settings UI. While it is off the
+/// app behaves exactly as before.
+///
+/// On when the stored value is true, or for one launch when the launch arguments contain `launchArgument` (simulator:
+/// `xcrun simctl launch <device> wiki.qaq.flow -FDKWWKPath`; Xcode: the scheme's or the test plan's arguments).
+enum KWWKPathSwitch {
+    static let storageKey = "app.development.kwwk.path"
+    static let launchArgument = "-FDKWWKPath"
+    static let defaultValue = false
+
+    static func isEnabled(arguments: [String] = ProcessInfo.processInfo.arguments, storage: KeyValueStorage = ConfigurableKit.storage) -> Bool {
+        if arguments.dropFirst().contains(launchArgument) { return true }
+        return (ConfigurableKit.value(forKey: storageKey, storage: storage) as Bool?) ?? defaultValue
+    }
+
+    static func setEnabled(_ enabled: Bool, storage: KeyValueStorage = ConfigurableKit.storage) {
+        ConfigurableKit.set(value: enabled, forKey: storageKey, storage: storage)
+    }
+}
+
 enum TranslationSettings {
     static let structuredTranslationKey = "Translation.StructuredOutput.Enabled"
     static let structuredTranslationDefaultValue = false
