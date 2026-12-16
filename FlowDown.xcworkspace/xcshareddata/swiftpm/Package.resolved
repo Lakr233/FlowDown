@@ -28,15 +28,6 @@
       }
     },
     {
-      "identity" : "choreographer",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/unixzii/Choreographer",
-      "state" : {
-        "revision" : "c8265c4fae5408666c176967858d50f02b812c73",
-        "version" : "0.3.0"
-      }
-    },
-    {
       "identity" : "colorfulx",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/ColorfulX",
@@ -100,15 +91,6 @@
       }
     },
     {
-      "identity" : "glyphixtextfx",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/ktiays/GlyphixTextFx/",
-      "state" : {
-        "revision" : "0b5cff0ee0d0a063e47dfd160b66dd50e97e69ac",
-        "version" : "2.3.9"
-      }
-    },
-    {
       "identity" : "gptencoder",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/alfianlosari/GPTEncoder",
@@ -166,8 +148,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/Litext",
       "state" : {
-        "revision" : "859169f17344a4a8232e73d6809704c9cc655c7d",
-        "version" : "3.8.2"
+        "revision" : "14c1b3048d5cf85cda275926936d8fd053fc460e",
+        "version" : "3.8.3"
       }
     },
     {
@@ -438,15 +420,6 @@
       "state" : {
         "revision" : "1d6f5c5389bfb86d08976b69d1eb3d7ef4672f53",
         "version" : "2.1.26102501"
-      }
-    },
-    {
-      "identity" : "with",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/ktiays/With",
-      "state" : {
-        "revision" : "98edf55b91436b2c13a76fc2b66dc3b34627d8d4",
-        "version" : "2.1.5"
       }
     },
     {

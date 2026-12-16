@@ -69,7 +69,6 @@ FlowDown 内置了免费模型供您快速上手。如需更多控制权，可�
 - [ColorfulX](https://github.com/Lakr233/ColorfulX) - MIT License
 - [ListViewKit](https://github.com/Lakr233/ListViewKit) - MIT License
 - [MarkdownView](https://github.com/Lakr233/MarkdownView) - MIT License
-- [GlyphixTextFx](https://github.com/ktiays/GlyphixTextFx/) - MIT License
 - [LanguageModelChatUI](https://github.com/Lakr233/LanguageModelChatUI) - MIT License
 
 请注意，项目代码遵循开源许可，但“浮望”的名称、图标及相关视觉设计为专有资产。如需商业授权，请与我们联系。
