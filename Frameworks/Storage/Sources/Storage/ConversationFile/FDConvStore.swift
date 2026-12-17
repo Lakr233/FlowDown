@@ -293,19 +293,20 @@ public final class FDConvStore {
     }
 
     /// The records erasing `ids` would leave with nothing below them to show: the selects and context edits left pointing
-    /// at nothing (`pointersLeft(erasing:)`), the rest of a retried version whose last reply row `ids` delete, beside
-    /// another version (`versionLeftBehind(erasing:)`: its tool steps and hints), and, up from each erased record (through
-    /// records erased before), the system records a turn wrote for itself (the sections or tools that changed before its
-    /// reply, `isTurnSystemRecord`) that keep no live entry below. A retry writes one when the sections changed, under the
-    /// message beside the other replies: left behind, it would be the newest branch there and the turn would open on it,
-    /// showing no reply and no switcher (commit 7 retest, A1). A system record with a message or a reply live below it
-    /// stays, as do the records above it; a select or an edit below it keeps nothing (an Edit or a Rewrite of the reply,
-    /// then its delete, left the turn empty: review of commit 9, H-1), nor does a hint taken with the reply. The walk goes
-    /// on up past a record erased before ("delete this and after" erases the hints shown right before the record first:
-    /// review of commit 10, H-A). A system prompt (a system record with text: the conversation's base prompt, written once
-    /// as it is made, or one converted from the database) is never taken: no later turn writes it again, so every later
-    /// request would go out without it (review of commit 8, H1). A tool step taken is erased with its calls (`erase`'s
-    /// `dropToolCalls`), as its results go with it.
+    /// at nothing (`pointersLeft(erasing:)`), the rest of a retried version whose last reply row `ids` delete, or whose
+    /// stop hint when the rest then shows nothing, beside another version (`versionLeftBehind(erasing:)`: its tool steps
+    /// and hints), and, up from each erased record (through records erased before), the system records a turn wrote for
+    /// itself (the sections or tools that changed before its reply, `isTurnSystemRecord`) that keep no live entry below.
+    /// A retry writes one when the sections changed, under the message beside the other replies: left behind, it would
+    /// be the newest branch there and the turn would open on it, showing no reply and no switcher (commit 7 retest, A1).
+    /// A system record with a message or a reply live below it stays, as do the records above it; a select or an edit
+    /// below it keeps nothing (an Edit or a Rewrite of the reply, then its delete, left the turn empty: review of commit
+    /// 9, H-1), nor does a hint taken with the reply. The walk goes on up past a record erased before (by an earlier
+    /// delete; "delete this and after" erased the hints shown right before the record first, in a write of its own,
+    /// until commit 18: review of commit 10, H-A). A system prompt (a system record with text: the conversation's base
+    /// prompt, written once as it is made, or one converted from the database) is never taken: no later turn writes it
+    /// again, so every later request would go out without it (review of commit 8, H1). A tool step taken is erased with
+    /// its calls (`erase`'s `dropToolCalls`), as its results go with it.
     public func recordsLeftBehind(erasing ids: Set<String>) -> Set<String> { leftBehind(erasing: ids).records }
 
     /// Delete, as the message menu does it (`FDConvSession.delete`): erases `ids` with the records they leave behind
@@ -401,39 +402,66 @@ public final class FDConvStore {
     /// final text). So when the replies `ids` erase (`ids` holds a reply) leave their version no reply row in its turn,
     /// the rest of it goes with them: its tool steps (`isToolStep`) and hints (`versionRest`); the system record its turn
     /// wrote goes in `recordsLeftBehind`, and the replies erased lose their calls (`replies`, for `erase(deleting:)`).
+    /// A hint `ids` erase starts the rule too (PM msgs 5466 and 5468, on commit 17's open point), but only when the rest
+    /// of its version then shows nothing at all (`showsNothing`). A retry stopped after its call, before any result, has
+    /// no reply row: a reply with only the call (hidden), the stop hint below it, and a system record above it when the
+    /// sections changed (as with Dynamic System Info on). The hint deleted, the rest stayed: the lone system record was
+    /// the newest branch that leads, so the turn opened on it and showed only the message, with no switcher (with no
+    /// system record, the hidden reply stayed and the other version opened). Now the rest goes with the hint, the system
+    /// record in `recordsLeftBehind`, and the other version opens, the same either way; so too when the hint goes as the
+    /// row right before a message deleted below it (`eraseSubtree(from:with:)`; a single Delete of a message with no
+    /// reply). A retry stopped after a result (its tool rows still show), or that shows another hint (the prompt
+    /// cache's), keeps everything, as today. A hint has no calls: `replies` holds only replies.
     /// Only when:
     /// - nothing else of the version shows (`versionRest`): no reply row left, no message the user wrote below it (the
     ///   conversation went on), no error row. Otherwise its tool rows and hints stay, as today;
     /// - its fork, the turn's message, has another version: a branch with a reply row in that turn
     ///   (`FDConvDisplayRows.turnReply`, what the switcher lists). A branch that shows only a hint (a send stopped before
     ///   any reply) is no version (review of commit 12, L-1), and a turn with one version keeps everything, as today.
-    /// The walk up from a reply stays in its turn (`turnFork`): it stops at the turn's message, erased or not, and a reply
-    /// whose turn's message `ids` erase too (Delete This And After on a later message) has no version left: its whole
-    /// turn goes, and nothing of the turn above is taken (review of commit 12, M-a): the rule covers the version this
-    /// delete leaves with no reply row, and Delete This And After on a later message never changes the turn above (PM
-    /// msg 5419). Which branch the turn then opens on is `settle`'s.
+    /// The walk up from a reply or a hint stays in its turn (`turnFork`): it stops at the turn's message, erased or not,
+    /// and a record whose turn's message `ids` erase too (Delete This And After on a later message) has no version left:
+    /// its whole turn goes, and nothing of the turn above is taken (review of commit 12, M-a): the rule covers the
+    /// version this delete leaves with no reply row, and Delete This And After on a later message never changes the turn
+    /// above (PM msg 5419), but for a retry there that showed only the hint deleted with the message (msg 5468, 3).
+    /// Which branch the turn then opens on is `settle`'s.
     func versionLeftBehind(erasing ids: Set<String>) -> (records: Set<String>, replies: Set<String>) {
+        // Per branch of a turn (its first record below the turn's message): the fork, and the replies `ids` erase there.
+        var turns: [String: (fork: String?, replies: [String])] = [:]
+        for id in ids {
+            guard let entry = tree.entry(id: id), !entry.isErased else { continue }
+            let reply = if case .message(.assistant) = entry.body { true } else { false }
+            guard reply || Self.isHint(entry), let turn = turnFork(of: id, erasing: ids) else { continue }
+            var branch = turns[turn.top] ?? (fork: turn.fork, replies: [])
+            if reply { branch.replies.append(id) }
+            turns[turn.top] = branch
+        }
         var taken: Set<String> = []
         var replies: Set<String> = []
-        var goes: [String: Bool] = [:]
-        for id in ids {
-            guard let entry = tree.entry(id: id), !entry.isErased, case .message(.assistant) = entry.body,
-                  let turn = turnFork(of: id, erasing: ids)
+        for (top, branch) in turns {
+            guard let rest = versionRest(from: top, erasing: ids), !branch.replies.isEmpty || showsNothing(rest),
+                  hasAnotherVersion(at: branch.fork, beside: top)
             else { continue }
-            if goes[turn.top] == nil {
-                let rest = versionRest(from: turn.top, erasing: ids)
-                let another = rest != nil && hasAnotherVersion(at: turn.fork, beside: turn.top)
-                goes[turn.top] = another
-                if another, let rest { taken.formUnion(rest) }
-            }
-            if goes[turn.top] == true { replies.insert(id) }
+            taken.formUnion(rest)
+            replies.formUnion(branch.replies)
         }
         return (taken, replies)
     }
 
-    /// The fork above the reply `id`, the message of the user its turn starts with (erased or not; the roots when there
-    /// is none), and the first record of the reply's branch below it. Nil when `ids` erase that message too: the whole
-    /// turn goes. The walk never goes above the message.
+    /// Whether the rest of a version (`versionRest`) shows nothing in the view: replies holding only calls (an erased
+    /// one keeping its calls included) and none of their results, which hang below them in the rest, so no call there is
+    /// answered and the view hides them all (`ConversationTree`: a reply holding only calls, none of them answered, is
+    /// hollow). Anything else shows: a tool's result (its tool row), a hint, a legacy step, a message holding a tool's
+    /// files.
+    func showsNothing(_ rest: Set<String>) -> Bool {
+        rest.allSatisfy { id in
+            guard let entry = tree.entry(id: id), case .message(.assistant) = entry.body else { return false }
+            return true
+        }
+    }
+
+    /// The fork above the reply or hint `id`, the message of the user its turn starts with (erased or not; the roots
+    /// when there is none), and the first record of its branch below it. Nil when `ids` erase that message too:
+    /// the whole turn goes. The walk never goes above the message.
     func turnFork(of id: String, erasing ids: Set<String>) -> (fork: String?, top: String)? {
         var top = id
         var seen: Set<String> = [id]
@@ -580,9 +608,17 @@ public final class FDConvStore {
     /// erased with it, and the earlier message showed and sent its old text again (review of commit 13, M-1; today's
     /// path edits the row itself, which this delete never touches). The latest edit each of them showed is written again
     /// where the conversation ends up, as `carryEdits(toBranchAt:)` carries edits to a new branch.
-    public func eraseSubtree(from recordId: String) throws {
+    ///
+    /// `before`: the rows the session erases with the record, the hints shown right before it (today deletes the
+    /// supplement rows before a message), erased in the same write and by the same rules (review of commit 17, msg 5468):
+    /// a retry in the turn above that showed only its stop hint, and then shows nothing, goes (`versionLeftBehind`); one
+    /// whose tool rows still show stays. They were erased in a write of their own first, which never reached
+    /// `recordsLeftBehind`: the retry stayed, showing nothing (a lone system record opened, with no switcher), and that
+    /// write could leave a select of its own.
+    public func eraseSubtree(from recordId: String, with before: Set<String> = []) throws {
         guard tree.entry(id: recordId) != nil else { throw StoreError.unknownEntry(recordId) }
-        let ids = Set(subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id))
+        let below = subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id)
+        let ids = Set(below).union(before.filter { tree.entry(id: $0) != nil })
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
         let shown = shownPath(through: recordId)

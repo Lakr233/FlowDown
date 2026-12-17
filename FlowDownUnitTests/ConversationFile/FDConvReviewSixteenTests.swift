@@ -70,6 +70,8 @@ struct FDConvReviewSixteenTests {
     /// the file's last line: pi opens the same branch, decision 1 of msg 5439). With `edit`, the user's message rewritten
     /// while the hint showed (the edit hangs below the hint and stays): an edit below c2 is no reason to end there either
     /// (the leaf below c2 is then the edit, but the branch shows nothing below u1); the message still shows its edit.
+    /// Since commit 18, c2 goes with the hint, its call with it (PM msgs 5466 and 5468: the retry shows nothing in its
+    /// turn; the version rule, with Dynamic System Info on and off, in `FDConvReviewSeventeenTests`).
     @Test(arguments: Way.allCases, [false, true])
     func `the stop hint of a retry with only a tool call, deleted, opens the version beside it`(way: Way, edit: Bool) throws {
         try R14.withStore([
@@ -93,7 +95,8 @@ struct FDConvReviewSixteenTests {
             } else {
                 #expect(written == ["a1"], "\(way): \(written)")
             }
-            #expect(store.tree.entry(id: "c2")?.isErased == false, "the hidden call stays where it was")
+            #expect(store.tree.entry(id: "c2")?.isErased == true, "c2 goes with the hint (PM msgs 5466, 5468)")
+            #expect(store.tree.entry(id: "c2").map(ConversationTree.isInContext) == false, "its call goes with it")
             #expect(FDConvDisplayRows.branchVersions(of: store.tree).isEmpty, "\(way), edit \(edit)")
             #expect(FDConv.piLastLinePath(store.tree) == FDConv.livePath(store.tree), "\(way), edit \(edit)")
             let reopened = try Store.open(root)

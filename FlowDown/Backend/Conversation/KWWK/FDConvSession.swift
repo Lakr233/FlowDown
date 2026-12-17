@@ -442,7 +442,10 @@ final class FDConvSession: @unchecked Sendable {
         // newest with a reply row when the branch it would open shows only tool steps or hints: review of commit 13, L-2;
         // of commit 14, Medium 1; the one shown before when it still is one: of commit 15, Low B), with the switcher when
         // two or more remain, and the next message goes below it; the messages above show the edits they showed (Medium
-        // 2). A reply deleted below a version picked in a turn above leaves that version open (commit 15, Medium A).
+        // 2). A reply deleted below a version picked in a turn above leaves that version open (commit 15, Medium A). The
+        // stop hint of a retry with no reply row, deleted (or taken as the row right before the message deleted), takes the
+        // rest of the retry the same way when that then shows nothing: a reply with only an unanswered call, and the
+        // system record above it (PM msgs 5466 and 5468).
         do {
             let left = try store.erase(deleting: ids)
             ids.formUnion(left)
@@ -457,7 +460,9 @@ final class FDConvSession: @unchecked Sendable {
     /// and everything below it on every branch erased (`eraseSubtree`, the conversation's title and meta kept), with the
     /// system record a retry wrote for it (review of commit 10, H-A) and the rest of a retried reply's version: its prompt
     /// cache hint and its tool steps (review of commit 11, M-1). Nothing above the turn of the record goes: on a message
-    /// of the user, the turn above keeps its tool rows and its version (review of commit 12, M-a), and the messages above
+    /// of the user, the turn above keeps its tool rows and its version (review of commit 12, M-a), but for a retry there
+    /// that showed only the stop hint right before the message, which then shows nothing and goes, as when the hint is
+    /// deleted (review of commit 17, msg 5468: the hints are erased in the same write), and the messages above
     /// keep the edits they showed, even those made while the record's turn showed, which hang below it (review of commit
     /// 13, M-1). The active branch then ends at the record before it, on through the replies left there (the newest
     /// version with a reply row when the branch it would open shows only tool steps or hints: L-2; review of commit 14,
@@ -487,8 +492,8 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         do {
-            if !before.isEmpty { try store.erase(before) }
-            try store.eraseSubtree(from: messageIdentifier)
+            // One write: the hints go by the same rules as the record (review of commit 17, msg 5468).
+            try store.eraseSubtree(from: messageIdentifier, with: before)
         } catch {
             Logger.app.errorFile("[KWWK] cannot erase from \(messageIdentifier): \(error)")
         }
