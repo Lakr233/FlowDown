@@ -393,20 +393,26 @@ struct FDConvReviewEightTests {
                 let manager = FileManager.default
                 let package = h.store.packageURL
                 let crashed = manager.temporaryDirectory.appendingPathComponent("crashed-\(UUID().uuidString)", isDirectory: true)
+                // The draft is kept beside the folder of conversations (`Local/ReplyDrafts`), not in the package.
+                let draftURL = h.store.replyDraftURL
+                let crashedDraft = manager.temporaryDirectory.appendingPathComponent("crashed-draft-\(UUID().uuidString).json", isDirectory: false)
                 defer {
                     FDConvSession.afterBackgroundDraft = nil
                     try? manager.removeItem(at: crashed)
+                    try? manager.removeItem(at: crashedDraft)
                 }
                 if background == 2 { S.goToBackgroundAndBack() }
-                FDConvSession.afterBackgroundDraft = { try? manager.copyItem(at: package, to: crashed) }
+                FDConvSession.afterBackgroundDraft = {
+                    try? manager.copyItem(at: package, to: crashed)
+                    try? manager.copyItem(at: draftURL, to: crashedDraft)
+                }
                 S.goToBackgroundAndBack()
                 FDConvSession.afterBackgroundDraft = nil
                 try #require(manager.fileExists(atPath: crashed.path))
                 h.script.release()
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
 
-                let draftURL = crashed.appendingPathComponent(FDConvStore.replyDraftFileName)
-                var draft = try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: draftURL))
+                var draft = try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: crashedDraft))
                 let crashedTree = try ConversationTree(data: Data(contentsOf: ConversationPackage.jsonlURL(package: crashed)))
                 let named = try #require(draft.interruptedId)
                 #expect(crashedTree.entry(id: named) == nil, "the record the draft names is not written yet")

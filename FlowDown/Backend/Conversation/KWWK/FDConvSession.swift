@@ -33,7 +33,8 @@ import UIKit
 /// - A conversation whose file exists but cannot be opened is not read from the database (`unavailable`): it shows the
 ///   error and takes no message.
 final class FDConvSession: @unchecked Sendable {
-    /// Where conversation packages are kept: `FDConvStore.defaultRoot()`. Tests use a folder of their own. Read from any
+    /// Where conversation packages are kept: the data area's `Conversations/` with the switch on, step 2's folder with it
+    /// off (`FDConvDataArea.conversationsRoot`). Tests use a folder of their own. Read from any
     /// thread (the sync actor and the database's queues through `Storage.conversationFilesRoot`, the launch clean-up on
     /// a queue, the main thread) and set by tests, so it is kept under a lock (review of commit 10): the closure is read
     /// under it and called outside it.
@@ -43,7 +44,7 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     private static let packageRootLock = NSLock()
-    private nonisolated(unsafe) static var packageRootValue: () throws -> URL = { try FDConvStore.defaultRoot() }
+    private nonisolated(unsafe) static var packageRootValue: () throws -> URL = { try FDConvDataArea.conversationsRoot() }
 
     /// Starts the agent's run (`continue()`). Tests stand in for it to make a run fail after part of a reply arrived.
     static var runAgent: @MainActor (Agent) async throws -> Void = { try await $0.continue() }
@@ -186,7 +187,7 @@ final class FDConvSession: @unchecked Sendable {
             let package = FDConvStore.packageURL(conversationId: session.id, creation: creation, root: root)
             if hadPackage {
                 Logger.app.errorFile("[KWWK] the conversation file of \(session.id) cannot be opened; it is not read from the database: \(error)")
-                return FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package), openError: error)
+                return FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package, root: root), openError: error)
             }
             // Nothing was converted: `FDConvStore.open` removed what it had made, so the next open starts again from the rows.
             Logger.app.errorFile("[KWWK] cannot make the conversation file of \(session.id), it stays on today's path: \(error)")
@@ -589,8 +590,9 @@ final class FDConvSession: @unchecked Sendable {
         Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
     }
 
-    /// Removes a conversation's package (deleting the conversation). Tests stand in for it to check the order of a delete.
-    static var removePackage: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+    /// Removes a conversation's package (deleting the conversation), coordinated and off the main thread
+    /// (`DataAreaFiles.remove`). Tests stand in for it to check the order of a delete.
+    static var removePackage: (URL) throws -> Void = { try DataAreaFiles.remove($0) }
 
     /// Marks a conversation's row deleted (deleting the conversation), throwing when it cannot (review of commit 8, L4).
     /// Tests stand in for it to make it fail.
@@ -645,7 +647,7 @@ final class FDConvSession: @unchecked Sendable {
         func remove(_ package: URL, of id: String) -> Bool {
             guard manager.fileExists(atPath: package.path) else { return true }
             do {
-                try manager.removeItem(at: package)
+                try DataAreaFiles.remove(package)
                 removed.append(package)
                 return true
             } catch {
@@ -695,7 +697,7 @@ final class FDConvSession: @unchecked Sendable {
     /// list's menu): from its file when it has one, nil when it has none.
     static func showsMessages(conversationId: Conversation.ID, creation: Date) -> Bool? {
         guard let root = try? packageRoot(), FDConvStore.hasPackage(conversationId: conversationId, creation: creation, root: root),
-              let data = try? Data(contentsOf: ConversationPackage.jsonlURL(package: FDConvStore.packageURL(conversationId: conversationId, creation: creation, root: root)))
+              let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: FDConvStore.packageURL(conversationId: conversationId, creation: creation, root: root)))
         else { return nil }
         let rows = FDConvDisplayRows.rows(of: ConversationTree(data: data), conversationId: conversationId, attachmentData: { _ in nil })
         return rows.messages.contains { $0.role == .user || $0.role == .assistant }

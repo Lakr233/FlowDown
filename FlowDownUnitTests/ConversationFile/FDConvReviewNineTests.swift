@@ -270,13 +270,19 @@ struct FDConvReviewNineTests {
                 let manager = FileManager.default
                 let package = h.store.packageURL
                 let crashed = manager.temporaryDirectory.appendingPathComponent("crashed-\(UUID().uuidString)", isDirectory: true)
+                // The draft is kept beside the folder of conversations (`Local/ReplyDrafts`), not in the package.
+                let draftURL = h.store.replyDraftURL
+                let crashedDraft = manager.temporaryDirectory.appendingPathComponent("crashed-draft-\(UUID().uuidString).json", isDirectory: false)
                 try manager.copyItem(at: package, to: crashed)
-                defer { try? manager.removeItem(at: crashed) }
+                try manager.copyItem(at: draftURL, to: crashedDraft)
+                defer {
+                    try? manager.removeItem(at: crashed)
+                    try? manager.removeItem(at: crashedDraft)
+                }
                 h.script.release()
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
 
-                let draftURL = crashed.appendingPathComponent(FDConvStore.replyDraftFileName)
-                var draft = try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: draftURL))
+                var draft = try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: crashedDraft))
                 draft.launchId = "a-process-that-crashed"
                 try JSONEncoder().encode(draft).write(to: draftURL)
                 try manager.removeItem(at: package)

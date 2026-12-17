@@ -1,0 +1,280 @@
+import Foundation
+
+/// The app's folders in `Application Support/FlowDown/` (mapping section 一), never synced:
+///
+///     Local/                  this device's state: state.json, pending-deletions.json (+ .corrupt-*), ReplyDrafts/
+///     LocalData/              the data area when it is not in iCloud (`LocalDataArea`)
+///     Index/                  the index, a cache (commit 4): the only folder kept out of the device's backups
+///
+/// `Local/` and `LocalData/` stay in the backups, as `Documents/Objects.db` does today (Ato, question 3).
+public struct LocalDirectories: Equatable, Sendable {
+    public let applicationSupport: URL
+
+    public init(applicationSupport: URL) {
+        self.applicationSupport = applicationSupport.standardizedFileURL
+    }
+
+    /// `Application Support/` of the app.
+    public static func standard() throws -> LocalDirectories {
+        try LocalDirectories(applicationSupport: FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+    }
+
+    public var base: URL { applicationSupport.appendingPathComponent("FlowDown", isDirectory: true) }
+    public var local: URL { base.appendingPathComponent("Local", isDirectory: true) }
+    public var localData: URL { base.appendingPathComponent("LocalData", isDirectory: true) }
+    public var index: URL { base.appendingPathComponent("Index", isDirectory: true) }
+    public var state: URL { local.appendingPathComponent("state.json", isDirectory: false) }
+    public var pendingDeletions: URL { local.appendingPathComponent(FDConvStore.pendingDeletionsFileName, isDirectory: false) }
+    public var replyDrafts: URL { local.appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true) }
+    /// Where step 2's internal builds kept the conversation packages (`FDConvStore.defaultRoot()`), with their local
+    /// state beside them; moved into the data area by `StepTwoFiles`.
+    public var legacyConversationsRoot: URL { applicationSupport.appendingPathComponent("Conversations", isDirectory: true) }
+
+    /// Makes `Local/` and `Index/`, and marks `Index/` alone as kept out of backups.
+    public func prepare() throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: local, withIntermediateDirectories: true)
+        try manager.createDirectory(at: index, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var index = index
+        try index.setResourceValues(values)
+    }
+}
+
+/// `Local/state.json`: which data area this device uses (its kind and identity) and the format it holds.
+public struct DataAreaState: Codable, Equatable, Sendable {
+    public var kind: DataAreaKind
+    public var identity: String
+    public var formatVersion: Int
+
+    public init(kind: DataAreaKind, identity: String, formatVersion: Int) {
+        self.kind = kind
+        self.identity = identity
+        self.formatVersion = formatVersion
+    }
+
+    /// The state in `url`; nil when there is none. One that cannot be decoded is moved aside first, as
+    /// `state.json.corrupt-<milliseconds>-<random>` beside it (never written over), and read as none.
+    static func read(_ url: URL) -> DataAreaState? {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: url.path) else { return nil }
+        guard let data = try? Data(contentsOf: url) else {
+            Logger.database.errorFile("[DataArea] cannot read \(url.lastPathComponent) now")
+            return nil
+        }
+        if let state = try? JSONDecoder().decode(DataAreaState.self, from: data) { return state }
+        let aside = LocalStateFiles.asideURL(for: url)
+        do {
+            try manager.moveItem(at: url, to: aside)
+            Logger.database.errorFile("[DataArea] \(url.lastPathComponent) cannot be decoded, moved aside as \(aside.lastPathComponent)")
+        } catch {
+            Logger.database.errorFile("[DataArea] \(url.lastPathComponent) cannot be decoded nor moved aside: \(error)")
+        }
+        return nil
+    }
+
+    func write(to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try LocalStateFiles.encoded(self).write(to: url, options: .atomic)
+    }
+}
+
+/// The data area this device used before and the one it uses now differ: the iCloud account changed or signed out, or
+/// sync was switched. Reported (`DataAreaSetup.rootDidChange`); the index (commit 4) and the switch (commit 6) act on it.
+public struct DataAreaRootChange: Equatable, Sendable {
+    public let previous: DataAreaState
+    public let current: DataAreaState
+
+    public init(previous: DataAreaState, current: DataAreaState) {
+        self.previous = previous
+        self.current = current
+    }
+}
+
+/// What the choice of the data area depends on.
+public struct DataAreaEnvironment: Equatable, Sendable {
+    /// The iCloud container (`url(forUbiquityContainerIdentifier:)`); nil without iCloud Drive for the app.
+    public var ubiquityContainer: URL?
+    /// The iCloud account's identity token, archived; nil when signed out.
+    public var ubiquityIdentityToken: Data?
+    /// The user's sync setting (`SyncEngine.syncEnabledDefaultsKey`): on in 5.x → iCloud, off → this device only.
+    public var syncEnabled: Bool
+    public var isDebug: Bool
+
+    public init(ubiquityContainer: URL?, ubiquityIdentityToken: Data?, syncEnabled: Bool, isDebug: Bool) {
+        self.ubiquityContainer = ubiquityContainer
+        self.ubiquityIdentityToken = ubiquityIdentityToken
+        self.syncEnabled = syncEnabled
+        self.isDebug = isDebug
+    }
+
+    #if DEBUG
+        public static let isDebugBuild = true
+    #else
+        public static let isDebugBuild = false
+    #endif
+
+    /// The environment now. The container's URL is computed off the main thread (it can take a while, Apple's docs say
+    /// never on the main thread): from the main thread this waits for `DataAreaQueue.shared`. Tests pass the token and
+    /// the container lookups.
+    public static func current(
+        containerIdentifier: String,
+        syncEnabled: Bool = SyncEngine.isSyncEnabled,
+        isDebug: Bool = isDebugBuild,
+        identityToken: () -> Data? = archivedIdentityToken,
+        containerURL: (String) -> URL? = { FileManager.default.url(forUbiquityContainerIdentifier: $0) },
+    ) -> DataAreaEnvironment {
+        let token = identityToken()
+        let container: URL? = token == nil ? nil : try? DataAreaQueue.offMain { containerURL(containerIdentifier) }
+        return DataAreaEnvironment(ubiquityContainer: container, ubiquityIdentityToken: token, syncEnabled: syncEnabled, isDebug: isDebug)
+    }
+
+    /// The iCloud account's identity token (`FileManager.ubiquityIdentityToken`), archived; nil when signed out.
+    public static func archivedIdentityToken() -> Data? {
+        FileManager.default.ubiquityIdentityToken.flatMap { try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: false) }
+    }
+}
+
+/// Which data area (mapping, question 3, as Ato decided): iCloud when it is available (signed in, the container there)
+/// and the user's sync setting is on; this device otherwise (a 5.x user who kept sync off stays local; a new install is
+/// asked by the onboarding as today, off by default).
+public enum DataAreaChooser {
+    public static func choose(
+        _ environment: DataAreaEnvironment, directories: LocalDirectories, versions: any DataAreaVersionProvider = FileVersionProvider(),
+    ) -> any DataArea {
+        if environment.syncEnabled, let container = environment.ubiquityContainer, let token = environment.ubiquityIdentityToken {
+            let root = container.appendingPathComponent(DataAreaLayout.iCloudFolderName(isDebug: environment.isDebug), isDirectory: true)
+            return ICloudDataArea(rootURL: root, identity: identity(token: token), versions: versions)
+        }
+        return LocalDataArea(rootURL: directories.localData, versions: versions)
+    }
+}
+
+/// `format.json` at the data area's root: `{"version":1}`, written the first time. A newer version (or one that cannot be
+/// read) makes the data area read-only for this app (`DataAreaAccess.readOnly`), reported, nothing written.
+public enum DataAreaFormat {
+    public static let fileName = "format.json"
+    public static let currentVersion = 1
+
+    struct File: Codable { var version: Int }
+
+    /// Reads the data area's format, writing `format.json` when there is none, and sets `area.access`. Returns the access
+    /// and the format version found (the current one when it was written now, or could not be downloaded in time).
+    @discardableResult
+    public static func prepare(_ area: any DataArea, downloadWait: TimeInterval = 5) -> (access: DataAreaAccess, version: Int) {
+        let url = area.formatURL
+        var status = area.status(of: url)
+        if status == .notDownloaded {
+            try? area.startDownloading(url)
+            let deadline = Date().addingTimeInterval(downloadWait)
+            while status == .notDownloaded, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+                status = area.status(of: url)
+            }
+        }
+        let access: DataAreaAccess
+        var version = currentVersion
+        switch status {
+        case .missing:
+            area.access = .readWrite
+            do {
+                try DataAreaFiles.writeSmallFile(LocalStateFiles.encoded(File(version: currentVersion)), to: url)
+                Logger.database.infoFile("[DataArea] wrote \(fileName) (version \(currentVersion)) in the \(area.kind.rawValue) data area")
+            } catch {
+                Logger.database.errorFile("[DataArea] cannot write \(fileName): \(error)")
+            }
+            access = .readWrite
+        case .notDownloaded:
+            // Not here in time (offline, say): the data area is taken as this version, and format.json is not written.
+            Logger.database.errorFile("[DataArea] \(fileName) is not downloaded yet; taken as version \(currentVersion)")
+            access = .readWrite
+        case .downloaded:
+            do {
+                let found = try JSONDecoder().decode(File.self, from: DataAreaFiles.read(url)).version
+                version = found
+                access = found > currentVersion ? .readOnly(formatVersion: found) : .readWrite
+            } catch {
+                Logger.database.errorFile("[DataArea] \(fileName) cannot be read, the data area is read only: \(error)")
+                access = .readOnly(formatVersion: nil)
+            }
+        }
+        area.access = access
+        if case let .readOnly(found) = access {
+            Logger.database.errorFile("[DataArea] the data area holds format \(found.map(String.init) ?? "unknown"), newer than \(currentVersion): read only, nothing is written")
+        }
+        return (access, version)
+    }
+}
+
+/// Opening the data area at launch, with the 6.0 path on, before any package is touched.
+public enum DataAreaSetup {
+    /// Posted (object: `DataAreaRootChange`) when the data area differs from the one this device used before (from a
+    /// background queue).
+    public static let rootDidChange = Notification.Name("wiki.qaq.flowdown.dataArea.rootDidChange")
+    /// Posted (object: the data area) when the data area is read only (a newer format).
+    public static let readOnly = Notification.Name("wiki.qaq.flowdown.dataArea.readOnly")
+
+    public struct Result: Sendable {
+        public let area: any DataArea
+        public let state: DataAreaState
+        /// The data area this device used before, when it differs.
+        public let rootChange: DataAreaRootChange?
+        public let moved: StepTwoFiles.Report
+    }
+
+    /// In order: the local folders; the local state step 2 kept in its root and packages (reply drafts, the list of
+    /// deletions) moved to `Local/`; the data area chosen, its format read (written the first time), its folders made;
+    /// step 2's packages moved (or merged) into it; `state.json` written and a change of data area reported. Off the
+    /// main thread (from it, this waits).
+    public static func run(
+        environment: DataAreaEnvironment, directories: LocalDirectories, versions: any DataAreaVersionProvider = FileVersionProvider(),
+        post: Bool = true,
+    ) throws -> Result {
+        try DataAreaQueue.offMain {
+            try directories.prepare()
+            var moved = StepTwoFiles.moveLocalState(from: directories.legacyConversationsRoot, to: directories)
+            let area = DataAreaChooser.choose(environment, directories: directories, versions: versions)
+            let format = DataAreaFormat.prepare(area)
+            if !format.access.isReadOnly {
+                for folder in [area.conversationsURL, area.deletedURL] where area.status(of: folder) == .missing {
+                    try DataAreaFiles.writing(folder) { try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true) }
+                }
+            }
+            DataAreaRegistry.register(area)
+            DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: area.conversationsURL)
+            DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: directories.legacyConversationsRoot)
+            moved.add(StepTwoFiles.movePackages(from: directories.legacyConversationsRoot, into: area))
+
+            let previous = DataAreaState.read(directories.state)
+            let state = DataAreaState(kind: area.kind, identity: area.identity, formatVersion: format.version)
+            if previous != state { try state.write(to: directories.state) }
+            let change = previous.flatMap { $0.identity == state.identity ? nil : DataAreaRootChange(previous: $0, current: state) }
+            Logger.database.infoFile("[DataArea] using the \(area.kind.rawValue) data area (\(area.identity))\(change.map { ", was \($0.previous.identity)" } ?? "")")
+            if post {
+                // Posted from a queue of their own: an observer on the main queue must not wait for a main thread that
+                // waits for this setup.
+                let readOnlyArea = format.access.isReadOnly ? area : nil
+                DispatchQueue.global(qos: .utility).async {
+                    if let change { NotificationCenter.default.post(name: rootDidChange, object: change) }
+                    if let readOnlyArea { NotificationCenter.default.post(name: readOnly, object: readOnlyArea) }
+                }
+            }
+            return Result(area: area, state: state, rootChange: change, moved: moved)
+        }
+    }
+}
+
+enum LocalStateFiles {
+    /// `<name>.corrupt-<milliseconds>-<random>` beside `url`.
+    static func asideURL(for url: URL) -> URL {
+        let stamp = "\(ConversationTimestamp.milliseconds(of: Date()))-\(UUID().uuidString.prefix(8).lowercased())"
+        return url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).corrupt-\(stamp)", isDirectory: false)
+    }
+
+    static func encoded(_ value: some Encodable) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(value)
+    }
+}

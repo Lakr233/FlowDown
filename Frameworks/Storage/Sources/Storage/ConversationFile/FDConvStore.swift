@@ -4,8 +4,15 @@ import Foundation
 /// every write to it (component C1 of the step 2 design).
 ///
 /// One writer per package: the session manager hands out one store per conversation and uses it from one place at a
-/// time (no file coordination until iCloud, step 3). The store keeps the file and its tree in step: every write goes to
-/// the file first, then into memory.
+/// time. The store keeps the file and its tree in step: every write goes to the file first, then into memory.
+///
+/// Files (step 3, commit 2): every read and write of the package runs on the conversation's serial queue
+/// (`DataAreaQueue.conversation`), never on the main thread, in a coordinated access (`DataAreaFiles`); the caller waits
+/// for it. Records are appended (the file stays append-only); a turn ends with the file flushed
+/// (`keepLastLineOnActiveBranch`, `synchronize`); an erase writes the whole file again through a temporary file and a
+/// rename. What is local to this device is kept beside the folder of conversations, never in it
+/// (`localStateFolder(forRoot:)`): the reply draft (`Local/ReplyDrafts/<id>.json`) and the list of deletions in progress
+/// (`Local/pending-deletions.json`).
 ///
 /// Writing rules (mapping v4 / v6):
 /// - A new record's timestamp is `max(now, latest in the file + 1 ms, parent + 1 ms)`, so the newest record is always
@@ -69,6 +76,8 @@ public final class FDConvStore {
 
     /// Lowercased, as the file header holds it.
     public let conversationId: String
+    /// The folder of conversations the package is in.
+    public let root: URL
     public let packageURL: URL
     public var jsonlURL: URL { ConversationPackage.jsonlURL(package: packageURL) }
     public private(set) var contents: ConversationFileContents
@@ -82,6 +91,8 @@ public final class FDConvStore {
     private var treeEntries: [ConversationEntry] = []
     private var latestMilliseconds: Int64?
     private let now: () -> Date
+    /// Where the package's files are read and written (`DataAreaQueue.conversation`).
+    let queue: DataAreaQueue
     /// What `eraseSubtree(from:with:)` does with the ids of `before` it leaves alone, those that are not the supplement
     /// rows shown right before the record (`supplementRows(before:)`; review of commit 18, Low 2): an error in the log, in
     /// release too, so a hint left by the session and the store no longer agreeing shows there (review of commit 19, Low
@@ -94,7 +105,8 @@ public final class FDConvStore {
     /// A new record id: a lowercase UUID.
     public static func newId() -> String { UUID().uuidString.lowercased() }
 
-    /// `Application Support/Conversations/`. Step 3 moves the root to iCloud.
+    /// `Application Support/Conversations/`: step 2's folder of conversations. Step 3 keeps them in the data area
+    /// (`DataArea.conversationsURL`) and moves these there (`StepTwoFiles`).
     public static func defaultRoot() throws -> URL {
         try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("Conversations", isDirectory: true)
@@ -105,27 +117,38 @@ public final class FDConvStore {
         ConversationPackage.packageURL(root: root, conversationId: conversationId.lowercased(), creationMilliseconds: ConversationTimestamp.milliseconds(of: creation))
     }
 
-    /// Whether the conversation has a package under `root` already (it was opened on the 6.0 path before).
+    /// Whether the conversation has a package under `root` already (it was opened on the 6.0 path before), downloaded or
+    /// not (`packageStatus`).
     public static func hasPackage(conversationId: String, creation: Date, root: URL) -> Bool {
-        FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: packageURL(conversationId: conversationId, creation: creation, root: root)).path)
+        packageStatus(of: packageURL(conversationId: conversationId, creation: creation, root: root)) != .missing
+    }
+
+    /// Whether a package is there with its jsonl, and downloaded: from the resource values of the package and its jsonl
+    /// (`DataAreaItems.status(of:)`), a placeholder of either being a package not downloaded yet. A folder without a jsonl
+    /// is no package.
+    public static func packageStatus(of package: URL) -> DataAreaItemStatus {
+        switch DataAreaItems.status(of: package) {
+        case .missing: .missing
+        case .notDownloaded: .notDownloaded
+        case .downloaded: DataAreaItems.status(of: ConversationPackage.jsonlURL(package: package))
+        }
     }
 
     /// A store for a package that exists but cannot be opened: empty and closed (every write throws `closed`), so nothing
     /// is written over the file and nothing else stands in for it.
-    public static func unavailable(conversationId: String, packageURL: URL) -> FDConvStore {
-        let store = FDConvStore(conversationId: conversationId.lowercased(), packageURL: packageURL, data: Data(), now: { Date() })
+    public static func unavailable(conversationId: String, packageURL: URL, root: URL? = nil) -> FDConvStore {
+        let root = root ?? packageURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let store = FDConvStore(conversationId: conversationId.lowercased(), root: root, packageURL: packageURL, contents: .parse(Data()), now: { Date() })
         store.close()
         return store
     }
 
-    private convenience init(conversationId: String, packageURL: URL, data: Data, now: @escaping () -> Date) {
-        self.init(conversationId: conversationId, packageURL: packageURL, contents: .parse(data), now: now)
-    }
-
-    private init(conversationId: String, packageURL: URL, contents: ConversationFileContents, now: @escaping () -> Date) {
+    private init(conversationId: String, root: URL, packageURL: URL, contents: ConversationFileContents, now: @escaping () -> Date) {
         self.conversationId = conversationId
+        self.root = root
         self.packageURL = packageURL
         self.now = now
+        queue = DataAreaQueue.conversation(conversationId)
         self.contents = ConversationFileContents(header: nil, lines: [])
         tree = ConversationTree(contents: self.contents)
         load(contents)
@@ -133,7 +156,9 @@ public final class FDConvStore {
 
     /// Opens a conversation's package under `root`. When there is none yet: converted from the conversation's database
     /// rows when `storage` has the conversation (its first open on the 6.0 path; the rows are only read), otherwise a
-    /// new file holding just its header.
+    /// new file holding just its header. A package in iCloud that is not downloaded yet is neither made nor converted
+    /// again: its download is asked for and this throws `DataAreaError.notDownloaded` (commit 3 shows it as downloading).
+    /// On the conversation's queue, its files in coordinated accesses.
     /// - Parameters:
     ///   - conversationId: the conversation's id as the database holds it.
     ///   - creation: the conversation's creation time; it names the package.
@@ -147,31 +172,45 @@ public final class FDConvStore {
         now: @escaping () -> Date = { Date() }
     ) throws -> FDConvStore {
         let id = conversationId.lowercased()
+        return try DataAreaQueue.conversation(id).run {
+            try openOnQueue(id: id, conversationId: conversationId, creation: creation, root: root, storage: storage, localModels: localModels, now: now)
+        }
+    }
+
+    private static func openOnQueue(
+        id: String, conversationId: String, creation: Date, root: URL, storage: Storage?, localModels: [String: String], now: @escaping () -> Date,
+    ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
         var package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
-        let manager = FileManager.default
         // The package folders this open makes: removed again when it fails, wherever the conversion put them, so the next
         // open starts again; a folder that was there before (attachments without a jsonl, say) stays.
         var made = MadeFolders(root: root)
         do {
-            if !manager.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path) {
+            switch packageStatus(of: package) {
+            case .notDownloaded:
+                try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                throw DataAreaError.notDownloaded(path: relativePath(ofPackage: package, root: root) ?? package.lastPathComponent)
+            case .downloaded:
+                break
+            case .missing:
                 if let storage, let snapshot = try storage.legacyConversationSnapshot(identifier: conversationId) {
                     let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup(localModels: localModels))
                     if converted.isDeleted { throw StoreError.conversationDeleted(id) }
                     let target = root.appendingPathComponent(converted.relativePath, isDirectory: true)
                     made.making(target)
-                    try converted.write(toRoot: root)
+                    try DataAreaFiles.writing(target) { _ in try converted.write(toRoot: root) }
                     package = target
                 } else {
                     made.making(package)
                     let header = PISessionHeader(id: id, timestamp: ConversationTimestamp.string(milliseconds: creationMs))
-                    try ConversationPackage.write(jsonl: ConversationFileWriter.newFile(header: header), attachments: [:], to: package)
+                    let file = try ConversationFileWriter.newFile(header: header)
+                    try DataAreaFiles.writing(package) { try ConversationPackage.write(jsonl: file, attachments: [:], to: $0) }
                 }
             }
             // Parsed once: the header check and the store read the same contents.
-            let contents = try ConversationFileContents.parse(Data(contentsOf: ConversationPackage.jsonlURL(package: package)))
+            let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
             if let header = contents.header?.id, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
-            return FDConvStore(conversationId: id, packageURL: package, contents: contents, now: now)
+            return FDConvStore(conversationId: id, root: root, packageURL: package, contents: contents, now: now)
         } catch {
             made.remove()
             throw error
@@ -203,8 +242,8 @@ public final class FDConvStore {
         /// Removes the package folders with what is in them, then the month and day folders when they are empty (`rmdir`):
         /// another package made there meanwhile stays.
         func remove() {
-            for folder in packages { try? FileManager.default.removeItem(at: folder) }
-            for folder in parents { _ = rmdir(folder.path) }
+            for folder in packages { try? DataAreaFiles.remove(folder) }
+            for folder in parents { _ = try? DataAreaFiles.writing(folder, options: .forDeleting) { rmdir($0.path) } }
         }
     }
 
@@ -228,13 +267,22 @@ public final class FDConvStore {
     /// The step 1 rule for writers: when pi would open the file somewhere else (its last line, without erased and side
     /// entries, is not on FlowDown's active branch), a select record under the active leaf. Every write here applies it;
     /// a turn that deferred it calls this when it ends.
+    /// The file is then flushed to the disk (`synchronize`): this ends every write outside a turn, and every turn.
     public func keepLastLineOnActiveBranch() throws {
-        guard let leaf = tree.activeLeafId else { return }
-        func shown(_ path: [ConversationEntry]) -> [String] {
-            path.filter { !$0.isErased && !ConversationTree.isSideEntry($0) }.map(\.id)
+        if let leaf = tree.activeLeafId {
+            func shown(_ path: [ConversationEntry]) -> [String] {
+                path.filter { !$0.isErased && !ConversationTree.isSideEntry($0) }.map(\.id)
+            }
+            if shown(tree.path(to: contents.lines.last?.id)) != shown(tree.activePath) { try write([Self.select(under: leaf)]) }
         }
-        guard shown(tree.path(to: contents.lines.last?.id)) != shown(tree.activePath) else { return }
-        try write([Self.select(under: leaf)])
+        try synchronize()
+    }
+
+    /// Flushes the jsonl to the disk (`fsync`, not `F_FULLFSYNC`; mapping section 四): what a turn appended survives a
+    /// crash or a power loss once it ends, a torn last line at most before. Nothing when the store is closed.
+    public func synchronize() throws {
+        guard !isClosed else { return }
+        try queue.run { try DataAreaFiles.synchronize(jsonlURL) }
     }
 
     /// Opens the branch that ends at `leafId` (a leaf from `ConversationTree.branches(at:)` or `leafId(below:)`): a
@@ -802,28 +850,45 @@ public final class FDConvStore {
 
     /// This process, in the drafts it writes.
     public static let launchId = UUID().uuidString.lowercased()
-    /// In the package, hidden: it is not part of the conversation and never synced as one.
-    public static let replyDraftFileName = ".reply-draft.json"
-    public var replyDraftURL: URL { packageURL.appendingPathComponent(Self.replyDraftFileName, isDirectory: false) }
-
-    /// Writes the draft over the one before it, whole (atomically).
-    public func writeReplyDraft(_ draft: ReplyDraft) throws {
-        guard !isClosed else { throw StoreError.closed(conversationId) }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(draft).write(to: replyDraftURL, options: .atomic)
+    /// `Local/ReplyDrafts/`: a draft is this device's (another device would take a reply still streaming here for one a
+    /// process that is gone left behind), so it is never in the package, nor anywhere in the data area (step 3).
+    public static let replyDraftsFolderName = "ReplyDrafts"
+    /// `<local state>/ReplyDrafts/<conversation id>.json` (`localStateFolder(forRoot:)`).
+    public var replyDraftURL: URL {
+        Self.localStateFolder(forRoot: root).appendingPathComponent(Self.replyDraftsFolderName, isDirectory: true)
+            .appendingPathComponent("\(conversationId).json", isDirectory: false)
     }
 
-    /// The draft in the package, nil when there is none or it cannot be read.
+    /// Writes the draft over the one before it, whole (atomically), on the conversation's queue.
+    public func writeReplyDraft(_ draft: ReplyDraft) throws {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        let data = try LocalStateFiles.encoded(draft)
+        let url = replyDraftURL
+        try queue.run {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// The draft, nil when there is none or it cannot be read.
     public func readReplyDraft() -> ReplyDraft? {
-        guard let data = try? Data(contentsOf: replyDraftURL) else { return nil }
+        let url = replyDraftURL
+        guard let data = try? queue.run({ try Data(contentsOf: url) }) else { return nil }
         return try? JSONDecoder().decode(ReplyDraft.self, from: data)
     }
 
     public func removeReplyDraft() {
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: replyDraftURL.path) else { return }
-        try? manager.removeItem(at: replyDraftURL)
+        let url = replyDraftURL
+        try? queue.run {
+            let manager = FileManager.default
+            guard manager.fileExists(atPath: url.path) else { return }
+            try manager.removeItem(at: url)
+        }
+    }
+
+    private func hasReplyDraft() -> Bool {
+        let url = replyDraftURL
+        return (try? queue.run { FileManager.default.fileExists(atPath: url.path) }) ?? false
     }
 
     /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, in
@@ -836,7 +901,7 @@ public final class FDConvStore {
     /// the reply record written, or the last holder written when only holders were.
     @discardableResult
     public func recoverReplyDraft() throws -> ConversationEntry? {
-        guard !isClosed, FileManager.default.fileExists(atPath: replyDraftURL.path) else { return nil }
+        guard !isClosed, hasReplyDraft() else { return nil }
         guard let draft = readReplyDraft() else {
             removeReplyDraft()
             return nil
@@ -897,10 +962,13 @@ public final class FDConvStore {
         guard !data.isEmpty else { return nil }
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
-        let manager = FileManager.default
-        if !manager.fileExists(atPath: url.path) {
-            try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
+        try queue.run {
+            try DataAreaFiles.writing(url) { actual in
+                let manager = FileManager.default
+                guard !manager.fileExists(atPath: actual.path) else { return }
+                try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try DataAreaFiles.replaceItem(at: actual, with: data)
+            }
         }
         return name
     }
@@ -908,7 +976,8 @@ public final class FDConvStore {
     /// The bytes of an attachment file of the package; nil when there is none.
     public func attachmentData(_ fileName: String) -> Data? {
         guard !fileName.isEmpty, !fileName.contains("/") else { return nil }
-        return try? Data(contentsOf: ConversationPackage.attachmentURL(package: packageURL, fileName: fileName))
+        let url = ConversationPackage.attachmentURL(package: packageURL, fileName: fileName)
+        return try? queue.run { try DataAreaFiles.readIfPresent(url) }
     }
 
     // MARK: Content Edits
@@ -988,50 +1057,72 @@ public final class FDConvStore {
     public func duplicate(as copyId: String, creation: Date, root: URL) throws -> URL {
         let id = copyId.lowercased()
         let package = Self.packageURL(conversationId: id, creation: creation, root: root)
-        let manager = FileManager.default
-        guard !manager.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path) else {
-            throw StoreError.sessionMismatch(existing: ConversationFileContents.parse((try? Data(contentsOf: ConversationPackage.jsonlURL(package: package))) ?? Data()).header?.id, expected: id)
+        guard Self.packageStatus(of: package) == .missing else {
+            let existing = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
+            throw StoreError.sessionMismatch(existing: ConversationFileContents.parse(existing ?? Data()).header?.id, expected: id)
         }
         var header: [String: ConversationJSON] = contents.header?.json.objectValue ?? (try? ConversationJSONCoding.encode(PISessionHeader(id: id, timestamp: "")))?.objectValue ?? [:]
         header["id"] = .string(id)
         header["timestamp"] = .string(ConversationTimestamp.string(milliseconds: ConversationTimestamp.milliseconds(of: creation)))
         var copy = contents
         copy.header = ConversationLine(json: .object(header))
+        let data = copy.serialized()
+        let source = packageURL
         // A copy that fails leaves nothing behind (review item 7 of commit 7): the folder is removed when this made it.
-        let existed = manager.fileExists(atPath: package.path)
-        do {
-            try manager.createDirectory(at: package, withIntermediateDirectories: true)
-            let folder = packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-            if manager.fileExists(atPath: folder.path) {
-                try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+        // One coordinated access: the package read, the copy written.
+        try queue.run {
+            try DataAreaFiles.reading(source, writing: package) { source, package in
+                let manager = FileManager.default
+                let existed = manager.fileExists(atPath: package.path)
+                do {
+                    try manager.createDirectory(at: package, withIntermediateDirectories: true)
+                    let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+                    if manager.fileExists(atPath: folder.path) {
+                        try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
+                    }
+                    try DataAreaFiles.replaceItem(at: ConversationPackage.jsonlURL(package: package), with: data)
+                } catch {
+                    if !existed { try? manager.removeItem(at: package) }
+                    throw error
+                }
             }
-            try copy.serialized().write(to: ConversationPackage.jsonlURL(package: package), options: .atomic)
-        } catch {
-            if !existed { try? manager.removeItem(at: package) }
-            throw error
         }
         return package
     }
 
-    /// Every package under `root` (`yyyy-MM/yyyy-MM-dd/<name>.fdconv`).
+    /// Every package under `root` (`yyyy-MM/yyyy-MM-dd/<name>.fdconv`) that is downloaded (`packageItems` lists those
+    /// that are not too).
     public static func packages(root: URL) -> [URL] {
-        let manager = FileManager.default
-        func folders(_ url: URL) -> [URL] {
-            ((try? manager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }
-        }
-        return folders(root).flatMap(folders).flatMap(folders).filter { $0.pathExtension == ConversationFileFormat.packageExtension }.sorted { $0.path < $1.path }
+        packageItems(root: root).filter { $0.status == .downloaded }.map(\.url)
     }
 
-    /// The conversation id a package's header names (lowercased), read from its first line; nil when there is none.
+    /// Every package under `root`, downloaded or not, listed by their resource values (`DataAreaItems.list(in:)`): a
+    /// placeholder is a package not downloaded, never a stray file, and so is a package whose jsonl is not downloaded.
+    public static func packageItems(root: URL) -> [DataAreaItem] {
+        func folders(_ url: URL) -> [URL] { DataAreaItems.list(in: url).filter { $0.isDirectory && $0.status == .downloaded }.map(\.url) }
+        return folders(root).flatMap(folders).flatMap(DataAreaItems.list(in:))
+            .filter { $0.url.pathExtension == ConversationFileFormat.packageExtension }
+            .map { item in
+                guard item.status == .downloaded, DataAreaItems.status(of: ConversationPackage.jsonlURL(package: item.url)) == .notDownloaded else { return item }
+                return DataAreaItem(url: item.url, isDirectory: item.isDirectory, status: .notDownloaded, isPlaceholder: false)
+            }
+            .sorted { $0.url.path < $1.url.path }
+    }
+
+    /// The conversation id a package's header names (lowercased), read from its first line (coordinated); nil when there
+    /// is none.
     public static func conversationId(ofPackage package: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: ConversationPackage.jsonlURL(package: package)) else { return nil }
-        defer { try? handle.close() }
-        var head = Data()
-        while head.count < 1 << 20, let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
-            head.append(chunk)
-            if chunk.contains(UInt8(ascii: "\n")) { break }
+        let firstLine: Data? = try? DataAreaFiles.reading(ConversationPackage.jsonlURL(package: package)) { url in
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var head = Data()
+            while head.count < 1 << 20, let chunk = try handle.read(upToCount: 4096), !chunk.isEmpty {
+                head.append(chunk)
+                if chunk.contains(UInt8(ascii: "\n")) { break }
+            }
+            return head.split(separator: UInt8(ascii: "\n"), maxSplits: 1, omittingEmptySubsequences: false).first.map { Data($0) } ?? Data()
         }
-        let firstLine = head.split(separator: UInt8(ascii: "\n"), maxSplits: 1, omittingEmptySubsequences: false).first.map { Data($0) } ?? Data()
+        guard let firstLine else { return nil }
         return ConversationFileContents.parse(firstLine + Data("\n".utf8)).header?.id?.lowercased()
     }
 
@@ -1085,13 +1176,23 @@ public final class FDConvStore {
     /// 9, M-1). A package is removed at launch only when its conversation was deleted on purpose
     /// (`FDConvSession.removeDeletedPackages`): this list says so even after the database lost the row
     /// (`clearDeletedRecords` purges removed rows, a sign-out or an account switch empties the synced tables, a delete
-    /// from another device removes the row), where "no row" alone says nothing. Local, like the reply draft: step 3,
-    /// which moves the root to iCloud, must keep it out of what syncs.
-    public static let pendingDeletionsFileName = ".pending-deletions.json"
+    /// from another device removes the row), where "no row" alone says nothing. Local, like the reply draft: in
+    /// `Local/`, never in the data area (step 3), and so are the lists moved aside as damaged.
+    public static let pendingDeletionsFileName = "pending-deletions.json"
 
-    /// The list of the conversations being deleted under `root`.
+    /// The list of the conversations being deleted under `root`: `<local state>/pending-deletions.json`
+    /// (`localStateFolder(forRoot:)`).
     public static func pendingDeletionsURL(root: URL) -> URL {
-        root.appendingPathComponent(pendingDeletionsFileName, isDirectory: false)
+        localStateFolder(forRoot: root).appendingPathComponent(pendingDeletionsFileName, isDirectory: false)
+    }
+
+    /// Where the local state of the conversations under `root` is kept (the reply drafts, the list of deletions): the
+    /// app's `Application Support/FlowDown/Local/` for the folders of conversations it registers (`DataAreaSetup`), and
+    /// for any other folder (a test's) `<root>.local` beside it. Never inside `root`, nor inside a data area.
+    public static func localStateFolder(forRoot root: URL) -> URL {
+        if let folder = DataAreaRegistry.localFolder(forConversationsRoot: root) { return folder }
+        let root = root.standardizedFileURL
+        return root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + ".local", isDirectory: true)
     }
 
     /// One change of the list at a time in this process (a delete on the main thread, the launch clean-up on a queue, the
@@ -1159,8 +1260,7 @@ public final class FDConvStore {
         guard manager.fileExists(atPath: file.path) else { return [] }
         let data = try Data(contentsOf: file)
         do { return try JSONDecoder().decode([PendingDeletion].self, from: data) } catch {
-            let stamp = "\(ConversationTimestamp.milliseconds(of: Date()))-\(UUID().uuidString.prefix(8).lowercased())"
-            let aside = file.deletingLastPathComponent().appendingPathComponent("\(file.lastPathComponent).corrupt-\(stamp)", isDirectory: false)
+            let aside = LocalStateFiles.asideURL(for: file)
             try manager.moveItem(at: file, to: aside)
             Logger.database.errorFile("[KWWK] the list of conversation files being deleted cannot be decoded (\(error)), moved aside as \(aside.lastPathComponent)")
             return []
@@ -1174,9 +1274,7 @@ public final class FDConvStore {
             return
         }
         try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(list).write(to: file, options: .atomic)
+        try LocalStateFiles.encoded(list).write(to: file, options: .atomic)
     }
 
     /// The package's path under `root`, as the list keeps it; nil when it is not under `root`.
@@ -1186,10 +1284,11 @@ public final class FDConvStore {
         return path.hasPrefix(top) ? String(path.dropFirst(top.count)) : nil
     }
 
-    /// Closes the store and removes its package (deleting the conversation; local only, step 3 adds the deletion marker).
+    /// Closes the store and removes its package (deleting the conversation; the deletion marker is commit 3's).
     public func deletePackage() throws {
         close()
-        if FileManager.default.fileExists(atPath: packageURL.path) { try FileManager.default.removeItem(at: packageURL) }
+        let url = packageURL
+        try queue.run { try DataAreaFiles.remove(url) }
     }
 
     // MARK: Internals
@@ -1273,7 +1372,8 @@ public final class FDConvStore {
             }
             let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
             let line = try ConversationLine(encoding: entry)
-            try ConversationFileWriter.append(entry, toFileAt: jsonlURL)
+            let url = jsonlURL
+            try queue.run { try DataAreaFiles.append(entry, to: url) }
             contents.lines.append(line)
             if let decoded = try? line.entry() {
                 treeLines.append(line)
@@ -1290,12 +1390,19 @@ public final class FDConvStore {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         guard !ids.isEmpty else { return }
         let rev = ConversationTimestamp.milliseconds(of: now())
-        let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: jsonlURL), dropToolCalls: dropToolCalls)
-        try erased.write(to: jsonlURL, options: .atomic)
+        let url = jsonlURL
+        // Read, erased and written again in one coordinated write: a temporary file renamed over the jsonl.
+        let erased = try queue.run {
+            try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+                let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
+                try DataAreaFiles.replaceItem(at: actual, with: erased)
+                return erased
+            }
+        }
         load(erased)
     }
 
-    private func load(_ data: Data) { load(.parse(data)) }
+    private func load(_ data: Data) { load(ConversationFileContents.parse(data)) }
 
     private func load(_ parsed: ConversationFileContents) {
         contents = parsed

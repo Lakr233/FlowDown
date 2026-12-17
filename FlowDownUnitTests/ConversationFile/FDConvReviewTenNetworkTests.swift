@@ -207,6 +207,7 @@ struct FDConvReviewTenNetworkTests {
             FDConvSession.packageRoot = originalRoot
             manager.removeCloudModel(identifier: model.id)
             try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root))
         }
         try await ConvTest.withSession(modelID: model.id, shouldAutoRename: false, setChatModel: true) { _, session in
             _ = try #require(session.engine, "a session made with the switch on runs on the 6.0 path")

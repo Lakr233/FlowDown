@@ -49,8 +49,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             if SyncEngine.isSyncEnabled { try? await syncEngine.fetchChanges() }
         }
         sdb.clearDeletedRecords()
-        // The 6.0 path (switch on): files of conversations deleted before the app could remove them.
-        if ConversationSessionManager.usesConversationFile() { DispatchQueue.global(qos: .utility).async { FDConvSession.removeDeletedPackages() } }
+        // The 6.0 path (switch on): the data area opened (step 2's files moved first, before any package is touched), then
+        // the files of conversations deleted before the app could remove them.
+        if ConversationSessionManager.usesConversationFile() {
+            DispatchQueue.global(qos: .utility).async {
+                do { try FDConvDataArea.prepare() } catch {
+                    Logger.app.errorFile("[DataArea] cannot open the data area: \(error)")
+                }
+                FDConvSession.removeDeletedPackages()
+            }
+        }
         DatabaseShrinkScheduler.install()
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()

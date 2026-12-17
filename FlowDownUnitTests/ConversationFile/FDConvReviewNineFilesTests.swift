@@ -172,7 +172,8 @@ struct FDConvReviewNineFilesTests {
     // MARK: L-b: The List Of Deletions
 
     /// Ato's L-b: a list that could not be decoded read as empty, and the next change wrote over it, its entries gone.
-    /// Now it is moved aside (`.pending-deletions.json.corrupt-<ms>-<random>`, its bytes kept) and the list starts again;
+    /// Now it is moved aside (`pending-deletions.json.corrupt-<ms>-<random>` beside it, in the local state folder since
+    /// step 3; its bytes kept) and the list starts again;
     /// one that cannot be read now is not written over: the change throws, and a read finds nothing without moving it.
     /// Unreadable here as a folder in its place, which no one can read, root included (review of commit 10, L-3: a file
     /// without permission is read by root, and the check was skipped). A list written before is read as it was (no
@@ -181,10 +182,15 @@ struct FDConvReviewNineFilesTests {
     func `a damaged list of deletions is moved aside, never written over`() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-list-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let local = FDConvStore.localStateFolder(forRoot: root)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: local)
+        }
         let list = FDConvStore.pendingDeletionsURL(root: root)
         func aside() throws -> [URL] {
-            try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix(".pending-deletions.json.corrupt-") }
+            try FileManager.default.contentsOfDirectory(at: local, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("pending-deletions.json.corrupt-") }
         }
         let damaged = Data("[{\"conversationId\":\"a\",\"package\":\"2026-01/2026-01-01/00-00-00-a.fdconv\"".utf8)
         try damaged.write(to: list)
@@ -268,20 +274,22 @@ struct FDConvReviewNineFilesTests {
             let package = h.store.packageURL
             let root = try FDConvSession.packageRoot()
             let list = FDConvSession.pendingDeletionsURL(root: root)
+            // The list lives in the local state folder since step 3, not in the root: that folder is the one locked.
+            let listFolder = list.deletingLastPathComponent()
             let manager = FileManager.default
             let mark = FDConvSession.markConversationRemoved
             defer {
                 FDConvSession.markConversationRemoved = mark
-                try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+                try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: listFolder.path)
             }
             FDConvSession.markConversationRemoved = { _ in
                 // The list cannot be changed any more either, so its entry cannot come off.
-                try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: root.path)
+                try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: listFolder.path)
                 throw CocoaError(.fileWriteUnknown)
             }
             ConversationManager.shared.deleteConversation(identifier: id)
             FDConvSession.markConversationRemoved = mark
-            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: listFolder.path)
             #expect(FDConvStore.pendingDeletions(in: list) == [try Self.entry(id, package, root: root, marked: false)], "the entry stays, written before the mark")
             #expect(try Self.exists(package) && sdb.conversationActiveIdentifiers().contains(id))
 

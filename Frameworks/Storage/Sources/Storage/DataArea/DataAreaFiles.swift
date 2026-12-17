@@ -1,0 +1,280 @@
+import Foundation
+import os
+
+/// A serial background queue for file work: one per conversation (`conversation(_:)`), so the reads and writes of a
+/// conversation's package happen in order and never on the main thread (Ato's review of step 2, §三; mapping section
+/// 四). A caller waits for the result (`run`), or awaits it (`run` async). `offMain` runs other file work off the main
+/// thread.
+///
+/// A caller on the main thread blocks until its work is done, as before this queue (the time the main thread waits is
+/// unchanged from step 2); what moved is where the work and its file coordination run. File presenters (commit 3) must
+/// use an operation queue of their own, never the main queue: a coordinated write here waits for every presenter of the
+/// item, and a presenter on the main queue would wait for the main thread, which waits for the write.
+public final class DataAreaQueue: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private static let key = DispatchSpecificKey<ObjectIdentifier>()
+    private static let queues = OSAllocatedUnfairLock<[String: DataAreaQueue]>(initialState: [:])
+
+    /// For file work that belongs to no conversation (listing a folder, reading a package's header, the data area's own
+    /// files), run from the main thread.
+    public static let shared = DataAreaQueue(label: "wiki.qaq.flowdown.data-area")
+
+    public init(label: String) {
+        queue = DispatchQueue(label: label, qos: .userInitiated)
+        queue.setSpecific(key: Self.key, value: ObjectIdentifier(self))
+    }
+
+    /// The queue of a conversation (its id lowercased): every store of the conversation uses it.
+    public static func conversation(_ conversationId: String) -> DataAreaQueue {
+        let id = conversationId.lowercased()
+        return queues.withLock { queues in
+            if let queue = queues[id] { return queue }
+            let queue = DataAreaQueue(label: "wiki.qaq.flowdown.conversation.\(id)")
+            queues[id] = queue
+            return queue
+        }
+    }
+
+    /// Whether the current code runs on this queue.
+    public var isCurrent: Bool { DispatchQueue.getSpecific(key: Self.key) == ObjectIdentifier(self) }
+
+    /// Runs `work` on the queue and waits for it; at once when already on it. From the main thread the work runs at the
+    /// main thread's priority (no priority inversion while it waits).
+    public func run<T>(_ work: () throws -> T) throws -> T {
+        if isCurrent { return try work() }
+        let qos: DispatchQoS = Thread.isMainThread ? .userInteractive : .unspecified
+        return try withoutActuallyEscaping(work) { work in
+            let box = WorkBox(work)
+            let done = DispatchSemaphore(value: 0)
+            queue.async(qos: qos, flags: qos == .unspecified ? [] : .enforceQoS) {
+                box.run()
+                done.signal()
+            }
+            done.wait()
+            return try box.result()
+        }
+    }
+
+    /// `run` for code that awaits: the caller's thread is not held while the work runs.
+    public func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try work() }) }
+        }
+    }
+
+    /// Runs `work` where it is when that is not the main thread, otherwise on `shared` (waiting for it).
+    public static func offMain<T>(_ work: () throws -> T) throws -> T {
+        Thread.isMainThread ? try shared.run(work) : try work()
+    }
+}
+
+/// The work `DataAreaQueue.run` hands to its queue, and its result. The work is let go of as soon as it ran, before the
+/// caller is woken: the caller's `withoutActuallyEscaping` checks that nothing holds the closure any more, and the
+/// queue's block (which holds this box) may be released only later.
+private final class WorkBox<T>: @unchecked Sendable {
+    private var work: (() throws -> T)?
+    private var outcome: Result<T, Error>?
+
+    init(_ work: @escaping () throws -> T) { self.work = work }
+
+    func run() {
+        guard let work else { return }
+        self.work = nil
+        outcome = Result { try work() }
+    }
+
+    func result() throws -> T {
+        guard let outcome else { throw CancellationError() }
+        return try outcome.get()
+    }
+}
+
+/// The file coordination layer (step 3, commit 2): every read and write of a data area's files goes through
+/// `NSFileCoordinator`, off the main thread (a coordinated access asserts it in DEBUG; `threadProbe` lets tests see it).
+/// The public calls hop off the main thread themselves (`DataAreaQueue.offMain`); a conversation's store runs them on
+/// its own queue.
+///
+/// - `append`: a line added at the end of a jsonl (it stays append-only, mapping section 四). A file whose last line was
+///   torn by a crash gets the missing newline first (`ConversationFileWriter.append`), and the reader skips the torn line.
+///   `synchronize` (`fsync`, not `F_FULLFSYNC`) ends a turn.
+/// - `replace`: a whole file written again (an erase, a merge): a temporary file beside the volume's (the item
+///   replacement folder, never inside the data area), flushed, then renamed over the file, in one coordinated write.
+/// - `writeSmallFile`: the same for a small file of its own (`format.json`; the small files of commit 5).
+/// - `remove`, `move`: coordinated deletes and moves.
+///
+/// A write into a read-only data area throws `DataAreaError.readOnly` before anything changes (`DataAreaRegistry`).
+/// Coordinated accesses never nest: `NSFileCoordinator` can deadlock when a thread asks again for an item it holds, so
+/// `reading` and `writing` throw `DataAreaError.nestedCoordination` inside another one (and assert in DEBUG).
+public enum DataAreaFiles {
+    /// Called with whether each coordinated access runs on the main thread; tests set it.
+    public static var threadProbe: (@Sendable (Bool) -> Void)? {
+        get { probeLock.withLock { $0 } }
+        set { probeLock.withLock { $0 = newValue } }
+    }
+
+    private static let probeLock = OSAllocatedUnfairLock<(@Sendable (Bool) -> Void)?>(initialState: nil)
+    private static let coordinatingKey = "wiki.qaq.flowdown.data-area.coordinating"
+
+    /// Whether the current thread is inside a coordinated access (`reading`, `writing`).
+    static var isInsideCoordinatedAccess: Bool { Thread.current.threadDictionary[coordinatingKey] != nil }
+
+    // MARK: Coordinated Access
+
+    /// Runs `body` with the item's URL inside a coordinated read, off the main thread.
+    public static func reading<T>(_ url: URL, options: NSFileCoordinator.ReadingOptions = [], _ body: (URL) throws -> T) throws -> T {
+        try DataAreaQueue.offMain {
+            try coordinate(.read(url, options)) { actual, _, _ in try body(actual) }
+        }
+    }
+
+    /// Runs `body` with the item's URL inside a coordinated write, off the main thread. Throws `DataAreaError.readOnly`
+    /// for an item of a read-only data area.
+    public static func writing<T>(_ url: URL, options: NSFileCoordinator.WritingOptions = [], _ body: (URL) throws -> T) throws -> T {
+        try DataAreaQueue.offMain {
+            try DataAreaRegistry.checkWritable(url)
+            return try coordinate(.write(url, options)) { actual, _, _ in try body(actual) }
+        }
+    }
+
+    /// Runs `body` with both URLs inside one coordinated read of `source` and write of `destination` (a copy into a
+    /// data area): one coordination, so the two never nest.
+    public static func reading<T>(_ source: URL, writing destination: URL, _ body: (URL, URL) throws -> T) throws -> T {
+        try DataAreaQueue.offMain {
+            try DataAreaRegistry.checkWritable(destination)
+            return try coordinate(.readWrite(source, destination)) { read, write, _ in try body(read, write) }
+        }
+    }
+
+    /// What one coordinated access asks `NSFileCoordinator` for.
+    private enum Coordination {
+        case read(URL, NSFileCoordinator.ReadingOptions)
+        case write(URL, NSFileCoordinator.WritingOptions)
+        /// A read of the first item and a write (replacing) of the second, together.
+        case readWrite(URL, URL)
+        /// A move of the first item to the second.
+        case move(URL, URL)
+
+        var path: String {
+            switch self {
+            case let .read(url, _), let .write(url, _), let .readWrite(_, url), let .move(_, url): url.path
+            }
+        }
+    }
+
+    /// Runs `body` inside the coordinated access, with the URLs to use (the first and second item; the same URL twice for
+    /// one item) and the coordinator. The accessor runs on this thread before `NSFileCoordinator` returns.
+    private static func coordinate<T>(_ request: Coordination, body: (URL, URL, NSFileCoordinator) throws -> T) throws -> T {
+        let thread = Thread.current
+        guard thread.threadDictionary[coordinatingKey] == nil else {
+            assertionFailure("a coordinated file access inside another one: \(request.path)")
+            throw DataAreaError.nestedCoordination(path: request.path)
+        }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var result: Result<T, Error>?
+        var coordinationError: NSError?
+        func access(_ first: URL, _ second: URL) {
+            let onMain = Thread.isMainThread
+            threadProbe?(onMain)
+            assert(!onMain, "a coordinated file access on the main thread: \(request.path)")
+            thread.threadDictionary[coordinatingKey] = true
+            defer { thread.threadDictionary[coordinatingKey] = nil }
+            result = Result { try body(first, second, coordinator) }
+        }
+        switch request {
+        case let .read(url, options):
+            coordinator.coordinate(readingItemAt: url, options: options, error: &coordinationError) { access($0, $0) }
+        case let .write(url, options):
+            coordinator.coordinate(writingItemAt: url, options: options, error: &coordinationError) { access($0, $0) }
+        case let .readWrite(source, destination):
+            coordinator.coordinate(readingItemAt: source, options: [], writingItemAt: destination, options: .forReplacing, error: &coordinationError) { access($0, $1) }
+        case let .move(source, destination):
+            coordinator.coordinate(writingItemAt: source, options: .forMoving, writingItemAt: destination, options: .forReplacing, error: &coordinationError) { access($0, $1) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: request.path]) }
+        return try result.get()
+    }
+
+    // MARK: Files
+
+    /// The bytes of a file.
+    public static func read(_ url: URL) throws -> Data {
+        try reading(url) { try Data(contentsOf: $0) }
+    }
+
+    /// The bytes of a file; nil when there is none.
+    public static func readIfPresent(_ url: URL) throws -> Data? {
+        try reading(url) { actual in
+            FileManager.default.fileExists(atPath: actual.path) ? try Data(contentsOf: actual) : nil
+        }
+    }
+
+    /// Appends one entry to a jsonl, as `ConversationFileWriter.append` does (a missing newline first), in a coordinated
+    /// write. Not flushed: `synchronize` ends a turn.
+    public static func append(_ entry: ConversationEntry, to url: URL) throws {
+        try writing(url) { try ConversationFileWriter.append(entry, toFileAt: $0) }
+    }
+
+    /// Flushes a file to the disk (`fsync`; not `F_FULLFSYNC`), in a coordinated write. Nothing when it is not there.
+    public static func synchronize(_ url: URL) throws {
+        try writing(url) { actual in
+            guard FileManager.default.fileExists(atPath: actual.path) else { return }
+            let handle = try FileHandle(forUpdating: actual)
+            defer { try? handle.close() }
+            try handle.synchronize()
+        }
+    }
+
+    /// Writes a whole file again: temporary file, flushed, renamed over it, in one coordinated write.
+    public static func replace(_ url: URL, with data: Data) throws {
+        try writing(url, options: .forReplacing) { try replaceItem(at: $0, with: data) }
+    }
+
+    /// A small file of its own (`format.json`, the small files of commit 5), written whole and atomically, its folder
+    /// made when it is not there.
+    public static func writeSmallFile(_ data: Data, to url: URL) throws {
+        try writing(url, options: .forReplacing) { actual in
+            try FileManager.default.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try replaceItem(at: actual, with: data)
+        }
+    }
+
+    /// Removes a file or a package; nothing when it is not there.
+    public static func remove(_ url: URL) throws {
+        try writing(url, options: .forDeleting) { actual in
+            guard FileManager.default.fileExists(atPath: actual.path) else { return }
+            try FileManager.default.removeItem(at: actual)
+        }
+    }
+
+    /// Moves a file or a package to where nothing is yet, its folder made.
+    public static func move(_ source: URL, to destination: URL) throws {
+        try DataAreaQueue.offMain {
+            try DataAreaRegistry.checkWritable(source)
+            try DataAreaRegistry.checkWritable(destination)
+            try coordinate(.move(source, destination)) { from, to, coordinator in
+                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                coordinator.item(at: from, willMoveTo: to)
+                try FileManager.default.moveItem(at: from, to: to)
+                coordinator.item(at: from, didMoveTo: to)
+            }
+        }
+    }
+
+    /// Inside a coordinated write: the bytes into a temporary file in the item replacement folder for `url` (on its
+    /// volume, outside the data area, so nothing half written is ever in it or synced), flushed, then renamed over
+    /// `url`.
+    static func replaceItem(at url: URL, with data: Data) throws {
+        let manager = FileManager.default
+        let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
+        defer { try? manager.removeItem(at: folder) }
+        let temporary = folder.appendingPathComponent(url.lastPathComponent, isDirectory: false)
+        try data.write(to: temporary)
+        let handle = try FileHandle(forUpdating: temporary)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(temporary.path, url.path) == 0 else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path, NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)])
+        }
+    }
+}
