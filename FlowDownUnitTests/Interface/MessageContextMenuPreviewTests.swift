@@ -114,6 +114,33 @@ struct MessageContextMenuPreviewTests {
         try #require(preview.view as? MessagePreviewCardView)
     }
 
+    private static let configuration = UIContextMenuConfiguration(identifier: nil, previewProvider: nil, actionProvider: nil)
+
+    private func interaction(of row: MessageListRowView) throws -> UIContextMenuInteraction {
+        try #require(row.contentView.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+    }
+
+    /// Lifts the row's card as UIKit does: asks for it, then puts it on screen.
+    private func lift(_ row: MessageListRowView, in window: UIWindow) throws -> UITargetedPreview {
+        let lifted = try #require(row.contextMenuInteraction(interaction(of: row), configuration: Self.configuration, highlightPreviewForItemWithIdentifier: "row" as NSString))
+        #expect(lifted.view.superview == nil)
+        window.addSubview(lifted.view)
+        return lifted
+    }
+
+    /// Where the card starts and lands, in the row's `contentView` coordinates.
+    private func frame(of preview: UITargetedPreview) -> CGRect {
+        CGRect(x: preview.target.center.x - preview.size.width / 2, y: preview.target.center.y - preview.size.height / 2, width: preview.size.width, height: preview.size.height)
+    }
+
+    /// Whether the row's mask cuts its content away at `point`, in `contentView` coordinates.
+    private func isCutAway(_ row: MessageListRowView, at point: CGPoint) throws -> Bool {
+        guard let mask = row.contentView.layer.mask else { return false }
+        let shape = try #require(mask as? CAShapeLayer)
+        let path = try #require(shape.path)
+        return !path.contains(CGPoint(x: point.x - shape.frame.minX, y: point.y - shape.frame.minY), using: shape.fillRule == .evenOdd ? .evenOdd : .winding)
+    }
+
     private func cap(in window: UIWindow) -> CGFloat {
         MessageContextMenuPreview.maximumHeight(forAvailableHeight: window.bounds.inset(by: window.safeAreaInsets).height)
     }
@@ -215,18 +242,99 @@ struct MessageContextMenuPreviewTests {
     }
 
     @Test
-    func rowIsLeftAsItIsWhileTheMenuIsUp() async throws {
-        try await withRow(UserMessageView.self, { $0.addUser("Fireworks on screen, please.") }) { row, _, window in
-            let interaction = try #require(row.contentView.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
-            let configuration = UIContextMenuConfiguration(identifier: nil, previewProvider: nil, actionProvider: nil)
-            let lifted = try #require(row.contextMenuInteraction(interaction, configuration: configuration, highlightPreviewForItemWithIdentifier: "row" as NSString))
-            #expect(lifted.view.superview == nil)
-            window.addSubview(lifted.view)
-            #expect(row.contentView.alpha == 1 && !row.contentView.isHidden)
-            #expect(row.contextMenuInteraction(interaction, configuration: configuration, dismissalPreviewForItemWithIdentifier: "row" as NSString) === lifted)
-            row.contextMenuInteraction(interaction, willEndFor: configuration, animator: nil)
-            #expect(row.contentView.alpha == 1 && !row.contentView.isHidden)
-            lifted.view.removeFromSuperview()
+    func rowHidesUnderTheCardWhileTheMenuIsUpAndComesBackOnceItHasLanded() async throws {
+        let text = String(repeating: "A long message that keeps going for several screens. ", count: 300)
+        try await withRow(UserMessageView.self, { $0.addUser(text) }) { row, _, window in
+            let interaction = try interaction(of: row)
+            let lifted = try lift(row, in: window)
+            defer { lifted.view.removeFromSuperview() }
+            let card = frame(of: lifted)
+            let under = CGPoint(x: card.midX, y: card.midY)
+            let belowTheCut = CGPoint(x: card.midX, y: card.maxY + 40)
+            #expect(try self.card(of: lifted).layout.isCut && row.contentView.bounds.contains(belowTheCut))
+            // Pressed in, the card sits exactly over the row, which is left as it is.
+            #expect(row.contentView.alpha == 1 && row.contentView.layer.mask == nil)
+
+            // As the menu comes up, the part under the card goes at once and the rest fades out with the lift.
+            let presenting = FakeMenuAnimator()
+            row.contextMenuInteraction(interaction, willDisplayMenuFor: Self.configuration, animator: presenting)
+            #expect(try row.contentView.alpha == 1 && isCutAway(row, at: under) && !isCutAway(row, at: belowTheCut))
+            presenting.runAnimations()
+            presenting.complete()
+            #expect(row.contentView.alpha == 0 && !row.contentView.isHidden)
+
+            // Flying back, the lines under the ellipsis return and the rest fades in around where the card lands. The
+            // card lands on a still of itself put on the row, over the part it hides, which stays hidden until the
+            // dismiss is done; then the still goes and the row is back exactly as it was.
+            let dismissing = FakeMenuAnimator()
+            row.contextMenuInteraction(interaction, willEndFor: Self.configuration, animator: dismissing)
+            let landing = try #require(row.contextMenuInteraction(interaction, configuration: Self.configuration, dismissalPreviewForItemWithIdentifier: "row" as NSString))
+            let still = landing.view
+            #expect(landing !== lifted && still.superview === row && still.window === window && still.alpha == 1 && !still.isHidden)
+            #expect(isClose(row.contentView.convert(still.frame, from: row), card))
+            #expect(try self.card(of: lifted).showsEllipsis)
+            dismissing.runAnimations()
+            #expect(try row.contentView.alpha == 1 && isCutAway(row, at: under) && !isCutAway(row, at: belowTheCut))
+            #expect(try !self.card(of: lifted).showsEllipsis && still.superview === row)
+            dismissing.complete()
+            #expect(row.contentView.alpha == 1 && row.contentView.layer.mask == nil && !row.contentView.isHidden)
+            #expect(still.superview == nil)
+        }
+    }
+
+    @Test
+    func rowComesBackHoweverTheMenuEnds() async throws {
+        try await withRow(UserMessageView.self, { $0.addUser("Fireworks on screen, please.") }) { row, list, window in
+            let interaction = try interaction(of: row)
+            var cards: [UIView] = []
+            var stills: [UIView] = []
+            defer { cards.forEach { $0.removeFromSuperview() } }
+            let hide = {
+                let lifted = try self.lift(row, in: window)
+                cards.append(lifted.view)
+                row.contextMenuInteraction(interaction, willDisplayMenuFor: Self.configuration, animator: nil)
+                #expect(row.contentView.alpha == 0 && row.contentView.layer.mask != nil)
+            }
+            /// Asks for the preview the card lands on, as UIKit does when the menu goes.
+            let land = { () -> UITargetedPreview? in
+                let landing = row.contextMenuInteraction(interaction, configuration: Self.configuration, dismissalPreviewForItemWithIdentifier: "row" as NSString)
+                if let still = landing?.view, still.superview === row { stills.append(still) }
+                return landing
+            }
+            let isShown = { row.contentView.alpha == 1 && row.contentView.layer.mask == nil && stills.allSatisfy { $0.superview == nil } }
+
+            try hide()
+            row.contextMenuInteraction(interaction, willEndFor: Self.configuration, animator: nil)
+            #expect(isShown() && land() == nil, "ended without an animation")
+
+            // A quick second long press: the first card landing late does not bring the row back under the second,
+            // and its still does not linger under the second card.
+            try hide()
+            let dismissing = FakeMenuAnimator()
+            row.contextMenuInteraction(interaction, willEndFor: Self.configuration, animator: dismissing)
+            let first = try #require(land()).view
+            try hide()
+            #expect(first.superview == nil)
+            dismissing.runAnimations()
+            dismissing.complete()
+            #expect(row.contentView.alpha == 0 && row.contentView.layer.mask != nil)
+            row.contextMenuInteraction(interaction, willEndFor: Self.configuration, animator: nil)
+            #expect(isShown(), "second menu ended")
+
+            try hide()
+            _ = try #require(land())
+            row.sceneDidEnterBackground(Notification(name: UIScene.didEnterBackgroundNotification, object: window.windowScene))
+            #expect(isShown(), "app went to the background")
+
+            try hide()
+            _ = try #require(land())
+            row.prepareForReuse()
+            #expect(isShown(), "reused for another message")
+
+            try hide()
+            _ = try #require(land())
+            list.removeFromSuperview()
+            #expect(row.window == nil && isShown(), "taken off screen")
         }
     }
 
@@ -305,4 +413,16 @@ struct MessageContextMenuPreviewTests {
             #expect(try inkedRows(card.image, in: MessageContextMenuPreview.contentPadding ..< 60) > 10)
         }
     }
+}
+
+/// Stands in for UIKit's menu animator: holds what is added to it and runs it when told to.
+@MainActor
+private final class FakeMenuAnimator: NSObject, UIContextMenuInteractionAnimating {
+    var previewViewController: UIViewController? { nil }
+    private var animations: [() -> Void] = []
+    private var completions: [() -> Void] = []
+    func addAnimations(_ animations: @escaping () -> Void) { self.animations.append(animations) }
+    func addCompletion(_ completion: @escaping () -> Void) { completions.append(completion) }
+    func runAnimations() { animations.forEach { $0() } }
+    func complete() { completions.forEach { $0() } }
 }

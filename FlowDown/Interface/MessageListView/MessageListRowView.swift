@@ -109,6 +109,10 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
     let contentView = UIView()
     var contextMenuProvider: ((CGPoint) -> UIMenu?)?
     private var liftedPreview: UITargetedPreview?
+    /// The card the row's content is hidden under while its menu is up.
+    private var contentHiddenUnder: UITargetedPreview?
+    /// A still of the card, put where it lands, that holds the hidden part's place until the menu has gone.
+    private var landingStill: UIView?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -116,6 +120,7 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         addSubview(contentView)
         contentView.isUserInteractionEnabled = true
         contentView.addInteraction(UIContextMenuInteraction(delegate: self))
+        NotificationCenter.default.addObserver(self, selector: #selector(sceneDidEnterBackground(_:)), name: UIScene.didEnterBackgroundNotification, object: nil)
         setup()
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
@@ -142,8 +147,14 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         return view
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { showContentAfterMenu() }
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
+        showContentAfterMenu()
         contextMenuProvider = nil
         walkDescendants {
             ($0 as? TextLabelView)?.clearSelection()
@@ -176,22 +187,108 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         #endif
     }
 
+    // UIKit dissolves a card that is not one of the app's own views as it flies back, long before the dismiss is done.
+    // So while the row is hidden the card lands on a still of itself put on the row, which UIKit treats like any view
+    // of the app: the card arrives solid, and the still takes over where it lands until the row is back underneath.
     func contextMenuInteraction(_: UIContextMenuInteraction, configuration _: UIContextMenuConfiguration, dismissalPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
-        contentView.window == nil ? nil : liftedPreview
+        guard contentView.window != nil, let lifted = liftedPreview else { return nil }
+        guard contentHiddenUnder === lifted, let card = lifted.view as? MessagePreviewCardView else { return lifted }
+        let still = card.landingStill()
+        still.center = contentView.convert(lifted.target.center, to: self)
+        landingStill?.removeFromSuperview()
+        addSubview(still)
+        landingStill = still
+        return UITargetedPreview(view: still, parameters: lifted.parameters)
     }
 
-    // The row stays as it is the whole time, under the opaque card. As the card settles back, the lines under its
-    // ellipsis return, so it lands on the row looking exactly like it.
+    // While the menu is up the row's content hides under the card, so when UIKit moves the card to make room for the
+    // menu the message is never on screen twice. The part the card covers goes at once: the card sits exactly over it,
+    // so nothing changes on screen. The rest of the message, below the cut, fades out with the lift.
+    func contextMenuInteraction(_: UIContextMenuInteraction, willDisplayMenuFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
+        guard let preview = liftedPreview, preview.view.window != nil, contentView.window != nil else { return }
+        hideContent(under: preview)
+        guard let animator else {
+            contentView.alpha = 0
+            return
+        }
+        animator.addAnimations { [weak self] in
+            guard let self, contentHiddenUnder === preview else { return }
+            contentView.alpha = 0
+        }
+    }
+
+    // As the card flies back, the lines under its ellipsis return and the rest of the message fades back in around
+    // where it lands. The part it lands on shows again only once the dismiss is done, under the still it landed on,
+    // so the row and the card are never seen side by side, and the message never blinks out.
     func contextMenuInteraction(_: UIContextMenuInteraction, willEndFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
         let ending = liftedPreview
         guard let animator else {
+            if endsHiding(for: ending) { showContentAfterMenu() }
             liftedPreview = nil
             return
         }
         if let card = ending?.view as? MessagePreviewCardView { animator.addAnimations { card.revealContinuation() } }
-        animator.addCompletion { [weak self] in
-            if let self, liftedPreview === ending { liftedPreview = nil }
+        if let ending, contentHiddenUnder === ending {
+            animator.addAnimations { [weak self] in
+                guard let self, contentHiddenUnder === ending else { return }
+                contentView.alpha = 1
+            }
         }
+        animator.addCompletion { [weak self] in
+            guard let self else { return }
+            if endsHiding(for: ending) { showContentAfterMenu() }
+            if liftedPreview === ending { liftedPreview = nil }
+        }
+    }
+
+    /// Whether a menu ending for `ending` brings the row back: not when a newer menu has hidden it under its own card.
+    private func endsHiding(for ending: UITargetedPreview?) -> Bool {
+        contentHiddenUnder == nil || contentHiddenUnder === ending
+    }
+
+    // Leaving the app takes the menu down with it, so the row is never left hidden behind a card that is gone.
+    @objc func sceneDidEnterBackground(_ notification: Notification) {
+        guard contentHiddenUnder != nil, (notification.object as? UIScene) === window?.windowScene else { return }
+        for case let interaction as UIContextMenuInteraction in contentView.interactions {
+            interaction.dismissMenu()
+        }
+        showContentAfterMenu()
+    }
+
+    /// Hides the part of the row under the card at once, cutting the card's shape out of the row's content.
+    private func hideContent(under preview: UITargetedPreview) {
+        contentHiddenUnder = preview
+        landingStill?.removeFromSuperview()
+        landingStill = nil
+        let center = preview.target.center
+        let origin = CGPoint(x: center.x - preview.size.width / 2, y: center.y - preview.size.height / 2)
+        let card = preview.parameters.visiblePath.map { UIBezierPath(cgPath: $0.cgPath) }
+            ?? UIBezierPath(rect: CGRect(origin: .zero, size: preview.size))
+        card.apply(CGAffineTransform(translationX: origin.x, y: origin.y))
+        let bounds = contentView.bounds
+        let shape = UIBezierPath(rect: bounds.insetBy(dx: -bounds.width - 1000, dy: -bounds.height - 1000))
+        shape.append(card)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentView.layer.mask = CAShapeLayer().with {
+            $0.frame = bounds
+            $0.fillRule = .evenOdd
+            $0.path = shape.cgPath
+        }
+        CATransaction.commit()
+    }
+
+    private func showContentAfterMenu() {
+        contentHiddenUnder = nil
+        landingStill?.removeFromSuperview()
+        landingStill = nil
+        guard contentView.layer.mask != nil || contentView.alpha != 1 || contentView.layer.animation(forKey: "opacity") != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentView.layer.mask = nil
+        CATransaction.commit()
+        contentView.layer.removeAnimation(forKey: "opacity")
+        UIView.performWithoutAnimation { contentView.alpha = 1 }
     }
 
     /// The card the long-press preview lifts: the message at its real size on an opaque card in the conversation's

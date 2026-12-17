@@ -100,7 +100,7 @@ enum MessageContextMenuPreview {
 }
 
 /// The card the long-press preview lifts. It is opaque all over, so nothing of the row behind it shows through while
-/// it lifts, moves or settles back; the row itself is left as it is.
+/// it lifts, moves or settles back; the row's content hides under it while the menu is up.
 final class MessagePreviewCardView: UIView {
     /// The message as drawn, from the top of the card down to its bottom.
     let image: UIImage
@@ -172,6 +172,27 @@ final class MessagePreviewCardView: UIView {
     func revealContinuation() {
         ellipsisView?.alpha = 0
         continuationView?.alpha = 1
+    }
+
+    /// The card as it looks once landed (the lines under the ellipsis showing), drawn into a still with its corners.
+    func landingStill() -> UIView {
+        let shown = (ellipsis: ellipsisView?.alpha, continuation: continuationView?.alpha)
+        let format = UIGraphicsImageRendererFormat(for: traitCollection)
+        format.opaque = false
+        var drawn = UIImage()
+        UIView.performWithoutAnimation {
+            revealContinuation()
+            drawn = UIGraphicsImageRenderer(bounds: bounds, format: format).image { layer.render(in: $0.cgContext) }
+            if let alpha = shown.ellipsis { ellipsisView?.alpha = alpha }
+            if let alpha = shown.continuation { continuationView?.alpha = alpha }
+        }
+        return UIImageView(image: drawn).with {
+            $0.frame = bounds
+            $0.layer.cornerRadius = layer.cornerRadius
+            $0.layer.cornerCurve = layer.cornerCurve
+            $0.clipsToBounds = true
+            $0.isUserInteractionEnabled = false
+        }
     }
 
     private func clipped(_ frame: CGRect) -> UIView {
