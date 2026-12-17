@@ -92,16 +92,30 @@ final class UserMessageView: MessageListRowView, TextLabelViewDelegate {
         textView.frame = bubble.frame.insetBy(dx: Self.textPadding, dy: Self.textPadding)
     }
 
-    // Lift the bubble itself (and any attachments above it, each in its own outline), not the full-width row.
-    override func contextMenuPreviewShape(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Shape {
-        let attachments = attachmentsView.contentPieces.map {
-            MessageContextMenuPreview.Piece(rect: attachmentsView.convert($0.rect, to: contentView), cornerRadius: $0.cornerRadius)
+    // The bubble on a card of its own shape; with attachments, the photos and file chips above it share one padded card.
+    override func contextMenuPreviewContent(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Content {
+        let attachments = attachmentsView.contentFrames.map { attachmentsView.convert($0, to: contentView) }
+        let bubbleFrame = bubble.isHidden ? nil : bubble.frame
+        let rect = (attachments + [bubbleFrame].compactMap { $0 }).reduce(CGRect.null) { $0.union($1) }
+        guard !rect.isNull else { return super.contextMenuPreviewContent(showingAtMost: height) }
+        var lines = bubble.isHidden ? [] : textView.lineSpans(in: contentView)
+        // The top of the bubble never shows without its first line.
+        if let bubbleFrame, let first = lines.first { lines.append(bubbleFrame.minY ... first.upperBound) }
+        let padding = attachments.isEmpty ? 0 : MessageContextMenuPreview.contentPadding
+        return .init(
+            rect: rect, padding: padding, cornerRadius: bubble.layer.cornerRadius + padding, bubble: bubbleFrame,
+            textFrame: bubbleFrame == nil ? nil : textView.frame, lines: lines, blocks: attachments.map { $0.minY ... $0.maxY },
+        )
+    }
+
+    // The card draws the bubble itself, so it can close it under the ellipsis when the text is cut.
+    override func drawContextMenuPreviewContent(in context: CGContext) {
+        for view in [attachmentsView, textView] as [UIView] where !view.isHidden {
+            context.saveGState()
+            context.translateBy(x: view.frame.minX, y: view.frame.minY)
+            view.layer.render(in: context)
+            context.restoreGState()
         }
-        let bubblePiece = bubble.isHidden ? [] : [MessageContextMenuPreview.Piece(rect: bubble.frame, cornerRadius: bubble.layer.cornerRadius)]
-        let pieces = attachments + bubblePiece
-        let rect = pieces.reduce(CGRect.null) { $0.union($1.rect) }
-        guard !rect.isNull else { return super.contextMenuPreviewShape(showingAtMost: height) }
-        return .init(rect: rect, cornerRadius: bubble.layer.cornerRadius, padding: 0, pieces: attachments.isEmpty ? [] : pieces)
     }
 
     static func height(

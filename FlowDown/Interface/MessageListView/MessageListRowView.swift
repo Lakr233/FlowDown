@@ -93,8 +93,8 @@ final class MessageAccentGradientView: UIView {
         updateColors()
     }
 
-    private func updateColors() {
-        let accent = UIColor.accent.resolvedColor(with: traitCollection)
+    func updateColors(for traits: UITraitCollection? = nil) {
+        let accent = UIColor.accent.resolvedColor(with: traits ?? traitCollection)
         gradient.colors = [accent.withAlphaComponent(0.10).cgColor, accent.withAlphaComponent(0.15).cgColor]
     }
 }
@@ -109,7 +109,10 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
     let contentView = UIView()
     var contextMenuProvider: ((CGPoint) -> UIMenu?)?
     private var liftedPreview: UITargetedPreview?
-    private var hidesContentUnderMenu = false
+    /// The card the row's content is hidden under while its menu is up.
+    private var contentHiddenUnder: UITargetedPreview?
+    /// A still of the card, put where it lands, that holds the hidden part's place until the menu has gone.
+    private var landingStill: UIView?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -117,6 +120,7 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         addSubview(contentView)
         contentView.isUserInteractionEnabled = true
         contentView.addInteraction(UIContextMenuInteraction(delegate: self))
+        NotificationCenter.default.addObserver(self, selector: #selector(sceneDidEnterBackground(_:)), name: UIScene.didEnterBackgroundNotification, object: nil)
         setup()
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
@@ -150,6 +154,7 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        showContentAfterMenu()
         contextMenuProvider = nil
         walkDescendants {
             ($0 as? TextLabelView)?.clearSelection()
@@ -162,9 +167,15 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         return .init(identifier: nil, previewProvider: nil) { _ in menu }
     }
 
-    /// The part of the row the long-press preview lifts, in `contentView` coordinates.
-    func contextMenuPreviewShape(showingAtMost _: CGFloat) -> MessageContextMenuPreview.Shape {
-        .init(rect: contentView.bounds, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: 0)
+    /// What the long-press card shows, in `contentView` coordinates; `height` is the tallest the card can be.
+    func contextMenuPreviewContent(showingAtMost _: CGFloat) -> MessageContextMenuPreview.Content {
+        .init(rect: contentView.bounds)
+    }
+
+    /// Draws what the card shows, in `contentView` coordinates. Rows whose card draws a backdrop itself (the bubble)
+    /// leave it out. Drawn from the layer tree so tiled replies (>4096pt) draw even when their top is off screen.
+    func drawContextMenuPreviewContent(in context: CGContext) {
+        contentView.layer.render(in: context)
     }
 
     func contextMenuInteraction(_: UIContextMenuInteraction, configuration _: UIContextMenuConfiguration, highlightPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
@@ -176,95 +187,144 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         #endif
     }
 
+    // UIKit dissolves a card that is not one of the app's own views as it flies back, long before the dismiss is done.
+    // So while the row is hidden the card lands on a still of itself put on the row, which UIKit treats like any view
+    // of the app: the card arrives solid, and the still takes over where it lands until the row is back underneath.
     func contextMenuInteraction(_: UIContextMenuInteraction, configuration _: UIContextMenuConfiguration, dismissalPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
-        contentView.window == nil ? nil : liftedPreview
+        guard contentView.window != nil, let lifted = liftedPreview else { return nil }
+        guard contentHiddenUnder === lifted, let card = lifted.view as? MessagePreviewCardView else { return lifted }
+        let still = card.landingStill()
+        still.center = contentView.convert(lifted.target.center, to: self)
+        landingStill?.removeFromSuperview()
+        addSubview(still)
+        landingStill = still
+        return UITargetedPreview(view: still, parameters: lifted.parameters)
     }
 
-    // The row stays put while the copy lifts, hides only while the menu is up (so the copy is not seen twice when
-    // the menu moves it), and fades back in as the copy settles onto it.
+    // While the menu is up the row's content hides under the card, so when UIKit moves the card to make room for the
+    // menu the message is never on screen twice. The part the card covers goes at once: the card sits exactly over it,
+    // so nothing changes on screen. The rest of the message, below the cut, fades out with the lift.
     func contextMenuInteraction(_: UIContextMenuInteraction, willDisplayMenuFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
-        guard liftedPreview != nil else { return }
-        hidesContentUnderMenu = true
-        let hide = { [weak self] in
-            guard let self, hidesContentUnderMenu, liftedPreview?.view.window != nil else { return }
-            UIView.animate(withDuration: 0.15) { self.contentView.alpha = 0 }
+        guard let preview = liftedPreview, preview.view.window != nil, contentView.window != nil else { return }
+        hideContent(under: preview)
+        guard let animator else {
+            contentView.alpha = 0
+            return
         }
-        if let animator { animator.addCompletion(hide) } else { hide() }
+        animator.addAnimations { [weak self] in
+            guard let self, contentHiddenUnder === preview else { return }
+            contentView.alpha = 0
+        }
     }
 
+    // As the card flies back, the lines under its ellipsis return and the rest of the message fades back in around
+    // where it lands. The part it lands on shows again only once the dismiss is done, under the still it landed on,
+    // so the row and the card are never seen side by side, and the message never blinks out.
     func contextMenuInteraction(_: UIContextMenuInteraction, willEndFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
-        hidesContentUnderMenu = false
+        let ending = liftedPreview
         guard let animator else {
-            showContentAfterMenu()
+            if endsHiding(for: ending) { showContentAfterMenu() }
             liftedPreview = nil
             return
         }
-        // Fade the row back in as the copy settles onto it rather than popping it in under the copy mid-flight.
-        if contentView.alpha != 1 { animator.addAnimations { [weak self] in self?.contentView.alpha = 1 } }
-        let ending = liftedPreview
+        if let card = ending?.view as? MessagePreviewCardView { animator.addAnimations { card.revealContinuation() } }
+        if let ending, contentHiddenUnder === ending {
+            animator.addAnimations { [weak self] in
+                guard let self, contentHiddenUnder === ending else { return }
+                contentView.alpha = 1
+            }
+        }
         animator.addCompletion { [weak self] in
             guard let self else { return }
-            showContentAfterMenu()
+            if endsHiding(for: ending) { showContentAfterMenu() }
             if liftedPreview === ending { liftedPreview = nil }
         }
     }
 
-    /// Snapshots the shape at its real size over a conversation-coloured backing, cut to the top and faded out when it is
-    /// too tall to leave room for the menu.
+    /// Whether a menu ending for `ending` brings the row back: not when a newer menu has hidden it under its own card.
+    private func endsHiding(for ending: UITargetedPreview?) -> Bool {
+        contentHiddenUnder == nil || contentHiddenUnder === ending
+    }
+
+    // Leaving the app takes the menu down with it, so the row is never left hidden behind a card that is gone.
+    @objc func sceneDidEnterBackground(_ notification: Notification) {
+        guard contentHiddenUnder != nil, (notification.object as? UIScene) === window?.windowScene else { return }
+        for case let interaction as UIContextMenuInteraction in contentView.interactions {
+            interaction.dismissMenu()
+        }
+        showContentAfterMenu()
+    }
+
+    /// Hides the part of the row under the card at once, cutting the card's shape out of the row's content.
+    private func hideContent(under preview: UITargetedPreview) {
+        contentHiddenUnder = preview
+        landingStill?.removeFromSuperview()
+        landingStill = nil
+        let center = preview.target.center
+        let origin = CGPoint(x: center.x - preview.size.width / 2, y: center.y - preview.size.height / 2)
+        let card = preview.parameters.visiblePath.map { UIBezierPath(cgPath: $0.cgPath) }
+            ?? UIBezierPath(rect: CGRect(origin: .zero, size: preview.size))
+        card.apply(CGAffineTransform(translationX: origin.x, y: origin.y))
+        let bounds = contentView.bounds
+        let shape = UIBezierPath(rect: bounds.insetBy(dx: -bounds.width - 1000, dy: -bounds.height - 1000))
+        shape.append(card)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentView.layer.mask = CAShapeLayer().with {
+            $0.frame = bounds
+            $0.fillRule = .evenOdd
+            $0.path = shape.cgPath
+        }
+        CATransaction.commit()
+    }
+
+    private func showContentAfterMenu() {
+        contentHiddenUnder = nil
+        landingStill?.removeFromSuperview()
+        landingStill = nil
+        guard contentView.layer.mask != nil || contentView.alpha != 1 || contentView.layer.animation(forKey: "opacity") != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentView.layer.mask = nil
+        CATransaction.commit()
+        contentView.layer.removeAnimation(forKey: "opacity")
+        UIView.performWithoutAnimation { contentView.alpha = 1 }
+    }
+
+    /// The card the long-press preview lifts: the message at its real size on an opaque card in the conversation's
+    /// colour, cut between lines with an ellipsis row when it is too tall to leave room for the menu.
     func makeContextMenuPreview() -> UITargetedPreview? {
         guard let window = contentView.window else { return nil }
         layoutIfNeeded()
         let maximumHeight = MessageContextMenuPreview.maximumHeight(forAvailableHeight: window.bounds.inset(by: window.safeAreaInsets).height)
-        let shape = contextMenuPreviewShape(showingAtMost: maximumHeight)
-        let region = shape.rect.insetBy(dx: -shape.padding, dy: -shape.padding)
-        guard region.width >= 1, region.height >= 1 else { return nil }
-        let shown = MessageContextMenuPreview.shownHeight(for: region.height, maximumHeight: maximumHeight)
+        let content = contextMenuPreviewContent(showingAtMost: maximumHeight)
+        guard content.rect.width >= 1, content.rect.height >= 1 else { return nil }
+        let layout = MessageContextMenuPreview.layout(of: content, maximumHeight: maximumHeight)
+        let region = content.rect.insetBy(dx: -content.padding, dy: -content.padding)
+        let captured = CGRect(x: region.minX, y: region.minY, width: region.width, height: layout.height)
+
+        let format = UIGraphicsImageRendererFormat(for: traitCollection)
+        format.opaque = false
+        let image = UIGraphicsImageRenderer(bounds: captured, format: format).image { drawContextMenuPreviewContent(in: $0.cgContext) }
+        let local = { (rect: CGRect) in rect.offsetBy(dx: -captured.minX, dy: -captured.minY) }
+        let text = local(content.textFrame ?? content.rect)
+        let background = UIColor.background.resolvedColor(with: traitCollection)
+        let card = MessagePreviewCardView(
+            image: image, layout: layout, width: captured.width, padding: content.padding, cornerRadius: content.cornerRadius,
+            background: background, bubble: content.bubble.map(local),
+            ellipsisLeading: laysOutRightToLeft ? text.maxX : text.minX, ellipsisFont: theme.fonts.body,
+            traits: traitCollection, rightToLeft: laysOutRightToLeft,
+        )
+
         let scrollView = nearestScrollView
         let visible = scrollView.map { contentView.convert($0.bounds.inset(by: $0.adjustedContentInset), from: $0) }
             ?? contentView.convert(window.bounds.inset(by: window.safeAreaInsets), from: window)
-        let top = MessageContextMenuPreview.top(ofHeight: shown.height, showing: region.minY ... region.maxY, visibleFrom: visible.minY)
-
-        let captured = CGRect(x: region.minX, y: region.minY, width: region.width, height: shown.height)
-        let format = UIGraphicsImageRendererFormat(for: traitCollection)
-        format.opaque = false
-        // Render from the layer tree so tiled replies (>4096pt) draw even when their top is off screen.
-        let image = UIGraphicsImageRenderer(bounds: captured, format: format).image { contentView.layer.render(in: $0.cgContext) }
-
-        let view = UIView(frame: CGRect(origin: .zero, size: captured.size))
-        let solid = CGRect(x: 0, y: 0, width: captured.width, height: captured.height - shown.fadeHeight)
-        // Separate pieces (photos, file chips, the bubble) each keep their own outline, so nothing shows between or beside them.
-        let outline = { (bounds: CGRect) -> UIBezierPath in
-            shape.pieces.isEmpty
-                ? UIBezierPath(roundedRect: bounds, cornerRadius: shape.cornerRadius)
-                : MessageContextMenuPreview.outline(of: shape.pieces, from: captured.origin, within: bounds)
-        }
-        let visiblePath = outline(view.bounds)
-        view.addSubview(UIView(frame: view.bounds).with {
-            $0.backgroundColor = UIColor.background.resolvedColor(with: traitCollection)
-            if shape.pieces.isEmpty {
-                $0.layer.cornerRadius = shape.cornerRadius
-                $0.layer.cornerCurve = .continuous
-            } else {
-                // Only under the pieces, which are tinted over the conversation colour in the row too.
-                $0.layer.mask = CAShapeLayer().with { $0.path = visiblePath.cgPath }
-            }
-        })
-        view.addSubview(UIImageView(image: image).with { $0.frame = view.bounds })
-        if shown.fadeHeight > 0 { view.layer.mask = MessageContextMenuPreview.fadeMask(size: captured.size, fadeHeight: shown.fadeHeight) }
-
+        let top = MessageContextMenuPreview.top(ofHeight: layout.height, showing: region.minY ... region.maxY, visibleFrom: visible.minY)
         let parameters = UIPreviewParameters()
-        parameters.backgroundColor = .clear
-        parameters.visiblePath = visiblePath
-        if shown.fadeHeight > 0 { parameters.shadowPath = outline(solid) }
-        let target = UIPreviewTarget(container: contentView, center: CGPoint(x: captured.midX, y: top + captured.height / 2))
-        return UITargetedPreview(view: view, parameters: parameters, target: target)
-    }
-
-    private func showContentAfterMenu() {
-        hidesContentUnderMenu = false
-        guard contentView.alpha != 1 || contentView.layer.animation(forKey: "opacity") != nil else { return }
-        contentView.layer.removeAnimation(forKey: "opacity")
-        UIView.performWithoutAnimation { contentView.alpha = 1 }
+        parameters.backgroundColor = background
+        parameters.visiblePath = UIBezierPath(roundedRect: card.bounds, cornerRadius: content.cornerRadius)
+        let target = UIPreviewTarget(container: contentView, center: CGPoint(x: captured.midX, y: top + layout.height / 2))
+        return UITargetedPreview(view: card, parameters: parameters, target: target)
     }
 }
 
