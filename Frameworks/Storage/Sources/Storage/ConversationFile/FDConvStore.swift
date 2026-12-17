@@ -82,6 +82,12 @@ public final class FDConvStore {
     private var treeEntries: [ConversationEntry] = []
     private var latestMilliseconds: Int64?
     private let now: () -> Date
+    /// What `eraseSubtree(from:with:)` does with the ids of `before` it leaves alone, those that are not the supplement
+    /// rows shown right before the record (`supplementRows(before:)`; review of commit 18, Low 2): a DEBUG assert, as the
+    /// session passes only those. Tests set it to see the ids left alone without stopping.
+    var ignoresBefore: (Set<String>) -> Void = { ids in
+        assertionFailure("eraseSubtree(from:with:): not the supplement rows right before the record: \(ids.sorted())")
+    }
 
     /// A new record id: a lowercase UUID.
     public static func newId() -> String { UUID().uuidString.lowercased() }
@@ -609,16 +615,20 @@ public final class FDConvStore {
     /// path edits the row itself, which this delete never touches). The latest edit each of them showed is written again
     /// where the conversation ends up, as `carryEdits(toBranchAt:)` carries edits to a new branch.
     ///
-    /// `before`: the rows the session erases with the record, the hints shown right before it (today deletes the
-    /// supplement rows before a message), erased in the same write and by the same rules (review of commit 17, msg 5468):
-    /// a retry in the turn above that showed only its stop hint, and then shows nothing, goes (`versionLeftBehind`); one
-    /// whose tool rows still show stays. They were erased in a write of their own first, which never reached
-    /// `recordsLeftBehind`: the retry stayed, showing nothing (a lone system record opened, with no switcher), and that
-    /// write could leave a select of its own.
+    /// `before`: the rows the session erases with the record, the supplement rows shown right before it (today deletes
+    /// them with a message), erased in the same write and by the same rules (review of commit 17, msg 5468): a retry in
+    /// the turn above that showed only hints, and then shows nothing, goes (`versionLeftBehind`); one whose tool rows
+    /// still show stays. They were erased in a write of their own first, which never reached `recordsLeftBehind`: the
+    /// retry stayed, showing nothing (a lone system record opened, with no switcher), and that write could leave a
+    /// select of its own. Only those rows are taken (`supplementRows(before:)`: on the branch shown, right before the
+    /// record's row, one run; review of commit 18, Low 2). Any other id is left alone (`ignoresBefore`, a DEBUG assert):
+    /// a message, a record of another branch or a hint further up would be erased without what hangs below it.
     public func eraseSubtree(from recordId: String, with before: Set<String> = []) throws {
         guard tree.entry(id: recordId) != nil else { throw StoreError.unknownEntry(recordId) }
         let below = subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id)
-        let ids = Set(below).union(before.filter { tree.entry(id: $0) != nil })
+        let rows = before.isEmpty ? [] : before.intersection(supplementRows(before: recordId))
+        if rows.count < before.count { ignoresBefore(before.subtracting(rows)) }
+        let ids = Set(below).union(rows)
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
         let shown = shownPath(through: recordId)
@@ -648,6 +658,24 @@ public final class FDConvStore {
     func shownPath(through recordId: String) -> [ConversationEntry] {
         let active = tree.activePath
         return active.contains { $0.id == recordId } ? active : tree.path(to: tree.leafId(below: recordId) ?? recordId)
+    }
+
+    /// The supplement rows (`Message.Role.isSupplementKind`: hints, a converted attachment's hint, web searches) shown
+    /// right before the row of `recordId` on the branch shown through it (`shownPath(through:)`), one run up to the first
+    /// row of another kind: what today deletes with a message (`deleteSupplementMessage(nextTo:)`), and what the session
+    /// collects from the rows it shows (`FDConvSession.delete`, `deleteCurrentAndAfter`). The rows are the view's
+    /// (`FDConvDisplayRows.rows`), so records that make no row (a turn's system record, a reply with only calls, a select,
+    /// an edit) are passed as the view passes them. Empty when `recordId` makes no row there.
+    func supplementRows(before recordId: String) -> Set<String> {
+        let leaf = shownPath(through: recordId).last?.id
+        let rows = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, leafId: leaf, attachmentData: { _ in nil }).messages
+        guard let index = rows.firstIndex(where: { $0.objectId == recordId }) else { return [] }
+        var result: Set<String> = []
+        for row in rows[..<index].reversed() {
+            guard row.role.isSupplementKind else { break }
+            result.insert(row.objectId)
+        }
+        return result
     }
 
     /// The latest context edit, on `path`, of each message on it that erasing `ids` leaves, in the order of the path: what

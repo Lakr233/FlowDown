@@ -155,6 +155,11 @@ struct FDConvReviewSeventeenTests {
     /// The rule's conditions (msgs 5414 and 5468): the hint deleted, either way (a single Delete only with a message
     /// below it), takes nothing else when the turn has no other version with a reply row, when the retry still shows
     /// something (a reply row, a tool row), or when the conversation went on below it. Dynamic System Info on or off.
+    /// At most one select is written, on the active branch. With no other version, or only a hint beside it (review of
+    /// commit 18, Low 1 (e)), where the turn then ends is pinned too: at the message, or on the retry's system record
+    /// (Dynamic System Info on: the tree opens the newest branch that leads, which a system record with nothing below it
+    /// does, as on commit 17), or on the other branch's hint; the select goes under that leaf, as the erased hint is the
+    /// file's last line (msg 5439, 1).
     @Test(arguments: Unchanged.allCases, [false, true])
     func `the stop hint deleted takes nothing else when the rule does not apply`(shape: Unchanged, dynamicInfo: Bool) throws {
         var records = [Store.record(M.message("u1", parent: nil, ms: 0, text: "q"))]
@@ -187,11 +192,24 @@ struct FDConvReviewSeventeenTests {
         case .answeredCall: Self.retry(dynamicInfo: dynamicInfo) + ["r2"]
         default: Self.retry(dynamicInfo: dynamicInfo)
         }
+        // Where the turn ends with no version beside the retry: the leaf, the live branch to it, and so the select.
+        let leaf: String? = switch shape {
+        case .noOtherVersion: dynamicInfo ? "s2" : "u1"
+        case .otherOnlyAHint: dynamicInfo ? "s2" : "h1"
+        default: nil
+        }
         for way in shape == .messageBelow ? [Way.delete] : Way.allCases {
             let what = "\(shape), Dynamic System Info \(dynamicInfo ? "on" : "off"), \(way)"
             try R14.withStore(records) { store, root throws in
                 #expect(Self.live(store).contains("h2"), "\(what): \(Self.live(store))")
-                try R14.delete("h2", way, in: store)
+                let written = try R14.selectsWritten(store) { try R14.delete("h2", way, in: store) }
+                #expect(written.count <= 1, "\(what): \(written)")
+                for parent in written {
+                    #expect(store.tree.activePath.contains { $0.id == parent }, "\(what): \(written)")
+                }
+                if let leaf {
+                    #expect(written == [leaf], "\(what): \(written)")
+                }
                 for file in [store, try Store.open(root)] {
                     #expect(file.tree.entry(id: "h2")?.isErased == true, "\(what)")
                     for id in kept {
@@ -209,7 +227,9 @@ struct FDConvReviewSeventeenTests {
                     case .answeredCall:
                         #expect(Self.live(file) == ["u1"] + kept, "\(what): its tool row still shows: \(Self.live(file))")
                     case .noOtherVersion, .otherOnlyAHint:
-                        break
+                        let path = ["u1"] + (leaf == "u1" ? [] : leaf.map { [$0] } ?? [])
+                        #expect(Self.live(file) == path, "\(what): \(Self.live(file))")
+                        #expect(FDConvDisplayRows.branchVersions(of: file.tree).isEmpty, "\(what)")
                     }
                     #expect(FDConv.piLastLinePath(file.tree) == FDConv.livePath(file.tree), "\(what)")
                 }
@@ -218,6 +238,22 @@ struct FDConvReviewSeventeenTests {
     }
 
     // MARK: In The Session
+
+    /// Retries "A." with the composer's tools on (`R12.retry`) and stops the retry as soon as its call's tool row appears,
+    /// before the tool runs (kwwk's `beforeToolCall` sees the stop): the reply with the call is written, and no result.
+    @MainActor
+    static func retryStoppedAtItsCall(_ h: FDConvSessionTests.Harness) async throws {
+        var stopped = false
+        let stopping = h.session.messagesDidChange.sink { value in
+            guard !stopped, value.0.contains(where: { $0.role == .toolHint }) else { return }
+            stopped = true
+            MainActor.assumeIsolated { h.session.cancelCurrentTask {} }
+        }
+        defer { stopping.cancel() }
+        try await R12.retry(h, from: "assistant A.") { h.rows.contains("hint \(R12.cancelled)") }
+        stopping.cancel()
+        #expect(stopped)
+    }
 
     /// What is deleted after the stop: the stop hint, or the message sent below it (Delete This And After: answered).
     struct SessionCase: Sendable, CustomTestStringConvertible {
@@ -240,7 +276,8 @@ struct FDConvReviewSeventeenTests {
     /// is never run, kwwk's `beforeToolCall` sees the stop). The file then really holds the call with no result, and the
     /// turn shows the stop hint, no switcher. The hint deleted, either way, or "Continue." sent below it and deleted with
     /// Delete This And After (the session's hint right before it goes in the same write): A shows, with no switcher, the
-    /// call gone from the file, after a reopen too, and the next message goes on below A.
+    /// call gone from the file, after a reopen too, and the next message goes on below A. At most one select is written
+    /// by the delete, on the active branch (review of commit 18, Low 1 (e)).
     @Test(arguments: SessionCase.all) @MainActor
     func `in the session, a retry stopped before its call ran, its hint or the message below deleted, shows A`(c: SessionCase) async throws {
         var replies: [Script.Reply] = [.stream(Script.text("A.")), R12.calling("call_1")]
@@ -248,16 +285,7 @@ struct FDConvReviewSeventeenTests {
         replies.append(.stream(Script.text("Next.")))
         try await S.run(tools: [PromptCacheTools.privateNotes], dynamicInfo: c.dynamicInfo, script: Script(replies)) { h in
             try await h.sendAndWait("Read my notes.", tools: true)
-            var stopped = false
-            let stopping = h.session.messagesDidChange.sink { value in
-                guard !stopped, value.0.contains(where: { $0.role == .toolHint }) else { return }
-                stopped = true
-                MainActor.assumeIsolated { h.session.cancelCurrentTask {} }
-            }
-            defer { stopping.cancel() }
-            try await R12.retry(h, from: "assistant A.") { h.rows.contains("hint \(R12.cancelled)") }
-            stopping.cancel()
-            #expect(stopped)
+            try await Self.retryStoppedAtItsCall(h)
             let hint = "hint \(R12.cancelled)"
             #expect(E.rows(h) == ["user Read my notes.", hint], "\(h.rows)")
             #expect(h.records.contains("assistant toolUse  calls call_1"), "the file holds the call: \(h.records)")
@@ -271,9 +299,15 @@ struct FDConvReviewSeventeenTests {
                 #expect(E.rows(h) == ["user Read my notes.", hint, "user Continue.", "assistant Two."], "\(h.rows)")
                 target = try A.row(h, "user Continue.").objectId
             }
+            let selects = R14.selects(h.store)
             c.way.run(target, h)
             try await ConvTest.waitUntil { !h.session.messages.contains { $0.objectId == target } }
             try await A.waitIdle(h)
+            let written = R14.selects(h.store).subtracting(selects).map { h.store.tree.entry(id: $0)?.parentId }
+            #expect(written.count <= 1, "\(written)")
+            for parent in written {
+                #expect(h.store.tree.activePath.contains { $0.id == parent }, "\(written)")
+            }
             let shown = ["user Read my notes.", "assistant A."]
             #expect(E.rows(h) == shown, "\(h.rows)")
             #expect(R12.noSwitcher(h))
