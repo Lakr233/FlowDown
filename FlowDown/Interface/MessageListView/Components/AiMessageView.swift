@@ -1,4 +1,5 @@
 import ListViewKit
+import Litext
 import MarkdownView
 import Storage
 import UIKit
@@ -116,23 +117,48 @@ final class AiMessageView: MessageListRowView {
         return markdownView.boundingSize(for: width).height
     }
 
-    // A reply has no bubble: lift the text as wide as the lines shown actually run, on a padded backing.
-    override func contextMenuPreviewShape(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Shape {
+    // A reply has no bubble: its card is as wide as the lines shown actually run, padded on every side.
+    override func contextMenuPreviewContent(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Content {
         let frame = markdownView.frame
         let label = markdownView.textLabelView
+        let others = markdownView.subviews.filter { $0 !== label && !$0.isHidden && $0.alpha > 0.01 }
+        // Code blocks and tables; the thin bars beside quotes are not blocks.
+        let blockViews = others.filter { $0.frame.width > Self.quoteBarWidthLimit }
         var used = CGRect.null
+        var lines: [ClosedRange<CGFloat>] = []
         for line in label.layoutLines {
             let rect = label.convert(label.viewRect(fromLayoutRect: line.rect), to: markdownView)
             if rect.minY >= height { break }
             used = used.union(rect)
+            // The line a code block or table sits on spans the whole block; the block's own lines stand in for it.
+            guard !blockViews.contains(where: { $0.frame.minY < rect.maxY && rect.minY < $0.frame.maxY }) else { continue }
+            lines.append(rect.minY ... rect.maxY)
         }
-        for view in markdownView.subviews where view !== label && !view.isHidden && view.alpha > 0.01 && view.frame.minY < height {
+        for view in others where view.frame.minY < height {
             used = used.union(view.frame)
+        }
+        for view in blockViews where view.frame.minY < height {
+            view.walkDescendants {
+                if let text = $0 as? TextLabelView, !text.isHidden { lines += text.lineSpans(in: markdownView) }
+                return false
+            }
         }
         let minX = used.isNull ? 0 : max(0, used.minX.rounded(.down))
         let maxX = used.isNull ? frame.width : min(frame.width, used.maxX.rounded(.up))
         let rect = maxX > minX ? CGRect(x: frame.minX + minX, y: frame.minY, width: maxX - minX, height: frame.height) : frame
-        return .init(rect: rect, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: MessageContextMenuPreview.contentPadding)
+        let shift = { (span: ClosedRange<CGFloat>) in (span.lowerBound + frame.minY) ... (span.upperBound + frame.minY) }
+        return .init(
+            rect: rect, padding: MessageContextMenuPreview.contentPadding,
+            lines: lines.map(shift), blocks: blockViews.map { shift($0.frame.minY ... $0.frame.maxY) },
+        )
+    }
+
+    private static let quoteBarWidthLimit: CGFloat = 8
+
+    // Only the reply itself; the previous-versions link under it stays out of the card.
+    override func drawContextMenuPreviewContent(in context: CGContext) {
+        context.translateBy(x: markdownView.frame.minX, y: markdownView.frame.minY)
+        markdownView.layer.render(in: context)
     }
 
     private func finishStream() {

@@ -208,19 +208,16 @@ final class MessageAttachmentsView: UIView {
         filesBar.frame = directionalFrame(CGRect(x: bounds.width - width, y: y, width: width, height: AttachmentsBar.itemHeight))
     }
 
-    /// The photo grid and each file chip as drawn, with their corner radii, in this view's coordinates.
-    var contentPieces: [MessageContextMenuPreview.Piece] {
-        var pieces: [MessageContextMenuPreview.Piece] = []
-        if !grid.frame.isEmpty { pieces.append(.init(rect: grid.frame, cornerRadius: MessageImageGrid.cornerRadius(for: grid.frame.size))) }
-        guard !filesBar.isHidden, !filesBar.frame.isEmpty else { return pieces }
+    /// The photo grid and each file chip as drawn, in this view's coordinates.
+    var contentFrames: [CGRect] {
+        var frames: [CGRect] = []
+        if !grid.frame.isEmpty { frames.append(grid.frame) }
+        guard !filesBar.isHidden, !filesBar.frame.isEmpty else { return frames }
         let chips = filesBar.collectionView.visibleCells
             .map { $0.convert($0.bounds, to: self).intersection(filesBar.frame) }
             .filter { !$0.isNull && !$0.isEmpty }
             .sorted { $0.minX < $1.minX }
-        for chip in chips.isEmpty ? [filesBar.frame] : chips {
-            pieces.append(.init(rect: chip, cornerRadius: AttachmentsBar.itemCornerRadius))
-        }
-        return pieces
+        return frames + (chips.isEmpty ? [filesBar.frame] : chips)
     }
 
     static func height(for items: [Item], width: CGFloat, maximumPreviewHeight: CGFloat, displayScale: CGFloat) -> CGFloat {

@@ -6,16 +6,61 @@ import Testing
 import UIKit
 
 struct MessageContextMenuPreviewLayoutTests {
+    /// Lines 20pt tall every 24pt, from `top` down to `bottom`.
+    private func lines(from top: CGFloat = 0, to bottom: CGFloat, height: CGFloat = 20, step: CGFloat = 24) -> [ClosedRange<CGFloat>] {
+        stride(from: top, to: bottom, by: step).map { $0 ... min(bottom, $0 + height) }
+    }
+
     @Test
-    func shortMessagesLiftWholeAndTallOnesAreCappedWithAFade() {
-        let short = MessageContextMenuPreview.shownHeight(for: 80, maximumHeight: 350)
-        #expect(short.height == 80 && short.fadeHeight == 0)
-        let exact = MessageContextMenuPreview.shownHeight(for: 350, maximumHeight: 350)
-        #expect(exact.height == 350 && exact.fadeHeight == 0)
-        let tall = MessageContextMenuPreview.shownHeight(for: 12000, maximumHeight: 350)
-        #expect(tall.height == 350 && tall.fadeHeight == MessageContextMenuPreview.maximumFadeHeight)
-        let cramped = MessageContextMenuPreview.shownHeight(for: 12000, maximumHeight: 120)
-        #expect(cramped.height == 120 && cramped.fadeHeight == 42)
+    func contentThatFitsShowsWholeWithoutAnEllipsis() {
+        let short = MessageContextMenuPreview.layout(contentHeight: 80, padding: 12, lines: lines(to: 80), maximumHeight: 350)
+        #expect(short == .init(shownHeight: 80, isCut: false, height: 104))
+        let exact = MessageContextMenuPreview.layout(contentHeight: 326, padding: 12, lines: lines(to: 326), maximumHeight: 350)
+        #expect(exact == .init(shownHeight: 326, isCut: false, height: 350))
+        let bubble = MessageContextMenuPreview.layout(contentHeight: 350, padding: 0, lines: lines(from: 12, to: 338), bubble: 0 ... 350, maximumHeight: 350)
+        #expect(bubble == .init(shownHeight: 350, isCut: false, height: 350))
+    }
+
+    @Test
+    func tallContentIsCutUnderItsLastWholeLineAndClosedByTheEllipsisRow() {
+        let text = lines(to: 12000)
+        let layout = MessageContextMenuPreview.layout(contentHeight: 12000, padding: 12, lines: text, maximumHeight: 360)
+        // Room for 318pt of content; the line at 312...332 does not fit, so the cut is just under the one above it.
+        #expect(layout.isCut && layout.shownHeight == 308 + MessageContextMenuPreview.lineOverhang)
+        #expect(layout.height == 12 + layout.shownHeight + MessageContextMenuPreview.ellipsisRowHeight && layout.height <= 360)
+        #expect(!text.contains { $0.lowerBound < layout.shownHeight && layout.shownHeight < $0.upperBound })
+        // The cut never ends a card on a half line, whatever room the window leaves.
+        for maximum in stride(from: CGFloat(120), through: 900, by: 7) {
+            let cut = MessageContextMenuPreview.layout(contentHeight: 12000, padding: 12, lines: text, maximumHeight: maximum)
+            #expect(cut.isCut && cut.height <= maximum && cut.shownHeight > 0)
+            #expect(!text.contains { $0.lowerBound < cut.shownHeight && cut.shownHeight < $0.upperBound }, "cut through a line at \(cut.shownHeight) for \(maximum)")
+        }
+    }
+
+    @Test
+    func aBubbleCutShortClosesUnderTheEllipsisInsideTheCardPadding() {
+        // Own message alone: the card is the bubble, which closes right under the ellipsis.
+        let alone = MessageContextMenuPreview.layout(contentHeight: 5000, padding: 0, lines: lines(from: 12, to: 4988), bubble: 0 ... 5000, maximumHeight: 350)
+        #expect(alone.isCut && alone.height == alone.shownHeight + MessageContextMenuPreview.ellipsisRowHeight && alone.height <= 350)
+        // Under a photo: the bubble closes under the ellipsis and the card keeps its padding below it.
+        let photo: ClosedRange<CGFloat> = 0 ... 120
+        let underPhoto = MessageContextMenuPreview.layout(
+            contentHeight: 5000, padding: 12, lines: lines(from: 148, to: 4988), blocks: [photo], bubble: 136 ... 5000, maximumHeight: 350,
+        )
+        #expect(underPhoto.isCut && underPhoto.shownHeight > photo.upperBound && underPhoto.height <= 350)
+        #expect(underPhoto.height == 12 + underPhoto.shownHeight + MessageContextMenuPreview.ellipsisRowHeight + 12)
+    }
+
+    @Test
+    func blocksAreSteppedOverUnlessTooTallThenCutBetweenTheirOwnLines() {
+        // A photo starting low in the room is left out whole.
+        let low = MessageContextMenuPreview.cut(within: 300, lines: lines(to: 240), blocks: [250 ... 700])
+        #expect(low == 236 + MessageContextMenuPreview.lineOverhang)
+        // A code block filling most of the room is cut through, between its own lines.
+        let code = MessageContextMenuPreview.cut(within: 300, lines: lines(from: 0, to: 40) + lines(from: 70, to: 900), blocks: [60 ... 910])
+        #expect(code == 286)
+        // A huge photo with no lines in it is cut at the room.
+        #expect(MessageContextMenuPreview.cut(within: 300, lines: [], blocks: [0 ... 900]) == 300)
     }
 
     @Test
@@ -26,7 +71,7 @@ struct MessageContextMenuPreviewLayoutTests {
     }
 
     @Test
-    func previewLiftsFromTheMessageTopOrWhatIsVisibleOfIt() {
+    func cardLiftsFromTheMessageTopOrWhatIsVisibleOfIt() {
         // Top on screen: lift in place.
         #expect(MessageContextMenuPreview.top(ofHeight: 300, showing: 100 ... 3000, visibleFrom: 0) == 100)
         // Top scrolled away: lift from the top of the visible part.
@@ -65,9 +110,12 @@ struct MessageContextMenuPreviewTests {
         }
     }
 
-    private func image(of preview: UITargetedPreview) throws -> UIImage {
-        let images = preview.view.subviews.compactMap { ($0 as? UIImageView)?.image }
-        return try #require(images.first)
+    private func card(of preview: UITargetedPreview) throws -> MessagePreviewCardView {
+        try #require(preview.view as? MessagePreviewCardView)
+    }
+
+    private func cap(in window: UIWindow) -> CGFloat {
+        MessageContextMenuPreview.maximumHeight(forAvailableHeight: window.bounds.inset(by: window.safeAreaInsets).height)
     }
 
     private func inkedRows(_ image: UIImage, in band: Range<CGFloat>) throws -> Int {
@@ -83,17 +131,40 @@ struct MessageContextMenuPreviewTests {
         return rows.count { row in stride(from: row * cg.width * 4 + 3, to: (row + 1) * cg.width * 4, by: 4).contains { pixels[$0] > 0 } }
     }
 
+    /// Opaque all over: a solid background, no mask anywhere, and the preview's own backing solid too.
+    private func expectSolid(_ preview: UITargetedPreview) throws {
+        let card = try card(of: preview)
+        var alpha: CGFloat = 0
+        try #require(card.backgroundColor).getRed(nil, green: nil, blue: nil, alpha: &alpha)
+        #expect(alpha == 1)
+        var backing: CGFloat = 0
+        try #require(preview.parameters.backgroundColor).getRed(nil, green: nil, blue: nil, alpha: &backing)
+        #expect(backing == 1)
+        var masked = card.layer.mask != nil
+        card.walkDescendants { view in
+            masked = masked || view.layer.mask != nil
+            return masked
+        }
+        #expect(!masked)
+        let path = try #require(preview.parameters.visiblePath).bounds
+        #expect(abs(path.width - card.bounds.width) < 0.5 && abs(path.height - card.bounds.height) < 0.5)
+    }
+
     @Test
-    func ownShortMessageLiftsJustTheBubbleAtItsSize() async throws {
+    func ownShortMessageLiftsAsTheBubbleOnASolidCard() async throws {
         try await withRow(UserMessageView.self, { $0.addUser("Fireworks on screen, please.") }) { row, _, _ in
-            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
-            #expect(shape.padding == 0 && shape.rect.width < row.contentView.bounds.width / 2 && shape.rect.height > 0)
+            let content = row.contextMenuPreviewContent(showingAtMost: 1000)
+            let bubble = try #require(content.bubble)
+            #expect(content.padding == 0 && content.rect == bubble && bubble.width < row.contentView.bounds.width / 2)
             let preview = try #require(row.makeContextMenuPreview())
-            #expect(preview.size == shape.rect.size && preview.view.layer.mask == nil)
-            #expect(preview.target.container === row.contentView && preview.target.center == CGPoint(x: shape.rect.midX, y: shape.rect.midY))
-            let path = try #require(preview.parameters.visiblePath).bounds
-            #expect(abs(path.width - shape.rect.width) < 0.5 && abs(path.height - shape.rect.height) < 0.5)
-            #expect(shape.pieces.isEmpty)
+            try expectSolid(preview)
+            let card = try card(of: preview)
+            #expect(preview.size == bubble.size && !card.layout.isCut && !card.showsEllipsis)
+            #expect(preview.target.container === row.contentView && preview.target.center == CGPoint(x: bubble.midX, y: bubble.midY))
+            // The bubble is drawn on the card, under the text.
+            let drawn = try #require(card.subviews.first { $0 is MessageAccentGradientView })
+            #expect(drawn.frame == card.bounds)
+            #expect(try inkedRows(card.image, in: 0 ..< card.bounds.height) > 4)
         }
     }
 
@@ -121,77 +192,95 @@ struct MessageContextMenuPreviewTests {
         (CGSize(width: 1200, height: 800), "Look at this."),
         (CGSize(width: 240, height: 240), "A caption that runs much wider than the small photo above it."),
     ])
-    func ownMessageWithAPhotoLiftsOnlyThePhotoAndTheBubble(sample: (pixels: CGSize, caption: String)) async throws {
+    func ownMessageWithAPhotoLiftsPhotoAndBubbleOnOneSolidCard(sample: (pixels: CGSize, caption: String)) async throws {
         try await withRow(UserMessageView.self, { Self.addPhoto(to: $0, pixels: sample.pixels, caption: sample.caption) }) { row, _, _ in
-            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
-            #expect(shape.pieces.count == 2)
-            let photo = try #require(shape.pieces.first).rect
-            let bubble = try #require(shape.pieces.last).rect
-            // The pieces are where the photo and the bubble are drawn.
+            let content = row.contextMenuPreviewContent(showingAtMost: 1000)
             let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
-            let drawnBubble = try #require(row.contentView.subviews.first { $0 is MessageAccentGradientView })
-            #expect(isClose(photo, grid.convert(grid.bounds, to: row.contentView)) && isClose(bubble, drawnBubble.frame))
-            #expect(photo.maxY < bubble.minY && isClose(shape.rect, photo.union(bubble)))
-            let (narrower, wider) = photo.width < bubble.width ? (photo, bubble) : (bubble, photo)
-            #expect(wider.minX + 8 < narrower.minX)
+            let photo = grid.convert(grid.bounds, to: row.contentView)
+            let bubble = try #require(content.bubble)
+            #expect(photo.maxY < bubble.minY && isClose(content.rect, photo.union(bubble)))
+            #expect(content.padding == MessageContextMenuPreview.contentPadding && content.blocks.count == 1)
 
             let preview = try #require(row.makeContextMenuPreview())
-            #expect(preview.size == shape.rect.size && preview.parameters.backgroundColor == .clear)
-            let visible = try #require(preview.parameters.visiblePath).cgPath
-            let backing = try #require(preview.view.subviews.first { !($0 is UIImageView) })
-            let fill = try #require((backing.layer.mask as? CAShapeLayer)?.path)
-            let local = { (point: CGPoint) in CGPoint(x: point.x - shape.rect.minX, y: point.y - shape.rect.minY) }
-            let inside = [CGPoint(x: photo.midX, y: photo.midY), CGPoint(x: bubble.midX, y: bubble.midY)].map(local)
-            let gap = local(CGPoint(x: narrower.midX, y: (photo.maxY + bubble.minY) / 2))
-            let beside = local(CGPoint(x: wider.minX + 4, y: narrower.midY))
-            // The photo and the bubble lift with their backing; nothing between them or beside the narrower one.
-            #expect(inside.allSatisfy { visible.contains($0) && fill.contains($0) })
-            for point in [gap, beside] {
-                #expect(!visible.contains(point) && !fill.contains(point), "\(point) lifts beside photo \(photo) and bubble \(bubble)")
-            }
+            try expectSolid(preview)
+            let card = try card(of: preview)
+            let region = content.rect.insetBy(dx: -content.padding, dy: -content.padding)
+            #expect(preview.size == region.size && !card.showsEllipsis)
+            // One card under both: the bubble sits where it does in the row, the photo above it, nothing cut out between.
+            let drawn = try #require(card.subviews.first { $0 is MessageAccentGradientView })
+            #expect(isClose(drawn.frame, bubble.offsetBy(dx: -region.minX, dy: -region.minY)))
+            let gap = CGPoint(x: bubble.midX - region.minX, y: (photo.maxY + bubble.minY) / 2 - region.minY)
+            #expect(try #require(preview.parameters.visiblePath).contains(gap))
         }
     }
 
     @Test
-    func rowHidesOnlyWhileTheMenuIsUp() async throws {
+    func rowIsLeftAsItIsWhileTheMenuIsUp() async throws {
         try await withRow(UserMessageView.self, { $0.addUser("Fireworks on screen, please.") }) { row, _, window in
             let interaction = try #require(row.contentView.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
             let configuration = UIContextMenuConfiguration(identifier: nil, previewProvider: nil, actionProvider: nil)
             let lifted = try #require(row.contextMenuInteraction(interaction, configuration: configuration, highlightPreviewForItemWithIdentifier: "row" as NSString))
-            // The lift itself leaves the row in place.
-            #expect(row.contentView.alpha == 1)
+            #expect(lifted.view.superview == nil)
             window.addSubview(lifted.view)
-            row.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: nil)
-            #expect(row.contentView.alpha == 0)
+            #expect(row.contentView.alpha == 1 && !row.contentView.isHidden)
             #expect(row.contextMenuInteraction(interaction, configuration: configuration, dismissalPreviewForItemWithIdentifier: "row" as NSString) === lifted)
             row.contextMenuInteraction(interaction, willEndFor: configuration, animator: nil)
-            #expect(row.contentView.alpha == 1)
+            #expect(row.contentView.alpha == 1 && !row.contentView.isHidden)
             lifted.view.removeFromSuperview()
         }
     }
 
     @Test
-    func ownLongMessageShowsOnlyItsTopFadingOut() async throws {
+    func ownLongMessageIsCutBetweenLinesAndEndsInAnEllipsis() async throws {
         let text = String(repeating: "A long message that keeps going for several screens. ", count: 300)
         try await withRow(UserMessageView.self, { $0.addUser(text) }) { row, _, window in
-            let cap = MessageContextMenuPreview.maximumHeight(forAvailableHeight: window.bounds.inset(by: window.safeAreaInsets).height)
-            let shape = row.contextMenuPreviewShape(showingAtMost: cap)
-            #expect(shape.rect.height > cap * 3)
+            let cap = cap(in: window)
+            let content = row.contextMenuPreviewContent(showingAtMost: cap)
+            #expect(content.rect.height > cap * 3 && content.lines.count > 20)
             let preview = try #require(row.makeContextMenuPreview())
-            #expect(preview.size == CGSize(width: shape.rect.width, height: cap))
-            #expect(preview.view.layer.mask is CAGradientLayer && preview.parameters.shadowPath != nil)
-            #expect(try inkedRows(image(of: preview), in: 0 ..< 60) > 10)
+            try expectSolid(preview)
+            let card = try card(of: preview)
+            #expect(card.layout.isCut && card.showsEllipsis && preview.size.width == content.rect.width && preview.size.height <= cap)
+            let cut = content.rect.minY + card.layout.shownHeight
+            #expect(!content.lines.contains { $0.lowerBound < cut && cut < $0.upperBound })
+            // The ellipsis starts where the text does, under the last line shown, and the bubble closes under it.
+            let ellipsis = try #require(card.ellipsisView)
+            #expect(abs(ellipsis.frame.minX - UserMessageView.textPadding) < 0.5 && ellipsis.frame.minY > card.layout.shownHeight)
+            let drawn = try #require(card.subviews.first { $0 is MessageAccentGradientView })
+            #expect(drawn.frame == card.bounds)
+            #expect(try inkedRows(card.image, in: 0 ..< 60) > 10)
+            // Settling back, the lines under the ellipsis return so the card lands on the row as it looks.
+            card.revealContinuation()
+            #expect(!card.showsEllipsis)
         }
     }
 
     @Test
-    func modelReplyLiftsAsWideAsItsTextOnAPaddedBacking() async throws {
+    func modelReplyLiftsAsWideAsItsTextOnAPaddedCard() async throws {
         try await withRow(AiMessageView.self, { $0.addAssistant("Done.") }) { row, _, _ in
-            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
-            #expect(shape.padding == MessageContextMenuPreview.contentPadding)
-            #expect(shape.rect.width > 10 && shape.rect.width < row.contentView.bounds.width / 2)
+            let content = row.contextMenuPreviewContent(showingAtMost: 1000)
+            #expect(content.padding == MessageContextMenuPreview.contentPadding && content.bubble == nil)
+            #expect(content.rect.width > 10 && content.rect.width < row.contentView.bounds.width / 2)
             let preview = try #require(row.makeContextMenuPreview())
-            #expect(preview.size == shape.rect.insetBy(dx: -shape.padding, dy: -shape.padding).size)
+            try expectSolid(preview)
+            #expect(preview.size == content.rect.insetBy(dx: -content.padding, dy: -content.padding).size)
+            #expect(try !card(of: preview).showsEllipsis)
+        }
+    }
+
+    @Test
+    func modelReplyWithCodeIsNeverCutThroughALine() async throws {
+        let code = (0 ..< 80).map { "let value\($0) = \($0) * 2" }.joined(separator: "\n")
+        let reply = "An opening paragraph before the code.\n\n```swift\n\(code)\n```\n\nA closing paragraph."
+        try await withRow(AiMessageView.self, { $0.addAssistant(reply) }) { row, _, window in
+            let cap = cap(in: window)
+            let content = row.contextMenuPreviewContent(showingAtMost: cap)
+            #expect(!content.blocks.isEmpty && content.lines.count > 10)
+            let preview = try #require(row.makeContextMenuPreview())
+            let card = try card(of: preview)
+            #expect(card.layout.isCut && card.showsEllipsis && preview.size.height <= cap)
+            let cut = content.rect.minY + card.layout.shownHeight
+            #expect(!content.lines.contains { $0.lowerBound < cut && cut < $0.upperBound })
         }
     }
 
@@ -202,16 +291,18 @@ struct MessageContextMenuPreviewTests {
         defer { ChatMarkdownView.tiledDrawing = setting }
         ChatMarkdownView.tiledDrawing = .init(threshold: 600)
         try await withRow(AiMessageView.self, landOnEnd: true, { $0.addAssistant(reply) }) { row, list, window in
-            let cap = MessageContextMenuPreview.maximumHeight(forAvailableHeight: window.bounds.inset(by: window.safeAreaInsets).height)
+            let cap = cap(in: window)
             let visibleTop = row.contentView.convert(list.listView.bounds, from: list.listView).minY
             #expect(visibleTop > 2000)
-            let shape = row.contextMenuPreviewShape(showingAtMost: cap)
-            #expect(abs(shape.rect.width - row.contentView.bounds.width) < 40)
+            let content = row.contextMenuPreviewContent(showingAtMost: cap)
+            #expect(abs(content.rect.width - row.contentView.bounds.width) < 40)
             let preview = try #require(row.makeContextMenuPreview())
-            #expect(preview.size.height == cap && preview.view.layer.mask != nil)
+            try expectSolid(preview)
+            let card = try card(of: preview)
+            #expect(card.layout.isCut && preview.size.height <= cap)
             // Lifted from what is on screen, showing the reply's opening.
-            #expect(abs(preview.target.center.y - cap / 2 - visibleTop) < 1)
-            #expect(try inkedRows(image(of: preview), in: MessageContextMenuPreview.contentPadding ..< 60) > 10)
+            #expect(abs(preview.target.center.y - preview.size.height / 2 - visibleTop) < 1)
+            #expect(try inkedRows(card.image, in: MessageContextMenuPreview.contentPadding ..< 60) > 10)
         }
     }
 }
