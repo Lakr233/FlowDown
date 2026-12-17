@@ -437,8 +437,9 @@ final class FDConvSession: @unchecked Sendable {
         // in its turn, the rest of it (the PM's rule, review of commit 12): the hints (a stop: review of commit 10, L-1),
         // the prompt cache's hint and its tool steps (review of commit 11, M-1), and the calls of the reply deleted when
         // it said something before them (M-b), so no call is left unanswered. The turn opens on a remaining version (the
-        // newest with a reply row: review of commit 13, L-2), with the switcher when two or more remain, and the next
-        // message goes below it.
+        // newest with a reply row when the branch it would open shows only tool steps or hints: review of commit 13, L-2;
+        // of commit 14, Medium 1), with the switcher when two or more remain, and the next message goes below it; the
+        // messages above show the edits they showed (Medium 2).
         do {
             let left = try store.erase(deleting: ids)
             ids.formUnion(left)
@@ -456,9 +457,9 @@ final class FDConvSession: @unchecked Sendable {
     /// of the user, the turn above keeps its tool rows and its version (review of commit 12, M-a), and the messages above
     /// keep the edits they showed, even those made while the record's turn showed, which hang below it (review of commit
     /// 13, M-1). The active branch then ends at the record before it, on through the replies left there (the newest
-    /// version with a reply row when the record's version goes: L-2). For the message Redo (Edit) took back to the
-    /// composer (`noteResending`) nothing is erased: the rows from it are left out until the edited message is sent
-    /// beside it.
+    /// version with a reply row when the branch it would open shows only tool steps or hints: L-2; review of commit 14,
+    /// Low 1). For the message Redo (Edit) took back to the composer (`noteResending`) nothing is erased: the rows from it
+    /// are left out until the edited message is sent beside it.
     func deleteCurrentAndAfter(_ messageIdentifier: Row.ID) {
         if resending == messageIdentifier, store.tree.entry(id: messageIdentifier) != nil {
             shownUpTo = (messageIdentifier, false)

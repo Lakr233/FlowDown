@@ -312,22 +312,23 @@ public final class FDConvStore {
     /// (`recordsLeftBehind`). The records taken with a version lose their calls, and so do the replies `ids` delete whose
     /// version goes with them (review of commit 12, M-b: a reply with text or thinking before its calls, deleted after the
     /// final text), as all their results go: no call is left unanswered. A reply that calls tools, deleted while its
-    /// version stays, keeps its calls, so its results stay answered. When a version goes, the turn opens on its newest
-    /// version that has a reply row (`newestVersionLeaf`). Returns the records erased besides `ids`.
+    /// version stays, keeps its calls, so its results stay answered. The conversation then ends where `settle` puts it,
+    /// as after Delete This And After: on the branch the tree opens, or on the turn's newest version with a reply row
+    /// (`newestVersionLeaf`), with the edits the messages above showed (review of commit 14, Medium 2: an edit made while
+    /// the version deleted showed hangs on its branch, which no longer opens). Returns the records erased besides `ids`.
     @discardableResult
     public func erase(deleting ids: Set<String>) throws -> Set<String> {
         let left = leftBehind(erasing: ids)
-        try erase(ids.union(left.records), dropToolCalls: left.records.union(left.replies))
-        for fork in left.forks {
-            guard let leaf = tree.activeLeafId, let newest = newestVersionLeaf(at: fork, opening: leaf) else { continue }
-            try select(leaf: newest)
-        }
+        let erased = ids.union(left.records)
+        let shown = tree.activePath
+        let edits = editsShown(on: shown, erasing: erased)
+        try eraseInFile(erased.union(pointersLeft(erasing: erased)), dropToolCalls: left.records.union(left.replies))
+        try settle(at: tree.activeLeafId, leaving: shown, edits: edits)
         return left.records
     }
 
-    /// `recordsLeftBehind`, with the replies `ids` delete whose version goes with them and the forks of those versions
-    /// (`versionLeftBehind`).
-    func leftBehind(erasing ids: Set<String>) -> (records: Set<String>, replies: Set<String>, forks: [String?]) {
+    /// `recordsLeftBehind`, with the replies `ids` delete whose version goes with them (`versionLeftBehind`).
+    func leftBehind(erasing ids: Set<String>) -> (records: Set<String>, replies: Set<String>) {
         let version = versionLeftBehind(erasing: ids)
         var gone = ids.union(version.records)
         /// Whether something live hangs below `id` once `gone` is erased (a side entry, a select or a context edit shows
@@ -360,7 +361,7 @@ public final class FDConvStore {
             gone.insert(parentId)
             frontier.append(parentId)
         }
-        return (gone.union(pointersLeft(erasing: gone)).subtracting(ids), version.replies, version.forks)
+        return (gone.union(pointersLeft(erasing: gone)).subtracting(ids), version.replies)
     }
 
     /// What deleting replies leaves of their version (the PM's rule, review of commit 12). A retry writes its version
@@ -385,11 +386,10 @@ public final class FDConvStore {
     /// whose turn's message `ids` erase too (Delete This And After on a later message) has no version left: its whole
     /// turn goes, and nothing of the turn above is taken (review of commit 12, M-a): the rule covers the version this
     /// delete leaves with no reply row, and Delete This And After on a later message never changes the turn above (PM
-    /// msg 5419). `forks` are those of the versions that go, where the turn then opens on another (`newestVersionLeaf`).
-    func versionLeftBehind(erasing ids: Set<String>) -> (records: Set<String>, replies: Set<String>, forks: [String?]) {
+    /// msg 5419). Which branch the turn then opens on is `settle`'s.
+    func versionLeftBehind(erasing ids: Set<String>) -> (records: Set<String>, replies: Set<String>) {
         var taken: Set<String> = []
         var replies: Set<String> = []
-        var forks: [String?] = []
         var goes: [String: Bool] = [:]
         for id in ids {
             guard let entry = tree.entry(id: id), !entry.isErased, case .message(.assistant) = entry.body,
@@ -399,14 +399,11 @@ public final class FDConvStore {
                 let rest = versionRest(from: turn.top, erasing: ids)
                 let another = rest != nil && hasAnotherVersion(at: turn.fork, beside: turn.top)
                 goes[turn.top] = another
-                if another, let rest {
-                    taken.formUnion(rest)
-                    if !forks.contains(turn.fork) { forks.append(turn.fork) }
-                }
+                if another, let rest { taken.formUnion(rest) }
             }
             if goes[turn.top] == true { replies.insert(id) }
         }
-        return (taken, replies, forks)
+        return (taken, replies)
     }
 
     /// The fork above the reply `id`, the message of the user its turn starts with (erased or not; the roots when there
@@ -465,23 +462,29 @@ public final class FDConvStore {
         return FDConvDisplayRows.turnReply(segment[...], tree: tree, edits: edits, emptyMessage: "") != nil
     }
 
-    /// After a version went at `fork` (the roots when nil): the leaf of the turn's newest version (the newest branch
-    /// there with a reply row in the turn, `isVersion`) when the branch the turn opens on, on the way to `leaf`, has no
-    /// reply row; nil when it has one, when `leaf` is not below the fork, or when no version is left. The turn opens on
-    /// the newest branch that leads somewhere, which can be a newer retry with no reply row (stopped after its calls, at
-    /// the tool round limit, or only a failure's hint): it opened on that one's tool rows or hint, with no switcher, and
-    /// the version beside it could not be reached (review of commit 13, L-2). The rule shows another version: one with a
-    /// reply row.
-    func newestVersionLeaf(at fork: String?, opening leaf: String) -> String? {
+    /// The rule for where a delete leaves a turn (the PM's, review of commit 14, Low 1; it was L-2 of the review of commit
+    /// 13): the leaf of the turn's newest version with a reply row (the newest branch at the fork with a reply row in the
+    /// turn, `isVersion`), to open instead of `leaf`, the leaf the tree opens after the delete, when the delete left the
+    /// branch shown before (`shown`, its path) and the branch the tree opens instead, at the record where the two part
+    /// (the turn's message; the roots when they part there), shows only tool steps or hints with nothing below them
+    /// (`versionRest`). Nil otherwise: the conversation ends on the branch shown before (Delete This And After on a later
+    /// message: the turn above keeps its tool rows, review of commit 12, M-a), or on a branch that shows a reply, or a
+    /// message of the user below (the conversation went on there: review of commit 14, Medium 1), or no version is left.
+    /// The tree opens the newest branch that leads somewhere, which can be a newer retry with no reply row (stopped after
+    /// its calls, at the tool round limit, or only a failure's hint): the turn opened on its tool rows or hint, with no
+    /// switcher, and the version beside it could not be reached, whether a version went with the delete (L-2) or the
+    /// branch shown before had nothing left (B showing nothing, then Delete This And After on the next question: Low 1).
+    func newestVersionLeaf(leaving shown: [ConversationEntry], opening leaf: String) -> String? {
         let path = tree.path(to: leaf)
-        var start = 0
-        if let fork {
-            guard let index = path.firstIndex(where: { $0.id == fork }) else { return nil }
-            start = index + 1
-        }
+        var index = 0
+        while index < path.count, index < shown.count, path[index].id == shown[index].id { index += 1 }
+        guard index < path.count, index < shown.count else { return nil }
+        let fork = index > 0 ? path[index - 1].id : nil
         let branches = fork.map { tree.branches(at: $0) } ?? tree.rootBranches()
-        if start < path.count, let opened = branches.first(where: { $0.entryId == path[start].id }), isVersion(opened) { return nil }
-        guard let newest = branches.last(where: isVersion), newest.leafId != leaf else { return nil }
+        guard let opened = branches.first(where: { $0.entryId == path[index].id }), !isVersion(opened),
+              versionRest(from: opened.entryId, erasing: []) != nil,
+              let newest = branches.last(where: isVersion), newest.leafId != leaf
+        else { return nil }
         return newest.leafId
     }
 
@@ -538,8 +541,9 @@ public final class FDConvStore {
     /// branch beside the replies it keeps; one under a record that shows nothing would make a branch of it (the edit a
     /// retry carried to its branch, H-A), so a select goes under a record that shows nothing only when no branch below
     /// the record shows anything (the edits hanging there stay on the branch). The select goes under the leaf below the
-    /// anchor, never beside existing children. When the version of the record goes, the turn opens on its newest version
-    /// with a reply row (`newestVersionLeaf`; review of commit 13, L-2).
+    /// anchor, never beside existing children. Where the conversation then ends is `settle`'s, as for Delete: the turn
+    /// opens on its newest version with a reply row when the branch it opens on instead of the one shown shows only tool
+    /// steps or hints (`newestVersionLeaf`; review of commit 13, L-2; of commit 14, Medium 1 and Low 1).
     ///
     /// The messages above keep the edits they showed (`editsShown`, `keepEdits`): an Edit, Edit Thinking or Rewrite of an
     /// earlier message is written under the active leaf, so one made while a later turn showed hangs in that turn and was
@@ -551,32 +555,45 @@ public final class FDConvStore {
         let ids = Set(subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id))
         let left = leftBehind(erasing: ids)
         let erased = ids.union(left.records)
-        let shownEdits = editsShown(above: recordId)
+        let shown = shownPath(through: recordId)
+        let edits = editsShown(on: shown, erasing: erased)
         try eraseInFile(erased, dropToolCalls: erased)
-        if let anchor = shownAncestor(of: recordId) {
-            var leaf = tree.leafId(below: anchor) ?? anchor
-            for fork in left.forks { leaf = newestVersionLeaf(at: fork, opening: leaf) ?? leaf }
-            leaf = try keepEdits(shownEdits, below: leaf)
+        try settle(at: shownAncestor(of: recordId).map { tree.leafId(below: $0) ?? $0 }, leaving: shown, edits: edits)
+    }
+
+    /// Where a delete leaves the conversation, for Delete and Delete This And After alike (review of commit 14, Low 1: one
+    /// place): at `leaf`, where the tree opens after the erase (nil: nothing above is left), or at the turn's newest
+    /// version with a reply row instead (`newestVersionLeaf`), with the edits the messages above showed written again
+    /// below it (`keepEdits`), and a select under it when the tree would open elsewhere. Then pi's last line is kept on
+    /// the active branch, once: the erase itself writes no select (review of commit 14, Low 3: one went under the branch
+    /// the tree opened, then another under the version chosen).
+    private func settle(at leaf: String?, leaving shown: [ConversationEntry], edits: [ConversationEntry]) throws {
+        if var leaf {
+            leaf = newestVersionLeaf(leaving: shown, opening: leaf) ?? leaf
+            leaf = try keepEdits(edits, below: leaf)
             if tree.activeLeafId != leaf { try write([Self.select(under: leaf)]) }
         }
         try keepLastLineOnActiveBranch()
     }
 
-    /// The latest context edit of each message above `recordId` on the branch shown through it (the active branch, or the
-    /// one `recordId` opens at when the active branch does not go through it), in the order of the branch: what those
-    /// messages show before `recordId` and what is below it are erased.
-    func editsShown(above recordId: String) -> [ConversationEntry] {
+    /// The branch shown through `recordId`: the active branch, or the one `recordId` opens at when the active branch does
+    /// not go through it.
+    func shownPath(through recordId: String) -> [ConversationEntry] {
         let active = tree.activePath
-        let path = active.contains { $0.id == recordId } ? active : tree.path(to: tree.leafId(below: recordId) ?? recordId)
-        guard let index = path.firstIndex(where: { $0.id == recordId }) else { return [] }
-        let above = Set(path[..<index].map(\.id))
-        var latest: [(targetId: String, edit: ConversationEntry)] = []
-        for entry in path where !entry.isErased {
-            guard case let .contextEdit(targetId, _) = entry.body, above.contains(targetId) else { continue }
-            latest.removeAll { $0.targetId == targetId }
-            latest.append((targetId, entry))
+        return active.contains { $0.id == recordId } ? active : tree.path(to: tree.leafId(below: recordId) ?? recordId)
+    }
+
+    /// The latest context edit, on `path`, of each message on it that erasing `ids` leaves, in the order of the path: what
+    /// those messages show there, before the erase takes the edits in `ids` or below them, or the branch opens elsewhere.
+    /// An edit of a message `ids` erase is left out, as is one erased before.
+    func editsShown(on path: [ConversationEntry], erasing ids: Set<String>) -> [ConversationEntry] {
+        let targets = Set(path.lazy.map(\.id).filter { !ids.contains($0) })
+        var latest: [String: (index: Int, edit: ConversationEntry)] = [:]
+        for (index, entry) in path.enumerated() where !entry.isErased {
+            guard case let .contextEdit(targetId, _) = entry.body, targets.contains(targetId) else { continue }
+            latest[targetId] = (index, entry)
         }
-        return latest.map(\.edit)
+        return latest.values.sorted { $0.index < $1.index }.map(\.edit)
     }
 
     /// Writes `edits` (`editsShown`) again under `leaf`, one below the other, each whose message is still there, on the
