@@ -311,10 +311,11 @@ struct FDConvReviewEighteenTests {
     /// The review's Low 2: `eraseSubtree(from:with:)` takes from `before` only the supplement rows shown right before the
     /// record, one run (`supplementRows(before:)`, what the session collects), and leaves any other id alone: a message
     /// of the user (u2), a hint further up (hA, with u2 and b2 between), a reply and a hint of another branch (x1, hx),
-    /// an id the file does not have. Those would have been erased on their own, leaving what hangs below them. In DEBUG
-    /// the store asserts (`ignoresBefore`); here the test takes the ids instead, to see the release path: the delete then
-    /// does what it does with only h3, to the select. The run passes the records that make no row (a turn's system record,
-    /// a reply with only calls): before u2 below a retry with the prompt cache's hint, it is h2 and hc.
+    /// an id the file does not have. Those would have been erased on their own, leaving what hangs below them. The store
+    /// hands them to `ignoresBefore`, which logs them as an error in every build (Release included) and asserts in DEBUG;
+    /// here the test takes the ids instead, to see the release path: the delete then does what it does with only h3, to
+    /// the select. The run passes the records that make no row (a turn's system record, a reply with only calls): before
+    /// u2 below a retry with the prompt cache's hint, it is h2 and hc.
     @Test
     func `Delete This And After takes from before only the supplement rows right before the record`() throws {
         try R14.withStore(Self.branchRecords()) { store, root throws in

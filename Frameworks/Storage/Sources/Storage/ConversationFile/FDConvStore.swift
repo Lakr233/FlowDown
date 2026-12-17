@@ -623,8 +623,9 @@ public final class FDConvStore {
     /// still show stays. They were erased in a write of their own first, which never reached `recordsLeftBehind`: the
     /// retry stayed, showing nothing (a lone system record opened, with no switcher), and that write could leave a
     /// select of its own. Only those rows are taken (`supplementRows(before:)`: on the branch shown, right before the
-    /// record's row, one run; review of commit 18, Low 2). Any other id is left alone (`ignoresBefore`, a DEBUG assert):
-    /// a message, a record of another branch or a hint further up would be erased without what hangs below it.
+    /// record's row, one run; review of commit 18, Low 2). Any other id is left alone (`ignoresBefore`: an error in the
+    /// log in every build, Release included, and a DEBUG assert besides): a message, a record of another branch or a hint
+    /// further up would be erased without what hangs below it.
     public func eraseSubtree(from recordId: String, with before: Set<String> = []) throws {
         guard tree.entry(id: recordId) != nil else { throw StoreError.unknownEntry(recordId) }
         let below = subtree(of: recordId).filter { $0.id == recordId || !Self.describesConversation($0) }.map(\.id)
