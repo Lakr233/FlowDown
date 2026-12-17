@@ -419,9 +419,10 @@ final class FDConvSession: @unchecked Sendable {
     /// Delete (review: Ato 5184, 5219): the record erased in place, with the hints and steps shown right before it as
     /// today deletes the supplement rows before a message (`deleteSupplementMessage`); its files go with it. A reply that
     /// called tools keeps its calls, so their results stay answered, unless its version goes with it (`FDConvStore`'s
-    /// `erase(deleting:)`). Deleting one of several replies to a message opens the reply that remains (the tree's active
-    /// branch); the message itself when none does. Deleting a later reply never changes a turn above (review of commit 15,
-    /// Medium A): the conversation ends on the branch shown, at the deepest record of it left.
+    /// `erase(deleting:)`). Deleting one of several replies to a message opens the reply that remains; the message itself
+    /// when none does. The conversation ends at the leaf below the deepest record of the branch shown before the delete
+    /// that still shows (`FDConvStore`'s `deepestShown`, then `leafId(below:)`), so deleting a later reply never changes a
+    /// turn above (review of commit 15, Medium A).
     func delete(_ messageIdentifier: Row.ID) {
         clearRedo()
         if dropUnwritten(messageIdentifier) { return show() }

@@ -316,10 +316,11 @@ public final class FDConvStore {
     /// as after Delete This And After: below the deepest record of the branch shown that still shows (`deepestShown`;
     /// review of commit 15, Medium A: the select that kept an older version of a turn above open hangs below the reply
     /// deleted and goes with it, and the tree opened the newest version there), on through the leaf its branches open
-    /// at, or on the turn's newest version with a reply row (`newestVersionLeaf`), with the edits the messages above
-    /// showed (review of commit 14, Medium 2: an edit made while the version deleted showed hangs on its branch, which no
-    /// longer opens). A version deleted ends at its turn's message, then the version rule; when nothing of the branch
-    /// shown is left, where the tree opens. Returns the records erased besides `ids`.
+    /// at, or on a version of the turn with a reply row (`newestVersionLeaf`: the one shown before when it still is one,
+    /// else the newest; review of commit 15, Low B), with the edits the messages above showed (review of commit 14,
+    /// Medium 2: an edit made while the version deleted showed hangs on its branch, which no longer opens). A version
+    /// deleted ends at its turn's message, then the version rule; when nothing of the branch shown is left, where the
+    /// tree opens. Returns the records erased besides `ids`.
     @discardableResult
     public func erase(deleting ids: Set<String>) throws -> Set<String> {
         let left = leftBehind(erasing: ids)
@@ -332,14 +333,23 @@ public final class FDConvStore {
         return left.records
     }
 
-    /// The deepest record of `path` that shows something now (`shows`; a side entry, which describes the conversation,
-    /// left out): after an erase, the record of the branch shown before where the conversation ends, as `shownAncestor`
-    /// is for Delete This And After.
+    /// The deepest record of `path` the conversation can end at now (`endsConversation`): after an erase, the record of
+    /// the branch shown before where the conversation ends, as `shownAncestor` is for Delete This And After.
     func deepestShown(on path: [ConversationEntry]) -> String? {
-        path.last { entry in
-            guard let current = tree.entry(id: entry.id) else { return false }
-            return Self.shows(current) && !ConversationTree.isSideEntry(current)
-        }?.id
+        path.last { entry in tree.entry(id: entry.id).map(endsConversation) ?? false }?.id
+    }
+
+    /// Whether a delete can end the conversation at `entry` (`deepestShown` for Delete, `shownAncestor` for Delete This
+    /// And After: one rule): it shows something of its own (`shows`; a side entry, which describes the conversation, left
+    /// out), and the branch from it leads somewhere (`ConversationTree.branches(at:)`: the view at the leaf it opens at
+    /// shows it or a record below it). A reply with tool calls and no results, or an erased reply that keeps its calls,
+    /// with nothing below it that shows, is hidden: the leaf below it is none (or an edit), and ending there wrote a
+    /// select under the hidden reply, which opened a branch that shows nothing, and the next message went below it, its
+    /// calls on pi's path with no result (review of commit 16, Low 1). The record above it is where the conversation ends.
+    func endsConversation(_ entry: ConversationEntry) -> Bool {
+        guard Self.shows(entry), !ConversationTree.isSideEntry(entry) else { return false }
+        let branches = entry.parentId.flatMap { $0 == entry.id ? nil : tree.branches(at: $0) } ?? tree.rootBranches()
+        return branches.contains { $0.entryId == entry.id }
     }
 
     /// `recordsLeftBehind`, with the replies `ids` delete whose version goes with them (`versionLeftBehind`).
@@ -527,12 +537,13 @@ public final class FDConvStore {
         }
     }
 
-    /// The closest record above `id` that shows something (`shows`), past those that show nothing; nil when there is none.
+    /// The closest record above `id` the conversation can end at (`endsConversation`, as for Delete), past those that show
+    /// nothing, or that are hidden with nothing below them that shows (review of commit 16, Low 1); nil when there is none.
     func shownAncestor(of id: String) -> String? {
         var seen: Set<String> = [id]
         var current = tree.entry(id: id)?.parentId
         while let parentId = current, seen.insert(parentId).inserted, let parent = tree.entry(id: parentId) {
-            if Self.shows(parent) { return parentId }
+            if endsConversation(parent) { return parentId }
             current = parent.parentId
         }
         return nil
@@ -553,8 +564,9 @@ public final class FDConvStore {
     /// review of commit 11, M-1). Only the record's own turn can lose a version: from a message of the user, the turn
     /// above keeps its tool steps, hints and version (`turnFork`; review of commit 12, M-a).
     /// Afterwards the active branch ends at the closest record above that shows something (`shownAncestor`: past the
-    /// records erased, and the selects, edits and system records a retry writes before its reply, such as the edits of
-    /// earlier messages carried to its branch), on through the leaf its remaining branches open at (`leafId(below:)`): a
+    /// records erased, the selects, edits and system records a retry writes before its reply, such as the edits of
+    /// earlier messages carried to its branch, and a reply hidden with nothing below it that shows, as for Delete), on
+    /// through the leaf its remaining branches open at (`leafId(below:)`): a
     /// select record there when another branch would open otherwise. A select under that record itself would make a
     /// branch beside the replies it keeps; one under a record that shows nothing would make a branch of it (the edit a
     /// retry carried to its branch, H-A), so a select goes under a record that shows nothing only when no branch below
