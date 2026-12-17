@@ -313,9 +313,13 @@ public final class FDConvStore {
     /// version goes with them (review of commit 12, M-b: a reply with text or thinking before its calls, deleted after the
     /// final text), as all their results go: no call is left unanswered. A reply that calls tools, deleted while its
     /// version stays, keeps its calls, so its results stay answered. The conversation then ends where `settle` puts it,
-    /// as after Delete This And After: on the branch the tree opens, or on the turn's newest version with a reply row
-    /// (`newestVersionLeaf`), with the edits the messages above showed (review of commit 14, Medium 2: an edit made while
-    /// the version deleted showed hangs on its branch, which no longer opens). Returns the records erased besides `ids`.
+    /// as after Delete This And After: below the deepest record of the branch shown that still shows (`deepestShown`;
+    /// review of commit 15, Medium A: the select that kept an older version of a turn above open hangs below the reply
+    /// deleted and goes with it, and the tree opened the newest version there), on through the leaf its branches open
+    /// at, or on the turn's newest version with a reply row (`newestVersionLeaf`), with the edits the messages above
+    /// showed (review of commit 14, Medium 2: an edit made while the version deleted showed hangs on its branch, which no
+    /// longer opens). A version deleted ends at its turn's message, then the version rule; when nothing of the branch
+    /// shown is left, where the tree opens. Returns the records erased besides `ids`.
     @discardableResult
     public func erase(deleting ids: Set<String>) throws -> Set<String> {
         let left = leftBehind(erasing: ids)
@@ -323,8 +327,19 @@ public final class FDConvStore {
         let shown = tree.activePath
         let edits = editsShown(on: shown, erasing: erased)
         try eraseInFile(erased.union(pointersLeft(erasing: erased)), dropToolCalls: left.records.union(left.replies))
-        try settle(at: tree.activeLeafId, leaving: shown, edits: edits)
+        let leaf = deepestShown(on: shown).map { tree.leafId(below: $0) ?? $0 } ?? tree.activeLeafId
+        try settle(at: leaf, leaving: shown, edits: edits)
         return left.records
+    }
+
+    /// The deepest record of `path` that shows something now (`shows`; a side entry, which describes the conversation,
+    /// left out): after an erase, the record of the branch shown before where the conversation ends, as `shownAncestor`
+    /// is for Delete This And After.
+    func deepestShown(on path: [ConversationEntry]) -> String? {
+        path.last { entry in
+            guard let current = tree.entry(id: entry.id) else { return false }
+            return Self.shows(current) && !ConversationTree.isSideEntry(current)
+        }?.id
     }
 
     /// `recordsLeftBehind`, with the replies `ids` delete whose version goes with them (`versionLeftBehind`).
@@ -463,13 +478,15 @@ public final class FDConvStore {
     }
 
     /// The rule for where a delete leaves a turn (the PM's, review of commit 14, Low 1; it was L-2 of the review of commit
-    /// 13): the leaf of the turn's newest version with a reply row (the newest branch at the fork with a reply row in the
-    /// turn, `isVersion`), to open instead of `leaf`, the leaf the tree opens after the delete, when the delete left the
+    /// 13): the leaf of a version of the turn with a reply row (a branch at the fork with a reply row in the turn,
+    /// `isVersion`), to open instead of `leaf`, the leaf the tree opens after the delete, when the delete left the
     /// branch shown before (`shown`, its path) and the branch the tree opens instead, at the record where the two part
     /// (the turn's message; the roots when they part there), shows only tool steps or hints with nothing below them
-    /// (`versionRest`). Nil otherwise: the conversation ends on the branch shown before (Delete This And After on a later
-    /// message: the turn above keeps its tool rows, review of commit 12, M-a), or on a branch that shows a reply, or a
-    /// message of the user below (the conversation went on there: review of commit 14, Medium 1), or no version is left.
+    /// (`versionRest`). The version is the one shown before when it still is one (review of commit 15, Low B: a merged
+    /// file can hold an older version that showed), else the newest. Nil otherwise: the conversation ends on the branch
+    /// shown before (Delete This And After on a later message: the turn above keeps its tool rows, review of commit 12,
+    /// M-a), or on a branch that shows a reply, or a message of the user below (the conversation went on there: review
+    /// of commit 14, Medium 1), or no version is left.
     /// The tree opens the newest branch that leads somewhere, which can be a newer retry with no reply row (stopped after
     /// its calls, at the tool round limit, or only a failure's hint): the turn opened on its tool rows or hint, with no
     /// switcher, and the version beside it could not be reached, whether a version went with the delete (L-2) or the
@@ -483,9 +500,10 @@ public final class FDConvStore {
         let branches = fork.map { tree.branches(at: $0) } ?? tree.rootBranches()
         guard let opened = branches.first(where: { $0.entryId == path[index].id }), !isVersion(opened),
               versionRest(from: opened.entryId, erasing: []) != nil,
-              let newest = branches.last(where: isVersion), newest.leafId != leaf
+              let version = branches.first(where: { $0.entryId == shown[index].id && isVersion($0) }) ?? branches.last(where: isVersion),
+              version.leafId != leaf
         else { return nil }
-        return newest.leafId
+        return version.leafId
     }
 
     /// A record that is one step of a reply's use of tools, with no row of its own the user can delete: a reply (in the
@@ -562,8 +580,9 @@ public final class FDConvStore {
     }
 
     /// Where a delete leaves the conversation, for Delete and Delete This And After alike (review of commit 14, Low 1: one
-    /// place): at `leaf`, where the tree opens after the erase (nil: nothing above is left), or at the turn's newest
-    /// version with a reply row instead (`newestVersionLeaf`), with the edits the messages above showed written again
+    /// place): at `leaf`, the leaf below the record of the branch shown where the delete stops (Delete: the deepest that
+    /// still shows; Delete This And After: the closest above the record; nil: nothing above is left), or at a version of
+    /// the turn with a reply row instead (`newestVersionLeaf`), with the edits the messages above showed written again
     /// below it (`keepEdits`), and a select under it when the tree would open elsewhere. Then pi's last line is kept on
     /// the active branch, once: the erase itself writes no select (review of commit 14, Low 3: one went under the branch
     /// the tree opened, then another under the version chosen).

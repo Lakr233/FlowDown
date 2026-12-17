@@ -420,7 +420,8 @@ final class FDConvSession: @unchecked Sendable {
     /// today deletes the supplement rows before a message (`deleteSupplementMessage`); its files go with it. A reply that
     /// called tools keeps its calls, so their results stay answered, unless its version goes with it (`FDConvStore`'s
     /// `erase(deleting:)`). Deleting one of several replies to a message opens the reply that remains (the tree's active
-    /// branch); the message itself when none does.
+    /// branch); the message itself when none does. Deleting a later reply never changes a turn above (review of commit 15,
+    /// Medium A): the conversation ends on the branch shown, at the deepest record of it left.
     func delete(_ messageIdentifier: Row.ID) {
         clearRedo()
         if dropUnwritten(messageIdentifier) { return show() }
@@ -438,8 +439,9 @@ final class FDConvSession: @unchecked Sendable {
         // the prompt cache's hint and its tool steps (review of commit 11, M-1), and the calls of the reply deleted when
         // it said something before them (M-b), so no call is left unanswered. The turn opens on a remaining version (the
         // newest with a reply row when the branch it would open shows only tool steps or hints: review of commit 13, L-2;
-        // of commit 14, Medium 1), with the switcher when two or more remain, and the next message goes below it; the
-        // messages above show the edits they showed (Medium 2).
+        // of commit 14, Medium 1; the one shown before when it still is one: of commit 15, Low B), with the switcher when
+        // two or more remain, and the next message goes below it; the messages above show the edits they showed (Medium
+        // 2). A reply deleted below a version picked in a turn above leaves that version open (commit 15, Medium A).
         do {
             let left = try store.erase(deleting: ids)
             ids.formUnion(left)

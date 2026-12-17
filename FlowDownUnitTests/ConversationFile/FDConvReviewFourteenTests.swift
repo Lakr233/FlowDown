@@ -256,8 +256,8 @@ struct FDConvReviewFourteenTests {
     /// The PM's Low 1 in the file: `u1 ─ a1`; a newer retry C with no reply row, `u1 ─ s2 ─ c2 ─ r2 ─ h2`; then a retry
     /// b1 with the conversation gone on below it, `u1 ─ b1 ─ u2 ─ r2x`. b1 deleted (it alone goes: the conversation went
     /// on), then Delete This And After on u2, or u2 deleted and then r2x: the branch shown has nothing left, and the
-    /// tree opened C (L-3's shapes, decided: turn 1 shows A). Now the turn opens on a1, as L-3 has it without C; C's
-    /// records stay.
+    /// tree opened C (L-3's shapes, decided: turn 1 shows A). Now the turn opens on a1, as L-3 has it without C, with one
+    /// select written, under a1, and none for b1 (review of commit 15, Low C); C's records stay.
     @Test(arguments: [false, true])
     func `the turn opens on its newest version with a reply row after every delete, beside a newer retry with no reply row`(single: Bool) throws {
         try R10.withStore([
@@ -272,16 +272,23 @@ struct FDConvReviewFourteenTests {
             Store.record(T.assistant("r2x", parent: "u2", ms: 0, text: "two")),
         ]) { store throws in
             #expect(R10.shown(store) == ["u1", "b1", "u2", "r2x"], "\(R10.shown(store))")
-            #expect(try R10.delete("b1", in: store).isEmpty, "the conversation went on below b1")
+            let first = try Self.selectsWritten(store) {
+                let left = try R10.delete("b1", in: store)
+                #expect(left.isEmpty, "the conversation went on below b1")
+            }
+            #expect(first.isEmpty, "\(first)")
             #expect(R10.shown(store) == ["u1", "u2", "r2x"], "\(R10.shown(store))")
-            if single {
-                #expect(try R10.delete("u2", in: store).isEmpty)
-                #expect(R10.shown(store) == ["u1", "r2x"], "\(R10.shown(store))")
-                #expect(try R10.delete("r2x", in: store).isEmpty)
-            } else {
-                try store.eraseSubtree(from: "u2")
+            let written = try Self.selectsWritten(store) {
+                if single {
+                    #expect(try R10.delete("u2", in: store).isEmpty)
+                    #expect(R10.shown(store) == ["u1", "r2x"], "\(R10.shown(store))")
+                    #expect(try R10.delete("r2x", in: store).isEmpty)
+                } else {
+                    try store.eraseSubtree(from: "u2")
+                }
             }
             #expect(R10.shown(store) == ["u1", "a1"], "\(R10.shown(store))")
+            #expect(written == ["a1"], "one select, under a1 (review of commit 15, Low C): \(written)")
             #expect(FDConvDisplayRows.branchVersions(of: store.tree).isEmpty)
             for id in ["s2", "c2", "r2", "h2"] { #expect(store.tree.entry(id: id)?.isErased == false, "C's \(id) stays") }
             #expect(FDConv.piLastLinePath(store.tree) == FDConv.livePath(store.tree))
