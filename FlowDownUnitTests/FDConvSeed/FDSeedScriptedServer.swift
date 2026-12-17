@@ -41,6 +41,8 @@ final class FDSeedScriptedServer: @unchecked Sendable {
         struct Reply {
             let content: String
             let callIds: [String]
+            /// The images it streamed (`delta.images`).
+            var images = 0
         }
 
         /// The scenario its marker names (`scenario=<name>` in the label), nil for a request without one.
@@ -375,7 +377,7 @@ final class FDSeedScriptedServer: @unchecked Sendable {
         let last: [String: Any] = reasoner ? ["content": "", "reasoning_content": NSNull()] : ["content": ""]
         guard send(envelope(last, finish: plan.finish, usage: usage)) else { return nil }
         _ = send("[DONE]")
-        return Captured.Reply(content: content, callIds: callIds)
+        return Captured.Reply(content: content, callIds: callIds, images: plan.images.count)
     }
 
     private func nonStream(_ plan: Plan, model: String, random: inout FDSeedRandom) -> [String: Any] {
@@ -665,6 +667,25 @@ final class FDSeedScriptedServer: @unchecked Sendable {
                 plan.stallAfter = plan.pieces.count
                 return plan
             default: return Plan().say("Turn \(ctx.turn) after an error and a stop. " + Self.loremEN)
+            }
+        case "accept-images":
+            // Generated images (OpenRouter's `delta.images` data URLs): with text, without text (two), with a call.
+            let image = { (seed: Int) in "data:image/png;base64," + Self.makePNG(width: 48, height: 32, seed: seed).base64EncodedString() }
+            switch (ctx.turn, ctx.round) {
+            case (1, _):
+                let plan = Plan().say("Here is a soft gradient.")
+                plan.images.append(image(1))
+                return plan
+            case (2, _):
+                let plan = Plan()
+                plan.images += [image(2), image(3)]
+                return plan
+            case (3, 0):
+                let plan = Plan().say("Drawing it, then looking it up.").call("lookup", Self.pythonJSON([("query", "gradients")]))
+                plan.images.append(image(4))
+                return plan
+            case (3, _): return Plan().say("The lookup says gradients are smooth.")
+            default: return Plan().say("Turn \(ctx.turn): no picture this time. " + Self.loremEN)
             }
         case "accept-retry", "accept-edit", "accept-delete":
             return Plan().say("Reply \(ctx.turn), attempt \(ctx.attempt). " + Self.loremEN + Self.loremEN)

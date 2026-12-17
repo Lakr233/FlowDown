@@ -118,13 +118,14 @@ struct FDConvCoverageTests {
 
     // MARK: Image Models
 
-    /// The composer's question (ChatView): a send to a model that makes images on the 6.0 path gets today's notice and
-    /// is not sent; the composer keeps the message (the submit says no). The engine's own refusal, for sends that come
-    /// another way, is `FDConvSessionTests`'s "an image model is refused in the engine…".
+    /// The composer (ChatView) sends to a model set to answer with images on the 6.0 path as today does: no notice, the
+    /// submit says yes, the request goes out, and the image the model makes is kept in a holder row after the reply.
     @Test @MainActor
-    func `the composer's notice for a model that makes images: an alert, nothing sent, nothing written`() async throws {
-        try await S.run(bodyFields: #"{"modalities":["image","text"]}"#, script: Script([])) { h in
-            #expect(KWWKModelRegistry.unsupported(h.modelID) == .generatesImages)
+    func `the composer sends to a model that makes images, and its image is kept`() async throws {
+        let png = FDSeedScriptedServer.makePNG(width: 24, height: 16, seed: 1)
+        let image: [String: Any] = ["type": "image_url", "image_url": ["url": "data:image/png;base64," + png.base64EncodedString()]]
+        let painted = [Script.chunk(["role": "assistant", "content": "A cat.", "images": [image]]), Script.chunk([:], finish: "stop"), Script.done]
+        try await S.run(bodyFields: #"{"modalities":["image","text"]}"#, script: Script([.stream(painted)])) { h in
             let original = ModelManager.ModelIdentifier.defaultModelForConversation
             ModelManager.ModelIdentifier.defaultModelForConversation = h.modelID
             defer { ModelManager.ModelIdentifier.defaultModelForConversation = original }
@@ -140,11 +141,12 @@ struct FDConvCoverageTests {
                 controller.dismiss(animated: false)
                 return alert
             }
-            #expect(answer.value == false)
-            #expect(presented?.contains("Alert") == true, "\(String(describing: presented))")
-            try await Task.sleep(for: .milliseconds(300))
-            #expect(h.script.bodies.isEmpty && h.records.isEmpty && h.rows.isEmpty, "\(h.records) \(h.rows)")
-            #expect(h.session.currentTask == nil)
+            #expect(answer.value == true)
+            #expect(presented == nil, "\(String(describing: presented))")
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.records.count == 3 && h.session.currentTask == nil }
+            #expect(h.script.bodies.count == 1)
+            #expect(h.records == ["user Draw a cat.", "assistant stop A cat.", "user Received an image +1 image"], "\(h.records)")
+            #expect(h.rows == ["user Draw a cat.", "assistant A cat.", "user Received an image"], "\(h.rows)")
         }
     }
 
@@ -335,7 +337,6 @@ struct FDConvCoverageTests {
     func `the 6.0 path's texts are in Traditional Chinese`() async throws {
         defer { AppLanguage.use(nil) }
         AppLanguage.use("zh-Hant")
-        #expect(FDConvSession.unsupportedModelNotice == "新的對話引擎尚不支援此模型。", "\(FDConvSession.unsupportedModelNotice) \(AppLanguage.diagnostics)")
         struct Failure: Error, CustomStringConvertible { var description: String { "x" } }
         #expect(FDConvSession.unavailableText(Failure()) == "無法開啟此對話的檔案：x", "\(FDConvSession.unavailableText(Failure()))")
         #expect(String(localized: "Unable to Send") == "無法傳送")

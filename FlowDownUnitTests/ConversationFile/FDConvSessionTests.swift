@@ -579,57 +579,6 @@ struct FDConvSessionTests {
         }
     }
 
-    // MARK: Models The Path Does Not Run
-
-    /// A send to a model that makes images that does not come through the composer's question (a link, a shortcut):
-    /// refused in the engine with the notice, before anything is written; no request, no title.
-    @Test @MainActor
-    func `an image model is refused in the engine and nothing is written`() async throws {
-        try await Self.run(bodyFields: #"{"modalities":["image","text"]}"#, script: Script([])) { h in
-            #expect(KWWKModelRegistry.unsupported(h.modelID) == .generatesImages)
-            final class Count { var value = 0 }
-            let notices = Count()
-            let original = FDConvSession.presentUnsupportedModelNotice
-            FDConvSession.presentUnsupportedModelNotice = { notices.value += 1 }
-            defer { FDConvSession.presentUnsupportedModelNotice = original }
-            let title = ConversationManager.shared.conversation(identifier: h.conversation.id)?.title
-            let finished = h.send("Draw a cat.")
-            try await ConvTest.waitUntil { finished.value }
-            #expect(notices.value == 1)
-            #expect(h.records.isEmpty, "\(h.records)")
-            #expect(h.store.tree.entries.filter { if case .message = $0.body { true } else { false } }.isEmpty)
-            #expect(h.rows.isEmpty, "\(h.rows)")
-            #expect(h.script.bodies.isEmpty)
-            #expect(ConversationManager.shared.conversation(identifier: h.conversation.id)?.title == title)
-            #expect(h.session.currentTask == nil)
-            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
-        }
-    }
-
-    /// A model that is not flagged as making images sends one anyway (OpenRouter's `images` in a chunk, which kwwk keeps
-    /// as an image block since yellowplushq/kwwk#392): nothing fails, the reply's text is written and shown, and the image
-    /// is left out of the file and of the next request, with no note in its place (step 3 keeps them).
-    @Test @MainActor
-    func `a generated image the model was not flagged for: the text is written, the image left out until step 3`() async throws {
-        let image: [String: Any] = ["type": "image_url", "image_url": ["url": "data:image/png;base64,iVBORw0KGgo="]]
-        let painted = [Script.chunk(["role": "assistant", "content": "Here is a cat.", "images": [image]]), Script.chunk([:], finish: "stop"), Script.done]
-        let script = Script([.stream(painted), .stream(Script.text("You are welcome."))])
-        try await Self.run(script: script) { h in
-            try await h.sendAndWait("Draw a cat.")
-            #expect(h.records == ["user Draw a cat.", "assistant stop Here is a cat."], "\(h.records)")
-            #expect(h.rows == ["user Draw a cat.", "assistant Here is a cat."], "\(h.rows)")
-            let reply = try #require(Self.replies(h.store.tree).last)
-            #expect(reply.content.allSatisfy { if case .text = $0 { true } else { false } }, "\(reply.content)")
-
-            try await h.sendAndWait("Thanks.")
-            let next = try #require(h.script.bodies.last)
-            let sent = KWWKBridgeTests.messages(next).filter { $0["role"] as? String == "assistant" }
-            #expect(sent.count == 1 && sent.first?["content"] as? String == "Here is a cat.", "\(sent)")
-            #expect(!String(decoding: next, as: UTF8.self).contains("image omitted"))
-            #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
-        }
-    }
-
     // MARK: Errors
 
     /// The model answers with an error: today's error reply is written (stop reason "error", the description in

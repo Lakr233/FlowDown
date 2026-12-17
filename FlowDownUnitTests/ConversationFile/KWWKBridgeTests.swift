@@ -482,38 +482,82 @@ struct KWWKBridgeTests {
     }
 
     /// A reply with images the model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) in a live transcript (a
-    /// reply that also called a tool): FlowDown keeps no generated image until step 3, so `convertToLlm` leaves them out
-    /// and the request is the one the written reply gives, byte for byte, without kwwk's "(generated image omitted)".
+    /// reply that also called a tool, followed up in the same run): `convertToLlm` takes the images out of the reply and
+    /// sends each in its holder's messages after the results (the image for a model that takes images, then "Received an
+    /// image"), as the file the session writes sends them, so the request is the written transcript's byte for byte and
+    /// kwwk's "(generated image omitted)" never goes out. A payload that is not an image is left out, as today skips it;
+    /// a reply with no text says "Received 2 images.", today's text; a failed reply gets no such text.
     @Test @MainActor
-    func `generated images: left out of the request, as the written reply leaves them out`() async throws {
-        let configuration = KWWKModelFactory.Configuration(identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, capabilities: [.visual, .tool])
-        let model = KWWKModelFactory.model(configuration)
-        let image = KWWKAI.ImageContent(data: "iVBORw0KGgo=", mimeType: "image/png")
+    func `generated images: out of the reply, in their holders after the results, as the written transcript sends them`() async throws {
+        let png = FDSeedScriptedServer.makePNG(width: 24, height: 16, seed: 3)
+        let stored = try #require(ImageAttachmentProcessor.sendablePayload(for: png)?.data)
+        let image = KWWKAI.ImageContent(data: png.base64EncodedString(), mimeType: "image/png")
+        let broken = KWWKAI.ImageContent(data: Data("not an image".utf8).base64EncodedString(), mimeType: "image/png")
         let call = KWWKAI.ToolCall(id: "call_1", name: "lookup", arguments: .object(["q": .string("cat")]))
-        func transcript(_ content: [KWWKAI.AssistantBlock]) -> [KWWKAI.Message] {
-            [
+        func resultMessage(_ id: String) -> KWWKAI.Message {
+            .toolResult(KWWKAI.ToolResultMessage(toolCallId: id, toolName: "lookup", content: [.text(KWWKAI.TextContent(text: "A cat."))], timestamp: 3))
+        }
+        for capabilities: Set<ModelCapabilities> in [[.visual, .tool], [.tool], [.visual, .tool, .preservedThinking]] {
+            let configuration = KWWKModelFactory.Configuration(
+                identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token, capabilities: capabilities,
+            )
+            let model = KWWKModelFactory.model(configuration)
+            func assistant(_ content: [KWWKAI.AssistantBlock], _ stopReason: KWWKAI.StopReason) -> KWWKAI.Message {
+                .assistant(KWWKAI.AssistantMessage(content: content, api: model.api, provider: model.provider, model: model.id, stopReason: stopReason, timestamp: 2))
+            }
+            let result = resultMessage("call_1")
+            var holder: [KWWKAI.Message] = []
+            if capabilities.contains(.visual) {
+                holder.append(.user(KWWKAI.UserMessage(content: [.image(KWWKAI.ImageContent(data: stored.base64EncodedString(), mimeType: "image/png"))], timestamp: 2)))
+            }
+            holder.append(.user(KWWKAI.UserMessage(text: "Received an image", timestamp: 2)))
+            let painted: [KWWKAI.Message] = [
                 .user(KWWKAI.UserMessage(text: "Draw a cat, then look it up.", timestamp: 1)),
-                .assistant(KWWKAI.AssistantMessage(content: content, api: model.api, provider: model.provider, model: model.id, stopReason: .toolUse, timestamp: 2)),
-                .toolResult(KWWKAI.ToolResultMessage(toolCallId: "call_1", toolName: "lookup", content: [.text(KWWKAI.TextContent(text: "A cat."))], timestamp: 3)),
+                assistant([.text(KWWKAI.TextContent(text: "Here it is.")), .image(image), .image(broken), .image(image), .toolCall(call)], .toolUse),
+                result,
+                assistant([.thinking(KWWKAI.ThinkingContent(thinking: "Hm.")), .image(image), .image(image)], .stop),
+                .user(KWWKAI.UserMessage(text: "Thanks.", timestamp: 4)),
+                assistant([.text(KWWKAI.TextContent(text: "Half")), .image(image)], .aborted),
             ]
-        }
-        let painted = transcript([.text(KWWKAI.TextContent(text: "Here it is.")), .image(image), .image(image), .toolCall(call)])
-        let written = transcript([.text(KWWKAI.TextContent(text: "Here it is.")), .toolCall(call)])
-        for preservesThinking in [false, true] {
-            #expect(KWWKRequestPasses.apply(painted, preservesThinking: preservesThinking) == KWWKRequestPasses.apply(written, preservesThinking: preservesThinking))
-        }
-        // kwwk alone would send a note in the images' place.
-        #expect(KWWKAI.TransformMessages.downgradeAssistantImages(painted, model: model) != painted)
+            let written: [KWWKAI.Message] = [
+                .user(KWWKAI.UserMessage(text: "Draw a cat, then look it up.", timestamp: 1)),
+                assistant([.text(KWWKAI.TextContent(text: "Here it is.")), .toolCall(call)], .toolUse),
+                result,
+            ] + holder + holder + [
+                assistant([.thinking(KWWKAI.ThinkingContent(thinking: "Hm.")), .text(KWWKAI.TextContent(text: "Received 2 images."))], .stop),
+            ] + holder + holder + [
+                .user(KWWKAI.UserMessage(text: "Thanks.", timestamp: 4)),
+                assistant([.text(KWWKAI.TextContent(text: "Half"))], .aborted),
+            ] + holder
+            let preservesThinking = capabilities.contains(.preservedThinking)
+            let sent = await KWWKRequestPasses.convertToLlm(capabilities: capabilities)(painted)
+            #expect(sent == KWWKRequestPasses.apply(written, preservesThinking: preservesThinking), "\(capabilities)")
+            // kwwk alone would send a note in the images' place.
+            #expect(KWWKAI.TransformMessages.downgradeAssistantImages(painted, model: model) != painted)
 
-        var bodies: [Data] = []
-        for messages in [painted, written] {
-            let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: KWWKRequestPasses.apply(messages, preservesThinking: false))
-            bodies.append(try await KWWKSend.capture(configuration, context: context, tools: nil).body)
+            let body = try await KWWKSend.capture(configuration, context: KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: sent), tools: nil).body
+            let expected = try await KWWKSend.capture(
+                configuration, context: KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: KWWKRequestPasses.apply(written, preservesThinking: preservesThinking)), tools: nil,
+            ).body
+            #expect(body == expected)
+            #expect(!String(decoding: body, as: UTF8.self).contains("image omitted"))
+            let messages = Self.messages(body)
+            #expect(messages.map { $0["role"] as? String ?? "" } == ["system", "user", "assistant", "tool"] + Array(repeating: "user", count: holder.count * 2) + ["assistant"]
+                + Array(repeating: "user", count: holder.count * 2) + ["user", "assistant"] + Array(repeating: "user", count: holder.count), "\(capabilities)")
+            #expect(try WireJSON.imageURLs(in: body).count == (capabilities.contains(.visual) ? 5 : 0))
         }
-        #expect(bodies[0] == bodies[1])
-        #expect(!String(decoding: bodies[0], as: UTF8.self).contains("image omitted"))
-        let reply = try #require(Self.messages(bodies[0]).first { $0["role"] as? String == "assistant" })
-        #expect(reply["content"] as? String == "Here it is." && (reply["tool_calls"] as? [[String: Any]])?.count == 1, "\(reply)")
+        // A reply with only an image and a call says "Received an image" before the call, where the session writes it.
+        let onlyImage = KWWKAI.AssistantMessage(content: [.image(image), .toolCall(call)], api: "x", provider: "x", model: "x", stopReason: .toolUse, timestamp: 2)
+        let replaced = await KWWKRequestPasses.replacingGeneratedImages([.assistant(onlyImage), resultMessage("call_1")], capabilities: [])
+        guard case let .assistant(reply)? = replaced.first else {
+            Issue.record("\(replaced)")
+            return
+        }
+        #expect(reply.content == [.text(KWWKAI.TextContent(text: "Received an image")), .toolCall(call)])
+        #expect(replaced.count == 3 && replaced[1] == resultMessage("call_1"), "\(replaced)")
+        // A transcript without generated images goes through untouched.
+        let plain: [KWWKAI.Message] = [.user(KWWKAI.UserMessage(text: "Hi.", timestamp: 1))]
+        #expect(await KWWKRequestPasses.replacingGeneratedImages(plain, capabilities: [.visual]) == plain)
     }
 
     @Test

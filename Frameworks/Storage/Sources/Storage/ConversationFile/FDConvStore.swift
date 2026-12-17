@@ -767,20 +767,36 @@ public final class FDConvStore {
         public var previousInterruptedId: String?
         /// What arrived so far, as its interrupted record holds it.
         public var reply: PIAssistantMessage
+        /// The images the model generated so far, each the holder record it gets after the reply (its files already in
+        /// the package): written after the reply's record, or where it would go when nothing else arrived, so a crash
+        /// keeps them as today's database keeps the holder rows it saved as each image came. Nil in drafts without one.
+        public var holders: [Holder]?
         /// The process that wrote it (`FDConvStore.launchId`): a draft of the running process belongs to a reply that is
         /// still streaming, and is never recovered.
         public var launchId: String
 
         public init(
             parentId: String?, id: String, interruptedId: String?, previousInterruptedId: String? = nil, reply: PIAssistantMessage,
-            launchId: String = FDConvStore.launchId,
+            holders: [Holder]? = nil, launchId: String = FDConvStore.launchId,
         ) {
             self.parentId = parentId
             self.id = id
             self.interruptedId = interruptedId
             self.previousInterruptedId = previousInterruptedId
             self.reply = reply
+            self.holders = holders
             self.launchId = launchId
+        }
+
+        /// A holder record still to be written: the id it gets and its message.
+        public struct Holder: Codable, Hashable, Sendable {
+            public var id: String
+            public var message: PIUserMessage
+
+            public init(id: String, message: PIUserMessage) {
+                self.id = id
+                self.message = message
+            }
         }
     }
 
@@ -814,8 +830,10 @@ public final class FDConvStore {
     /// place of the one written as the app went to the background when there is one (`interruptedId`, or the one it was
     /// about to replace when the app stopped before it was written, `previousInterruptedId`), then removed. Nothing is
     /// written when the reply's record is in the file already, when nothing had arrived, or when the record it goes under
-    /// is gone; the draft is removed then too. A draft that cannot be read is removed; one that cannot be written stays for
-    /// the next open. Returns the record written.
+    /// is gone; the draft is removed then too. The draft's holders (generated images) are written after the reply's record,
+    /// or, when there is none (only images arrived), where it would have gone; those in the file already are not
+    /// written again. A draft that cannot be read is removed; one that cannot be written stays for the next open. Returns
+    /// the reply record written, or the last holder written when only holders were.
     @discardableResult
     public func recoverReplyDraft() throws -> ConversationEntry? {
         guard !isClosed, FileManager.default.fileExists(atPath: replyDraftURL.path) else { return nil }
@@ -842,6 +860,26 @@ public final class FDConvStore {
                 do { written = try replaceInterruptedReply(interrupted.id, with: draft.reply, id: draft.id) } catch StoreError.interruptedReplyContinued(_) {}
             } else if draft.parentId == nil || live(draft.parentId) != nil {
                 written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
+            }
+        }
+        if let holders = draft.holders, !holders.isEmpty {
+            // Under the reply's record when it is in the file; otherwise where it would have gone, when that is there.
+            let anchor: String?? = live(draft.id) != nil ? .some(draft.id) : (draft.parentId == nil || live(draft.parentId) != nil ? .some(draft.parentId) : nil)
+            if var parent = anchor {
+                var records: [Record] = []
+                for holder in holders {
+                    if tree.entry(id: holder.id) != nil {
+                        parent = holder.id
+                        continue
+                    }
+                    let record = Record(id: holder.id, parentId: parent, body: .message(.user(holder.message)))
+                    records.append(record)
+                    parent = record.id
+                }
+                if !records.isEmpty {
+                    let holders = try append(records)
+                    if written == nil { written = holders.last }
+                }
             }
         }
         removeReplyDraft()

@@ -58,34 +58,6 @@ enum KWWKModelFactory {
         }
 
         var api: String { responseFormat == .responses ? KWWKModelFactory.responsesAPI : KWWKModelFactory.completionsAPI }
-
-        /// Why the kwwk path cannot run this model yet; nil when it can.
-        var unsupported: KWWKModelFactory.Unsupported? { KWWKModelFactory.generatesImages(bodyFields: bodyFields) ? .generatesImages : nil }
-    }
-
-    /// A model the kwwk path does not run in step 2 (PM decision 3). Commit 6 shows a notice for it.
-    enum Unsupported: Equatable, Sendable {
-        /// kwwk carries the images a model generates since yellowplushq/kwwk#392 (`AssistantBlock.image`), but FlowDown
-        /// does not keep them yet: the path ignores them (`FDConvSession`, `KWWKRequestPasses`), so a generated image
-        /// would be lost. FlowDown wires them into its storage and rows in step 3.
-        case generatesImages
-    }
-
-    /// Whether the model is set up to answer with images. ModelCapabilities has no such capability; the only flag today
-    /// is in the body fields the model editor's Modalities menu writes (`BodyFieldsPreset.ModalityDirection`): "image" in
-    /// `output_modalities` (the menu's Output), or in `modalities` (the menu's Input, but the key OpenRouter and OpenAI
-    /// read as the output modalities: OpenRouter generates images for `"modalities": ["image", "text"]`). A model that
-    /// returns images without either field is not detected here; on-device models report theirs at run time
-    /// (`ChatServiceBridgeProvider.Signal.generatedImage`).
-    static func generatesImages(bodyFields: String) -> Bool {
-        guard let data = bodyFields.nilIfEmpty?.data(using: .utf8),
-              let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return false }
-        return ["output_modalities", "modalities"].contains { key in
-            let value = fields[key]
-            let values = (value as? [Any])?.compactMap { $0 as? String } ?? (value as? String).map { [$0] } ?? []
-            return values.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image" }
-        }
     }
 
     // MARK: Model
@@ -236,7 +208,7 @@ enum KWWKModelFactory {
             initialState: AgentInitialState(systemPrompt: systemPrompt, model: model, thinkingLevel: .off, tools: tools, messages: messages),
             streamFn: streamFn(registry: registry),
             maxProviderAttempts: providerAttempts,
-            convertToLlm: KWWKRequestPasses.convertToLlm(preservesThinking: capabilities.contains(.preservedThinking)),
+            convertToLlm: KWWKRequestPasses.convertToLlm(capabilities: capabilities),
             compaction: nil,
         )
     }

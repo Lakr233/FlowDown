@@ -242,39 +242,9 @@ struct KWWKModelsTests {
             #expect(mlx.id == "mlx-community/Qwen3-VL-4B" && mlx.provider == Scope.mlx.rawValue && mlx.api == ChatServiceBridgeProvider.apiName)
             #expect(mlx.input == [.text, .image] && mlx.contextWindow == ModelContextLength.medium_64k.rawValue && mlx.compat?.maxImagesPerRequest == Int.max)
 
-            #expect(KWWKModelRegistry.unsupported(painter.id, manager: manager) == .generatesImages)
-            #expect(KWWKModelRegistry.unsupported(cloud.id, manager: manager) == nil)
-            #expect(KWWKModelRegistry.unsupported("mlx-community/Qwen3-VL-4B", manager: manager) == nil)
-            #expect(KWWKModelRegistry.unsupported(PrivateCloudComputeCenter.modelIdentifier, manager: manager) == nil)
-        }
-    }
-
-    /// PM decision 3: a model set to answer with images is not run on the kwwk path in step 2. The flag is the body
-    /// fields the model editor's Modalities menu writes; ModelCapabilities has none.
-    @Test
-    func `image generation: a model set to answer with images is unsupported on the kwwk path`() {
-        let cases: [(String, Bool)] = [
-            (#"{"modalities":["image","text"]}"#, true),
-            (#"{"output_modalities":["image"]}"#, true),
-            (#"{"modalities":"image"}"#, true),
-            (#"{"modalities":[" Image "]}"#, true),
-            (#"{"modalities":["text"],"output_modalities":["text"]}"#, false),
-            (#"{"image":true,"note":"image"}"#, false),
-            (#"["image"]"#, false),
-            ("not json", false),
-            ("", false),
-        ]
-        for (fields, expected) in cases {
-            #expect(KWWKModelFactory.generatesImages(bodyFields: fields) == expected, "\(fields)")
-            let configuration = KWWKModelFactory.Configuration(identifier: "m", endpoint: KWWKParity.endpoint, bodyFields: fields)
-            #expect(configuration.unsupported == (expected ? .generatesImages : nil), "\(fields)")
-        }
-        // The menu's own output, both directions.
-        for direction in BodyFieldsPreset.ModalityDirection.allCases {
-            var fields: [String: Any] = [:]
-            BodyFieldsPreset.toggleModality(direction: direction, modality: .image, in: &fields)
-            let data = try? JSONSerialization.data(withJSONObject: fields)
-            #expect(KWWKModelFactory.generatesImages(bodyFields: data.map { String(decoding: $0, as: UTF8.self) } ?? ""), "\(direction)")
+            // A model set to answer with images runs on the kwwk path like any other (its images are kept).
+            #expect(KWWKModelRegistry.route(for: painter.id, manager: manager) == .cloud(painter.id))
+            #expect(KWWKModelRegistry.model(for: painter.id, manager: manager)?.api == KWWKModelFactory.completionsAPI)
         }
     }
 
@@ -310,11 +280,12 @@ struct KWWKModelsTests {
 
     /// C3's mapping, every chunk kind: reasoning and text open and close their blocks; a call is start, the arguments as
     /// the delta, end; arguments that are not a JSON object stay in `unparsedArguments` with `{}`; empty arguments are
-    /// repaired from the schema first, as today; an image adds no block but is signalled; the end is `.toolUse` with calls.
+    /// repaired from the schema first, as today; an image is an image block of its own (base64, its MIME type); the end is
+    /// `.toolUse` with calls.
     @Test
     func `bridge events: reasoning, text, calls with object, non-object and empty arguments, images, and the stop reason`() async throws {
-        let signals = ModelTest.Locked([ChatServiceBridgeProvider.Signal]())
         let image = ChatClientKit.ImageContent(data: Data([0x89, 0x50, 0x4E, 0x47]), mimeType: "image/png")
+        let block = KWWKAI.ImageContent(data: Data([0x89, 0x50, 0x4E, 0x47]).base64EncodedString(), mimeType: "image/png")
         let provider = ChatServiceBridgeProvider(scope: .mlx, definitions: [Self.lookup], infer: Self.chunks([
             .reasoning("Let me "), .reasoning(""), .reasoning("think."),
             .text("Hello"), .text(""), .text(" there."),
@@ -325,7 +296,7 @@ struct KWWKModelsTests {
             .tool(ToolRequest(id: "call_4", name: "lookup", args: "  ")),
             .image(image),
             .text("Done."),
-        ]), onSignal: { signal in signals.withLock { $0.append(signal) } })
+        ]))
         let (events, message) = await Self.run(provider, context: KWWKAI.Context(
             systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Ping"))], tools: KWWKToolConversion.tools(from: [Self.lookup]),
         ))
@@ -338,6 +309,7 @@ struct KWWKModelsTests {
             "toolcall_start", "toolcall_delta", "toolcall_end",
             "toolcall_start", "toolcall_delta", "toolcall_end",
             "toolcall_start", "toolcall_delta", "toolcall_end",
+            "image",
             "text_start", "text_delta", "text_end",
             "done",
         ])
@@ -356,11 +328,11 @@ struct KWWKModelsTests {
             .toolCall(KWWKAI.ToolCall(id: "call_2", name: "lookup", arguments: .object([:]), unparsedArguments: "not json")),
             .toolCall(KWWKAI.ToolCall(id: "call_3", name: "lookup", arguments: .object([:]), unparsedArguments: "[1,2]")),
             .toolCall(KWWKAI.ToolCall(id: "call_4", name: "lookup", arguments: repairedValue)),
+            .image(block),
             .text(KWWKAI.TextContent(text: "Done.")),
         ])
         #expect(message.stopReason == .toolUse && message.errorMessage == nil && message.failure == nil)
         #expect(message.api == ChatServiceBridgeProvider.apiName && message.provider == Scope.mlx.rawValue && message.model == "local-model")
-        #expect(signals.value == [.generatedImage(image)])
         // The deltas carry the arguments as they came; the end carries the call.
         let deltas = events.compactMap { event -> String? in
             if case let .toolCallDelta(_, delta, _) = event { return delta }
@@ -375,10 +347,18 @@ struct KWWKModelsTests {
         #expect(text.message.stopReason == .stop && text.message.content == [.text(KWWKAI.TextContent(text: "Hi"))])
         let empty = await Self.run(ChatServiceBridgeProvider(scope: .mlx, infer: Self.chunks([])))
         #expect(empty.events.map(\.type) == ["start", "done"] && empty.message.stopReason == .stop && empty.message.content.isEmpty)
-        // Only an image: no block, a signal, a plain stop.
-        let imageOnly = ModelTest.Locked(0)
-        let painted = await Self.run(ChatServiceBridgeProvider(scope: .mlx, infer: Self.chunks([.image(image)]), onSignal: { _ in imageOnly.withLock { $0 += 1 } }))
-        #expect(painted.message.content.isEmpty && painted.message.stopReason == .stop && imageOnly.value == 1)
+        // Only an image: its block, a plain stop. An image without a MIME type gets the one its bytes show; one with no
+        // bytes adds nothing.
+        let painted = await Self.run(ChatServiceBridgeProvider(scope: .mlx, infer: Self.chunks([.image(image)])))
+        #expect(painted.events.map(\.type) == ["start", "image", "done"])
+        #expect(painted.message.content == [.image(block)] && painted.message.stopReason == .stop)
+        let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let untyped = await Self.run(ChatServiceBridgeProvider(scope: .mlx, infer: Self.chunks([
+            .text("Here."), .image(ChatClientKit.ImageContent(data: pngSignature)), .image(ChatClientKit.ImageContent(data: Data())),
+        ])))
+        #expect(untyped.events.map(\.type) == ["start", "text_start", "text_delta", "text_end", "image", "done"])
+        let sniffed = KWWKAI.ImageContent(data: pngSignature.base64EncodedString(), mimeType: "image/png")
+        #expect(untyped.message.content == [.text(KWWKAI.TextContent(text: "Here.")), .image(sniffed)], "\(untyped.message.content)")
     }
 
     /// A failure keeps what came before it, carries the error's text as today shows it, and is never retried; Private

@@ -286,7 +286,7 @@ struct FDConvReviewTenTests {
             Self.turnSystem("s2", parent: "u1"),
             Store.record(T.assistant("b1", parent: "s2", ms: 0, text: "retry")),
             Self.hint("h1", parent: "b1", KWWKToolBridge.roundLimitHint),
-            Self.hint("h2", parent: "h1", FDConvSession.unsupportedModelNotice),
+            Self.hint("h2", parent: "h1", "Any other hint."),
             select,
         ]) { store in
             #expect(store.tree.branches(at: "u1").map(\.entryId) == ["a1", "s2"])

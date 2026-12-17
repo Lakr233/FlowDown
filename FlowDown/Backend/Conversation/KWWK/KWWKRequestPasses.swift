@@ -1,6 +1,7 @@
 import Foundation
 import KWWKAgent
 import KWWKAI
+import Storage
 
 /// FlowDown's `convertToLlm` for kwwk: what today's send path does to the history before it goes out (the session's
 /// rows, then ChatClientKit's `prepareChatRequestBody` and `RequestSanitizer`), where kwwk would do something else or
@@ -9,27 +10,53 @@ enum KWWKRequestPasses {
     /// The text `RequestSanitizer.ensureToolResponses` sends for a call without a result.
     static let missingResultText = "."
 
-    /// `AgentOptions.convertToLlm`. `preservesThinking` is the model's `.preservedThinking`.
-    static func convertToLlm(preservesThinking: Bool) -> ConvertToLlmHook {
-        { messages in apply(messages, preservesThinking: preservesThinking) }
+    /// `AgentOptions.convertToLlm` for a model with `capabilities` (`.visual` for the generated images, `.preservedThinking`
+    /// for thinking): the generated images of a live transcript as the file sends them, then the passes.
+    static func convertToLlm(capabilities: Set<ModelCapabilities>) -> ConvertToLlmHook {
+        let preservesThinking = capabilities.contains(.preservedThinking)
+        return { messages in apply(await replacingGeneratedImages(messages, capabilities: capabilities), preservesThinking: preservesThinking) }
     }
 
     /// The passes in today's order: failed turns as their rows are sent, adjacent assistants merged, a result for every
-    /// call, and thinking removed for a model that does not take it back. Generated images are left out first.
+    /// call, and thinking removed for a model that does not take it back.
     static func apply(_ messages: [KWWKAI.Message], preservesThinking: Bool) -> [KWWKAI.Message] {
-        let sent = ensuringToolResults(mergingAdjacentAssistants(rewritingFailedTurns(droppingGeneratedImages(messages))))
+        let sent = ensuringToolResults(mergingAdjacentAssistants(rewritingFailedTurns(messages)))
         return preservesThinking ? sent : strippingThinking(sent)
     }
 
-    /// The images a model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) left out of a live transcript: FlowDown
-    /// does not keep them until step 3, so the reply is sent as the file sends it after a reopen, without the image and
-    /// without the note kwwk would send in its place ("(generated image omitted)").
-    static func droppingGeneratedImages(_ messages: [KWWKAI.Message]) -> [KWWKAI.Message] {
-        messages.map { message in
-            guard case var .assistant(turn) = message, turn.content.contains(where: isImage) else { return message }
+    /// The images a model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) in a live transcript (a reply that
+    /// called tools, followed up in the same run), sent as the file the session writes sends them after the reply
+    /// (`KWWKGeneratedImages`): out of the reply, which says "Received an image" when it brought no text, and each image
+    /// kept in its holder's messages after the reply's results, as `KWWKProjectionBridge` sends the holder record. So the
+    /// request the next turn builds from the file starts with this one (and kwwk's "(generated image omitted)" never goes
+    /// out). Today's follow-up in the same turn leaves the holders out (they reach the model from the next turn on).
+    static func replacingGeneratedImages(_ messages: [KWWKAI.Message], capabilities: Set<ModelCapabilities>) async -> [KWWKAI.Message] {
+        guard messages.contains(where: { if case let .assistant(turn) = $0 { turn.content.contains(where: isImage) } else { false } }) else { return messages }
+        var result: [KWWKAI.Message] = []
+        var holders: [KWWKAI.Message] = []
+        for message in messages {
+            if case .toolResult = message {
+                result.append(message)
+                continue
+            }
+            result += holders
+            holders = []
+            guard case var .assistant(turn) = message, turn.content.contains(where: isImage) else {
+                result.append(message)
+                continue
+            }
+            let stored = KWWKGeneratedImages.images(of: turn.content).compactMap(KWWKGeneratedImages.stored)
             turn.content.removeAll(where: isImage)
-            return .assistant(turn)
+            let failed = turn.stopReason == .error || turn.stopReason == .aborted
+            if !stored.isEmpty, !failed, text(of: turn).isEmpty {
+                // Where the session writes it (`FDConvSession.writeReply`): before the calls.
+                let text = KWWKAI.AssistantBlock.text(KWWKAI.TextContent(text: KWWKGeneratedImages.replyText(count: stored.count)))
+                turn.content.insert(text, at: turn.content.firstIndex { if case .toolCall = $0 { true } else { false } } ?? turn.content.endIndex)
+            }
+            result.append(.assistant(turn))
+            holders = await KWWKGeneratedImages.holderMessages(stored, capabilities: capabilities, timestamp: turn.timestamp)
         }
+        return result + holders
     }
 
     /// A turn that ended in error or abort goes out as the reply today's row holds (its text, which carries the error

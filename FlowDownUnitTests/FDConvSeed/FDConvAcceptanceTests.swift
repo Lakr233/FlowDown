@@ -61,11 +61,15 @@ struct FDConvAcceptanceTests {
     ///   requests carry the error after the half, as they carry any error row.
     /// - Redo (Edit): today deletes the edited message's reply; the 6.0 path keeps it on a branch of its own, and the new
     ///   reply offers it in the switcher (review of commit 7, item 2).
+    /// - Generated images in a reply that called tools: today's follow-up in the same turn leaves the images out (its
+    ///   holder rows reach the model from the next turn on); the 6.0 path's follow-up sends them after the results, as
+    ///   the file sends them from then on, so the next turn's request starts with the follow-up's (pre-step-3 images).
     struct KnownDifferences {
         var errorCodes = 0
         var streamErrorRows = 0
         var streamErrorBodies = 0
         var editedAway = 0
+        var imageFollowUps = 0
 
         static let streamError = "```error\nStream interrupted (seed scenario)"
         private static let rowCode = try! NSRegularExpression(pattern: #"^(assistant ```error\n[\s\S]*) @ [0-9]+$"#)
@@ -74,7 +78,7 @@ struct FDConvAcceptanceTests {
         private static let bodyStreamError = #"\n\n```error\nStream interrupted (seed scenario)"#
 
         var description: String {
-            "today's error code suffix \(errorCodes)x, the 6.0 path's error row after a broken stream \(streamErrorRows)x (in \(streamErrorBodies) request bodies), the reply a Redo (Edit) replaced in the 6.0 switcher \(editedAway)x"
+            "today's error code suffix \(errorCodes)x, the 6.0 path's error row after a broken stream \(streamErrorRows)x (in \(streamErrorBodies) request bodies), the reply a Redo (Edit) replaced in the 6.0 switcher \(editedAway)x, generated images in the 6.0 path's follow-up after calls \(imageFollowUps)x"
         }
 
         mutating func apply(today old: inout Scenario, kwwk new: inout Scenario) {
@@ -107,10 +111,39 @@ struct FDConvAcceptanceTests {
         }
 
         mutating func kwwk(_ body: Data) -> Data {
+            let body = withoutImageFollowUp(body)
             let text = String(decoding: body, as: UTF8.self)
             guard text.contains(Self.bodyStreamError) else { return body }
             streamErrorBodies += 1
             return Data(text.replacingOccurrences(of: Self.bodyStreamError, with: "").utf8)
+        }
+
+        /// The holders of generated images at the end of a follow-up after calls (after the results): each image's user
+        /// message (only image parts) and its "Received an image". A tool's own media carrier (a label first) stays.
+        mutating func withoutImageFollowUp(_ body: Data) -> Data {
+            guard let elements = try? WireJSON.elements("messages", in: body), let array = try? WireJSON.array("messages", in: body),
+                  let range = body.range(of: array)
+            else { return body }
+            let messages = elements.map { (try? ConvTest.jsonObject($0)) ?? [:] }
+            func isHolder(_ message: [String: Any]) -> Bool {
+                guard message["role"] as? String == "user" else { return false }
+                if let text = message["content"] as? String { return text == KWWKGeneratedImages.holderText }
+                let parts = message["content"] as? [[String: Any]] ?? []
+                return !parts.isEmpty && parts.allSatisfy { $0["type"] as? String == "image_url" }
+            }
+            var end = messages.count
+            while end > 0, isHolder(messages[end - 1]) { end -= 1 }
+            guard end < messages.count, end > 0, messages[end - 1]["role"] as? String == "tool" else { return body }
+            imageFollowUps += 1
+            var kept = Data("[".utf8)
+            for (index, element) in elements.prefix(end).enumerated() {
+                if index > 0 { kept.append(UInt8(ascii: ",")) }
+                kept.append(element)
+            }
+            kept.append(UInt8(ascii: "]"))
+            var copy = body
+            copy.replaceSubrange(range, with: kept)
+            return copy
         }
     }
 
@@ -121,6 +154,7 @@ struct FDConvAcceptanceTests {
         try? FileManager.default.removeItem(at: Self.requestOutput)
         try? FileManager.default.removeItem(at: FDConv.outputRoot.appendingPathComponent("acceptance", isDirectory: true))
         var results: [Path: [String: Scenario]] = [:]
+        var holders: [Path: [String]] = [:]
         for path in Path.allCases {
             // Each path starts in a minute of its own: the "Current Time" lines then differ between the paths, so in the
             // DeepSeek replay one path's requests cannot hit what the other path's left in the cache.
@@ -129,6 +163,7 @@ struct FDConvAcceptanceTests {
             defer { run.finish() }
             try await run.runAll()
             results[path] = run.scenarios
+            holders[path] = run.imageHolders
             try run.writeOutputs()
             run.finish()
         }
@@ -185,10 +220,13 @@ struct FDConvAcceptanceTests {
                 compared += 1
             }
         }
+        // The generated images: the 6.0 path writes the records the step-1 converter makes of today's rows.
+        #expect(holders[.kwwk]?.count == 4 && holders[.kwwk] == holders[.today], "6.0 \(holders[.kwwk] ?? []), today \(holders[.today] ?? [])")
+
         let rows = kwwk.values.reduce(0) { $0 + $1.rows.count }
         let versions = kwwk.values.reduce(0) { $0 + $1.versions.reduce(0) { $0 + $1.count } }
         FDConv.report("acceptance parity: \(AcceptanceRun.scenarioNames.count) conversations, \(rows) rows and \(versions) previous versions compared, \(compared) request pairs compared; allowed \(KWWKParity.describe(allowed)); decided differences taken out: \(known.description)")
-        #expect(known.errorCodes >= 1 && known.streamErrorRows == 1 && known.streamErrorBodies >= 1 && known.editedAway == 1, "\(known.description)")
+        #expect(known.errorCodes >= 1 && known.streamErrorRows == 1 && known.streamErrorBodies >= 1 && known.editedAway == 1 && known.imageFollowUps == 1, "\(known.description)")
     }
 
     // MARK: Criterion 1: Prefixes
@@ -285,7 +323,9 @@ struct FDConvAcceptanceTests {
         }
         let calls = (next["tool_calls"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
         let text = FDSeedScriptedServer.messageText(next).trimmingCharacters(in: .whitespacesAndNewlines)
-        if next["role"] as? String == "assistant", text == reply.content.trimmingCharacters(in: .whitespacesAndNewlines), calls == reply.callIds {
+        // A reply that brought images and no text is sent as today's row holds it ("Received 2 images.").
+        let content = reply.content.isEmpty && reply.images > 0 ? KWWKGeneratedImages.replyText(count: reply.images) : reply.content
+        if next["role"] as? String == "assistant", text == content.trimmingCharacters(in: .whitespacesAndNewlines), calls == reply.callIds {
             report.replies += 1
         } else {
             report.problems.append("\(label): the message after the request before is not its reply: \(KWWKWireComparison.short(next))")
@@ -491,7 +531,7 @@ final class AcceptanceRun {
     typealias Relation = FDConvAcceptanceTests.Relation
     typealias Scenario = FDConvAcceptanceTests.Scenario
 
-    static let scenarioNames = ["accept-multi", "accept-tools", "accept-retry", "accept-edit", "accept-delete", "prompt-cache-trim", "accept-errors"]
+    static let scenarioNames = ["accept-multi", "accept-tools", "accept-retry", "accept-edit", "accept-delete", "prompt-cache-trim", "accept-errors", "accept-images"]
 
     /// `PromptCacheTools`' lookup, ping, private notes and broken tool, with `strict: false` in their definitions as the
     /// app's own tools have (kwwk writes the key either way; today leaves out a nil).
@@ -506,8 +546,12 @@ final class AcceptanceRun {
     let server: FDSeedScriptedServer
     let chat: CloudModel
     let small: CloudModel
+    /// A model that takes images (`.visual`), for the generated images: their holders send them back.
+    let visual: CloudModel
     let root: URL
     private(set) var scenarios: [String: Scenario] = [:]
+    /// The holder records of "accept-images"' generated images, in order (`keepImageHolders`).
+    private(set) var imageHolders: [String] = []
     private var relations: [String: [Int: Relation]] = [:]
     private var notes: [String: [String]] = [:]
     private var editedAway: [String: [String]] = [:]
@@ -526,14 +570,15 @@ final class AcceptanceRun {
         let server = try FDSeedScriptedServer()
         try server.start()
         self.server = server
-        func model(_ name: String, _ context: ModelContextLength) -> CloudModel {
+        func model(_ name: String, _ context: ModelContextLength, capabilities: Set<ModelCapabilities> = [.tool]) -> CloudModel {
             CloudModel(
                 deviceId: Storage.deviceId, model_identifier: "deepseek-chat", endpoint: server.endpoint, token: FDSeedPipeline.token, headers: [:],
-                context: context, capabilities: [.tool], comment: "commit 8 acceptance", name: name, response_format: .chatCompletions,
+                context: context, capabilities: capabilities, comment: "commit 8 acceptance", name: name, response_format: .chatCompletions,
             )
         }
         chat = model("Acceptance DeepSeek Chat", .long_100k)
         small = model("Acceptance Small Context", .short_4k)
+        visual = model("Acceptance Image Model", .long_100k, capabilities: [.tool, .visual])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-acceptance-\(path.rawValue)-\(UUID().uuidString)", isDirectory: true)
         self.root = root
         originalRoot = FDConvSession.packageRoot
@@ -542,6 +587,7 @@ final class AcceptanceRun {
         originalConfirmation = ModelToolAuthorization.requiresConfirmation
         ModelManager.shared.insertCloudModel(chat)
         ModelManager.shared.insertCloudModel(small)
+        ModelManager.shared.insertCloudModel(visual)
         FDConvSession.packageRoot = { root }
         ConversationSessionManager.usesConversationFile = { path == .kwwk }
         ModelManager.shared.includeDynamicSystemInfo = true
@@ -564,6 +610,7 @@ final class AcceptanceRun {
         FDConvSession.packageRoot = originalRoot
         ModelManager.shared.removeCloudModel(identifier: chat.id)
         ModelManager.shared.removeCloudModel(identifier: small.id)
+        ModelManager.shared.removeCloudModel(identifier: visual.id)
         server.stop()
         try? FileManager.default.removeItem(at: root)
     }
@@ -633,6 +680,7 @@ final class AcceptanceRun {
         try await deleteOne()
         try await trim()
         try await errors()
+        try await images()
         for name in Self.scenarioNames {
             guard let session = sessions[name] else { continue }
             let shown = session.messages.filter { !($0.role == .assistant && $0.document.isEmpty && $0.reasoningContent.isEmpty) }
@@ -766,6 +814,48 @@ final class AcceptanceRun {
         try await settle(session)
         try await send(session, "[seed:\(name)] Fourth.")
         try await send(session, "[seed:\(name)] Fifth.")
+    }
+
+    /// Images the model generates (`delta.images`): with text, two without text, the app reopened, one with a call and its
+    /// follow-up, then a plain turn. Each image is a holder row after the reply, as today keeps it; the model takes images,
+    /// so the holders send them back from the next request on (on the 6.0 path, from the call's follow-up on).
+    private func images() async throws {
+        let name = "accept-images"
+        var session = open(name)
+        try await send(session, "[seed:\(name)] Draw a soft gradient.", model: visual, tools: true)
+        try await send(session, "[seed:\(name)] Two more, no caption.", model: visual, tools: true)
+        session = relaunch(session, name)
+        try await send(session, "[seed:\(name)] Draw one more and look gradients up.", model: visual, tools: true)
+        try await send(session, "[seed:\(name)] Thanks.", model: visual, tools: true)
+        try keepImageHolders(session)
+    }
+
+    /// The holder records of the generated images (user records with `fd.attachmentHolder`): on today's path today's rows
+    /// through the step-1 converter, on the 6.0 path the file it wrote. Each as its JSON with sorted keys, the ids each run
+    /// makes (`fd.id`, `fd.storageSuffix`) and the time left out; the attachment files are named by their bytes.
+    private func keepImageHolders(_ session: ConversationSession) throws {
+        let tree: ConversationTree
+        if let store = session.engine?.store {
+            tree = store.tree
+        } else {
+            let snapshot = try #require(try sdb.legacyConversationSnapshot(identifier: session.id))
+            tree = try ConversationTree(data: LegacyConversationConverter.convert(snapshot, models: sdb.legacyModelLookup()).jsonl)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        imageHolders = try tree.activePath.filter { !$0.isErased }.compactMap { entry -> String? in
+            guard case var .message(.user(user)) = entry.body, user.fd?.attachmentHolder == true else { return nil }
+            user.timestamp = 0
+            if case let .blocks(blocks) = user.content {
+                user.content = .blocks(blocks.map { block in
+                    guard case var .image(image) = block else { return block }
+                    if image.fd?.id != nil { image.fd?.id = "*" }
+                    if image.fd?.storageSuffix != nil { image.fd?.storageSuffix = "*" }
+                    return .image(image)
+                })
+            }
+            return String(decoding: try encoder.encode(user), as: UTF8.self)
+        }
     }
 
     // MARK: Outputs

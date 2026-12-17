@@ -45,15 +45,6 @@ final class FDConvSession: @unchecked Sendable {
     private static let packageRootLock = NSLock()
     private nonisolated(unsafe) static var packageRootValue: () throws -> URL = { try FDConvStore.defaultRoot() }
 
-    /// Shown instead of sending to a model the 6.0 path cannot run yet: one that makes images (PM decision 3).
-    static var unsupportedModelNotice: String { String(localized: "This model isn't supported yet in the new conversation engine.") }
-
-    /// Tells the user a send to such a model was refused. The composer asks before it sends (`ChatView`); a send that
-    /// reaches the engine another way (a link, a shortcut) gets this notice, and nothing is written. Tests count it.
-    static var presentUnsupportedModelNotice: () -> Void = {
-        Indicator.present(title: "Not Supported", message: "This model isn't supported yet in the new conversation engine.", preset: .error)
-    }
-
     /// Starts the agent's run (`continue()`). Tests stand in for it to make a run fail after part of a reply arrived.
     static var runAgent: @MainActor (Agent) async throws -> Void = { try await $0.continue() }
 
@@ -121,9 +112,9 @@ final class FDConvSession: @unchecked Sendable {
         var cancelled = false
         var failed = false
         var followsToolResults = false
-        /// A model of the run made an image (the 6.0 path cannot keep it): set by the registry's signal as it comes, from
-        /// any thread, so it is set before the run ends (review item 10 of commit 7).
-        let generatedImage = Flag()
+        /// A holder of an image a model generated was written: a stopped retry that wrote one is not undone, so the image
+        /// is kept.
+        var wroteImages = false
         /// The send has ended: events still on their way from its agent change nothing.
         var ended = false
         /// Retry: the user message the new reply answers (`retry`).
@@ -147,22 +138,19 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
-    /// A flag set from any thread.
-    final class Flag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var raised = false
-
-        var value: Bool { lock.withLock { raised } }
-        func raise() { lock.withLock { raised = true } }
-    }
-
-    /// The reply being received: its row (whose id its record gets), what kwwk sent so far, and the record written for it
-    /// when the app went to the background.
+    /// The reply being received: its row (whose id its record gets), what kwwk sent so far, the record written for it
+    /// when the app went to the background, and the images it generated so far, each shown as it came in a holder row
+    /// whose record is written after the reply's (`writeImageHolders`).
     private final class Live {
         let row: Row
         var partial: KWWKAI.AssistantMessage?
         var interruptedId: String?
         var shownCount = 0
+        /// The holders of the images kept so far, in order: each one's row and its record's message (its files in the
+        /// package already).
+        var holders: [(row: Row, message: PIUserMessage)] = []
+        /// The image blocks of the reply looked at so far (an image that is not one is skipped, as today).
+        var seenImages = 0
         /// When the reply received so far was last kept beside the file (`writeDraft`).
         var draftWrittenAt: Date?
 
@@ -825,8 +813,7 @@ final class FDConvSession: @unchecked Sendable {
     /// (`currentTask`, which Stop and the background expiry cancel; cancelling it aborts the agent). Sends never overlap:
     /// the new send's task is the session's `currentTask` at once (so Stop, and a send right after it, see it before it
     /// starts), it stops the send before it and starts when that one has ended, as a send that came after the earlier
-    /// one had started always did. A model the 6.0 path cannot run (one that makes images) is refused here, before
-    /// anything is written. With `retrying`, the send is a new reply to that user message (Retry, see `retry`); otherwise
+    /// one had started always did. With `retrying`, the send is a new reply to that user message (Retry, see `retry`); otherwise
     /// it writes `object` as a new message, beside the one Redo (Edit) took back when there is one (`noteResending`).
     func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String? = nil, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
@@ -835,12 +822,6 @@ final class FDConvSession: @unchecked Sendable {
             Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
             Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
             if retrying == nil { restoreComposer(with: object) }
-            completion()
-            return
-        }
-        if KWWKModelRegistry.unsupported(modelID) == .generatesImages {
-            Logger.app.infoFile("[KWWK] refused a send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID)), which makes images")
-            Self.presentUnsupportedModelNotice()
             completion()
             return
         }
@@ -970,8 +951,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
         }
         if let summary = turn.summary, KWWKToolBridge.reachedRoundLimit(summary) { appendHint(KWWKToolBridge.roundLimitHint) }
-        if turn.generatedImage.value { appendHint(Self.unsupportedModelNotice) }
-        if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree) {
+        if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree), !turn.wroteImages {
             // A retry stopped before any of its reply arrived: undone (what it wrote is erased), so the reply it was for
             // stays shown, as nothing replaced it.
             if !turn.written.isEmpty, !store.isClosed {
@@ -1127,11 +1107,7 @@ final class FDConvSession: @unchecked Sendable {
         let leaf = turn.parentId
         let output = await Task.detached { await projection.convert(tree, leafId: leaf) }.value
         let cloudModels = manager.cloudModel(identifier: modelID).map { [$0] } ?? []
-        let generatedImage = turn.generatedImage
-        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager) { signal in
-            guard case .generatedImage = signal else { return }
-            generatedImage.raise()
-        }
+        let registry = await KWWKModelRegistry.registry(cloudModels: cloudModels, tools: bridge.definitions, client: httpClient, manager: manager)
         var options = KWWKModelFactory.agentOptions(
             model: model, capabilities: capabilities, registry: registry, systemPrompt: output.systemPrompt, messages: output.messages, tools: [],
         )
@@ -1302,6 +1278,7 @@ final class FDConvSession: @unchecked Sendable {
             // in the same row when kwwk asks again (`startReply`), and a record written for it as the app went to the
             // background stays with it, to be replaced in place when the reply ends (or erased, see `interrupt`).
             session.stopThinking(for: live.row.objectId)
+            dropImageHolders(live)
             live.row.update(\.document, to: "")
             live.row.update(\.reasoningContent, to: "")
             live.row.update(\.thinkingDuration, to: 0)
@@ -1328,7 +1305,7 @@ final class FDConvSession: @unchecked Sendable {
 
     private func startReply(_ message: KWWKAI.AssistantMessage, turn: Turn) {
         if let live = turn.live {
-            guard let partial = live.partial, Self.hasReceived(partial) else {
+            guard let partial = live.partial, Self.hasReceived(partial) || !live.holders.isEmpty else {
                 // kwwk asks again after `streamRewind`: the same reply, in the same row, with the record written for it as
                 // the app went to the background (`interruptedId`), which its end replaces in place.
                 update(live, with: message)
@@ -1362,12 +1339,64 @@ final class FDConvSession: @unchecked Sendable {
         }
         if message.content.contains(where: { if case .toolCall = $0 { true } else { false } }) { session?.showActivity() }
         if !text.isEmpty { session?.stopThinking(for: row.objectId) } else if !thinking.isEmpty { session?.startThinking(for: row.objectId) }
+        let images = KWWKGeneratedImages.images(of: message.content)
+        for image in images.dropFirst(live.seenImages) {
+            showGeneratedImage(image, live: live)
+        }
+        live.seenImages = max(live.seenImages, images.count)
         notify()
+    }
+
+    /// An image the model generated, as today keeps it as it comes (`doMainInferenceOnce`): skipped (logged) when it is
+    /// not an image; otherwise a holder row of its own after the reply's ("Received an image", the image as an attachment
+    /// named "Generated Image", "Generated Image #2", …), its files put in the package now. Its record, the user record the
+    /// converter writes for that row, is written after the reply's (`writeImageHolders`); until then the draft keeps it.
+    private func showGeneratedImage(_ image: KWWKAI.ImageContent, live: Live) {
+        guard let stored = KWWKGeneratedImages.stored(image) else { return }
+        let attachment = KWWKGeneratedImages.attachment(stored, sequence: live.holders.count + 1)
+        let text = KWWKGeneratedImages.holderText
+        let row = newRow(.user)
+        row.update(\.document, to: text)
+        session?.markAsAttachmentHolder(row)
+        let blocks: [PIContentBlock] = [attachmentBlock(attachment)].compactMap { $0 } + [.text(PITextContent(text: text))]
+        let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(attachmentHolder: true))
+        live.holders.append((row, message))
+        // Kept beside the file at once (`writeDraft`), as today saves the holder row as the image comes.
+        live.draftWrittenAt = nil
+        tail.append(row)
+        tailAttachments[row.objectId] = displayAttachments([attachment], rowId: row.objectId, creation: row.creation)
+        session?.recordVisibleProgress()
+        show()
+    }
+
+    /// The records of the reply's image holders, after the record the turn wrote last (the reply's, or where it would go
+    /// when only images came), as the converter writes today's holder rows after the reply's row.
+    private func writeImageHolders(_ live: Live, turn: Turn) {
+        for holder in live.holders {
+            if append(FDConvStore.Record(id: holder.row.objectId, parentId: turn.parentId, body: .message(.user(holder.message))), in: turn) {
+                turn.wroteImages = true
+            }
+        }
+        live.holders = []
+    }
+
+    /// The holder rows of a reply kwwk asks for again (`streamRewind`): off the screen, never written.
+    private func dropImageHolders(_ live: Live) {
+        for holder in live.holders {
+            tail.removeAll { $0 === holder.row }
+            tailAttachments.removeValue(forKey: holder.row.objectId)
+        }
+        live.holders = []
+        live.seenImages = 0
     }
 
     /// A reply ended: written as it is (a reply that finished), as received (stopped or failed), or not at all (nothing
     /// received; kwwk's own round-limit reply).
     private func endReply(_ reply: KWWKAI.AssistantMessage, turn: Turn) {
+        // A reply whose images came only at its end gets its row first, so they show (and are kept) after it.
+        if turn.live == nil, !KWWKGeneratedImages.images(of: reply.content).isEmpty, !KWWKToolBridge.isRoundLimitReply(.assistant(reply)) {
+            startReply(reply, turn: turn)
+        }
         let live = turn.live
         turn.live = nil
         // Written (or dropped) below: the draft has done its work.
@@ -1396,7 +1425,7 @@ final class FDConvSession: @unchecked Sendable {
             }
         case .stop, .toolUse, .length:
             let hasCalls = reply.content.contains { if case .toolCall = $0 { true } else { false } }
-            guard Self.hasReceived(reply) || hasCalls else {
+            guard Self.hasReceived(reply) || hasCalls || live?.holders.isEmpty == false else {
                 if let live { interrupt(live, turn: turn, final: reply) }
                 // Today: an empty reply right after tool results ends the turn; any other is an error.
                 if !turn.followsToolResults {
@@ -1407,7 +1436,8 @@ final class FDConvSession: @unchecked Sendable {
             }
             let row = live?.row ?? newRow(.assistant)
             if live == nil { tail.append(row) }
-            writeReply(reply, row: row, interruptedId: live?.interruptedId, hasCalls: hasCalls, turn: turn)
+            writeReply(reply, row: row, interruptedId: live?.interruptedId, hasCalls: hasCalls, images: live?.holders.count ?? 0, turn: turn)
+            if let live { writeImageHolders(live, turn: turn) }
             turn.followsToolResults = false
         }
         show()
@@ -1415,8 +1445,10 @@ final class FDConvSession: @unchecked Sendable {
 
     /// A reply that finished: its thinking, its text with today's references resolved, its calls; a reply with only
     /// thinking gets today's text ("Thinking finished without output any content."), kept as a placeholder when calls
-    /// follow. Replaces the record written when the app went to the background.
-    private func writeReply(_ reply: KWWKAI.AssistantMessage, row: Row, interruptedId: String?, hasCalls: Bool, turn: Turn) {
+    /// follow; a reply with no text that brought `images` images gets today's "Received an image" ("Received 2 images.")
+    /// instead. Replaces the record written when the app went to the background. The images are not in the record: each
+    /// is in its holder's, written after it (`writeImageHolders`), as the converter writes today's rows.
+    private func writeReply(_ reply: KWWKAI.AssistantMessage, row: Row, interruptedId: String?, hasCalls: Bool, images: Int, turn: Turn) {
         let links = session?.linkedContents.mapValues(\.absoluteString) ?? [:]
         var content: [PIContentBlock] = []
         var callIndex = 0
@@ -1440,9 +1472,14 @@ final class FDConvSession: @unchecked Sendable {
             case .fallback:
                 continue
             case .image:
-                // A generated image (yellowplushq/kwwk#392) is not kept yet: step 3 decides how FlowDown stores and shows it.
+                // In its holder's record (`showGeneratedImage`).
                 continue
             }
+        }
+        // Today: a reply that brought images and no text says so (`doMainInferenceOnce`), before the rule for thinking.
+        if images > 0, Self.text(of: content).isEmpty {
+            let text = PIContentBlock.text(PITextContent(text: KWWKGeneratedImages.replyText(count: images)))
+            content.insert(text, at: content.firstIndex { if case .toolCall = $0 { true } else { false } } ?? content.endIndex)
         }
         let text = Self.text(of: content)
         let thinking = Self.thinking(of: content)
@@ -1487,6 +1524,8 @@ final class FDConvSession: @unchecked Sendable {
     /// background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
         defer { store.removeReplyDraft() }
+        // The images that came are kept whatever else did, after the reply's record (or where it would go).
+        defer { if !store.isClosed { writeImageHolders(live, turn: turn) } }
         guard let received = final ?? live.partial, Self.hasReceived(received) else {
             dropRow(live.row)
             if let stale = live.interruptedId {
@@ -1522,7 +1561,12 @@ final class FDConvSession: @unchecked Sendable {
     /// draft that replaces the record before it (`previousInterruptedId`) or, the first time, goes under the turn as the
     /// record would have; a crash after leaves one that replaces the record written. Either way the reply is kept once.
     private func writeReplyReceivedSoFar() {
-        guard !store.isClosed, let turn, let live = turn.live, let partial = live.partial, Self.hasReceived(partial) else { return }
+        guard !store.isClosed, let turn, let live = turn.live, let partial = live.partial else { return }
+        guard Self.hasReceived(partial) else {
+            // Only images so far: no reply record yet; the draft keeps their holders.
+            writeDraft(live, turn: turn, now: true)
+            return
+        }
         let message = Self.interrupted(partial, modelID: turn.modelID, thinkingDuration: live.row.thinkingDuration)
         let id = FDConvStore.newId()
         let previous = live.interruptedId
@@ -1557,7 +1601,7 @@ final class FDConvSession: @unchecked Sendable {
     /// The draft names the reply's interrupted record (`live.interruptedId`), or the one about to be written and the one
     /// it replaces when they are given (`writeReplyReceivedSoFar`).
     private func writeDraft(_ live: Live, turn: Turn, now: Bool = false, interruptedId: String? = nil, previousInterruptedId: String? = nil) {
-        guard !store.isClosed, let partial = live.partial, Self.hasReceived(partial) else { return }
+        guard !store.isClosed, let partial = live.partial, Self.hasReceived(partial) || !live.holders.isEmpty else { return }
         let date = Date()
         if !now, let last = live.draftWrittenAt, date.timeIntervalSince(last) < Self.draftInterval { return }
         live.draftWrittenAt = date
@@ -1566,6 +1610,7 @@ final class FDConvSession: @unchecked Sendable {
             try store.writeReplyDraft(.init(
                 parentId: turn.parentId, id: live.row.objectId, interruptedId: interruptedId ?? live.interruptedId,
                 previousInterruptedId: interruptedId == nil ? nil : previousInterruptedId, reply: message,
+                holders: live.holders.isEmpty ? nil : live.holders.map { .init(id: $0.row.objectId, message: $0.message) },
             ))
         } catch {
             Logger.app.errorFile("[KWWK] cannot keep the reply received so far beside the file: \(error)")

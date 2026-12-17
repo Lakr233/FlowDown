@@ -24,13 +24,6 @@ struct ChatServiceBridgeProvider: APIProvider {
         var contextPlacement: ConversationSystemPromptBuilder.ContextPlacement { self == .mlx ? .finalUserMessage : .systemMessages }
     }
 
-    /// What the bridge reports besides kwwk's events.
-    enum Signal: Sendable, Equatable {
-        /// The model answered with an image. kwwk's assistant message has no image block, so none is added (PM decision 3);
-        /// commit 6 shows the notice.
-        case generatedImage(ChatClientKit.ImageContent)
-    }
-
     /// `ProviderFailure.providerCode` of a Private Cloud Compute failure explained by `PrivateCloudComputeCenter.failureText`,
     /// which today shows as a hint rather than as an error reply.
     static let privateCloudComputeFailureCode = "flowdown.private-cloud-compute"
@@ -45,21 +38,19 @@ struct ChatServiceBridgeProvider: APIProvider {
     /// The request's tool definitions as FlowDown sends them; a kwwk tool of the same name is sent as its definition.
     let definitions: [ChatRequestBody.Tool]?
     let infer: Infer
-    let onSignal: (@Sendable (Signal) -> Void)?
 
-    init(scope: Scope, definitions: [ChatRequestBody.Tool]? = nil, infer: @escaping Infer, onSignal: (@Sendable (Signal) -> Void)? = nil) {
+    init(scope: Scope, definitions: [ChatRequestBody.Tool]? = nil, infer: @escaping Infer) {
         self.scope = scope
         self.definitions = definitions
         self.infer = infer
-        self.onSignal = onSignal
     }
 
     /// Requests go through `manager.streamingInfer` without the UI throttle (the kwwk path renders from the events).
-    init(scope: Scope, manager: ModelManager = .shared, definitions: [ChatRequestBody.Tool]? = nil, onSignal: (@Sendable (Signal) -> Void)? = nil) {
+    init(scope: Scope, manager: ModelManager = .shared, definitions: [ChatRequestBody.Tool]? = nil) {
         let manager = UncheckedManager(manager: manager)
         self.init(scope: scope, definitions: definitions, infer: { modelID, messages, tools in
             try await manager.manager.streamingInfer(with: modelID, input: messages, tools: tools, throttleForUI: false)
-        }, onSignal: onSignal)
+        })
     }
 
     /// The kwwk model for a model the bridge runs: its identifier as `id`, the scope as `provider`, the bridge's api.
@@ -103,7 +94,6 @@ struct ChatServiceBridgeProvider: APIProvider {
             let chunks = try await infer(model.id, messages, tools)
             for try await chunk in chunks {
                 guard !isCancelled() else { break }
-                if case let .image(image) = chunk { onSignal?(.generatedImage(image)) }
                 mapper.map(chunk).forEach(out.push)
             }
             settle(isCancelled() ? mapper.abort() : mapper.finish())
@@ -143,7 +133,8 @@ struct ChatServiceBridgeProvider: APIProvider {
 ///   (`ToolCallArgumentRepair`);
 /// - the end closes the open block and finishes with `.toolUse` when there are calls, `.stop` otherwise;
 /// - a failure ends with `.error(.error)`, a cancellation with `.error(.aborted)`, both keeping what came so far;
-/// - `.image` adds nothing (PM decision 3; the provider signals it).
+/// - `.image` closes the open block and adds the image as kwwk's image block (`.image`, base64, its MIME type or the one its
+///   bytes show), which the session keeps as a cloud model's (`KWWKGeneratedImages`).
 /// Thinking is signed `reasoning_content`, as `KWWKProjectionBridge` signs it.
 struct ChatServiceBridgeEvents {
     private(set) var partial: KWWKAI.AssistantMessage
@@ -162,6 +153,7 @@ struct ChatServiceBridgeEvents {
         case let .reasoning(delta) where !delta.isEmpty: events += appending(delta, thinking: true)
         case let .text(delta) where !delta.isEmpty: events += appending(delta, thinking: false)
         case let .tool(request): events += closing() + calling(request)
+        case let .image(image) where !image.data.isEmpty: events += closing() + imaging(image)
         case .reasoning, .text, .image: break
         }
         return events
@@ -243,6 +235,14 @@ struct ChatServiceBridgeEvents {
         case let .text(block): return [.textEnd(contentIndex: open.index, content: block.text, partial: partial)]
         default: return []
         }
+    }
+
+    private mutating func imaging(_ image: ChatClientKit.ImageContent) -> [AssistantMessageEvent] {
+        let mimeType = image.mimeType?.nilIfEmpty ?? ConversationAttachmentFile.detectType(image.data).mimeType
+        let block = KWWKAI.ImageContent(data: image.data.base64EncodedString(), mimeType: mimeType)
+        let index = partial.content.count
+        partial.content.append(.image(block))
+        return [.image(contentIndex: index, image: block, partial: partial)]
     }
 
     private mutating func calling(_ request: ToolRequest) -> [AssistantMessageEvent] {
@@ -331,7 +331,7 @@ enum ChatServiceBridgeRequest {
             case let .text(content): text += content.text
             case let .thinking(content): reasoning.append(content.thinking)
             case let .toolCall(call): calls.append(.init(id: call.id, function: .init(name: call.name, arguments: call.unparsedArguments ?? argumentsText(call.arguments))))
-            // A generated image (yellowplushq/kwwk#392) is not sent back: FlowDown does not keep them until step 3.
+            // A generated image goes in its holder's messages after the reply (`KWWKRequestPasses.replacingGeneratedImages`).
             case .fallback, .image: break
             }
         }

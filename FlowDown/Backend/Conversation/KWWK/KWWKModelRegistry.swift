@@ -39,18 +39,12 @@ enum KWWKModelRegistry {
         }
     }
 
-    /// Why the kwwk path cannot run a model yet; nil when it can (or when the model no longer exists).
-    static func unsupported(_ identifier: ModelManager.ModelIdentifier, manager: ModelManager = .shared) -> KWWKModelFactory.Unsupported? {
-        guard case .cloud = route(for: identifier, manager: manager), let cloud = manager.cloudModel(identifier: identifier) else { return nil }
-        return KWWKModelFactory.Configuration(cloud).unsupported
-    }
-
     /// A private registry for one run, never the shared one: each cloud model's provider under its own scope
     /// (`fd.<CloudModel.id>`), and the bridge under the MLX, Apple Intelligence and Private Cloud Compute scopes. `tools`
     /// are the run's definitions (MCP tools make every tool strict, as today).
     static func registry(
         cloudModels: [CloudModel], tools: [ChatRequestBody.Tool]?, client: any HTTPClient = KWWKModelFactory.httpClient,
-        manager: ModelManager = .shared, onSignal: (@Sendable (ChatServiceBridgeProvider.Signal) -> Void)? = nil,
+        manager: ModelManager = .shared,
     ) async -> APIRegistry {
         let registry = APIRegistry()
         for cloud in cloudModels {
@@ -65,7 +59,7 @@ enum KWWKModelRegistry {
             await registry.register(provider, scope: configuration.providerScope)
         }
         for scope in ChatServiceBridgeProvider.Scope.allCases {
-            await registry.register(ChatServiceBridgeProvider(scope: scope, manager: manager, definitions: tools, onSignal: onSignal), scope: scope.rawValue)
+            await registry.register(ChatServiceBridgeProvider(scope: scope, manager: manager, definitions: tools), scope: scope.rawValue)
         }
         return registry
     }
