@@ -83,9 +83,11 @@ public final class FDConvStore {
     private var latestMilliseconds: Int64?
     private let now: () -> Date
     /// What `eraseSubtree(from:with:)` does with the ids of `before` it leaves alone, those that are not the supplement
-    /// rows shown right before the record (`supplementRows(before:)`; review of commit 18, Low 2): a DEBUG assert, as the
-    /// session passes only those. Tests set it to see the ids left alone without stopping.
+    /// rows shown right before the record (`supplementRows(before:)`; review of commit 18, Low 2): an error in the log, in
+    /// release too, so a hint left by the session and the store no longer agreeing shows there (review of commit 19, Low
+    /// 1), and a DEBUG assert, as the session passes only those. Tests set it to see the ids left alone without stopping.
     var ignoresBefore: (Set<String>) -> Void = { ids in
+        Logger.database.errorFile("[KWWK] eraseSubtree(from:with:): left alone, not the supplement rows right before the record: \(ids.sorted())")
         assertionFailure("eraseSubtree(from:with:): not the supplement rows right before the record: \(ids.sorted())")
     }
 
@@ -663,17 +665,19 @@ public final class FDConvStore {
     /// The supplement rows (`Message.Role.isSupplementKind`: hints, a converted attachment's hint, web searches) shown
     /// right before the row of `recordId` on the branch shown through it (`shownPath(through:)`), one run up to the first
     /// row of another kind: what today deletes with a message (`deleteSupplementMessage(nextTo:)`), and what the session
-    /// collects from the rows it shows (`FDConvSession.delete`, `deleteCurrentAndAfter`). The rows are the view's
-    /// (`FDConvDisplayRows.rows`), so records that make no row (a turn's system record, a reply with only calls, a select,
-    /// an edit) are passed as the view passes them. Empty when `recordId` makes no row there.
+    /// collects from the rows it shows (`FDConvSession.delete`, `deleteCurrentAndAfter`). The rows are the view's, by the
+    /// role of the row each item shown makes (`FDConvDisplayRows.rowRole(of:)`, `rows(of:)`'s rules, with no row built:
+    /// review of commit 19, Low 2), so records that make no row (a turn's system record, a reply with only calls, a
+    /// select, an edit) are passed as the view passes them. Empty when `recordId` makes no row there.
     func supplementRows(before recordId: String) -> Set<String> {
-        let leaf = shownPath(through: recordId).last?.id
-        let rows = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, leafId: leaf, attachmentData: { _ in nil }).messages
-        guard let index = rows.firstIndex(where: { $0.objectId == recordId }) else { return [] }
+        let items = tree.displayItems(leafId: shownPath(through: recordId).last?.id)
+        guard let index = items.firstIndex(where: { $0.entry.id == recordId }), FDConvDisplayRows.rowRole(of: items[index]) != nil
+        else { return [] }
         var result: Set<String> = []
-        for row in rows[..<index].reversed() {
-            guard row.role.isSupplementKind else { break }
-            result.insert(row.objectId)
+        for item in items[..<index].reversed() {
+            guard let role = FDConvDisplayRows.rowRole(of: item) else { continue }
+            guard role.isSupplementKind else { break }
+            result.insert(item.entry.id)
         }
         return result
     }

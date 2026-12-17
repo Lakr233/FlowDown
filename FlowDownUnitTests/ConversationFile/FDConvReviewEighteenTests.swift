@@ -91,15 +91,14 @@ struct FDConvReviewEighteenTests {
         }
     }
 
-    /// What is deleted after the stop, in the session: the stop hint, either way, or the prompt cache's hint (Delete).
+    /// What is deleted after the stop, in the session, either way: the stop hint or the prompt cache's hint.
     struct CacheCase: Sendable, CustomTestStringConvertible {
         let way: Way
         let cacheHint: Bool
         let dynamicInfo: Bool
 
         static let all = [false, true].flatMap { dynamicInfo in
-            [CacheCase(way: .delete, cacheHint: false, dynamicInfo: dynamicInfo), CacheCase(way: .deleteThisAndAfter, cacheHint: false, dynamicInfo: dynamicInfo),
-             CacheCase(way: .delete, cacheHint: true, dynamicInfo: dynamicInfo)]
+            [false, true].flatMap { cacheHint in Way.allCases.map { CacheCase(way: $0, cacheHint: cacheHint, dynamicInfo: dynamicInfo) } }
         }
 
         var testDescription: String {
@@ -113,7 +112,8 @@ struct FDConvReviewEighteenTests {
     /// supplement row right before it, past the hidden call), Delete This And After passes it in the same write; the
     /// retry then shows nothing, so it goes: A shows, with no switcher, at most one select written, after a reopen too,
     /// and the next message goes on below A. The cache hint deleted instead: the stop hint still shows, so the retry
-    /// stays (the PM's retest note).
+    /// stays (the PM's retest note). With Delete This And After the stop hint below it goes too, and the retry then shows
+    /// nothing: A shows, as for the stop hint (review of commit 19, Low 3 (c)).
     @Test(arguments: CacheCase.all) @MainActor
     func `in the session, a retry with tools on after A without, stopped at its call: the stop hint deleted takes the cache hint and the retry`(c: CacheCase) async throws {
         let script = Script([.stream(Script.text("A.")), R12.calling("call_1"), .stream(Script.text("Next."))])
@@ -130,14 +130,15 @@ struct FDConvReviewEighteenTests {
             #expect(R12.noSwitcher(h))
 
             let cacheId = try A.row(h, cache).objectId
-            let target = try A.row(h, c.cacheHint ? cache : stop).objectId
+            let stopId = try A.row(h, stop).objectId
+            let target = c.cacheHint ? cacheId : stopId
             let selects = R14.selects(h.store)
             c.way.run(target, h)
             try await ConvTest.waitUntil { !h.session.messages.contains { $0.objectId == target } }
             try await A.waitIdle(h)
             Self.expectOneSelectAtMost(R14.selects(h.store).subtracting(selects).map { h.store.tree.entry(id: $0)?.parentId }, h.store, "\(c)")
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
-            if c.cacheHint {
+            if c.cacheHint, c.way == .delete {
                 let shown = ["user Read my notes.", stop]
                 #expect(h.rows == shown, "\(h.rows)")
                 #expect(A.liveRecords(h).contains("assistant toolUse  calls call_1"), "the retry stays: \(A.liveRecords(h))")
@@ -149,6 +150,7 @@ struct FDConvReviewEighteenTests {
             let shown = ["user Read my notes.", "assistant A."]
             #expect(h.rows == shown, "\(h.rows)")
             #expect(h.store.tree.entry(id: cacheId)?.isErased == true, "the cache hint goes")
+            #expect(h.store.tree.entry(id: stopId)?.isErased == true, "the stop hint goes")
             #expect(!A.liveRecords(h).contains("assistant toolUse  calls call_1"), "the call goes: \(A.liveRecords(h))")
             #expect(R12.noSwitcher(h))
             h.reopen()

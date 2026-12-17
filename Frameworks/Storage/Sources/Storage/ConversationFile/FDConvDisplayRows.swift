@@ -102,13 +102,49 @@ public enum FDConvDisplayRows {
             } else if let step = item.legacyStep {
                 rows.messages.append(legacyStepRow(step, entry: entry, conversationId: conversationId))
             } else if case let .custom(customType, data) = entry.body, customType == ConversationFileFormat.CustomType.hint {
-                let role: Message.Role = data?["kind"]?.stringValue == "legacyAttachment" ? .userAttachmentHint : .hint
-                let row = makeRow(id: entry.id, conversationId: conversationId, role: role, creation: creation)
+                let row = makeRow(id: entry.id, conversationId: conversationId, role: hintRole(data), creation: creation)
                 row.document = data?["text"]?.stringValue ?? ""
                 rows.messages.append(row)
             }
         }
         return rows
+    }
+
+    /// The role of the row `rows(of:)` builds for `item`, nil when it builds none: the same rules, with no row built (no
+    /// `Message`, metadata or versions). `FDConvStore.supplementRows(before:)` walks these (review of commit 19, Low 2).
+    static func rowRole(of item: ConversationTree.DisplayItem) -> Message.Role? {
+        if let message = item.message {
+            switch message {
+            case let .system(system): return texts(system.content.blocks).isEmpty ? nil : .system
+            case .user: return .user
+            case let .assistant(reply): return makesRow(reply) ? .assistant : nil
+            case let .toolResult(result): return webSearch(of: result) == nil ? .toolHint : .webSearch
+            default: return nil
+            }
+        }
+        if let step = item.legacyStep { return legacyStepRole(step) }
+        guard case let .custom(customType, data) = item.entry.body, customType == ConversationFileFormat.CustomType.hint else { return nil }
+        return hintRole(data)
+    }
+
+    /// A reply makes a row when it has text, thinking or a placeholder; one that only called tools makes none.
+    static func makesRow(_ reply: PIAssistantMessage) -> Bool {
+        !texts(reply.content).isEmpty || !thinkingText(reply.content).isEmpty || reply.fd?.placeholder != nil
+    }
+
+    /// The search a tool's result shows (`details.fd.webSearch`): its row is a webSearch row, not a toolHint one.
+    static func webSearch(of result: PIToolResultMessage) -> Message.WebSearchStatus? {
+        result.details?["fd"]?["webSearch"].flatMap(LegacyConversationConverter.webSearchStatus)
+    }
+
+    /// A legacy step's row: webSearch for a search, toolHint otherwise.
+    static func legacyStepRole(_ step: ConversationJSON) -> Message.Role {
+        step["kind"]?.stringValue == "webSearch" ? .webSearch : .toolHint
+    }
+
+    /// A hint's row: a converted attachment's hint (`legacyAttachment`) is a userAttachmentHint row, any other a hint row.
+    static func hintRole(_ data: ConversationJSON?) -> Message.Role {
+        data?["kind"]?.stringValue == "legacyAttachment" ? .userAttachmentHint : .hint
     }
 
     /// An empty row in memory, never saved: the id, role and creation time given, its status ids fixed by its id so that
@@ -176,10 +212,10 @@ public enum FDConvDisplayRows {
     // MARK: Rows
 
     static func assistantRow(_ reply: PIAssistantMessage, entry: ConversationEntry, tree: ConversationTree, conversationId: String, emptyMessage: String) -> Message? {
+        guard makesRow(reply) else { return nil }
         let thinking = thinkingText(reply.content)
         let text = texts(reply.content)
         let placeholder = reply.fd?.placeholder
-        guard !text.isEmpty || !thinking.isEmpty || placeholder != nil else { return nil }
         let row = makeRow(id: entry.id, conversationId: conversationId, role: .assistant, creation: date(of: entry))
         if let placeholder {
             row.document = placeholder
@@ -216,7 +252,7 @@ public enum FDConvDisplayRows {
     static func toolRow(_ result: PIToolResultMessage, entry: ConversationEntry, call: (block: PIToolCallContent, index: Int, group: String?)?, conversationId: String) -> Message {
         let details = result.details?["fd"]
         let output = texts(result.content)
-        let search = details?["webSearch"].flatMap(LegacyConversationConverter.webSearchStatus)
+        let search = webSearch(of: result)
         let row = makeRow(id: entry.id, conversationId: conversationId, role: search == nil ? .toolHint : .webSearch, creation: date(of: entry))
         var status = Message.ToolStatus(
             name: result.toolName,
@@ -243,7 +279,7 @@ public enum FDConvDisplayRows {
     }
 
     static func legacyStepRow(_ step: ConversationJSON, entry: ConversationEntry, conversationId: String) -> Message {
-        let row = makeRow(id: entry.id, conversationId: conversationId, role: step["kind"]?.stringValue == "webSearch" ? .webSearch : .toolHint, creation: date(of: entry))
+        let row = makeRow(id: entry.id, conversationId: conversationId, role: legacyStepRole(step), creation: date(of: entry))
         var status = Message.ToolStatus(
             name: step["toolName"]?.stringValue ?? "",
             state: step["state"]?.int64Value.map { Int($0) } ?? 0,
