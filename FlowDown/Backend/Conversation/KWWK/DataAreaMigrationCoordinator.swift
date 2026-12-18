@@ -690,30 +690,41 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let beforeItem = state.withLock { $0.beforeItemHook }
         let itemFailure = state.withLock { $0.itemFailureHook }
         let expectedRootPath = area.rootURL.standardizedFileURL.path
+        let migrationStateURL = MigrationStateStore.fileURL(for: area)
+        let currentAreaIdentity: @Sendable () -> String = {
+            guard let liveArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea else {
+                return DataAreaRegistry.area(containing: area.rootURL)?.identity ?? ""
+            }
+            // Detect both identity changes (account switch / sign-out) and root path switches.
+            if liveArea.rootURL.standardizedFileURL.path != expectedRootPath {
+                return liveArea.identity + "::" + liveArea.rootURL.standardizedFileURL.path
+            }
+            return liveArea.identity
+        }
+        let onPhase1Completed: @Sendable (MigrationState) async -> Void = { [weak self] updatedState in
+            guard let self else { return }
+            applyStateSnapshot(updatedState, for: area)
+        }
+        let onProgress: (@Sendable (MigrationProgress) -> Void)?
+        if shouldPublishProgress {
+            onProgress = { [weak self] update in
+                guard let self else { return }
+                publishProgress(update)
+            }
+        } else {
+            onProgress = nil
+        }
         return DataAreaMigrationOrchestrator(
             storage: sdb,
             area: area,
-            migrationStateURL: MigrationStateStore.fileURL(for: area),
+            migrationStateURL: migrationStateURL,
             secretStore: secretStore,
             localModels: localModels,
             cloudPuller: puller,
             reconciler: reconciler,
-            currentAreaIdentity: {
-                guard let liveArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea else {
-                    return DataAreaRegistry.area(containing: area.rootURL)?.identity ?? ""
-                }
-                // Detect both identity changes (account switch / sign-out) and root path switches.
-                if liveArea.rootURL.standardizedFileURL.path != expectedRootPath {
-                    return liveArea.identity + "::" + liveArea.rootURL.standardizedFileURL.path
-                }
-                return liveArea.identity
-            },
-            onPhase1Completed: { [weak self] updatedState in
-                self?.applyStateSnapshot(updatedState, for: area)
-            },
-            onProgress: shouldPublishProgress ? { [weak self] update in
-                self?.publishProgress(update)
-            } : nil,
+            currentAreaIdentity: currentAreaIdentity,
+            onPhase1Completed: onPhase1Completed,
+            onProgress: onProgress,
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
         )

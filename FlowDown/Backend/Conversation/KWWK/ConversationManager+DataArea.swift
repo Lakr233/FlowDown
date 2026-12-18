@@ -1433,6 +1433,46 @@ extension ConversationManager {
         scanAll()
     }
 
+    private static func enqueueStoreDescribe(
+        _ change: ConversationInfo,
+        iconPicture: Data?,
+        conversationId: Conversation.ID,
+        creation: Date,
+        packagePath: String?,
+        root: URL?,
+        writeGeneration: Int,
+        reconciler: ConversationIndexReconciler?,
+        fileList: ConversationFileList,
+        localModels: [String: String],
+    ) {
+        FDConvStore.describe(
+            change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
+            root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: localModels,
+            createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
+        ) { error in
+            guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
+                fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                return
+            }
+            let relPath = packagePath ?? ConversationPackage.relativePath(
+                conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
+            )
+            let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
+            if FDConvStore.packageStatus(of: package) == .downloaded {
+                reconciler.reconcilePackage(at: package) {
+                    fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                }
+            } else {
+                fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                DispatchQueue.main.async {
+                    fileList.refreshPendingEdits(pending)
+                    ConversationManager.shared.scanAll()
+                }
+            }
+        }
+    }
+
     private func describeConversationOnQueue(
         _ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date,
         packagePath: String?, root: URL?, writeGeneration: Int,
@@ -1441,34 +1481,6 @@ extension ConversationManager {
         let fileList = files
         let localModels = FDConvSession.localModelNames()
         let lowerId = conversationId.lowercased()
-        let runDescribe: @Sendable () -> Void = {
-            FDConvStore.describe(
-                change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
-                root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: localModels,
-                createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
-            ) { error in
-                guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
-                    fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
-                    return
-                }
-                let relPath = packagePath ?? ConversationPackage.relativePath(
-                    conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
-                )
-                let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
-                if FDConvStore.packageStatus(of: package) == .downloaded {
-                    reconciler.reconcilePackage(at: package) {
-                        fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
-                    }
-                } else {
-                    fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
-                    let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: resolvedRoot))
-                    DispatchQueue.main.async {
-                        fileList.refreshPendingEdits(pending)
-                        ConversationManager.shared.scanAll()
-                    }
-                }
-            }
-        }
         // On-demand verified migration BEFORE writing metadata when the conversation is not yet migrated
         // (step 3, commit 7; Ato Q4 item 3): runs on the same serial conversation queue right ahead of `FDConvStore.describe`.
         if !lowerId.hasPrefix(ConversationIndex.placeholderIdPrefix) {
@@ -1502,10 +1514,18 @@ extension ConversationManager {
                         }
                     }
                 }
-                runDescribe()
+                Self.enqueueStoreDescribe(
+                    change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
+                    packagePath: packagePath, root: root, writeGeneration: writeGeneration,
+                    reconciler: reconciler, fileList: fileList, localModels: localModels,
+                )
             }
         } else {
-            runDescribe()
+            Self.enqueueStoreDescribe(
+                change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
+                packagePath: packagePath, root: root, writeGeneration: writeGeneration,
+                reconciler: reconciler, fileList: fileList, localModels: localModels,
+            )
         }
     }
 
