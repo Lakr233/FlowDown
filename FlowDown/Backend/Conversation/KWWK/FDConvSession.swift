@@ -1133,7 +1133,8 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Today's context cut as kwwk's `transformContext` (`KWWKContextTrim`): the session's cut for this model and context
-    /// length reused, a new cut kept in its place, its note after the system prompt. The stream function then fails a first
+    /// length reused, a new cut kept in its place, its note after the system prompt; the model's capabilities say whether
+    /// the generated images a follow-up sends are counted (`.visual`). The stream function then fails a first
     /// request that does not fit with nothing left to cut (today's error, never asked again), and writes the hint before the
     /// request goes: today's prompt cache reset hint for a cloud model whose request no longer starts with the last one sent
     /// (`KWWKPromptCache`), otherwise the trim hint when the request made a new cut.
@@ -1153,7 +1154,8 @@ final class FDConvSession: @unchecked Sendable {
         let keepCut: @MainActor (ContextCut?) -> Void = { [weak self] cut in self?.session?.contextCuts[key] = cut }
         let trim = KWWKContextTrim(
             contextLength: contextLength, preservesThinking: preservesReasoning, historyCount: historyCount,
-            systemParts: systemParts, tools: tools ?? [], placement: placement, reusing: session?.contextCuts[key],
+            systemParts: systemParts, tools: tools ?? [], placement: placement, capabilities: capabilities,
+            reusing: session?.contextCuts[key],
         ) { cut in await keepCut(cut) }
         options.transformContext = { messages, _ in await trim.transform(messages) }
         guard let stream = options.streamFn else { return }

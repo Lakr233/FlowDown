@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import KWWKAgent
 import KWWKAI
+import Storage
 
 /// Today's context cut (`ConversationSession.trimmedRequest`, `applying`, `makeContextCut`) on the 6.0 path. kwwk runs it
 /// before every request of a run (`AgentOptions.transformContext`, on kwwk's messages before FlowDown's `convertToLlm`),
@@ -27,6 +28,12 @@ import KWWKAI
 /// shaped for the model's context placement (review of commit 8, L6): with `.systemMessages` (Apple Intelligence,
 /// Private Cloud Compute) a user message goes without the context it was written with, and the last one's goes in a
 /// system message of its own, as today's request for those models holds them (`appendMessages`).
+///
+/// The images a reply of the run generated are counted where the request sends them (Ato 5706, item 2): the hook puts
+/// them in their holders after the reply's results first (`KWWKRequestPasses.replacingGeneratedImages`, which
+/// `convertToLlm` then finds nothing left for), so the follow-up after tool calls is estimated with each holder's image
+/// as today counts an image of a user message (a model with `.visual`; none is sent to one without) and its text. Today's
+/// follow-up sends no holders, so there is nothing of them to count there; from the next turn on both count them alike.
 final class KWWKContextTrim: @unchecked Sendable {
     /// What the hook decided for the request about to go out: the cut it goes with, whether the request made it, and
     /// whether it is the first request of a turn that does not fit with nothing left to cut (it then fails).
@@ -49,6 +56,8 @@ final class KWWKContextTrim: @unchecked Sendable {
     /// The system prompt's parts, each a system message of today's request (`KWWKProjectionBridge.Output.systemParts`).
     let systemParts: [String]
     let tools: [ChatRequestBody.Tool]
+    /// The model's capabilities: whether the holders of the images a reply generated send their image (`.visual`).
+    let capabilities: Set<ModelCapabilities>
     /// Told of the cut each request goes out with (nil: none), to keep it for the next run.
     let onCut: @Sendable (ContextCut?) async -> Void
 
@@ -58,8 +67,8 @@ final class KWWKContextTrim: @unchecked Sendable {
 
     init(
         contextLength: Int, preservesThinking: Bool, historyCount: Int, systemParts: [String], tools: [ChatRequestBody.Tool],
-        placement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage, reusing cut: ContextCut?,
-        onCut: @escaping @Sendable (ContextCut?) async -> Void,
+        placement: ConversationSystemPromptBuilder.ContextPlacement = .finalUserMessage, capabilities: Set<ModelCapabilities> = [],
+        reusing cut: ContextCut?, onCut: @escaping @Sendable (ContextCut?) async -> Void,
     ) {
         self.contextLength = contextLength
         self.preservesThinking = preservesThinking
@@ -67,16 +76,21 @@ final class KWWKContextTrim: @unchecked Sendable {
         self.placement = placement
         self.systemParts = systemParts
         self.tools = tools
+        self.capabilities = capabilities
         self.cut = cut
         self.onCut = onCut
     }
 
-    /// The hook kwwk runs before a request: the messages without the cut's, the cut kept for the next request. A first
+    /// The hook kwwk runs before a request: the messages as the request sends them without the cut's, the cut kept for
+    /// the next request. The generated images of a reply go in their holders after its results first, so the estimate
+    /// counts them as they are sent (only for a model with `.visual`); a transcript without them is left as it is. A first
     /// request of a turn that does not fit with nothing left to cut goes on as it is, marked to fail (`takeRequest`).
     func transform(_ messages: [KWWKAI.Message]) async -> [KWWKAI.Message] {
+        let sent = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: capabilities)
         let previous = lock.withLock { cut }
-        let result = await Task.detached(priority: .userInitiated) { [self] in trimmed(messages, reusing: previous) }.value
+        let result = await Task.detached(priority: .userInitiated) { [self] in trimmed(sent, reusing: previous) }.value
         if result.overflow {
+            // Read before the holders, which go after the results: a follow-up after tool calls still goes out whole.
             if !Self.followsToolCalls(messages) {
                 Logger.model.errorFile("[KWWK] the first request of the turn does not fit and nothing can be left out: the turn fails")
                 lock.withLock { pending = Request(cutId: previous?.id, overflow: true) }

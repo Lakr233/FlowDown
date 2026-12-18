@@ -29,7 +29,9 @@ enum KWWKRequestPasses {
     /// (`KWWKGeneratedImages`): out of the reply, which says "Received an image" when it brought no text, and each image
     /// kept in its holder's messages after the reply's results, as `KWWKProjectionBridge` sends the holder record. So the
     /// request the next turn builds from the file starts with this one (and kwwk's "(generated image omitted)" never goes
-    /// out). Today's follow-up in the same turn leaves the holders out (they reach the model from the next turn on).
+    /// out). Today's follow-up in the same turn leaves the holders out (they reach the model from the next turn on). The
+    /// context cut (`KWWKContextTrim.transform`, which kwwk runs before this hook) has put them in place already, so its
+    /// estimate counts them; a transcript whose replies hold no image goes through untouched.
     static func replacingGeneratedImages(_ messages: [KWWKAI.Message], capabilities: Set<ModelCapabilities>) async -> [KWWKAI.Message] {
         guard messages.contains(where: { if case let .assistant(turn) = $0 { turn.content.contains(where: isImage) } else { false } }) else { return messages }
         var result: [KWWKAI.Message] = []

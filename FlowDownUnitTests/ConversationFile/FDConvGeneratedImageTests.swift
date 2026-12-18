@@ -221,6 +221,170 @@ struct FDConvGeneratedImageTests {
         }
     }
 
+    // MARK: A Model That Does Not See Images (Ato 5706, Item 1)
+
+    /// Ato 5706, item 1: a model that does not see images (no `.visual`) and is not flagged for image output gets no image
+    /// in the follow-up after a reply that generated one and called a tool, as today's next turn sends the holder row to
+    /// such a model: nothing for the image (`ConversationAttachmentRenderer` leaves out an image without `.visual` that has
+    /// no text), then "Received an image". The image is still kept; the follow-up is the request the file sends (the next
+    /// turn, built from the file after a reopen, starts with it byte for byte), and the next turn sends no image either.
+    @Test @MainActor
+    func `an image with a tool call to a model without vision: the follow-up sends the holder's text and no image, the next turn continues`() async throws {
+        let lookup = PromptCacheTools.StubTool("lookup", strict: false) { _ in .init(text: "Cats are soft.") }
+        let call: [String: Any] = ["index": 0, "id": "call_1", "type": "function", "function": ["name": "lookup", "arguments": #"{"query":"cats"}"#]]
+        let painted = [
+            Script.chunk(["role": "assistant", "content": "Drawing it, then looking it up."]), Script.chunk(["images": [Self.image(12)]]),
+            Script.chunk(["tool_calls": [call]]), Script.chunk([:], finish: "tool_calls"), Script.done,
+        ]
+        let script = Script([.stream(painted), .stream(Script.text("Cats are soft, says the lookup.")), .stream(Script.text("Bye."))])
+        try await S.run(tools: [lookup], capabilities: [.tool], script: script) { h in
+            try await h.sendAndWait("Draw a cat and look cats up.", tools: true)
+            #expect(h.records == [
+                "user Draw a cat and look cats up.", "system", "assistant toolUse Drawing it, then looking it up. calls call_1", "user \(Self.holder) +1 image",
+                "toolResult call_1 Cats are soft.", "assistant stop Cats are soft, says the lookup.",
+            ], "\(h.records)")
+            let holderRow = try #require(h.session.messages.first { $0.role == .user && $0.document == Self.holder })
+            let kept = h.session.attachments(for: holderRow.objectId)
+            #expect(kept.map(\.imageRepresentation) == [Self.stored(12)], "the image is kept")
+            // Today's next turn sends nothing for this holder's image to the model.
+            let today = await ConversationAttachmentRenderer.messages(for: kept.compactMap(\.editorAttachment), modelCapabilities: [.tool])
+            #expect(today.isEmpty, "\(today)")
+
+            let bodies = h.script.bodies
+            try #require(bodies.count == 2)
+            let head = KWWKBridgeTests.messages(bodies[0]).count
+            #expect(Self.messages(bodies[1], after: head) == ["assistant Drawing it, then looking it up. calls call_1", "tool Cats are soft.", "user \(Self.holder)"],
+                    "\(Self.messages(bodies[1], after: head))")
+            #expect(Self.imageURLs(bodies[1]).isEmpty)
+            let followUp = String(decoding: bodies[1], as: UTF8.self)
+            #expect(!followUp.contains("image_url") && !followUp.contains("image omitted"))
+
+            let rows = h.rows
+            h.reopen()
+            #expect(h.rows == rows, "\(h.rows)")
+            try await h.sendAndWait("Thanks.", tools: true)
+            let next = try #require(h.script.bodies.last)
+            #expect(try WireJSON.continues(bodies[1], into: next), "the next turn, built from the file, starts with the follow-up's request")
+            #expect(Self.messages(next, after: KWWKBridgeTests.messages(bodies[1]).count) == ["assistant Cats are soft, says the lookup.", "user Thanks."])
+            #expect(Self.imageURLs(next).isEmpty)
+        }
+    }
+
+    // MARK: Counted When Trimming (Ato 5706, Item 2)
+
+    /// Ato 5706, item 2: near the context length, the follow-up after a reply that generated images and called a tool
+    /// sends the images' holders, and the context cut counts them as they are sent. A model that sees images: the four
+    /// images (512 each, as today counts an image of a user message) do not fit with the earlier turn, which is left out,
+    /// with the cut's note and today's hint for a cut against the request before; the next turn keeps the cut. A model that
+    /// does not: only the holders' texts go, they fit, and nothing is left out.
+    @Test(arguments: [true, false]) @MainActor
+    func `near the context length, a follow-up's generated images are counted, for a model that sees them only`(visual: Bool) async throws {
+        typealias P = FDConvPromptCacheTests
+        let lookup = PromptCacheTools.StubTool("lookup", strict: false) { _ in .init(text: "Cats are soft.") }
+        let call: [String: Any] = ["index": 0, "id": "call_1", "type": "function", "function": ["name": "lookup", "arguments": #"{"query":"cats"}"#]]
+        let painted = [
+            Script.chunk(["role": "assistant", "content": "Drawing four, then looking it up."]), Script.chunk(["images": [13, 14, 15, 16].map { Self.image($0) }]),
+            Script.chunk(["tool_calls": [call]]), Script.chunk([:], finish: "tool_calls"), Script.done,
+        ]
+        let script = Script([
+            .stream(Script.text(P.long("Answer A"))), .stream(painted), .stream(Script.text("Cats are soft, says the lookup.")),
+            .stream(Script.text("You are welcome.")),
+        ])
+        try await S.run(tools: [lookup], capabilities: visual ? [.tool, .visual] : [.tool], context: .short_4k, script: script) { h in
+            try await h.sendAndWait(P.long("Topic A"), tools: true)
+            try await h.sendAndWait("Draw four cats and look cats up.", tools: true)
+            let bodies = h.script.bodies
+            try #require(bodies.count == 3, "\(h.rows)")
+            let earlier = ["Topic A\\nword", "Answer A\\nword"]
+            let first = String(decoding: bodies[1], as: UTF8.self)
+            #expect(earlier.allSatisfy { first.contains($0) } && P.note(bodies[1]) == nil, "the first request of the turn fits")
+
+            let followUp = String(decoding: bodies[2], as: UTF8.self)
+            let image = "user [image data:image/png;base64,]"
+            let holders = Array(repeating: (visual ? [image] : []) + ["user \(Self.holder)"], count: 4).flatMap { $0 }
+            let tail = ["assistant Drawing four, then looking it up. calls call_1", "tool Cats are soft."] + holders
+            #expect(Array(Self.messages(bodies[2]).suffix(tail.count)) == tail, "\(Self.messages(bodies[2]))")
+            #expect(Self.imageURLs(bodies[2]) == (visual ? [13, 14, 15, 16].map { Self.dataURL(Self.stored($0)) } : []))
+            if visual {
+                #expect(!earlier.contains { followUp.contains($0) }, "the earlier turn is left out")
+                #expect(P.note(bodies[2])?.contains("user: Topic A") == true, "\(String(describing: P.note(bodies[2])))")
+                #expect(P.hints(h) == [P.contextTrimmed], "\(h.rows)")
+            } else {
+                #expect(earlier.allSatisfy { followUp.contains($0) } && P.note(bodies[2]) == nil, "nothing is left out")
+                #expect(P.hints(h).isEmpty, "\(h.rows)")
+            }
+
+            try await h.sendAndWait("Thanks.", tools: true)
+            #expect(try WireJSON.continues(bodies[2], into: #require(h.script.bodies.last)), "the next turn starts with the follow-up's request")
+            #expect(P.hints(h) == (visual ? [P.contextTrimmed] : []), "\(h.rows)")
+            for body in h.script.bodies { #expect(FDConvReviewTests.wireProblems(body).isEmpty, "\(FDConvReviewTests.wireProblems(body))") }
+        }
+    }
+
+    /// Ato 5706, item 2, on the cut itself (`KWWKContextTrim.transform`): a follow-up is estimated as it is sent, with its
+    /// holders, the image counted as today counts an image of a user message (512) for a model with `.visual` and the
+    /// holder's text for every model (the transcript as kwwk holds it counts neither). Where the follow-up fits without
+    /// the image and not with it, a model that sees images has the earlier turn left out and one that does not is sent as
+    /// it is; with nothing earlier to leave out it goes out whole, as today sends a follow-up after tool calls that does not
+    /// fit, and the turn does not fail.
+    @Test
+    func `the context cut estimates a follow-up with its holders, the image only for a model that sees it`() async throws {
+        let image = KWWKAI.ImageContent(data: Self.png(17).base64EncodedString(), mimeType: "image/png")
+        let call = KWWKAI.ToolCall(id: "call_1", name: "lookup", arguments: .object(["query": .string("cats")]))
+        func assistant(_ content: [KWWKAI.AssistantBlock], _ stopReason: KWWKAI.StopReason, _ timestamp: Int64) -> KWWKAI.Message {
+            .assistant(KWWKAI.AssistantMessage(content: content, api: "openai-completions", provider: "openai", model: "gpt-4.1", stopReason: stopReason, timestamp: timestamp))
+        }
+        let earlier: [KWWKAI.Message] = [
+            .user(KWWKAI.UserMessage(text: FDConvPromptCacheTests.long("Topic A", words: 400), timestamp: 1)),
+            assistant([.text(KWWKAI.TextContent(text: "Answer A."))], .stop, 2),
+        ]
+        let turn: [KWWKAI.Message] = [
+            .user(KWWKAI.UserMessage(text: "Draw a cat and look cats up.", timestamp: 3)),
+            assistant([.text(KWWKAI.TextContent(text: "Drawing it.")), .image(image), .toolCall(call)], .toolUse, 4),
+            .toolResult(KWWKAI.ToolResultMessage(toolCallId: "call_1", toolName: "lookup", content: [.text(KWWKAI.TextContent(text: "Cats are soft."))], timestamp: 5)),
+        ]
+        func trim(_ contextLength: Int, _ capabilities: Set<ModelCapabilities>, history: Int) -> KWWKContextTrim {
+            KWWKContextTrim(
+                contextLength: contextLength, preservesThinking: false, historyCount: history, systemParts: ["You are FlowDown."], tools: [],
+                capabilities: capabilities, reusing: nil,
+            ) { _ in }
+        }
+        func estimate(_ messages: [KWWKAI.Message]) async -> Int {
+            let probe = trim(.max, [], history: 0)
+            return await Task.detached { probe.estimate(messages, note: nil) }.value
+        }
+
+        for (messages, history) in [(earlier + turn, earlier.count), (turn, 0)] {
+            let seeing = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: [.tool, .visual])
+            let blind = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: [.tool])
+            let withImage = await estimate(seeing)
+            let withText = await estimate(blind)
+            let holdersLeftOut = await estimate(messages)
+            #expect(withImage - withText >= 512, "the holder's image, as today counts an image of a user message: \(withImage) vs \(withText)")
+            #expect(withText > holdersLeftOut, "the holder's text: \(withText) vs \(holdersLeftOut)")
+            let limit = withImage - 1
+
+            // A model without `.visual`: the holder's text only, which fits.
+            let plain = trim(limit, [.tool], history: history)
+            let plainSent = await plain.transform(messages)
+            #expect(plainSent == blind)
+            let plainRequest = plain.takeRequest()
+            #expect(!plainRequest.made && !plainRequest.overflow && plainRequest.cutId == nil)
+
+            // A model with `.visual`: the follow-up does not fit with the image.
+            let visual = trim(limit, [.tool, .visual], history: history)
+            let sent = await visual.transform(messages)
+            let request = visual.takeRequest()
+            #expect(!request.overflow, "a follow-up after tool calls never fails the turn")
+            if history > 0 {
+                #expect(request.made && request.cutId != nil, "the earlier turn is left out")
+                #expect(sent.count < seeing.count && Array(seeing.suffix(sent.count)) == sent && !sent.contains(earlier[0]), "\(sent.count) of \(seeing.count)")
+            } else {
+                #expect(!request.made && request.cutId == nil && sent == seeing, "nothing earlier to leave out: sent whole")
+            }
+        }
+    }
+
     // MARK: Never Written, Never Lost
 
     /// A partial image is never written: when kwwk asks again after the connection broke mid-reply (`streamRewind`; the
