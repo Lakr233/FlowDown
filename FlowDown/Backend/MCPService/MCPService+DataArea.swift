@@ -13,7 +13,7 @@ final class MCPDataAreaBox: @unchecked Sendable {
 
     struct PurgeReadiness: Sendable {
         let canFullPurge: Bool
-        /// Lowercased objectIds explicitly marked deleted (both remote disk markers and local pending deletes).
+        /// Lowercased objectIds explicitly confirmed on disk in `Deleted/*.fdmcp` (excludes unconfirmed local deletes).
         let deletedLowerIds: Set<String>
         /// Lowercased objectIds whose local delete is still in flight on disk (protected from premature full purge).
         let inFlightLocalDeleteLowerIds: Set<String>
@@ -132,7 +132,7 @@ final class MCPDataAreaBox: @unchecked Sendable {
             let ready = s.hasCompletedInitialLoad && s.downloadingFiles.isEmpty
             return PurgeReadiness(
                 canFullPurge: ready,
-                deletedLowerIds: s.remoteDeletedIds.union(s.localDeletedIds),
+                deletedLowerIds: s.remoteDeletedIds,
                 inFlightLocalDeleteLowerIds: s.localDeletedIds,
             )
         }

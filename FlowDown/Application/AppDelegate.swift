@@ -58,6 +58,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { DataAreaQueue.forbidsMainThreadWaits = true }
             ConversationManager.listConversationFilesAtLaunch()
             SmallFilesCoordinator.shared.startAtLaunch()
+            DataAreaSyncStatusMonitor.shared.start()
         }
         DatabaseShrinkScheduler.install()
         #if !targetEnvironment(macCatalyst)

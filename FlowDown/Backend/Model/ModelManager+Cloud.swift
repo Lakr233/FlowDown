@@ -169,6 +169,9 @@ extension ModelManager {
     }
 
     func importCloudModel(at url: URL) throws -> CloudModel {
+        if usesDataAreaForCloudModels, let area = dataAreaForCloudModels, case let .readOnly(version) = area.access {
+            throw DataAreaError.readOnly(path: area.modelsURL.path, formatVersion: version)
+        }
         let model = try PropertyListDecoder().decode(CloudModel.self, from: Data(contentsOf: url))
         let now = dateProvider()
         model.update(\.deviceId, to: Storage.deviceId)

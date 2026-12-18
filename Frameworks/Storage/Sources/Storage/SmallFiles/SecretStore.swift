@@ -302,6 +302,23 @@ public final class SecretStore: @unchecked Sendable {
         }
     }
 
+    /// Deletes ONLY local non-synchronizable FlowDown Keychain items (`kSecAttrSynchronizable = false`) across both
+    /// `wiki.qaq.flow.model-secret` and `wiki.qaq.flow.mcp-header`, keeping synchronizable iCloud Keychain items
+    /// intact for other devices and leaving unrelated services (such as local `MCPOAuthStore`) untouched.
+    /// Used by local-only `DataMaintenance.reset()`.
+    public func clearLocalFallbackSecrets() throws {
+        var firstError: KeychainError?
+        for service in [Self.modelSecretService, Self.mcpHeaderService] {
+            if case let .failure(error) = backend.deleteAll(service: service, synchronizable: false), firstError == nil {
+                firstError = error
+            }
+        }
+        if let firstError {
+            Logger.database.errorFile("[Keychain] failed to clear local fallback FlowDown secrets: \(firstError)")
+            throw firstError
+        }
+    }
+
     // MARK: Internal Helpers
 
     private func encodeJSON(_ value: some Encodable) throws -> Data {

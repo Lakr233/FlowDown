@@ -55,6 +55,20 @@ final class ConversationSessionManager {
         markSessionCompleted(conversationID)
     }
 
+    /// Cancels and closes every cached session's file engine and drops all cached sessions (used before switching
+    /// data areas, erasing all data, deleting iCloud data, or resetting so no old-area file presenter writes after).
+    @MainActor
+    func closeAndInvalidateAllSessions() {
+        let cached = Array(sessions.values)
+        sessions.removeAll()
+        pendingRefresh.removeAll()
+        for session in cached {
+            session.engine?.close()
+            session.cancelCurrentTask {}
+            markSessionCompleted(session.id)
+        }
+    }
+
     private func handleMessageChanged(_ notification: Notification) {
         guard let info = notification.userInfo?[SyncEngine.MessageNotificationKey] as? MessageNotificationInfo else {
             logger.infoFile("MessageChanged without detail; refreshing all cached sessions")

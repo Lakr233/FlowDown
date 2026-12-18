@@ -58,7 +58,12 @@ struct DataAreaSetupTests {
             #expect(try Data(contentsOf: area.formatURL) == Data(#"{"version":1}"#.utf8))
             #expect(F.exists(area.conversationsURL) && F.exists(area.deletedURL))
             #expect(area.conversationsURL.lastPathComponent == "Conversations" && area.deletedURL.lastPathComponent == "Deleted")
-            #expect(try Self.state(sandbox) == DataAreaState(kind: area.kind, identity: area.identity, formatVersion: 1))
+            #expect(try Self.state(sandbox) == DataAreaState(
+                kind: area.kind,
+                identity: area.identity,
+                formatVersion: 1,
+                ubiquityIdentityToken: choice.iCloud && choice.syncEnabled ? Sandbox.tokenA : nil,
+            ))
             #expect(result.state == (try Self.state(sandbox)) && result.rootChange == nil, "the first launch has nothing to compare with")
             #expect(DataAreaRegistry.area(containing: area.conversationsURL.appendingPathComponent("x.fdconv")) === area)
             #expect(FDConvStore.localStateFolder(forRoot: area.conversationsURL).path == sandbox.directories.local.path)

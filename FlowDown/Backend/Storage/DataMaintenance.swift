@@ -8,6 +8,96 @@ import UIKit
 import ZIPFoundation
 
 enum DataMaintenance {
+    /// Injectable targets used by unit tests to exercise `reset()` end-to-end inside an isolated sandbox without
+    /// wiping the host test runner or calling `exit(0)`.
+    struct ResetTargets: @unchecked Sendable {
+        let documents: [URL]
+        let library: [URL]
+        let temporary: URL
+        let databaseDir: URL
+        let defaults: UserDefaults
+        let domain: String
+        let cleanCaches: @Sendable () -> Void
+        let sdbReset: @Sendable () -> Void
+
+        init(
+            documents: [URL],
+            library: [URL],
+            temporary: URL,
+            databaseDir: URL,
+            defaults: UserDefaults,
+            domain: String,
+            cleanCaches: @escaping @Sendable () -> Void = { DataMaintenance.cleanCaches() },
+            sdbReset: @escaping @Sendable () -> Void,
+        ) {
+            self.documents = documents
+            self.library = library
+            self.temporary = temporary
+            self.databaseDir = databaseDir
+            self.defaults = defaults
+            self.domain = domain
+            self.cleanCaches = cleanCaches
+            self.sdbReset = sdbReset
+        }
+    }
+
+    private struct Hooks {
+        var secretStore: SecretStore = .shared
+        var appGroupCloudModelsURL: @Sendable () -> URL? = { AppGroup.sharedCloudModelsURL }
+        var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
+        var evaluationDeleteHandler: @Sendable () throws -> Void = { try EvaluationSessionManager.shared.deleteAll() }
+        var iCloudAreaRootProvider: (@Sendable () -> URL?)?
+        var legacyCloudKitDeleteHandler: (@Sendable (Duration) async throws -> Void)?
+        var resetTargetsProvider: (@Sendable () -> ResetTargets)?
+        var terminationHandler: (@MainActor () -> Void)?
+    }
+
+    private static let hooks = OSAllocatedUnfairLock(initialState: Hooks())
+
+    static var secretStore: SecretStore {
+        get { hooks.withLock { $0.secretStore } }
+        set { hooks.withLock { $0.secretStore = newValue } }
+    }
+
+    static var appGroupCloudModelsURL: @Sendable () -> URL? {
+        get { hooks.withLock { $0.appGroupCloudModelsURL } }
+        set { hooks.withLock { $0.appGroupCloudModelsURL = newValue } }
+    }
+
+    static var localModelDirProvider: @Sendable () -> URL {
+        get { hooks.withLock { $0.localModelDirProvider } }
+        set { hooks.withLock { $0.localModelDirProvider = newValue } }
+    }
+
+    static var evaluationDeleteHandler: @Sendable () throws -> Void {
+        get { hooks.withLock { $0.evaluationDeleteHandler } }
+        set { hooks.withLock { $0.evaluationDeleteHandler = newValue } }
+    }
+
+    static var iCloudAreaRootProvider: (@Sendable () -> URL?)? {
+        get { hooks.withLock { $0.iCloudAreaRootProvider } }
+        set { hooks.withLock { $0.iCloudAreaRootProvider = newValue } }
+    }
+
+    static var legacyCloudKitDeleteHandler: (@Sendable (Duration) async throws -> Void)? {
+        get { hooks.withLock { $0.legacyCloudKitDeleteHandler } }
+        set { hooks.withLock { $0.legacyCloudKitDeleteHandler = newValue } }
+    }
+
+    static var resetTargetsProvider: (@Sendable () -> ResetTargets)? {
+        get { hooks.withLock { $0.resetTargetsProvider } }
+        set { hooks.withLock { $0.resetTargetsProvider = newValue } }
+    }
+
+    static var terminationHandler: (@MainActor () -> Void)? {
+        get { hooks.withLock { $0.terminationHandler } }
+        set { hooks.withLock { $0.terminationHandler = newValue } }
+    }
+
+    static func resetHooksForTesting() {
+        hooks.withLock { $0 = Hooks() }
+    }
+
     @MainActor
     static func cleanUp() {
         cleanCaches()
@@ -34,14 +124,85 @@ enum DataMaintenance {
     }
 
     static func eraseAllData() async throws {
-        let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
-        do { try sdb.eraseAllData() } catch {
+        guard ConversationSessionManager.usesConversationFile() else {
+            let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
+            do { try sdb.eraseAllData() } catch {
+                await reloadAfterErase(erasedConversations: erased)
+                throw error
+            }
+            removeContents(of: localModelDirProvider())
+            try? evaluationDeleteHandler()
             await reloadAfterErase(erasedConversations: erased)
-            throw error
+            return
         }
-        removeContents(of: ModelManager.shared.localModelDir)
-        try? EvaluationSessionManager.shared.deleteAll()
-        await reloadAfterErase(erasedConversations: erased)
+
+        try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
+            let sdbConversationIds = sdb.conversationList().map(\.id)
+            let sdbCloudModelIds = sdb.cloudModelList().map(\.objectId)
+            let sdbMCPServerIds = sdb.modelContextServerList().map(\.objectId)
+            let sdbTemplateIds = sdb.templateList().map(\.objectId)
+            let activeArea = resolveActiveDataArea()
+
+            await MainActor.run {
+                ChatSelection.shared.select(.none)
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            }
+            await ConversationManager.shared.files.resetAndStopReconciler()
+            await SmallFilesCoordinator.shared.deactivate()
+            await DataAreaQueue.drainAllQueues()
+
+            if let activeArea, case let .readOnly(version) = activeArea.access {
+                await ConversationManager.switchDataArea(to: activeArea)
+                await SmallFilesCoordinator.shared.activate(area: activeArea)
+                await reloadAfterErase(erasedConversations: [])
+                throw DataAreaError.readOnly(path: activeArea.rootURL.path, formatVersion: version)
+            }
+
+            let store = secretStore
+            let localModelsURL = localModelDirProvider()
+            let appGroupModelsURL = appGroupCloudModelsURL()
+            let deleteEvaluations = evaluationDeleteHandler
+
+            do {
+                if let area = activeArea {
+                    try await DataAreaQueue.shared.perform {
+                        try eraseDataAreaOnQueue(
+                            area,
+                            knownConversationIds: erased + sdbConversationIds,
+                            knownModelIds: sdbCloudModelIds,
+                            knownMCPIds: sdbMCPServerIds,
+                            knownTemplateIds: sdbTemplateIds,
+                        )
+                    }
+                }
+                // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
+                // leaving unrelated services such as `MCPOAuthStore` untouched.
+                try store.clearAllFlowDownSecrets()
+                removeContents(of: localModelsURL)
+                if let appGroupModelsURL {
+                    removeContents(of: appGroupModelsURL)
+                }
+                try? deleteEvaluations()
+            } catch {
+                if let area = activeArea {
+                    await ConversationManager.switchDataArea(to: area)
+                    await SmallFilesCoordinator.shared.activate(area: area)
+                }
+                await reloadAfterErase(erasedConversations: erased)
+                _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                throw error
+            }
+
+            // Leave `Objects.db` untouched (read-only until 6.1), re-attach managers to the clean active area,
+            // and refresh UI lists on the main actor.
+            if let area = activeArea {
+                await ConversationManager.switchDataArea(to: area)
+                await SmallFilesCoordinator.shared.activate(area: area)
+            }
+            await reloadAfterErase(erasedConversations: erased)
+            _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+        }
     }
 
     @MainActor
@@ -55,30 +216,142 @@ enum DataMaintenance {
         ChatTemplateManager.shared.reloadFromStorage()
     }
 
-    static func deleteICloudData(timeout: Duration = .seconds(60)) async throws {
-        let confirmation = ZoneDeletionConfirmation()
-        let observer = NotificationCenter.default.addObserver(forName: SyncEngine.ServerDataDeleted, object: nil, queue: nil) { notification in
-            if notification.userInfo?["success"] as? Bool == true {
-                confirmation.finish(.success(()))
+    static func deleteICloudData(timeout: Duration = .seconds(60), willReset: Bool = false) async throws {
+        guard ConversationSessionManager.usesConversationFile() else {
+            try await deleteLegacyCloudKitZone(timeout: timeout)
+            return
+        }
+
+        try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            let activeArea = resolveActiveDataArea()
+            let wasUsingICloud = activeArea?.kind == .iCloud
+            if wasUsingICloud {
+                await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            }
+
+            let iCloudRoot: URL?
+            if let customProvider = iCloudAreaRootProvider {
+                iCloudRoot = customProvider()
+            } else if wasUsingICloud, let activeArea {
+                iCloudRoot = activeArea.rootURL
             } else {
-                confirmation.finish(.failure(notification.userInfo?["error"] as? Error ?? CKError(.internalError)))
+                iCloudRoot = try? await DataAreaQueue.shared.perform {
+                    let env = FDConvDataArea.currentEnvironment(syncEnabled: true)
+                    return env.ubiquityContainer?.appendingPathComponent(
+                        DataAreaLayout.iCloudFolderName(isDebug: env.isDebug),
+                        isDirectory: true,
+                    )
+                }
+            }
+
+            if wasUsingICloud {
+                FDConvDataArea.clearActiveArea()
+            }
+
+            if let iCloudRoot {
+                try await DataAreaQueue.shared.perform {
+                    guard FileManager.default.fileExists(atPath: iCloudRoot.path) else { return }
+                    try DataAreaFiles.writing(iCloudRoot, options: .forDeleting) { actual in
+                        guard FileManager.default.fileExists(atPath: actual.path) else { return }
+                        try FileManager.default.removeItem(at: actual)
+                    }
+                }
+                DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: iCloudRoot)
+            }
+
+            // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
+            // leaving `LocalData/` and `MCPOAuthStore` untouched.
+            try secretStore.clearAllFlowDownSecrets()
+
+            // Also delete legacy 5.x CloudKit zone (table section 7): treat missing zone / unauthenticated
+            // states as already clean so legacy CloudKit never blocks file-based iCloud deletion.
+            if let legacyHook = legacyCloudKitDeleteHandler {
+                do {
+                    try await legacyHook(timeout)
+                } catch where isBenignLegacyCloudKitDeleteError(error) {
+                    Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
+                }
+            } else if SyncEngine.isCloudSyncSupported {
+                do {
+                    try await deleteLegacyCloudKitZone(timeout: timeout)
+                } catch where isBenignLegacyCloudKitDeleteError(error) {
+                    Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
+                }
+            }
+
+            if wasUsingICloud, !willReset {
+                // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
+                // operational without immediately recreating `<container>/FlowDown/`.
+                SyncEngine.setSyncEnabled(false)
+                if let next = try? await DataAreaQueue.shared.perform({
+                    let directories = try FDConvDataArea.directoriesProvider()
+                    let environment = FDConvDataArea.currentEnvironment(syncEnabled: false)
+                    return try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
+                }) {
+                    await DataAreaSwitchCoordinator.shared.activateArea(next.area)
+                } else {
+                    await MainActor.run {
+                        ConversationManager.shared.scanAll()
+                        ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+                        MCPService.shared.updateFromDatabase()
+                        ChatTemplateManager.shared.reloadFromStorage()
+                    }
+                }
+                _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
             }
         }
-        defer { NotificationCenter.default.removeObserver(observer) }
-        try await syncEngine.deleteServerData()
-        try await confirmation.wait(timeout: timeout)
     }
 
     @MainActor
     static func reset() async {
-        try? await syncEngine.stopSyncIfNeeded()
-        SyncEngine.resetCachedState()
-        cleanCaches()
-        ConversationManager.shared.clearRichEditorObject()
-        resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
-        removeAppFiles(keeping: [sdb.databaseDir])
-        sdb.reset()
-        terminateApplication()
+        guard ConversationSessionManager.usesConversationFile() else {
+            try? await syncEngine.stopSyncIfNeeded()
+            SyncEngine.resetCachedState()
+            cleanCaches()
+            ConversationManager.shared.clearRichEditorObject()
+            resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
+            removeAppFiles(keeping: [sdb.databaseDir])
+            sdb.reset()
+            terminateOrInvokeHook()
+            return
+        }
+
+        await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            FDConvDataArea.clearActiveArea()
+            try? await syncEngine.stopSyncIfNeeded()
+            SyncEngine.resetCachedState()
+            // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset
+            // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
+            try? secretStore.clearLocalFallbackSecrets()
+            let targets = resetTargetsProvider?()
+            if let targets {
+                targets.cleanCaches()
+            } else {
+                cleanCaches()
+            }
+            await MainActor.run {
+                ConversationManager.shared.clearRichEditorObject()
+            }
+            if let appGroupModelsURL = appGroupCloudModelsURL() {
+                removeContents(of: appGroupModelsURL)
+            }
+            if let targets {
+                resetSettings(defaults: targets.defaults, domain: targets.domain)
+                removeAppFiles(
+                    documents: targets.documents,
+                    library: targets.library,
+                    temporary: targets.temporary,
+                    keeping: [targets.databaseDir],
+                )
+                targets.sdbReset()
+            } else {
+                resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
+                removeAppFiles(keeping: [sdb.databaseDir])
+                sdb.reset()
+            }
+        }
+        terminateOrInvokeHook()
     }
 
     @MainActor
@@ -86,7 +359,7 @@ enum DataMaintenance {
         try? await syncEngine.stopSyncIfNeeded()
         SyncEngine.resetCachedState()
         DatabaseRecovery.main.schedule(candidate)
-        terminateApplication()
+        terminateOrInvokeHook()
     }
 
     static func resetSettings(defaults: UserDefaults, domain: String) {
@@ -102,6 +375,161 @@ enum DataMaintenance {
     ) {
         let preferences = library.map { $0.appendingPathComponent("Preferences", isDirectory: true) }
         for directory in documents + library + [temporary] { removeContents(of: directory, keeping: preferences + kept) }
+    }
+
+    // MARK: 6.0 Internals
+
+    private static func resolveActiveDataArea() -> (any DataArea)? {
+        if let area = SmallFilesCoordinator.shared.activeArea {
+            return area
+        }
+        if let area = FDConvDataArea.activeArea {
+            return area
+        }
+        if let root = FDConvSession.packageRootWithoutWaiting(), let area = DataAreaRegistry.area(containing: root) {
+            return area
+        }
+        return nil
+    }
+
+    private static func eraseDataAreaOnQueue(
+        _ area: any DataArea,
+        knownConversationIds: [String],
+        knownModelIds: [String],
+        knownMCPIds: [String],
+        knownTemplateIds: [String],
+    ) throws {
+        let nowMs = ConversationTimestamp.milliseconds(of: Date())
+
+        // 1. Conversations: collect real IDs from downloaded packages, in-memory list, and read-only DB overlay,
+        //    write deletion markers, and remove downloaded packages (never removing `.icloud` placeholders).
+        var conversationIds = Set<String>()
+        for id in knownConversationIds {
+            let lower = id.lowercased()
+            if ConversationDeletion.isValidMarkerConversationId(lower) {
+                conversationIds.insert(lower)
+            }
+        }
+        let packageItems = FDConvStore.packageItems(root: area.conversationsURL)
+        for item in packageItems where item.status == .downloaded {
+            if let headerId = FDConvStore.conversationId(ofPackage: item.url),
+               ConversationDeletion.isValidMarkerConversationId(headerId)
+            {
+                conversationIds.insert(headerId)
+            }
+        }
+        for id in conversationIds.sorted() {
+            let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
+            try ConversationDeletion.writeMarker(at: markerURL, deletedAt: nowMs)
+        }
+        for item in packageItems where item.status == .downloaded {
+            try DataAreaFiles.remove(item.url)
+        }
+        removeEmptyDateFolders(in: area.conversationsURL)
+
+        // 2. Small files (`Models/`, `MCP/`, `Templates/`): write deletion markers (including overlaid pre-6.0 DB IDs)
+        //    and remove downloaded files (never removing `.icloud` placeholders).
+        try eraseSmallFiles(kind: .model, in: area, extraIds: knownModelIds)
+        try eraseSmallFiles(kind: .mcp, in: area, extraIds: knownMCPIds)
+        try eraseSmallFiles(kind: .template, in: area, extraIds: knownTemplateIds)
+
+        // 3. Clear per-device local state files (`pending-deletions`, `pending-info-edits`, `ReplyDrafts`,
+        //    `secret-failures`) without touching `state.json` or `Objects.db`.
+        let localFolder = DataAreaRegistry.localFolder(for: area)
+            ?? FDConvStore.localStateFolder(forRoot: area.conversationsURL)
+        let fm = FileManager.default
+        if let localEntries = try? fm.contentsOfDirectory(at: localFolder, includingPropertiesForKeys: nil) {
+            for entry in localEntries {
+                let name = entry.lastPathComponent
+                if name == FDConvStore.pendingDeletionsFileName
+                    || name.hasPrefix("\(FDConvStore.pendingDeletionsFileName).corrupt-")
+                    || name == PendingConversationEdits.fileName
+                    || name.hasPrefix("\(PendingConversationEdits.fileName).corrupt-")
+                    || name == LocalSecretFailures.fileName
+                    || name.hasPrefix("\(LocalSecretFailures.fileName).corrupt-")
+                {
+                    try? fm.removeItem(at: entry)
+                } else if name == FDConvStore.replyDraftsFolderName {
+                    removeContents(of: entry)
+                }
+            }
+        }
+
+        // 4. Wipe active root's `index.sqlite` cache so it starts cleanly empty.
+        let indexURL = ConversationIndex.defaultFileURL(for: area)
+        for suffix in ["", "-wal", "-shm"] {
+            let fileURL = URL(fileURLWithPath: indexURL.path + suffix)
+            if fm.fileExists(atPath: fileURL.path) {
+                try? fm.removeItem(at: fileURL)
+            }
+        }
+    }
+
+    private static func eraseSmallFiles(kind: SmallFileKind, in area: any DataArea, extraIds: [String]) throws {
+        var idsByLower: [String: String] = [:]
+        for id in extraIds where SmallFileKind.isValidObjectId(id) {
+            let lower = id.lowercased()
+            if idsByLower[lower] == nil { idsByLower[lower] = id }
+        }
+        let items = DataAreaItems.list(in: kind.folderURL(in: area))
+        for item in items where !item.isDirectory {
+            if let parsed = kind.parseFileName(item.name), SmallFileKind.isValidObjectId(parsed) {
+                let lower = parsed.lowercased()
+                if idsByLower[lower] == nil { idsByLower[lower] = parsed }
+            }
+        }
+        for lower in idsByLower.keys.sorted() {
+            if let id = idsByLower[lower] {
+                try DataAreaFiles.writeSmallFile(Data(), to: kind.markerURL(in: area, id: id))
+            }
+        }
+        for item in items where !item.isDirectory && item.status == .downloaded {
+            guard kind.parseFileName(item.name) != nil else { continue }
+            try DataAreaFiles.remove(item.url)
+        }
+    }
+
+    private static func removeEmptyDateFolders(in conversationsRoot: URL) {
+        let fm = FileManager.default
+        for month in (try? fm.contentsOfDirectory(at: conversationsRoot, includingPropertiesForKeys: nil)) ?? [] {
+            for day in (try? fm.contentsOfDirectory(at: month, includingPropertiesForKeys: nil)) ?? [] {
+                _ = rmdir(day.path)
+            }
+            _ = rmdir(month.path)
+        }
+    }
+
+    private static func deleteLegacyCloudKitZone(timeout: Duration) async throws {
+        let confirmation = ZoneDeletionConfirmation()
+        let observer = NotificationCenter.default.addObserver(forName: SyncEngine.ServerDataDeleted, object: nil, queue: nil) { notification in
+            if notification.userInfo?["success"] as? Bool == true {
+                confirmation.finish(.success(()))
+            } else {
+                confirmation.finish(.failure(notification.userInfo?["error"] as? Error ?? CKError(.internalError)))
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try await syncEngine.deleteServerData()
+        try await confirmation.wait(timeout: timeout)
+    }
+
+    private static func isBenignLegacyCloudKitDeleteError(_ error: Error) -> Bool {
+        guard let ckError = error as? CKError else { return false }
+        switch ckError.code {
+        case .zoneNotFound, .unknownItem, .notAuthenticated, .userDeletedZone:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @MainActor
+    private static func terminateOrInvokeHook() {
+        if let hook = terminationHandler {
+            hook()
+        } else {
+            terminateApplication()
+        }
     }
 }
 

@@ -42,8 +42,14 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var isFullBuildPending = false
         var requestedDownloads: Set<String> = []
         var requestedMarkerDownloads: Set<String> = []
+        var unreadablePackages: Set<String> = []
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void)?
+    }
+
+    /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
+    public var unreadablePackagePaths: [String] {
+        state.withLock { $0.unreadablePackages.sorted() }
     }
 
     public init(area: any DataArea, index: ConversationIndex, scanner: (any DataAreaPackageScanner)? = nil) {
@@ -308,6 +314,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             do {
                 switch outcome {
                 case let .deleted(id):
+                    state.withLock { _ = $0.unreadablePackages.remove(relPath) }
                     try? PendingConversationEdits.remove(conversationId: id, packagePath: relPath, in: pendingFile)
                     var removals = [id]
                     if let existing, existing.id != id { removals.append(existing.id) }
@@ -320,6 +327,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     notifyChange(replacedPlaceholders: [:])
                     finish(.deleted(id: id))
                 case let .parsed(entry, messages):
+                    state.withLock { _ = $0.unreadablePackages.remove(relPath) }
                     if resurrectedIds.contains(entry.id) {
                         try index.removeDeletedId(entry.id)
                     }
@@ -339,6 +347,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     notifyChange(replacedPlaceholders: replaced)
                     finish(.indexed(id: entry.id, replacedPlaceholder: !replaced.isEmpty))
                 case .unreadable:
+                    state.withLock { _ = $0.unreadablePackages.insert(relPath) }
+                    notifyChange(replacedPlaceholders: [:])
                     finish(.unreadable)
                 }
             } catch {
@@ -488,7 +498,15 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     private func performReconcile(discovery: DataAreaDiscovery, progressive: Bool, allowCorruptionRetry: Bool) -> ReconcileStats {
         guard !isStopped else { return ReconcileStats() }
+        if area.kind == .iCloud {
+            DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
+                hasQuotaError: discovery.hasStorageQuotaError,
+                forAreaRoot: area.rootURL,
+                clearWriteErrors: false,
+            )
+        }
         var stats = ReconcileStats()
+        var discoveredUnreadable: Set<String> = []
         do {
             let existing = try index.allEntries()
             let existingDeleted = try index.allDeletedIds()
@@ -690,6 +708,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                         }
                         if deletedId != current?.id { removals.append(deletedId) }
                     case .unreadable:
+                        discoveredUnreadable.insert(pkg.relativePath)
                         continue
                     case let .parsed(entry, messages):
                         if let current, current == entry, missingAttachmentIcon {
@@ -735,6 +754,14 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
             try syncDeletedIds()
             index.markRebuildCompleted()
+
+            let snapshotUnreadable = discoveredUnreadable
+            let unreadableChanged = state.withLock { s -> Bool in
+                guard s.unreadablePackages != snapshotUnreadable else { return false }
+                s.unreadablePackages = snapshotUnreadable
+                return true
+            }
+            if unreadableChanged { stats.changed = true }
 
             if !didDeliverProgressiveInitial {
                 deliverInitialBatchIfNeeded()

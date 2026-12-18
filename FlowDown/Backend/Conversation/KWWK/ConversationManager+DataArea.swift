@@ -197,6 +197,8 @@ final class ConversationFileList: @unchecked Sendable {
     private var nextLocalInfoGeneration = 0
     /// Cached snapshot of `Local/pending-info-edits.json` overlaid onto not-downloaded conversations.
     private var pendingEdits: [PendingConversationEdit] = []
+    /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
+    private var unreadablePackages: [String] = []
     private var inUse = false
     private var launch = LaunchState.none
     private var waiting: [() -> Void] = []
@@ -246,6 +248,17 @@ final class ConversationFileList: @unchecked Sendable {
 
     /// The active SQLite index for the current data area, if any.
     var activeIndex: ConversationIndex? { lock.withLock { index } }
+
+    /// Count of unreadable `.fdconv` packages observed by the active reconciler.
+    var unreadablePackageCount: Int { lock.withLock { unreadablePackages.count } }
+
+    /// Count of not-downloaded conversations currently listed in the active data area.
+    var downloadingCount: Int {
+        lock.withLock {
+            guard inUse else { return 0 }
+            return entries.values.filter { !$0.isDownloaded }.count
+        }
+    }
 
     /// The rows with what the index/files say over them (title, icon, favourite, auto-rename), the row-less indexed
     /// conversations added, and those with a deletion marker left out, newest first. Passes rows through unchanged when
@@ -621,6 +634,7 @@ final class ConversationFileList: @unchecked Sendable {
             optimisticCreatedIds.removeAll()
             localInfoGeneration.removeAll()
             pendingEdits.removeAll()
+            unreadablePackages.removeAll()
             inUse = false
             launch = .none
             let w = waiting
@@ -704,6 +718,7 @@ final class ConversationFileList: @unchecked Sendable {
         pendingEdits edits: [PendingConversationEdit],
         activePendingDeletionPaths: Set<String> = [],
         localPendingDeletedIds: [String: Int64] = [:],
+        unreadablePackages unreadable: [String] = [],
         generation token: Int? = nil,
         beforeNotifying: () -> Void = {},
     ) {
@@ -718,7 +733,10 @@ final class ConversationFileList: @unchecked Sendable {
                     activePendingDeletionPaths: activePendingDeletionPaths,
                     seedLocalPendingDeletedIds: localPendingDeletedIds,
                 )
+                unreadablePackages = unreadable
                 inUse = true
+            } else {
+                unreadablePackages = []
             }
             launch = .listed
             defer { waiting.removeAll() }
@@ -737,6 +755,7 @@ final class ConversationFileList: @unchecked Sendable {
         deletedIds markers: Set<String> = [],
         pendingEdits edits: [PendingConversationEdit],
         activePendingDeletionPaths: Set<String> = [],
+        unreadablePackages unreadable: [String] = [],
         generation token: Int? = nil,
     ) -> Bool {
         ConversationIcon.prewarmEmojis(Self.emojisIn(found, edits))
@@ -748,6 +767,7 @@ final class ConversationFileList: @unchecked Sendable {
                 pendingEdits: edits,
                 activePendingDeletionPaths: activePendingDeletionPaths,
             )
+            unreadablePackages = unreadable
             inUse = true
             return true
         }
@@ -908,97 +928,137 @@ extension ConversationManager {
                 return
             }
 
-            let indexURL = ConversationIndex.defaultFileURL(for: area)
-            let pendingFile = PendingConversationEdits.fileURL(root: root)
-            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: root)
-            let index: ConversationIndex
-            do {
-                index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
-            } catch {
-                Logger.app.errorFile("[Index] cannot open conversation index at \(indexURL.path): \(error)")
-                DispatchQueue.main.async {
-                    shared.files.adopt(indexEntries: nil, pendingEdits: [], generation: token) { shared.scanAll() }
-                }
-                return
-            }
+            attachDataAreaOnBackground(area: area, token: token, scannerFactory: scannerFactory, onAdopted: nil)
+        }
+    }
 
-            let scanner = scannerFactory?(area) ?? DataAreaPackageScanners.make(for: area)
-            let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
-            guard shared.files.attach(reconciler: reconciler, index: index, generation: token) else { return }
-
-            let readPendingDeletionState: @Sendable () -> (ids: [String: Int64], paths: Set<String>) = {
-                let entries = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
-                var ids: [String: Int64] = [:]
-                var paths: Set<String> = []
-                for entry in entries where entry.marked {
-                    ids[entry.conversationId] = entry.deletedAt ?? .max
-                    if entry.isPlaceholder, !entry.package.isEmpty {
-                        paths.insert(entry.package)
-                    }
-                }
-                return (ids, paths)
-            }
-
-            let onChange: @Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void = { entries, deleted, replaced in
-                let pending = PendingConversationEdits.all(in: pendingFile)
-                let pendingDel = readPendingDeletionState()
-                DispatchQueue.main.async {
-                    shared.applyIndexUpdate(
-                        entries: entries,
-                        deletedIds: deleted,
-                        pendingEdits: pending,
-                        activePendingDeletionPaths: pendingDel.paths,
-                        replacedPlaceholders: replaced,
-                        generation: token,
-                    )
+    /// Switches `ConversationManager` live to `area` (step 3, commit 6): stops any previous reconciler, opens the new
+    /// per-root `index.sqlite`, starts background reconciliation, and awaits the initial index adoption without
+    /// blocking the main thread.
+    static func switchDataArea(to area: any DataArea) async {
+        await shared.files.resetAndStopReconciler()
+        let token = shared.files.startListing()
+        let scannerFactory = makePackageScanner
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                attachDataAreaOnBackground(area: area, token: token, scannerFactory: scannerFactory) {
+                    continuation.resume()
                 }
             }
+        }
+    }
 
-            if !index.needsFullRebuild {
-                let cached = (try? index.allEntries()) ?? []
-                let deleted = (try? index.allDeletedIds()) ?? []
-                let pending = PendingConversationEdits.all(in: pendingFile)
-                let pendingDel = readPendingDeletionState()
-                DispatchQueue.main.async {
-                    guard shared.files.isCurrentGeneration(token) else { return }
-                    shared.files.adopt(
-                        indexEntries: cached,
-                        deletedIds: deleted,
-                        pendingEdits: pending,
-                        activePendingDeletionPaths: pendingDel.paths,
-                        localPendingDeletedIds: pendingDel.ids,
-                        generation: token,
-                    ) { shared.scanAll() }
-                    Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
-                    reconciler.start(
-                        initialFullBuild: false,
-                        beforeFirstScan: { FDConvSession.removeDeletedPackages() },
-                        onInitialBatch: nil,
-                        onChange: onChange,
-                    )
+    private static func attachDataAreaOnBackground(
+        area: any DataArea,
+        token: Int,
+        scannerFactory: (@Sendable (any DataArea) -> any DataAreaPackageScanner)?,
+        onAdopted: (@Sendable () -> Void)?,
+    ) {
+        let root = area.conversationsURL
+        let indexURL = ConversationIndex.defaultFileURL(for: area)
+        let pendingFile = PendingConversationEdits.fileURL(root: root)
+        let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: root)
+        let index: ConversationIndex
+        do {
+            index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
+        } catch {
+            Logger.app.errorFile("[Index] cannot open conversation index at \(indexURL.path): \(error)")
+            DispatchQueue.main.async {
+                shared.files.adopt(indexEntries: nil, pendingEdits: [], generation: token) { shared.scanAll() }
+                onAdopted?()
+            }
+            return
+        }
+
+        let scanner = scannerFactory?(area) ?? DataAreaPackageScanners.make(for: area)
+        let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
+        guard shared.files.attach(reconciler: reconciler, index: index, generation: token) else {
+            onAdopted?()
+            return
+        }
+
+        let readPendingDeletionState: @Sendable () -> (ids: [String: Int64], paths: Set<String>) = {
+            let entries = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
+            var ids: [String: Int64] = [:]
+            var paths: Set<String> = []
+            for entry in entries where entry.marked {
+                ids[entry.conversationId] = entry.deletedAt ?? .max
+                if entry.isPlaceholder, !entry.package.isEmpty {
+                    paths.insert(entry.package)
                 }
-            } else {
-                reconciler.start(
-                    initialFullBuild: true,
-                    beforeFirstScan: { FDConvSession.removeDeletedPackages() },
-                    onInitialBatch: { entries, deleted in
-                        let pending = PendingConversationEdits.all(in: pendingFile)
-                        let pendingDel = readPendingDeletionState()
-                        DispatchQueue.main.async {
-                            shared.files.adopt(
-                                indexEntries: entries,
-                                deletedIds: deleted,
-                                pendingEdits: pending,
-                                activePendingDeletionPaths: pendingDel.paths,
-                                localPendingDeletedIds: pendingDel.ids,
-                                generation: token,
-                            ) { shared.scanAll() }
-                            Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
-                        }
-                    },
-                    onChange: onChange,
+            }
+            return (ids, paths)
+        }
+
+        let onChange: @Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void = { [weak reconciler] entries, deleted, replaced in
+            let pending = PendingConversationEdits.all(in: pendingFile)
+            let pendingDel = readPendingDeletionState()
+            let unreadable = reconciler?.unreadablePackagePaths ?? []
+            DispatchQueue.main.async {
+                shared.applyIndexUpdate(
+                    entries: entries,
+                    deletedIds: deleted,
+                    pendingEdits: pending,
+                    activePendingDeletionPaths: pendingDel.paths,
+                    unreadablePackages: unreadable,
+                    replacedPlaceholders: replaced,
+                    generation: token,
                 )
             }
+        }
+
+        if !index.needsFullRebuild {
+            let cached = (try? index.allEntries()) ?? []
+            let deleted = (try? index.allDeletedIds()) ?? []
+            let pending = PendingConversationEdits.all(in: pendingFile)
+            let pendingDel = readPendingDeletionState()
+            DispatchQueue.main.async {
+                guard shared.files.isCurrentGeneration(token) else {
+                    onAdopted?()
+                    return
+                }
+                shared.files.adopt(
+                    indexEntries: cached,
+                    deletedIds: deleted,
+                    pendingEdits: pending,
+                    activePendingDeletionPaths: pendingDel.paths,
+                    localPendingDeletedIds: pendingDel.ids,
+                    unreadablePackages: reconciler.unreadablePackagePaths,
+                    generation: token,
+                ) { shared.scanAll() }
+                Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
+                reconciler.start(
+                    initialFullBuild: false,
+                    beforeFirstScan: { FDConvSession.removeDeletedPackages() },
+                    onInitialBatch: nil,
+                    onChange: onChange,
+                )
+                onAdopted?()
+            }
+        } else {
+            reconciler.start(
+                initialFullBuild: true,
+                beforeFirstScan: { FDConvSession.removeDeletedPackages() },
+                onInitialBatch: { [weak reconciler] entries, deleted in
+                    let pending = PendingConversationEdits.all(in: pendingFile)
+                    let pendingDel = readPendingDeletionState()
+                    let unreadable = reconciler?.unreadablePackagePaths ?? []
+                    DispatchQueue.main.async {
+                        shared.files.adopt(
+                            indexEntries: entries,
+                            deletedIds: deleted,
+                            pendingEdits: pending,
+                            activePendingDeletionPaths: pendingDel.paths,
+                            localPendingDeletedIds: pendingDel.ids,
+                            unreadablePackages: unreadable,
+                            generation: token,
+                        ) { shared.scanAll() }
+                        Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
+                        onAdopted?()
+                    }
+                },
+                onChange: onChange,
+            )
         }
     }
 
@@ -1009,6 +1069,7 @@ extension ConversationManager {
         deletedIds: Set<String> = [],
         pendingEdits: [PendingConversationEdit],
         activePendingDeletionPaths: Set<String> = [],
+        unreadablePackages: [String] = [],
         replacedPlaceholders: [String: String],
         generation token: Int? = nil,
     ) {
@@ -1017,6 +1078,7 @@ extension ConversationManager {
             deletedIds: deletedIds,
             pendingEdits: pendingEdits,
             activePendingDeletionPaths: activePendingDeletionPaths,
+            unreadablePackages: unreadablePackages,
             generation: token,
         ) else { return }
         scanAll()
@@ -1031,6 +1093,12 @@ extension ConversationManager {
             }
         }
     }
+
+    /// Count of unreadable `.fdconv` packages observed in the active data area.
+    var unreadableConversationCount: Int { files.unreadablePackageCount }
+
+    /// Count of conversations currently downloading from iCloud in the active data area.
+    var downloadingConversationCount: Int { files.downloadingCount }
 
     /// Whether the conversation is currently not downloaded from iCloud (shown with date + downloading state in the list).
     func isConversationDownloading(_ identifier: Conversation.ID) -> Bool {

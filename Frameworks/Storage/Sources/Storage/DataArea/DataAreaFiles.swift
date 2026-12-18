@@ -147,6 +147,16 @@ public final class DataAreaQueue: @unchecked Sendable {
     public static func offMain<T>(_ operation: @autoclosure () -> String = "file work", _ work: () throws -> T) throws -> T {
         Thread.isMainThread ? try shared.run(operation(), work) : try work()
     }
+
+    /// Awaits all work currently enqueued on `shared` and every active conversation/small-file queue without blocking
+    /// the caller's thread (used before switching data areas, erasing data, or resetting).
+    public static func drainAllQueues() async {
+        _ = try? await shared.perform {}
+        let snapshot = queues.withLock { Array($0.values) }
+        for queue in snapshot {
+            _ = try? await queue.perform {}
+        }
+    }
 }
 
 /// The work `DataAreaQueue.run` hands to its queue, and its result. The work is let go of as soon as it ran, before the
@@ -258,6 +268,13 @@ public enum DataAreaFiles {
             case let .read(url, _), let .write(url, _), let .readWrite(_, url), let .move(_, url): url.path
             }
         }
+
+        var writeDestination: URL? {
+            switch self {
+            case .read: nil
+            case let .write(url, _), let .readWrite(_, url), let .move(_, url): url
+            }
+        }
     }
 
     /// Runs `body` inside the coordinated access, with the URLs to use (the first and second item; the same URL twice for
@@ -291,9 +308,25 @@ public enum DataAreaFiles {
         case let .move(source, destination):
             coordinator.coordinate(writingItemAt: source, options: .forMoving, writingItemAt: destination, options: .forReplacing, error: &coordinationError) { access($0, $1) }
         }
-        if let coordinationError { throw coordinationError }
+        if let coordinationError {
+            if let destination = request.writeDestination {
+                DataAreaStorageQuotaTracker.shared.recordWriteError(coordinationError, for: destination)
+            }
+            throw coordinationError
+        }
         guard let result else { throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: request.path]) }
-        return try result.get()
+        do {
+            let value = try result.get()
+            if let destination = request.writeDestination {
+                DataAreaStorageQuotaTracker.shared.recordWriteSuccess(for: destination)
+            }
+            return value
+        } catch {
+            if let destination = request.writeDestination {
+                DataAreaStorageQuotaTracker.shared.recordWriteError(error, for: destination)
+            }
+            throw error
+        }
     }
 
     // MARK: Files

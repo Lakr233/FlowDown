@@ -44,15 +44,19 @@ public struct DataAreaDiscovery: Equatable, Sendable {
     /// Lowercased conversation ids whose deletion marker in `Deleted/` is in iCloud and not downloaded yet
     /// (download is requested; never applied as deleted until downloaded).
     public var undownloadedDeletedIds: Set<String>
+    /// True when `NSMetadataQuery` reported a storage-quota uploading error on any item in the data area.
+    public var hasStorageQuotaError: Bool
 
     public init(
         packages: [DataAreaPackageSnapshot] = [],
         deletedIds: Set<String> = [],
         undownloadedDeletedIds: Set<String> = [],
+        hasStorageQuotaError: Bool = false,
     ) {
         self.packages = packages
         self.deletedIds = deletedIds
         self.undownloadedDeletedIds = undownloadedDeletedIds
+        self.hasStorageQuotaError = hasStorageQuotaError
     }
 }
 
@@ -329,12 +333,22 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         public let downloadingStatus: String?
         public let fileSize: Int64?
         public let modificationDate: Date?
+        /// Whether `NSMetadataUbiquitousItemUploadingErrorKey` indicates an iCloud storage quota error.
+        public let isQuotaError: Bool
 
-        public init(url: URL, downloadingStatus: String?, fileSize: Int64? = nil, modificationDate: Date? = nil) {
+        public init(
+            url: URL,
+            downloadingStatus: String?,
+            fileSize: Int64? = nil,
+            modificationDate: Date? = nil,
+            uploadingError: Error? = nil,
+            isQuotaError: Bool = false,
+        ) {
             self.url = url
             self.downloadingStatus = downloadingStatus
             self.fileSize = fileSize
             self.modificationDate = modificationDate
+            self.isQuotaError = isQuotaError || DataAreaStorageQuotaError.isQuotaError(uploadingError)
         }
     }
 
@@ -443,10 +457,22 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
             let size = (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.int64Value
             let modDate = item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
-            return MetadataItemSnapshot(url: url, downloadingStatus: status, fileSize: size, modificationDate: modDate)
+            let uploadingError = item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error
+            return MetadataItemSnapshot(
+                url: url,
+                downloadingStatus: status,
+                fileSize: size,
+                modificationDate: modDate,
+                uploadingError: uploadingError,
+            )
         }
         query.enableUpdates()
         let discovery = Self.discovery(from: snapshots, conversationsURL: conversationsURL, deletedURL: deletedURL)
+        DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
+            hasQuotaError: discovery.hasStorageQuotaError,
+            forAreaRoot: conversationsURL.deletingLastPathComponent(),
+            clearWriteErrors: !discovery.hasStorageQuotaError,
+        )
         callback(discovery)
     }
 
@@ -456,14 +482,21 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         conversationsURL: URL,
         deletedURL: URL,
     ) -> DataAreaDiscovery {
+        let areaPrefix = normalizedPrefix(of: conversationsURL.deletingLastPathComponent())
         let convPrefix = normalizedPrefix(of: conversationsURL)
         let delPrefix = normalizedPrefix(of: deletedURL)
         var deletedIds: Set<String> = []
         var undownloadedDeletedIds: Set<String> = []
         var byPath: [String: DataAreaPackageSnapshot] = [:]
+        var hasStorageQuotaError = false
 
         for item in items {
             let resolvedPath = item.url.standardizedFileURL.resolvingSymlinksInPath().path
+            if item.isQuotaError,
+               resolvedPath.hasPrefix(areaPrefix) || resolvedPath.hasPrefix(convPrefix) || resolvedPath.hasPrefix(delPrefix)
+            {
+                hasStorageQuotaError = true
+            }
             if resolvedPath.hasPrefix(delPrefix) {
                 let rel = String(resolvedPath.dropFirst(delPrefix.count))
                 guard !rel.isEmpty, !rel.contains("/") else { continue }
@@ -533,7 +566,12 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             }
         }
         let sorted = byPath.values.sorted(by: LocalDirectoryPackageScanner.isNewerPackage)
-        return DataAreaDiscovery(packages: sorted, deletedIds: deletedIds, undownloadedDeletedIds: undownloadedDeletedIds)
+        return DataAreaDiscovery(
+            packages: sorted,
+            deletedIds: deletedIds,
+            undownloadedDeletedIds: undownloadedDeletedIds,
+            hasStorageQuotaError: hasStorageQuotaError,
+        )
     }
 
     private static func normalizedPrefix(of url: URL) -> String {

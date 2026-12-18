@@ -268,7 +268,14 @@ final class WelcomeSyncPage: UIViewController {
         #if DEBUG
             if let fixture = env[fixtureKey] { return offersSync(supported: true, enabled: SyncEngine.isSyncEnabled, accountStatus: fixture == "available" ? .available : nil) }
         #endif
-        guard SyncEngine.isCloudSyncSupported, !SyncEngine.isSyncEnabled, env["XCTestConfigurationFilePath"] == nil else { return false }
+        guard !SyncEngine.isSyncEnabled, env["XCTestConfigurationFilePath"] == nil else { return false }
+        if ConversationSessionManager.usesConversationFile() {
+            let areaEnv = await Task.detached(priority: .userInitiated) {
+                FDConvDataArea.currentEnvironment(syncEnabled: true)
+            }.value
+            return areaEnv.ubiquityContainer != nil && areaEnv.ubiquityIdentityToken != nil
+        }
+        guard SyncEngine.isCloudSyncSupported else { return false }
         let status = await accountStatus(timeout: timeout)
         return offersSync(supported: SyncEngine.isCloudSyncSupported, enabled: SyncEngine.isSyncEnabled, accountStatus: status)
     }
@@ -334,9 +341,15 @@ final class WelcomeSyncPage: UIViewController {
 
     private func enableSync() {
         SyncEngine.setSyncEnabled(true)
-        Task {
-            try? await syncEngine.stopSyncIfNeeded()
-            try? await syncEngine.reloadDataForcefully()
+        if ConversationSessionManager.usesConversationFile() {
+            Task {
+                _ = try? await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
+            }
+        } else {
+            Task {
+                try? await syncEngine.stopSyncIfNeeded()
+                try? await syncEngine.reloadDataForcefully()
+            }
         }
         flow.showCaution(replacing: self)
     }

@@ -15,6 +15,8 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
         var localDeletedIds: Set<String> = []
         /// Corrupt `.fdtemplate` filenames with no valid conflict version.
         var unreadableFiles: [String] = []
+        /// Filenames of `.fdtemplate` files currently downloading from iCloud.
+        var downloadingFiles: [String] = []
         /// Lowercased UUID string -> monotonic generation while a local write is in flight.
         var pendingWriteGeneration: [String: Int] = [:]
         var nextWriteGeneration = 0
@@ -26,6 +28,10 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
         state.withLock { $0.unreadableFiles }
     }
 
+    var downloadingFiles: [String] {
+        state.withLock { $0.downloadingFiles }
+    }
+
     func reset() {
         state.withLock { s in
             s.areaRootPath = nil
@@ -33,6 +39,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
             s.remoteDeletedIds = []
             s.localDeletedIds = []
             s.unreadableFiles = []
+            s.downloadingFiles = []
             s.pendingWriteGeneration = [:]
         }
     }
@@ -46,6 +53,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
             s.remoteDeletedIds = []
             s.localDeletedIds = []
             s.unreadableFiles = []
+            s.downloadingFiles = []
             s.pendingWriteGeneration = [:]
         }
     }
@@ -61,6 +69,7 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
             }
             s.remoteDeletedIds = result.deletedIds
             s.unreadableFiles = result.unreadableFiles
+            s.downloadingFiles = result.downloadingFiles
             for id in Array(s.localDeletedIds) where result.deletedIds.contains(id) {
                 s.localDeletedIds.remove(id)
             }

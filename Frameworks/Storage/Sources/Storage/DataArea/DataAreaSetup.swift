@@ -53,21 +53,73 @@ public struct LocalDirectories: Equatable, Sendable {
     }
 }
 
-/// `Local/state.json`: which data area this device uses (its kind and identity) and the format it holds.
+/// Compares archived `FileManager.ubiquityIdentityToken` values by unarchiving and calling `isEqual(_:)`
+/// (Ato 5711 item 2), because `NSKeyedArchiver` byte representations are not guaranteed stable across OS upgrades.
+public enum DataAreaAccountIdentity {
+    /// Unarchives a token previously archived by `DataAreaEnvironment.archivedIdentityToken()`.
+    /// Uses `NSKeyedUnarchiver(forReadingFrom:)` with `requiresSecureCoding = false` so both Apple's private
+    /// ubiquity identity token classes and custom `NSCoding` test tokens decode cleanly without deprecation warnings.
+    public static func unarchiveToken(_ data: Data) -> NSObject? {
+        do {
+            let unarchiver = try NSKeyedUnarchiver(forReadingFrom: data)
+            unarchiver.requiresSecureCoding = false
+            unarchiver.decodingFailurePolicy = .setErrorAndReturn
+            defer { unarchiver.finishDecoding() }
+            return try unarchiver.decodeTopLevelObject(forKey: NSKeyedArchiveRootObjectKey) as? NSObject
+        } catch {
+            return nil
+        }
+    }
+
+    /// Returns whether two optional archived ubiquity identity tokens represent the same iCloud account.
+    /// Falls back to byte equality only when unarchiving fails (e.g. synthetic non-archive bytes in legacy tests).
+    public static func tokensEqual(_ lhs: Data?, _ rhs: Data?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            true
+        case (nil, _), (_, nil):
+            false
+        case let (left?, right?):
+            if let leftObj = unarchiveToken(left), let rightObj = unarchiveToken(right) {
+                leftObj.isEqual(rightObj)
+            } else {
+                left == right
+            }
+        }
+    }
+}
+
+/// `Local/state.json`: which data area this device uses (its kind, identity, optional archived ubiquity token)
+/// and the format it holds.
 public struct DataAreaState: Codable, Equatable, Sendable {
     public var kind: DataAreaKind
     public var identity: String
     public var formatVersion: Int
+    /// Archived `FileManager.ubiquityIdentityToken` when `kind == .iCloud` (optional for backward compatibility
+    /// with earlier `state.json` files lacking the field).
+    public var ubiquityIdentityToken: Data?
 
-    public init(kind: DataAreaKind, identity: String, formatVersion: Int) {
+    public init(kind: DataAreaKind, identity: String, formatVersion: Int, ubiquityIdentityToken: Data? = nil) {
         self.kind = kind
         self.identity = identity
         self.formatVersion = formatVersion
+        self.ubiquityIdentityToken = ubiquityIdentityToken
+    }
+
+    /// Whether `self` and `other` refer to the same data-area account (comparing unarchived ubiquity tokens via
+    /// `isEqual` when both are `.iCloud` and carry archived tokens, falling back to `identity` otherwise).
+    public func sameAccount(as other: DataAreaState) -> Bool {
+        guard kind == other.kind else { return false }
+        if kind == .local { return true }
+        if let lhsToken = ubiquityIdentityToken, let rhsToken = other.ubiquityIdentityToken {
+            return DataAreaAccountIdentity.tokensEqual(lhsToken, rhsToken)
+        }
+        return identity == other.identity
     }
 
     /// The state in `url`; nil when there is none. One that cannot be decoded is moved aside first, as
     /// `state.json.corrupt-<milliseconds>-<random>` beside it (never written over), and read as none.
-    static func read(_ url: URL) -> DataAreaState? {
+    public static func read(_ url: URL) -> DataAreaState? {
         let manager = FileManager.default
         guard manager.fileExists(atPath: url.path) else { return nil }
         guard let data = try? Data(contentsOf: url) else {
@@ -85,7 +137,7 @@ public struct DataAreaState: Codable, Equatable, Sendable {
         return nil
     }
 
-    func write(to url: URL) throws {
+    public func write(to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try LocalStateFiles.encoded(self).write(to: url, options: .atomic)
     }
@@ -234,6 +286,18 @@ public enum DataAreaSetup {
         /// The data area this device used before, when it differs.
         public let rootChange: DataAreaRootChange?
         public let moved: StepTwoFiles.Report
+
+        public init(
+            area: any DataArea,
+            state: DataAreaState,
+            rootChange: DataAreaRootChange?,
+            moved: StepTwoFiles.Report,
+        ) {
+            self.area = area
+            self.state = state
+            self.rootChange = rootChange
+            self.moved = moved
+        }
     }
 
     /// In order: the local folders; the local state step 2 kept in its root and packages (reply drafts, the list of
@@ -247,7 +311,29 @@ public enum DataAreaSetup {
         try DataAreaQueue.offMain("set up the data area") {
             try directories.prepare()
             var moved = StepTwoFiles.moveLocalState(from: directories.legacyConversationsRoot, to: directories)
-            let area = DataAreaChooser.choose(environment, directories: directories, versions: versions)
+            let previous = DataAreaState.read(directories.state)
+            let chosen = DataAreaChooser.choose(environment, directories: directories, versions: versions)
+            let activeToken = chosen.kind == .iCloud ? environment.ubiquityIdentityToken : nil
+            let candidateState = DataAreaState(
+                kind: chosen.kind,
+                identity: chosen.identity,
+                formatVersion: DataAreaFormat.currentVersion,
+                ubiquityIdentityToken: activeToken,
+            )
+            let area: any DataArea
+            if let previous,
+               previous.kind == .iCloud,
+               chosen.kind == .iCloud,
+               previous.sameAccount(as: candidateState),
+               previous.identity != chosen.identity
+            {
+                // Same iCloud account whose archived token bytes changed (e.g. after an OS upgrade): preserve
+                // `previous.identity` so `Index/<identity>/index.sqlite` is not needlessly rebuilt while refreshing
+                // `ubiquityIdentityToken` in `state.json`.
+                area = ICloudDataArea(rootURL: chosen.rootURL, identity: previous.identity, versions: versions)
+            } else {
+                area = chosen
+            }
             let format = DataAreaFormat.prepare(area, downloadWait: formatDownloadWait)
             if !format.access.isReadOnly {
                 let folders = [area.conversationsURL, area.deletedURL, area.modelsURL, area.mcpURL, area.templatesURL]
@@ -261,10 +347,14 @@ public enum DataAreaSetup {
             DataAreaRegistry.registerIndexDirectory(directories.index, forConversationsRoot: area.conversationsURL)
             moved.add(StepTwoFiles.movePackages(from: directories.legacyConversationsRoot, into: area))
 
-            let previous = DataAreaState.read(directories.state)
-            let state = DataAreaState(kind: area.kind, identity: area.identity, formatVersion: format.version)
+            let state = DataAreaState(
+                kind: area.kind,
+                identity: area.identity,
+                formatVersion: format.version,
+                ubiquityIdentityToken: activeToken,
+            )
             if previous != state { try state.write(to: directories.state) }
-            let change = previous.flatMap { $0.identity == state.identity ? nil : DataAreaRootChange(previous: $0, current: state) }
+            let change = previous.flatMap { $0.sameAccount(as: state) ? nil : DataAreaRootChange(previous: $0, current: state) }
             Logger.database.infoFile("[DataArea] using the \(area.kind.rawValue) data area (\(area.identity))\(change.map { ", was \($0.previous.identity)" } ?? "")")
             if post {
                 // Posted from a queue of their own: an observer on the main queue must not wait for a main thread that

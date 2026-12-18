@@ -202,10 +202,16 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
     public struct ParsedUpdate: Equatable, Sendable {
         public var affectedKinds: Set<SmallFileKind>
         public var notDownloadedURLs: [URL]
+        public var hasStorageQuotaError: Bool
 
-        public init(affectedKinds: Set<SmallFileKind> = [], notDownloadedURLs: [URL] = []) {
+        public init(
+            affectedKinds: Set<SmallFileKind> = [],
+            notDownloadedURLs: [URL] = [],
+            hasStorageQuotaError: Bool = false,
+        ) {
             self.affectedKinds = affectedKinds
             self.notDownloadedURLs = notDownloadedURLs
+            self.hasStorageQuotaError = hasStorageQuotaError
         }
     }
 
@@ -321,10 +327,24 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
             let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
             let size = (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.int64Value
             let modDate = item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
-            return UbiquitousMetadataPackageScanner.MetadataItemSnapshot(url: url, downloadingStatus: status, fileSize: size, modificationDate: modDate)
+            let uploadingError = item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error
+            return UbiquitousMetadataPackageScanner.MetadataItemSnapshot(
+                url: url,
+                downloadingStatus: status,
+                fileSize: size,
+                modificationDate: modDate,
+                uploadingError: uploadingError,
+            )
         }
         query.enableUpdates()
         let parsed = Self.parseItems(snapshots, in: area)
+        if parsed.hasStorageQuotaError {
+            DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
+                hasQuotaError: true,
+                forAreaRoot: area.rootURL,
+                clearWriteErrors: false,
+            )
+        }
         for url in parsed.notDownloadedURLs {
             try? area.startDownloading(url)
         }
@@ -345,6 +365,7 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
         var affected: Set<SmallFileKind> = []
         var toDownload: [URL] = []
         var seenDownloadPaths: Set<String> = []
+        var hasStorageQuotaError = false
 
         func recordDownload(_ url: URL) {
             let key = url.standardizedFileURL.path
@@ -356,6 +377,7 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
             let isNotDownloaded = item.downloadingStatus == NSMetadataUbiquitousItemDownloadingStatusNotDownloaded
 
             if resolvedPath.hasPrefix(deletedPrefix) {
+                if item.isQuotaError { hasStorageQuotaError = true }
                 let rel = String(resolvedPath.dropFirst(deletedPrefix.count))
                 guard !rel.isEmpty, !rel.contains("/") else { continue }
                 let targetName = DataAreaItems.placeholderTarget(rel) ?? rel
@@ -368,6 +390,7 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
             }
 
             for (kind, prefix) in folderPrefixes where resolvedPath.hasPrefix(prefix) {
+                if item.isQuotaError { hasStorageQuotaError = true }
                 let rel = String(resolvedPath.dropFirst(prefix.count))
                 guard !rel.isEmpty, !rel.contains("/") else { continue }
                 let targetName = DataAreaItems.placeholderTarget(rel) ?? rel
@@ -380,7 +403,7 @@ public final class UbiquitousSmallFileScanner: SmallFileScanner, @unchecked Send
             }
         }
         toDownload.sort { $0.path < $1.path }
-        return ParsedUpdate(affectedKinds: affected, notDownloadedURLs: toDownload)
+        return ParsedUpdate(affectedKinds: affected, notDownloadedURLs: toDownload, hasStorageQuotaError: hasStorageQuotaError)
     }
 
     private static func normalizedPrefix(of url: URL) -> String {

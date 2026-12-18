@@ -146,7 +146,7 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
                 return true
             }
             if !s.downloadingFiles.isEmpty {
-                return !s.remoteDeletedIds.contains(key) && !s.localDeletedIds.contains(key)
+                return !s.remoteDeletedIds.contains(key)
             }
             return false
         }
