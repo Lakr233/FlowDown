@@ -10,6 +10,11 @@ private final class GroundedTableView: UITableView {
 }
 
 class ConversationSelectionView: UIView, UITableViewDelegate {
+    /// When true (production default), an empty conversation list automatically creates an initial conversation.
+    /// Unit tests may temporarily set this to false so the host app's background sidebar does not spawn chats
+    /// asynchronously after `eraseAllData()`.
+    @MainActor static var autoCreatesInitialConversationWhenEmpty = true
+
     let tableView: UITableView
     let dataSource: UITableViewDiffableDataSource<Date, Conversation.ID>
     /// Shown while the 6.0 launch prepares the data area and lists conversation files (step 3, commit 3.5).
@@ -21,6 +26,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
     /// Last selection scrolled to, so list refreshes do not yank the user's scroll position.
     private var lastRevealedSelection: Conversation.ID?
     private var waitingForListing = false
+    private var waitingForTransition = false
 
     init() {
         tableView = GroundedTableView(frame: .zero, style: .plain).with {
@@ -78,18 +84,29 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
     }
 
     func updateDataSource() {
-        // While the launch opens the data area and lists conversation files (step 3, commit 3.5), show the loading
-        // indicator and fill the list once the area is ready, without creating a placeholder conversation.
-        if ConversationManager.shared.isListingConversationFiles {
+        // While the launch opens the data area / lists conversation files (step 3, commit 3.5) OR a serialized
+        // data-area switch / erase / delete / reset is running (step 3, commit 6.1), show the loading indicator
+        // and fill the list once ready without spuriously auto-creating a placeholder conversation.
+        let isListing = ConversationManager.shared.isListingConversationFiles
+        let isTransitioning = DataAreaSwitchCoordinator.shared.isTransitioning
+        if isListing || isTransitioning {
             if dataSource.snapshot().numberOfItems > 0 {
                 dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
             }
             loadingIndicator.startAnimating()
-            if !waitingForListing {
+            if isListing, !waitingForListing {
                 waitingForListing = true
                 ConversationManager.shared.whenConversationFilesListed { [weak self] in
                     guard let self else { return }
                     waitingForListing = false
+                    updateDataSource()
+                }
+            }
+            if isTransitioning, !waitingForTransition {
+                waitingForTransition = true
+                DataAreaSwitchCoordinator.shared.whenTransitionFinished { [weak self] in
+                    guard let self else { return }
+                    waitingForTransition = false
                     updateDataSource()
                 }
             }
@@ -98,7 +115,11 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
         loadingIndicator.stopAnimating()
         let list = ConversationManager.shared.conversations.value.values
         guard !list.isEmpty else {
-            _ = ConversationManager.shared.initialConversation()
+            if Self.autoCreatesInitialConversationWhenEmpty {
+                _ = ConversationManager.shared.initialConversation()
+            } else if dataSource.snapshot().numberOfItems > 0 {
+                dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
+            }
             return
         }
         var snapshot = NSDiffableDataSourceSnapshot<Date, Conversation.ID>()

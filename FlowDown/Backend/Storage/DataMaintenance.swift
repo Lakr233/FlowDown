@@ -142,7 +142,12 @@ enum DataMaintenance {
             let sdbCloudModelIds = sdb.cloudModelList().map(\.objectId)
             let sdbMCPServerIds = sdb.modelContextServerList().map(\.objectId)
             let sdbTemplateIds = sdb.templateList().map(\.objectId)
-            let activeArea = resolveActiveDataArea()
+            var activeArea = resolveActiveDataArea()
+            if activeArea == nil {
+                activeArea = try await DataAreaQueue.shared.perform {
+                    try FDConvDataArea.prepare().area
+                }
+            }
 
             await MainActor.run {
                 ChatSelection.shared.select(.none)
@@ -176,9 +181,15 @@ enum DataMaintenance {
                         )
                     }
                 }
-                // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
-                // leaving unrelated services such as `MCPOAuthStore` untouched.
-                try store.clearAllFlowDownSecrets()
+                if activeArea?.kind == .iCloud {
+                    // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
+                    // leaving unrelated services such as `MCPOAuthStore` untouched.
+                    try store.clearAllFlowDownSecrets()
+                } else {
+                    // Local data area (sync off): clear ONLY local fallback secrets so other synced devices'
+                    // synchronizable iCloud Keychain items remain untouched (Ato 5807 High 1).
+                    try store.clearLocalFallbackSecrets()
+                }
                 removeContents(of: localModelsURL)
                 if let appGroupModelsURL {
                     removeContents(of: appGroupModelsURL)
@@ -225,9 +236,6 @@ enum DataMaintenance {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             let activeArea = resolveActiveDataArea()
             let wasUsingICloud = activeArea?.kind == .iCloud
-            if wasUsingICloud {
-                await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
-            }
 
             let iCloudRoot: URL?
             if let customProvider = iCloudAreaRootProvider {
@@ -244,11 +252,30 @@ enum DataMaintenance {
                 }
             }
 
+            // Fail explicitly BEFORE stopping watchers, clearing active area, or touching Keychain if iCloud is
+            // currently inaccessible — never silently report success (Ato 5807 High 2).
+            guard let iCloudRoot else {
+                throw DataMaintenanceError.iCloudUnavailable
+            }
+
+            let previousSelection: Conversation.ID? = if wasUsingICloud {
+                await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            } else {
+                nil
+            }
+            let priorEnvironment: DataAreaEnvironment? = if wasUsingICloud {
+                try? await DataAreaQueue.shared.perform {
+                    FDConvDataArea.currentEnvironment(syncEnabled: SyncEngine.isSyncEnabled)
+                }
+            } else {
+                nil
+            }
+
             if wasUsingICloud {
                 FDConvDataArea.clearActiveArea()
             }
 
-            if let iCloudRoot {
+            do {
                 try await DataAreaQueue.shared.perform {
                     guard FileManager.default.fileExists(atPath: iCloudRoot.path) else { return }
                     try DataAreaFiles.writing(iCloudRoot, options: .forDeleting) { actual in
@@ -257,26 +284,35 @@ enum DataMaintenance {
                     }
                 }
                 DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: iCloudRoot)
-            }
 
-            // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
-            // leaving `LocalData/` and `MCPOAuthStore` untouched.
-            try secretStore.clearAllFlowDownSecrets()
+                // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
+                // leaving `LocalData/` and `MCPOAuthStore` untouched.
+                try secretStore.clearAllFlowDownSecrets()
 
-            // Also delete legacy 5.x CloudKit zone (table section 7): treat missing zone / unauthenticated
-            // states as already clean so legacy CloudKit never blocks file-based iCloud deletion.
-            if let legacyHook = legacyCloudKitDeleteHandler {
-                do {
-                    try await legacyHook(timeout)
-                } catch where isBenignLegacyCloudKitDeleteError(error) {
-                    Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
+                // Also delete legacy 5.x CloudKit zone (table section 7): treat missing zone / unauthenticated
+                // states as already clean so legacy CloudKit never blocks file-based iCloud deletion.
+                if let legacyHook = legacyCloudKitDeleteHandler {
+                    do {
+                        try await legacyHook(timeout)
+                    } catch where isBenignLegacyCloudKitDeleteError(error) {
+                        Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
+                    }
+                } else if SyncEngine.isCloudSyncSupported {
+                    do {
+                        try await deleteLegacyCloudKitZone(timeout: timeout)
+                    } catch where isBenignLegacyCloudKitDeleteError(error) {
+                        Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
+                    }
                 }
-            } else if SyncEngine.isCloudSyncSupported {
-                do {
-                    try await deleteLegacyCloudKitZone(timeout: timeout)
-                } catch where isBenignLegacyCloudKitDeleteError(error) {
-                    Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
+            } catch {
+                if wasUsingICloud {
+                    await recoverActiveAreaAfterFailedICloudDelete(
+                        fallbackArea: activeArea,
+                        priorEnvironment: priorEnvironment,
+                        preferredSelection: previousSelection,
+                    )
                 }
+                throw error
             }
 
             if wasUsingICloud, !willReset {
@@ -455,6 +491,19 @@ enum DataMaintenance {
             }
         }
 
+        // 3b. Queue pending placeholder deletions for every undownloaded `.icloud` conversation package and
+        //     request their download so that once each package downloads, `ConversationDeletion` / the reconciler
+        //     immediately writes `Deleted/<realUUID>` and removes the package without resurrecting it
+        //     (Ato 5807 High 1).
+        let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
+        for item in packageItems where item.status == .notDownloaded {
+            guard let relPath = FDConvStore.relativePath(ofPackage: item.url, root: area.conversationsURL),
+                  !relPath.isEmpty
+            else { continue }
+            try FDConvStore.addPendingDeletion(.placeholder(package: relPath, deletedAt: nowMs), in: pendingDeletionsFile)
+            try? area.startDownloading(item.url)
+        }
+
         // 4. Wipe active root's `index.sqlite` cache so it starts cleanly empty.
         let indexURL = ConversationIndex.defaultFileURL(for: area)
         for suffix in ["", "-wal", "-shm"] {
@@ -523,6 +572,28 @@ enum DataMaintenance {
         }
     }
 
+    private static func recoverActiveAreaAfterFailedICloudDelete(
+        fallbackArea: (any DataArea)?,
+        priorEnvironment: DataAreaEnvironment?,
+        preferredSelection: Conversation.ID?,
+    ) async {
+        do {
+            let recovered = try await DataAreaQueue.shared.perform {
+                let directories = try FDConvDataArea.directoriesProvider()
+                let environment = priorEnvironment ?? FDConvDataArea.currentEnvironment(syncEnabled: SyncEngine.isSyncEnabled)
+                return try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
+            }
+            await DataAreaSwitchCoordinator.shared.activateArea(recovered.area, preferredSelection: preferredSelection)
+        } catch {
+            Logger.app.errorFile("[DataMaintenance] cannot reopen data area after failed iCloud delete: \(error)")
+            if let fallbackArea {
+                DataAreaRegistry.register(fallbackArea)
+                await DataAreaSwitchCoordinator.shared.activateArea(fallbackArea, preferredSelection: preferredSelection)
+            }
+        }
+        _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+    }
+
     @MainActor
     private static func terminateOrInvokeHook() {
         if let hook = terminationHandler {
@@ -535,7 +606,16 @@ enum DataMaintenance {
 
 enum DataMaintenanceError: LocalizedError {
     case iCloudDeletionTimedOut
-    var errorDescription: String? { String(localized: "Operation timed out.") }
+    case iCloudUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .iCloudDeletionTimedOut:
+            String(localized: "Operation timed out.")
+        case .iCloudUnavailable:
+            String(localized: "iCloud data cannot be accessed right now. Check your iCloud settings and try again.")
+        }
+    }
 }
 
 private final class ZoneDeletionConfirmation: Sendable {

@@ -629,23 +629,24 @@ struct FDConvActionsTests {
                 let id = try #require(created)
                 defer { ConversationManager.shared.deleteConversation(identifier: id) }
                 let session = try #require(ConversationSessionManager.shared.cachedSession(for: id))
-                let store = try #require(session.engine?.store)
-                func assistants() -> [String] { S.records(store.tree).filter { $0.hasPrefix("assistant") } }
+                func records() throws -> [String] { S.records(try #require(session.engine?.store).tree) }
+                func assistants() throws -> [String] { try records().filter { $0.hasPrefix("assistant") } }
 
                 feed.continuation?.yield(.text("Part one"))
                 try await ConvTest.waitUntil { session.messages.last?.document == "Part one" }
                 for _ in 0 ..< 3 { feed.continuation?.yield(.tool(ToolRequest(name: "noop", args: "{}"))) }
                 try await Task.sleep(for: .milliseconds(300))
-                #expect(assistants().isEmpty, "not written while it streams: \(S.records(store.tree))")
+                #expect(try assistants().isEmpty, "not written while it streams: \(try records())")
                 feed.continuation?.yield(.text(", part two."))
                 try await ConvTest.waitUntil { session.messages.last?.document == "Part one, part two." }
                 for _ in 0 ..< 3 { feed.continuation?.yield(.tool(ToolRequest(name: "noop", args: "{}"))) }
                 try await Task.sleep(for: .milliseconds(300))
-                #expect(assistants().isEmpty, "\(S.records(store.tree))")
+                #expect(try assistants().isEmpty, "\(try records())")
                 feed.continuation?.finish()
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { outcome != nil }
-                #expect(assistants() == ["assistant stop Part one, part two."], "\(S.records(store.tree))")
-                #expect(S.records(store.tree).contains { $0.hasPrefix("hint ") })
+                if case let .failure(error) = outcome { Issue.record("compress failed: \(error)") }
+                #expect(try assistants() == ["assistant stop Part one, part two."], "\(try records())")
+                #expect(try records().contains { $0.hasPrefix("hint ") })
                 #expect(sdb.listMessages(within: id).isEmpty)
             }
         }

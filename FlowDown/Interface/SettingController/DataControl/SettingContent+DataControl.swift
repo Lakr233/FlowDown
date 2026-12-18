@@ -159,9 +159,16 @@ extension SettingController.SettingContent {
                             guard let self else { return }
                             Indicator.progress(title: "Updating iCloud Sync...", controller: self) { completion in
                                 do {
-                                    _ = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(false)
-                                    await completion { [weak syncToggle] in
+                                    let outcome = try await DataAreaSwitchCoordinator.shared.setSyncEnabled(false)
+                                    await completion { [weak self, weak syncToggle] in
                                         syncToggle?.boolValue = SyncEngine.isSyncEnabled
+                                        if case let .switched(_, report) = outcome, !report.waitingForDownload.isEmpty {
+                                            self?.presentSettingAlert(
+                                                title: "Some Items Could Not Be Copied",
+                                                message: "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them.",
+                                                allowSimpleDispose: true,
+                                            )
+                                        }
                                     }
                                 } catch {
                                     await MainActor.run { syncToggle?.boolValue = SyncEngine.isSyncEnabled }

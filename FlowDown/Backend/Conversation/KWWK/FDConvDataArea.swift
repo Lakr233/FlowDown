@@ -111,7 +111,7 @@ enum FDConvDataArea {
                         versions: versionsFactory(),
                     )
                 } catch {
-                    state.withLock { $0.failed = true }
+                    state.withLock { if $0.opened == nil { $0.failed = true } }
                     throw error
                 }
                 state.withLock { s in
@@ -151,7 +151,7 @@ enum FDConvDataArea {
                         formatDownloadWait: formatDownloadWait,
                     )
                 } catch {
-                    state.withLock { $0.failed = true }
+                    state.withLock { if $0.opened == nil { $0.failed = true } }
                     throw error
                 }
                 if let previousArea,

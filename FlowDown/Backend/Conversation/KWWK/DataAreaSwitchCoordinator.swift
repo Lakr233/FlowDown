@@ -16,9 +16,25 @@ final class AsyncSerialGate: @unchecked Sendable {
     private struct State {
         var locked = false
         var waiters: [CheckedContinuation<Void, Never>] = []
+        var idleCallbacks: [@Sendable () -> Void] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isLocked: Bool {
+        state.withLock { $0.locked }
+    }
+
+    func whenIdle(_ callback: @escaping @Sendable () -> Void) {
+        let runNow = state.withLock { s -> Bool in
+            guard s.locked else { return true }
+            s.idleCallbacks.append(callback)
+            return false
+        }
+        if runNow {
+            callback()
+        }
+    }
 
     func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
         await acquire()
@@ -43,14 +59,19 @@ final class AsyncSerialGate: @unchecked Sendable {
     }
 
     private func release() {
-        let next = state.withLock { s -> CheckedContinuation<Void, Never>? in
+        let (next, callbacks) = state.withLock { s -> (CheckedContinuation<Void, Never>?, [@Sendable () -> Void]) in
             if !s.waiters.isEmpty {
-                return s.waiters.removeFirst()
+                return (s.waiters.removeFirst(), [])
             }
             s.locked = false
-            return nil
+            let pending = s.idleCallbacks
+            s.idleCallbacks.removeAll()
+            return (nil, pending)
         }
         next?.resume()
+        for callback in callbacks {
+            callback()
+        }
     }
 }
 
@@ -66,6 +87,21 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     private let gate = AsyncSerialGate()
 
     private init() {}
+
+    /// True while a serialized data-area switch, live account change, erase, delete, or reset is running.
+    /// Always false when `KWWKPathSwitch` is off.
+    var isTransitioning: Bool {
+        gate.isLocked
+    }
+
+    /// Invokes `work` on the main actor once all queued serialized data-area transitions finish.
+    func whenTransitionFinished(_ work: @escaping @MainActor @Sendable () -> Void) {
+        gate.whenIdle {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { work() }
+            }
+        }
+    }
 
     /// Runs `operation` mutually exclusively with all sync toggles, live account switches, and maintenance actions.
     func runSerializedOperation<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
@@ -83,28 +119,24 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         }
         return try await gate.withLock {
             await DataAreaSyncStatusMonitor.shared.setSwitching(true)
-            var didFinishCleanly = false
-            defer {
-                if !didFinishCleanly {
-                    Task { @MainActor in
-                        DataAreaSyncStatusMonitor.shared.setSwitching(false)
-                        await DataAreaSyncStatusMonitor.shared.refreshNow()
-                    }
+            do {
+                let outcome: DataAreaSwitchOutcome = if enabled {
+                    try await enableSyncLocked()
+                } else {
+                    try await disableSyncLocked()
                 }
+                await MainActor.run {
+                    DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
+                }
+                _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                return outcome
+            } catch {
+                await MainActor.run {
+                    DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
+                }
+                _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                throw error
             }
-
-            let outcome: DataAreaSwitchOutcome = if enabled {
-                try await enableSyncLocked()
-            } else {
-                try await disableSyncLocked()
-            }
-
-            didFinishCleanly = true
-            await MainActor.run {
-                DataAreaSyncStatusMonitor.shared.setSwitching(false)
-            }
-            _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
-            return outcome
         }
     }
 
@@ -187,10 +219,13 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 await activateArea(next.area, preferredSelection: previousSelection)
             } catch {
                 Logger.app.errorFile("[DataAreaSwitch] cannot reopen data area after account change: \(error)")
+                // Reactivate the previous area so reconciler and small-file watchers recover instead of staying stopped
+                // (Ato 5807 Medium 3).
+                await activateArea(current.area, preferredSelection: previousSelection)
             }
 
             await MainActor.run {
-                DataAreaSyncStatusMonitor.shared.setSwitching(false)
+                DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
             }
             _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
         }
@@ -198,7 +233,15 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     // MARK: Internals
 
+    private func ensureInitialAreaPreparedOffMain() async {
+        guard FDConvDataArea.activeResult == nil else { return }
+        _ = try? await DataAreaQueue.shared.perform {
+            try FDConvDataArea.prepare()
+        }
+    }
+
     private func enableSyncLocked() async throws -> DataAreaSwitchOutcome {
+        await ensureInitialAreaPreparedOffMain()
         let previousSyncEnabled = SyncEngine.isSyncEnabled
         let previousArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea
         let (directories, environment) = try await DataAreaQueue.shared.perform {
@@ -210,13 +253,18 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             // Stay on LocalDataArea; clear switching flag and refresh status so UI immediately shows
             // `.notSignedIn` or `.iCloudDriveDisabled`.
             if FDConvDataArea.activeResult == nil {
-                let result = try await DataAreaQueue.shared.perform {
-                    try FDConvDataArea.reopen(environment: environment, directories: directories, post: false)
+                do {
+                    let result = try await DataAreaQueue.shared.perform {
+                        try FDConvDataArea.reopen(environment: environment, directories: directories, post: false)
+                    }
+                    await activateArea(result.area)
+                } catch {
+                    SyncEngine.setSyncEnabled(previousSyncEnabled)
+                    throw error
                 }
-                await activateArea(result.area)
             }
             await MainActor.run {
-                DataAreaSyncStatusMonitor.shared.setSwitching(false)
+                DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
             }
             let status = await DataAreaSyncStatusMonitor.shared.refreshNow()
             return .stayedLocal(area: FDConvDataArea.activeArea, status: status)
@@ -248,6 +296,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     }
 
     private func disableSyncLocked() async throws -> DataAreaSwitchOutcome {
+        await ensureInitialAreaPreparedOffMain()
         let previousSyncEnabled = SyncEngine.isSyncEnabled
         let (directories, environment) = try await DataAreaQueue.shared.perform {
             (try FDConvDataArea.directoriesProvider(), FDConvDataArea.currentEnvironment(syncEnabled: false))

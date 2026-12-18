@@ -45,6 +45,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var unreadablePackages: Set<String> = []
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void)?
+        var onStoppedBeforeInitialBatch: (@Sendable () -> Void)?
     }
 
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
@@ -72,22 +73,32 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     ///     example `FDConvSession.removeDeletedPackages()`).
     ///   - onInitialBatch: called once on the reconciler queue when the first batch (newest month, or empty) is ready.
     ///   - onChange: called on the reconciler queue whenever the index changes after `onInitialBatch`.
+    ///   - onStoppedBeforeInitialBatch: called at most once if `stop()` runs before `onInitialBatch` is delivered (or
+    ///     if `start()` returns early because the reconciler was already stopped), so awaiting callers never deadlock.
     public func start(
         initialFullBuild: Bool,
         beforeFirstScan: (@Sendable () -> Void)? = nil,
         onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)? = nil,
         onChange: (@Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void)? = nil,
+        onStoppedBeforeInitialBatch: (@Sendable () -> Void)? = nil,
     ) {
-        let shouldStart = state.withLock { s -> Bool in
-            guard !s.started, !s.stopped else { return false }
+        let (shouldStart, stoppedFallback) = state.withLock { s -> (Bool, (@Sendable () -> Void)?) in
+            guard !s.started, !s.stopped else {
+                let fallback = (initialFullBuild && !s.initialDelivered) ? onStoppedBeforeInitialBatch : nil
+                return (false, fallback)
+            }
             s.started = true
             s.isFullBuildPending = initialFullBuild
             s.initialDelivered = !initialFullBuild
             s.onInitialBatch = onInitialBatch
             s.onChange = onChange
-            return true
+            s.onStoppedBeforeInitialBatch = initialFullBuild ? onStoppedBeforeInitialBatch : nil
+            return (true, nil)
         }
-        guard shouldStart else { return }
+        guard shouldStart else {
+            stoppedFallback?()
+            return
+        }
         queue.async { [weak self] in
             guard let self, !isStopped else { return }
             beforeFirstScan?()
@@ -99,13 +110,18 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     /// Stops live watching and drops callbacks so no further work touches the index or UI.
+    /// If an initial cold-rebuild batch was never delivered, invokes `onStoppedBeforeInitialBatch` once outside the lock.
     public func stop() {
-        state.withLock { s in
+        let stoppedBeforeInitial = state.withLock { s -> (@Sendable () -> Void)? in
             s.stopped = true
             s.onInitialBatch = nil
             s.onChange = nil
+            let fallback = s.initialDelivered ? nil : s.onStoppedBeforeInitialBatch
+            s.onStoppedBeforeInitialBatch = nil
+            return fallback
         }
         scanner.stop()
+        stoppedBeforeInitial?()
     }
 
     /// Stops live watching and waits for in-flight reconciler work to finish (off main thread / tests).
@@ -234,10 +250,12 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     resurrectedPlaceholderId = realId
                     try? index.removeDeletedId(realId)
                 case .missing:
-                    try? index.delete(ids: removals)
-                    notifyChange(replacedPlaceholders: [:])
-                    finish(.missing)
-                    return
+                    if FDConvStore.packageStatus(of: packageURL) != .downloaded {
+                        try? index.delete(ids: removals)
+                        notifyChange(replacedPlaceholders: [:])
+                        finish(.missing)
+                        return
+                    }
                 case .waitingForDownload:
                     try? index.delete(ids: removals)
                     notifyChange(replacedPlaceholders: [:])
@@ -498,7 +516,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     private func performReconcile(discovery: DataAreaDiscovery, progressive: Bool, allowCorruptionRetry: Bool) -> ReconcileStats {
         guard !isStopped else { return ReconcileStats() }
-        if area.kind == .iCloud {
+        if area.kind == .iCloud, discovery.reportsStorageQuotaStatus {
             DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
                 hasQuotaError: discovery.hasStorageQuotaError,
                 forAreaRoot: area.rootURL,
@@ -595,7 +613,17 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                             effectiveDeletedIds.remove(realId)
                             resurrectedIds.insert(realId)
                             placeholderResurrected = true
-                        case .missing, .waitingForDownload, .failed:
+                        case .missing:
+                            if FDConvStore.packageStatus(of: pkg.packageURL) == .downloaded {
+                                // Pending deletion was already cleared concurrently (for example resurrected on its
+                                // conversation queue): fall through to normal package indexing and marker evaluation.
+                                placeholderResurrected = true
+                            } else if let current {
+                                removals.append(current.id)
+                                byPath[pkg.relativePath] = nil
+                                stats.removedCount += 1
+                            }
+                        case .waitingForDownload, .failed:
                             if let current {
                                 removals.append(current.id)
                                 byPath[pkg.relativePath] = nil
@@ -797,6 +825,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             s.initialDelivered = true
             let cb = s.onInitialBatch
             s.onInitialBatch = nil
+            s.onStoppedBeforeInitialBatch = nil
             return cb
         }
         guard let callback else { return }

@@ -948,12 +948,33 @@ extension ConversationManager {
         }
     }
 
+    private final class OneShotAdoptionCallback: @unchecked Sendable {
+        private let pending: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+
+        init(_ callback: (@Sendable () -> Void)?) {
+            pending = OSAllocatedUnfairLock(initialState: callback)
+        }
+
+        func invokeOnce() {
+            let callback = pending.withLock { value -> (@Sendable () -> Void)? in
+                defer { value = nil }
+                return value
+            }
+            callback?()
+        }
+
+        deinit {
+            invokeOnce()
+        }
+    }
+
     private static func attachDataAreaOnBackground(
         area: any DataArea,
         token: Int,
         scannerFactory: (@Sendable (any DataArea) -> any DataAreaPackageScanner)?,
         onAdopted: (@Sendable () -> Void)?,
     ) {
+        let finish = OneShotAdoptionCallback(onAdopted)
         let root = area.conversationsURL
         let indexURL = ConversationIndex.defaultFileURL(for: area)
         let pendingFile = PendingConversationEdits.fileURL(root: root)
@@ -965,7 +986,7 @@ extension ConversationManager {
             Logger.app.errorFile("[Index] cannot open conversation index at \(indexURL.path): \(error)")
             DispatchQueue.main.async {
                 shared.files.adopt(indexEntries: nil, pendingEdits: [], generation: token) { shared.scanAll() }
-                onAdopted?()
+                finish.invokeOnce()
             }
             return
         }
@@ -973,7 +994,7 @@ extension ConversationManager {
         let scanner = scannerFactory?(area) ?? DataAreaPackageScanners.make(for: area)
         let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
         guard shared.files.attach(reconciler: reconciler, index: index, generation: token) else {
-            onAdopted?()
+            finish.invokeOnce()
             return
         }
 
@@ -1014,7 +1035,7 @@ extension ConversationManager {
             let pendingDel = readPendingDeletionState()
             DispatchQueue.main.async {
                 guard shared.files.isCurrentGeneration(token) else {
-                    onAdopted?()
+                    finish.invokeOnce()
                     return
                 }
                 shared.files.adopt(
@@ -1033,7 +1054,7 @@ extension ConversationManager {
                     onInitialBatch: nil,
                     onChange: onChange,
                 )
-                onAdopted?()
+                finish.invokeOnce()
             }
         } else {
             reconciler.start(
@@ -1054,10 +1075,22 @@ extension ConversationManager {
                             generation: token,
                         ) { shared.scanAll() }
                         Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
-                        onAdopted?()
+                        finish.invokeOnce()
                     }
                 },
                 onChange: onChange,
+                onStoppedBeforeInitialBatch: {
+                    // Ensure `switchDataArea(to:)` and `DataAreaSwitchCoordinator`'s serial gate can never deadlock if
+                    // this reconciler is stopped before its first cold-rebuild batch completes (Ato 5807 High 4).
+                    if shared.files.isCurrentGeneration(token) {
+                        DispatchQueue.main.async {
+                            shared.files.adopt(indexEntries: nil, pendingEdits: [], generation: token) { shared.scanAll() }
+                            finish.invokeOnce()
+                        }
+                    } else {
+                        finish.invokeOnce()
+                    }
+                },
             )
         }
     }

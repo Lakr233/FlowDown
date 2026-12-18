@@ -72,6 +72,11 @@ struct DataAreaSettingsMaintenanceTests {
         let origSlowObserver = DataAreaQueue.slowMainThreadWaitObserver
         let origSlowThreshold = DataAreaQueue.slowMainThreadWait
         let origThreadProbe = DataAreaFiles.threadProbe
+        let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
+
+        init() {
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+        }
 
         func restore() async {
             DataAreaFiles.coordinationDelay = origDelay
@@ -98,6 +103,7 @@ struct DataAreaSettingsMaintenanceTests {
             ModelManager.shared.secretStore = origModelSecrets
             MCPService.shared.secretStore = origMCPSecrets
             MCPService.shared.connectionFactory = origMCPFactory
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
 
             ConversationManager.shared.scanAll()
             ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
@@ -487,7 +493,7 @@ struct DataAreaSettingsMaintenanceTests {
             let harness = AppTestHarness()
             Self.clearLegacyDBRows()
 
-            let setup = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
+            let setup = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true))
             let area = setup.area
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
@@ -523,7 +529,7 @@ struct DataAreaSettingsMaintenanceTests {
             FDConvDataArea.resetForTesting()
             FDConvDataArea.directoriesProvider = { sandbox.directories }
             FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
-            FDConvDataArea.environmentProvider = { _ in sandbox.environment(iCloud: false, syncEnabled: false) }
+            FDConvDataArea.environmentProvider = { _ in sandbox.environment(iCloud: true, syncEnabled: true) }
             FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .ready(area.conversationsURL) })
             ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false

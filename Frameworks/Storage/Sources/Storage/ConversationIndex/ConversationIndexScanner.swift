@@ -46,17 +46,23 @@ public struct DataAreaDiscovery: Equatable, Sendable {
     public var undownloadedDeletedIds: Set<String>
     /// True when `NSMetadataQuery` reported a storage-quota uploading error on any item in the data area.
     public var hasStorageQuotaError: Bool
+    /// True only when this discovery inspected ubiquitous item metadata (`NSMetadataQuery`) and therefore
+    /// authoritatively knows whether storage-quota uploading errors exist. Local directory scans leave this false so
+    /// `reconcileNow()` never clears an active quota-full status reported by `NSMetadataQuery`.
+    public var reportsStorageQuotaStatus: Bool
 
     public init(
         packages: [DataAreaPackageSnapshot] = [],
         deletedIds: Set<String> = [],
         undownloadedDeletedIds: Set<String> = [],
         hasStorageQuotaError: Bool = false,
+        reportsStorageQuotaStatus: Bool = false,
     ) {
         self.packages = packages
         self.deletedIds = deletedIds
         self.undownloadedDeletedIds = undownloadedDeletedIds
         self.hasStorageQuotaError = hasStorageQuotaError
+        self.reportsStorageQuotaStatus = reportsStorageQuotaStatus
     }
 }
 
@@ -571,6 +577,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             deletedIds: deletedIds,
             undownloadedDeletedIds: undownloadedDeletedIds,
             hasStorageQuotaError: hasStorageQuotaError,
+            reportsStorageQuotaStatus: true,
         )
     }
 

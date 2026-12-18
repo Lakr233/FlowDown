@@ -145,10 +145,14 @@ final class DataAreaSyncStatusMonitor {
     var quotaTracker: DataAreaStorageQuotaTracker = .shared
     var downloadingCountProvider: (@MainActor () -> Int)?
     var unreadableSummaryProvider: (@MainActor () -> DataAreaUnreadableSummary)?
+    var autoSwitchHandler: @Sendable () async -> Void = {
+        await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
+    }
 
     private var isStarted = false
     private var isSwitching = false
     private var refreshGeneration = 0
+    private var autoSwitchTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
     private init() {}
@@ -163,7 +167,6 @@ final class DataAreaSyncStatusMonitor {
             DataAreaStorageQuotaTracker.didChangeNotification,
             DataAreaSetup.rootDidChange,
             DataAreaSetup.readOnly,
-            UIApplication.willEnterForegroundNotification,
             UIApplication.didBecomeActiveNotification,
         ] {
             center.publisher(for: name)
@@ -172,38 +175,57 @@ final class DataAreaSyncStatusMonitor {
                 .store(in: &cancellables)
         }
 
-        ConversationManager.shared.conversations
+        // Returning to foreground after toggling iCloud Drive in System Settings may not emit
+        // `.NSUbiquityIdentityDidChange`: run a serialized check (no-op if unchanged) plus a full refresh
+        // (Ato 5807 High 3).
+        center.publisher(for: UIApplication.willEnterForegroundNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] _ in self?.handleWillEnterForeground() }
             .store(in: &cancellables)
 
-        ModelManager.shared.cloudModels
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
-            .store(in: &cancellables)
-
-        MCPService.shared.servers
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
-            .store(in: &cancellables)
-
-        ChatTemplateManager.shared.$templates
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
-            .store(in: &cancellables)
+        // Manager list updates use a debounced lightweight refresh (unreadable counts + `.synced` <-> `.downloading`
+        // when already active on iCloud) so routine chat/model edits never spawn ubiquity or CKAccountStatus probes
+        // (Ato 5807 Medium 1).
+        Publishers.Merge4(
+            ConversationManager.shared.conversations.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            ModelManager.shared.cloudModels.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            MCPService.shared.servers.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            ChatTemplateManager.shared.$templates.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+        )
+        .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in self?.refreshCountsOnly() }
+        .store(in: &cancellables)
 
         refresh()
     }
 
-    func setSwitching(_ switching: Bool) {
+    func setSwitching(_ switching: Bool, triggerRefresh: Bool = true) {
         isSwitching = switching
         if switching {
             refreshGeneration += 1
             if status.value != .switching {
                 status.send(.switching)
             }
-        } else {
+        } else if triggerRefresh {
             refresh()
+        }
+    }
+
+    /// Lightweight main-actor refresh triggered by manager list updates: updates unreadable counts and (ONLY when
+    /// already active on an iCloud data area) toggles `.synced` <-> `.downloading(count:)` without spawning
+    /// `Task.detached` container lookups or `CKContainer.accountStatus()` probes (Ato 5807 Medium 1).
+    func refreshCountsOnly() {
+        updateUnreadableSummary()
+        guard !isSwitching, syncEnabledProvider() else { return }
+        guard let activeArea = activeAreaProvider(), activeArea.kind == .iCloud else {
+            return
+        }
+        if case .readOnly = activeArea.access { return }
+        if quotaTracker.isStorageFull(for: activeArea) { return }
+        let downloadingCount = currentDownloadingCount()
+        let next: DataAreaSyncStatus = downloadingCount > 0 ? .downloading(count: downloadingCount) : .synced
+        if status.value != next {
+            status.send(next)
         }
     }
 
@@ -247,6 +269,8 @@ final class DataAreaSyncStatusMonitor {
     func resetForTesting() {
         isStarted = false
         cancellables.removeAll()
+        autoSwitchTask?.cancel()
+        autoSwitchTask = nil
         isSwitching = false
         refreshGeneration += 1
         syncEnabledProvider = { SyncEngine.isSyncEnabled }
@@ -256,6 +280,7 @@ final class DataAreaSyncStatusMonitor {
         quotaTracker = .shared
         downloadingCountProvider = nil
         unreadableSummaryProvider = nil
+        autoSwitchHandler = { await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange() }
         status.send(.syncOff)
         unreadableSummary.send(.empty)
     }
@@ -291,6 +316,22 @@ final class DataAreaSyncStatusMonitor {
         }
     }
 
+    private func handleWillEnterForeground() {
+        if ConversationSessionManager.usesConversationFile() {
+            triggerAutoSwitchIfNeeded()
+        }
+        refresh()
+    }
+
+    private func triggerAutoSwitchIfNeeded() {
+        guard autoSwitchTask == nil else { return }
+        let handler = autoSwitchHandler
+        autoSwitchTask = Task { @MainActor [weak self] in
+            await handler()
+            self?.autoSwitchTask = nil
+        }
+    }
+
     private func computeStatus() async -> DataAreaSyncStatus {
         let syncEnabled = syncEnabledProvider()
         let activeArea = activeAreaProvider()
@@ -323,13 +364,11 @@ final class DataAreaSyncStatusMonitor {
         }.value
 
         if environment.ubiquityContainer != nil, environment.ubiquityIdentityToken != nil {
-            if let activeArea, tracker.isStorageFull(for: activeArea) {
-                return .storageFull
-            }
-            if downloadingCount > 0 {
-                return .downloading(count: downloadingCount)
-            }
-            return .synced
+            // Never report `.synced` while still on a local (or unopened) area: kick off the serialized
+            // Local -> iCloud merge & switch and report `.switching` until `activeArea` is `.iCloud`
+            // (Ato 5807 High 3).
+            triggerAutoSwitchIfNeeded()
+            return .switching
         }
 
         if environment.ubiquityIdentityToken != nil {

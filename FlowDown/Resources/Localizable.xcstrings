@@ -70547,6 +70547,162 @@
           }
         }
       }
+    },
+    "iCloud data cannot be accessed right now. Check your iCloud settings and try again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud data cannot be accessed right now. Check your iCloud settings and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂时无法访问 iCloud 数据，请检查你的 iCloud 设置后再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暫時無法存取 iCloud 資料，請檢查你的 iCloud 設定後再試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現在 iCloud データにアクセスできません。iCloud の設定を確認して、もう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지금은 iCloud 데이터에 접근할 수 없습니다. iCloud 설정을 확인한 후 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf iCloud-Daten kann derzeit nicht zugegriffen werden. Überprüfe deine iCloud-Einstellungen und versuche es erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede acceder a los datos de iCloud en este momento. Comprueba los ajustes de iCloud e inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible d’accéder aux données iCloud pour le moment. Vérifiez vos réglages iCloud et réessayez."
+          }
+        }
+      }
+    },
+    "Some Items Could Not Be Copied" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some Items Could Not Be Copied"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分内容未能复制到这台设备"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分內容未能複製到這台裝置"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一部の項目をコピーできませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부 항목을 복사하지 못했습니다"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Objekte konnten nicht kopiert werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron copiar algunos elementos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certains éléments n’ont pas pu être copiés"
+          }
+        }
+      }
+    },
+    "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有部分仍在 iCloud 中的内容尚未下载完成，未能复制到这台设备。联网后重新打开 iCloud 同步即可再次访问。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有部分仍在 iCloud 中的內容尚未下載完成，未能複製到這台裝置。連線後重新開啟 iCloud 同步即可再次存取。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud にある一部の項目はダウンロードが完了しておらず、このデバイスにコピーされませんでした。オンラインのときに iCloud 同期を再びオンにするとアクセスできます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud에 있는 일부 항목의 다운로드가 완료되지 않아 이 기기에 복사되지 않았습니다. 온라인 상태에서 iCloud 동기화를 다시 켜면 접근할 수 있습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Objekte in iCloud wurden noch nicht vollständig geladen und nicht auf dieses Gerät kopiert. Aktiviere die iCloud-Synchronisierung wieder, wenn du online bist, um darauf zuzugreifen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Algunos elementos de iCloud aún no terminaron de descargarse y no se copiaron a este dispositivo. Vuelve a activar la sincronización con iCloud cuando tengas conexión para acceder a ellos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certains éléments sur iCloud n’ont pas fini d’être téléchargés et n’ont pas été copiés sur cet appareil. Réactivez la synchronisation iCloud lorsque vous êtes en ligne pour y accéder."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

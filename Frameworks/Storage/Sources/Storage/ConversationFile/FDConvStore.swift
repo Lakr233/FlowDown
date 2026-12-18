@@ -1388,6 +1388,17 @@ public final class FDConvStore {
             conversationId.hasPrefix(ConversationIndex.placeholderIdPrefix) || conversationId.isEmpty
         }
 
+        /// Creates a marked pending-deletion entry for an undownloaded `.icloud` conversation package whose real UUID
+        /// will be read and marked once the package downloads.
+        public static func placeholder(package: String, deletedAt: Int64) -> PendingDeletion {
+            PendingDeletion(
+                conversationId: ConversationIndex.placeholderId(forPackagePath: package),
+                package: package,
+                marked: true,
+                deletedAt: deletedAt,
+            )
+        }
+
         public init(conversationId: String, package: String, marked: Bool = false, deletedAt: Int64? = nil) {
             self.conversationId = conversationId.lowercased()
             self.package = package

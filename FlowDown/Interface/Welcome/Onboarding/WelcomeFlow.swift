@@ -339,13 +339,24 @@ final class WelcomeSyncPage: UIViewController {
         navigationController?.setNavigationBarHidden(false, animated: animated)
     }
 
-    private func enableSync() {
-        SyncEngine.setSyncEnabled(true)
+    /// Enables iCloud Sync from onboarding. On the 6.0 path, delegates persistence and error rollback strictly to
+    /// `DataAreaSwitchCoordinator.shared.setSyncEnabled(true)` without pre-setting `SyncEngine.isSyncEnabled`
+    /// (Ato 5807 High 4).
+    static func performEnableSync() async {
         if ConversationSessionManager.usesConversationFile() {
-            Task {
-                _ = try? await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
-            }
+            _ = try? await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
         } else {
+            SyncEngine.setSyncEnabled(true)
+            try? await syncEngine.stopSyncIfNeeded()
+            try? await syncEngine.reloadDataForcefully()
+        }
+    }
+
+    private func enableSync() {
+        if ConversationSessionManager.usesConversationFile() {
+            Task { await Self.performEnableSync() }
+        } else {
+            SyncEngine.setSyncEnabled(true)
             Task {
                 try? await syncEngine.stopSyncIfNeeded()
                 try? await syncEngine.reloadDataForcefully()
