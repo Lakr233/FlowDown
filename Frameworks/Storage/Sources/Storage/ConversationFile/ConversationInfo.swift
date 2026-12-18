@@ -10,8 +10,8 @@ import Foundation
 /// that each renamed the conversation offline read the same title once their files are merged, whichever merged first.
 /// A meta record sets only the fields it holds; an erased record sets nothing. (`ConversationTree.title` and `.meta`
 /// go by the order of the lines, as pi does; the app reads this.)
-public struct ConversationInfo: Equatable, Sendable {
-    public enum Icon: Equatable, Sendable {
+public struct ConversationInfo: Equatable, Hashable, Sendable {
+    public enum Icon: Equatable, Hashable, Sendable {
         /// An emoji, kept as the character (`iconEmoji`), as the app writes an icon from step 3 on: no picture is drawn.
         case emoji(String)
         /// A picture in the package's `attachments/`, by file name (`icon`): what the converter writes for an icon row,
@@ -160,13 +160,18 @@ public extension FDConvStore {
 
     /// `describe` for a conversation no store is open for (the conversation list changes one that is not shown): on its
     /// queue, without waiting (`DataAreaQueue.enqueue`), its package opened there (made when it has none:
-    /// converted from `storage`'s rows when it has some, else empty) and the records appended to it. `completion` runs on
-    /// the queue once the file is written, with the error when it could not be. A store opened later opens on the same
-    /// queue (`open`), and so reads them. `root` is resolved there: while the app's data area is being opened (the
-    /// launch, step 3, commit 3.5) the queue waits for it, not the caller.
+    /// converted from `storage`'s rows when it has some, else empty) and the records appended to it. When the package
+    /// is in iCloud and not downloaded yet (step 3, commit 4; Ato 5738 item 1), the change is recorded in `Local/`
+    /// (`PendingConversationEdits`, never inside the data area), its download is requested, and the records are written
+    /// once it arrives and removed locally only after that write succeeds. `completion` runs on the queue once the file
+    /// is written (or the edit is recorded locally for a not-downloaded package), with the error when it could not be.
+    /// `root` is resolved there: while the app's data area is being opened (step 3, commit 3.5) the queue waits for it,
+    /// not the caller.
     static func describe(
-        _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date, root: @autoclosure @escaping @Sendable () throws -> URL,
-        storage: Storage? = nil, localModels: [String: String] = [:], createIfMissing: Bool = true, completion: (@Sendable (Error?) -> Void)? = nil,
+        _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date,
+        packagePath: String? = nil, root: @autoclosure @escaping @Sendable () throws -> URL,
+        storage: Storage? = nil, localModels: [String: String] = [:], createIfMissing: Bool = true,
+        completion: (@Sendable (Error?) -> Void)? = nil,
     ) {
         guard !change.isEmpty else {
             completion?(nil)
@@ -174,14 +179,39 @@ public extension FDConvStore {
         }
         let id = conversationId.lowercased()
         let rows = UncheckedStorage(storage)
+        let creationMs = ConversationTimestamp.milliseconds(of: creation)
         DataAreaQueue.conversation(id).enqueue {
             do {
+                let resolvedRoot = try root()
+                let resolvedPath = packagePath ?? ConversationPackage.relativePath(conversationId: id, creationMilliseconds: creationMs)
+                let package = resolvedRoot.appendingPathComponent(resolvedPath, isDirectory: true)
                 let store = try openOnQueue(
-                    id: id, conversationId: conversationId, creation: creation, root: root(),
+                    id: id, conversationId: conversationId, creation: creation, root: resolvedRoot, packageOverride: package,
                     storage: rows.storage, localModels: localModels, createIfMissing: createIfMissing, now: { Date() },
                 )
                 try store.describe(change, iconPicture: iconPicture)
+                try store.synchronize()
                 completion?(nil)
+            } catch let areaError as DataAreaError where { if case .notDownloaded = areaError { true } else { false } }() {
+                do {
+                    let resolvedRoot = try root()
+                    let resolvedPath = packagePath ?? ConversationPackage.relativePath(conversationId: id, creationMilliseconds: creationMs)
+                    let package = resolvedRoot.appendingPathComponent(resolvedPath, isDirectory: true)
+                    let edit = PendingConversationEdit(
+                        conversationId: id.hasPrefix(ConversationIndex.placeholderIdPrefix) ? nil : id,
+                        packagePath: resolvedPath,
+                        creationMs: creationMs,
+                        info: change,
+                        iconPicture: iconPicture,
+                    )
+                    try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                    try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                    Logger.database.infoFile("[KWWK] recorded pending info edit in Local/ for not-downloaded conversation \(id)")
+                    completion?(nil)
+                } catch {
+                    Logger.database.errorFile("[KWWK] cannot record pending info edit for not-downloaded conversation \(id): \(error)")
+                    completion?(error)
+                }
             } catch {
                 Logger.database.errorFile("[KWWK] cannot write the info of conversation \(id) to its file: \(error)")
                 completion?(error)

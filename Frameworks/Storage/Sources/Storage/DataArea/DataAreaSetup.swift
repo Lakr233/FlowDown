@@ -23,6 +23,16 @@ public struct LocalDirectories: Equatable, Sendable {
     public var local: URL { base.appendingPathComponent("Local", isDirectory: true) }
     public var localData: URL { base.appendingPathComponent("LocalData", isDirectory: true) }
     public var index: URL { base.appendingPathComponent("Index", isDirectory: true) }
+    /// `Application Support/FlowDown/Index/<identity>/`: per-root-id cache folder, excluded from backups.
+    public func indexDirectory(forIdentity identity: String) -> URL {
+        let safe = identity.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+        return index.appendingPathComponent(safe.isEmpty ? "local" : safe, isDirectory: true)
+    }
+
+    /// `Application Support/FlowDown/Index/<identity>/index.sqlite`: disposable cache for one data area.
+    public func indexFileURL(forIdentity identity: String) -> URL {
+        indexDirectory(forIdentity: identity).appendingPathComponent("index.sqlite", isDirectory: false)
+    }
     public var state: URL { local.appendingPathComponent("state.json", isDirectory: false) }
     public var pendingDeletions: URL { local.appendingPathComponent(FDConvStore.pendingDeletionsFileName, isDirectory: false) }
     public var replyDrafts: URL { local.appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true) }
@@ -246,6 +256,7 @@ public enum DataAreaSetup {
             DataAreaRegistry.register(area)
             DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: area.conversationsURL)
             DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: directories.legacyConversationsRoot)
+            DataAreaRegistry.registerIndexDirectory(directories.index, forConversationsRoot: area.conversationsURL)
             moved.add(StepTwoFiles.movePackages(from: directories.legacyConversationsRoot, into: area))
 
             let previous = DataAreaState.read(directories.state)

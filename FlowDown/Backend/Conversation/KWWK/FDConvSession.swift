@@ -314,10 +314,13 @@ final class FDConvSession: @unchecked Sendable {
     static func open(for session: ConversationSession) -> FDConvSession? {
         let id = session.id
         let creation = ConversationManager.shared.conversation(identifier: id)?.creation ?? Date()
-        let package = packageRootWithoutWaiting().map { FDConvStore.packageURL(conversationId: id, creation: creation, root: $0) }
-            ?? FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(id.lowercased()).fdconv", isDirectory: true)
+        let relPath = ConversationManager.shared.packageRelativePath(for: id)
+        let package = packageRootWithoutWaiting().map { root in
+            relPath.map { root.appendingPathComponent($0, isDirectory: true) }
+                ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
+        } ?? FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(id.lowercased()).fdconv", isDirectory: true)
         let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: id, packageURL: package), openError: nil, opening: true)
-        engine.startOpening(creation: creation)
+        engine.startOpening(creation: creation, packageRelativePath: relPath)
         return engine
     }
 
@@ -341,7 +344,7 @@ final class FDConvSession: @unchecked Sendable {
         init(_ storage: Storage) { self.storage = storage }
     }
 
-    private func startOpening(creation: Date) {
+    private func startOpening(creation: Date, packageRelativePath: String?) {
         let id = conversationId
         let models = Self.localModelNames()
         let storage = StorageBox(sdb)
@@ -356,14 +359,14 @@ final class FDConvSession: @unchecked Sendable {
                 return
             }
             let box = OpeningBox(Self.openOnQueue(
-                conversationId: id, creation: creation, storage: storage.storage,
-                localModels: models, allowsCreatingPackage: allowsCreatingPackage,
+                conversationId: id, creation: creation, packageRelativePath: packageRelativePath,
+                storage: storage.storage, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
             ))
             guard !closedState.withLock({ $0 }) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !closedState.withLock({ $0 }) else { return }
                 Logger.app.infoFile("[KWWK] conversation \(id) opened off the main thread in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
-                finishOpening(box.opening, creation: creation)
+                finishOpening(box.opening, creation: creation, packageRelativePath: packageRelativePath)
             }
         }
     }
@@ -372,18 +375,20 @@ final class FDConvSession: @unchecked Sendable {
     /// converted when there is none), and the reply draft a crash left (`recoverReplyDraft`); then the bytes of the
     /// attachments its rows show, so they show at once.
     private static func openOnQueue(
-        conversationId id: Conversation.ID, creation: Date, storage: Storage, localModels: [String: String],
-        allowsCreatingPackage: Bool = true,
+        conversationId id: Conversation.ID, creation: Date, packageRelativePath: String?,
+        storage: Storage, localModels: [String: String], allowsCreatingPackage: Bool = true,
     ) -> Opening {
         let root: URL
         do { root = try packageRoot() } catch {
             Logger.app.errorFile("[KWWK] no folder for conversation files, \(id) stays on today's path: \(error)")
             return .todaysPath
         }
-        let hadPackage = FDConvStore.hasPackage(conversationId: id, creation: creation, root: root)
+        let package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
+            ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
+        let hadPackage = FDConvStore.packageStatus(of: package) != .missing
         do {
             let store = try FDConvStore.open(
-                conversationId: id, creation: creation, root: root,
+                conversationId: id, creation: creation, root: root, packageOverride: package,
                 storage: storage, localModels: localModels, createIfMissing: allowsCreatingPackage,
             )
             Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
@@ -396,7 +401,6 @@ final class FDConvSession: @unchecked Sendable {
             }
             return .opened(store, attachments: shownAttachments(of: store, conversationId: id))
         } catch {
-            let package = FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
             if hadPackage || !allowsCreatingPackage {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
                 if let areaError = error as? DataAreaError, case .notDownloaded = areaError {
@@ -430,7 +434,7 @@ final class FDConvSession: @unchecked Sendable {
 
     /// The open is done (main thread): the store takes the stand-in's place and the rows are built from it, after what was
     /// asked while it opened (`afterOpening`). Nothing happens once the conversation is deleted or its session gone.
-    private func finishOpening(_ opening: Opening, creation: Date) {
+    private func finishOpening(_ opening: Opening, creation: Date, packageRelativePath: String?) {
         guard isOpening else { return }
         isOpening = false
         let work = afterOpening
@@ -440,12 +444,13 @@ final class FDConvSession: @unchecked Sendable {
         switch opening {
         case let .opened(opened, attachments):
             store = opened
+            installStoreCallbacks()
             attachmentCache.merge(attachments) { known, _ in known }
             startWatching()
         case let .notDownloaded(unavailable, error, root):
             store = unavailable
             openError = error
-            waitForDownload(creation: creation, root: root)
+            waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root)
         case let .unavailable(unavailable, error):
             store = unavailable
             openError = error
@@ -462,7 +467,10 @@ final class FDConvSession: @unchecked Sendable {
                 if openError == nil, !store.isClosed {
                     describe(change, iconPicture: iconPicture)
                 } else if let creation = ConversationManager.shared.conversation(identifier: conversationId)?.creation {
-                    Self.describeOnQueue(change, iconPicture: iconPicture, conversationId: conversationId, creation: creation)
+                    Self.describeOnQueue(
+                        change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
+                        packagePath: packageRelativePath,
+                    )
                 }
             }
         }
@@ -596,10 +604,13 @@ final class FDConvSession: @unchecked Sendable {
         return true
     }
 
-    private static func describeOnQueue(_ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date) {
+    private static func describeOnQueue(
+        _ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date, packagePath: String?,
+    ) {
         FDConvStore.describe(
-            change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
+            change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
             root: try FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
+            createIfMissing: !hasDuplicateState(conversationId),
         )
     }
 
@@ -629,7 +640,27 @@ final class FDConvSession: @unchecked Sendable {
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.writeReplyReceivedSoFar()
         }
-        if !opening { startWatching() }
+        if !opening {
+            installStoreCallbacks()
+            startWatching()
+        }
+    }
+
+    /// Hooks `store` so a persistent async write failure reloads UI + list from disk (Ato 5738 item 1) and a successful
+    /// async write keeps the index row and full-text table fresh.
+    private func installStoreCallbacks() {
+        store.onReloadedFromFile = { [weak self] in
+            guard let self, !isDeleted, !store.isClosed, let session else { return }
+            Logger.app.errorFile("[KWWK] reloaded open conversation \(conversationId) from disk after async write failure")
+            ConversationManager.shared.conversationFileDescribed(conversationId, info: store.info, replace: true)
+            ConversationSessionManager.shared.refreshFromFile(session)
+        }
+        store.onAsyncWriteSucceeded = { [weak self] in
+            guard let self, !isDeleted, !store.isClosed else { return }
+            ConversationManager.shared.conversationFileWritten(
+                conversationId, packageURL: store.packageURL, clearPendingWrites: !store.hasAsyncWritesInFlight,
+            )
+        }
     }
 
     /// A conversation of a data area (step 3): what other devices write to its package is shown as it arrives. The
@@ -661,7 +692,7 @@ final class FDConvSession: @unchecked Sendable {
     /// downloaded; then opens it there and gives the session the engine of the package (`ConversationSession.replaceEngine`).
     /// The package is never removed or made meanwhile (a placeholder stays one). Stops once the conversation is deleted
     /// or its session gone.
-    private func waitForDownload(creation: Date, root: URL, delay: TimeInterval = 1) {
+    private func waitForDownload(creation: Date, packageRelativePath: String?, root: URL, delay: TimeInterval = 1) {
         let id = conversationId
         let package = store.packageURL
         let models = Self.localModelNames()
@@ -673,7 +704,9 @@ final class FDConvSession: @unchecked Sendable {
                 let opened: OpenedStore?
                 if FDConvStore.packageStatus(of: package) == .downloaded {
                     do {
-                        let store = try FDConvStore.open(conversationId: id, creation: creation, root: root, localModels: models)
+                        let store = try FDConvStore.open(
+                            conversationId: id, creation: creation, root: root, packageOverride: package, localModels: models,
+                        )
                         opened = OpenedStore(store, attachments: Self.shownAttachments(of: store, conversationId: id))
                     } catch {
                         Logger.app.errorFile("[KWWK] the downloaded conversation file of \(id) cannot be opened yet: \(error)")
@@ -684,8 +717,9 @@ final class FDConvSession: @unchecked Sendable {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, let session else { return }
-                    guard let opened else { return waitForDownload(creation: creation, root: root, delay: min(delay * 2, 10)) }
+                    guard let opened else { return waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: min(delay * 2, 10)) }
                     Logger.app.infoFile("[KWWK] conversation \(id) downloaded, opened from \(opened.store.packageURL.lastPathComponent)")
+                    ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)
                     session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil, attachments: opened.attachments))
                 }
             }
@@ -725,6 +759,7 @@ final class FDConvSession: @unchecked Sendable {
                 missingAttachments.removeAll()
                 Logger.app.infoFile("[KWWK] conversation \(conversationId): took what another device wrote to its file")
                 ConversationManager.shared.conversationFileDescribed(conversationId, info: store.info)
+                ConversationManager.shared.conversationFileWritten(conversationId, packageURL: store.packageURL)
             }
         }
         session?.linkedContents.removeAll()
@@ -1144,6 +1179,7 @@ final class FDConvSession: @unchecked Sendable {
         }
         watcher?.stop()
         store.close()
+        ConversationManager.shared.files.clearLocalInfoPending(conversationId)
         Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
     }
 

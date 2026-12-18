@@ -188,11 +188,13 @@ extension ConversationManager {
         let chatModel: ModelManager.ModelIdentifier? = openedSession.map(\.models.chat) ?? .defaultModelForConversation
         let isEmpty: Bool = if let openedSession {
             !openedSession.messages.contains { $0.role == .user || $0.role == .assistant }
+        } else if let indexed = files.entry(for: conv.id), let hasChat = indexed.hasChatMessages {
+            // Read directly from the index without touching the package (step 3, commit 4); not-downloaded
+            // conversations keep full actions so rename/favourite/delete work while downloading.
+            indexed.isDownloaded ? !hasChat : false
         } else if let shows = FDConvSession.showsMessages(conversationId: conv.id, creation: conv.creation) {
             !shows
         } else if files.known(conv.id) == .described {
-            // A file of a data area not read yet (step 3, commit 3.5: the main thread does not wait to read it; it is read
-            // on its queue for the next menu): its actions, each of which waits for the file to open.
             false
         } else {
             !message(within: conv.id).contains { $0.role == .user || $0.role == .assistant }
@@ -214,7 +216,8 @@ extension ConversationManager {
 
         let mainMenu = UIMenu(title: dateFormatter.string(from: conv.creation), options: [.displayInline], children: [
             UIAction(title: String(localized: "Rename"), image: UIImage(systemName: "pencil.tip.crop.circle.badge.arrow.forward")) { _ in
-                let alert = AlertInputViewController(title: "Rename", message: "Set a new title for the conversation. Leave empty to keep unchanged. This will disable auto-renaming.", placeholder: "Title", text: conv.title) { text in
+                let initialText = ConversationManager.shared.conversationHasKnownTitle(conv.id) ? conv.title : ""
+                let alert = AlertInputViewController(title: "Rename", message: "Set a new title for the conversation. Leave empty to keep unchanged. This will disable auto-renaming.", placeholder: "Title", text: initialText) { text in
                     guard !text.isEmpty else { return }
                     ConversationManager.shared.editConversation(identifier: conv.id) {
                         $0.update(\.title, to: text)

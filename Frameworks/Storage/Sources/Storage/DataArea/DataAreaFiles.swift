@@ -184,6 +184,15 @@ public enum DataAreaFiles {
 
     private static let probeLock = OSAllocatedUnfairLock<(@Sendable (Bool) -> Void)?>(initialState: nil)
 
+    /// Called with the accessed URL on every coordinated access (read or write); tests use it to assert that launch
+    /// serves the first screen from the index without reading packages.
+    public static var accessProbe: (@Sendable (URL) -> Void)? {
+        get { accessProbeLock.withLock { $0 } }
+        set { accessProbeLock.withLock { $0 = newValue } }
+    }
+
+    private static let accessProbeLock = OSAllocatedUnfairLock<(@Sendable (URL) -> Void)?>(initialState: nil)
+
     /// How long every coordinated access takes at least, held inside the coordination as a slow iCloud item would hold
     /// it (step 3, commit 3.5): tests slow every file operation with it to see that the main thread never waits for one.
     public static var coordinationDelay: TimeInterval? {
@@ -254,6 +263,7 @@ public enum DataAreaFiles {
         func access(_ first: URL, _ second: URL) {
             let onMain = Thread.isMainThread
             threadProbe?(onMain)
+            accessProbe?(first)
             assert(!onMain, "a coordinated file access on the main thread: \(request.path)")
             thread.threadDictionary[coordinatingKey] = true
             defer { thread.threadDictionary[coordinatingKey] = nil }

@@ -60,7 +60,9 @@ class ChatSelection {
                 subject.send(.conversation(id: manager.conversations.value.keys.first ?? manager.createNewConversation(autoSelect: false).id))
             }
         } else {
-            let initialID = sdb.conversationList().first?.id ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
+            let initialID = ConversationManager.shared.conversations.value.keys.first
+                ?? sdb.conversationList().first?.id
+                ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
             subject.send(.conversation(id: initialID))
         }
 

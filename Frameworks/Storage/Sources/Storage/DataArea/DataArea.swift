@@ -282,6 +282,8 @@ public enum DataAreaRegistry {
         var areas: [any DataArea] = []
         /// Folder of conversations (standardized path) → its local state folder.
         var localFolders: [String: URL] = [:]
+        /// Folder of conversations (standardized path) → its index cache root (`Application Support/FlowDown/Index/`).
+        var indexFolders: [String: URL] = [:]
     }
 
     private static let state = OSAllocatedUnfairLock(initialState: State())
@@ -321,6 +323,19 @@ public enum DataAreaRegistry {
 
     static func localFolder(forConversationsRoot root: URL) -> URL? {
         state.withLock { $0.localFolders[root.standardizedFileURL.path] }
+    }
+
+    /// Keeps the index cache of the conversations under `conversationsRoot` in `indexFolder`.
+    public static func registerIndexDirectory(_ indexFolder: URL, forConversationsRoot conversationsRoot: URL) {
+        state.withLock { $0.indexFolders[conversationsRoot.standardizedFileURL.path] = indexFolder.standardizedFileURL }
+    }
+
+    public static func unregisterIndexDirectory(forConversationsRoot conversationsRoot: URL) {
+        state.withLock { _ = $0.indexFolders.removeValue(forKey: conversationsRoot.standardizedFileURL.path) }
+    }
+
+    public static func indexDirectory(forConversationsRoot root: URL) -> URL? {
+        state.withLock { $0.indexFolders[root.standardizedFileURL.path] }
     }
 
     static func isInside(_ url: URL, folder: URL) -> Bool {

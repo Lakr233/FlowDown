@@ -313,12 +313,20 @@ struct ConversationDataAreaSessionTests {
             try F.package(id: gone, entries: ["m1"], root: area.root, creationMs: F.creationMs + 6000)
             try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: area.root, conversationId: gone), deletedAt: .max)
 
-            let root = area.root
-            let listing = try await ConvTest.runOffMain { ConversationFileList.list(root: root) }
-            #expect(Set(listing.files.keys) == [kept])
-            #expect(listing.deleted == [gone])
-            manager.files.adopt(listing)
-            manager.scanAll()
+            let indexURL = ConversationIndex.defaultFileURL(for: area.area)
+            let index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.area.identity)
+            let reconciler = ConversationIndexReconciler(area: area.area, index: index)
+            let (entries, deletedIds) = try await ConvTest.runOffMain {
+                _ = reconciler.reconcileNow()
+                return (try index.allEntries(), try index.allDeletedIds())
+            }
+            defer {
+                reconciler.stopAndWait()
+                index.close()
+            }
+            #expect(entries.map(\.id) == [kept])
+            #expect(deletedIds == [gone])
+            manager.files.adopt(indexEntries: entries, deletedIds: deletedIds, pendingEdits: []) { manager.scanAll() }
             let shown = try #require(Self.listed(kept))
             #expect(shown.title == "From the file" && shown.isFavorite)
             #expect(ConversationIcon.emoji(of: shown.icon) == "🐼")

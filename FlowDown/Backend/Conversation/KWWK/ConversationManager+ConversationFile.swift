@@ -42,11 +42,14 @@ extension ConversationManager {
             return .failed
         }
         if DataAreaRegistry.area(containing: root) != nil {
+            if files.isDownloading(identifier) {
+                Logger.app.errorFile("[KWWK] duplicate: conversation \(identifier) is still downloading from iCloud")
+                return .failed
+            }
             if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine {
                 guard engine.isOpening || engine.openError == nil else { return .failed }
             } else if files.known(identifier) != .described {
-                // A conversation the list knows no file of: as before, rows only when it has no package. The look is the
-                // item's resource values (no coordinated access), timed.
+                // Pre-6.0 database conversation not yet in the index: rows only when no package exists.
                 let found = DataAreaQueue.timingMainThreadWait("look for the file of conversation \(identifier)") {
                     FDConvStore.hasPackage(conversationId: identifier, creation: source.creation, root: root)
                 }
@@ -109,6 +112,7 @@ extension ConversationManager {
         if isOpeningDataArea {
             Logger.app.infoFile("[KWWK] the delete of \(identifier) waits for the data area to open")
             let creation = conversation(identifier: identifier)?.creation
+            let capturedPath = files.packagePath(for: identifier)
             let session = ConversationSessionManager.shared.cachedSession(for: identifier)
             session?.engine?.close()
             session?.cancelCurrentTask {}
@@ -118,17 +122,29 @@ extension ConversationManager {
             scanAll()
             ConversationSessionManager.shared.invalidateSession(for: identifier)
             return whenDataAreaOpened { [self] in
-                deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting(), capturedCreation: creation)
+                deleteConversationAndFile(
+                    identifier: identifier, root: FDConvSession.packageRootWithoutWaiting(),
+                    capturedCreation: creation, capturedPackagePath: capturedPath,
+                )
             }
         }
-        deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting(), capturedCreation: nil)
+        deleteConversationAndFile(
+            identifier: identifier, root: FDConvSession.packageRootWithoutWaiting(),
+            capturedCreation: nil, capturedPackagePath: nil,
+        )
     }
 
-    private func deleteConversationAndFile(identifier: Conversation.ID, root: URL?, capturedCreation: Date?) {
+    private func deleteConversationAndFile(
+        identifier: Conversation.ID, root: URL?, capturedCreation: Date?, capturedPackagePath: String?,
+    ) {
         let session = ConversationSessionManager.shared.cachedSession(for: identifier)
         var package = session?.engine.flatMap { $0.isOpening ? nil : $0.store.packageURL }
-        if package == nil, let creation = capturedCreation ?? conversation(identifier: identifier)?.creation, let root {
-            package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
+        if package == nil, let root {
+            if let relPath = capturedPackagePath ?? files.packagePath(for: identifier) {
+                package = root.appendingPathComponent(relPath, isDirectory: true)
+            } else if let creation = capturedCreation ?? conversation(identifier: identifier)?.creation {
+                package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
+            }
         }
         // A conversation of a data area (step 3): its deletion marker, no row marked.
         if let root, DataAreaRegistry.area(containing: root) != nil {

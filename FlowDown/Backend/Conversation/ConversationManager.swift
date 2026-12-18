@@ -74,9 +74,16 @@ class ConversationManager: NSObject {
     }
 
     func initialConversation() -> Conversation {
-        if let firstItem = conversations.value.values.first, message(within: firstItem.id).isEmpty {
-            Logger.database.debugFile("using first empty conversation id: \(firstItem.id)")
-            return firstItem
+        if let firstItem = conversations.value.values.first {
+            let isEmpty: Bool = if let indexed = files.entry(for: firstItem.id), let hasChat = indexed.hasChatMessages {
+                indexed.isDownloaded && !hasChat && indexed.rowCount == 0
+            } else {
+                message(within: firstItem.id).isEmpty
+            }
+            if isEmpty {
+                Logger.database.debugFile("using first empty conversation id: \(firstItem.id)")
+                return firstItem
+            }
         }
         Logger.database.infoFile("creating a new conversation")
         return createNewConversation()
@@ -137,7 +144,11 @@ class ConversationManager: NSObject {
     }
 
     func conversation(identifier: Conversation.ID?) -> Conversation? {
-        identifier.flatMap { conversations.value[$0] ?? sdb.conversationWith(identifier: $0) }
+        guard let identifier else { return nil }
+        if files.known(identifier) == .deleted { return nil }
+        if let cached = conversations.value[identifier] { return cached }
+        if let indexed = files.conversation(for: identifier) { return indexed }
+        return sdb.conversationWith(identifier: identifier)
     }
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
@@ -192,7 +203,14 @@ class ConversationManager: NSObject {
     }
 
     func recentConversations() -> [ConversationSearchResult] {
-        Self.buildRecentResults(conversations: Array(conversations.value.values)) { self.message(within: $0) }
+        Self.buildRecentResults(
+            conversations: Array(conversations.value.values),
+            previewProvider: { id in
+                let indexed = self.files.lastMessagePreview(for: id)
+                if indexed.found { return indexed.preview }
+                return Self.latestNonSystemMessagePreview(in: self.message(within: id))
+            },
+        )
     }
 
     func searchConversations(query: String) -> [ConversationSearchResult] {
@@ -200,8 +218,12 @@ class ConversationManager: NSObject {
     }
 
     static func buildRecentResults(conversations: [Conversation], messagesProvider: (Conversation.ID) -> [Message]) -> [ConversationSearchResult] {
+        buildRecentResults(conversations: conversations, previewProvider: { latestNonSystemMessagePreview(in: messagesProvider($0)) })
+    }
+
+    static func buildRecentResults(conversations: [Conversation], previewProvider: (Conversation.ID) -> String?) -> [ConversationSearchResult] {
         sortedRecentConversations(conversations).map {
-            ConversationSearchResult(conversation: $0, matchType: .recent, matchedText: "", messagePreview: latestNonSystemMessagePreview(in: messagesProvider($0.id)))
+            ConversationSearchResult(conversation: $0, matchType: .recent, matchedText: "", messagePreview: previewProvider($0.id))
         }
     }
 

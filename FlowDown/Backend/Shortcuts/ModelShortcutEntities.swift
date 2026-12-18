@@ -59,6 +59,16 @@ enum ShortcutsEntities {
         typealias Entity = ConversationEntity
         static let findIntentDescription: IntentDescription? = IntentDescription(LocalizedStringResource("Browse and select any FlowDown conversation."), categoryName: LocalizedStringResource("Conversations"))
 
+        func entities(for identifiers: [Conversation.ID]) async throws -> [ConversationEntity] {
+            guard AppEnvironment.isBootstrapped else { return [] }
+            await ConversationManager.shared.conversationFilesListed()
+            return await MainActor.run {
+                identifiers.compactMap { id in
+                    ConversationManager.shared.conversation(identifier: id).map { ConversationEntity(conversation: $0) }
+                }
+            }
+        }
+
         func suggestedEntities() async throws -> [ConversationEntity] { Array(await loadEntities().prefix(10)) }
 
         func loadEntities() async -> [ConversationEntity] {

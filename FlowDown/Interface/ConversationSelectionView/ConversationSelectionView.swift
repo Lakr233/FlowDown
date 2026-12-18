@@ -217,6 +217,12 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
             $0.font = .preferredFont(forTextStyle: .body)
             $0.textColor = .label
         }
+        /// Shown beneath `titleLabel` while a conversation's package is downloading from iCloud (step 3, commit 4).
+        let subtitleLabel = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .caption1)
+            $0.textColor = .secondaryLabel
+            $0.isHidden = true
+        }
         private var conversationIdentifier: Conversation.ID?
 
         override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -226,7 +232,11 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
                 $0.backgroundColor = .accent.withAlphaComponent(0.15)
                 $0.layer.cornerRadius = 12
             }
-            let stack = UIStackView(arrangedSubviews: [iconView, titleLabel]).with {
+            let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel]).with {
+                $0.axis = .vertical
+                $0.spacing = 2
+            }
+            let stack = UIStackView(arrangedSubviews: [iconView, textStack]).with {
                 $0.spacing = 12
                 $0.alignment = .center
             }
@@ -245,7 +255,14 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
         func use(_ conv: Conversation?) {
             conversationIdentifier = conv?.id
             titleLabel.text = conv?.title
-            iconView.image = conv?.interfaceImage ?? UIImage(systemName: "doc.text")
+            let isDownloading = conv.map { ConversationManager.shared.isConversationDownloading($0.id) } ?? false
+            subtitleLabel.text = isDownloading ? String(localized: "Downloading from iCloud") : nil
+            subtitleLabel.isHidden = !isDownloading
+            if isDownloading, conv?.icon.isEmpty ?? true {
+                iconView.image = UIImage(systemName: "icloud.and.arrow.down")
+            } else {
+                iconView.image = conv?.interfaceImage ?? UIImage(systemName: "doc.text")
+            }
         }
 
         func contextMenuInteraction(_: UIContextMenuInteraction, configurationForMenuAtLocation _: CGPoint) -> UIContextMenuConfiguration? {

@@ -30,6 +30,40 @@ public enum ConversationPackage {
         root.appendingPathComponent(relativePath(conversationId: conversationId, creationMilliseconds: ms), isDirectory: true)
     }
 
+    /// The `yyyy-MM` month folder component of a package relative path, or empty when it does not follow the layout.
+    public static func monthKey(fromRelativePath relativePath: String) -> String {
+        let first = relativePath.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true).first
+        return first.map(String.init) ?? ""
+    }
+
+    /// Parses the UTC creation timestamp (milliseconds, second precision) from a package relative path
+    /// `yyyy-MM/yyyy-MM-dd/HH-mm-ss-<id8>.fdconv`. Used to display a date and newest-first order for a package
+    /// that is not downloaded yet and whose jsonl header has not been read.
+    public static func creationMilliseconds(fromRelativePath relativePath: String) -> Int64? {
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 3 else { return nil }
+        let dayParts = parts[parts.count - 2].split(separator: "-")
+        let name = parts[parts.count - 1]
+        let timeParts = name.split(separator: "-")
+        guard dayParts.count == 3, timeParts.count >= 3,
+              let year = Int(dayParts[0]), let month = Int(dayParts[1]), let day = Int(dayParts[2]),
+              let hour = Int(timeParts[0]), let minute = Int(timeParts[1]), let second = Int(timeParts[2]),
+              (1 ... 12).contains(month), (1 ... 31).contains(day),
+              (0 ... 23).contains(hour), (0 ... 59).contains(minute), (0 ... 59).contains(second)
+        else { return nil }
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        guard let date = components.date else { return nil }
+        return ConversationTimestamp.milliseconds(of: date)
+    }
+
     /// The deletion marker `Deleted/<conversation id>` beside the root: `{"deletedAt":<ms>}`, or an empty file (written
     /// before step 3, or by hand), which says no time (`ConversationDeletion`).
     public static func deletedMarkerURL(root: URL, conversationId: String) -> URL {

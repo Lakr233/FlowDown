@@ -92,8 +92,62 @@ public final class FDConvStore {
     public private(set) var contents: ConversationFileContents
     public private(set) var tree: ConversationTree
     public var activeLeafId: String? { tree.activeLeafId }
+    private struct RuntimeState {
+        var isClosed = false
+        var asyncWritesInFlight = 0
+        var rewritesInFlight = 0
+        var onReloadedFromFile: (@Sendable () -> Void)?
+        var onAsyncWriteSucceeded: (@Sendable () -> Void)?
+    }
+
+    private let runtimeState = OSAllocatedUnfairLock(initialState: RuntimeState())
+
     /// Closed (`close()`): every write throws `StoreError.closed`.
-    public private(set) var isClosed = false
+    public var isClosed: Bool { runtimeState.withLock { $0.isClosed } }
+    /// How many async append writes handed to `queue` (`appendWithoutWaiting`) have not yet finished on `queue`.
+    public var asyncWritesInFlight: Int { runtimeState.withLock { $0.asyncWritesInFlight } }
+    /// Whether any async append or erase rewrite is currently in flight on `queue`.
+    public var hasAsyncWritesInFlight: Bool { runtimeState.withLock { $0.asyncWritesInFlight > 0 || $0.rewritesInFlight > 0 } }
+    /// Called on the main thread when an async file write (`appendWithoutWaiting`, `eraseInFile`) fails after retries
+    /// and the store reloads its contents from disk (step 3, commit 4; Ato 5738 item 1).
+    public var onReloadedFromFile: (@Sendable () -> Void)? {
+        get { runtimeState.withLock { $0.onReloadedFromFile } }
+        set { runtimeState.withLock { $0.onReloadedFromFile = newValue } }
+    }
+
+    /// Called on the main thread after an async file write succeeds on disk, so the index can refresh this package.
+    public var onAsyncWriteSucceeded: (@Sendable () -> Void)? {
+        get { runtimeState.withLock { $0.onAsyncWriteSucceeded } }
+        set { runtimeState.withLock { $0.onAsyncWriteSucceeded = newValue } }
+    }
+
+    /// How many times a failing async file write (`appendWithoutWaiting`, `eraseInFile`) is retried before reloading
+    /// from disk (at least 1 retry = 2 total attempts; Ato 5738 item 1).
+    public static var asyncWriteRetryCount: Int {
+        get { asyncWriteRules.withLock { $0.retryCount } }
+        set { asyncWriteRules.withLock { $0.retryCount = max(1, newValue) } }
+    }
+
+    /// Delay between async write retries (seconds; tests shorten it).
+    public static var asyncWriteRetryDelay: TimeInterval {
+        get { asyncWriteRules.withLock { $0.retryDelay } }
+        set { asyncWriteRules.withLock { $0.retryDelay = max(0, newValue) } }
+    }
+
+    /// Runs before each async file write attempt (`attempt` is 1-based); tests inject transient or permanent write
+    /// failures with it to verify retry and reload-from-file recovery.
+    public static var beforeAsyncFileWrite: (@Sendable (_ conversationId: String, _ attempt: Int) throws -> Void)? {
+        get { asyncWriteRules.withLock { $0.beforeWrite } }
+        set { asyncWriteRules.withLock { $0.beforeWrite = newValue } }
+    }
+
+    private struct AsyncWriteRules {
+        var retryCount = 1
+        var retryDelay: TimeInterval = 0.05
+        var beforeWrite: (@Sendable (_ conversationId: String, _ attempt: Int) throws -> Void)?
+    }
+
+    private static let asyncWriteRules = OSAllocatedUnfairLock(initialState: AsyncWriteRules())
 
     /// The lines whose entry decodes, and those entries (what the tree is built from), kept beside `contents`.
     private var treeLines: [ConversationLine] = []
@@ -176,6 +230,7 @@ public final class FDConvStore {
         conversationId: String,
         creation: Date,
         root: URL,
+        packageOverride: URL? = nil,
         storage: Storage? = nil,
         localModels: [String: String] = [:],
         createIfMissing: Bool = true,
@@ -185,17 +240,19 @@ public final class FDConvStore {
         return try DataAreaQueue.conversation(id).run("open the file of conversation \(id)") {
             try openOnQueue(
                 id: id, conversationId: conversationId, creation: creation, root: root,
-                storage: storage, localModels: localModels, createIfMissing: createIfMissing, now: now,
+                packageOverride: packageOverride, storage: storage, localModels: localModels,
+                createIfMissing: createIfMissing, now: now,
             )
         }
     }
 
     static func openOnQueue(
-        id: String, conversationId: String, creation: Date, root: URL, storage: Storage?, localModels: [String: String],
-        createIfMissing: Bool = true, now: @escaping () -> Date,
+        id: String, conversationId: String, creation: Date, root: URL, packageOverride: URL? = nil,
+        storage: Storage?, localModels: [String: String], createIfMissing: Bool = true,
+        applyPendingEdits: Bool = true, now: @escaping () -> Date,
     ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
-        var package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
+        var package = packageOverride ?? ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
         // The package folders this open makes: removed again when it fails, wherever the conversion put them, so the next
         // open starts again; a folder that was there before (attachments without a jsonl, say) stays.
         var made = MadeFolders(root: root)
@@ -231,8 +288,23 @@ public final class FDConvStore {
             }
             // Parsed once: the header check and the store read the same contents.
             let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
-            if let header = contents.header?.id, header != id { throw StoreError.sessionMismatch(existing: header, expected: id) }
-            return FDConvStore(conversationId: id, root: root, packageURL: package, contents: contents, now: now)
+            let resolvedId = contents.header?.id?.lowercased() ?? id
+            if let header = contents.header?.id, !id.hasPrefix(ConversationIndex.placeholderIdPrefix), header.lowercased() != id {
+                throw StoreError.sessionMismatch(existing: header, expected: id)
+            }
+            let store = FDConvStore(conversationId: resolvedId, root: root, packageURL: package, contents: contents, now: now)
+            if applyPendingEdits {
+                let pendingFile = PendingConversationEdits.fileURL(root: root)
+                let relPath = relativePath(ofPackage: package, root: root)
+                if let pending = PendingConversationEdits.matching(conversationId: resolvedId, packagePath: relPath, in: pendingFile) {
+                    do {
+                        try PendingConversationEdits.applyPending(pending, to: store, file: pendingFile)
+                    } catch {
+                        Logger.database.errorFile("[KWWK] cannot flush pending local edits on open for conversation \(resolvedId): \(error)")
+                    }
+                }
+            }
+            return store
         } catch {
             made.remove()
             throw error
@@ -1258,7 +1330,7 @@ public final class FDConvStore {
     }
 
     /// Nothing more is written (the conversation is being deleted): every write throws `StoreError.closed`.
-    public func close() { isClosed = true }
+    public func close() { runtimeState.withLock { $0.isClosed = true } }
 
     // MARK: Deleting Conversations
 
@@ -1520,7 +1592,7 @@ public final class FDConvStore {
 
     /// Rewrites of the whole file (erases) handed to the queue from the main thread and not done yet: a file read before
     /// one of them is done does not say what another device changed (`isChanged(by:)`).
-    public private(set) var rewritesInFlight = 0
+    public var rewritesInFlight: Int { runtimeState.withLock { $0.rewritesInFlight } }
 
     /// Runs a write's file work: at once on the conversation's queue, handed to it from the main thread
     /// (`handsFileWorkOver`; a failure is logged), and on it, waiting, from any other thread.
@@ -1598,18 +1670,73 @@ public final class FDConvStore {
         let package = packageURL
         let entries = written
         let id = conversationId
-        let fileWork: @Sendable () throws -> Void = {
+        if queue.isCurrent {
             try prepare?(package)
             for entry in entries {
                 try DataAreaFiles.append(entry, to: url)
             }
-        }
-        if queue.isCurrent {
-            try fileWork()
         } else {
+            let wasOnMain = Thread.isMainThread
+            runtimeState.withLock { $0.asyncWritesInFlight += 1 }
+            let storeRef = StoreBox(self)
             queue.enqueue {
-                do { try fileWork() } catch {
-                    Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id): \(error)")
+                let rules = Self.asyncWriteRules.withLock { $0 }
+                let totalAttempts = max(2, 1 + rules.retryCount)
+                var prepared = false
+                var appended = 0
+                var lastError: Error?
+                for attempt in 1 ... totalAttempts {
+                    do {
+                        if let hook = rules.beforeWrite { try hook(id, attempt) }
+                        if !prepared {
+                            try prepare?(package)
+                            prepared = true
+                        }
+                        while appended < entries.count {
+                            try DataAreaFiles.append(entries[appended], to: url)
+                            appended += 1
+                        }
+                        lastError = nil
+                        break
+                    } catch {
+                        lastError = error
+                        if attempt < totalAttempts {
+                            Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) (attempt \(attempt)/\(totalAttempts)), retrying: \(error)")
+                            if rules.retryDelay > 0 { Thread.sleep(forTimeInterval: rules.retryDelay) }
+                        }
+                    }
+                }
+                if let error = lastError {
+                    Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error)")
+                    let diskContents: ConversationFileContents?
+                    do {
+                        diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
+                    } catch {
+                        Logger.database.errorFile("[KWWK] cannot read the file of conversation \(id) while reloading after write failure: \(error)")
+                        diskContents = nil
+                    }
+                    let outcome: (closed: Bool, callback: (@Sendable () -> Void)?)? = storeRef.store?.runtimeState.withLock { state in
+                        state.asyncWritesInFlight = max(0, state.asyncWritesInFlight - 1)
+                        return (state.isClosed, state.onReloadedFromFile)
+                    }
+                    if let outcome, !outcome.closed, wasOnMain || outcome.callback != nil {
+                        DispatchQueue.main.async {
+                            guard let store = storeRef.store, !store.isClosed else { return }
+                            if let diskContents { store.replaceContentsFromFile(diskContents) }
+                            store.onReloadedFromFile?()
+                        }
+                    }
+                } else {
+                    let outcome: (closed: Bool, callback: (@Sendable () -> Void)?)? = storeRef.store?.runtimeState.withLock { state in
+                        state.asyncWritesInFlight = max(0, state.asyncWritesInFlight - 1)
+                        return (state.isClosed, state.onAsyncWriteSucceeded)
+                    }
+                    if let outcome, !outcome.closed, outcome.callback != nil {
+                        DispatchQueue.main.async {
+                            guard let store = storeRef.store, !store.isClosed else { return }
+                            store.onAsyncWriteSucceeded?()
+                        }
+                    }
                 }
             }
         }
@@ -1699,6 +1826,12 @@ public final class FDConvStore {
         return true
     }
 
+    /// Replaces in-memory contents with the exact contents on disk (used when an async write fails after retries so
+    /// memory never holds records the file does not have; Ato 5738 item 1).
+    public func replaceContentsFromFile(_ file: ConversationFileContents) {
+        load(file)
+    }
+
     private func eraseInFile(_ ids: Set<String>, dropToolCalls: Set<String>) throws {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         guard !ids.isEmpty else { return }
@@ -1707,7 +1840,8 @@ public final class FDConvStore {
         if handsFileWorkOver {
             // From the main thread (step 3, commit 3.5): the same erase in memory at once (the lines are erased one by one,
             // `ConversationErasure`, so memory and the file end the same), and in the file on the queue, after every write
-            // handed to it before. Lines the file has that memory does not (another device's) are kept there.
+            // handed to it before. Lines the file has that memory does not (another device's) are kept there. On failure
+            // we retry at least once and otherwise reload from disk (Ato 5738 item 1).
             try DataAreaRegistry.checkWritable(url)
             var contents = contents
             contents.lines = contents.lines.map { line in
@@ -1715,18 +1849,46 @@ public final class FDConvStore {
                 return ConversationErasure.erasedLine(line, rev: rev, keepToolCalls: !dropToolCalls.contains(id))
             }
             let id = conversationId
-            rewritesInFlight += 1
-            let done = RewriteDone(self)
+            runtimeState.withLock { $0.rewritesInFlight += 1 }
+            let done = StoreBox(self)
             queue.enqueue {
-                do {
-                    try DataAreaFiles.writing(url, options: .forReplacing) { actual in
-                        let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
-                        try DataAreaFiles.replaceItem(at: actual, with: erased)
+                let rules = Self.asyncWriteRules.withLock { $0 }
+                let totalAttempts = max(2, 1 + rules.retryCount)
+                var lastError: Error?
+                for attempt in 1 ... totalAttempts {
+                    do {
+                        if let hook = rules.beforeWrite { try hook(id, attempt) }
+                        try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+                            let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
+                            try DataAreaFiles.replaceItem(at: actual, with: erased)
+                        }
+                        lastError = nil
+                        break
+                    } catch {
+                        lastError = error
+                        if attempt < totalAttempts {
+                            Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) (attempt \(attempt)/\(totalAttempts)), retrying: \(error)")
+                            if rules.retryDelay > 0 { Thread.sleep(forTimeInterval: rules.retryDelay) }
+                        }
                     }
-                } catch {
-                    Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id): \(error)")
                 }
-                DispatchQueue.main.async { done.store?.rewritesInFlight -= 1 }
+                if let error = lastError {
+                    Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error)")
+                    let diskContents = try? ConversationFileContents.parse(DataAreaFiles.read(url))
+                    DispatchQueue.main.async {
+                        guard let store = done.store else { return }
+                        store.runtimeState.withLock { $0.rewritesInFlight = max(0, $0.rewritesInFlight - 1) }
+                        guard !store.isClosed else { return }
+                        if let diskContents { store.replaceContentsFromFile(diskContents) }
+                        store.onReloadedFromFile?()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        guard let store = done.store else { return }
+                        store.runtimeState.withLock { $0.rewritesInFlight = max(0, $0.rewritesInFlight - 1) }
+                        if !store.isClosed { store.onAsyncWriteSucceeded?() }
+                    }
+                }
             }
             load(contents)
             return
@@ -1764,8 +1926,8 @@ public final class FDConvStore {
     }
 }
 
-/// The store a rewrite handed to the queue tells, on the main thread, that it is done (`FDConvStore.rewritesInFlight`).
-private final class RewriteDone: @unchecked Sendable {
+/// Weak reference to an `FDConvStore` handed to its background queue for main-thread completion callbacks.
+private final class StoreBox: @unchecked Sendable {
     weak var store: FDConvStore?
     init(_ store: FDConvStore) { self.store = store }
 }

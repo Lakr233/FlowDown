@@ -358,6 +358,7 @@ struct DataAreaMainThreadTests {
             ConversationManager.prepareDataAreaAtLaunch = originalPrepare
             ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
+            manager.files.activeReconciler?.stopAndWait()
             manager.files.reset()
             manager.scanAll()
         }
@@ -401,6 +402,15 @@ struct DataAreaMainThreadTests {
         #expect(ChatSelection.shared.latestSelection == .none, "link stays queued until listing completes")
         #expect(manager.getRichEditorObject(identifier: conv2) == nil, "intent stays queued until listing completes")
 
+        // Observe selection synchronously so we capture pendingFocus before MainController's async main-queue hop consumes it.
+        var capturedFocus: Message.ID?
+        let focusObserver = ChatSelection.shared.selection.sink { selection in
+            if selection.identifier == conv1, capturedFocus == nil {
+                capturedFocus = FlowDownLinkRouter.takePendingFocus(for: conv1)
+            }
+        }
+        defer { focusObserver.cancel() }
+
         // Deliver format.json (simulate iCloud finishing the download).
         try Data(#"{"version":1}"#.utf8).write(to: formatURL, options: .atomic)
         try FileManager.default.removeItem(at: formatPlaceholder)
@@ -420,7 +430,7 @@ struct DataAreaMainThreadTests {
 
         // The queued link opens conv1 and focuses msg1 once conv1's file finishes opening off-main.
         try await ConvTest.waitUntil(timeout: .seconds(10)) { ChatSelection.shared.latestSelection.identifier == conv1 }
-        #expect(FlowDownLinkRouter.takePendingFocus(for: conv1) == msg1)
+        #expect((capturedFocus ?? FlowDownLinkRouter.takePendingFocus(for: conv1)) == msg1)
 
         // The queued intent completes and fills conv2's editor draft.
         try await intentTask.value

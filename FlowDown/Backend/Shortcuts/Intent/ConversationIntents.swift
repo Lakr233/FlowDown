@@ -28,6 +28,7 @@ struct SearchConversationsIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<[String]> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
         let results = ConversationSearchHelper.searchSummaries(keyword: keyword.nilIfEmpty, maxResults: resultLimit)
         if results.isEmpty {
             let fallback = String(localized: "No conversations found.")
@@ -51,6 +52,7 @@ struct FindConversationsIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<[ShortcutsEntities.ConversationEntity]> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
         let entities = await MainActor.run {
             ConversationSearchHelper.matchingConversations(keyword: keyword.nilIfEmpty, maxResults: resultLimit).map { ShortcutsEntities.ConversationEntity(conversation: $0) }
         }
@@ -291,16 +293,17 @@ struct GetConversationContentIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
         let conversationID = conversation.id
         let record = try await MainActor.run { () -> Conversation in
-            guard let found = sdb.conversationWith(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
+            guard let found = ConversationManager.shared.conversation(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
             return found
         }
         switch mode {
         case .latestReply:
-            return .result(value: try ShortcutUtilities.latestReply(for: record), dialog: .verbatim(String(localized: "Returned the latest reply.")))
+            return .result(value: try await ShortcutUtilities.latestReplyAsync(for: record), dialog: .verbatim(String(localized: "Returned the latest reply.")))
         case .fullTranscript:
-            return .result(value: try ShortcutUtilities.conversationTranscript(for: record), dialog: .verbatim(String(localized: "Returned the full conversation transcript.")))
+            return .result(value: try await ShortcutUtilities.conversationTranscriptAsync(for: record), dialog: .verbatim(String(localized: "Returned the full conversation transcript.")))
         }
     }
 }
@@ -341,7 +344,15 @@ struct GetLatestConversationDetailsIntent: AppIntent {
     static var parameterSummary: some ParameterSummary { Summary("Fetch the latest conversation details") }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let transcript = try ShortcutUtilities.latestConversationTranscript()
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
+        let latest = try await MainActor.run { () -> Conversation in
+            guard let found = ConversationManager.shared.files.merging(rows: sdb.conversationList()).first else {
+                throw ShortcutUtilitiesError.conversationNotFound
+            }
+            return found
+        }
+        let transcript = try await ShortcutUtilities.conversationTranscriptAsync(for: latest)
         return .result(value: transcript, dialog: .verbatim(transcript))
     }
 }

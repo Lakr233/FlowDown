@@ -70,6 +70,7 @@ final class DataAreaSandbox: @unchecked Sendable {
         for area in areas {
             DataAreaRegistry.unregister(area)
             DataAreaRegistry.unregisterLocalState(forConversationsRoot: area.conversationsURL)
+            DataAreaRegistry.unregisterIndexDirectory(forConversationsRoot: area.conversationsURL)
         }
         DataAreaRegistry.unregisterLocalState(forConversationsRoot: directories.legacyConversationsRoot)
         try? FileManager.default.removeItem(at: folder)
@@ -100,8 +101,9 @@ enum DataAreaScan {
             let name = url.lastPathComponent
             let hidden = name.hasPrefix(".") && DataAreaItems.placeholderTarget(name) == nil
             let draft = name == FDConvStore.replyDraftsFolderName || name.contains("reply-draft")
-            let list = name.contains("pending-deletions")
-            if hidden || draft || list { found.append(relativePath(of: url, in: root)) }
+            let list = name.contains("pending-deletions") || name.contains("pending-info-edits")
+            let index = name == ConversationIndex.fileName || name.hasPrefix("\(ConversationIndex.fileName)-")
+            if hidden || draft || list || index { found.append(relativePath(of: url, in: root)) }
         }
         return found.sorted()
     }
