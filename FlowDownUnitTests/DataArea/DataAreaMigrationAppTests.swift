@@ -113,7 +113,7 @@ struct DataAreaMigrationAppTests {
                 state: { FDConvDataArea.rootState(switchOn: true) },
             )
             ConversationManager.prepareDataAreaAtLaunch = {
-                _ = try FDConvDataArea.prepare(switchOn: true)
+                _ = try FDConvDataArea.prepare()
             }
             ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false

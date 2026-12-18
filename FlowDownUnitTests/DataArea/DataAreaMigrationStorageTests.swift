@@ -103,7 +103,7 @@ struct DataAreaMigrationStorageTests {
             token: "",
             headers: [:],
             bodyFields: "",
-            context: .small_16k,
+            context: .medium_16k,
             capabilities: [],
             comment: "Local Ollama",
             name: "Keyless Local",
