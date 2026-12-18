@@ -204,7 +204,7 @@ extension ConversationManager {
             UIAction(title: String(localized: "Pick New Icon"), image: UIImage(systemName: "person.crop.circle.badge.plus")) { _ in
                 controller.present(EmojiPickerViewController(sourceView: view) { emoji in
                     ConversationManager.shared.editConversation(identifier: conv.id) {
-                        $0.update(\.icon, to: emoji.emoji.textToImage(size: 128)?.pngData() ?? .init())
+                        $0.update(\.icon, to: ConversationIcon.data(emoji: emoji.emoji))
                         $0.update(\.shouldAutoRename, to: false)
                     }
                 }, animated: true)

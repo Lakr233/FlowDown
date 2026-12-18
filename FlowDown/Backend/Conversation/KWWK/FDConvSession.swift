@@ -12,7 +12,11 @@ import UIKit
 ///
 /// - Rows: the view keeps reading `Storage.Message` rows. They are built in memory from the file
 ///   (`FDConvDisplayRows`), and the rows of a send are kept in memory while it runs. Nothing is written to the database
-///   (decision 4); the conversation row alone still is (title, icon, favourite, auto-rename).
+///   (decision 4); the conversation row alone still is (title, icon, favourite, auto-rename), except in a data area
+///   (step 3), where those are records of the file (`ConversationInfo`) and a new conversation gets no row.
+/// - Another device's records (step 3): the package of a conversation of a data area is watched
+///   (`ConversationPackageWatcher`); what another device wrote is taken into the store and the rows built again, once
+///   the send in progress ends. A package in iCloud not downloaded yet shows the activity row until it is here.
 /// - Send: the user record (its files into the package, the context block with the timestamp sent), one system record
 ///   when the system sections or the tools differ from what the file holds, then an agent built from the file's
 ///   projection (`KWWKProjectionBridge`) runs `continue()`.
@@ -81,6 +85,12 @@ final class FDConvSession: @unchecked Sendable {
     /// The copies of the rows last handed to the message list (`publishedRows`), by the row they copy.
     private var published: [ObjectIdentifier: (row: Row, copy: Row)] = [:]
     private var backgroundObserver: NSObjectProtocol?
+    /// Watches the package for what other devices write to it (a conversation of a data area, step 3).
+    private(set) var watcher: ConversationPackageWatcher?
+    /// The package as another device left it, read by the watcher, to take at the next reload (`packageDidChange`).
+    private var incoming: ConversationFileContents?
+    /// How many times the rows were built again from what another device wrote (tests: own writes never count).
+    private(set) var foreignReloads = 0
     /// The conversation is being deleted (`close()`).
     private var isDeleted = false
     /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
@@ -186,6 +196,14 @@ final class FDConvSession: @unchecked Sendable {
         } catch {
             let package = FDConvStore.packageURL(conversationId: session.id, creation: creation, root: root)
             if hadPackage {
+                if let areaError = error as? DataAreaError, case .notDownloaded = areaError {
+                    // In iCloud, not on this device yet (step 3): its download was asked for (`FDConvStore.open`). The view
+                    // shows its activity row meanwhile, and the package is opened once it is here (`waitForDownload`).
+                    Logger.app.infoFile("[KWWK] the conversation file of \(session.id) is not downloaded yet, waiting for it")
+                    let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package, root: root), openError: error)
+                    engine.waitForDownload(creation: creation, root: root)
+                    return engine
+                }
                 Logger.app.errorFile("[KWWK] the conversation file of \(session.id) cannot be opened; it is not read from the database: \(error)")
                 return FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package, root: root), openError: error)
             }
@@ -217,21 +235,102 @@ final class FDConvSession: @unchecked Sendable {
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.writeReplyReceivedSoFar()
         }
+        // A conversation of a data area (step 3): what other devices write to its package is shown as it arrives.
+        if openError == nil, let area = DataAreaRegistry.area(containing: store.packageURL) {
+            let watcher = ConversationPackageWatcher(package: store.packageURL, conversationId: store.conversationId, versions: area.versions) { [weak self] contents in
+                DispatchQueue.main.async { self?.packageDidChange(contents) }
+            }
+            self.watcher = watcher
+            watcher.start()
+        }
     }
 
     deinit {
+        watcher?.stop()
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+    }
+
+    /// Whether the package is in iCloud and not on this device yet (the session waits for it, `waitForDownload`).
+    var isWaitingForDownload: Bool {
+        guard let error = openError as? DataAreaError, case .notDownloaded = error else { return false }
+        return true
+    }
+
+    /// Looks at the package again after `delay` on the conversation's queue, without the main thread waiting, until it is
+    /// downloaded; then opens it there and gives the session the engine of the package (`ConversationSession.replaceEngine`).
+    /// The package is never removed or made meanwhile (a placeholder stays one). Stops once the conversation is deleted
+    /// or its session gone.
+    private func waitForDownload(creation: Date, root: URL, delay: TimeInterval = 1) {
+        let id = conversationId
+        let package = store.packageURL
+        let models = Self.localModelNames()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !isDeleted, session != nil else { return }
+            DataAreaQueue.conversation(id).enqueue { [weak self] in
+                let opened: OpenedStore?
+                if FDConvStore.packageStatus(of: package) == .downloaded {
+                    do {
+                        opened = try OpenedStore(FDConvStore.open(conversationId: id, creation: creation, root: root, localModels: models))
+                    } catch {
+                        Logger.app.errorFile("[KWWK] the downloaded conversation file of \(id) cannot be opened yet: \(error)")
+                        opened = nil
+                    }
+                } else {
+                    opened = nil
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !isDeleted, let session else { return }
+                    guard let opened else { return waitForDownload(creation: creation, root: root, delay: min(delay * 2, 10)) }
+                    Logger.app.infoFile("[KWWK] conversation \(id) downloaded, opened from \(opened.store.packageURL.lastPathComponent)")
+                    session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil))
+                }
+            }
+        }
+    }
+
+    /// A store opened on the conversation's queue, handed to the main thread.
+    private final class OpenedStore: @unchecked Sendable {
+        let store: FDConvStore
+        init(_ store: FDConvStore) { self.store = store }
+    }
+
+    /// The package as it is after a change the watcher saw (main thread). Lines this store has are its own writes coming
+    /// back: nothing happens. Otherwise the rows are built again with it, as a change of the database rows did on today's
+    /// path (`ConversationSessionManager.refreshFromFile`): at once, or once the send in progress ends
+    /// (`resolvePendingRefresh`), so a send's rows are never dropped mid-send.
+    private func packageDidChange(_ contents: ConversationFileContents) {
+        guard !isDeleted, openError == nil, !store.isClosed, store.isChanged(by: contents), let session else { return }
+        incoming = contents
+        ConversationSessionManager.shared.refreshFromFile(session)
     }
 
     // MARK: Rows
 
     /// Builds the rows from the file again (opening, `refreshContentsFromDatabase`); rows not in the file yet stay after them.
+    /// What another device wrote, when the watcher saw some (`packageDidChange`), is taken into the store first.
     func reload() {
+        if let incoming {
+            self.incoming = nil
+            if !store.isClosed, store.isChanged(by: incoming), store.adopt(incoming) {
+                foreignReloads += 1
+                Logger.app.infoFile("[KWWK] conversation \(conversationId): took what another device wrote to its file")
+                ConversationManager.shared.conversationFileDescribed(conversationId, info: store.info)
+            }
+        }
         session?.linkedContents.removeAll()
         rebuild()
     }
 
     private func rebuild() {
+        if isWaitingForDownload {
+            // Not downloaded yet: the activity row, as while a reply is awaited, until the package is here.
+            baseRows = []
+            baseAttachments = [:]
+            tail.removeAll()
+            show()
+            session?.showActivity()
+            return
+        }
         if let openError {
             // The file cannot be opened: its error, in today's red error row, and nothing else (review item 8).
             let row = newRow(.assistant, id: "\(conversationId).unavailable")
@@ -586,6 +685,7 @@ final class FDConvSession: @unchecked Sendable {
     /// puts nothing back in the composer.
     func close() {
         isDeleted = true
+        watcher?.stop()
         store.close()
         Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
     }
@@ -621,6 +721,9 @@ final class FDConvSession: @unchecked Sendable {
     /// cannot be read, nor a package whose header names another conversation, nor one marked deleted whose header cannot
     /// be read. The packages are listed before the database is read: a conversation is made before its package, so one
     /// made meanwhile is never taken for deleted. Returns the packages removed.
+    ///
+    /// The conversations of a data area (step 3) go by their deletion markers instead (`ConversationDeletion.cleanUp`):
+    /// the rows decide nothing there, except for an entry step 2 listed before its row was marked.
     @discardableResult
     static func removeDeletedPackages(storage: Storage = sdb) -> [URL] {
         let manager = FileManager.default
@@ -628,6 +731,9 @@ final class FDConvSession: @unchecked Sendable {
         do { root = try packageRoot() } catch {
             Logger.app.errorFile("[KWWK] no clean-up of conversation files: \(error)")
             return []
+        }
+        if DataAreaRegistry.area(containing: root) != nil {
+            return ConversationDeletion.cleanUp(root: root, rows: { try storage.conversationIdentifiersByRemoval() }).removed
         }
         let packages = FDConvStore.packages(root: root)
         let list = pendingDeletionsURL(root: root)

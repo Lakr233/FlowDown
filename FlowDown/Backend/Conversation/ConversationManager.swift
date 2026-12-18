@@ -22,6 +22,8 @@ class ConversationManager: NSObject {
         }
     }
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
+    /// The conversations of a data area as their files describe them (step 3, switch on; `ConversationFileList`).
+    let files = ConversationFileList()
     private var cancellables = Set<AnyCancellable>()
 
     override private init() {
@@ -66,7 +68,7 @@ class ConversationManager: NSObject {
     }
 
     func scanAll() {
-        let items = sdb.conversationList()
+        let items = files.merging(rows: sdb.conversationList())
         Logger.database.infoFile("scanned \(items.count) conversations")
         conversations.send(OrderedDictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
     }
@@ -81,13 +83,19 @@ class ConversationManager: NSObject {
     }
 
     func createNewConversation(_ block: Storage.ConversationMakeInitDataBlock? = nil, autoSelect: Bool = false) -> Conversation {
-        let tempObject = sdb.conversationMake {
-            $0.update(\.title, to: String(localized: "Conversation"))
-            if $0.modelId?.isEmpty ?? true { $0.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation) }
-            block?($0)
+        let object: Conversation
+        if let root = dataAreaConversationsRoot() {
+            object = makeConversationInDataArea(root: root, block)
+        } else {
+            let tempObject = sdb.conversationMake {
+                $0.update(\.title, to: String(localized: "Conversation"))
+                if $0.modelId?.isEmpty ?? true { $0.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation) }
+                block?($0)
+            }
+            scanAll()
+            guard let found = sdb.conversationWith(identifier: tempObject.id) else { preconditionFailure() }
+            object = found
         }
-        scanAll()
-        guard let object = sdb.conversationWith(identifier: tempObject.id) else { preconditionFailure() }
         Logger.database.infoFile("created new conversation id: \(object.id)")
         let session = ConversationSessionManager.shared.session(for: object.id)
 
@@ -114,7 +122,7 @@ class ConversationManager: NSObject {
             session.notifyMessagesDidChange()
             editConversation(identifier: object.id) {
                 $0.update(\.title, to: String(localized: "Introduction to FlowDown"))
-                $0.update(\.icon, to: "🥳".textToImage(size: 128)?.pngData() ?? .init())
+                $0.update(\.icon, to: ConversationIcon.data(emoji: "🥳"))
                 $0.update(\.shouldAutoRename, to: false)
             }
             ConversationManager.shouldShowGuideMessage = false
@@ -130,6 +138,7 @@ class ConversationManager: NSObject {
     }
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
+        if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
         guard var conv = conversation(identifier: identifier) else { return }
         block(&conv)
         sdb.conversationUpdate(object: conv)

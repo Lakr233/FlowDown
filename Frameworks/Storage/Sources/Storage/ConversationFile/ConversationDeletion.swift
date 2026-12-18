@@ -1,0 +1,291 @@
+import Foundation
+
+/// Deleting a conversation in a data area (step 3, mapping 二.12–二.13): its deletion marker, the local list of deletions
+/// in progress, and the rule the launch applies to both.
+///
+/// - The marker is `Deleted/<id>` beside `Conversations/` (`ConversationPackage.deletedMarkerURL`), holding
+///   `{"deletedAt":<ms>}`. It syncs with the data area and is never cleaned up: a device that syncs late, or converts
+///   its rows late, sees it and does not bring the conversation back. A marker that is empty or cannot be read (written
+///   before step 3, or by hand) says the conversation was deleted at no particular time: `deletedAt` is infinite and it
+///   always wins.
+/// - A delete here: the conversation goes on this device's list of deletions (`FDConvStore.pendingDeletions`, in
+///   `Local/`, never synced), then the marker is written, then the package removed (coordinated), then the entry comes
+///   off the list (`delete`). The launch finishes a delete that stopped half-way (`cleanUp`).
+/// - A package is removed only when its conversation has a marker. A package that comes back with a marker (another
+///   device synced it late) is removed again, unless it holds a record that is not erased and was written after the
+///   marker's `deletedAt` (the conversation went on on a device that had not seen the delete): it stays, and the marker
+///   goes, so the conversation is back everywhere (mapping 二.13, the one exception; Ato's review: kept as it is).
+/// - A package or a marker not downloaded yet is never removed, nor decided on: its download is asked for, and a later
+///   launch decides (Ato 二.中.1).
+///
+/// This replaces step 2's rule, which removed packages by the state of their database rows
+/// (`FDConvSession.removeDeletedPackages`), for the conversations of a data area; a folder of conversations that is not
+/// a data area's (step 2's own, a test's) keeps that rule.
+public enum ConversationDeletion {
+    /// What a marker says about the time of the delete.
+    public enum Marker: Equatable, Sendable {
+        /// The conversation was deleted at this time (milliseconds; `Int64.max` for a marker that says no time).
+        case deletedAt(Int64)
+        /// The marker is in iCloud and not on this device yet: its download was asked for.
+        case notDownloaded
+    }
+
+    /// The marker of a conversation of the folder of conversations `root`.
+    public static func markerURL(root: URL, conversationId: String) -> URL {
+        ConversationPackage.deletedMarkerURL(root: root, conversationId: conversationId)
+    }
+
+    /// The folder of markers beside `root` (`Deleted/`).
+    public static func markersFolder(root: URL) -> URL {
+        root.deletingLastPathComponent().appendingPathComponent(ConversationPackage.deletedDirectoryName, isDirectory: true)
+    }
+
+    /// The bytes of a marker: `{"deletedAt":<ms>}`; empty for a delete at no particular time (`Int64.max`).
+    public static func markerData(deletedAt: Int64) -> Data {
+        deletedAt == .max ? Data() : ConversationJSON.object(["deletedAt": .int(deletedAt)]).canonicalData()
+    }
+
+    /// The time a marker's bytes give: its `deletedAt`, or `Int64.max` when it has none (empty, not JSON, no number).
+    public static func deletedAt(markerData data: Data) -> Int64 {
+        guard let json = try? ConversationJSON.parse(data), let ms = json["deletedAt"]?.int64Value else { return .max }
+        return ms
+    }
+
+    /// The marker at `url`, read in a coordinated access: nil when there is none. A marker not downloaded has its download
+    /// asked for. One that cannot be read now counts as a marker at no particular time (`Int64.max`), as the table says
+    /// for an unreadable marker: it always wins.
+    public static func marker(at url: URL) -> Marker? {
+        switch DataAreaItems.status(of: url) {
+        case .missing:
+            return nil
+        case .notDownloaded:
+            try? DataAreaRegistry.area(containing: url)?.startDownloading(url)
+            return .notDownloaded
+        case .downloaded:
+            do {
+                guard let data = try DataAreaFiles.readIfPresent(url) else { return nil }
+                return .deletedAt(deletedAt(markerData: data))
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot read the deletion marker \(url.lastPathComponent): \(error)")
+                return .deletedAt(.max)
+            }
+        }
+    }
+
+    /// Every marker in a folder of markers, by conversation id (lowercased).
+    public static func markers(in folder: URL) -> [String: Marker] {
+        var found: [String: Marker] = [:]
+        for item in DataAreaItems.list(in: folder) where !item.isDirectory {
+            if let marker = marker(at: item.url) { found[item.name.lowercased()] = marker }
+        }
+        return found
+    }
+
+    /// Writes a conversation's marker (a small file, `DataAreaFiles.writeSmallFile` in one coordinated write with the
+    /// read of the one there): a marker that says a later time, or none, stays as it is, so a marker is never moved
+    /// earlier. Returns whether it was written.
+    @discardableResult
+    public static func writeMarker(at url: URL, deletedAt: Int64) throws -> Bool {
+        try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+            let manager = FileManager.default
+            if manager.fileExists(atPath: actual.path) {
+                let existing = Self.deletedAt(markerData: try Data(contentsOf: actual))
+                guard existing < deletedAt else { return false }
+            }
+            try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try DataAreaFiles.replaceItem(at: actual, with: markerData(deletedAt: deletedAt))
+            return true
+        }
+    }
+
+    /// Whether the file holds a record that is not erased and was written after `deletedAt`: the conversation went on on a
+    /// device that had not seen its delete. Never for a marker at no particular time (`Int64.max`).
+    public static func hasRecords(after deletedAt: Int64, in contents: ConversationFileContents) -> Bool {
+        guard deletedAt != .max else { return false }
+        return contents.lines.contains { !$0.isErased && ($0.timestampMilliseconds ?? .min) > deletedAt }
+    }
+
+    // MARK: A Delete
+
+    /// The steps of a delete after its listing (`FDConvStore.addPendingDeletion`, done first by the caller): the marker,
+    /// then the package removed when it is downloaded (a package not downloaded stays where it is: the marker removes it
+    /// on the devices that have it), then the entry off the list. Coordinated; runs on the conversation's queue
+    /// (`DataAreaQueue.conversation`), after the writes handed to it before. Throws at the first step that fails: the
+    /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`).
+    public static func delete(conversationId: String, package: URL?, root: URL, deletedAt: Int64) throws {
+        let id = conversationId.lowercased()
+        try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+        if let package, FDConvStore.packageStatus(of: package) == .downloaded {
+            try DataAreaFiles.remove(package)
+        }
+        try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
+    }
+
+    // MARK: The Launch
+
+    /// What the launch clean-up did (`cleanUp`).
+    public struct CleanUp: Equatable, Sendable {
+        /// Packages removed: their conversations have markers.
+        public var removed: [URL] = []
+        /// Conversations that came back: their packages hold records written after their markers, which were removed.
+        public var cameBack: [String] = []
+        /// Markers written for deletes that stopped before writing them.
+        public var markersWritten: [String] = []
+        /// Entries that stay on the list (their package could not be removed, or step 2's entry the rows cannot decide).
+        public var stillListed: [String] = []
+    }
+
+    /// The launch's clean-up of a data area's conversations (`FDConvSession.removeDeletedPackages` with the switch on):
+    ///
+    /// 1. Each conversation on the list of deletions was deleted here: its marker is written if the delete stopped before
+    ///    it (at the time of this launch; a later time only keeps more records). An entry step 2 wrote before its row was
+    ///    marked deleted (`PendingDeletion.marked` false) and without a marker is decided by `rows`, as step 2's rule did:
+    ///    a row marked deleted makes it a delete, an active row takes it off the list (the conversation stays), no row (or
+    ///    rows that cannot be read) leaves it listed.
+    /// 2. Each downloaded package whose conversation (by its header) has a downloaded marker is removed, unless it holds a
+    ///    record written after the marker (`hasRecords(after:in:)`): the marker is then removed and the package stays.
+    ///    Packages and markers not downloaded are left as they are.
+    /// 3. An entry comes off the list once its package is not here (removed, or never downloaded) or stayed as above.
+    @discardableResult
+    public static func cleanUp(
+        root: URL, rows: (() throws -> (active: Set<String>, removed: Set<String>))? = nil, now: Date = Date(),
+    ) -> CleanUp {
+        var result = CleanUp()
+        let list = FDConvStore.pendingDeletionsURL(root: root)
+        let nowMs = ConversationTimestamp.milliseconds(of: now)
+        var rowState: (active: Set<String>, removed: Set<String>)??
+        func readRows() -> (active: Set<String>, removed: Set<String>)? {
+            if let rowState { return rowState }
+            var read: (active: Set<String>, removed: Set<String>)?
+            do {
+                if let state = try rows?() { read = (Set(state.active.map { $0.lowercased() }), Set(state.removed.map { $0.lowercased() })) }
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot read the conversation rows for the list of deletions: \(error)")
+            }
+            rowState = .some(read)
+            return read
+        }
+        var finishing: [FDConvStore.PendingDeletion] = []
+        for entry in FDConvStore.pendingDeletions(in: list) {
+            let id = entry.conversationId
+            let url = markerURL(root: root, conversationId: id)
+            let marker = marker(at: url)
+            if marker == nil, !entry.marked {
+                guard let state = readRows() else {
+                    result.stillListed.append(id)
+                    continue
+                }
+                if state.active.contains(id) {
+                    Logger.database.infoFile("[KWWK] conversation \(id) was listed for deletion before its row was marked and is not deleted, it stays")
+                    try? FDConvStore.removePendingDeletion(entry, in: list)
+                    continue
+                }
+                guard state.removed.contains(id) else {
+                    result.stillListed.append(id)
+                    continue
+                }
+            }
+            if marker == nil {
+                do {
+                    try writeMarker(at: url, deletedAt: nowMs)
+                    result.markersWritten.append(id)
+                } catch {
+                    Logger.database.errorFile("[KWWK] cannot write the deletion marker of conversation \(id): \(error)")
+                    result.stillListed.append(id)
+                    continue
+                }
+            }
+            finishing.append(entry)
+        }
+
+        let markers = markers(in: markersFolder(root: root))
+        if !markers.isEmpty {
+            for package in FDConvStore.packages(root: root) {
+                guard let id = FDConvStore.conversationId(ofPackage: package), case let .deletedAt(deletedAt)? = markers[id] else { continue }
+                let contents: ConversationFileContents
+                do { contents = ConversationFileContents.parse(try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))) } catch {
+                    Logger.database.errorFile("[KWWK] cannot read the file of deleted conversation \(id), it stays: \(error)")
+                    continue
+                }
+                if hasRecords(after: deletedAt, in: contents) {
+                    do {
+                        try DataAreaFiles.remove(markerURL(root: root, conversationId: id))
+                        result.cameBack.append(id)
+                        Logger.database.infoFile("[KWWK] conversation \(id) has records written after its delete: it stays, its deletion marker goes")
+                    } catch {
+                        Logger.database.errorFile("[KWWK] cannot remove the deletion marker of conversation \(id), which came back: \(error)")
+                    }
+                    continue
+                }
+                do {
+                    try DataAreaFiles.remove(package)
+                    result.removed.append(package)
+                } catch {
+                    Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
+                }
+            }
+        }
+
+        for entry in finishing {
+            let id = entry.conversationId
+            let package = root.appendingPathComponent(entry.package, isDirectory: true)
+            let done = entry.package.isEmpty || result.cameBack.contains(id) || FDConvStore.packageStatus(of: package) != .downloaded
+                || FDConvStore.conversationId(ofPackage: package).map { $0 != id } == true
+            guard done else {
+                result.stillListed.append(id)
+                continue
+            }
+            do { try FDConvStore.removePendingDeletion(entry, in: list) } catch {
+                Logger.database.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error)")
+            }
+        }
+        if !result.removed.isEmpty || !result.cameBack.isEmpty || !result.markersWritten.isEmpty {
+            Logger.database.infoFile("[KWWK] deletions: \(result.removed.count) files removed, \(result.cameBack.count) conversations back, \(result.markersWritten.count) markers written")
+        }
+        return result
+    }
+
+    // MARK: Two Data Areas
+
+    /// What merging two folders of markers did (`mergeMarkers`).
+    public struct MarkerMerge: Equatable, Sendable {
+        /// Markers written: `first/<id>` or `second/<id>`.
+        public var written: [String] = []
+        /// Conversations whose marker is not downloaded on one side: left for a later merge (their download was asked for).
+        public var waiting: [String] = []
+    }
+
+    /// Merges the markers of two data areas both ways (Ato 二.中.2: the switch between the local and the iCloud data area
+    /// is commit 6's; the rule is here): for each conversation with a marker on either side, both sides end with the
+    /// marker that says the later time (one at no particular time beats any time), written where it is missing or
+    /// earlier. A marker is never removed and never moved earlier, so no conversation deleted on one side comes back from
+    /// the other, and merging again changes nothing. A conversation whose marker is not downloaded on a side waits.
+    @discardableResult
+    public static func mergeMarkers(of first: any DataArea, and second: any DataArea) throws -> MarkerMerge {
+        try mergeMarkers(first.deletedURL, second.deletedURL)
+    }
+
+    @discardableResult
+    public static func mergeMarkers(_ first: URL, _ second: URL) throws -> MarkerMerge {
+        let one = markers(in: first)
+        let two = markers(in: second)
+        var result = MarkerMerge()
+        for id in Set(one.keys).union(two.keys).sorted() {
+            let a = one[id]
+            let b = two[id]
+            if a == .notDownloaded || b == .notDownloaded {
+                result.waiting.append(id)
+                continue
+            }
+            func time(_ marker: Marker?) -> Int64? { if case let .deletedAt(ms)? = marker { ms } else { nil } }
+            let winner = max(time(a) ?? .min, time(b) ?? .min)
+            if (time(a) ?? .min) < winner, try writeMarker(at: first.appendingPathComponent(id, isDirectory: false), deletedAt: winner) {
+                result.written.append("first/\(id)")
+            }
+            if (time(b) ?? .min) < winner, try writeMarker(at: second.appendingPathComponent(id, isDirectory: false), deletedAt: winner) {
+                result.written.append("second/\(id)")
+            }
+        }
+        return result
+    }
+}

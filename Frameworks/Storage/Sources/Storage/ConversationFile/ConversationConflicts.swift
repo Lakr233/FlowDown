@@ -1,0 +1,169 @@
+import Foundation
+import os
+
+/// Conflict versions of a conversation's package (step 3, mapping 二.1.4 and the shared rule for conflicts): two devices
+/// wrote the same package before either saw the other's, and iCloud keeps the other device's copy beside the current one
+/// (`NSFileVersion`, through the data area's `DataAreaVersionProvider`). Every version is merged into the current file
+/// with step 1's union merge (`ConversationMerge`: records by id, erased wins, canonical order), so two devices that
+/// resolve the same versions write the same bytes and stop there. The attachment files a version has and the current
+/// package lacks are copied in first: names are content hashes, so a name never holds other bytes. The merged file is
+/// written with a coordinated replace (a temporary file renamed over it), then the versions are marked resolved and
+/// removed (left, they use the user's iCloud space), in the same coordinated write.
+///
+/// Whether iCloud gives versions of the package as a whole or of its jsonl alone is seen on devices only (mapping 八);
+/// both are handled.
+public enum ConversationConflicts {
+    /// Resolves the conflict versions of `package` (of the package, and of its jsonl): returns whether there were any.
+    /// Throws, leaving the versions as they are, when a version cannot be read or merged (another conversation's file).
+    /// Off the main thread, outside any coordinated access (the conversation's queue: `ConversationPackageWatcher`).
+    @discardableResult
+    public static func resolve(package: URL, versions: any DataAreaVersionProvider) throws -> Bool {
+        let jsonl = ConversationPackage.jsonlURL(package: package)
+        let fileVersions = versions.conflictVersions(of: jsonl)
+        let packageVersions = versions.conflictVersions(of: package)
+        guard !fileVersions.isEmpty || !packageVersions.isEmpty else { return false }
+        try DataAreaFiles.writing(package, options: .forMerging) { actual in
+            let manager = FileManager.default
+            let current = ConversationPackage.jsonlURL(package: actual)
+            let existing = manager.fileExists(atPath: current.path) ? try Data(contentsOf: current) : nil
+            var files: [Data] = existing.map { [$0] } ?? []
+            for version in fileVersions {
+                files.append(try Data(contentsOf: version.url))
+            }
+            for version in packageVersions {
+                let theirs = ConversationPackage.jsonlURL(package: version.url)
+                if manager.fileExists(atPath: theirs.path) { files.append(try Data(contentsOf: theirs)) }
+                try copyMissingAttachments(from: version.url, into: actual)
+            }
+            let merged = try ConversationMerge.merge(files).data
+            if merged != existing { try DataAreaFiles.replaceItem(at: current, with: merged) }
+            if !fileVersions.isEmpty { try versions.removeConflictVersions(of: current) }
+            if !packageVersions.isEmpty { try versions.removeConflictVersions(of: actual) }
+        }
+        Logger.database.infoFile("[KWWK] merged \(fileVersions.count + packageVersions.count) conflict versions of \(package.lastPathComponent)")
+        return true
+    }
+
+    /// The attachment files of `source` (a version of the package) that `package` does not have, each written as a
+    /// temporary file renamed into place. Inside the coordinated write of `package`.
+    static func copyMissingAttachments(from source: URL, into package: URL) throws {
+        let manager = FileManager.default
+        let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+        let names = (try? manager.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names.sorted() where !name.hasPrefix(".") {
+            let target = ConversationPackage.attachmentURL(package: package, fileName: name)
+            guard !manager.fileExists(atPath: target.path) else { continue }
+            let data = try Data(contentsOf: folder.appendingPathComponent(name, isDirectory: false))
+            try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try DataAreaFiles.replaceItem(at: target, with: data)
+        }
+    }
+}
+
+/// Watches an open conversation's package for what other devices write to it (step 3, mapping 二, the shared rule for
+/// reading): iCloud bringing another device's records, or a conflict version. It is the package's `NSFilePresenter`, on
+/// an operation queue of its own, serial and never the main queue (Ato 5711: a coordinated write waits for the presenters
+/// of its item, and the main thread may be waiting for that write).
+///
+/// A change is looked at on the conversation's queue (`DataAreaQueue.conversation`), after the writes handed to it
+/// before: the conflict versions merged first (`ConversationConflicts`), then the jsonl read in a coordinated access and
+/// handed to `changed`. Notifications that come while a look is waiting add nothing, so a burst of writes is read once
+/// or twice. The store's own writes come back here too (`DataAreaFiles` coordinates with no presenter); the store tells
+/// them apart by content (`FDConvStore.isChanged(by:)`), so they cause no reload.
+public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unchecked Sendable {
+    public let package: URL
+    public var presentedItemURL: URL? { package }
+    public let presentedItemOperationQueue: OperationQueue
+
+    private let queue: DataAreaQueue
+    private let versions: (any DataAreaVersionProvider)?
+    private let changed: @Sendable (ConversationFileContents) -> Void
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State {
+        var started = false
+        var stopped = false
+        var scheduled = false
+        var looks = 0
+    }
+
+    /// - Parameters:
+    ///   - versions: where the conflict versions are (the data area's), nil for none.
+    ///   - changed: called on the conversation's queue with the jsonl as it is after a change.
+    public init(package: URL, conversationId: String, versions: (any DataAreaVersionProvider)?, changed: @escaping @Sendable (ConversationFileContents) -> Void) {
+        self.package = package
+        self.versions = versions
+        self.changed = changed
+        queue = DataAreaQueue.conversation(conversationId)
+        let operations = OperationQueue()
+        operations.name = "wiki.qaq.flowdown.conversation-watcher.\(conversationId.lowercased())"
+        operations.maxConcurrentOperationCount = 1
+        operations.qualityOfService = .utility
+        presentedItemOperationQueue = operations
+        super.init()
+    }
+
+    /// How many times the package was looked at (tests).
+    public var looks: Int { state.withLock { $0.looks } }
+
+    /// Starts watching, and looks at the package once (versions that came while it was closed).
+    public func start() {
+        let starts = state.withLock { state -> Bool in
+            guard !state.started, !state.stopped else { return false }
+            state.started = true
+            return true
+        }
+        guard starts else { return }
+        NSFileCoordinator.addFilePresenter(self)
+        check()
+    }
+
+    /// Stops watching; nothing more is handed over.
+    public func stop() {
+        let removes = state.withLock { state -> Bool in
+            defer { state.stopped = true }
+            return state.started && !state.stopped
+        }
+        if removes { NSFileCoordinator.removeFilePresenter(self) }
+    }
+
+    /// Looks at the package on the conversation's queue, unless a look is waiting there already.
+    public func check() {
+        let schedules = state.withLock { state -> Bool in
+            guard !state.stopped, !state.scheduled else { return false }
+            state.scheduled = true
+            return true
+        }
+        guard schedules else { return }
+        queue.enqueue { [weak self] in self?.look() }
+    }
+
+    private func look() {
+        let stopped = state.withLock { state -> Bool in
+            state.scheduled = false
+            state.looks += 1
+            return state.stopped
+        }
+        guard !stopped else { return }
+        if let versions {
+            do { try ConversationConflicts.resolve(package: package, versions: versions) } catch {
+                Logger.database.errorFile("[KWWK] cannot merge the conflict versions of \(package.lastPathComponent): \(error)")
+            }
+        }
+        guard FDConvStore.packageStatus(of: package) == .downloaded else { return }
+        do {
+            let data = try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
+            guard !state.withLock({ $0.stopped }) else { return }
+            changed(ConversationFileContents.parse(data))
+        } catch {
+            Logger.database.errorFile("[KWWK] cannot read \(package.lastPathComponent) after a change: \(error)")
+        }
+    }
+
+    // MARK: NSFilePresenter
+
+    public func presentedItemDidChange() { check() }
+    public func presentedSubitemDidChange(at _: URL) { check() }
+    public func presentedItemDidGain(_: NSFileVersion) { check() }
+    public func presentedSubitem(at _: URL, didGain _: NSFileVersion) { check() }
+}

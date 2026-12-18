@@ -114,7 +114,7 @@ extension ConversationManager {
         if isAutomatic, conversation(identifier: identifier)?.shouldAutoRename == false { return }
         editConversation(identifier: identifier) {
             if let title = metadata.title { $0.update(\.title, to: title) }
-            if let icon = metadata.icon { $0.update(\.icon, to: icon.textToImage(size: 128)?.pngData() ?? .init()) }
+            if let icon = metadata.icon { $0.update(\.icon, to: ConversationIcon.data(emoji: icon)) }
             $0.update(\.shouldAutoRename, to: false)
         }
     }

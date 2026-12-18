@@ -19,8 +19,12 @@ nonisolated enum AppEnvironment {
         container = newValue
         Storage.setSyncEngine(newValue.syncEngine)
         // The files of conversations whose rows the database removes for good go on the list the launch clean-up reads,
-        // switch on or off (review of commit 9, M-1).
-        newValue.storage.conversationFilesRoot = { try? FDConvSession.packageRoot() }
+        // switch on or off (review of commit 9, M-1). Not those of a data area (step 3): there deletion markers decide,
+        // never the rows (`ConversationDeletion`).
+        newValue.storage.conversationFilesRoot = {
+            guard let root = try? FDConvSession.packageRoot() else { return nil }
+            return DataAreaRegistry.area(containing: root) == nil ? root : nil
+        }
     }
 }
 

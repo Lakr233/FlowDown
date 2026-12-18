@@ -56,7 +56,7 @@ enum FlowDownLinkRouter {
     }
 
     static func conversationExists(_ conversationID: Conversation.ID) -> Bool {
-        AppEnvironment.isBootstrapped && sdb.conversationWith(identifier: conversationID) != nil
+        AppEnvironment.isBootstrapped && ConversationManager.shared.conversationExists(conversationID)
     }
 
     static func open(_ target: ConversationLink.Target, referencingView: UIView?) {

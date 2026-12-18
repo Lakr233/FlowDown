@@ -549,7 +549,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     func sendMessageToCurrentConversation(_ message: String) {
         Logger.app.infoFile("attempting to send message: \(message)")
         guard let conversationID = chatView.conversationIdentifier else { return }
-        guard sdb.conversationWith(identifier: conversationID) != nil else {
+        guard ConversationManager.shared.conversationExists(conversationID) else {
             showErrorAlert(title: "Conversation Missing", message: "The selected conversation could not be found. Please choose another conversation or create a new one.")
             return
         }

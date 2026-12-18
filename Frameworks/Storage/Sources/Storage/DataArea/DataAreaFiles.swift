@@ -62,6 +62,13 @@ public final class DataAreaQueue: @unchecked Sendable {
         }
     }
 
+    /// Hands `work` to the queue and returns at once (step 3, commit 3: the main thread asks for a write and goes on,
+    /// Ato 5711). The queue is serial, so the work runs after everything handed to it before (by `run`, `perform` or
+    /// this) and before everything handed to it later.
+    public func enqueue(_ work: @escaping @Sendable () -> Void) {
+        queue.async(execute: work)
+    }
+
     /// Runs `work` where it is when that is not the main thread, otherwise on `shared` (waiting for it).
     public static func offMain<T>(_ work: () throws -> T) throws -> T {
         Thread.isMainThread ? try shared.run(work) : try work()

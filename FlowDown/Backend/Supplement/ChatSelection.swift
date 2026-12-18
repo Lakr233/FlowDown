@@ -51,8 +51,18 @@ class ChatSelection {
 
     private init() {
         selection = subject.delay(for: .milliseconds(1), scheduler: DispatchQueue.main).eraseToAnyPublisher()
-        let initialID = sdb.conversationList().first?.id ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
-        subject.send(.conversation(id: initialID))
+        if ConversationManager.shared.isListingConversationFiles {
+            // The 6.0 path in a data area (step 3): a conversation made there has no row, so the first one is known once
+            // the launch has listed the conversation files.
+            ConversationManager.shared.whenConversationFilesListed { [weak self] in
+                guard let self, case .none = subject.value else { return }
+                let manager = ConversationManager.shared
+                subject.send(.conversation(id: manager.conversations.value.keys.first ?? manager.createNewConversation(autoSelect: false).id))
+            }
+        } else {
+            let initialID = sdb.conversationList().first?.id ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
+            subject.send(.conversation(id: initialID))
+        }
 
         ConversationManager.shared.conversations
             .receive(on: DispatchQueue.main)

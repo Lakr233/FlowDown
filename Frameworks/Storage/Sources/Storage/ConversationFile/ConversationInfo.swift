@@ -1,0 +1,208 @@
+import Foundation
+
+/// What a conversation's file says about the conversation as a whole (mapping 二.1, step 3): its title (`session_info`
+/// `name`), its icon, whether it is a favourite and whether it renames itself (`flowdown.meta`: `icon`, `iconEmoji`,
+/// `isFavorite`, `autoRename`). On the 6.0 path these are records appended when they change (`FDConvStore.describe`),
+/// not columns of a database row.
+///
+/// Each field is the value of the latest record that sets it: latest by the record's own time, then by its id, the key
+/// `ConversationMerge` orders lines by (after-write-wins). Where a line is in the file does not count, so two devices
+/// that each renamed the conversation offline read the same title once their files are merged, whichever merged first.
+/// A meta record sets only the fields it holds; an erased record sets nothing. (`ConversationTree.title` and `.meta`
+/// go by the order of the lines, as pi does; the app reads this.)
+public struct ConversationInfo: Equatable, Sendable {
+    public enum Icon: Equatable, Sendable {
+        /// An emoji, kept as the character (`iconEmoji`), as the app writes an icon from step 3 on: no picture is drawn.
+        case emoji(String)
+        /// A picture in the package's `attachments/`, by file name (`icon`): what the converter writes for an icon row,
+        /// and what the app writes for a picture that is no emoji (a template's avatar).
+        case attachment(String)
+        /// No icon: it was taken away (`iconEmoji` empty).
+        case removed
+    }
+
+    /// The fields of `flowdown.meta` this reads and writes.
+    public enum Key {
+        public static let icon = "icon"
+        public static let iconEmoji = "iconEmoji"
+        public static let isFavorite = "isFavorite"
+        public static let autoRename = "autoRename"
+    }
+
+    public var title: String?
+    public var icon: Icon?
+    public var isFavorite: Bool?
+    public var autoRename: Bool?
+
+    public init(title: String? = nil, icon: Icon? = nil, isFavorite: Bool? = nil, autoRename: Bool? = nil) {
+        self.title = title
+        self.icon = icon
+        self.isFavorite = isFavorite
+        self.autoRename = autoRename
+    }
+
+    /// Sets nothing.
+    public var isEmpty: Bool { title == nil && icon == nil && isFavorite == nil && autoRename == nil }
+
+    /// What the file's lines say.
+    public init(contents: ConversationFileContents) { self.init(lines: contents.lines) }
+
+    public init(lines: [ConversationLine]) {
+        self.init()
+        var titleStamp: Stamp?
+        var iconStamp: Stamp?
+        var favoriteStamp: Stamp?
+        var renameStamp: Stamp?
+        for line in lines where !line.isErased {
+            guard let id = line.id else { continue }
+            let stamp = Stamp(milliseconds: line.timestampMilliseconds ?? .min, id: id)
+            switch line.type {
+            case ConversationFileFormat.EntryType.sessionInfo:
+                guard let name = line.json["name"]?.stringValue, Self.isNewer(stamp, than: titleStamp) else { continue }
+                titleStamp = stamp
+                title = name
+            case ConversationFileFormat.EntryType.custom:
+                guard line.json["customType"]?.stringValue == ConversationFileFormat.CustomType.meta, let data = line.json["data"]?.objectValue else { continue }
+                if let icon = Self.icon(in: data), Self.isNewer(stamp, than: iconStamp) {
+                    iconStamp = stamp
+                    self.icon = icon
+                }
+                if let value = data[Key.isFavorite]?.boolValue, Self.isNewer(stamp, than: favoriteStamp) {
+                    favoriteStamp = stamp
+                    isFavorite = value
+                }
+                if let value = data[Key.autoRename]?.boolValue, Self.isNewer(stamp, than: renameStamp) {
+                    renameStamp = stamp
+                    autoRename = value
+                }
+            default:
+                continue
+            }
+        }
+    }
+
+    /// The fields `other` sets, over these.
+    public func applying(_ other: ConversationInfo) -> ConversationInfo {
+        ConversationInfo(
+            title: other.title ?? title, icon: other.icon ?? icon, isFavorite: other.isFavorite ?? isFavorite, autoRename: other.autoRename ?? autoRename,
+        )
+    }
+
+    /// The fields of `other` that differ from these (what to write so the file says `other`).
+    public func changes(to other: ConversationInfo) -> ConversationInfo {
+        ConversationInfo(
+            title: other.title == title ? nil : other.title, icon: other.icon == icon ? nil : other.icon,
+            isFavorite: other.isFavorite == isFavorite ? nil : other.isFavorite, autoRename: other.autoRename == autoRename ? nil : other.autoRename,
+        )
+    }
+
+    /// The records that write these fields under `parentId` (the active leaf: they are side entries, which never choose a
+    /// branch): a `session_info` for the title, one `flowdown.meta` with the other fields set, and nothing else.
+    public func records(parentId: String?) -> [FDConvStore.Record] {
+        var records: [FDConvStore.Record] = []
+        if let title { records.append(FDConvStore.Record(parentId: parentId, body: .sessionInfo(name: title))) }
+        var data: [String: ConversationJSON] = [:]
+        switch icon {
+        case let .emoji(emoji): data[Key.iconEmoji] = .string(emoji)
+        case let .attachment(name): data[Key.icon] = .string(name)
+        case .removed: data[Key.iconEmoji] = .string("")
+        case nil: break
+        }
+        if let isFavorite { data[Key.isFavorite] = .bool(isFavorite) }
+        if let autoRename { data[Key.autoRename] = .bool(autoRename) }
+        if !data.isEmpty {
+            records.append(FDConvStore.Record(parentId: parentId, body: .custom(customType: ConversationFileFormat.CustomType.meta, data: .object(data))))
+        }
+        return records
+    }
+
+    /// The icon a meta record sets: its emoji when it has the key (empty: removed), else its picture (empty: removed).
+    static func icon(in data: [String: ConversationJSON]) -> Icon? {
+        if let emoji = data[Key.iconEmoji]?.stringValue { return emoji.isEmpty ? .removed : .emoji(emoji) }
+        if let name = data[Key.icon]?.stringValue { return name.isEmpty ? .removed : .attachment(name) }
+        return nil
+    }
+
+    struct Stamp: Comparable {
+        let milliseconds: Int64
+        let id: String
+
+        static func < (lhs: Stamp, rhs: Stamp) -> Bool {
+            lhs.milliseconds != rhs.milliseconds ? lhs.milliseconds < rhs.milliseconds : lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
+        }
+    }
+
+    static func isNewer(_ stamp: Stamp, than known: Stamp?) -> Bool {
+        guard let known else { return true }
+        return known < stamp
+    }
+}
+
+public extension FDConvStore {
+    /// What the file says about the conversation (`ConversationInfo`).
+    var info: ConversationInfo { ConversationInfo(contents: contents) }
+
+    /// Writes what changed about the conversation (`change`: the fields to set, nothing else) as records under the active
+    /// leaf: a title record, and one `flowdown.meta` record with the other fields set (mapping 二.1). The caller does not
+    /// wait for the file (`appendWithoutWaiting`): the main thread changes a title and goes on (Ato 5711). An icon that is
+    /// a picture (`.attachment`) comes with its bytes, `iconPicture`, which go into the package's `attachments/` first,
+    /// under the name the record holds (`ConversationAttachmentFile.fileName`). Returns the records written.
+    @discardableResult
+    func describe(_ change: ConversationInfo, iconPicture: Data? = nil) throws -> [ConversationEntry] {
+        let records = change.records(parentId: activeLeafId)
+        guard !records.isEmpty else { return [] }
+        var prepare: (@Sendable (URL) throws -> Void)?
+        if case let .attachment(name) = change.icon, let iconPicture, !iconPicture.isEmpty {
+            prepare = { package in try Self.storePicture(iconPicture, named: name, in: package) }
+        }
+        return try appendWithoutWaiting(records, prepare: prepare)
+    }
+
+    /// `describe` for a conversation no store is open for (the conversation list changes one that is not shown): on its
+    /// queue, without waiting (`DataAreaQueue.enqueue`), its package opened there (made when it has none:
+    /// converted from `storage`'s rows when it has some, else empty) and the records appended to it. `completion` runs on
+    /// the queue once the file is written, with the error when it could not be. A store opened later on the main thread
+    /// waits for the queue (`open`), and so reads them.
+    static func describe(
+        _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date, root: URL, storage: Storage? = nil,
+        localModels: [String: String] = [:], completion: (@Sendable (Error?) -> Void)? = nil,
+    ) {
+        guard !change.isEmpty else {
+            completion?(nil)
+            return
+        }
+        let id = conversationId.lowercased()
+        let rows = UncheckedStorage(storage)
+        DataAreaQueue.conversation(id).enqueue {
+            do {
+                let store = try openOnQueue(
+                    id: id, conversationId: conversationId, creation: creation, root: root, storage: rows.storage, localModels: localModels, now: { Date() },
+                )
+                try store.describe(change, iconPicture: iconPicture)
+                completion?(nil)
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot write the info of conversation \(id) to its file: \(error)")
+                completion?(error)
+            }
+        }
+    }
+
+    /// A picture into a package's `attachments/` under `name`, unless a file of that name is there (names are content
+    /// hashes), in a coordinated write: a temporary file renamed into place.
+    static func storePicture(_ data: Data, named name: String, in package: URL) throws {
+        guard !name.isEmpty, !name.contains("/") else { return }
+        let url = ConversationPackage.attachmentURL(package: package, fileName: name)
+        try DataAreaFiles.writing(url) { actual in
+            let manager = FileManager.default
+            guard !manager.fileExists(atPath: actual.path) else { return }
+            try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try DataAreaFiles.replaceItem(at: actual, with: data)
+        }
+    }
+}
+
+/// The database handed to the conversation's queue with the work that converts its rows (read only there).
+private final class UncheckedStorage: @unchecked Sendable {
+    let storage: Storage?
+    init(_ storage: Storage?) { self.storage = storage }
+}

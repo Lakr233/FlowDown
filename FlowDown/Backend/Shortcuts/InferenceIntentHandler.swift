@@ -302,7 +302,7 @@ enum InferenceIntentHandler {
         titleSource: String?,
     ) -> Conversation {
         let title = quickReplyTitle(from: titleSource, date: date)
-        let iconData = quickReplyIconEmoji.textToImage(size: 128)?.pngData() ?? Data()
+        let iconData = ConversationIcon.data(emoji: quickReplyIconEmoji)
         let conversation = ConversationManager.shared.createNewConversation { conv in
             conv.update(\.icon, to: iconData)
             conv.update(\.title, to: title)

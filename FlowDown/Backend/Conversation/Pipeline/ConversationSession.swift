@@ -76,6 +76,13 @@ final class ConversationSessionManager {
         session.refreshContentsFromDatabase()
     }
 
+    /// The 6.0 path (step 3): another device wrote to the conversation's file (`FDConvSession.packageDidChange`). The
+    /// rows are built again as for a change of the database rows: at once, or once the send in progress ends.
+    func refreshFromFile(_ session: Session) {
+        guard sessions[session.id] === session else { return }
+        refreshSafely(session)
+    }
+
     func resolvePendingRefresh(for sessionID: Conversation.ID) {
         guard pendingRefresh.remove(sessionID) != nil, let session = sessions[sessionID] else { return }
         logger.infoFile("Executing pending refresh for session \(String(describing: sessionID))")
@@ -216,6 +223,15 @@ final class ConversationSession: Identifiable {
             }
             if self.activityText.value != text { self.activityText.send(text) }
         }
+    }
+
+    /// The 6.0 path (step 3): the conversation's package was not downloaded when this session was made; now it is, and
+    /// its engine takes the place of the one that waited (`FDConvSession.waitForDownload`).
+    func replaceEngine(_ opened: FDConvSession) {
+        assert(Thread.isMainThread)
+        engine = opened
+        hideActivity()
+        refreshContentsFromDatabase()
     }
 
     func showActivity(_ text: String = "") { setActivity(text: text, roundActive: true) }

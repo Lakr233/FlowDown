@@ -177,7 +177,7 @@ public final class FDConvStore {
         }
     }
 
-    private static func openOnQueue(
+    static func openOnQueue(
         id: String, conversationId: String, creation: Date, root: URL, storage: Storage?, localModels: [String: String], now: @escaping () -> Date,
     ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
@@ -193,6 +193,13 @@ public final class FDConvStore {
             case .downloaded:
                 break
             case .missing:
+                // A conversation deleted in a data area (its marker in `Deleted/`, step 3) is not made again, from its rows
+                // or empty: the marker says it is gone on every device.
+                if DataAreaRegistry.area(containing: root) != nil,
+                   DataAreaItems.status(of: ConversationDeletion.markerURL(root: root, conversationId: id)) != .missing
+                {
+                    throw StoreError.conversationDeleted(id)
+                }
                 if let storage, let snapshot = try storage.legacyConversationSnapshot(identifier: conversationId) {
                     let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup(localModels: localModels))
                     if converted.isDeleted { throw StoreError.conversationDeleted(id) }
@@ -1143,6 +1150,10 @@ public final class FDConvStore {
         /// from another device, rows purged; M-1). A delete here lists the conversation before it marks the row, without
         /// this; such an entry alone never has the package removed (the delete may have stopped before the mark), only
         /// with the row marked deleted. In the file only when true, so a list without it reads as before.
+        ///
+        /// In a data area (step 3) the conversation's deletion marker decides (`ConversationDeletion`): a delete there
+        /// lists its conversation as marked, since nothing can stop it once it is listed (no row is marked), and the launch
+        /// finishes it (`ConversationDeletion.cleanUp`).
         public var marked: Bool
 
         public init(conversationId: String, package: String, marked: Bool = false) {
@@ -1284,7 +1295,8 @@ public final class FDConvStore {
         return path.hasPrefix(top) ? String(path.dropFirst(top.count)) : nil
     }
 
-    /// Closes the store and removes its package (deleting the conversation; the deletion marker is commit 3's).
+    /// Closes the store and removes its package. The app's delete of a conversation in a data area writes its deletion
+    /// marker first (`ConversationDeletion.delete`, step 3).
     public func deletePackage() throws {
         close()
         let url = packageURL
@@ -1374,16 +1386,100 @@ public final class FDConvStore {
             let line = try ConversationLine(encoding: entry)
             let url = jsonlURL
             try queue.run { try DataAreaFiles.append(entry, to: url) }
-            contents.lines.append(line)
-            if let decoded = try? line.entry() {
-                treeLines.append(line)
-                treeEntries.append(decoded)
-            }
-            if let ms = line.timestampMilliseconds { latestMilliseconds = max(latestMilliseconds ?? ms, ms) }
+            remember(line)
             written.append(entry)
             writtenIds.insert(entry.id)
         }
         return written
+    }
+
+    /// A line just appended to the file, into memory (the tree is rebuilt by the caller).
+    private func remember(_ line: ConversationLine) {
+        contents.lines.append(line)
+        if let decoded = try? line.entry() {
+            treeLines.append(line)
+            treeEntries.append(decoded)
+        }
+        if let ms = line.timestampMilliseconds { latestMilliseconds = max(latestMilliseconds ?? ms, ms) }
+    }
+
+    /// `write` for records the caller does not wait for (step 3, commit 3: the conversation's info, changed from the
+    /// main thread, which must not wait for the file, Ato 5711): into memory at once, as `write` puts them, and into the
+    /// file on the conversation's queue, after `prepare` (an icon's picture into the package). The queue is serial, so
+    /// the lines reach the file in this order, after every write asked for before and before every write asked for
+    /// later. On the queue already (a store opened there), the file is written before this returns, and a failure
+    /// throws. Otherwise a failure is logged: the records are then in memory only until the file is read again. A
+    /// read-only data area throws before anything changes.
+    @discardableResult
+    func appendWithoutWaiting(_ records: [Record], prepare: (@Sendable (URL) throws -> Void)? = nil) throws -> [ConversationEntry] {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        let url = jsonlURL
+        try DataAreaRegistry.checkWritable(url)
+        var written: [ConversationEntry] = []
+        var lines: [ConversationLine] = []
+        var writtenIds: Set<String> = []
+        for record in records {
+            if let parent = record.parentId, tree.entry(id: parent) == nil, !writtenIds.contains(parent) {
+                throw StoreError.unknownEntry(parent)
+            }
+            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
+            lines.append(try ConversationLine(encoding: entry))
+            written.append(entry)
+            writtenIds.insert(entry.id)
+            if let ms = lines.last?.timestampMilliseconds { latestMilliseconds = max(latestMilliseconds ?? ms, ms) }
+        }
+        guard !written.isEmpty else { return [] }
+        let package = packageURL
+        let entries = written
+        let id = conversationId
+        let fileWork: @Sendable () throws -> Void = {
+            try prepare?(package)
+            for entry in entries {
+                try DataAreaFiles.append(entry, to: url)
+            }
+        }
+        if queue.isCurrent {
+            try fileWork()
+        } else {
+            queue.enqueue {
+                do { try fileWork() } catch {
+                    Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id): \(error)")
+                }
+            }
+        }
+        for line in lines {
+            remember(line)
+        }
+        rebuildTree()
+        return written
+    }
+
+    // MARK: Another Device's Changes
+
+    /// Whether `file` (the package's jsonl as read now) holds a line this store does not have: written by another device
+    /// (iCloud brought it, or a conflict merge put it there), or erased there (the same id, other bytes). The store's own
+    /// writes come back to the package watcher too (`ConversationPackageWatcher`); they are lines it has, and a file that
+    /// lacks some of its lines (appends still on their way, `appendWithoutWaiting`) is not changed by that. A file of
+    /// another conversation changes nothing.
+    public func isChanged(by file: ConversationFileContents) -> Bool {
+        guard file.header?.id.map({ $0.lowercased() == conversationId }) ?? true else { return false }
+        let known = Set(contents.lines.map(\.raw))
+        return file.lines.contains { !known.contains($0.raw) }
+    }
+
+    /// Takes the file as it is now (`isChanged(by:)`): its lines in its order, then the lines of this store whose ids it
+    /// does not have yet, in their order (appends handed to the queue after the file was read, which land at its end).
+    /// A line the file has with other bytes (erased on another device) is the file's. Returns false, changing nothing, for
+    /// a file of another conversation.
+    @discardableResult
+    public func adopt(_ file: ConversationFileContents) -> Bool {
+        guard file.header?.id.map({ $0.lowercased() == conversationId }) ?? true else { return false }
+        let ids = Set(file.lines.compactMap(\.id))
+        var adopted = file
+        if adopted.header == nil { adopted.header = contents.header }
+        adopted.lines += contents.lines.filter { line in line.id.map { !ids.contains($0) } ?? false }
+        load(adopted)
+        return true
     }
 
     private func eraseInFile(_ ids: Set<String>, dropToolCalls: Set<String>) throws {

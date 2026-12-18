@@ -20,7 +20,8 @@ extension ConversationManager {
     }
 
     /// Duplicate on the 6.0 path: a conversation row like the original's (\"… Copy\", as today names it), and a copy of
-    /// its file under the copy's id and creation time (`FDConvStore.duplicate`); no message row is copied.
+    /// its file under the copy's id and creation time (`FDConvStore.duplicate`); no message row is copied. In a data area
+    /// the copy gets no row (`duplicateConversationInDataArea`).
     func duplicateConversationFile(identifier: Conversation.ID) -> FileDuplicate {
         guard usesConversationFile(identifier), let source = conversation(identifier: identifier) else { return .noFile }
         let root: URL
@@ -40,6 +41,7 @@ extension ConversationManager {
                 return .failed
             }
         }
+        if DataAreaRegistry.area(containing: root) != nil { return duplicateConversationInDataArea(source, store: store, root: root) }
         let copy = sdb.conversationMake { conversation in
             conversation.update(\.title, to: String(localized: "\(source.title) Copy"))
             conversation.update(\.icon, to: source.icon)
@@ -62,9 +64,10 @@ extension ConversationManager {
         return .copied(copy.id)
     }
 
-    /// Delete on the 6.0 path: as today, and the conversation's file removed (local only: the deletion marker other
-    /// devices read is step 3). A session that is not open is not made for it; a send still running in it is stopped
-    /// with its file closed first, so it writes nothing more there (not what it received, nor the stop hint).
+    /// Delete on the 6.0 path: as today, and the conversation's file removed (local only; in a data area the deletion
+    /// marker other devices read is written instead of the row's mark, `deleteConversationInDataArea`). A session that
+    /// is not open is not made for it; a send still running in it is stopped with its file closed first, so it writes
+    /// nothing more there (not what it received, nor the stop hint).
     ///
     /// The file goes on the list of deletions in progress (`FDConvStore.pendingDeletions`) before anything changes, then
     /// the row is marked deleted and the entry says so (`PendingDeletion.marked`), then the file goes and comes off the
@@ -81,6 +84,10 @@ extension ConversationManager {
         var package = session?.engine?.store.packageURL
         if package == nil, let creation = conversation(identifier: identifier)?.creation, let root {
             package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
+        }
+        // A conversation of a data area (step 3): its deletion marker, no row marked.
+        if let root, DataAreaRegistry.area(containing: root) != nil {
+            return deleteConversationInDataArea(identifier: identifier, session: session, package: package, root: root)
         }
         let list = root.map(FDConvSession.pendingDeletionsURL(root:))
         var listed: FDConvStore.PendingDeletion?

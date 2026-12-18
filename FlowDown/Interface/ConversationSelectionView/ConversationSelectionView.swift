@@ -72,7 +72,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
     func updateDataSource() {
         let list = ConversationManager.shared.conversations.value.values
         guard !list.isEmpty else {
-            _ = ConversationManager.shared.initialConversation()
+            // Not while the launch lists the conversation files (step 3): the list is not whole yet.
+            if !ConversationManager.shared.isListingConversationFiles { _ = ConversationManager.shared.initialConversation() }
             return
         }
         var snapshot = NSDiffableDataSourceSnapshot<Date, Conversation.ID>()

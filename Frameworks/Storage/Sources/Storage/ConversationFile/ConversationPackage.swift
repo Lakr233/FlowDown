@@ -30,7 +30,8 @@ public enum ConversationPackage {
         root.appendingPathComponent(relativePath(conversationId: conversationId, creationMilliseconds: ms), isDirectory: true)
     }
 
-    /// The deletion marker `Deleted/<conversation id>` beside the root (an empty file). Read and written from step 3.
+    /// The deletion marker `Deleted/<conversation id>` beside the root: `{"deletedAt":<ms>}`, or an empty file (written
+    /// before step 3, or by hand), which says no time (`ConversationDeletion`).
     public static func deletedMarkerURL(root: URL, conversationId: String) -> URL {
         root.deletingLastPathComponent()
             .appendingPathComponent(deletedDirectoryName, isDirectory: true)
