@@ -1352,6 +1352,28 @@ extension ConversationManager {
                 )
                 return
             }
+            let applyOptimisticUpdate = {
+                self.files.changed(conversation, by: change)
+                if let entry = self.files.entry(for: identifier), let relPath = entry.packagePath {
+                    self.files.activeReconciler?.upsertOptimistic(ConversationIndexEntry(
+                        id: entry.id,
+                        originalId: entry.id,
+                        packagePath: relPath,
+                        createdMs: ConversationTimestamp.milliseconds(of: entry.creation),
+                        title: entry.info.title,
+                        icon: entry.info.icon,
+                        iconData: picture ?? (entry.info.icon.flatMap { if case .attachment = $0 { entry.iconData } else { nil } }),
+                        isFavorite: entry.info.isFavorite ?? false,
+                        autoRename: entry.info.autoRename ?? true,
+                        lastActivityMs: ConversationTimestamp.milliseconds(of: entry.lastActivity),
+                        lastMessagePreview: entry.lastMessagePreview,
+                        rowCount: entry.rowCount,
+                        hasChatMessages: entry.hasChatMessages ?? false,
+                        isDownloaded: entry.isDownloaded,
+                    ))
+                }
+                self.scanAll()
+            }
             let writeGen = files.markLocalInfoPending(identifier)
             if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine,
                engine.isOpening || (engine.openError == nil && !engine.store.isClosed)
@@ -1360,32 +1382,16 @@ extension ConversationManager {
                     files.clearLocalInfoPending(identifier, ifAtMost: writeGen)
                     return
                 }
+                applyOptimisticUpdate()
             } else {
+                // Apply optimistic sidebar update BEFORE enqueuing off-main migration + store write so a fast failure
+                // rollback (`removeOptimistic`) on `DataAreaQueue.conversation` can never race ahead of `files.changed`.
+                applyOptimisticUpdate()
                 describeConversationOnQueue(
                     change, iconPicture: picture, conversationId: identifier, creation: conversation.creation,
                     packagePath: packagePath, root: root, writeGeneration: writeGen,
                 )
             }
-            files.changed(conversation, by: change)
-            if let entry = files.entry(for: identifier), let relPath = entry.packagePath {
-                files.activeReconciler?.upsertOptimistic(ConversationIndexEntry(
-                    id: entry.id,
-                    originalId: entry.id,
-                    packagePath: relPath,
-                    createdMs: ConversationTimestamp.milliseconds(of: entry.creation),
-                    title: entry.info.title,
-                    icon: entry.info.icon,
-                    iconData: picture ?? (entry.info.icon.flatMap { if case .attachment = $0 { entry.iconData } else { nil } }),
-                    isFavorite: entry.info.isFavorite ?? false,
-                    autoRename: entry.info.autoRename ?? true,
-                    lastActivityMs: ConversationTimestamp.milliseconds(of: entry.lastActivity),
-                    lastMessagePreview: entry.lastMessagePreview,
-                    rowCount: entry.rowCount,
-                    hasChatMessages: entry.hasChatMessages ?? false,
-                    isDownloaded: entry.isDownloaded,
-                ))
-            }
-            scanAll()
         }
     }
 

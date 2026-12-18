@@ -195,7 +195,7 @@ struct DataAreaMigrationReviewFixesTests {
         conv.update(\.objectId, to: upperConvId)
         conv.update(\.title, to: "Uppercase Legacy Chat")
         conv.update(\.creation, to: Self.baseDate)
-        conv.update(\.modified, to: Self.baseDate)
+        conv.markModified(Self.baseDate)
         try storage.db.insert(conv, intoTable: Conversation.tableName)
 
         let msg = Message(deviceId: "dev")
@@ -204,7 +204,7 @@ struct DataAreaMigrationReviewFixesTests {
         msg.update(\.role, to: .user)
         msg.update(\.document, to: "Legacy history preserved under lowercase query")
         msg.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
-        msg.update(\.modified, to: Self.baseDate.addingTimeInterval(5))
+        msg.markModified(Self.baseDate.addingTimeInterval(5))
         try storage.db.insert(msg, intoTable: Message.tableName)
 
         let att = Attachment(deviceId: "dev")
@@ -214,7 +214,7 @@ struct DataAreaMigrationReviewFixesTests {
         att.update(\.name, to: "note.txt")
         att.update(\.representedDocument, to: "Attached legacy note")
         att.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
-        att.update(\.modified, to: Self.baseDate.addingTimeInterval(5))
+        att.markModified(Self.baseDate.addingTimeInterval(5))
         try storage.db.insert(att, intoTable: Attachment.tableName)
 
         let snapByLower = try #require(try storage.legacyConversationSnapshot(identifier: lowerConvId))
@@ -329,7 +329,7 @@ struct DataAreaMigrationReviewFixesTests {
             headers: ["X-Legacy": "old"],
             name: "Old 5.x Name",
         )
-        oldModel.update(\.modified, to: olderDate)
+        oldModel.markModified(olderDate)
         try storage.db.insert(oldModel, intoTable: CloudModel.tableName)
 
         let oldMCP = ModelContextServer(
@@ -339,7 +339,7 @@ struct DataAreaMigrationReviewFixesTests {
         )
         oldMCP.update(\.objectId, to: mcpId)
         oldMCP.update(\.creation, to: olderDate)
-        oldMCP.update(\.modified, to: olderDate)
+        oldMCP.markModified(olderDate)
         try storage.db.insert(oldMCP, intoTable: ModelContextServer.tableName)
 
         let sandbox = try Sandbox("h2-newer-keychain-preserved")
@@ -469,7 +469,7 @@ struct DataAreaMigrationReviewFixesTests {
         conv.update(\.objectId, to: convId)
         conv.update(\.title, to: "Offline Then Pull Chat")
         conv.update(\.creation, to: t1200)
-        conv.update(\.modified, to: t2000)
+        conv.markModified(t2000)
         try storage.db.insert(conv, intoTable: Conversation.tableName)
 
         let mDel = Message(deviceId: "dev")
@@ -478,7 +478,7 @@ struct DataAreaMigrationReviewFixesTests {
         mDel.update(\.role, to: .user)
         mDel.update(\.document, to: "Message deleted on Device B")
         mDel.update(\.creation, to: t1500)
-        mDel.update(\.modified, to: t1500)
+        mDel.markModified(t1500)
         try storage.db.insert(mDel, intoTable: Message.tableName)
 
         let mNew = Message(deviceId: "dev")
@@ -487,7 +487,7 @@ struct DataAreaMigrationReviewFixesTests {
         mNew.update(\.role, to: .assistant)
         mNew.update(\.document, to: "Newest local message at t2000")
         mNew.update(\.creation, to: t2000)
-        mNew.update(\.modified, to: t2000)
+        mNew.markModified(t2000)
         try storage.db.insert(mNew, intoTable: Message.tableName)
 
         let sandbox = try Sandbox("h3-pull-older-and-force")
