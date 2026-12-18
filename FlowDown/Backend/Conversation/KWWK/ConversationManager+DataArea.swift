@@ -413,6 +413,7 @@ extension ConversationManager {
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
             root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
+            createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
         )
     }
 
@@ -439,19 +440,23 @@ extension ConversationManager {
         let wanted = ConversationInfo(title: copy.title, icon: icon.icon, isFavorite: copy.isFavorite, autoRename: copy.shouldAutoRename)
         let sourceId = source.id
         let copyId = copy.id
+        FDConvSession.beginDuplicate(copyId)
         FDConvStore.duplicate(
             conversationId: sourceId, creation: source.creation, root: try root ?? FDConvSession.packageRoot(), as: copyId, copyCreation: creation, wanted: wanted,
             iconPicture: icon.picture,
         ) { result in
             switch result {
             case let .success(package?):
+                FDConvSession.finishDuplicate(copyId, succeeded: true)
                 Logger.app.infoFile("[KWWK] duplicated \(sourceId) as \(copyId) in \(package.lastPathComponent)")
             case .success(nil):
+                FDConvSession.finishDuplicate(copyId, succeeded: false)
                 Logger.app.errorFile("[KWWK] cannot copy the file of \(sourceId): it has none")
-                DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId) }
+                DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId, creation: creation) }
             case let .failure(error):
+                FDConvSession.finishDuplicate(copyId, succeeded: false)
                 Logger.app.errorFile("[KWWK] cannot copy the file of \(sourceId): \(error)")
-                DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId) }
+                DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId, creation: creation) }
             }
         }
         files.made(copy, info: wanted)
@@ -459,12 +464,37 @@ extension ConversationManager {
         return .copied(copy.id)
     }
 
-    /// A copy whose file could not be made (Duplicate, in a data area): off the list, its session gone.
-    func duplicateFailed(_ copyId: Conversation.ID) {
+    /// A copy whose file could not be made (Duplicate, in a data area): off the list, its session closed and any send
+    /// cancelled, and any stray package removed on its queue (step 3, commit 3.6; Ato 5757 H2).
+    func duplicateFailed(_ copyId: Conversation.ID, creation: Date) {
+        let id = copyId.lowercased()
         files.deleted(copyId)
-        ConversationSessionManager.shared.cachedSession(for: copyId)?.engine?.close()
+        if let session = ConversationSessionManager.shared.cachedSession(for: copyId) {
+            session.engine?.close()
+            session.cancelCurrentTask {}
+        }
         ConversationSessionManager.shared.invalidateSession(for: copyId)
         scanAll()
+        DataAreaQueue.conversation(id).enqueue {
+            if let root = try? FDConvSession.packageRoot() {
+                let package = FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
+                if FileManager.default.fileExists(atPath: package.path) {
+                    try? DataAreaFiles.remove(package)
+                    Self.removeEmptyDateFolders(around: package, root: root)
+                }
+            }
+            FDConvSession.clearDuplicateState(id)
+        }
+    }
+
+    private static func removeEmptyDateFolders(around package: URL, root: URL) {
+        let top = root.standardizedFileURL.path + "/"
+        var parent = package.standardizedFileURL.deletingLastPathComponent()
+        while parent.path.hasPrefix(top) {
+            let status: Int32? = try? DataAreaFiles.writing(parent, options: .forDeleting) { rmdir($0.path) }
+            guard status == 0 else { break }
+            parent = parent.deletingLastPathComponent()
+        }
     }
 
     /// Delete in a data area (step 3): the conversation goes on this device's list of deletions, then (on its

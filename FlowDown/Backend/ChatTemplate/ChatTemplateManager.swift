@@ -212,22 +212,29 @@ class ChatTemplateManager {
 
     private func generateChatTemplate(from conversation: Conversation, using model: ModelManager.ModelIdentifier) async throws -> ChatTemplate {
         try Self.requireToolCallCapability(of: model)
-        let session = ConversationSessionManager.shared.session(for: conversation.id)
+        let session = await MainActor.run { ConversationSessionManager.shared.session(for: conversation.id) }
         // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; read once it is open.
         await session.waitUntilOpen()
-        let userMessages = session.messages.filter { $0.role == .user }
-        let assistantMessages = session.messages.filter { $0.role == .assistant }
-        guard !userMessages.isEmpty, !assistantMessages.isEmpty else {
+        let (userDocuments, assistantDocuments, openFailure) = await MainActor.run { () -> ([String], [String], Error?) in
+            if let error = session.engine?.openFailureError(domain: "ChatTemplate") {
+                return ([], [], error)
+            }
+            let users = session.messages.filter { $0.role == .user }.prefix(3).map(\.document)
+            let assistants = session.messages.filter { $0.role == .assistant }.prefix(3).map(\.document)
+            return (Array(users), Array(assistants), nil)
+        }
+        if let openFailure { throw openFailure }
+        guard !userDocuments.isEmpty, !assistantDocuments.isEmpty else {
             throw NSError.localized(String(localized: "Conversation does not have enough messages to create a template."), domain: "ChatTemplate", code: 1)
         }
         let prompt = """
         \(String(localized: "Analyze the conversation and generate a reusable chat template. Extract the core purpose, create a concise name, suggest an appropriate emoji, and write a system prompt that captures the essence of the conversation pattern."))
 
         [conversation context]
-        \(userMessages.prefix(3).map(\.document).joined(separator: "\n\n"))
+        \(userDocuments.joined(separator: "\n\n"))
 
         [response context]
-        \(assistantMessages.prefix(3).map(\.document).joined(separator: "\n\n"))
+        \(assistantDocuments.joined(separator: "\n\n"))
         """
         let arguments = try await inferTemplate(
             model: model,

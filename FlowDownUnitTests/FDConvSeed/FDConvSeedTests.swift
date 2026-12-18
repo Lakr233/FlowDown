@@ -174,7 +174,7 @@ final class FDSeedPipeline {
         try await timed("template") { try await self.template() }
         try await timed("compressed") { try await self.compressed(source: chatZH) }
         try await timed("duplicated") { try self.duplicated(source: reasoning) }
-        try await timed("shortcut") { try self.shortcut() }
+        try await timed("shortcut") { try await self.shortcut() }
         try await timed("welcome-guide") { try await self.welcomeGuide() }
 
         try await timed("storage: legacy rows") {
@@ -527,9 +527,9 @@ final class FDSeedPipeline {
         entries.append(.init(scenario: "duplicated", id: id, writer: "app-api", notes: ["ConversationManager.duplicateConversation of the reasoning conversation."]))
     }
 
-    private func shortcut() throws {
+    private func shortcut() async throws {
         let answer = text("chat_en")
-        let conversation = InferenceIntentHandler.persistQuickReplyConversation(
+        let conversation = await InferenceIntentHandler.persistQuickReplyConversation(
             modelIdentifier: models.chat, userMessage: "[seed:shortcut] " + answer.prompt, attachments: [],
             response: answer.content, reasoning: "", date: now, titleSource: answer.prompt,
         )

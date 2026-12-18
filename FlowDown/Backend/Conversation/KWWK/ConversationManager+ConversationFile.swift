@@ -104,21 +104,30 @@ extension ConversationManager {
     /// come off says the row was never marked, so it never has the file removed, even once a sign-out took the row
     /// (review of commit 9, L-b).
     func deleteConversationAndFile(identifier: Conversation.ID) {
-        // Never waits for the data area (step 3, commit 3.5): while it is being opened the conversation leaves the list at
-        // once, and the delete is done once the folder is known.
+        // Never waits for the data area (step 3, commit 3.5; Ato 5757 H3): capture the creation time before clearing
+        // `files`, immediately stop and invalidate any session, and finish deleting the package once the folder is known.
         if isOpeningDataArea {
             Logger.app.infoFile("[KWWK] the delete of \(identifier) waits for the data area to open")
+            let creation = conversation(identifier: identifier)?.creation
+            let session = ConversationSessionManager.shared.cachedSession(for: identifier)
+            session?.engine?.close()
+            session?.cancelCurrentTask {}
             files.deleted(identifier)
+            try? Storage.db().deleteSummary(forConversation: identifier.description)
+            setRichEditorObject(identifier: identifier, nil)
             scanAll()
-            return whenDataAreaOpened { [self] in deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting()) }
+            ConversationSessionManager.shared.invalidateSession(for: identifier)
+            return whenDataAreaOpened { [self] in
+                deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting(), capturedCreation: creation)
+            }
         }
-        deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting())
+        deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting(), capturedCreation: nil)
     }
 
-    private func deleteConversationAndFile(identifier: Conversation.ID, root: URL?) {
+    private func deleteConversationAndFile(identifier: Conversation.ID, root: URL?, capturedCreation: Date?) {
         let session = ConversationSessionManager.shared.cachedSession(for: identifier)
         var package = session?.engine.flatMap { $0.isOpening ? nil : $0.store.packageURL }
-        if package == nil, let creation = conversation(identifier: identifier)?.creation, let root {
+        if package == nil, let creation = capturedCreation ?? conversation(identifier: identifier)?.creation, let root {
             package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
         }
         // A conversation of a data area (step 3): its deletion marker, no row marked.

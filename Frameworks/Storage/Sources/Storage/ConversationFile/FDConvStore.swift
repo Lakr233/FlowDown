@@ -48,6 +48,9 @@ public final class FDConvStore {
         case closed(String)
         /// Not a message that can be edited (a user or assistant message on the active branch).
         case notEditable(String)
+        /// No package exists on disk and the caller declined to create an empty one (for example, a duplicate whose
+        /// copy failed).
+        case missingPackage(String)
 
         public var description: String {
             switch self {
@@ -58,6 +61,7 @@ public final class FDConvStore {
             case let .interruptedReplyContinued(id): "the conversation continues below the interrupted reply \(id)"
             case let .closed(id): "the file of conversation \(id) is closed"
             case let .notEditable(id): "entry \(id) is not a message that can be edited"
+            case let .missingPackage(id): "conversation \(id) has no file"
             }
         }
     }
@@ -174,16 +178,21 @@ public final class FDConvStore {
         root: URL,
         storage: Storage? = nil,
         localModels: [String: String] = [:],
+        createIfMissing: Bool = true,
         now: @escaping () -> Date = { Date() }
     ) throws -> FDConvStore {
         let id = conversationId.lowercased()
         return try DataAreaQueue.conversation(id).run("open the file of conversation \(id)") {
-            try openOnQueue(id: id, conversationId: conversationId, creation: creation, root: root, storage: storage, localModels: localModels, now: now)
+            try openOnQueue(
+                id: id, conversationId: conversationId, creation: creation, root: root,
+                storage: storage, localModels: localModels, createIfMissing: createIfMissing, now: now,
+            )
         }
     }
 
     static func openOnQueue(
-        id: String, conversationId: String, creation: Date, root: URL, storage: Storage?, localModels: [String: String], now: @escaping () -> Date,
+        id: String, conversationId: String, creation: Date, root: URL, storage: Storage?, localModels: [String: String],
+        createIfMissing: Bool = true, now: @escaping () -> Date,
     ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
         var package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
@@ -205,6 +214,7 @@ public final class FDConvStore {
                 {
                     throw StoreError.conversationDeleted(id)
                 }
+                guard createIfMissing else { throw StoreError.missingPackage(id) }
                 if let storage, let snapshot = try storage.legacyConversationSnapshot(identifier: conversationId) {
                     let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup(localModels: localModels))
                     if converted.isDeleted { throw StoreError.conversationDeleted(id) }
@@ -993,6 +1003,7 @@ public final class FDConvStore {
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
         try DataAreaRegistry.checkWritable(url)
         try await queue.perform { try Self.writeAttachment(data, to: url) }
+        guard !isClosed else { throw StoreError.closed(conversationId) }
         return name
     }
 
@@ -1138,25 +1149,43 @@ public final class FDConvStore {
                 let root = try root()
                 let source = packageURL(conversationId: id, creation: creation, root: root)
                 let package = packageURL(conversationId: copy, creation: copyCreation, root: root)
-                let read: ConversationFileContents? = try DataAreaQueue.conversation(id).run("copy the file of conversation \(id)") {
-                    guard packageStatus(of: source) != .missing else { return nil }
-                    guard packageStatus(of: package) == .missing else {
-                        let existing = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
-                        throw StoreError.sessionMismatch(existing: ConversationFileContents.parse(existing ?? Data()).header?.id, expected: copy)
+                var made = MadeFolders(root: root)
+                do {
+                    let read: ConversationFileContents? = try DataAreaQueue.conversation(id).run("copy the file of conversation \(id)") {
+                        switch packageStatus(of: source) {
+                        case .missing:
+                            return nil
+                        case .notDownloaded:
+                            try? DataAreaRegistry.area(containing: source)?.startDownloading(source)
+                            throw DataAreaError.notDownloaded(path: relativePath(ofPackage: source, root: root) ?? source.lastPathComponent)
+                        case .downloaded:
+                            break
+                        }
+                        guard packageStatus(of: package) == .missing else {
+                            let existing = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
+                            throw StoreError.sessionMismatch(existing: ConversationFileContents.parse(existing ?? Data()).header?.id, expected: copy)
+                        }
+                        let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: source)))
+                        made.making(package)
+                        try copyPackage(source, to: package, jsonl: copiedContents(contents, as: copy, creation: copyCreation).serialized())
+                        return contents
                     }
-                    let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: source)))
-                    try copyPackage(source, to: package, jsonl: copiedContents(contents, as: copy, creation: copyCreation).serialized())
-                    return contents
-                }
-                guard let read else { return nil }
-                if let wanted {
-                    let change = ConversationInfo(contents: read).changes(to: wanted)
-                    if !change.isEmpty {
-                        let store = try openOnQueue(id: copy, conversationId: copy, creation: copyCreation, root: root, storage: nil, localModels: [:], now: { Date() })
-                        try store.describe(change, iconPicture: iconPicture)
+                    guard let read else { return nil }
+                    if let wanted {
+                        let change = ConversationInfo(contents: read).changes(to: wanted)
+                        if !change.isEmpty {
+                            let store = try openOnQueue(
+                                id: copy, conversationId: copy, creation: copyCreation, root: root,
+                                storage: nil, localModels: [:], createIfMissing: false, now: { Date() },
+                            )
+                            try store.describe(change, iconPicture: iconPicture)
+                        }
                     }
+                    return package
+                } catch {
+                    made.remove()
+                    throw error
                 }
-                return package
             })
         }
     }
@@ -1626,6 +1655,7 @@ public final class FDConvStore {
                 try DataAreaFiles.append(entry, to: url)
             }
         }
+        guard !isClosed else { throw StoreError.closed(conversationId) }
         // The package watcher may have read them from the file meanwhile (`adopt`): each line once.
         let known = Set(contents.lines.compactMap(\.id))
         for line in lines where !(line.id.map(known.contains) ?? false) {

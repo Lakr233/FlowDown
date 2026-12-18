@@ -84,7 +84,25 @@ enum FlowDownLinkRouter {
         var focusedMessage: Message.ID?
         if let messageID = target.messageID {
             let session = ConversationSessionManager.shared.session(for: conversationID)
-            if session.messages.contains(where: { $0.objectId == messageID }) {
+            if let engine = session.engine, let openError = engine.openError {
+                if engine.isWaitingForDownload {
+                    Logger.ui.infoFile("message link target is still downloading: \(messageID) in \(conversationID)")
+                    Indicator.present(
+                        title: "Downloading Conversation",
+                        message: "This conversation is downloading from iCloud. Please try again shortly.",
+                        preset: .error,
+                        referencingView: referencingView,
+                    )
+                } else {
+                    Logger.ui.infoFile("message link target cannot be opened: \(messageID) in \(conversationID): \(openError)")
+                    Indicator.present(
+                        title: "Unable to Open Conversation",
+                        message: "This conversation's file cannot be opened: \(String(describing: openError))",
+                        preset: .error,
+                        referencingView: referencingView,
+                    )
+                }
+            } else if session.messages.contains(where: { $0.objectId == messageID }) {
                 focusedMessage = messageID
             } else {
                 Logger.ui.infoFile("message link target is unavailable: \(messageID) in \(conversationID)")

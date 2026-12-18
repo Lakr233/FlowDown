@@ -134,22 +134,26 @@ extension ConversationSession {
     }
 
     func generateConversationMetadata() async -> ConversationMetadata? {
-        guard let userMessage = messages.last(where: { $0.role == .user })?.document,
-              let assistantMessage = messages.last(where: { $0.role == .assistant })?.document,
-              let model = models.auxiliary
-        else { return nil }
-        guard ModelManager.shared.modelCapabilities(identifier: model).contains(.tool) else {
+        let context: (userMessage: String, assistantMessage: String, model: ModelManager.ModelIdentifier)? = await MainActor.run {
+            guard let userMessage = messages.last(where: { $0.role == .user })?.document,
+                  let assistantMessage = messages.last(where: { $0.role == .assistant })?.document,
+                  let model = models.auxiliary
+            else { return nil }
+            return (userMessage, assistantMessage, model)
+        }
+        guard let context else { return nil }
+        guard ModelManager.shared.modelCapabilities(identifier: context.model).contains(.tool) else {
             Logger.model.infoFile("skipping conversation metadata generation: model has no tool call capability")
             return nil
         }
 
         let input: [ChatRequestBody.Message] = [
             .system(content: .text("Generate metadata for the conversation. You must call \(ConversationMetadataToolCall.name) exactly once with a title and an icon. Do not respond with plain text.")),
-            .user(content: .text("[last user message]\n\(userMessage)\n\n[last assistant message]\n\(assistantMessage)")),
+            .user(content: .text("[last user message]\n\(context.userMessage)\n\n[last assistant message]\n\(context.assistantMessage)")),
         ]
         do {
             // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
-            let response = try await ModelManager.shared.infer(with: model, input: input, tools: [ConversationMetadataToolCall.definition])
+            let response = try await ModelManager.shared.infer(with: context.model, input: input, tools: [ConversationMetadataToolCall.definition])
             guard let call = response.tools.first(where: { $0.name == ConversationMetadataToolCall.name }) else {
                 Logger.model.errorFile("conversation metadata generation returned no tool call")
                 return nil

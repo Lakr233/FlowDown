@@ -62,9 +62,15 @@ extension ConversationManager {
             // once it is open.
             Task { @MainActor in
                 await engine.waitUntilOpen()
+                guard ConversationManager.shared.conversation(identifier: identifier) != nil else {
+                    return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
+                }
                 self.exportConversation(identifier: identifier, exportFormat: exportFormat, completion: completion)
             }
             return
+        }
+        if let openFailure = session.engine?.openFailureError(domain: "ConversationManager") {
+            return completion(.failure(openFailure))
         }
         let messages = session.messages.map { m in
             let role = m.role.rawValue.capitalized
@@ -99,7 +105,7 @@ extension ConversationManager {
                 if case let .failure(error) = result { completion(.failure(error)) }
                 return
             }
-            let title = source.title
+            let title = self.conversation(identifier: identifier)?.title ?? source.title
             let conv = ConversationManager.shared.createNewConversation {
                 $0.update(\.title, to: title)
                 $0.update(\.icon, to: "🗜️".textToImage(size: 64)?.pngData() ?? .init())
@@ -155,6 +161,7 @@ extension ConversationManager {
                     sess.engine?.finishFilling(mess)
                     sess.notifyMessagesDidChange()
                     sess.save()
+                    await sess.waitUntilOpen()
                     completion(.success(conv.id))
                 } catch {
                     // The 6.0 path writes no part of a summary that failed (review item 9 of commit 7): it is dropped before
@@ -163,6 +170,7 @@ extension ConversationManager {
                     sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
                     sess.notifyMessagesDidChange()
                     sess.save()
+                    await sess.waitUntilOpen()
                     completion(.failure(error))
                 }
             }
@@ -246,6 +254,9 @@ extension ConversationManager {
                 Indicator.progress(title: "Rendering Content", controller: controller) { completion in
                     // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; drawn once it is open.
                     await shown.waitUntilOpen()
+                    if let error = await MainActor.run(body: { shown.engine?.openFailureError(domain: "ConversationManager") }) {
+                        throw error
+                    }
                     let image = await withCheckedContinuation { cont in Task { @MainActor in captureView.capture(controller: controller) { cont.resume(returning: $0) } } }
                     guard let png = image?.pngData() else { throw NSError() }
                     let exporter = DisposableExporter(data: png, name: "Exported-\(Int(Date().timeIntervalSince1970))-\(Int(preset.rawValue))".sanitizedFileName, pathExtension: "png", title: "Export Image")
@@ -258,9 +269,12 @@ extension ConversationManager {
         let automationMenu = UIMenu(title: String(localized: "Automation"), options: [.displayInline], children: [
             UIAction(title: String(localized: "Generate New Title"), image: UIImage(systemName: "arrow.clockwise"), attributes: canGenerateTitle ? [] : [.disabled]) { _ in
                 Indicator.progress(title: "Generating New Title", controller: controller) { completion in
-                    let opened = ConversationSessionManager.shared.session(for: conv.id)
+                    let opened = await MainActor.run { ConversationSessionManager.shared.session(for: conv.id) }
                     // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; read once it is open.
                     await opened.waitUntilOpen()
+                    if let error = await MainActor.run(body: { opened.engine?.openFailureError(domain: "ConversationManager") }) {
+                        throw error
+                    }
                     let metadata = await opened.generateConversationMetadata()
                     await completion {
                         if let metadata { ConversationManager.shared.applyMetadata(metadata, to: conv.id, isAutomatic: false) }

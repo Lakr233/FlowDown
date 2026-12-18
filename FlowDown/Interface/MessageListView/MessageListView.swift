@@ -20,13 +20,14 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private var isFirstLoad = true
     private let autoScrollTolerance: CGFloat = 2
     private var isAutoScrollingToBottom = true
-    private var pendingFocusMessageID: Message.ID?
+    private(set) var pendingFocusMessageID: Message.ID?
     private var viewCancellables = Set<AnyCancellable>()
     private var sessionScopedCancellables = Set<AnyCancellable>()
 
     var session: ConversationSession! {
         didSet {
             isFirstLoad = true
+            pendingFocusMessageID = nil
             alpha = 0
             sessionScopedCancellables.removeAll()
             updateQueue.async { [weak self] in
@@ -47,7 +48,10 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 self?.updateFromUpstreamPublisher(v1.0, v1.1, isLoading: v2, isExecuting: isExecuting, showsSteps: showsSteps)
             }
             .store(in: &sessionScopedCancellables)
-            session.userDidSendMessage.sink { [unowned self] _ in isAutoScrollingToBottom = true }.store(in: &sessionScopedCancellables)
+            session.userDidSendMessage.sink { [unowned self] _ in
+                pendingFocusMessageID = nil
+                isAutoScrollingToBottom = true
+            }.store(in: &sessionScopedCancellables)
         }
     }
 
@@ -144,14 +148,14 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         MarkdownLinkTapHandler.handle(link, from: self)
     }
 
-    /// Scrolls to the row showing `messageID`, waiting for the first load when the list is still empty.
+    /// Scrolls to the row showing `messageID`, waiting for the first load (or until rows finish loading) when the
+    /// target row is not rendered yet (step 3, commit 3.6; Ato 5757 M6).
     func focus(onMessage messageID: Message.ID) {
         pendingFocusMessageID = messageID
         DispatchQueue.main.async { [weak self] in
             // The first load scrolls to the pending message itself instead of landing on the end.
             guard let self, !isFirstLoad, alpha > 0 else { return }
-            scrollToPendingFocus(animated: true)
-            pendingFocusMessageID = nil
+            if scrollToPendingFocus(animated: true) { pendingFocusMessageID = nil }
         }
     }
 
@@ -202,7 +206,6 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         for case let .aiContent(_, message) in entries { _ = markdownPackageCache.package(for: message, theme: theme) }
         let endsInRunningSummary = if case let .activity(summary)? = entries.last { summary.isRunning } else { false }
         if let isLoading, !endsInRunningSummary { entries.append(.activityReporting(isLoading)) }
-        let shouldScroll = scrolling && isAutoScrollingToBottom
         Task { @MainActor [weak self] in
             guard let self else { return }
             if isFirstLoad || alpha == 0 {
@@ -211,13 +214,16 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 if !scrollToPendingFocus(animated: false) { listView.landOnEnd() }
                 try? await Task.sleep(for: .seconds(0.1))
                 // Rows measured during the pause can move the target; settle on it again before fading in.
-                scrollToPendingFocus(animated: false)
-                pendingFocusMessageID = nil
+                if scrollToPendingFocus(animated: false) { pendingFocusMessageID = nil }
                 UIView.animate(withDuration: 0.25) { self.alpha = 1 }
             } else {
                 listView.apply(entries, animated: true)
                 updateOpenTrace()
-                if shouldScroll { listView.scroll(to: listView.maximumContentOffset) }
+                if scrollToPendingFocus(animated: true) {
+                    pendingFocusMessageID = nil
+                } else if scrolling && isAutoScrollingToBottom {
+                    listView.scroll(to: listView.maximumContentOffset)
+                }
             }
         }
     }
@@ -236,6 +242,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     }
 
     func scrollViewWillBeginDragging(_: UIScrollView) {
+        pendingFocusMessageID = nil
         isAutoScrollingToBottom = false
         #if !targetEnvironment(macCatalyst)
             pullToNewConversation.beginDragging(overscroll: pullOverscroll)

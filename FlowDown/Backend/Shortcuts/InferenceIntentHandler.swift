@@ -45,8 +45,8 @@ enum InferenceIntentHandler {
             // Bypass UI throttling and fail fast on dropped connections to fit Shortcuts' ~30s limit.
             try await ModelManager.shared.streamingInfer(with: $0, input: $1, tools: $2, toolChoice: $3, failsOnCollectedErrors: true, throttleForUI: false)
         }
-        var persistConversation: @MainActor (ModelManager.ModelIdentifier, String, [RichEditorView.Object.Attachment], String, String, Date, String?) -> Void = {
-            _ = InferenceIntentHandler.persistQuickReplyConversation(modelIdentifier: $0, userMessage: $1, attachments: $2, response: $3, reasoning: $4, date: $5, titleSource: $6)
+        var persistConversation: @MainActor (ModelManager.ModelIdentifier, String, [RichEditorView.Object.Attachment], String, String, Date, String?) async -> Void = {
+            _ = await InferenceIntentHandler.persistQuickReplyConversation(modelIdentifier: $0, userMessage: $1, attachments: $2, response: $3, reasoning: $4, date: $5, titleSource: $6)
         }
         var webReaderToolSet: () -> ModelToolSet = { ModelToolSet(tools: [MTWebScraperTool()]) }
 
@@ -300,7 +300,8 @@ enum InferenceIntentHandler {
         reasoning: String,
         date: Date,
         titleSource: String?,
-    ) -> Conversation {
+    ) async -> Conversation {
+        await ConversationManager.shared.conversationFilesListed()
         let title = quickReplyTitle(from: titleSource, date: date)
         let iconData = ConversationIcon.data(emoji: quickReplyIconEmoji)
         let conversation = ConversationManager.shared.createNewConversation { conv in
@@ -309,8 +310,21 @@ enum InferenceIntentHandler {
             conv.update(\.shouldAutoRename, to: false)
             if !modelIdentifier.isEmpty { conv.update(\.modelId, to: modelIdentifier) }
         }
-        appendShortcutExchange(to: ConversationSessionManager.shared.session(for: conversation.id), userMessage: userMessage, attachments: attachments, response: response, reasoning: reasoning)
+        let session = ConversationSessionManager.shared.session(for: conversation.id)
+        appendShortcutExchange(to: session, userMessage: userMessage, attachments: attachments, response: response, reasoning: reasoning)
+        await flushConversationFile(for: conversation.id)
         return conversation
+    }
+
+    /// Waits without blocking the main thread until a 6.0 conversation has finished opening and every queued write on
+    /// its serial queue has hit disk, so background Shortcuts never lose writes on suspension (step 3, commit 3.6; Ato
+    /// 5757 H4).
+    static func flushConversationFile(for conversationID: Conversation.ID) async {
+        guard await MainActor.run(body: { ConversationManager.shared.usesConversationFile(conversationID) }) else { return }
+        if let session = await MainActor.run(body: { ConversationSessionManager.shared.cachedSession(for: conversationID) }) {
+            await session.waitUntilOpen()
+        }
+        _ = try? await DataAreaQueue.conversation(conversationID).perform {}
     }
 
     @MainActor

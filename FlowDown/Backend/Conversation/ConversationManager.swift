@@ -185,7 +185,10 @@ class ConversationManager: NSObject {
         clearRichEditorObject()
         ConversationManager.shouldShowGuideMessage = true
         scanAll()
-        for identifier in erasedConversations { ConversationSessionManager.shared.invalidateSession(for: identifier) }
+        for identifier in erasedConversations {
+            ConversationSessionManager.shared.cachedSession(for: identifier)?.engine?.close()
+            ConversationSessionManager.shared.invalidateSession(for: identifier)
+        }
     }
 
     func recentConversations() -> [ConversationSearchResult] {

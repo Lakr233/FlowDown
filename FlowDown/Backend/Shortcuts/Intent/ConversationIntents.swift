@@ -116,6 +116,9 @@ struct ContinueConversationIntent: AppIntent {
         // The 6.0 path (step 3, commit 3.5): the conversation's file opens off the main thread; its messages are read once
         // it is open.
         await session.waitUntilOpen()
+        if let openFailure = await MainActor.run(body: { session.engine?.openFailureError(domain: "ShortcutUtilities") }) {
+            throw openFailure
+        }
         var priorMessages: [ChatRequestBody.Message] = []
         await session.buildInitialRequestMessages(&priorMessages, capabilities, contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: resolvedModelID))
 
@@ -139,6 +142,7 @@ struct ContinueConversationIntent: AppIntent {
             reasoning: execution.reasoning,
             applyFallbackTitle: true,
         )
+        await InferenceIntentHandler.flushConversationFile(for: session.id)
         return .result(value: execution.response, dialog: .verbatim(execution.response))
     }
 }
@@ -258,6 +262,10 @@ struct CreateNewConversationIntent: AppIntent {
             }
             return ConversationManager.shared.createNewConversation(applyOverrides, autoSelect: false)
         }
+
+        // Wait for async package opening and flush queued file writes before returning in background mode (step 3,
+        // commit 3.6; Ato 5757 H4).
+        await InferenceIntentHandler.flushConversationFile(for: conversation.id)
 
         if switchToConversation {
             if await MainActor.run(body: { UIApplication.shared.applicationState != .active }) {

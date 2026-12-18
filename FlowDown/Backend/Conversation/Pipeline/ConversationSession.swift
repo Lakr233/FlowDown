@@ -230,7 +230,7 @@ final class ConversationSession: Identifiable {
     func replaceEngine(_ opened: FDConvSession) {
         assert(Thread.isMainThread)
         engine = opened
-        hideActivity()
+        endActivity()
         refreshContentsFromDatabase()
     }
 
@@ -240,15 +240,26 @@ final class ConversationSession: Identifiable {
         assert(Thread.isMainThread)
         guard self.engine === engine else { return }
         self.engine = nil
-        hideActivity()
+        endActivity()
         refreshContentsFromDatabase()
+    }
+
+    /// The 6.0 path (step 3, commit 3.6; Ato 5757 M2): persists a row added while opening when the session falls back to
+    /// today's path, keeping the same `Message` instance so a caller still filling it writes into it.
+    func replayRowFromEngine(_ row: Message, attachments: [RichEditorView.Object.Attachment]) {
+        assert(Thread.isMainThread)
+        guard engine == nil, !messages.contains(where: { $0.objectId == row.objectId }) else { return }
+        sdb.messagePut(object: row)
+        messages.append(row)
+        if !attachments.isEmpty { addAttachments(attachments, to: row) }
+        if row.role == .user { userDidSendMessageSubject.send(row) }
     }
 
     /// Waits, without holding the main thread, until the 6.0 path has opened the conversation's file (at once on today's
     /// path, or when it is open).
     @MainActor
     func waitUntilOpen() async {
-        while let engine, engine.isOpening {
+        while let engine, engine.isOpening, !Task.isCancelled {
             await engine.waitUntilOpen()
         }
     }

@@ -166,7 +166,7 @@ public extension FDConvStore {
     /// launch, step 3, commit 3.5) the queue waits for it, not the caller.
     static func describe(
         _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date, root: @autoclosure @escaping @Sendable () throws -> URL,
-        storage: Storage? = nil, localModels: [String: String] = [:], completion: (@Sendable (Error?) -> Void)? = nil,
+        storage: Storage? = nil, localModels: [String: String] = [:], createIfMissing: Bool = true, completion: (@Sendable (Error?) -> Void)? = nil,
     ) {
         guard !change.isEmpty else {
             completion?(nil)
@@ -177,7 +177,8 @@ public extension FDConvStore {
         DataAreaQueue.conversation(id).enqueue {
             do {
                 let store = try openOnQueue(
-                    id: id, conversationId: conversationId, creation: creation, root: root(), storage: rows.storage, localModels: localModels, now: { Date() },
+                    id: id, conversationId: conversationId, creation: creation, root: root(),
+                    storage: rows.storage, localModels: localModels, createIfMissing: createIfMissing, now: { Date() },
                 )
                 try store.describe(change, iconPicture: iconPicture)
                 completion?(nil)

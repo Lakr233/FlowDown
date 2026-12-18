@@ -17,8 +17,9 @@ enum KWWKPromptCache {
     /// as today's request messages; the earlier turns are the messages before those of the user message the run answers.
     /// That message is one user message for each of its attachments, then one for its text (`turnUserMessages` in all):
     /// they all start the turn, as today's `historyCount` leaves them out of the history (review of commit 8, L1).
-    /// FlowDown's `convertToLlm` merges or adds messages of other roles only, and kwwk adds none during the run, so the
-    /// turn starts at the `turnUserMessages`-th user message from the end.
+    /// On a turn's first request (when `resendingTurn` can be true, `FDConvSession.installTrim`), FlowDown's
+    /// `convertToLlm` merges or adds messages of other roles only and no generated-image holders have been appended yet,
+    /// so the turn starts at the `turnUserMessages`-th user message from the end.
     static func snapshot(
         _ context: KWWKAI.Context, turnUserMessages: Int, model: (model: String, options: String), tools: [ChatRequestBody.Tool]?, contextCut: UUID?,
         preservesReasoning: Bool,
