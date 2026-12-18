@@ -104,11 +104,15 @@ public enum SmallFileStore {
         guard SmallFileKind.isValidObjectId(id) else {
             throw SmallFileStoreError.invalidObjectId(id)
         }
+        let targetURL = T.kind.fileURL(in: area, id: id)
+        if case let .readOnly(version) = area.access {
+            throw DataAreaError.readOnly(path: targetURL.path, formatVersion: version)
+        }
         if hasDeletionMarker(id: id, kind: T.kind, in: area) {
             throw SmallFileStoreError.deleted(kind: T.kind, id: id)
         }
         let data = try payload.encode()
-        try DataAreaFiles.writeSmallFile(data, to: T.kind.fileURL(in: area, id: id))
+        try DataAreaFiles.writeSmallFile(data, to: targetURL)
     }
 
     // MARK: Deleting
@@ -128,25 +132,42 @@ public enum SmallFileStore {
         }
         try DataAreaQueue.smallFiles(kind).run("delete \(kind.fileName(for: id))") {
             let markerURL = kind.markerURL(in: area, id: id)
+            if case let .readOnly(version) = area.access {
+                throw DataAreaError.readOnly(path: markerURL.path, formatVersion: version)
+            }
             try DataAreaFiles.writeSmallFile(Data(), to: markerURL)
 
-            // Remove any downloaded file matching `id` (case-insensitively on case-sensitive filesystems).
+            // Remove any downloaded file matching `id` (case-insensitively on case-sensitive filesystems),
+            // collecting matched original-case ids so case-sensitive Keychain accounts are also cleaned up.
+            var secretAccountIds: [String] = []
+            var seenAccounts: Set<String> = []
+            func recordAccount(_ account: String) {
+                if seenAccounts.insert(account).inserted {
+                    secretAccountIds.append(account)
+                }
+            }
             for item in DataAreaItems.list(in: kind.folderURL(in: area)) where !item.isDirectory {
                 guard let parsedId = kind.parseFileName(item.name), parsedId.lowercased() == id.lowercased() else {
                     continue
                 }
+                recordAccount(parsedId)
                 if item.status == .downloaded {
                     try DataAreaFiles.remove(item.url)
                 }
             }
+            recordAccount(id)
 
             if let secretStore {
                 switch kind {
                 case .model:
-                    try? secretStore.deleteModelSecret(for: id)
+                    for account in secretAccountIds {
+                        try? secretStore.deleteModelSecret(for: account)
+                    }
                     try? LocalSecretFailures.clearFailure(kind: .model, id: id, in: LocalSecretFailures.fileURL(for: area))
                 case .mcp:
-                    try? secretStore.deleteMCPHeader(for: id)
+                    for account in secretAccountIds {
+                        try? secretStore.deleteMCPHeader(for: account)
+                    }
                     try? LocalSecretFailures.clearFailure(kind: .mcp, id: id, in: LocalSecretFailures.fileURL(for: area))
                 case .template:
                     break

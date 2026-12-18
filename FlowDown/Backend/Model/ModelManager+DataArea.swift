@@ -24,10 +24,22 @@ enum CloudModelSecretError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Policy controlling how saving a small file updates Keychain credentials and `hasSecret`.
+enum SmallFileSecretSavePolicy: Equatable, Sendable {
+    /// Update Keychain and `LocalSecretFailures` from the object's secret fields and recompute `hasSecret`.
+    case updateFromModel
+    /// Preserve existing Keychain entries and `LocalSecretFailures` untouched, retaining `hasSecret` in the file.
+    case preserveExisting(hasSecret: Bool)
+}
+
 /// Thread-safe data-area overlay state for `ModelManager` (step 3, commit 5).
 final class CloudModelDataAreaBox: @unchecked Sendable {
     private struct State {
         var areaRootPath: String?
+        /// Whether at least one `SmallFileStore.loadAll` has been adopted for `areaRootPath`.
+        var hasCompletedInitialLoad = false
+        /// Filenames of `.fdmodel` files currently downloading from iCloud.
+        var downloadingFiles: [String] = []
         /// Lowercased objectId -> stripped `.fdmodel` record. Never caches missing Keychain secrets.
         var files: [String: CloudModelFile] = [:]
         /// Lowercased objectIds present in `Deleted/*.fdmodel`.
@@ -53,9 +65,19 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         state.withLock { $0.unreadableFiles }
     }
 
+    var hasCompletedInitialLoad: Bool {
+        state.withLock { $0.hasCompletedInitialLoad }
+    }
+
+    var downloadingFiles: [String] {
+        state.withLock { $0.downloadingFiles }
+    }
+
     func reset() {
         state.withLock { s in
             s.areaRootPath = nil
+            s.hasCompletedInitialLoad = false
+            s.downloadingFiles = []
             s.files = [:]
             s.remoteDeletedIds = []
             s.localDeletedIds = []
@@ -69,6 +91,8 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         state.withLock { s in
             guard s.areaRootPath != targetPath else { return }
             s.areaRootPath = targetPath
+            s.hasCompletedInitialLoad = false
+            s.downloadingFiles = []
             s.files = [:]
             s.remoteDeletedIds = []
             s.localDeletedIds = []
@@ -86,6 +110,8 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
                 s.localDeletedIds = []
                 s.pendingWriteGeneration = [:]
             }
+            s.hasCompletedInitialLoad = true
+            s.downloadingFiles = result.downloadingFiles
             s.remoteDeletedIds = result.deletedIds
             s.unreadableFiles = result.unreadableFiles
             // Clear local pending deletes once reflected on disk or removed.
@@ -107,6 +133,22 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
                 if let optimistic = s.files[key] { next[key] = optimistic }
             }
             s.files = next
+        }
+    }
+
+    func shouldDeferDefaultModelReset(for id: String, areaRootPath: String?) -> Bool {
+        let key = id.lowercased()
+        return state.withLock { s in
+            guard let areaRootPath, s.areaRootPath == areaRootPath else {
+                return true
+            }
+            if !s.hasCompletedInitialLoad {
+                return true
+            }
+            if !s.downloadingFiles.isEmpty {
+                return !s.remoteDeletedIds.contains(key) && !s.localDeletedIds.contains(key)
+            }
+            return false
         }
     }
 
@@ -137,6 +179,8 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         return state.withLock { s in
             if let areaRootPath, s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath
+                s.hasCompletedInitialLoad = false
+                s.downloadingFiles = []
                 s.files = [:]
                 s.remoteDeletedIds = []
                 s.localDeletedIds = []
@@ -167,6 +211,8 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         state.withLock { s in
             if let areaRootPath, s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath
+                s.hasCompletedInitialLoad = false
+                s.downloadingFiles = []
                 s.files = [:]
                 s.remoteDeletedIds = []
                 s.localDeletedIds = []
@@ -176,6 +222,13 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
             s.files.removeValue(forKey: key)
             s.pendingWriteGeneration.removeValue(forKey: key)
             s.localDeletedIds.insert(key)
+        }
+    }
+
+    func clearOptimisticDelete(id: String) {
+        let key = id.lowercased()
+        state.withLock { s in
+            _ = s.localDeletedIds.remove(key)
         }
     }
 
@@ -224,6 +277,17 @@ extension ModelManager {
         cloudDataArea.adoptLoad(result, areaRootPath: area.rootURL.standardizedFileURL.path)
         cloudModels.send(scanCloudModels())
         secretStateChangedPublisher.send(())
+    }
+
+    /// Prevents cold-launch or in-flight iCloud `.fdmodel` downloads from clearing the user's 6.0 default model.
+    func shouldDeferDefaultModelReset(for identifier: ModelIdentifier) -> Bool {
+        guard usesDataAreaForCloudModels else { return false }
+        let area = dataAreaForCloudModels
+        cloudDataArea.syncAreaIfNeeded(area)
+        return cloudDataArea.shouldDeferDefaultModelReset(
+            for: identifier,
+            areaRootPath: area?.rootURL.standardizedFileURL.path,
+        )
     }
 
     /// Re-reads Keychain live on app foreground so newly synced secrets clear missing-key notices immediately.
@@ -351,9 +415,13 @@ extension ModelManager {
         return sdb.cloudModel(with: identifier)
     }
 
-    func saveCloudModelInDataArea(_ model: CloudModel) {
+    func saveCloudModelInDataArea(
+        _ model: CloudModel,
+        secretPolicy: SmallFileSecretSavePolicy = .updateFromModel,
+    ) {
         model.repairEmptyObjectIdIfNeeded()
         let area = dataAreaForCloudModels
+        guard area?.access.isReadOnly != true else { return }
         cloudDataArea.syncAreaIfNeeded(area)
 
         let now = dateProvider()
@@ -363,21 +431,34 @@ extension ModelManager {
         model.markModified(now)
         model.update(\.removed, to: false)
 
-        let expectsSecret = CloudModel.expectsSecret(token: model.token, headers: model.headers)
-        let secretPayload: ModelSecret? = (model.token.isEmpty && model.headers.isEmpty)
-            ? nil
-            : ModelSecret(token: model.token, headers: model.headers)
-
-        var keychainWriteFailed = false
-        let store = secretStore
-        do {
-            try store.writeModelSecret(secretPayload, for: model.objectId)
-        } catch {
-            keychainWriteFailed = expectsSecret
-            Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(model.objectId): \(error)")
+        let expectsSecret: Bool
+        let secretPayload: ModelSecret?
+        let shouldUpdateKeychain: Bool
+        switch secretPolicy {
+        case .updateFromModel:
+            expectsSecret = CloudModel.expectsSecret(token: model.token, headers: model.headers)
+            secretPayload = (model.token.isEmpty && model.headers.isEmpty)
+                ? nil
+                : ModelSecret(token: model.token, headers: model.headers)
+            shouldUpdateKeychain = true
+        case let .preserveExisting(preservedHasSecret):
+            expectsSecret = preservedHasSecret
+            secretPayload = nil
+            shouldUpdateKeychain = false
         }
 
-        if let area {
+        let store = secretStore
+        // When the data area is already resolved (and confirmed writable above), persist Keychain synchronously so
+        // immediate reads see the updated credentials; while still `.opening`, wait until targetArea is verified writable.
+        if shouldUpdateKeychain, let area {
+            var keychainWriteFailed = false
+            do {
+                try store.writeModelSecret(secretPayload, for: model.objectId)
+            } catch {
+                keychainWriteFailed = expectsSecret
+                Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(model.objectId): \(error)")
+            }
+
             let failureFile = LocalSecretFailures.fileURL(for: area)
             if keychainWriteFailed {
                 try? LocalSecretFailures.recordFailure(kind: .model, id: model.objectId, in: failureFile, now: now)
@@ -393,7 +474,6 @@ extension ModelManager {
 
         let capturedArea = area
         let modelId = file.objectId
-        let shouldRecordFailure = keychainWriteFailed
         let box = cloudDataArea
         final class WeakModelManager: @unchecked Sendable {
             weak var value: ModelManager?
@@ -405,10 +485,34 @@ extension ModelManager {
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
-            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else { return }
-            if capturedArea == nil {
+            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else {
+                box.clearPendingWrite(id: modelId, generation: writeGen)
+                DispatchQueue.main.async {
+                    guard let manager = weakManager.value else { return }
+                    manager.cloudModels.send(manager.scanCloudModels())
+                    manager.secretStateChangedPublisher.send(())
+                }
+                return
+            }
+            if targetArea.access.isReadOnly {
+                Logger.model.errorFile("[SmallFiles] refusing save of \(modelId).fdmodel into read-only data area")
+                box.clearPendingWrite(id: modelId, generation: writeGen)
+                let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
+                return
+            }
+            if capturedArea == nil, shouldUpdateKeychain {
+                var keychainWriteFailed = false
+                do {
+                    try store.writeModelSecret(secretPayload, for: modelId)
+                } catch {
+                    keychainWriteFailed = expectsSecret
+                    Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(modelId): \(error)")
+                }
                 let failureFile = LocalSecretFailures.fileURL(for: targetArea)
-                if shouldRecordFailure {
+                if keychainWriteFailed {
                     try? LocalSecretFailures.recordFailure(kind: .model, id: modelId, in: failureFile, now: now)
                 } else {
                     try? LocalSecretFailures.clearFailure(kind: .model, id: modelId, in: failureFile)
@@ -416,8 +520,16 @@ extension ModelManager {
             }
             do {
                 try SmallFileStore.save(file, in: targetArea)
+                if capturedArea == nil, shouldUpdateKeychain {
+                    DispatchQueue.main.async {
+                        guard let manager = weakManager.value else { return }
+                        manager.cloudModels.send(manager.scanCloudModels())
+                        manager.secretStateChangedPublisher.send(())
+                    }
+                }
             } catch {
                 Logger.model.errorFile("[SmallFiles] cannot save \(modelId).fdmodel: \(error)")
+                box.clearPendingWrite(id: modelId, generation: writeGen)
                 let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
                 DispatchQueue.main.async {
                     weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
@@ -426,15 +538,64 @@ extension ModelManager {
         }
     }
 
-    func editCloudModelInDataArea(identifier: CloudModelIdentifier, block: @escaping (inout CloudModel) -> Void) {
-        guard let existing = cloudModelInDataArea(identifier: identifier) else { return }
+    func editCloudModelInDataArea(
+        identifier: CloudModelIdentifier,
+        updatesSecrets: Bool = false,
+        block: @escaping (inout CloudModel) -> Void,
+    ) {
+        let area = dataAreaForCloudModels
+        guard area?.access.isReadOnly != true else { return }
+        cloudDataArea.syncAreaIfNeeded(area)
+        let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
+        guard !lookup.isDeleted else { return }
+
+        let existing: CloudModel
+        let liveSecret: ModelSecret?
+        if let file = lookup.file {
+            liveSecret = secretStore.readModelSecret(for: file.objectId)
+            if let liveSecret, !liveSecret.isEmpty, let area {
+                let failureFile = LocalSecretFailures.fileURL(for: area)
+                if LocalSecretFailures.hasFailure(kind: .model, id: file.objectId, in: failureFile) {
+                    DataAreaQueue.smallFiles(.model).enqueue {
+                        try? LocalSecretFailures.clearFailure(kind: .model, id: file.objectId, in: failureFile)
+                    }
+                }
+            }
+            existing = file.makeCloudModel(secret: liveSecret)
+        } else {
+            guard let row = sdb.cloudModel(with: identifier) else { return }
+            liveSecret = nil
+            existing = row
+        }
+
         var editable = existing.clone()
         block(&editable)
-        saveCloudModelInDataArea(editable)
+
+        let sameObjectId = editable.objectId.lowercased() == existing.objectId.lowercased()
+        let secretFieldsChanged = editable.token != existing.token || editable.headers != existing.headers
+        let secretPolicy: SmallFileSecretSavePolicy
+        if sameObjectId, !updatesSecrets, !secretFieldsChanged, let existingFile = lookup.file {
+            let hasLocalFailure: Bool = if let area {
+                LocalSecretFailures.hasFailure(kind: .model, id: existing.objectId, in: LocalSecretFailures.fileURL(for: area))
+            } else {
+                false
+            }
+            let liveKeychainMissing = liveSecret == nil || liveSecret?.isEmpty == true
+            if liveKeychainMissing {
+                secretPolicy = .preserveExisting(hasSecret: existingFile.hasSecret == true || hasLocalFailure)
+            } else {
+                secretPolicy = .preserveExisting(hasSecret: CloudModel.expectsSecret(token: editable.token, headers: editable.headers))
+            }
+        } else {
+            secretPolicy = .updateFromModel
+        }
+
+        saveCloudModelInDataArea(editable, secretPolicy: secretPolicy)
     }
 
     func removeCloudModelInDataArea(identifier: CloudModelIdentifier) {
         let area = dataAreaForCloudModels
+        guard area?.access.isReadOnly != true else { return }
         cloudDataArea.syncAreaIfNeeded(area)
         cloudDataArea.recordOptimisticDelete(id: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         cloudModels.send(scanCloudModels())
@@ -442,15 +603,43 @@ extension ModelManager {
 
         let capturedArea = area
         let store = secretStore
+        let box = cloudDataArea
+        final class WeakModelManager: @unchecked Sendable {
+            weak var value: ModelManager?
+            init(_ value: ModelManager) { self.value = value }
+        }
+        let weakManager = WeakModelManager(self)
         DataAreaQueue.smallFiles(.model).enqueue {
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
-            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else { return }
+            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else {
+                box.clearOptimisticDelete(id: identifier)
+                DispatchQueue.main.async {
+                    guard let manager = weakManager.value else { return }
+                    manager.cloudModels.send(manager.scanCloudModels())
+                    manager.secretStateChangedPublisher.send(())
+                }
+                return
+            }
+            if targetArea.access.isReadOnly {
+                Logger.model.errorFile("[SmallFiles] refusing delete of \(identifier).fdmodel in read-only data area")
+                box.clearOptimisticDelete(id: identifier)
+                let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
+                return
+            }
             do {
                 try SmallFileStore.delete(id: identifier, kind: .model, in: targetArea, secretStore: store)
             } catch {
                 Logger.model.errorFile("[SmallFiles] cannot delete \(identifier).fdmodel: \(error)")
+                box.clearOptimisticDelete(id: identifier)
+                let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
             }
         }
     }

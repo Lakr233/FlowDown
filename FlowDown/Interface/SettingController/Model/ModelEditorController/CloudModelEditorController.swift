@@ -53,8 +53,8 @@ class CloudModelEditorController: SettingPageController {
 
     @objc func checkTapped() { navigationController?.popViewController() }
 
-    private func editModel(_ block: @escaping (inout CloudModel) -> Void) {
-        ModelManager.shared.editCloudModel(identifier: identifier, block: block)
+    private func editModel(updatesSecrets: Bool = false, _ block: @escaping (inout CloudModel) -> Void) {
+        ModelManager.shared.editCloudModel(identifier: identifier, updatesSecrets: updatesSecrets, block: block)
     }
 
     func renderContent() {
@@ -107,12 +107,12 @@ class CloudModelEditorController: SettingPageController {
         addFooter("We cannot determine the context length supported by the model. Please choose the correct configuration here. Configuring a context length smaller than the capacity can save costs. A context that is too long may be truncated during inference.")
 
         addHeader("Networking (Advanced)")
-        headerInfoView = addInfoRow(icon: "pencil", title: "Header", description: "This value will be added to the request as additional header.", value: (model?.headers.isEmpty ?? true) ? notConfigured : configured, tap: { [weak self] view in
+        headerInfoView = addInfoRow(icon: "pencil", title: "Header", description: "This value will be added to the request as additional header.", value: headerDisplayValue(for: model), tap: { [weak self] view in
             guard let self, let current = ModelManager.shared.cloudModel(identifier: identifier) else { return }
             let raw = (try? JSONSerialization.data(withJSONObject: current.headers, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
             (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Header", text: raw) { object in
-                self.editModel { $0.update(\.headers, to: object) }
-                view.configure(value: object.isEmpty ? notConfigured : configured)
+                self.editModel(updatesSecrets: true) { $0.update(\.headers, to: object) }
+                self.refreshSecretIndicators()
             }
         })
         let hasBody = !(model?.bodyFields.isEmpty ?? true) && !Self.isEmptyJsonObject(model?.bodyFields ?? "")
@@ -161,27 +161,38 @@ class CloudModelEditorController: SettingPageController {
         return (model?.token.isEmpty ?? true) ? String(localized: "Not Configured") : String(localized: "Configured")
     }
 
+    private func headerDisplayValue(for model: CloudModel?) -> String {
+        let isEmpty = model?.headers.isEmpty ?? true
+        if isEmpty, let missing = ModelManager.shared.missingSecretMessage(forCloudModel: identifier) {
+            return missing
+        }
+        return isEmpty ? String(localized: "Not Configured") : String(localized: "Configured")
+    }
+
     /// Reads Keychain live (Ato question 1 item 1) so secrets arriving late from iCloud Keychain clear missing-key status automatically.
     func refreshSecretIndicators() {
         let model = ModelManager.shared.cloudModel(identifier: identifier)
         tokenInfoView?.configure(value: authorizationDisplayValue(for: model))
-        headerInfoView?.configure(value: (model?.headers.isEmpty ?? true) ? String(localized: "Not Configured") : String(localized: "Configured"))
+        headerInfoView?.configure(value: headerDisplayValue(for: model))
     }
 
     func presentAuthorizationEditor(for view: ConfigurableInfoView) {
         guard let currentModel = ModelManager.shared.cloudModel(identifier: identifier) else { return }
         let oldToken = currentModel.token
+        let wasMissingSecret = ModelManager.shared.isMissingSecret(forCloudModel: currentModel.id)
         (view.parentViewController ?? self).presentInputAlert(
             title: "Edit Authorization (Optional)",
             message: "This token is sent as a Bearer credential in the Authorization header. Leave it blank if the endpoint does not require authentication.",
             placeholder: "Bearer token", text: currentModel.token,
         ) { [weak self] newToken in
             guard let self else { return }
-            ModelManager.shared.editCloudModel(identifier: currentModel.id) { $0.update(\.token, to: newToken) }
+            ModelManager.shared.editCloudModel(identifier: currentModel.id, updatesSecrets: true) { $0.update(\.token, to: newToken) }
             refreshSecretIndicators()
             if let updated = ModelManager.shared.cloudModel(identifier: currentModel.id) { _ = serverModelListLoader.load(.init(model: updated)) }
+            guard !wasMissingSecret else { return }
             let affected = ModelManager.shared.cloudModels.value.filter {
                 $0.id != currentModel.id && $0.endpoint == currentModel.endpoint
+                    && !ModelManager.shared.isMissingSecret(forCloudModel: $0.id)
                     && ModelManager.shared.cloudModel(identifier: $0.id)?.token == oldToken
             }
             guard !affected.isEmpty else { return }
@@ -189,7 +200,11 @@ class CloudModelEditorController: SettingPageController {
                 title: "Update All Models",
                 message: "Would you like to apply the new Authorization token to all models with the same inference endpoint and current token?",
                 confirmTitle: "Update All", cancelTitle: "Cancel",
-                onConfirm: { for item in affected { ModelManager.shared.editCloudModel(identifier: item.id) { $0.update(\.token, to: newToken) } } },
+                onConfirm: {
+                    for item in affected {
+                        ModelManager.shared.editCloudModel(identifier: item.id, updatesSecrets: true) { $0.update(\.token, to: newToken) }
+                    }
+                },
             )
         }
     }

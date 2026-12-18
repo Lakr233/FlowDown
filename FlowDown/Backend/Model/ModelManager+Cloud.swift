@@ -108,10 +108,14 @@ extension ModelManager {
         cloudModels.send(scanCloudModels())
     }
 
-    func editCloudModel(identifier: CloudModelIdentifier?, block: @escaping (inout CloudModel) -> Void) {
+    func editCloudModel(
+        identifier: CloudModelIdentifier?,
+        updatesSecrets: Bool = false,
+        block: @escaping (inout CloudModel) -> Void,
+    ) {
         guard let identifier else { return }
         if usesDataAreaForCloudModels {
-            editCloudModelInDataArea(identifier: identifier, block: block)
+            editCloudModelInDataArea(identifier: identifier, updatesSecrets: updatesSecrets, block: block)
             return
         }
         sdb.cloudModelEdit(identifier: identifier, block)

@@ -135,6 +135,7 @@ class ModelManager: NSObject {
     func checkDefaultModels() {
         defer { modelChangedPublisher.send() }
         if !defaultModelForConversation.isEmpty,
+           !shouldDeferDefaultModelReset(for: defaultModelForConversation),
            localModel(identifier: defaultModelForConversation) == nil,
            cloudModel(identifier: defaultModelForConversation) == nil,
            defaultModelForConversation != appleIntelligenceID,

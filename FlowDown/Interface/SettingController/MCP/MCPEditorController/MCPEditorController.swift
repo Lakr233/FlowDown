@@ -55,8 +55,8 @@ class MCPEditorController: SettingPageController {
         }
     }
 
-    private func editServer(_ block: @escaping (inout ModelContextServer) -> Void) {
-        MCPService.shared.edit(identifier: serverId, block: block)
+    private func editServer(updatesSecrets: Bool = false, _ block: @escaping (inout ModelContextServer) -> Void) {
+        MCPService.shared.edit(identifier: serverId, updatesSecrets: updatesSecrets, block: block)
         refreshUI()
     }
 
@@ -109,8 +109,7 @@ class MCPEditorController: SettingPageController {
             guard let self, let client = MCPService.shared.server(with: serverId) else { return }
             (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Headers", text: client.header) { [weak self] object in
                 let json = (try? JSONSerialization.data(withJSONObject: object, options: .prettyPrinted)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                self?.editServer { $0.update(\.header, to: json == "{}" ? "" : json) }
-                view.configure(value: object.isEmpty ? String(localized: "No Headers") : String(localized: "Configured"))
+                self?.editServer(updatesSecrets: true) { $0.update(\.header, to: json == "{}" ? "" : json) }
             }
         })
 

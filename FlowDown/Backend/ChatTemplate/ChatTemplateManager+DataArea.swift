@@ -148,6 +148,13 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
             s.localDeletedIds.insert(key)
         }
     }
+
+    func clearOptimisticDelete(id: UUID) {
+        let key = id.uuidString.lowercased()
+        state.withLock { s in
+            _ = s.localDeletedIds.remove(key)
+        }
+    }
 }
 
 extension ChatTemplateManager {
@@ -238,6 +245,7 @@ extension ChatTemplateManager {
     }
 
     func addTemplateInDataArea(_ template: ChatTemplate) {
+        guard dataAreaForTemplates?.access.isReadOnly != true else { return }
         let existing = mergedTemplateFilesInDataArea()
         let nextSort = (existing.compactMap(\.sortIndex).max() ?? -1) + 1
         let now = Date.now
@@ -257,6 +265,7 @@ extension ChatTemplateManager {
     }
 
     func updateTemplateInDataArea(_ template: ChatTemplate) {
+        guard dataAreaForTemplates?.access.isReadOnly != true else { return }
         let existingAll = mergedTemplateFilesInDataArea()
         let key = template.id.uuidString.lowercased()
         guard let existing = existingAll.first(where: { $0.id.uuidString.lowercased() == key }) else {
@@ -283,21 +292,48 @@ extension ChatTemplateManager {
 
     func removeTemplateInDataArea(for itemIdentifier: ChatTemplate.ID) {
         let area = dataAreaForTemplates
+        guard area?.access.isReadOnly != true else { return }
         templateDataArea.syncAreaIfNeeded(area)
         templateDataArea.recordOptimisticDelete(id: itemIdentifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         reloadFromStorage()
 
         let capturedArea = area
         let idString = itemIdentifier.uuidString
+        let box = templateDataArea
+        final class WeakChatTemplateManager: @unchecked Sendable {
+            weak var value: ChatTemplateManager?
+            init(_ value: ChatTemplateManager) { self.value = value }
+        }
+        let weakManager = WeakChatTemplateManager(self)
         DataAreaQueue.smallFiles(.template).enqueue {
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
-            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else { return }
+            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else {
+                box.clearOptimisticDelete(id: itemIdentifier)
+                DispatchQueue.main.async {
+                    weakManager.value?.reloadFromStorage()
+                }
+                return
+            }
+            if targetArea.access.isReadOnly {
+                Logger.model.errorFile("[SmallFiles] refusing delete of \(idString).fdtemplate in read-only data area")
+                box.clearOptimisticDelete(id: itemIdentifier)
+                let refreshed = SmallFileStore.loadAll(ChatTemplateFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
+                return
+            }
             do {
                 try SmallFileStore.delete(id: idString, kind: .template, in: targetArea)
             } catch {
                 Logger.model.errorFile("[SmallFiles] cannot delete \(idString).fdtemplate: \(error)")
+                box.clearOptimisticDelete(id: itemIdentifier)
+                let refreshed = SmallFileStore.loadAll(ChatTemplateFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
             }
         }
     }
@@ -305,6 +341,7 @@ extension ChatTemplateManager {
     func reorderTemplatesInDataArea(_ orderedIDs: [ChatTemplate.ID]) {
         guard !orderedIDs.isEmpty else { return }
         let area = dataAreaForTemplates
+        guard area?.access.isReadOnly != true else { return }
         templateDataArea.syncAreaIfNeeded(area)
         let areaRootPath = area?.rootURL.standardizedFileURL.path
 
@@ -353,6 +390,7 @@ extension ChatTemplateManager {
     private func persistTemplateFilesInDataArea(_ files: [ChatTemplateFile]) {
         guard !files.isEmpty else { return }
         let area = dataAreaForTemplates
+        guard area?.access.isReadOnly != true else { return }
         templateDataArea.syncAreaIfNeeded(area)
         let tokens = templateDataArea.recordOptimisticWrites(files, areaRootPath: area?.rootURL.standardizedFileURL.path)
         reloadFromStorage()
@@ -369,11 +407,27 @@ extension ChatTemplateManager {
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
-            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else { return }
+            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else {
+                box.clearPendingWrites(tokens)
+                DispatchQueue.main.async {
+                    weakManager.value?.reloadFromStorage()
+                }
+                return
+            }
+            if targetArea.access.isReadOnly {
+                Logger.model.errorFile("[SmallFiles] refusing template batch save into read-only data area")
+                box.clearPendingWrites(tokens)
+                let refreshed = SmallFileStore.loadAll(ChatTemplateFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
+                return
+            }
             do {
                 try SmallFileStore.saveBatch(files, in: targetArea)
             } catch {
                 Logger.model.errorFile("[SmallFiles] cannot save template batch: \(error)")
+                box.clearPendingWrites(tokens)
                 let refreshed = SmallFileStore.loadAll(ChatTemplateFile.self, in: targetArea)
                 DispatchQueue.main.async {
                     weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)

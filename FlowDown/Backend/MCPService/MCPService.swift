@@ -114,7 +114,22 @@ class MCPService {
         syncEnabledStateFromStore()
     }
     func purgeOrphanedEnabledStates() {
-        let known = usesDataAreaForMCP ? Set(allServersInDataArea().map(\.id)) : Set(sdb.modelContextServerList().map(\.id))
+        if usesDataAreaForMCP {
+            let area = dataAreaForMCP
+            mcpDataArea.syncAreaIfNeeded(area)
+            let readiness = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path)
+            guard readiness.canFullPurge else {
+                enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
+                syncEnabledStateFromStore()
+                return
+            }
+            let keepLower = Set(allServersInDataArea().map { $0.id.lowercased() })
+                .union(readiness.inFlightLocalDeleteLowerIds)
+            enabledStore.purge(keepingLowercasedIDs: keepLower)
+            syncEnabledStateFromStore()
+            return
+        }
+        let known = Set(sdb.modelContextServerList().map(\.id))
         enabledStore.purge(keeping: known)
         syncEnabledStateFromStore()
     }
@@ -138,9 +153,12 @@ class MCPService {
                         if let missing = self.missingSecretMessage(forServer: server.id) {
                             return (name, MCPError.missingSecret(missing))
                         }
-                        if await MainActor.run(body: { self.connections[server.id]?.isConnected ?? false }) { return (name, nil) }
                         let freshServer = self.server(with: server.id) ?? server
-                        let flight = await MainActor.run { self.connectionTask(for: freshServer) }
+                        let flight: Task<(any MCPConnectionControlling)?, Never>? = await MainActor.run {
+                            if self.connections[server.id]?.isConnected == true { return nil }
+                            return self.connectionTask(for: freshServer)
+                        }
+                        guard let flight else { return (name, nil) }
                         let conn = try await awaitCancellable(timeout: Self.conversationWaitTimeout) { await flight.value }
                         return (name, conn != nil ? nil : (self.authorizationError(for: freshServer) ?? MCPError.connectionFailed))
                     } catch { return (name, error) }
@@ -170,6 +188,9 @@ class MCPService {
     @MainActor
     @discardableResult
     func importServer(from data: Data) throws -> ModelContextServer {
+        if usesDataAreaForMCP, let area = dataAreaForMCP, case let .readOnly(version) = area.access {
+            throw DataAreaError.readOnly(path: area.mcpURL.path, formatVersion: version)
+        }
         let server = try ModelContextServer.decodeCompatible(from: data)
         try Self.requireEndpoint(of: server, domain: "MCPImport")
         let now = Date.now
@@ -461,8 +482,36 @@ class MCPService {
         if let server = server(with: serverID), isEnabled(for: serverID) { _ = connectionTask(for: server) }
     }
     func purgeOrphanedAuthorization() {
-        let known = usesDataAreaForMCP ? Set(allServersInDataArea().map(\.id)) : Set(sdb.modelContextServerList().map(\.id))
         let oauth = oauth
+        if usesDataAreaForMCP {
+            let area = dataAreaForMCP
+            mcpDataArea.syncAreaIfNeeded(area)
+            let areaPath = area?.rootURL.standardizedFileURL.path
+            let readiness = mcpDataArea.purgeReadiness(forAreaPath: areaPath)
+            guard readiness.canFullPurge, let areaPath else {
+                let deletedLowerIds = readiness.deletedLowerIds
+                guard !deletedLowerIds.isEmpty else { return }
+                Task.detached(priority: .utility) {
+                    for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
+                        oauth.removeAll(for: storedID)
+                    }
+                }
+                return
+            }
+            let knownLower = Set(allServersInDataArea().map { $0.id.lowercased() })
+            let box = mcpDataArea
+            Task.detached(priority: .utility) {
+                guard let liveProtected = box.liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath: areaPath) else {
+                    return
+                }
+                let keepLower = knownLower.union(liveProtected)
+                for storedID in oauth.store.storedServerIDs() where !keepLower.contains(storedID.lowercased()) {
+                    oauth.removeAll(for: storedID)
+                }
+            }
+            return
+        }
+        let known = Set(sdb.modelContextServerList().map(\.id))
         Task.detached(priority: .utility) { oauth.purge(keeping: known) }
     }
 
@@ -488,6 +537,7 @@ class MCPService {
             let now = Date.now
             server.update(\.creation, to: now)
             server.markModified(now)
+            guard dataAreaForMCP?.access.isReadOnly != true else { return server }
             setEnabled(server.isEnabled, for: server.id)
             saveServerInDataArea(server)
             return server
@@ -510,9 +560,14 @@ class MCPService {
         oauth.removeAll(for: identifier)
     }
 
-    func edit(identifier: ModelContextServer.ID, skipSync: Bool = false, block: @escaping (inout ModelContextServer) -> Void) {
+    func edit(
+        identifier: ModelContextServer.ID,
+        skipSync: Bool = false,
+        updatesSecrets: Bool = false,
+        block: @escaping (inout ModelContextServer) -> Void,
+    ) {
         if usesDataAreaForMCP {
-            editServerInDataArea(identifier: identifier, skipSync: skipSync, block: block)
+            editServerInDataArea(identifier: identifier, skipSync: skipSync, updatesSecrets: updatesSecrets, block: block)
             return
         }
         defer { updateFromDatabase() }

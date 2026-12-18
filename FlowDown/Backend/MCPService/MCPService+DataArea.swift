@@ -11,8 +11,20 @@ final class MCPDataAreaBox: @unchecked Sendable {
         var capabilities: StringArrayCodable?
     }
 
+    struct PurgeReadiness: Sendable {
+        let canFullPurge: Bool
+        /// Lowercased objectIds explicitly marked deleted (both remote disk markers and local pending deletes).
+        let deletedLowerIds: Set<String>
+        /// Lowercased objectIds whose local delete is still in flight on disk (protected from premature full purge).
+        let inFlightLocalDeleteLowerIds: Set<String>
+    }
+
     private struct State {
         var areaRootPath: String?
+        /// Whether at least one `SmallFileStore.loadAll` has been adopted for `areaRootPath`.
+        var hasCompletedInitialLoad = false
+        /// Filenames of `.fdmcp` files currently downloading from iCloud.
+        var downloadingFiles: [String] = []
         /// Lowercased objectId -> stripped `.fdmcp` config (no header, no runtime status).
         var files: [String: MCPServerFile] = [:]
         /// Lowercased objectIds present in `Deleted/*.fdmcp`.
@@ -40,9 +52,19 @@ final class MCPDataAreaBox: @unchecked Sendable {
         state.withLock { $0.unreadableFiles }
     }
 
+    var hasCompletedInitialLoad: Bool {
+        state.withLock { $0.hasCompletedInitialLoad }
+    }
+
+    var downloadingFiles: [String] {
+        state.withLock { $0.downloadingFiles }
+    }
+
     func reset() {
         state.withLock { s in
             s.areaRootPath = nil
+            s.hasCompletedInitialLoad = false
+            s.downloadingFiles = []
             s.files = [:]
             s.remoteDeletedIds = []
             s.localDeletedIds = []
@@ -57,6 +79,8 @@ final class MCPDataAreaBox: @unchecked Sendable {
         state.withLock { s in
             guard s.areaRootPath != targetPath else { return }
             s.areaRootPath = targetPath
+            s.hasCompletedInitialLoad = false
+            s.downloadingFiles = []
             s.files = [:]
             s.remoteDeletedIds = []
             s.localDeletedIds = []
@@ -76,6 +100,8 @@ final class MCPDataAreaBox: @unchecked Sendable {
                 s.runtimeStatus = [:]
                 s.pendingWriteGeneration = [:]
             }
+            s.hasCompletedInitialLoad = true
+            s.downloadingFiles = result.downloadingFiles
             s.remoteDeletedIds = result.deletedIds
             s.unreadableFiles = result.unreadableFiles
             for id in Array(s.localDeletedIds) where result.deletedIds.contains(id) {
@@ -95,6 +121,31 @@ final class MCPDataAreaBox: @unchecked Sendable {
                 if let optimistic = s.files[key] { next[key] = optimistic }
             }
             s.files = next
+        }
+    }
+
+    func purgeReadiness(forAreaPath areaRootPath: String?) -> PurgeReadiness {
+        state.withLock { s in
+            guard let areaRootPath, s.areaRootPath == areaRootPath else {
+                return PurgeReadiness(canFullPurge: false, deletedLowerIds: [], inFlightLocalDeleteLowerIds: [])
+            }
+            let ready = s.hasCompletedInitialLoad && s.downloadingFiles.isEmpty
+            return PurgeReadiness(
+                canFullPurge: ready,
+                deletedLowerIds: s.remoteDeletedIds.union(s.localDeletedIds),
+                inFlightLocalDeleteLowerIds: s.localDeletedIds,
+            )
+        }
+    }
+
+    /// Re-validates full-purge readiness inside `purgeOrphanedAuthorization`'s off-main task so delayed tasks never
+    /// wipe newly created servers or servers whose disk delete is still in flight (and might fail and roll back).
+    func liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath areaRootPath: String) -> Set<String>? {
+        state.withLock { s in
+            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.downloadingFiles.isEmpty else {
+                return nil
+            }
+            return Set(s.files.keys).union(s.localDeletedIds)
         }
     }
 
@@ -138,6 +189,8 @@ final class MCPDataAreaBox: @unchecked Sendable {
         return state.withLock { s in
             if let areaRootPath, s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath
+                s.hasCompletedInitialLoad = false
+                s.downloadingFiles = []
                 s.files = [:]
                 s.remoteDeletedIds = []
                 s.localDeletedIds = []
@@ -169,6 +222,8 @@ final class MCPDataAreaBox: @unchecked Sendable {
         state.withLock { s in
             if let areaRootPath, s.areaRootPath != areaRootPath {
                 s.areaRootPath = areaRootPath
+                s.hasCompletedInitialLoad = false
+                s.downloadingFiles = []
                 s.files = [:]
                 s.remoteDeletedIds = []
                 s.localDeletedIds = []
@@ -180,6 +235,13 @@ final class MCPDataAreaBox: @unchecked Sendable {
             s.runtimeStatus.removeValue(forKey: key)
             s.pendingWriteGeneration.removeValue(forKey: key)
             s.localDeletedIds.insert(key)
+        }
+    }
+
+    func clearOptimisticDelete(id: String) {
+        let key = id.lowercased()
+        state.withLock { s in
+            _ = s.localDeletedIds.remove(key)
         }
     }
 
@@ -281,7 +343,7 @@ extension MCPService {
         case .missingOnDevice:
             String(localized: "Headers are not on this device yet.")
         case .saveFailed:
-            String(localized: "Please re-enter the API key.")
+            String(localized: "Please re-enter the headers.")
         }
     }
 
@@ -367,9 +429,13 @@ extension MCPService {
         return row
     }
 
-    func saveServerInDataArea(_ server: ModelContextServer) {
+    func saveServerInDataArea(
+        _ server: ModelContextServer,
+        secretPolicy: SmallFileSecretSavePolicy = .updateFromModel,
+    ) {
         server.repairEmptyObjectIdIfNeeded()
         let area = dataAreaForMCP
+        guard area?.access.isReadOnly != true else { return }
         mcpDataArea.syncAreaIfNeeded(area)
 
         let now = Date.now
@@ -379,19 +445,32 @@ extension MCPService {
         server.markModified(now)
         server.update(\.removed, to: false)
 
-        let expectsSecret = ModelContextServer.expectsSecret(header: server.header)
-        let headerToStore: String? = server.header.isEmpty ? nil : server.header
-
-        var keychainWriteFailed = false
-        let store = secretStore
-        do {
-            try store.writeMCPHeader(headerToStore, for: server.objectId)
-        } catch {
-            keychainWriteFailed = expectsSecret
-            Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(server.objectId): \(error)")
+        let expectsSecret: Bool
+        let headerToStore: String?
+        let shouldUpdateKeychain: Bool
+        switch secretPolicy {
+        case .updateFromModel:
+            expectsSecret = ModelContextServer.expectsSecret(header: server.header)
+            headerToStore = server.header.isEmpty ? nil : server.header
+            shouldUpdateKeychain = true
+        case let .preserveExisting(preservedHasSecret):
+            expectsSecret = preservedHasSecret
+            headerToStore = nil
+            shouldUpdateKeychain = false
         }
 
-        if let area {
+        let store = secretStore
+        // When the data area is already resolved (and confirmed writable above), persist Keychain synchronously so
+        // immediate reads see the updated header; while still `.opening`, wait until targetArea is verified writable.
+        if shouldUpdateKeychain, let area {
+            var keychainWriteFailed = false
+            do {
+                try store.writeMCPHeader(headerToStore, for: server.objectId)
+            } catch {
+                keychainWriteFailed = expectsSecret
+                Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(server.objectId): \(error)")
+            }
+
             let failureFile = LocalSecretFailures.fileURL(for: area)
             if keychainWriteFailed {
                 try? LocalSecretFailures.recordFailure(kind: .mcp, id: server.objectId, in: failureFile, now: now)
@@ -407,7 +486,6 @@ extension MCPService {
 
         let capturedArea = area
         let serverId = file.objectId
-        let shouldRecordFailure = keychainWriteFailed
         let box = mcpDataArea
         final class WeakMCPService: @unchecked Sendable {
             weak var value: MCPService?
@@ -419,10 +497,34 @@ extension MCPService {
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
-            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else { return }
-            if capturedArea == nil {
+            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else {
+                box.clearPendingWrite(id: serverId, generation: writeGen)
+                DispatchQueue.main.async {
+                    guard let service = weakService.value else { return }
+                    service.updateFromDatabase()
+                    service.secretStateChangedPublisher.send(())
+                }
+                return
+            }
+            if targetArea.access.isReadOnly {
+                Logger.network.errorFile("[SmallFiles] refusing save of \(serverId).fdmcp into read-only data area")
+                box.clearPendingWrite(id: serverId, generation: writeGen)
+                let refreshed = SmallFileStore.loadAll(MCPServerFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakService.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
+                return
+            }
+            if capturedArea == nil, shouldUpdateKeychain {
+                var keychainWriteFailed = false
+                do {
+                    try store.writeMCPHeader(headerToStore, for: serverId)
+                } catch {
+                    keychainWriteFailed = expectsSecret
+                    Logger.network.errorFile("[SmallFiles] failed to write Keychain header for MCP server \(serverId): \(error)")
+                }
                 let failureFile = LocalSecretFailures.fileURL(for: targetArea)
-                if shouldRecordFailure {
+                if keychainWriteFailed {
                     try? LocalSecretFailures.recordFailure(kind: .mcp, id: serverId, in: failureFile, now: now)
                 } else {
                     try? LocalSecretFailures.clearFailure(kind: .mcp, id: serverId, in: failureFile)
@@ -430,8 +532,16 @@ extension MCPService {
             }
             do {
                 try SmallFileStore.save(file, in: targetArea)
+                if capturedArea == nil, shouldUpdateKeychain {
+                    DispatchQueue.main.async {
+                        guard let service = weakService.value else { return }
+                        service.updateFromDatabase()
+                        service.secretStateChangedPublisher.send(())
+                    }
+                }
             } catch {
                 Logger.network.errorFile("[SmallFiles] cannot save \(serverId).fdmcp: \(error)")
+                box.clearPendingWrite(id: serverId, generation: writeGen)
                 let refreshed = SmallFileStore.loadAll(MCPServerFile.self, in: targetArea)
                 DispatchQueue.main.async {
                     weakService.value?.adoptDataAreaLoad(refreshed, for: targetArea)
@@ -443,6 +553,7 @@ extension MCPService {
     func editServerInDataArea(
         identifier: ModelContextServer.ID,
         skipSync: Bool,
+        updatesSecrets: Bool = false,
         block: @escaping (inout ModelContextServer) -> Void,
     ) {
         if skipSync {
@@ -460,10 +571,67 @@ extension MCPService {
             return
         }
 
-        guard let previous = serverInDataArea(with: identifier) else { return }
+        let area = dataAreaForMCP
+        guard area?.access.isReadOnly != true else { return }
+        mcpDataArea.syncAreaIfNeeded(area)
+        let lookup = mcpDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
+        guard !lookup.isDeleted else { return }
+
+        let previous: ModelContextServer
+        let liveHeader: String?
+        if let file = lookup.file {
+            liveHeader = secretStore.readMCPHeader(for: file.objectId)
+            if let liveHeader, !liveHeader.isEmpty, let area {
+                let failureFile = LocalSecretFailures.fileURL(for: area)
+                if LocalSecretFailures.hasFailure(kind: .mcp, id: file.objectId, in: failureFile) {
+                    DataAreaQueue.smallFiles(.mcp).enqueue {
+                        try? LocalSecretFailures.clearFailure(kind: .mcp, id: file.objectId, in: failureFile)
+                    }
+                }
+            }
+            previous = file.makeServer(
+                header: liveHeader ?? "",
+                lastConnected: lookup.runtime?.lastConnected,
+                connectionStatus: lookup.runtime?.connectionStatus ?? .disconnected,
+                capabilities: lookup.runtime?.capabilities,
+            )
+        } else {
+            guard let row = sdb.modelContextServerWith(identifier) else { return }
+            liveHeader = nil
+            if let rt = lookup.runtime {
+                previous = row.clone(
+                    lastConnected: .some(rt.lastConnected ?? row.lastConnected),
+                    connectionStatus: rt.connectionStatus,
+                    capabilities: rt.capabilities ?? row.capabilities,
+                )
+            } else {
+                previous = row
+            }
+        }
+
         var current = previous.clone()
         block(&current)
-        saveServerInDataArea(current)
+
+        let sameObjectId = current.objectId.lowercased() == previous.objectId.lowercased()
+        let secretFieldChanged = current.header != previous.header
+        let secretPolicy: SmallFileSecretSavePolicy
+        if sameObjectId, !updatesSecrets, !secretFieldChanged, let existingFile = lookup.file {
+            let hasLocalFailure: Bool = if let area {
+                LocalSecretFailures.hasFailure(kind: .mcp, id: previous.objectId, in: LocalSecretFailures.fileURL(for: area))
+            } else {
+                false
+            }
+            let liveKeychainMissing = liveHeader == nil || liveHeader?.isEmpty == true
+            if liveKeychainMissing {
+                secretPolicy = .preserveExisting(hasSecret: existingFile.hasSecret == true || hasLocalFailure)
+            } else {
+                secretPolicy = .preserveExisting(hasSecret: ModelContextServer.expectsSecret(header: current.header))
+            }
+        } else {
+            secretPolicy = .updateFromModel
+        }
+
+        saveServerInDataArea(current, secretPolicy: secretPolicy)
 
         if previous.endpoint != current.endpoint {
             oauth.removeAll(for: identifier)
@@ -475,25 +643,58 @@ extension MCPService {
 
     func removeServerInDataArea(_ identifier: ModelContextServer.ID) {
         let area = dataAreaForMCP
+        guard area?.access.isReadOnly != true else { return }
         mcpDataArea.syncAreaIfNeeded(area)
         mcpDataArea.recordOptimisticDelete(id: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
-        enabledStore.remove(serverID: identifier)
-        syncEnabledStateFromStore()
-        oauth.removeAll(for: identifier)
         updateFromDatabase()
         secretStateChangedPublisher.send(())
 
         let capturedArea = area
         let store = secretStore
+        let capturedEnabledStore = enabledStore
+        let capturedOAuth = oauth
+        let box = mcpDataArea
+        final class WeakMCPService: @unchecked Sendable {
+            weak var value: MCPService?
+            init(_ value: MCPService) { self.value = value }
+        }
+        let weakService = WeakMCPService(self)
         DataAreaQueue.smallFiles(.mcp).enqueue {
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }
-            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else { return }
+            guard let targetArea, DataAreaRegistry.area(containing: targetArea.rootURL) === targetArea else {
+                box.clearOptimisticDelete(id: identifier)
+                DispatchQueue.main.async {
+                    guard let service = weakService.value else { return }
+                    service.updateFromDatabase()
+                    service.secretStateChangedPublisher.send(())
+                }
+                return
+            }
+            if targetArea.access.isReadOnly {
+                Logger.network.errorFile("[SmallFiles] refusing delete of \(identifier).fdmcp in read-only data area")
+                box.clearOptimisticDelete(id: identifier)
+                let refreshed = SmallFileStore.loadAll(MCPServerFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakService.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
+                return
+            }
             do {
                 try SmallFileStore.delete(id: identifier, kind: .mcp, in: targetArea, secretStore: store)
+                capturedEnabledStore.remove(serverID: identifier)
+                capturedOAuth.removeAll(for: identifier)
+                DispatchQueue.main.async {
+                    weakService.value?.syncEnabledStateFromStore()
+                }
             } catch {
                 Logger.network.errorFile("[SmallFiles] cannot delete \(identifier).fdmcp: \(error)")
+                box.clearOptimisticDelete(id: identifier)
+                let refreshed = SmallFileStore.loadAll(MCPServerFile.self, in: targetArea)
+                DispatchQueue.main.async {
+                    weakService.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                }
             }
         }
     }
