@@ -234,6 +234,25 @@ final class ConversationSession: Identifiable {
         refreshContentsFromDatabase()
     }
 
+    /// The 6.0 path (step 3, commit 3.5): `engine` opened the conversation's file off the main thread and could make none
+    /// (`FDConvSession.open`): the session goes on today's path, as it did when that was known as it was made.
+    func leaveConversationFile(_ engine: FDConvSession) {
+        assert(Thread.isMainThread)
+        guard self.engine === engine else { return }
+        self.engine = nil
+        hideActivity()
+        refreshContentsFromDatabase()
+    }
+
+    /// Waits, without holding the main thread, until the 6.0 path has opened the conversation's file (at once on today's
+    /// path, or when it is open).
+    @MainActor
+    func waitUntilOpen() async {
+        while let engine, engine.isOpening {
+            await engine.waitUntilOpen()
+        }
+    }
+
     func showActivity(_ text: String = "") { setActivity(text: text, roundActive: true) }
     func recordVisibleProgress() { setActivity(text: nil, roundActive: true, armSilence: true) }
     func hideActivity() { setActivity(text: nil) }

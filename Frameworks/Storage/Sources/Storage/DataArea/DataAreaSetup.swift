@@ -126,7 +126,9 @@ public struct DataAreaEnvironment: Equatable, Sendable {
         containerURL: (String) -> URL? = { FileManager.default.url(forUbiquityContainerIdentifier: $0) },
     ) -> DataAreaEnvironment {
         let token = identityToken()
-        let container: URL? = token == nil ? nil : try? DataAreaQueue.offMain { containerURL(containerIdentifier) }
+        let container: URL? = token == nil ? nil : try? DataAreaQueue.offMain("look up the iCloud container") {
+            containerURL(containerIdentifier)
+        }
         return DataAreaEnvironment(ubiquityContainer: container, ubiquityIdentityToken: token, syncEnabled: syncEnabled, isDebug: isDebug)
     }
 
@@ -229,13 +231,13 @@ public enum DataAreaSetup {
     /// main thread (from it, this waits).
     public static func run(
         environment: DataAreaEnvironment, directories: LocalDirectories, versions: any DataAreaVersionProvider = FileVersionProvider(),
-        post: Bool = true,
+        post: Bool = true, formatDownloadWait: TimeInterval = 5,
     ) throws -> Result {
-        try DataAreaQueue.offMain {
+        try DataAreaQueue.offMain("set up the data area") {
             try directories.prepare()
             var moved = StepTwoFiles.moveLocalState(from: directories.legacyConversationsRoot, to: directories)
             let area = DataAreaChooser.choose(environment, directories: directories, versions: versions)
-            let format = DataAreaFormat.prepare(area)
+            let format = DataAreaFormat.prepare(area, downloadWait: formatDownloadWait)
             if !format.access.isReadOnly {
                 for folder in [area.conversationsURL, area.deletedURL] where area.status(of: folder) == .missing {
                     try DataAreaFiles.writing(folder) { try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true) }

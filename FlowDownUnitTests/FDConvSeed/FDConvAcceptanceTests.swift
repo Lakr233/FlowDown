@@ -456,10 +456,11 @@ struct FDConvAcceptanceTests {
             let versions: Double
             let versionCount: Int
         }
-        func open() -> Opened {
+        func open() async -> Opened {
             ConversationSessionManager.shared.invalidateSession(for: conversation.id)
             let start = ContinuousClock.now
             let session = ConversationSessionManager.shared.session(for: conversation.id)
+            await session.waitUntilOpen()
             let opened = ConversationFixtureTests.seconds(start)
             let versionStart = ContinuousClock.now
             var count = 0
@@ -470,17 +471,17 @@ struct FDConvAcceptanceTests {
         func shown(_ session: ConversationSession) -> Int { session.messages.filter { !($0.role == .assistant && $0.document.isEmpty && $0.reasoningContent.isEmpty) }.count }
 
         ConversationSessionManager.usesConversationFile = { false }
-        _ = open()
+        _ = await open()
         var today: [Opened] = []
-        for _ in 0 ..< 5 { today.append(open()) }
+        for _ in 0 ..< 5 { today.append(await open()) }
         let todayRows = shown(today[0].session)
         #expect(today[0].session.engine == nil)
 
         ConversationSessionManager.usesConversationFile = { true }
-        let first = open()
+        let first = await open()
         #expect(first.session.engine?.openError == nil, "\(label): \(String(describing: first.session.engine?.openError))")
         var file: [Opened] = []
-        for _ in 0 ..< 5 { file.append(open()) }
+        for _ in 0 ..< 5 { file.append(await open()) }
         let session = try #require(file.last?.session)
         var rebuilds: [Double] = []
         for _ in 0 ..< 5 {
@@ -621,7 +622,7 @@ final class AcceptanceRun {
 
     private func mark(_ name: String, _ relation: Relation) { relations[name, default: [:]][requests(name).count] = relation }
 
-    private func open(_ name: String) -> ConversationSession {
+    private func open(_ name: String) async -> ConversationSession {
         let model = chat.id
         let conversation = sdb.conversationMake {
             $0.update(\.title, to: "Acceptance \(name)")
@@ -629,11 +630,12 @@ final class AcceptanceRun {
             $0.update(\.shouldAutoRename, to: false)
         }
         conversations.append(conversation.id)
-        return attach(conversation.id, name)
+        return await attach(conversation.id, name)
     }
 
-    private func attach(_ id: Conversation.ID, _ name: String) -> ConversationSession {
+    private func attach(_ id: Conversation.ID, _ name: String) async -> ConversationSession {
         let session = ConversationSessionManager.shared.session(for: id)
+        await session.waitUntilOpen()
         session.models.chat = chat.id
         let gate = session.toolApprovalGate
         // Require Confirmation asks for private_notes only (private data), and the answer is no.
@@ -645,16 +647,18 @@ final class AcceptanceRun {
     }
 
     /// The app quit and opened again: a session read again from the file (or the database today).
-    private func relaunch(_ session: ConversationSession, _ name: String) -> ConversationSession {
+    private func relaunch(_ session: ConversationSession, _ name: String) async -> ConversationSession {
         let id = session.id
         ConversationSessionManager.shared.invalidateSession(for: id)
         notes[name, default: []].append("reopened before request \(requests(name).count)")
-        return attach(id, name)
+        return await attach(id, name)
     }
 
     private func settle(_ session: ConversationSession) async throws {
         try await ConvTest.waitUntil(timeout: .seconds(60), pollInterval: .milliseconds(50)) { session.currentTask == nil }
         try await Task.sleep(for: .milliseconds(300))
+        // The file work the main thread handed to the conversation's queue (step 3, commit 3.5).
+        try await DataAreaQueue.conversation(session.id).perform {}
     }
 
     private func send(_ session: ConversationSession, _ text: String, model: CloudModel? = nil, tools: Bool = false) async throws {
@@ -702,10 +706,10 @@ final class AcceptanceRun {
     /// Four turns of recorded DeepSeek replies, the app reopened after the second.
     private func multiTurn() async throws {
         let name = "accept-multi"
-        var session = open(name)
+        var session = await open(name)
         let questions = ["How do write-ahead logs work?", "And in two sentences?", "What about checkpoints?", "Thanks, that is clear."]
         for (index, question) in questions.enumerated() {
-            if index == 2 { session = relaunch(session, name) }
+            if index == 2 { session = await relaunch(session, name) }
             try await send(session, "[seed:\(name)] \(question)")
         }
     }
@@ -714,7 +718,7 @@ final class AcceptanceRun {
     /// after the first turn's calls is deleted (today deletes the call rows with it) and one more turn is sent.
     private func tools() async throws {
         let name = "accept-tools"
-        let session = open(name)
+        let session = await open(name)
         try await send(session, "[seed:\(name)] Look up Kyoto and Osaka, and ping.", tools: true)
         try await send(session, "[seed:\(name)] Read my private notes.", tools: true)
         try await send(session, "[seed:\(name)] Run the broken tool and get the weather in Tokyo.", tools: true)
@@ -730,7 +734,7 @@ final class AcceptanceRun {
     /// The last reply retried, the first version chosen again, then the next turn.
     private func retry() async throws {
         let name = "accept-retry"
-        let session = open(name)
+        let session = await open(name)
         try await send(session, "[seed:\(name)] Question 1.")
         try await send(session, "[seed:\(name)] Question 2.")
         let original = requests(name).count - 1
@@ -758,7 +762,7 @@ final class AcceptanceRun {
     /// Redo (Edit) of the last message, then the next turn.
     private func edit() async throws {
         let name = "accept-edit"
-        let session = open(name)
+        let session = await open(name)
         for index in 1 ... 3 { try await send(session, "[seed:\(name)] Question \(index).") }
         let last = try #require(session.messages.last { $0.role == .user && $0.document.hasSuffix("Question 3.") })
         editedAway[name, default: []].append(try lastReply(session).document)
@@ -775,7 +779,7 @@ final class AcceptanceRun {
     /// One reply deleted on its own, then the next turn.
     private func deleteOne() async throws {
         let name = "accept-delete"
-        let session = open(name)
+        let session = await open(name)
         for index in 1 ... 3 { try await send(session, "[seed:\(name)] Question \(index).") }
         let reply = try #require(session.messages.first { $0.role == .assistant && $0.document.hasPrefix("Reply 2,") })
         mark(name, .branch(point: "Reply 2,"))
@@ -789,10 +793,10 @@ final class AcceptanceRun {
     /// must leave out the same messages, as they count the request the same way (commit 7 retest, A4).
     private func trim() async throws {
         let name = "prompt-cache-trim"
-        var session = open(name)
+        var session = await open(name)
         session.models.chat = small.id
         for turn in 1 ... 5 {
-            if turn == 3 { session = relaunch(session, name) }
+            if turn == 3 { session = await relaunch(session, name) }
             try await send(session, "[seed:\(name)] Turn \(turn): keep going.", model: small, tools: true)
         }
     }
@@ -800,7 +804,7 @@ final class AcceptanceRun {
     /// An HTTP error, a reply that breaks after part of it arrived, a reply the user stops, then two plain turns.
     private func errors() async throws {
         let name = "accept-errors"
-        let session = open(name)
+        let session = await open(name)
         try await send(session, "[seed:\(name)] First (the server answers 400).")
         try await send(session, "[seed:\(name)] Second (the reply breaks).")
         let finished = ConvTest.Flag()
@@ -821,10 +825,10 @@ final class AcceptanceRun {
     /// so the holders send them back from the next request on (on the 6.0 path, from the call's follow-up on).
     private func images() async throws {
         let name = "accept-images"
-        var session = open(name)
+        var session = await open(name)
         try await send(session, "[seed:\(name)] Draw a soft gradient.", model: visual, tools: true)
         try await send(session, "[seed:\(name)] Two more, no caption.", model: visual, tools: true)
-        session = relaunch(session, name)
+        session = await relaunch(session, name)
         try await send(session, "[seed:\(name)] Draw one more and look gradients up.", model: visual, tools: true)
         try await send(session, "[seed:\(name)] Thanks.", model: visual, tools: true)
         try keepImageHolders(session)

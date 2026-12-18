@@ -7,12 +7,30 @@ import Storage
 /// case before a package is touched: the local state step 2 kept with the packages moves to `Local/`, step 2's packages
 /// move into the data area (`StepTwoFiles`). With the switch off nothing here runs and the folder of conversations is
 /// step 2's, as before.
+///
+/// The main thread never waits for the opening (step 3, commit 3.5; Ato 5711 item 1): it can take seconds (the iCloud
+/// container looked up, `format.json` waited for up to 5 s while iCloud downloads it, step 2's files moved). The main
+/// thread asks where things stand (`rootState`); what needs the folder before it is known runs on a conversation's queue,
+/// which waits for it there, or once the launch has listed the conversation files
+/// (`ConversationManager.whenConversationFilesListed`).
 enum FDConvDataArea {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var opened: DataAreaSetup.Result?
+    /// The last opening failed (and none has worked since): the folder of conversations is not known.
+    private nonisolated(unsafe) static var failed = false
     private nonisolated(unsafe) static var identityObserver: NSObjectProtocol?
-    /// One opening at a time; a caller on the main thread waits for it off the main thread (`DataAreaQueue.offMain`).
+    /// One opening at a time; never asked for on the main thread (`DataAreaQueue.offMain` asserts it in DEBUG).
     private static let setupQueue = DispatchQueue(label: "wiki.qaq.flowdown.data-area.setup", qos: .userInitiated)
+
+    /// The folder of conversations as it is known now, without waiting: step 2's with the switch off, the data area's
+    /// once it is open, `opening` until then, `unavailable` when it could not be opened.
+    static func rootState(switchOn: Bool = KWWKPathSwitch.isEnabled()) -> FDConvSession.RootState {
+        guard switchOn else { return (try? conversationsRoot(switchOn: false)).map { .ready($0) } ?? .unavailable }
+        return lock.withLock {
+            if let opened { return .ready(opened.area.conversationsURL) }
+            return failed ? .unavailable : .opening
+        }
+    }
 
     /// The folder of conversations: the data area's `Conversations/` with the switch on (the data area opened when it was
     /// not yet), step 2's `Application Support/Conversations/` with it off. Either way the local state (the reply drafts,
@@ -25,6 +43,13 @@ enum FDConvDataArea {
             DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: directories.legacyConversationsRoot)
             return directories.legacyConversationsRoot
         }
+        if FDConvSession.isCheckingRootStateWithoutWaiting {
+            switch rootState(switchOn: true) {
+            case let .ready(url): return url
+            case .opening: throw FDConvSession.OpeningWithoutWaiting()
+            case .unavailable: throw CocoaError(.fileNoSuchFile)
+            }
+        }
         return try prepare().area.conversationsURL
     }
 
@@ -32,12 +57,19 @@ enum FDConvDataArea {
     @discardableResult
     static func prepare() throws -> DataAreaSetup.Result {
         if let opened = lock.withLock({ opened }) { return opened }
-        return try DataAreaQueue.offMain {
+        return try DataAreaQueue.offMain("open the data area") {
             try setupQueue.sync {
                 if let opened = lock.withLock({ opened }) { return opened }
                 let environment = DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier)
-                let result = try DataAreaSetup.run(environment: environment, directories: LocalDirectories.standard())
-                lock.withLock { opened = result }
+                let result: DataAreaSetup.Result
+                do { result = try DataAreaSetup.run(environment: environment, directories: LocalDirectories.standard()) } catch {
+                    lock.withLock { failed = true }
+                    throw error
+                }
+                lock.withLock {
+                    opened = result
+                    failed = false
+                }
                 observeAccountChanges()
                 return result
             }

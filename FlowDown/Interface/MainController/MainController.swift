@@ -594,6 +594,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     func queueNewConversation(text: String, shouldSend: Bool = false) {
         Task { @MainActor in
+            // The 6.0 path (step 3, commit 3.5): a URL arriving at launch waits until the data area is listed.
+            await ConversationManager.shared.conversationFilesListed()
             let conversation = ConversationManager.shared.createNewConversation(autoSelect: true)
             guard shouldSend else { return }
             try? await Task.sleep(nanoseconds: 500_000_000)

@@ -21,8 +21,10 @@ nonisolated enum AppEnvironment {
         // The files of conversations whose rows the database removes for good go on the list the launch clean-up reads,
         // switch on or off (review of commit 9, M-1). Not those of a data area (step 3): there deletion markers decide,
         // never the rows (`ConversationDeletion`).
+        // Never waits for the data area (step 3, commit 3.5; the database may ask on the main thread): while it is being
+        // opened the folder will be the data area's, so nothing is listed, as once it is open.
         newValue.storage.conversationFilesRoot = {
-            guard let root = try? FDConvSession.packageRoot() else { return nil }
+            guard let root = FDConvSession.packageRootWithoutWaiting() else { return nil }
             return DataAreaRegistry.area(containing: root) == nil ? root : nil
         }
     }

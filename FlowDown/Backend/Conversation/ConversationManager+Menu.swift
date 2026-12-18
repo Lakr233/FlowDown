@@ -56,7 +56,17 @@ extension ConversationManager {
             return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
         }
         func joined(_ parts: [String], sep: String) -> String { parts.compactMap(\.nilIfEmpty).joined(separator: sep) }
-        let messages = ConversationSessionManager.shared.session(for: identifier).messages.map { m in
+        let session = ConversationSessionManager.shared.session(for: identifier)
+        if let engine = session.engine, engine.isOpening {
+            // The 6.0 path (step 3, commit 3.5): the conversation's file opens off the main thread; the export is made
+            // once it is open.
+            Task { @MainActor in
+                await engine.waitUntilOpen()
+                self.exportConversation(identifier: identifier, exportFormat: exportFormat, completion: completion)
+            }
+            return
+        }
+        let messages = session.messages.map { m in
             let role = m.role.rawValue.capitalized
             let date = m.creation.formatted(date: .abbreviated, time: .omitted)
             return exportFormat == .plainText
@@ -172,6 +182,10 @@ extension ConversationManager {
             !openedSession.messages.contains { $0.role == .user || $0.role == .assistant }
         } else if let shows = FDConvSession.showsMessages(conversationId: conv.id, creation: conv.creation) {
             !shows
+        } else if files.known(conv.id) == .described {
+            // A file of a data area not read yet (step 3, commit 3.5: the main thread does not wait to read it; it is read
+            // on its queue for the next menu): its actions, each of which waits for the file to open.
+            false
         } else {
             !message(within: conv.id).contains { $0.role == .user || $0.role == .assistant }
         }
@@ -227,8 +241,11 @@ extension ConversationManager {
 
         let saveImageMenu = UIMenu(title: String(localized: "Save Image"), image: UIImage(systemName: "text.below.photo"), children: ConversationCaptureView.LayoutPreset.allCases.map { preset in
             UIAction(title: preset.displayName, image: UIImage(systemName: "text.below.photo")) { _ in
-                let captureView = ConversationCaptureView(session: session(), preset: preset)
+                let shown = session()
+                let captureView = ConversationCaptureView(session: shown, preset: preset)
                 Indicator.progress(title: "Rendering Content", controller: controller) { completion in
+                    // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; drawn once it is open.
+                    await shown.waitUntilOpen()
                     let image = await withCheckedContinuation { cont in Task { @MainActor in captureView.capture(controller: controller) { cont.resume(returning: $0) } } }
                     guard let png = image?.pngData() else { throw NSError() }
                     let exporter = DisposableExporter(data: png, name: "Exported-\(Int(Date().timeIntervalSince1970))-\(Int(preset.rawValue))".sanitizedFileName, pathExtension: "png", title: "Export Image")
@@ -241,7 +258,10 @@ extension ConversationManager {
         let automationMenu = UIMenu(title: String(localized: "Automation"), options: [.displayInline], children: [
             UIAction(title: String(localized: "Generate New Title"), image: UIImage(systemName: "arrow.clockwise"), attributes: canGenerateTitle ? [] : [.disabled]) { _ in
                 Indicator.progress(title: "Generating New Title", controller: controller) { completion in
-                    let metadata = await ConversationSessionManager.shared.session(for: conv.id).generateConversationMetadata()
+                    let opened = ConversationSessionManager.shared.session(for: conv.id)
+                    // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; read once it is open.
+                    await opened.waitUntilOpen()
+                    let metadata = await opened.generateConversationMetadata()
                     await completion {
                         if let metadata { ConversationManager.shared.applyMetadata(metadata, to: conv.id, isAutomatic: false) }
                         else { Indicator.present(title: "Unable to generate title", preset: .error, referencingView: view) }

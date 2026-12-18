@@ -38,7 +38,7 @@ struct FDConvReviewTenTests {
         try check()
         let id = try A.row(h, "assistant \(reply)").objectId
         #expect(h.store.tree.activePath.contains { $0.id == id }, "\(S.records(h.store.tree))")
-        h.reopen()
+        await h.reopen()
         try check()
         #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
 
@@ -125,7 +125,7 @@ struct FDConvReviewTenTests {
             try await A.waitIdle(h)
             #expect(A.liveRecords(h).filter { !$0.hasPrefix("system") } == ["user First.", "assistant stop One.", "user Second."], "\(A.liveRecords(h))")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty })
-            h.reopen()
+            await h.reopen()
             #expect(R9.conversation(h) == expected, "\(h.rows)")
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
 
@@ -235,7 +235,7 @@ struct FDConvReviewTenTests {
             try await ConvTest.waitUntil { !h.session.messages.contains { $0.objectId == partial } }
             try await A.waitIdle(h)
             #expect(h.rows == ["user Name a fruit.", "hint \(cancelled)"], "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Name a fruit.", "hint \(cancelled)"], "\(h.rows)")
             try await h.sendAndWait("And another.")
             #expect(Array(h.rows.prefix(2)) == ["user Name a fruit.", "hint \(cancelled)"], "\(h.rows)")

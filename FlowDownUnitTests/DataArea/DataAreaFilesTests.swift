@@ -214,7 +214,8 @@ struct DataAreaFilesTests {
 
             let result = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
             let root = result.area.conversationsURL
-            let store = try FDConvStore.open(conversationId: F.newId(), creation: Date(timeIntervalSince1970: Double(F.creationMs) / 1000), root: root)
+            let id = F.newId()
+            let store = try FDConvStore.open(conversationId: id, creation: Date(timeIntervalSince1970: Double(F.creationMs) / 1000), root: root)
             try store.append(S.record(M.message("u1", parent: nil, ms: 0, text: "q")))
             try store.append(S.record(T.assistant("a1", parent: "u1", ms: 0, text: "first")), keepingLastLineOnActiveBranch: false)
             try store.keepLastLineOnActiveBranch()
@@ -229,6 +230,8 @@ struct DataAreaFilesTests {
             try DataAreaFiles.move(result.area.rootURL.appendingPathComponent("Small/x.json"), to: result.area.rootURL.appendingPathComponent("Small/y.json"))
             try DataAreaFiles.remove(copy)
             try store.deletePackage()
+            // From the main thread the store's writes are handed to the conversation's queue (step 3, commit 3.5).
+            try DataAreaQueue.conversation(id).run {}
 
             #expect(probe.all.count >= 15, "\(probe.all.count)")
             #expect(!probe.all.contains(true), "a coordinated access ran on the main thread")

@@ -80,7 +80,7 @@ struct FDConvReviewNineTests {
         let id = try A.row(h, "assistant \(reply)").objectId
         #expect(h.store.tree.activePath.contains { $0.id == id }, "\(S.records(h.store.tree))")
 
-        h.reopen()
+        await h.reopen()
         #expect(conversation(h) == expected, "\(h.rows)")
         #expect(try A.versions(h, "assistant \(reply)").isEmpty)
         #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
@@ -245,7 +245,7 @@ struct FDConvReviewNineTests {
             try await A.waitIdle(h)
             let expected = ["user First.", "assistant One, edited.", "user Second."]
             #expect(Self.conversation(h) == expected, "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(Self.conversation(h) == expected, "\(h.rows)")
             try await h.sendAndWait("Third.")
             #expect(Self.conversation(h) == expected + ["user Third.", "assistant Three."], "\(h.rows)")
@@ -267,6 +267,8 @@ struct FDConvReviewNineTests {
                 try await h.sendAndWait("Hello.")
                 let finished = h.send("Tell me more.")
                 try await St.waitForPartial(h)
+                // What the main thread handed to the conversation's queue reaches the disk first (step 3, commit 3.5).
+                try await h.settle()
                 let manager = FileManager.default
                 let package = h.store.packageURL
                 let crashed = manager.temporaryDirectory.appendingPathComponent("crashed-\(UUID().uuidString)", isDirectory: true)
@@ -294,12 +296,12 @@ struct FDConvReviewNineTests {
                 #expect(manager.fileExists(atPath: h.store.replyDraftURL.path), "the launch keeps the draft")
 
                 let expected = ["user Hello.", "assistant Hi.", "user Tell me more.", "assistant Partial"]
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
                 let replies = h.store.tree.entries.filter { !$0.isErased && S.reply($0) != nil }.map(S.describe)
                 #expect(replies == ["assistant stop Hi.", "assistant aborted thinking[Let me think.] Partial"], "the reply is kept once: \(replies)")
                 #expect(!manager.fileExists(atPath: h.store.replyDraftURL.path))
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
                 try await h.sendAndWait("Go on.")
                 #expect(h.rows.suffix(2) == ["user Go on.", "assistant Next."], "\(h.rows)")

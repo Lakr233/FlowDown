@@ -185,6 +185,7 @@ struct FDConvReviewTenNetworkTests {
         let finished = ConvTest.Flag()
         session.doInfere(modelID: modelID, inputObject: .init(text: text, attachments: [], options: [.tools: .bool(false)])) { finished.value = true }
         try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+        try await DataAreaQueue.conversation(session.id).perform {}
     }
 
     @MainActor

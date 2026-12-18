@@ -169,11 +169,18 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// Back to nothing in use: tests end with it, so a test's data area leaves nothing in the list of the next one.
+    /// Back to nothing in use and no launch listing: tests end with it, so a test's data area leaves nothing in the list
+    /// of the next one. What waited for a listing runs (main thread).
     func reset() {
-        lock.withLock {
+        let waiters: [() -> Void] = lock.withLock {
             listing = Listing()
             inUse = false
+            launch = .none
+            defer { waiting.removeAll() }
+            return waiting
+        }
+        for waiter in waiters {
+            FDConvSession.onMain(waiter)
         }
     }
 
@@ -189,8 +196,9 @@ final class ConversationFileList: @unchecked Sendable {
     var isListing: Bool { lock.withLock { launch == .listing } }
 
     /// Takes the launch's listing (main thread): what this launch changed meanwhile stays over it. Nil when the folder of
-    /// conversations is no data area's (nothing to list).
-    func adopt(_ found: Listing?) {
+    /// conversations is no data area's (nothing to list). `beforeNotifying` runs once the listing is adopted and before
+    /// queued waiters (`whenListed`) run, so callers see the refreshed conversation list (`scanAll`).
+    func adopt(_ found: Listing?, beforeNotifying: () -> Void = {}) {
         let waiters: [() -> Void] = lock.withLock {
             if var found {
                 for (key, described) in listing.files {
@@ -214,6 +222,7 @@ final class ConversationFileList: @unchecked Sendable {
             defer { waiting.removeAll() }
             return waiting
         }
+        beforeNotifying()
         for waiter in waiters {
             waiter()
         }
@@ -261,19 +270,38 @@ final class ConversationFileList: @unchecked Sendable {
 extension ConversationManager {
     /// The folder of conversations when it is a data area's (the switch on, step 3): conversations there keep their info
     /// in their files, a new one gets no row, and a delete writes a deletion marker. Nil otherwise (switch off, or a
-    /// folder that is no data area's: step 2's rules). Resolving the folder may wait for the data area's first opening,
-    /// as every session made with the switch on does (`FDConvSession.open`).
+    /// folder that is no data area's: step 2's rules), and while the data area is being opened (`isOpeningDataArea`):
+    /// the main thread never waits for that (step 3, commit 3.5).
     func dataAreaConversationsRoot() -> URL? {
-        guard ConversationSessionManager.usesConversationFile(), let root = try? FDConvSession.packageRoot(), DataAreaRegistry.area(containing: root) != nil else { return nil }
+        guard ConversationSessionManager.usesConversationFile(), let root = FDConvSession.packageRootWithoutWaiting(), DataAreaRegistry.area(containing: root) != nil else { return nil }
         return root
     }
+
+    /// The data area is being opened (the launch, step 3, commit 3.5): with the switch on, the folder of conversations is
+    /// the data area's once it is open. A conversation made or changed meanwhile goes by the data area's rules, its file
+    /// written on its queue, which waits there for the folder (`FDConvStore.describe`).
+    var isOpeningDataArea: Bool {
+        ConversationSessionManager.usesConversationFile() && FDConvSession.rootState() == .opening
+    }
+
+    /// Opens the data area at launch (`FDConvDataArea.prepare`). Tests replace this to run the launch path against a
+    /// sandbox data area whose opening is delayed (for example, `format.json` not downloaded yet).
+    static var prepareDataAreaAtLaunch: @Sendable () throws -> Void {
+        get { prepareDataAreaAtLaunchLock.withLock { $0 } }
+        set { prepareDataAreaAtLaunchLock.withLock { $0 = newValue } }
+    }
+
+    private static let prepareDataAreaAtLaunchLock = OSAllocatedUnfairLock<@Sendable () throws -> Void>(initialState: {
+        _ = try FDConvDataArea.prepare()
+    })
 
     /// The launch with the switch on (`AppDelegate`): off the main thread, the data area opened, the deletes finished
     /// (`FDConvSession.removeDeletedPackages`), then the files listed for the conversation list (`ConversationFileList`).
     static func listConversationFilesAtLaunch() {
         shared.files.startListing()
+        let prepare = prepareDataAreaAtLaunch
         DispatchQueue.global(qos: .utility).async {
-            do { try FDConvDataArea.prepare() } catch {
+            do { try prepare() } catch {
                 Logger.app.errorFile("[DataArea] cannot open the data area: \(error)")
             }
             FDConvSession.removeDeletedPackages()
@@ -283,8 +311,7 @@ extension ConversationManager {
             }
             let listing = found
             DispatchQueue.main.async {
-                shared.files.adopt(listing)
-                shared.scanAll()
+                shared.files.adopt(listing) { shared.scanAll() }
                 Logger.app.infoFile("[KWWK] listed \(listing?.files.count ?? 0) conversation files")
             }
         }
@@ -303,13 +330,29 @@ extension ConversationManager {
     /// Runs `work` on the main thread once the launch has listed the conversation files (at once when it is not listing).
     func whenConversationFilesListed(_ work: @escaping () -> Void) { files.whenListed(work) }
 
+    /// Runs `work` on the main thread once the data area is open (or could not be): the opening is waited for off the main
+    /// thread (step 3, commit 3.5).
+    func whenDataAreaOpened(_ work: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? FDConvSession.packageRoot()
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    /// Waits, without holding the main thread, until the launch has listed the conversation files (step 3, commit 3.5):
+    /// a link or a shortcut that comes before waits for them, rather than not finding a conversation.
+    func conversationFilesListed() async {
+        await withCheckedContinuation { continuation in whenConversationFilesListed { continuation.resume() } }
+    }
+
     /// Whether the conversation list is not whole yet: the launch is listing the conversation files.
     var isListingConversationFiles: Bool { files.isListing }
 
     /// A new conversation in a data area: no row (step 3). What `block` sets beyond a new conversation's
     /// defaults (a template's title and avatar) is written to its file, which is made on the conversation's queue without
-    /// the main thread waiting; the session opened next waits for that queue, so it opens the file made.
-    func makeConversationInDataArea(root: URL, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
+    /// the main thread waiting; the session opened next opens on that queue after it, so it opens the file made. While
+    /// the data area is being opened (`root` nil, step 3, commit 3.5) the queue waits there for the folder.
+    func makeConversationInDataArea(root: URL?, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
         let now = ConversationTimestamp.milliseconds(of: Date())
         let creation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
         let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: creation)
@@ -327,16 +370,17 @@ extension ConversationManager {
         }
         if conversation.isFavorite { info.isFavorite = true }
         if !conversation.shouldAutoRename { info.autoRename = false }
-        FDConvStore.describe(info, iconPicture: picture, conversationId: conversation.id, creation: creation, root: root)
+        FDConvStore.describe(info, iconPicture: picture, conversationId: conversation.id, creation: creation, root: try root ?? FDConvSession.packageRoot())
         files.made(conversation, info: info)
         scanAll()
         return conversation
     }
 
     /// An edit in a data area: what `block` changed (title, icon, favourite, auto-rename) appended to the conversation's
-    /// file as records, through its open store when it has one, else on its queue (`FDConvStore.describe`); neither
-    /// waits for the file. The list shows the change at once; the database is not written.
-    func editConversationInDataArea(identifier: Conversation.ID, root: URL, block: (inout Conversation) -> Void) {
+    /// file as records, through its open store when it has one (once it is open when it is being opened), else on its
+    /// queue (`FDConvStore.describe`, which waits there for the folder while the data area is being opened, `root` nil);
+    /// none waits for the file. The list shows the change at once; the database is not written.
+    func editConversationInDataArea(identifier: Conversation.ID, root: URL?, block: (inout Conversation) -> Void) {
         guard let current = conversation(identifier: identifier) else { return }
         var edited = current.copy()
         block(&edited)
@@ -353,20 +397,23 @@ extension ConversationManager {
         guard !change.isEmpty else { return }
         let conversation = edited
         FDConvSession.onMain { [self] in
-            if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine, engine.openError == nil, !engine.store.isClosed {
-                do { try engine.store.describe(change, iconPicture: picture) } catch {
-                    Logger.app.errorFile("[KWWK] cannot write the info of conversation \(identifier): \(error)")
-                    return
-                }
+            if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine, engine.isOpening || (engine.openError == nil && !engine.store.isClosed) {
+                guard engine.describe(change, iconPicture: picture) else { return }
             } else {
-                FDConvStore.describe(
-                    change, iconPicture: picture, conversationId: identifier, creation: conversation.creation, root: root, storage: sdb,
-                    localModels: FDConvSession.localModelNames(),
-                )
+                describeConversationOnQueue(change, iconPicture: picture, conversationId: identifier, creation: conversation.creation, root: root)
             }
             files.changed(conversation, by: change)
             scanAll()
         }
+    }
+
+    private func describeConversationOnQueue(
+        _ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date, root: URL?,
+    ) {
+        FDConvStore.describe(
+            change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
+            root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
+        )
     }
 
     /// What the file of an open conversation says now, after another device changed it (`FDConvSession.reload`).
@@ -374,9 +421,12 @@ extension ConversationManager {
         if files.described(identifier, info: info) { scanAll() }
     }
 
-    /// Duplicate in a data area: the copy gets no row. Its file is the original's (`FDConvStore.duplicate`), with records
-    /// for what the copy says that its lines do not (its title "… Copy").
-    func duplicateConversationInDataArea(_ source: Conversation, store: FDConvStore, root: URL) -> FileDuplicate {
+    /// Duplicate in a data area: the copy gets no row. Its file is the original's, with records for what the copy says
+    /// that its lines do not (its title "… Copy"), written on the copy's queue after the original's writes
+    /// (`FDConvStore.duplicate(conversationId:…)`): the main thread does not wait (step 3, commit 3.5). The copy is in the
+    /// list at once, and a session of it opens on its queue after the copy; a copy that fails is taken off the list. While
+    /// the data area is being opened (`root` nil) the copy's queue waits there for the folder.
+    func duplicateConversationInDataArea(_ source: Conversation, root: URL?) -> FileDuplicate {
         let now = ConversationTimestamp.milliseconds(of: Date())
         let creation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
         let copy = Conversation.inMemory(id: FDConvStore.newId(), creation: creation)
@@ -385,20 +435,36 @@ extension ConversationManager {
         copy.update(\.isFavorite, to: source.isFavorite)
         copy.update(\.shouldAutoRename, to: source.shouldAutoRename)
         copy.update(\.modelId, to: source.modelId)
-        do {
-            let package = try store.duplicate(as: copy.id, creation: creation, root: root)
-            Logger.app.infoFile("[KWWK] duplicated \(source.id) as \(copy.id) in \(package.lastPathComponent)")
-        } catch {
-            Logger.app.errorFile("[KWWK] cannot copy the file of \(source.id): \(error)")
-            return .failed
-        }
         let icon = ConversationIcon.icon(of: copy.icon)
         let wanted = ConversationInfo(title: copy.title, icon: icon.icon, isFavorite: copy.isFavorite, autoRename: copy.shouldAutoRename)
-        let change = store.info.changes(to: wanted)
-        FDConvStore.describe(change, iconPicture: icon.picture, conversationId: copy.id, creation: creation, root: root)
-        files.made(copy, info: store.info.applying(change))
+        let sourceId = source.id
+        let copyId = copy.id
+        FDConvStore.duplicate(
+            conversationId: sourceId, creation: source.creation, root: try root ?? FDConvSession.packageRoot(), as: copyId, copyCreation: creation, wanted: wanted,
+            iconPicture: icon.picture,
+        ) { result in
+            switch result {
+            case let .success(package?):
+                Logger.app.infoFile("[KWWK] duplicated \(sourceId) as \(copyId) in \(package.lastPathComponent)")
+            case .success(nil):
+                Logger.app.errorFile("[KWWK] cannot copy the file of \(sourceId): it has none")
+                DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId) }
+            case let .failure(error):
+                Logger.app.errorFile("[KWWK] cannot copy the file of \(sourceId): \(error)")
+                DispatchQueue.main.async { ConversationManager.shared.duplicateFailed(copyId) }
+            }
+        }
+        files.made(copy, info: wanted)
         scanAll()
         return .copied(copy.id)
+    }
+
+    /// A copy whose file could not be made (Duplicate, in a data area): off the list, its session gone.
+    func duplicateFailed(_ copyId: Conversation.ID) {
+        files.deleted(copyId)
+        ConversationSessionManager.shared.cachedSession(for: copyId)?.engine?.close()
+        ConversationSessionManager.shared.invalidateSession(for: copyId)
+        scanAll()
     }
 
     /// Delete in a data area (step 3): the conversation goes on this device's list of deletions, then (on its
@@ -410,7 +476,15 @@ extension ConversationManager {
         let id = identifier.lowercased()
         let list = FDConvSession.pendingDeletionsURL(root: root)
         let path = package.flatMap { FDConvStore.relativePath(ofPackage: $0, root: root) } ?? ""
-        do { try FDConvStore.addPendingDeletion(FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true), in: list) } catch {
+        // On the main thread, before anything else (step 3, commit 3.5): a small local file (`Local/`, never in the data
+        // area nor coordinated, so iCloud never holds it), written first so an app killed right after the tap still
+        // finishes the delete at the next launch, even while the conversation's queue is busy with a slow file. Timed: a
+        // write that takes longer than 100 ms is logged.
+        do {
+            try DataAreaQueue.timingMainThreadWait("list conversation \(id) for deletion") {
+                try FDConvStore.addPendingDeletion(FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true), in: list)
+            }
+        } catch {
             Logger.app.errorFile("[KWWK] cannot list conversation \(identifier) for deletion, its marker decides: \(error)")
         }
         session?.engine?.close()

@@ -42,11 +42,20 @@ struct FDConvSessionTests {
         var records: [String] { FDConvSessionTests.records(store.tree) }
         var rows: [String] { session.messages.map(FDConvSessionTests.describe) }
 
-        /// Sends as the composer does; the flag turns true when the send ends.
+        /// Sends as the composer does; the flag turns true when the send ends and the file work it handed to the
+        /// conversation's queue is done (step 3, commit 3.5: the main thread does not wait for it).
         func send(_ text: String, attachments: [RichEditorView.Object.Attachment] = [], tools: Bool = false) -> ConvTest.Flag {
             let finished = ConvTest.Flag()
-            session.doInfere(modelID: modelID, inputObject: .init(text: text, attachments: attachments, options: [.tools: .bool(tools)])) { finished.value = true }
+            let queue = DataAreaQueue.conversation(conversation.id)
+            session.doInfere(modelID: modelID, inputObject: .init(text: text, attachments: attachments, options: [.tools: .bool(tools)])) {
+                queue.enqueue { DispatchQueue.main.async { finished.value = true } }
+            }
             return finished
+        }
+
+        /// Waits until the file work handed to the conversation's queue so far is done: the files then say what memory says.
+        func settle() async throws {
+            try await DataAreaQueue.conversation(conversation.id).perform {}
         }
 
         func sendAndWait(_ text: String, attachments: [RichEditorView.Object.Attachment] = [], tools: Bool = false) async throws {
@@ -54,11 +63,13 @@ struct FDConvSessionTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
         }
 
-        /// The app quit and opened again: a new session, its rows read from the file.
-        func reopen() {
+        /// The app quit and opened again: a new session, its rows read from the file once it is open (off the main
+        /// thread, step 3, commit 3.5).
+        func reopen() async {
             ConversationSessionManager.shared.invalidateSession(for: conversation.id)
             session = ConversationSessionManager.shared.session(for: conversation.id)
             session.models.chat = modelID
+            await session.waitUntilOpen()
             session.engine?.httpClient = script
         }
 
@@ -315,7 +326,7 @@ struct FDConvSessionTests {
             #expect(h.records == ["user Hello there. +1 image", "system", "assistant stop Hi! How can I help?", "user And again.", "assistant stop Sure."], "\(h.records)")
 
             let before = h.session.messages.map { "\($0.objectId) \($0.role.rawValue) \($0.document)" }
-            h.reopen()
+            await h.reopen()
             #expect(h.session.engine != nil)
             #expect(h.session.messages.map { "\($0.objectId) \($0.role.rawValue) \($0.document)" } == before)
             #expect(h.session.attachments(for: user.id).map(\.objectId) == [image.id.uuidString])
@@ -377,7 +388,7 @@ struct FDConvSessionTests {
             let replies = Self.entries(h.store.tree) { Self.reply($0) != nil }
             #expect(replies.count == 1)
             #expect(h.rows == ["user Say hello.", "assistant Hello", "hint \(cancelled)"], "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Say hello.", "assistant Hello", "hint \(cancelled)"], "\(h.rows)")
             #expect(h.databaseRows.messages == 0)
         }
@@ -505,7 +516,7 @@ struct FDConvSessionTests {
             let user = try #require(tree.activePath.first { if case .message(.user) = $0.body { true } else { false } })
             #expect(tree.children(of: user.id).filter { !$0.isErased }.count == 1, "no extra branch under the message")
             #expect(h.rows == ["user Say hello.", "assistant Hello world"], "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Say hello.", "assistant Hello world"], "\(h.rows)")
         }
     }
@@ -716,7 +727,7 @@ struct FDConvSessionTests {
             h.session.save()
             #expect(h.records.last == "user From a shortcut.")
             #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
-            h.reopen()
+            await h.reopen()
             #expect(h.rows.contains("user From a shortcut.") && h.session.attachments(for: user.objectId).count == 1)
         }
     }

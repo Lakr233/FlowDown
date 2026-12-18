@@ -2,6 +2,7 @@ import ChatClientKit
 import Foundation
 import KWWKAgent
 import KWWKAI
+import os
 import Storage
 import UIKit
 
@@ -36,19 +37,79 @@ import UIKit
 ///   kwwk's `transformContext` (`KWWKContextTrim`).
 /// - A conversation whose file exists but cannot be opened is not read from the database (`unavailable`): it shows the
 ///   error and takes no message.
+/// - The main thread never waits for the file (step 3, commit 3.5; Ato 5711 item 1): the package is opened on the
+///   conversation's queue while the activity row shows (`open(for:)`), the store's writes change memory and hand their
+///   file work to that queue (`FDConvStore.handsFileWorkOver`), a send awaits the files of the user's message, and the
+///   attachment bytes the rows show are read there (`loadAttachments`).
 final class FDConvSession: @unchecked Sendable {
     /// Where conversation packages are kept: the data area's `Conversations/` with the switch on, step 2's folder with it
     /// off (`FDConvDataArea.conversationsRoot`). Tests use a folder of their own. Read from any
     /// thread (the sync actor and the database's queues through `Storage.conversationFilesRoot`, the launch clean-up on
     /// a queue, the main thread) and set by tests, so it is kept under a lock (review of commit 10): the closure is read
     /// under it and called outside it.
+    ///
+    /// It may wait for the data area's first opening: never called on the main thread (step 3, commit 3.5), which asks
+    /// `rootState` instead. A folder a test sets is known at once.
+    /// Thrown internally while `rootState()` probes a wrapped `packageRoot` closure without waiting for the data area.
+    struct OpeningWithoutWaiting: Error {}
+
+    private static let checkingRootStateKey = "wiki.qaq.flowdown.root-state-check"
+
+    /// True while `rootState()` is probing `packageRoot` without waiting.
+    static var isCheckingRootStateWithoutWaiting: Bool {
+        Thread.current.threadDictionary[checkingRootStateKey] != nil
+    }
+
     static var packageRoot: () throws -> URL {
+        get { packageRootLock.withLock { packageRootValue.resolve } }
+        set {
+            packageRootLock.withLock {
+                packageRootValue = RootSource(resolve: newValue, state: {
+                    let thread = Thread.current
+                    thread.threadDictionary[checkingRootStateKey] = true
+                    defer { thread.threadDictionary[checkingRootStateKey] = nil }
+                    do { return .ready(try newValue()) } catch is OpeningWithoutWaiting {
+                        return .opening
+                    } catch {
+                        return .unavailable
+                    }
+                })
+            }
+        }
+    }
+
+    /// Where the folder of conversations stands, without waiting (step 3, commit 3.5).
+    enum RootState: Equatable {
+        case ready(URL)
+        /// The data area is being opened (the launch): the folder is known once it is.
+        case opening
+        /// No folder for conversation files (the data area could not be opened).
+        case unavailable
+    }
+
+    /// Where the folder comes from: `resolve` (which may wait) and `state` (which never does).
+    struct RootSource {
+        var resolve: () throws -> URL
+        var state: () -> RootState
+    }
+
+    /// The folder and its state together: tests make a data area that opens late with it.
+    static var packageRootSource: RootSource {
         get { packageRootLock.withLock { packageRootValue } }
         set { packageRootLock.withLock { packageRootValue = newValue } }
     }
 
+    /// The folder of conversations as it stands now, without waiting: the main thread asks this.
+    static func rootState() -> RootState { packageRootSource.state() }
+
+    /// The folder of conversations when it is known without waiting.
+    static func packageRootWithoutWaiting() -> URL? {
+        if case let .ready(root) = rootState() { return root }
+        return nil
+    }
+
     private static let packageRootLock = NSLock()
-    private nonisolated(unsafe) static var packageRootValue: () throws -> URL = { try FDConvDataArea.conversationsRoot() }
+    private nonisolated(unsafe) static var packageRootValue = RootSource(resolve: { try FDConvDataArea.conversationsRoot() }, state: { FDConvDataArea.rootState() })
 
     /// Starts the agent's run (`continue()`). Tests stand in for it to make a run fail after part of a reply arrived.
     static var runAgent: @MainActor (Agent) async throws -> Void = { try await $0.continue() }
@@ -58,14 +119,24 @@ final class FDConvSession: @unchecked Sendable {
         String(localized: "This conversation's file cannot be opened: \(String(describing: error))")
     }
 
-    let store: FDConvStore
+    /// The conversation's file: a closed stand-in while it is being opened (`isOpening`), then the store opened.
+    private(set) var store: FDConvStore
     let conversationId: Conversation.ID
     /// Where kwwk sends a cloud model's requests (each on a session of its own, `KWWKModelFactory.httpClient`); tests
     /// script it.
     var httpClient: any HTTPClient = KWWKModelFactory.httpClient
     /// Why the conversation's file could not be opened: the session then shows this and writes nothing (`store` is
     /// closed), and is not read from the database either.
-    let openError: Error?
+    private(set) var openError: Error?
+    /// The package is being opened on the conversation's queue (step 3, commit 3.5): the activity row shows, rows added
+    /// meanwhile are written once it is open (`afterOpening`), and a send starts then (`waitUntilOpen`).
+    private(set) var isOpening = false
+    private var afterOpening: [() -> Void] = []
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Attachment bytes asked for by the rows and being read on the conversation's queue, and those found missing there.
+    private var loadingAttachments: Set<String> = []
+    private var missingAttachments: Set<String> = []
+    private var attachmentsToLoad: Set<String> = []
 
     private weak var session: ConversationSession?
     private var baseRows: [Row] = []
@@ -171,20 +242,75 @@ final class FDConvSession: @unchecked Sendable {
     // MARK: Opening
 
     /// The engine of a session made while the switch is on: its package under `packageRoot`, converted from the database
-    /// rows on the conversation's first open (they are only read). Nil when there was no file yet and none could be made;
-    /// the session then stays on today's path. A file that exists but cannot be opened is never left for the database:
-    /// the engine is then `unavailable` (review item 8).
+    /// rows on the conversation's first open (they are only read). The main thread does not wait for it (step 3, commit
+    /// 3.5; Ato 5711 item 1): the engine comes back at once, opening (`isOpening`: the activity row shows), and the
+    /// package is opened on the conversation's queue, after every write handed to it before (a conversation just made
+    /// there, `FDConvStore.describe`), waiting there for the data area when it is still being opened. Then:
+    /// - opened: the rows are built from it, and what was asked meanwhile is done (`afterOpening`);
+    /// - in iCloud and not downloaded yet: the activity row stays until it is here (`waitForDownload`);
+    /// - a file that exists but cannot be opened is never left for the database: the engine is then `unavailable`
+    ///   (review item 8);
+    /// - no file yet and none could be made (or no folder for conversation files): the session goes on today's path
+    ///   (`ConversationSession.leaveConversationFile`), as it did when this was known as the session was made.
     static func open(for session: ConversationSession) -> FDConvSession? {
-        let creation = ConversationManager.shared.conversation(identifier: session.id)?.creation ?? Date()
+        let id = session.id
+        let creation = ConversationManager.shared.conversation(identifier: id)?.creation ?? Date()
+        let package = packageRootWithoutWaiting().map { FDConvStore.packageURL(conversationId: id, creation: creation, root: $0) }
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(id.lowercased()).fdconv", isDirectory: true)
+        let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: id, packageURL: package), openError: nil, opening: true)
+        engine.startOpening(creation: creation)
+        return engine
+    }
+
+    /// What opening the package on the conversation's queue came to (`open(for:)`).
+    private enum Opening {
+        case opened(FDConvStore, attachments: [String: Data])
+        case notDownloaded(FDConvStore, Error, root: URL)
+        case unavailable(FDConvStore, Error)
+        case todaysPath
+    }
+
+    /// `Opening`, handed from the conversation's queue to the main thread.
+    private final class OpeningBox: @unchecked Sendable {
+        let opening: Opening
+        init(_ opening: Opening) { self.opening = opening }
+    }
+
+    /// The database, handed to the conversation's queue, where a first open converts the conversation's rows (read only).
+    private final class StorageBox: @unchecked Sendable {
+        let storage: Storage
+        init(_ storage: Storage) { self.storage = storage }
+    }
+
+    private func startOpening(creation: Date) {
+        let id = conversationId
+        let models = Self.localModelNames()
+        let storage = StorageBox(sdb)
+        let started = Date()
+        isOpening = true
+        DataAreaQueue.conversation(id).enqueue { [weak self] in
+            let box = OpeningBox(Self.openOnQueue(conversationId: id, creation: creation, storage: storage.storage, localModels: models))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                Logger.app.infoFile("[KWWK] conversation \(id) opened off the main thread in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+                finishOpening(box.opening, creation: creation)
+            }
+        }
+    }
+
+    /// The open itself, on the conversation's queue: the folder (waiting there for the data area), the package (made or
+    /// converted when there is none), and the reply draft a crash left (`recoverReplyDraft`); then the bytes of the
+    /// attachments its rows show, so they show at once.
+    private static func openOnQueue(conversationId id: Conversation.ID, creation: Date, storage: Storage, localModels: [String: String]) -> Opening {
         let root: URL
         do { root = try packageRoot() } catch {
-            Logger.app.errorFile("[KWWK] no folder for conversation files, \(session.id) stays on today's path: \(error)")
-            return nil
+            Logger.app.errorFile("[KWWK] no folder for conversation files, \(id) stays on today's path: \(error)")
+            return .todaysPath
         }
-        let hadPackage = FDConvStore.hasPackage(conversationId: session.id, creation: creation, root: root)
+        let hadPackage = FDConvStore.hasPackage(conversationId: id, creation: creation, root: root)
         do {
-            let store = try FDConvStore.open(conversationId: session.id, creation: creation, root: root, storage: sdb, localModels: localModelNames())
-            Logger.app.infoFile("[KWWK] conversation \(session.id) opened from \(store.packageURL.lastPathComponent)")
+            let store = try FDConvStore.open(conversationId: id, creation: creation, root: root, storage: storage, localModels: localModels)
+            Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
             do {
                 if let kept = try store.recoverReplyDraft() {
                     Logger.app.infoFile("[KWWK] kept the reply that was streaming when the app stopped, as interrupted reply \(kept.id)")
@@ -192,25 +318,121 @@ final class FDConvSession: @unchecked Sendable {
             } catch {
                 Logger.app.errorFile("[KWWK] cannot keep the reply that was streaming when the app stopped: \(error)")
             }
-            return FDConvSession(session: session, store: store, openError: nil)
+            return .opened(store, attachments: shownAttachments(of: store, conversationId: id))
         } catch {
-            let package = FDConvStore.packageURL(conversationId: session.id, creation: creation, root: root)
+            let package = FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
             if hadPackage {
+                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
                 if let areaError = error as? DataAreaError, case .notDownloaded = areaError {
                     // In iCloud, not on this device yet (step 3): its download was asked for (`FDConvStore.open`). The view
                     // shows its activity row meanwhile, and the package is opened once it is here (`waitForDownload`).
-                    Logger.app.infoFile("[KWWK] the conversation file of \(session.id) is not downloaded yet, waiting for it")
-                    let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package, root: root), openError: error)
-                    engine.waitForDownload(creation: creation, root: root)
-                    return engine
+                    Logger.app.infoFile("[KWWK] the conversation file of \(id) is not downloaded yet, waiting for it")
+                    return .notDownloaded(unavailable, error, root: root)
                 }
-                Logger.app.errorFile("[KWWK] the conversation file of \(session.id) cannot be opened; it is not read from the database: \(error)")
-                return FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: session.id, packageURL: package, root: root), openError: error)
+                Logger.app.errorFile("[KWWK] the conversation file of \(id) cannot be opened; it is not read from the database: \(error)")
+                return .unavailable(unavailable, error)
             }
             // Nothing was converted: `FDConvStore.open` removed what it had made, so the next open starts again from the rows.
-            Logger.app.errorFile("[KWWK] cannot make the conversation file of \(session.id), it stays on today's path: \(error)")
-            return nil
+            Logger.app.errorFile("[KWWK] cannot make the conversation file of \(id), it stays on today's path: \(error)")
+            return .todaysPath
         }
+    }
+
+    /// The bytes of the attachment files the rows of `store` show, read on its queue (the open).
+    private static func shownAttachments(of store: FDConvStore, conversationId: Conversation.ID) -> [String: Data] {
+        var names: Set<String> = []
+        _ = FDConvDisplayRows.rows(of: store.tree, conversationId: conversationId, attachmentData: { name in
+            names.insert(name)
+            return nil
+        })
+        var found: [String: Data] = [:]
+        for name in names.sorted() {
+            if let data = store.attachmentData(name) { found[name] = data }
+        }
+        return found
+    }
+
+    /// The open is done (main thread): the store takes the stand-in's place and the rows are built from it, after what was
+    /// asked while it opened (`afterOpening`). Nothing happens once the conversation is deleted or its session gone.
+    private func finishOpening(_ opening: Opening, creation: Date) {
+        guard isOpening else { return }
+        isOpening = false
+        let work = afterOpening
+        afterOpening = []
+        defer { resumeOpenWaiters() }
+        guard !isDeleted, let session else { return }
+        switch opening {
+        case let .opened(opened, attachments):
+            store = opened
+            attachmentCache.merge(attachments) { known, _ in known }
+            startWatching()
+        case let .notDownloaded(unavailable, error, root):
+            store = unavailable
+            openError = error
+            waitForDownload(creation: creation, root: root)
+        case let .unavailable(unavailable, error):
+            store = unavailable
+            openError = error
+        case .todaysPath:
+            // What was asked meanwhile finds the store closed: rows are not written (the session reads the database
+            // again), info goes to the queue (`describe`).
+            session.leaveConversationFile(self)
+            for action in work {
+                action()
+            }
+            return
+        }
+        for action in work {
+            action()
+        }
+        if !isWaitingForDownload { session.hideActivity() }
+        session.refreshContentsFromDatabase()
+    }
+
+    /// Waits until the package is open (at once when it is): a send starts then, and tests wait for it.
+    @MainActor
+    func waitUntilOpen() async {
+        guard isOpening else { return }
+        await withCheckedContinuation { openWaiters.append($0) }
+    }
+
+    private func resumeOpenWaiters() {
+        let waiters = openWaiters
+        openWaiters = []
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    /// What changed about the conversation (the list's rename, favourite, icon, auto-rename) written to its file through
+    /// the open store, without waiting (`FDConvStore.describe`); while the package is being opened, once it is (step 3,
+    /// commit 3.5), and on the conversation's queue when it then could not be opened, as for a conversation with no
+    /// session. False when the store could not take it (logged).
+    @discardableResult
+    func describe(_ change: ConversationInfo, iconPicture: Data?) -> Bool {
+        guard !isOpening else {
+            let id = conversationId
+            afterOpening.append { [weak self] in
+                guard let self, openError == nil, !store.isClosed else {
+                    guard let creation = ConversationManager.shared.conversation(identifier: id)?.creation else { return }
+                    return Self.describeOnQueue(change, iconPicture: iconPicture, conversationId: id, creation: creation)
+                }
+                describe(change, iconPicture: iconPicture)
+            }
+            return true
+        }
+        do { try store.describe(change, iconPicture: iconPicture) } catch {
+            Logger.app.errorFile("[KWWK] cannot write the info of conversation \(conversationId): \(error)")
+            return false
+        }
+        return true
+    }
+
+    private static func describeOnQueue(_ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date) {
+        FDConvStore.describe(
+            change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
+            root: try FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
+        )
     }
 
     /// On-device model ids and their names, which the conversion stores with a reply.
@@ -227,22 +449,28 @@ final class FDConvSession: @unchecked Sendable {
         return names
     }
 
-    private init(session: ConversationSession, store: FDConvStore, openError: Error?) {
+    private init(session: ConversationSession, store: FDConvStore, openError: Error?, opening: Bool = false) {
         self.session = session
         self.store = store
         self.openError = openError
         conversationId = session.id
+        isOpening = opening
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.writeReplyReceivedSoFar()
         }
-        // A conversation of a data area (step 3): what other devices write to its package is shown as it arrives.
-        if openError == nil, let area = DataAreaRegistry.area(containing: store.packageURL) {
-            let watcher = ConversationPackageWatcher(package: store.packageURL, conversationId: store.conversationId, versions: area.versions) { [weak self] contents in
-                DispatchQueue.main.async { self?.packageDidChange(contents) }
-            }
-            self.watcher = watcher
-            watcher.start()
+        if !opening { startWatching() }
+    }
+
+    /// A conversation of a data area (step 3): what other devices write to its package is shown as it arrives. The
+    /// watcher is on a queue of its own and looks at the package on the conversation's queue; only what it read comes to
+    /// the main thread (`packageDidChange`).
+    private func startWatching() {
+        guard watcher == nil, openError == nil, let area = DataAreaRegistry.area(containing: store.packageURL) else { return }
+        let watcher = ConversationPackageWatcher(package: store.packageURL, conversationId: store.conversationId, versions: area.versions) { [weak self] contents in
+            DispatchQueue.main.async { self?.packageDidChange(contents) }
         }
+        self.watcher = watcher
+        watcher.start()
     }
 
     deinit {
@@ -299,7 +527,7 @@ final class FDConvSession: @unchecked Sendable {
     /// path (`ConversationSessionManager.refreshFromFile`): at once, or once the send in progress ends
     /// (`resolvePendingRefresh`), so a send's rows are never dropped mid-send.
     private func packageDidChange(_ contents: ConversationFileContents) {
-        guard !isDeleted, openError == nil, !store.isClosed, store.isChanged(by: contents), let session else { return }
+        guard !isDeleted, !isOpening, openError == nil, !store.isClosed, store.isChanged(by: contents), let session else { return }
         incoming = contents
         ConversationSessionManager.shared.refreshFromFile(session)
     }
@@ -313,6 +541,8 @@ final class FDConvSession: @unchecked Sendable {
             self.incoming = nil
             if !store.isClosed, store.isChanged(by: incoming), store.adopt(incoming) {
                 foreignReloads += 1
+                // Another device's records may name files that were not here when they were looked for.
+                missingAttachments.removeAll()
                 Logger.app.infoFile("[KWWK] conversation \(conversationId): took what another device wrote to its file")
                 ConversationManager.shared.conversationFileDescribed(conversationId, info: store.info)
             }
@@ -322,6 +552,14 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     private func rebuild() {
+        if isOpening {
+            // Being opened (step 3, commit 3.5): the activity row, as while a reply is awaited, and the rows added meanwhile.
+            baseRows = []
+            baseAttachments = [:]
+            show()
+            session?.showActivity()
+            return
+        }
         if isWaitingForDownload {
             // Not downloaded yet: the activity row, as while a reply is awaited, until the package is here.
             baseRows = []
@@ -343,6 +581,7 @@ final class FDConvSession: @unchecked Sendable {
         }
         let tree = store.tree
         let built = FDConvDisplayRows.rows(of: tree, conversationId: conversationId, emptyMessage: String(localized: "Empty message."), attachmentData: attachmentData)
+        loadAttachments()
         // The previous versions button switches between the file's branches: each row's versions are the other branches
         // where the conversation forks above it (`branchVersions`), never the converted `fd.versionOf` siblings on their
         // own (they are branches too).
@@ -357,6 +596,9 @@ final class FDConvSession: @unchecked Sendable {
         }
         baseRows = built.messages
         baseAttachments = built.attachments
+        let shows = built.messages.contains { $0.role == .user || $0.role == .assistant }
+        let id = conversationId.lowercased()
+        Self.shownMessages.withLock { $0[id] = shows }
         // Rows not in the file stay: those other features added that are not written yet, and the rows of a send in
         // progress not written yet (the reply being received, a tool running), which a rebuild mid-send must not drop
         // (review item 13).
@@ -398,11 +640,38 @@ final class FDConvSession: @unchecked Sendable {
         return copies
     }
 
+    /// The bytes of an attachment the rows show: from the cache, or nil for now and read on the conversation's queue
+    /// (`loadAttachments`), the rows built again once they are here (step 3, commit 3.5: never read on the main thread).
     private func attachmentData(_ name: String) -> Data? {
         if let cached = attachmentCache[name] { return cached }
-        let data = store.attachmentData(name)
-        if let data { attachmentCache[name] = data }
-        return data
+        if !missingAttachments.contains(name), !loadingAttachments.contains(name) { attachmentsToLoad.insert(name) }
+        return nil
+    }
+
+    /// Reads the attachment bytes the last rows asked for and the cache did not have, on the conversation's queue; once
+    /// they are here they are cached (a name with no file is not asked for again until another device writes) and the
+    /// rows built again.
+    private func loadAttachments() {
+        let names = attachmentsToLoad
+        attachmentsToLoad = []
+        guard !names.isEmpty, !isOpening, openError == nil else { return }
+        loadingAttachments.formUnion(names)
+        store.loadAttachmentData(names) { [weak self] found in
+            let box = AttachmentsBox(found)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                loadingAttachments.subtract(names)
+                attachmentCache.merge(box.found) { known, _ in known }
+                missingAttachments.formUnion(names.subtracting(box.found.keys))
+                guard !isDeleted, !box.found.isEmpty else { return }
+                rebuild()
+            }
+        }
+    }
+
+    private final class AttachmentsBox: @unchecked Sendable {
+        let found: [String: Data]
+        init(_ found: [String: Data]) { self.found = found }
     }
 
     private func newRow(_ role: Row.Role, id: String = FDConvStore.newId()) -> Row {
@@ -685,6 +954,11 @@ final class FDConvSession: @unchecked Sendable {
     /// puts nothing back in the composer.
     func close() {
         isDeleted = true
+        if isOpening {
+            isOpening = false
+            afterOpening = []
+            resumeOpenWaiters()
+        }
         watcher?.stop()
         store.close()
         Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")
@@ -800,18 +1074,39 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Whether a conversation shows a message of the user or a reply, read without opening a session (the conversation
-    /// list's menu): from its file when it has one, nil when it has none.
+    /// list's menu), and without the main thread waiting for its file (step 3, commit 3.5): what its session's rows said
+    /// last, or its file said when it was read; nil when that is not known (no file, or not read yet). Not known, its file
+    /// is read on its queue, so the next menu knows.
     static func showsMessages(conversationId: Conversation.ID, creation: Date) -> Bool? {
-        guard let root = try? packageRoot(), FDConvStore.hasPackage(conversationId: conversationId, creation: creation, root: root),
-              let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: FDConvStore.packageURL(conversationId: conversationId, creation: creation, root: root)))
-        else { return nil }
-        let rows = FDConvDisplayRows.rows(of: ConversationTree(data: data), conversationId: conversationId, attachmentData: { _ in nil })
-        return rows.messages.contains { $0.role == .user || $0.role == .assistant }
+        let id = conversationId.lowercased()
+        if let known = shownMessages.withLock({ $0[id] }) { return known }
+        DataAreaQueue.conversation(id).enqueue {
+            guard let root = try? packageRoot(), FDConvStore.hasPackage(conversationId: id, creation: creation, root: root),
+                  let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: FDConvStore.packageURL(conversationId: id, creation: creation, root: root)))
+            else { return }
+            let shows = showsMessages(in: ConversationTree(data: data), conversationId: conversationId)
+            shownMessages.withLock { $0[id] = $0[id] ?? shows }
+        }
+        return nil
     }
 
+    /// Whether the rows of `tree` show a message of the user or a reply.
+    private static func showsMessages(in tree: ConversationTree, conversationId: Conversation.ID) -> Bool {
+        FDConvDisplayRows.rows(of: tree, conversationId: conversationId, attachmentData: { _ in nil }).messages.contains { $0.role == .user || $0.role == .assistant }
+    }
+
+    /// What the conversations shown last showed (`showsMessages`), by id lowercased.
+    private static let shownMessages = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+
     /// A row other features added, as its record: under the send's last record during a send, otherwise under the active
-    /// leaf.
+    /// leaf. While the package is being opened, once it is (a row dropped meanwhile is not written).
     private func write(_ row: Row, files: [RichEditorView.Object.Attachment]) {
+        guard !isOpening else {
+            return afterOpening.append { [weak self, weak row] in
+                guard let self, let row, tail.contains(where: { $0 === row }) else { return }
+                write(row, files: files)
+            }
+        }
         let ms = Self.now()
         let body: ConversationEntryBody
         switch row.role {
@@ -875,8 +1170,51 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// The block of an attachment whose files are stored now: handed to the conversation's queue from here (the main
+    /// thread goes on, `FDConvStore.handsFileWorkOver`), before the record that names them.
     private func storedAttachmentBlock(_ attachment: RichEditorView.Object.Attachment) throws -> PIContentBlock {
-        let preview = try store.storeAttachment(attachment.previewImage, type: ConversationAttachmentFile.detectType(attachment.previewImage))
+        for file in Self.files(of: attachment) {
+            try store.storeAttachment(file.data, type: file.type)
+            cache(file.data, type: file.type)
+        }
+        return Self.block(of: attachment)
+    }
+
+    /// `storedAttachmentBlock` for the user's message (step 3, commit 3.5): the files are written while the send awaits
+    /// them, so one that cannot be stored stops the send before its record is written, as before.
+    private func storedAttachmentBlockWaitingForFile(_ attachment: RichEditorView.Object.Attachment) async throws -> PIContentBlock {
+        for file in Self.files(of: attachment) {
+            _ = try await store.storeAttachmentWaitingForFile(file.data, type: file.type)
+            cache(file.data, type: file.type)
+        }
+        return Self.block(of: attachment)
+    }
+
+    /// The bytes just stored, in the cache the rows read: they show without being read back.
+    private func cache(_ data: Data, type: ConversationAttachmentFile.FileType) {
+        guard !data.isEmpty else { return }
+        attachmentCache[ConversationAttachmentFile.fileName(for: data, type: type)] = data
+    }
+
+    /// The files of an attachment that go into the package, with their types, in the order they are stored: its preview,
+    /// then its bytes (the image, the audio, the document's text).
+    private static func files(of attachment: RichEditorView.Object.Attachment) -> [(data: Data, type: ConversationAttachmentFile.FileType)] {
+        let preview = (attachment.previewImage, ConversationAttachmentFile.detectType(attachment.previewImage))
+        switch attachment.type {
+        case .image: return [preview, (attachment.imageRepresentation, ConversationAttachmentFile.detectType(attachment.imageRepresentation))]
+        case .audio: return [preview, (attachment.imageRepresentation, ConversationAttachmentFile.detectType(attachment.imageRepresentation, preferAudio: true))]
+        case .text: return [preview, (Data(attachment.textRepresentation.utf8), ConversationAttachmentFile.text)]
+        }
+    }
+
+    /// The name a file gets in the package (`FDConvStore.storeAttachment`): none for empty bytes.
+    private static func fileName(_ data: Data, _ type: ConversationAttachmentFile.FileType) -> String? {
+        data.isEmpty ? nil : ConversationAttachmentFile.fileName(for: data, type: type)
+    }
+
+    /// An attachment as the user record's block, naming its files in the package, as the converter writes a row's.
+    private static func block(of attachment: RichEditorView.Object.Attachment) -> PIContentBlock {
+        let preview = fileName(attachment.previewImage, ConversationAttachmentFile.detectType(attachment.previewImage))
         let suffix = attachment.storageSuffix.nilIfEmpty
         let description = attachment.textRepresentation.nilIfEmpty
         let id = attachment.id.uuidString
@@ -884,20 +1222,20 @@ final class FDConvSession: @unchecked Sendable {
         case .image:
             let type = ConversationAttachmentFile.detectType(attachment.imageRepresentation)
             let fd = BlockFD(
-                file: try store.storeAttachment(attachment.imageRepresentation, type: type), preview: preview, name: attachment.name,
+                file: fileName(attachment.imageRepresentation, type), preview: preview, name: attachment.name,
                 bytes: Int64(attachment.imageRepresentation.count), description: description, id: id, storageSuffix: suffix,
             )
             return .image(PIImageContent(data: "", mimeType: type.mimeType, fd: fd))
         case .audio:
             let type = ConversationAttachmentFile.detectType(attachment.imageRepresentation, preferAudio: true)
             let fd = BlockFD(
-                kind: "audio", file: try store.storeAttachment(attachment.imageRepresentation, type: type), preview: preview, name: attachment.name,
+                kind: "audio", file: fileName(attachment.imageRepresentation, type), preview: preview, name: attachment.name,
                 bytes: Int64(attachment.imageRepresentation.count), description: description, id: id, storageSuffix: suffix,
             )
             return .text(PITextContent(text: "", fd: fd))
         case .text:
             let fd = BlockFD(
-                kind: "document", file: try store.storeAttachment(Data(attachment.textRepresentation.utf8), type: ConversationAttachmentFile.text),
+                kind: "document", file: fileName(Data(attachment.textRepresentation.utf8), ConversationAttachmentFile.text),
                 preview: preview, name: attachment.name, id: id, storageSuffix: suffix,
             )
             return .text(PITextContent(text: "", fd: fd))
@@ -923,16 +1261,13 @@ final class FDConvSession: @unchecked Sendable {
     /// starts), it stops the send before it and starts when that one has ended, as a send that came after the earlier
     /// one had started always did. With `retrying`, the send is a new reply to that user message (Retry, see `retry`); otherwise
     /// it writes `object` as a new message, beside the one Redo (Edit) took back when there is one (`noteResending`).
+    ///
+    /// While the package is being opened (step 3, commit 3.5) the send waits for it in its task, without the main thread
+    /// waiting; when the session went on today's path meanwhile (no file could be made), the send goes there.
     func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String? = nil, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
         guard let session else { return }
-        if let openError {
-            Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
-            Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
-            if retrying == nil { restoreComposer(with: object) }
-            completion()
-            return
-        }
+        if let openError { return refuseSend(openError, object: object, retrying: retrying, completion: completion) }
         session.resendsLastMessageOnNextSend = false
         let previous = session.currentTask
         previous?.cancel()
@@ -944,6 +1279,22 @@ final class FDConvSession: @unchecked Sendable {
                 await previous.value
             }
             guard let self, let session else { return }
+            if isOpening {
+                Logger.app.infoFile("[KWWK] a send in \(conversationId) waits for its file to open")
+                await waitUntilOpen()
+                if session.engine !== self {
+                    // No file could be made: the session went on today's path, and so does the send.
+                    if latestSendId == sendId {
+                        latestSendId = nil
+                        session.currentTask = nil
+                    }
+                    return session.doInfere(modelID: modelID, inputObject: object, completion: completion)
+                }
+                if let openError {
+                    if latestSendId == sendId { endQueue(session) }
+                    return refuseSend(openError, object: object, retrying: retrying, completion: completion)
+                }
+            }
             var backgroundTask: UIBackgroundTaskIdentifier = .invalid
             if Task.isCancelled {
                 // Stopped (or followed by another send) before it started: nothing was written or sent; the message
@@ -972,6 +1323,15 @@ final class FDConvSession: @unchecked Sendable {
                 backgroundTask = .invalid
             }
         }
+    }
+
+    /// A send the conversation's file cannot take (it cannot be opened, or is not downloaded yet): refused, the message
+    /// back in the composer.
+    private func refuseSend(_ openError: Error, object: RichEditorView.Object, retrying: String?, completion: @escaping () -> Void) {
+        Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
+        Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
+        if retrying == nil { restoreComposer(with: object) }
+        completion()
     }
 
     /// Actions on what was written (delete, delete and after, edit, rewrite, the switcher, Redo (Edit)) go in the same
@@ -1176,7 +1536,7 @@ final class FDConvSession: @unchecked Sendable {
         } else {
             sentTimestamp = Date().promptDateTime()
             attachments = object.attachments.map(ConversationSession.withSendableImage)
-            try writeUserMessage(object.text, attachments: attachments, timestamp: sentTimestamp, placement: placement, dependencies: dependencies, turn: turn)
+            try await writeUserMessage(object.text, attachments: attachments, timestamp: sentTimestamp, placement: placement, dependencies: dependencies, turn: turn)
             session.applyFallbackTitleIfNeeded()
         }
 
@@ -1277,7 +1637,9 @@ final class FDConvSession: @unchecked Sendable {
                     context, turnUserMessages: turnUserMessages, model: key, tools: tools, contextCut: request.cutId, preservesReasoning: preservesReasoning,
                 )
             }
-            await noteRequest(snapshot, request.made, resendsLastMessage && !KWWKContextTrim.followsToolCalls(context.messages))
+            // Resending the turn: its first request, not a follow-up after tool calls, read from the transcript before the
+            // holders of generated images (`Request.followsToolCalls`), so a Retry picks the hint 5.x picks.
+            await noteRequest(snapshot, request.made, resendsLastMessage && !request.followsToolCalls)
             var context = context
             context.systemPrompt = trim.systemPrompt(context.systemPrompt)
             return try await stream(model, context, streamOptions)
@@ -1306,13 +1668,19 @@ final class FDConvSession: @unchecked Sendable {
     /// The user's message: its files in the package, the context block holding the timestamp prefix it is sent with (when
     /// the context goes in the user message), its text, and the timestamp in `fd.promptTimestamp` as today's row keeps it.
     /// Throws `UnsavedMessage`, before the record is written, when a file cannot be stored, and when the record cannot be
-    /// written: the send then stops (`showUnsaved`).
+    /// written: the send then stops (`showUnsaved`). The files and the record are written on the conversation's queue
+    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile.
+    @MainActor
     private func writeUserMessage(
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
         dependencies: ConversationSystemPromptBuilder.Dependencies, turn: Turn,
-    ) throws {
-        var blocks: [PIContentBlock]
-        do { blocks = try attachments.map(storedAttachmentBlock) } catch { throw UnsavedMessage(underlying: error) }
+    ) async throws {
+        var blocks: [PIContentBlock] = []
+        do {
+            for attachment in attachments {
+                blocks.append(try await storedAttachmentBlockWaitingForFile(attachment))
+            }
+        } catch { throw UnsavedMessage(underlying: error) }
         if placement == .finalUserMessage, let stamp = timestamp.nilIfEmpty.flatMap({ dependencies.messageTimestampProvider?($0).nilIfEmpty }) {
             let context = ConversationSystemPromptBuilder.contextSection([stamp])
             blocks.append(.text(PITextContent(text: context, fd: BlockFD(kind: KWWKProjectionBridge.contextBlockKind))))
@@ -1322,9 +1690,12 @@ final class FDConvSession: @unchecked Sendable {
         row.update(\.document, to: text)
         session?.recordPromptTimestamp(timestamp, on: row)
         let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(promptTimestamp: timestamp.nilIfEmpty))
-        do { try appendOrThrow(FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message))), in: turn) } catch {
+        let record = FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message)))
+        do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
+        turn.parentId = record.id
+        turn.written.append(record.id)
         tail.append(row)
         if !attachments.isEmpty { tailAttachments[row.objectId] = displayAttachments(attachments, rowId: row.objectId, creation: row.creation) }
         show(sent: row)
@@ -1672,6 +2043,9 @@ final class FDConvSession: @unchecked Sendable {
     /// record would have; a crash after leaves one that replaces the record written. Either way the reply is kept once.
     private func writeReplyReceivedSoFar() {
         guard !store.isClosed, let turn, let live = turn.live, let partial = live.partial else { return }
+        // The writes go to the conversation's queue (step 3, commit 3.5): the app runs on in the background until they are
+        // in the file.
+        defer { keepRunningUntilWritten() }
         guard Self.hasReceived(partial) else {
             // Only images so far: no reply record yet; the draft keeps their holders.
             writeDraft(live, turn: turn, now: true)
@@ -1681,7 +2055,7 @@ final class FDConvSession: @unchecked Sendable {
         let id = FDConvStore.newId()
         let previous = live.interruptedId
         writeDraft(live, turn: turn, now: true, interruptedId: id, previousInterruptedId: previous)
-        Self.afterBackgroundDraft?()
+        if let hook = Self.afterBackgroundDraft { DataAreaQueue.conversation(conversationId).enqueue { hook() } }
         do {
             if let previous {
                 try store.replaceInterruptedReply(previous, with: message, id: id)
@@ -1699,8 +2073,26 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Tests copy the package between the draft and the record `writeReplyReceivedSoFar` writes, as a crash there leaves
-    /// it (review of commit 8, L2).
+    /// it (review of commit 8, L2): on the conversation's queue, where the draft is written by then and the record not yet.
     static var afterBackgroundDraft: (() -> Void)?
+
+    /// Keeps the app running in the background until the file work handed to the conversation's queue so far is done (the
+    /// reply received so far, written as the app goes to the background).
+    private func keepRunningUntilWritten() {
+        let task = BackgroundTask()
+        task.id = UIApplication.shared.beginBackgroundTask(withName: "wiki.qaq.flowdown.conversation-file") { task.end() }
+        DataAreaQueue.conversation(conversationId).enqueue { DispatchQueue.main.async { task.end() } }
+    }
+
+    /// A background task, ended once (main thread).
+    private final class BackgroundTask: @unchecked Sendable {
+        var id: UIBackgroundTaskIdentifier = .invalid
+        func end() {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+    }
 
     /// How often at most the reply received so far is kept beside the file while it streams.
     static var draftInterval: TimeInterval = 2

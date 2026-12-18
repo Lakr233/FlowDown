@@ -86,6 +86,9 @@ class ConversationManager: NSObject {
         let object: Conversation
         if let root = dataAreaConversationsRoot() {
             object = makeConversationInDataArea(root: root, block)
+        } else if isOpeningDataArea {
+            // The launch is opening the data area (step 3, commit 3.5): its rules, without the main thread waiting.
+            object = makeConversationInDataArea(root: nil, block)
         } else {
             let tempObject = sdb.conversationMake {
                 $0.update(\.title, to: String(localized: "Conversation"))
@@ -139,6 +142,7 @@ class ConversationManager: NSObject {
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
         if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
+        if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, block: block) }
         guard var conv = conversation(identifier: identifier) else { return }
         block(&conv)
         sdb.conversationUpdate(object: conv)

@@ -136,7 +136,7 @@ struct FDConvReviewThirteenTests {
             check()
             #expect(h.store.tree.entry(id: edit.id)?.isErased == true, "the edit made in the second turn went with it")
             #expect(R9.liveEdits(of: target, h) == 1, "written again where the conversation ends: \(S.records(h.store.tree))")
-            h.reopen()
+            await h.reopen()
             check()
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
 

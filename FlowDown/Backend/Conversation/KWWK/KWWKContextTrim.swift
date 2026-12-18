@@ -41,6 +41,10 @@ final class KWWKContextTrim: @unchecked Sendable {
         var cutId: UUID?
         var made = false
         var overflow = false
+        /// Whether the request answers tool calls, read from the transcript before the holders of generated images go
+        /// after the results (`followsToolCalls`): the request then does not resend the turn (today's
+        /// `isImmediateFollowUpAfterToolCall`), with or without images (step 3, commit 3.5; the images fix's open point).
+        var followsToolCalls = false
     }
 
     /// Today's error for a first request that does not fit with nothing left to cut (`trimmedRequest`), never asked again.
@@ -64,6 +68,8 @@ final class KWWKContextTrim: @unchecked Sendable {
     private let lock = NSLock()
     private var cut: ContextCut?
     private var pending: Request?
+    /// `Request.followsToolCalls` of the last request the hook saw: kwwk asking again for it keeps it.
+    private var follows = false
 
     init(
         contextLength: Int, preservesThinking: Bool, historyCount: Int, systemParts: [String], tools: [ChatRequestBody.Tool],
@@ -86,14 +92,19 @@ final class KWWKContextTrim: @unchecked Sendable {
     /// counts them as they are sent (only for a model with `.visual`); a transcript without them is left as it is. A first
     /// request of a turn that does not fit with nothing left to cut goes on as it is, marked to fail (`takeRequest`).
     func transform(_ messages: [KWWKAI.Message]) async -> [KWWKAI.Message] {
+        // Read before the holders, which go after the results.
+        let followsToolCalls = Self.followsToolCalls(messages)
         let sent = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: capabilities)
         let previous = lock.withLock { cut }
         let result = await Task.detached(priority: .userInitiated) { [self] in trimmed(sent, reusing: previous) }.value
         if result.overflow {
-            // Read before the holders, which go after the results: a follow-up after tool calls still goes out whole.
-            if !Self.followsToolCalls(messages) {
+            // A follow-up after tool calls still goes out whole.
+            if !followsToolCalls {
                 Logger.model.errorFile("[KWWK] the first request of the turn does not fit and nothing can be left out: the turn fails")
-                lock.withLock { pending = Request(cutId: previous?.id, overflow: true) }
+                lock.withLock {
+                    pending = Request(cutId: previous?.id, overflow: true)
+                    follows = false
+                }
                 return messages
             }
             Logger.model.errorFile("[KWWK] a request after tool calls does not fit and nothing can be left out: sent whole")
@@ -101,7 +112,8 @@ final class KWWKContextTrim: @unchecked Sendable {
         let made = result.cut.map { $0.id != previous?.id } ?? false
         lock.withLock {
             cut = result.cut
-            pending = Request(cutId: result.cut?.id, made: made)
+            pending = Request(cutId: result.cut?.id, made: made, followsToolCalls: followsToolCalls)
+            follows = followsToolCalls
         }
         if made, let cut = result.cut {
             Logger.model.infoFile("[KWWK] context cut: left out \(cut.evictedCount) messages, note \(cut.note == nil ? "skipped" : "added")")
@@ -115,7 +127,7 @@ final class KWWKContextTrim: @unchecked Sendable {
     func takeRequest() -> Request {
         lock.withLock {
             defer { pending = nil }
-            return pending ?? Request(cutId: cut?.id)
+            return pending ?? Request(cutId: cut?.id, followsToolCalls: follows)
         }
     }
 

@@ -52,7 +52,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // The 6.0 path (switch on): the data area opened (step 2's files moved first, before any package is touched), then
         // the files of conversations deleted before the app could remove them, then the conversation files listed for the
         // conversation list (step 3), all off the main thread.
-        if ConversationSessionManager.usesConversationFile() { ConversationManager.listConversationFilesAtLaunch() }
+        if ConversationSessionManager.usesConversationFile() {
+            // The main thread never waits for the files of the data area (step 3, commit 3.5): a wait left on it asserts in
+            // DEBUG (not in tests, which wait on purpose to check what was written) and is timed.
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { DataAreaQueue.forbidsMainThreadWaits = true }
+            ConversationManager.listConversationFilesAtLaunch()
+        }
         DatabaseShrinkScheduler.install()
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()

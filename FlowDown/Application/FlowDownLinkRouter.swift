@@ -61,9 +61,24 @@ enum FlowDownLinkRouter {
 
     static func open(_ target: ConversationLink.Target, referencingView: UIView?) {
         let conversationID = target.conversationID
+        // The 6.0 path in a data area (step 3, commit 3.5): a link that comes while the launch lists the conversation
+        // files waits for them, rather than not finding a conversation that has no row.
+        if AppEnvironment.isBootstrapped, ConversationManager.shared.isListingConversationFiles {
+            Logger.ui.infoFile("conversation link waits for the conversation files to be listed: \(conversationID)")
+            return ConversationManager.shared.whenConversationFilesListed { open(target, referencingView: referencingView) }
+        }
         guard conversationExists(conversationID) else {
             Logger.ui.infoFile("conversation link target is unavailable: \(conversationID)")
             Indicator.present(title: "Conversation Not Found", message: "It may have been deleted.", preset: .error, referencingView: referencingView)
+            return
+        }
+        if target.messageID != nil, let engine = ConversationSessionManager.shared.session(for: conversationID).engine, engine.isOpening {
+            // Its file opens off the main thread: the message is looked for once it is open.
+            Logger.ui.infoFile("message link waits for the conversation's file to open: \(conversationID)")
+            Task { @MainActor in
+                await engine.waitUntilOpen()
+                open(target, referencingView: referencingView)
+            }
             return
         }
         var focusedMessage: Message.ID?

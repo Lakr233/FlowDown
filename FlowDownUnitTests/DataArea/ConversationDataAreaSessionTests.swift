@@ -87,6 +87,8 @@ struct ConversationDataAreaSessionTests {
             #expect(sdb.conversationWith(identifier: id) == nil, "no row")
             #expect(Self.listed(id)?.title == "Template", "listed at once")
             #expect(manager.conversationExists(id))
+            // Its session (made with it) opens off the main thread, then writes its system prompt.
+            await ConversationSessionManager.shared.session(for: id).waitUntilOpen()
             try await DataAreaQueue.conversation(id).perform {}
             let package = FDConvStore.packageURL(conversationId: id, creation: conversation.creation, root: area.root)
             let made = try ConvArea.contents(package)
@@ -94,6 +96,7 @@ struct ConversationDataAreaSessionTests {
             #expect(ConvArea.metas(made) == [[ConversationInfo.Key.iconEmoji: .string("🦊")]], "the emoji as the character, no picture")
 
             let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
             let engine = try #require(session.engine)
             #expect(engine.store.packageURL == package)
             #expect(engine.store.info.title == "Template")
@@ -123,6 +126,7 @@ struct ConversationDataAreaSessionTests {
 
             Self.close(id)
             let reopened = ConversationSessionManager.shared.session(for: id)
+            await reopened.waitUntilOpen()
             #expect(reopened.engine?.store.info == ConversationInfo(title: "Renamed", icon: .emoji("🐼"), isFavorite: true))
             manager.deleteConversation(identifier: id)
             try await DataAreaQueue.conversation(id).perform {}
@@ -137,6 +141,7 @@ struct ConversationDataAreaSessionTests {
             let conversation = manager.createNewConversation { $0.update(\.title, to: "To delete") }
             let id = conversation.id
             let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
             ConvTest.append(session, .user, "hello")
             session.save()
             let engine = try #require(session.engine)
@@ -183,6 +188,7 @@ struct ConversationDataAreaSessionTests {
             let conversation = manager.createNewConversation { $0.update(\.title, to: "Watched") }
             let id = conversation.id
             let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
             ConvTest.append(session, .user, "from here")
             session.save()
             let engine = try #require(session.engine)
@@ -241,6 +247,7 @@ struct ConversationDataAreaSessionTests {
             manager.scanAll()
 
             let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
             let engine = try #require(session.engine)
             try await ConvTest.waitUntil(timeout: .seconds(10)) { engine.store.tree.entry(id: "theirs") != nil }
             #expect(engine.store.tree.entry(id: "ours") != nil)
@@ -267,6 +274,7 @@ struct ConversationDataAreaSessionTests {
             let placeholder = try F.placeholder(for: package)
 
             let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
             let waiting = try #require(session.engine)
             #expect(waiting.isWaitingForDownload)
             #expect(area.downloads.all.contains(package.lastPathComponent), "its download is asked for")
@@ -321,6 +329,7 @@ struct ConversationDataAreaSessionTests {
 
             // Opened: its file, by the creation time the header gave.
             let session = ConversationSessionManager.shared.session(for: kept)
+            await session.waitUntilOpen()
             #expect(session.engine?.store.info.title == "From the file")
             Self.close(kept)
         }

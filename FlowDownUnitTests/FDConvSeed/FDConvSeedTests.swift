@@ -215,7 +215,7 @@ final class FDSeedPipeline {
     }
 
     @discardableResult
-    private func makeConversation(_ scenario: String, model: ModelManager.ModelIdentifier, title: String? = nil, autoRename: Bool = false, icon: String? = nil) -> ConversationSession {
+    private func makeConversation(_ scenario: String, model: ModelManager.ModelIdentifier, title: String? = nil, autoRename: Bool = false, icon: String? = nil) async -> ConversationSession {
         let conversation = ConversationManager.shared.createNewConversation {
             if let title { $0.update(\.title, to: title) } else if !autoRename { $0.update(\.title, to: "Seed \(scenario)") }
             $0.update(\.modelId, to: model)
@@ -224,11 +224,12 @@ final class FDSeedPipeline {
         }
         createdByRun.insert(conversation.id)
         entries.append(.init(scenario: scenario, id: conversation.id, writer: "pipeline"))
-        return attach(conversation.id, model: model)
+        return await attach(conversation.id, model: model)
     }
 
-    private func attach(_ id: Conversation.ID, model: ModelManager.ModelIdentifier) -> ConversationSession {
+    private func attach(_ id: Conversation.ID, model: ModelManager.ModelIdentifier) async -> ConversationSession {
         let session = ConversationSessionManager.shared.session(for: id)
+        await session.waitUntilOpen()
         session.models.chat = model
         let gate = session.toolApprovalGate
         approvalSubscriptions[id] = gate.pendingRequest.compactMap { $0 }.sink { [weak self, weak session] request in
@@ -245,10 +246,10 @@ final class FDSeedPipeline {
     }
 
     /// The app quit and opened again: a fresh session read from storage.
-    private func relaunch(_ session: ConversationSession, model: ModelManager.ModelIdentifier) -> ConversationSession {
+    private func relaunch(_ session: ConversationSession, model: ModelManager.ModelIdentifier) async -> ConversationSession {
         let id = session.id
         ConversationSessionManager.shared.invalidateSession(for: id)
-        return attach(id, model: model)
+        return await attach(id, model: model)
     }
 
     /// One turn as the composer sends it, waiting for the pipeline to finish.
@@ -261,12 +262,15 @@ final class FDSeedPipeline {
         let finished = ConvTest.Flag()
         session.doInfere(modelID: model, inputObject: .init(text: text, attachments: attachments, options: [.tools: .bool(tools)])) { finished.value = true }
         try await ConvTest.waitUntil(timeout: timeout, pollInterval: .milliseconds(50)) { finished.value }
+        // The file work the main thread handed to the conversation's queue (step 3, commit 3.5).
+        try await DataAreaQueue.conversation(session.id).perform {}
         return session.messages.last { $0.role == .assistant }
     }
 
     private func settle(_ session: ConversationSession) async throws {
         try await ConvTest.waitUntil(timeout: .seconds(30), pollInterval: .milliseconds(50)) { session.currentTask == nil }
         try await Task.sleep(for: .milliseconds(300))
+        try await DataAreaQueue.conversation(session.id).perform {}
     }
 
     private func hints(_ session: ConversationSession) -> [String] { session.messages.filter { $0.role == .hint }.map(\.document) }
@@ -274,7 +278,7 @@ final class FDSeedPipeline {
     // MARK: Scenarios through the pipeline
 
     private func chatZH() async throws -> Conversation.ID {
-        let session = makeConversation("chat-zh", model: models.chat, icon: "\u{1F4DA}")
+        let session = await makeConversation("chat-zh", model: models.chat, icon: "\u{1F4DA}")
         try await send(session, "[seed:chat-zh] " + text("chat_zh_markdown").prompt, model: models.chat)
         try await send(session, "[seed:chat-zh] Now in English: " + text("chat_en").prompt, model: models.chat)
         try await send(session, "[seed:chat-zh] \u{8C22}\u{8C22}\u{FF0C}\u{5C31}\u{5230}\u{8FD9}\u{91CC}\u{5427}\u{3002}", model: models.chat)
@@ -284,14 +288,14 @@ final class FDSeedPipeline {
     }
 
     private func reasoning() async throws -> Conversation.ID {
-        let session = makeConversation("reasoning", model: models.reasoner, icon: "\u{1F9E0}")
+        let session = await makeConversation("reasoning", model: models.reasoner, icon: "\u{1F9E0}")
         try await send(session, "[seed:reasoning] " + text("reasoner_zh").prompt, model: models.reasoner)
         try await send(session, "[seed:reasoning] " + text("reasoner_en").prompt, model: models.reasoner)
         return session.id
     }
 
     private func edgeText() async throws {
-        let session = makeConversation("edge-text", model: models.chat)
+        let session = await makeConversation("edge-text", model: models.chat)
         let turns = [
             "[seed:edge-text] Say hello in Arabic and Hebrew \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{05E9}\u{05DC}\u{05D5}\u{05DD} with emoji \u{1F30D}\u{2728}",
             "[seed:edge-text] Just a thumbs up please.",
@@ -304,19 +308,19 @@ final class FDSeedPipeline {
     }
 
     private func longReply() async throws {
-        let session = makeConversation("long-reply", model: models.chat)
+        let session = await makeConversation("long-reply", model: models.chat)
         try await send(session, "[seed:long-reply] Write the longest answer you can about storage engines.", model: models.chat, timeout: .seconds(300))
     }
 
     private func parallelTools() async throws {
-        let session = makeConversation("parallel-tools", model: models.chat, icon: "\u{1F6E0}\u{FE0F}")
+        let session = await makeConversation("parallel-tools", model: models.chat, icon: "\u{1F6E0}\u{FE0F}")
         approvalPolicy = { _ in .approve }
         defer { approvalPolicy = { _ in .deny } }
         try await send(session, "[seed:parallel-tools] Check my other chats, open photo.jpg and alpha.png from my shared folder, and read notaurl.", model: models.chat, tools: true)
     }
 
     private func toolFailures() async throws {
-        let session = makeConversation("tool-failures", model: models.reasoner)
+        let session = await makeConversation("tool-failures", model: models.reasoner)
         // The script tool shows its code on the approval card; the calendar tool does not.
         approvalPolicy = { $0.code != nil ? .approve : .deny }
         defer { approvalPolicy = { _ in .deny } }
@@ -325,7 +329,7 @@ final class FDSeedPipeline {
     }
 
     private func toolCancel() async throws {
-        let session = makeConversation("tool-cancel", model: models.chat)
+        let session = await makeConversation("tool-cancel", model: models.chat)
         approvalPolicy = { _ in .cancel }
         defer { approvalPolicy = { _ in .deny } }
         try await send(session, "[seed:tool-cancel] Run the long job in a script.", model: models.chat, tools: true)
@@ -333,25 +337,25 @@ final class FDSeedPipeline {
     }
 
     private func toolRoundLimit() async throws {
-        let session = makeConversation("tool-round-limit", model: models.chat)
+        let session = await makeConversation("tool-round-limit", model: models.chat)
         try await send(session, "[seed:tool-round-limit] Keep reading the bad-url pages until one works.", model: models.chat, tools: true, timeout: .seconds(600))
     }
 
     private func generatedImage() async throws {
-        let session = makeConversation("generated-image", model: models.chat, icon: "\u{1F3A8}")
+        let session = await makeConversation("generated-image", model: models.chat, icon: "\u{1F3A8}")
         try await send(session, "[seed:generated-image] Draw a soft gradient.", model: models.chat)
         try await send(session, "[seed:generated-image] Another one, no caption this time.", model: models.chat)
     }
 
     private func errors() async throws {
-        let session = makeConversation("errors", model: models.chat)
+        let session = await makeConversation("errors", model: models.chat)
         try await send(session, "[seed:errors] First try (the server answers HTTP 500).", model: models.chat)
         try await send(session, "[seed:errors] Second try (the stream breaks after some thinking).", model: models.chat)
         try await send(session, "[seed:errors] Third try.", model: models.chat)
     }
 
     private func cancelStream() async throws {
-        let session = makeConversation("cancel-stream", model: models.chat)
+        let session = await makeConversation("cancel-stream", model: models.chat)
         session.models.chat = models.chat
         let finished = ConvTest.Flag()
         session.doInfere(modelID: models.chat, inputObject: .init(text: "[seed:cancel-stream] Tell me a very long story.", options: [.tools: .bool(false)])) { finished.value = true }
@@ -360,11 +364,12 @@ final class FDSeedPipeline {
         }
         session.cancelCurrentTask {}
         try await ConvTest.waitUntil(timeout: .seconds(60), pollInterval: .milliseconds(50)) { finished.value }
+        try await DataAreaQueue.conversation(session.id).perform {}
         note(session.id, "Cancelled mid-stream; the server kept the connection open with keep-alive comments.")
     }
 
     private func retryRestore() async throws {
-        let session = makeConversation("retry-restore", model: models.chat)
+        let session = await makeConversation("retry-restore", model: models.chat)
         let first = try await send(session, "[seed:retry-restore] Explain why databases use a journal.", model: models.chat)
         var reply = try #require(first)
         for _ in 0 ..< 3 {
@@ -387,7 +392,7 @@ final class FDSeedPipeline {
     }
 
     private func editDelete() async throws {
-        let session = makeConversation("edit-delete", model: models.chat)
+        let session = await makeConversation("edit-delete", model: models.chat)
         for index in 1 ... 4 { try await send(session, "[seed:edit-delete] Message \(index).", model: models.chat) }
         let replies = session.messages.filter { $0.role == .assistant }
         let users = session.messages.filter { $0.role == .user && !session.isAttachmentHolder($0) }
@@ -423,7 +428,7 @@ final class FDSeedPipeline {
     }
 
     private func attachmentsVision() async throws {
-        let session = makeConversation("attachments-vision", model: models.chat, icon: "\u{1F5BC}\u{FE0F}")
+        let session = await makeConversation("attachments-vision", model: models.chat, icon: "\u{1F5BC}\u{FE0F}")
         let attachments = try await [
             imageAttachment(FDSeedMedia.photoJPEG(seed: 21, width: 1024, height: 768, label: "photo")),
             imageAttachment(FDSeedMedia.alphaPNG(seed: 22, side: 384, label: "alpha")),
@@ -436,7 +441,7 @@ final class FDSeedPipeline {
     }
 
     private func attachmentsText() async throws {
-        let session = makeConversation("attachments-text", model: models.textOnly)
+        let session = await makeConversation("attachments-text", model: models.textOnly)
         let notesURL = workDirectory.appendingPathComponent("meeting-notes.txt")
         try "Meeting notes\n\n- Ship the converter preview\n- Collect legacy databases from testers\n- \u{786E}\u{8BA4}\u{8FC1}\u{79FB}\u{987A}\u{5E8F}\n".write(to: notesURL, atomically: true, encoding: .utf8)
         let notes = try #require(RichEditorView.Object.Attachment(file: notesURL, storage: editorStorage))
@@ -453,7 +458,7 @@ final class FDSeedPipeline {
     }
 
     private func promptCacheTrim() async throws {
-        var session = makeConversation("prompt-cache-trim", model: models.small)
+        var session = await makeConversation("prompt-cache-trim", model: models.small)
         let trimmed = String(localized: "Some messages have been removed to fit the model context length.")
         let reset = PromptCacheResetReason.contextTrimmed.hintText
         var turn = 0
@@ -465,7 +470,7 @@ final class FDSeedPipeline {
         try await next()
         // With no request sent in this session yet, a new cut shows the trim hint; in the same session it is a cache reset.
         for _ in 0 ..< 4 where !hints(session).contains(trimmed) {
-            session = relaunch(session, model: models.small)
+            session = await relaunch(session, model: models.small)
             try await next()
         }
         for _ in 0 ..< 3 where !hints(session).contains(reset) { try await next() }
@@ -473,7 +478,7 @@ final class FDSeedPipeline {
     }
 
     private func promptCacheReset() async throws {
-        let session = makeConversation("prompt-cache-reset", model: models.chat)
+        let session = await makeConversation("prompt-cache-reset", model: models.chat)
         try await send(session, "[seed:prompt-cache-reset] First turn.", model: models.chat, tools: true)
         try await send(session, "[seed:prompt-cache-reset] Second turn on another model.", model: models.chatAlt, tools: true)
         try await send(session, "[seed:prompt-cache-reset] Third turn without tools.", model: models.chatAlt, tools: false)
@@ -481,7 +486,7 @@ final class FDSeedPipeline {
     }
 
     private func autoRename() async throws {
-        let session = makeConversation("auto-rename", model: models.chat, autoRename: true)
+        let session = await makeConversation("auto-rename", model: models.chat, autoRename: true)
         try await send(session, "[seed:auto-rename] " + text("chat_en").prompt, model: models.chat)
         note(session.id, "Created with the default title; renamed by the metadata tool call (save_conversation_metadata) after the first reply.")
     }
@@ -498,7 +503,7 @@ final class FDSeedPipeline {
         entries.append(.init(scenario: "template", id: id, writer: "pipeline", notes: ["Created by ChatTemplateManager.createConversationFromTemplate (not inheriting the app prompt, so the app's system row is deleted), then one turn; the conversation was renamed by the metadata call."]))
         hintItems[String(localized: "This conversation is based on the template: \(template.name).")] = "conv:template"
         ConversationManager.shared.editConversation(identifier: id) { $0.update(\.modelId, to: self.models.chat) }
-        let session = attach(id, model: models.chat)
+        let session = await attach(id, model: models.chat)
         try await settle(session)
         try await send(session, "[seed:template] Bonjour ! Comment \u{00E7}a va ?", model: models.chat)
     }
@@ -571,6 +576,7 @@ final class FDSeedPipeline {
         createdByRun.insert(conversation.id)
         manager.scanAll()
         let session = ConversationSessionManager.shared.session(for: conversation.id)
+        await session.waitUntilOpen()
         session.appendNewMessage(role: .assistant) { $0.update(\.document, to: Self.guideText) }
         session.save()
         session.notifyMessagesDidChange()

@@ -145,7 +145,7 @@ struct FDConvReviewFourteenTests {
             try await A.waitIdle(h)
             #expect(E.rows(h) == continued, "the conversation that went on stays: \(h.rows)")
             #expect(R12.toolRecords(h).count == 2 * rounds, "\(A.liveRecords(h))")
-            h.reopen()
+            await h.reopen()
             #expect(E.rows(h) == continued, "\(h.rows)")
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
 
@@ -419,7 +419,7 @@ struct FDConvReviewFourteenTests {
             }
             check()
             #expect(R9.liveEdits(of: target, h) == 1, "written again where the conversation ends: \(S.records(h.store.tree))")
-            h.reopen()
+            await h.reopen()
             check()
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
 

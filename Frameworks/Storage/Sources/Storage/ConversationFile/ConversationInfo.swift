@@ -161,11 +161,12 @@ public extension FDConvStore {
     /// `describe` for a conversation no store is open for (the conversation list changes one that is not shown): on its
     /// queue, without waiting (`DataAreaQueue.enqueue`), its package opened there (made when it has none:
     /// converted from `storage`'s rows when it has some, else empty) and the records appended to it. `completion` runs on
-    /// the queue once the file is written, with the error when it could not be. A store opened later on the main thread
-    /// waits for the queue (`open`), and so reads them.
+    /// the queue once the file is written, with the error when it could not be. A store opened later opens on the same
+    /// queue (`open`), and so reads them. `root` is resolved there: while the app's data area is being opened (the
+    /// launch, step 3, commit 3.5) the queue waits for it, not the caller.
     static func describe(
-        _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date, root: URL, storage: Storage? = nil,
-        localModels: [String: String] = [:], completion: (@Sendable (Error?) -> Void)? = nil,
+        _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date, root: @autoclosure @escaping @Sendable () throws -> URL,
+        storage: Storage? = nil, localModels: [String: String] = [:], completion: (@Sendable (Error?) -> Void)? = nil,
     ) {
         guard !change.isEmpty else {
             completion?(nil)
@@ -176,7 +177,7 @@ public extension FDConvStore {
         DataAreaQueue.conversation(id).enqueue {
             do {
                 let store = try openOnQueue(
-                    id: id, conversationId: conversationId, creation: creation, root: root, storage: rows.storage, localModels: localModels, now: { Date() },
+                    id: id, conversationId: conversationId, creation: creation, root: root(), storage: rows.storage, localModels: localModels, now: { Date() },
                 )
                 try store.describe(change, iconPicture: iconPicture)
                 completion?(nil)

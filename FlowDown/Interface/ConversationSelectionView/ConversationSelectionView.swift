@@ -12,9 +12,15 @@ private final class GroundedTableView: UITableView {
 class ConversationSelectionView: UIView, UITableViewDelegate {
     let tableView: UITableView
     let dataSource: UITableViewDiffableDataSource<Date, Conversation.ID>
+    /// Shown while the 6.0 launch prepares the data area and lists conversation files (step 3, commit 3.5).
+    let loadingIndicator = UIActivityIndicatorView(style: .medium).with {
+        $0.hidesWhenStopped = true
+        $0.isUserInteractionEnabled = false
+    }
     var cancellables: Set<AnyCancellable> = []
     /// Last selection scrolled to, so list refreshes do not yank the user's scroll position.
     private var lastRevealedSelection: Conversation.ID?
+    private var waitingForListing = false
 
     init() {
         tableView = GroundedTableView(frame: .zero, style: .plain).with {
@@ -35,7 +41,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
         super.init(frame: .zero)
         tableView.delegate = self
         addSubview(tableView)
+        addSubview(loadingIndicator)
         tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
+        loadingIndicator.snp.makeConstraints { $0.center.equalToSuperview() }
         updateDataSource()
 
         Publishers.CombineLatest(ConversationManager.shared.conversations, ChatSelection.shared.selection)
@@ -70,10 +78,27 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
     }
 
     func updateDataSource() {
+        // While the launch opens the data area and lists conversation files (step 3, commit 3.5), show the loading
+        // indicator and fill the list once the area is ready, without creating a placeholder conversation.
+        if ConversationManager.shared.isListingConversationFiles {
+            if dataSource.snapshot().numberOfItems > 0 {
+                dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
+            }
+            loadingIndicator.startAnimating()
+            if !waitingForListing {
+                waitingForListing = true
+                ConversationManager.shared.whenConversationFilesListed { [weak self] in
+                    guard let self else { return }
+                    waitingForListing = false
+                    updateDataSource()
+                }
+            }
+            return
+        }
+        loadingIndicator.stopAnimating()
         let list = ConversationManager.shared.conversations.value.values
         guard !list.isEmpty else {
-            // Not while the launch lists the conversation files (step 3): the list is not whole yet.
-            if !ConversationManager.shared.isListingConversationFiles { _ = ConversationManager.shared.initialConversation() }
+            _ = ConversationManager.shared.initialConversation()
             return
         }
         var snapshot = NSDiffableDataSourceSnapshot<Date, Conversation.ID>()

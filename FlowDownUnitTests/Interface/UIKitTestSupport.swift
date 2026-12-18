@@ -30,7 +30,9 @@ func withTemporarySession(prefix: String = "Interface", _ body: @MainActor (Conv
     try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
     let conversation = sdb.conversationMake { $0.update(\.title, to: "\(prefix) \(UUID().uuidString.prefix(8))") }
     defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-    try await body(ConversationSessionManager.shared.session(for: conversation.id))
+    let session = ConversationSessionManager.shared.session(for: conversation.id)
+    await session.waitUntilOpen()
+    try await body(session)
 }
 
 @MainActor

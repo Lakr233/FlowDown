@@ -151,6 +151,8 @@ struct FDConvStreamingTests {
                 let finished = h.send("Tell me more.")
                 try await Self.waitForPartial(h)
                 if background { S.goToBackgroundAndBack() }
+                // What the main thread handed to the conversation's queue reaches the disk first (step 3, commit 3.5).
+                try await h.settle()
                 let manager = FileManager.default
                 let package = h.store.packageURL
                 let crashed = manager.temporaryDirectory.appendingPathComponent("crashed-\(UUID().uuidString)", isDirectory: true)
@@ -174,12 +176,12 @@ struct FDConvStreamingTests {
                 try manager.copyItem(at: crashed, to: package)
 
                 let expected = ["user Hello.", "assistant Hi.", "user Tell me more.", "assistant Partial"]
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
                 #expect(h.records.filter { $0.hasPrefix("assistant") } == ["assistant stop Hi.", "assistant aborted thinking[Let me think.] Partial"], "\(h.records)")
                 #expect(h.store.tree.entry(id: draft.id) != nil)
                 #expect(!manager.fileExists(atPath: h.store.replyDraftURL.path))
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
                 #expect(h.records.filter { $0.hasPrefix("assistant") }.count == 2, "\(h.records)")
                 #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))

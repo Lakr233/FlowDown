@@ -59,6 +59,7 @@ struct FDConvPromptCacheTests {
         let finished = ConvTest.Flag()
         h.session.doInfere(modelID: modelID, inputObject: .init(text: text, options: [.tools: .bool(tools)])) { finished.value = true }
         try await ConvTest.waitUntil(timeout: .seconds(60)) { finished.value }
+        try await h.settle()
     }
 
     /// Retry from the message menu, with the composer's tools on as today's test sends it.
@@ -288,7 +289,7 @@ struct FDConvPromptCacheTests {
             #expect(Self.hints(h) == [Self.toolsChanged])
             #expect(h.script.bodies.count == 4)
             for body in h.script.bodies { #expect(!String(decoding: body, as: UTF8.self).contains("Inference cache reset")) }
-            h.reopen()
+            await h.reopen()
             #expect(Self.hints(h) == [Self.toolsChanged], "\(h.rows)")
             try await Self.send(h, "One more.", tools: true)
             // Nothing was sent since the reopen, so there is nothing to compare with.
@@ -308,7 +309,7 @@ struct FDConvPromptCacheTests {
         try await S.run(capabilities: [], context: .short_4k, script: script) { h in
             try await Self.send(h, Self.long("Topic A"))
             try await Self.send(h, Self.long("Topic B"))
-            h.reopen()
+            await h.reopen()
 
             // Nothing was sent since the reopen, so there is nothing to compare with: the trim hint says what happened.
             try await Self.send(h, Self.long("Topic C"))
@@ -365,7 +366,7 @@ struct FDConvPromptCacheTests {
             #expect(h.records.count == 2 && h.records.last?.hasPrefix("assistant error ") == true, "\(h.records)")
             #expect(S.replies(h.store.tree).last?.errorMessage == error)
             #expect(Self.hints(h).isEmpty)
-            h.reopen()
+            await h.reopen()
             #expect(ReplyErrorDocument.description(in: h.session.messages.last?.document ?? "") == error, "\(h.rows)")
 
             // The next message goes out with the long one left out, as today: the trim hint, as nothing was sent before.

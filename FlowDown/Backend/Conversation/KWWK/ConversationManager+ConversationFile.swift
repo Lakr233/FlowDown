@@ -21,17 +21,43 @@ extension ConversationManager {
 
     /// Duplicate on the 6.0 path: a conversation row like the original's (\"… Copy\", as today names it), and a copy of
     /// its file under the copy's id and creation time (`FDConvStore.duplicate`); no message row is copied. In a data area
-    /// the copy gets no row (`duplicateConversationInDataArea`).
+    /// the copy gets no row, and is made on the queues without the main thread waiting (`duplicateConversationInDataArea`,
+    /// step 3, commit 3.5).
     func duplicateConversationFile(identifier: Conversation.ID) -> FileDuplicate {
         guard usesConversationFile(identifier), let source = conversation(identifier: identifier) else { return .noFile }
         let root: URL
-        do { root = try FDConvSession.packageRoot() } catch {
+        switch FDConvSession.rootState() {
+        case let .ready(known): root = known
+        case .opening:
+            // The launch is opening the data area: whether a conversation the list has no file for has one cannot be told
+            // without waiting; no copy, rather than one of rows it may have outgrown (review item 7).
+            guard files.known(identifier) == .described || ConversationSessionManager.shared.cachedSession(for: identifier)?.engine != nil else {
+                Logger.app.errorFile("[KWWK] duplicate: the data area is still being opened, \(identifier) is not copied")
+                return .failed
+            }
+            return duplicateConversationInDataArea(source, root: nil)
+        case .unavailable:
             // Whether it has a file cannot be told: no copy, rather than one of rows it may have outgrown (review item 7).
-            Logger.app.errorFile("[KWWK] duplicate: no folder for conversation files: \(error)")
+            Logger.app.errorFile("[KWWK] duplicate: no folder for conversation files")
             return .failed
         }
+        if DataAreaRegistry.area(containing: root) != nil {
+            if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine {
+                guard engine.isOpening || engine.openError == nil else { return .failed }
+            } else if files.known(identifier) != .described {
+                // A conversation the list knows no file of: as before, rows only when it has no package. The look is the
+                // item's resource values (no coordinated access), timed.
+                let found = DataAreaQueue.timingMainThreadWait("look for the file of conversation \(identifier)") {
+                    FDConvStore.hasPackage(conversationId: identifier, creation: source.creation, root: root)
+                }
+                guard found else { return .noFile }
+            }
+            return duplicateConversationInDataArea(source, root: root)
+        }
+        // Step 2's folder (no data area: tests): the original's store, waited for as before (an engine still opening has
+        // none yet: the file is opened here, after its opening on the conversation's queue).
         let store: FDConvStore
-        if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine {
+        if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine, !engine.isOpening {
             guard engine.openError == nil else { return .failed }
             store = engine.store
         } else {
@@ -41,7 +67,6 @@ extension ConversationManager {
                 return .failed
             }
         }
-        if DataAreaRegistry.area(containing: root) != nil { return duplicateConversationInDataArea(source, store: store, root: root) }
         let copy = sdb.conversationMake { conversation in
             conversation.update(\.title, to: String(localized: "\(source.title) Copy"))
             conversation.update(\.icon, to: source.icon)
@@ -79,9 +104,20 @@ extension ConversationManager {
     /// come off says the row was never marked, so it never has the file removed, even once a sign-out took the row
     /// (review of commit 9, L-b).
     func deleteConversationAndFile(identifier: Conversation.ID) {
+        // Never waits for the data area (step 3, commit 3.5): while it is being opened the conversation leaves the list at
+        // once, and the delete is done once the folder is known.
+        if isOpeningDataArea {
+            Logger.app.infoFile("[KWWK] the delete of \(identifier) waits for the data area to open")
+            files.deleted(identifier)
+            scanAll()
+            return whenDataAreaOpened { [self] in deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting()) }
+        }
+        deleteConversationAndFile(identifier: identifier, root: FDConvSession.packageRootWithoutWaiting())
+    }
+
+    private func deleteConversationAndFile(identifier: Conversation.ID, root: URL?) {
         let session = ConversationSessionManager.shared.cachedSession(for: identifier)
-        let root = try? FDConvSession.packageRoot()
-        var package = session?.engine?.store.packageURL
+        var package = session?.engine.flatMap { $0.isOpening ? nil : $0.store.packageURL }
         if package == nil, let creation = conversation(identifier: identifier)?.creation, let root {
             package = FDConvStore.packageURL(conversationId: identifier, creation: creation, root: root)
         }

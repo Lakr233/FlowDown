@@ -48,7 +48,7 @@ struct FDConvCoverageTests {
             let rows = h.rows
             #expect(rows.count == 3 && rows.prefix(2) == ["user Say hello.", "assistant Hello"], "\(rows)")
             #expect(h.session.messages.last.map { ReplyErrorDocument.description(in: $0.document) != nil } == true, "\(rows)")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == rows, "\(h.rows)")
         }
     }
@@ -72,7 +72,7 @@ struct FDConvCoverageTests {
             let expected = ["user Say hello.", "assistant \(placeholder)", "hint \(Self.cancelled)"]
             #expect(h.rows == expected, "\(h.rows)")
             #expect(h.session.messages.first { $0.role == .assistant }?.reasoningContent == "Let me think.")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == expected, "\(h.rows)")
             #expect(h.session.messages.first { $0.role == .assistant }?.reasoningContent == "Let me think.")
         }
@@ -102,7 +102,7 @@ struct FDConvCoverageTests {
             #expect(records.first == "user Use the tool." && records.last == "hint \(Self.cancelled)", "\(records)")
             #expect(records.contains { $0.hasPrefix("assistant toolUse") }, "\(records)")
             let rows = h.rows
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == rows, "\(h.rows)")
 
             try await h.sendAndWait("Go on.", tools: true)
@@ -199,7 +199,7 @@ struct FDConvCoverageTests {
             try handle.seekToEnd()
             try handle.write(contentsOf: Data(#"{"type":"message","id":"torn0001","parentId":"#.utf8))
             try handle.close()
-            h.reopen()
+            await h.reopen()
             #expect(h.engine.openError == nil, "\(String(describing: h.engine.openError))")
             #expect(h.rows == rows, "\(h.rows)")
             try await h.sendAndWait("Again.")
@@ -212,7 +212,7 @@ struct FDConvCoverageTests {
             let contents = ConversationFileContents.parse(written)
             #expect(contents.skippedLineNumbers.count <= 1, "only the torn line is skipped: \(contents.skippedLineNumbers)")
             #expect(!ConversationTree(data: written).entries.contains { $0.id == "torn0001" })
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First.", "user Again.", "assistant Second."], "\(h.rows)")
         }
     }
@@ -230,7 +230,9 @@ struct FDConvCoverageTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.role == .assistant && $0.document == "Hello" } }
             S.goToBackgroundAndBack()
             try await ConvTest.waitUntil { h.records == ["user Say hello.", "assistant aborted Hello"] }
-            // Killed here: what is on disk now is what the next launch reads.
+            // Killed here: what is on disk now is what the next launch reads (once what the main thread handed to the
+            // conversation's queue is there, step 3, commit 3.5).
+            try await h.settle()
             let package = h.store.packageURL
             let killed = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-killed-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: killed) }
@@ -242,7 +244,7 @@ struct FDConvCoverageTests {
             try FileManager.default.removeItem(at: package)
             try FileManager.default.copyItem(at: killed, to: package)
 
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Say hello.", "assistant Hello"], "\(h.rows)")
             try await h.sendAndWait("Go on.")
             try await A.waitIdle(h)
@@ -283,7 +285,7 @@ struct FDConvCoverageTests {
             #expect(second != nil && firstReply != nil && secondReply != nil && firstReply! < second! && second! < secondReply!, "\(records)")
             #expect(P.hints(h) == [P.toolsChanged], "\(h.rows)")
 
-            h.reopen()
+            await h.reopen()
             try await h.sendAndWait("Once more.", tools: true)
             try await A.waitIdle(h)
             var bodies = h.script.bodies

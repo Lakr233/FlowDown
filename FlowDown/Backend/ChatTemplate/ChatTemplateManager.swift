@@ -213,6 +213,8 @@ class ChatTemplateManager {
     private func generateChatTemplate(from conversation: Conversation, using model: ModelManager.ModelIdentifier) async throws -> ChatTemplate {
         try Self.requireToolCallCapability(of: model)
         let session = ConversationSessionManager.shared.session(for: conversation.id)
+        // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; read once it is open.
+        await session.waitUntilOpen()
         let userMessages = session.messages.filter { $0.role == .user }
         let assistantMessages = session.messages.filter { $0.role == .assistant }
         guard !userMessages.isEmpty, !assistantMessages.isEmpty else {

@@ -168,7 +168,7 @@ struct FDConvReviewElevenTests {
             try await A.waitIdle(h)
             #expect(Self.rows(h) == ["user Read my notes.", "toolHint "], "\(h.rows)")
             #expect(A.liveRecords(h).filter { $0.hasPrefix("toolResult") || $0.contains(" calls ") }.count == 2, "\(A.liveRecords(h))")
-            h.reopen()
+            await h.reopen()
             #expect(Self.rows(h) == ["user Read my notes.", "toolHint "], "\(h.rows)")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty })
             try await h.sendAndWait("And another.", tools: true)
@@ -201,7 +201,7 @@ struct FDConvReviewElevenTests {
             #expect(Self.rows(h) == expected, "\(h.rows)")
             #expect(A.liveRecords(h).filter { $0.hasPrefix("toolResult") || $0.contains(" calls ") }.count == 2, "\(A.liveRecords(h))")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(Self.rows(h) == expected, "\(h.rows)")
 
             let second = try A.row(h, "user Second.").objectId
@@ -210,7 +210,7 @@ struct FDConvReviewElevenTests {
             try await A.waitIdle(h)
             #expect(Self.rows(h) == ["user Read my notes.", "toolHint "], "the turn above stays as it was: \(h.rows)")
             #expect(A.liveRecords(h).filter { $0.hasPrefix("toolResult") || $0.contains(" calls ") }.count == 2, "\(A.liveRecords(h))")
-            h.reopen()
+            await h.reopen()
             #expect(Self.rows(h) == ["user Read my notes.", "toolHint "], "\(h.rows)")
         }
     }
@@ -395,7 +395,7 @@ struct FDConvReviewElevenTests {
             let expected = ["user Name a fruit.", "hint \(cancelled)", "user Another fruit.", "assistant Two."]
             #expect(Self.rows(h) == expected, "\(h.rows)")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher: \(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(Self.rows(h) == expected, "\(h.rows)")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher after a reopen: \(h.rows)")
 
@@ -407,7 +407,7 @@ struct FDConvReviewElevenTests {
             // A's branch open (as tapping A left the file on commit 11's build): A shows with no switcher, never one
             // listing a reply of a later turn.
             try h.store.select(leaf: a)
-            h.reopen()
+            await h.reopen()
             #expect(Self.rows(h) == ["user Name a fruit.", "assistant A."], "\(h.rows)")
             #expect(try A.versions(h, "assistant A.").isEmpty, "no reply of a later turn is a version of A")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher: \(h.rows)")

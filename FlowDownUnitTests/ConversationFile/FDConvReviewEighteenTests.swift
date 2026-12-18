@@ -143,7 +143,7 @@ struct FDConvReviewEighteenTests {
                 #expect(h.rows == shown, "\(h.rows)")
                 #expect(A.liveRecords(h).contains("assistant toolUse  calls call_1"), "the retry stays: \(A.liveRecords(h))")
                 #expect(R12.noSwitcher(h))
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == shown, "\(h.rows)")
                 return
             }
@@ -153,7 +153,7 @@ struct FDConvReviewEighteenTests {
             #expect(h.store.tree.entry(id: stopId)?.isErased == true, "the stop hint goes")
             #expect(!A.liveRecords(h).contains("assistant toolUse  calls call_1"), "the call goes: \(A.liveRecords(h))")
             #expect(R12.noSwitcher(h))
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == shown, "\(h.rows)")
             #expect(R12.noSwitcher(h))
 

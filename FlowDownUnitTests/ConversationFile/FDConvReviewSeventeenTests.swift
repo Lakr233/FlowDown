@@ -313,7 +313,7 @@ struct FDConvReviewSeventeenTests {
             #expect(R12.noSwitcher(h))
             #expect(!A.liveRecords(h).contains("assistant toolUse  calls call_1"), "the call goes: \(A.liveRecords(h))")
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
-            h.reopen()
+            await h.reopen()
             #expect(E.rows(h) == shown, "\(h.rows)")
             #expect(R12.noSwitcher(h))
 

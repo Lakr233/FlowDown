@@ -99,9 +99,9 @@ struct FDConvReviewEightTests {
                 try await h.sendAndWait("After deleting it all.")
                 #expect(P.systemText(try #require(h.script.bodies.last)).contains(prompt))
 
-                h.reopen()
+                await h.reopen()
                 try await Self.deleteFromTheBottom(h)
-                h.reopen()
+                await h.reopen()
                 #expect(Self.basePromptRecords(h) == 1, "\(A.liveRecords(h))")
                 try await h.sendAndWait("After a reopen.")
                 #expect(P.systemText(try #require(h.script.bodies.last)).contains(prompt))
@@ -283,7 +283,7 @@ struct FDConvReviewEightTests {
             #expect(FDConvSession.removeDeletedPackages().isEmpty && Self.exists(package))
             try await h.sendAndWait("Still here?")
             #expect(h.rows == ["user Hello.", "assistant Done.", "user Still here?", "assistant Done."], "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant Done.", "user Still here?", "assistant Done."], "\(h.rows)")
             #expect(h.databaseRows.messages == 0)
         }
@@ -408,6 +408,8 @@ struct FDConvReviewEightTests {
                 }
                 S.goToBackgroundAndBack()
                 FDConvSession.afterBackgroundDraft = nil
+                // The copy is made on the conversation's queue, between the draft and the record (step 3, commit 3.5).
+                try await h.settle()
                 try #require(manager.fileExists(atPath: crashed.path))
                 h.script.release()
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
@@ -423,13 +425,13 @@ struct FDConvReviewEightTests {
                 try manager.copyItem(at: crashed, to: package)
 
                 let expected = ["user Hello.", "assistant Hi.", "user Tell me more.", "assistant Partial"]
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
                 let replies = h.store.tree.entries.filter { !$0.isErased && S.reply($0) != nil }.map(S.describe)
                 #expect(replies == ["assistant stop Hi.", "assistant aborted thinking[Let me think.] Partial"], "the reply is kept once: \(replies)")
                 #expect(try A.versions(h, "assistant Partial").isEmpty)
                 #expect(!manager.fileExists(atPath: h.store.replyDraftURL.path))
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
             }
         }
@@ -608,7 +610,7 @@ struct FDConvReviewEightTests {
             let b = try A.row(h, "assistant B.").objectId
             #expect(h.store.tree.activePath.contains { $0.id == b })
 
-            h.reopen()
+            await h.reopen()
             #expect(conversation() == ["user Name a fruit.", "assistant B."], "\(h.rows)")
             #expect(try A.versions(h, "assistant B.").isEmpty)
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
@@ -622,7 +624,7 @@ struct FDConvReviewEightTests {
             let users = A.userTexts(body)
             #expect(users.count == 2 && users.first?.contains("Name a fruit.") == true && users.last?.contains("And another.") == true, "\(users)")
             #expect(FDConvCoverageTests.assistantTexts(body) == ["B."], "\(FDConvCoverageTests.assistantTexts(body))")
-            h.reopen()
+            await h.reopen()
             #expect(conversation() == ["user Name a fruit.", "assistant B.", "user And another.", "assistant Next."], "\(h.rows)")
             #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "no switcher: \(h.rows)")
         }

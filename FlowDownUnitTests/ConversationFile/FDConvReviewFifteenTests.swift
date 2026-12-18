@@ -123,7 +123,7 @@ struct FDConvReviewFifteenTests {
             let expected = ["user First.", "assistant One.", "user Second."]
             #expect(R9.conversation(h) == expected, "the turn above stays: \(h.rows)")
             if sibling == .retry { #expect(try A.versions(h, "assistant One.") == ["Three."], "\(h.rows)") }
-            h.reopen()
+            await h.reopen()
             #expect(R9.conversation(h) == expected, "\(h.rows)")
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
 

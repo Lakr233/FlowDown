@@ -3,20 +3,23 @@ import os
 
 /// A serial background queue for file work: one per conversation (`conversation(_:)`), so the reads and writes of a
 /// conversation's package happen in order and never on the main thread (Ato's review of step 2, §三; mapping section
-/// 四). A caller waits for the result (`run`), or awaits it (`run` async). `offMain` runs other file work off the main
-/// thread.
+/// 四). A caller hands work over and goes on (`enqueue`), awaits it (`perform`), or, off the main thread, waits for it
+/// (`run`). `offMain` runs other file work off the main thread.
 ///
-/// A caller on the main thread blocks until its work is done, as before this queue (the time the main thread waits is
-/// unchanged from step 2); what moved is where the work and its file coordination run. File presenters (commit 3) must
-/// use an operation queue of their own, never the main queue: a coordinated write here waits for every presenter of the
-/// item, and a presenter on the main queue would wait for the main thread, which waits for the write.
+/// The main thread never waits for this queue on the 6.0 path (step 3, commit 3.5; Ato 5711 item 1): a coordinated
+/// access can wait for iCloud for as long as it likes, and the main thread waiting for it froze the app. Its callers
+/// hand their work over or await it; `run` is for callers that are provably off the main thread, and asserts it in
+/// DEBUG once the app says the main thread must not wait (`forbidsMainThreadWaits`). A wait that is left on the main
+/// thread is timed (`timingMainThreadWait`): one longer than `slowMainThreadWait` logs its operation and how long it
+/// took. File presenters (commit 3) must use an operation queue of their own, never the main queue: a coordinated write
+/// here waits for every presenter of the item, and a presenter on the main queue would wait for the main thread.
 public final class DataAreaQueue: @unchecked Sendable {
     private let queue: DispatchQueue
     private static let key = DispatchSpecificKey<ObjectIdentifier>()
     private static let queues = OSAllocatedUnfairLock<[String: DataAreaQueue]>(initialState: [:])
 
     /// For file work that belongs to no conversation (listing a folder, reading a package's header, the data area's own
-    /// files), run from the main thread.
+    /// files).
     public static let shared = DataAreaQueue(label: "wiki.qaq.flowdown.data-area")
 
     public init(label: String) {
@@ -38,12 +41,71 @@ public final class DataAreaQueue: @unchecked Sendable {
     /// Whether the current code runs on this queue.
     public var isCurrent: Bool { DispatchQueue.getSpecific(key: Self.key) == ObjectIdentifier(self) }
 
-    /// Runs `work` on the queue and waits for it; at once when already on it. From the main thread the work runs at the
-    /// main thread's priority (no priority inversion while it waits).
-    public func run<T>(_ work: () throws -> T) throws -> T {
+    // MARK: The Main Thread
+
+    private static let mainThreadRules = OSAllocatedUnfairLock(initialState: MainThreadRules())
+
+    private struct MainThreadRules {
+        var forbidsWaits = false
+        var slowWait: TimeInterval = 0.1
+        var slowWaitLog: (@Sendable (String, TimeInterval) -> Void)?
+    }
+
+    /// The main thread must not wait for file work (the 6.0 path: the app sets it at launch with the development switch
+    /// on; tests set it). `run` on the main thread then asserts in DEBUG, naming its operation.
+    public static var forbidsMainThreadWaits: Bool {
+        get { mainThreadRules.withLock { $0.forbidsWaits } }
+        set { mainThreadRules.withLock { $0.forbidsWaits = newValue } }
+    }
+
+    /// A wait of the main thread longer than this is logged (`timingMainThreadWait`): 100 ms.
+    public static var slowMainThreadWait: TimeInterval {
+        get { mainThreadRules.withLock { $0.slowWait } }
+        set { mainThreadRules.withLock { $0.slowWait = newValue } }
+    }
+
+    /// Where a slow wait of the main thread is reported besides the log, with its operation and its duration in seconds
+    /// (tests).
+    public static var slowMainThreadWaitObserver: (@Sendable (String, TimeInterval) -> Void)? {
+        get { mainThreadRules.withLock { $0.slowWaitLog } }
+        set { mainThreadRules.withLock { $0.slowWaitLog = newValue } }
+    }
+
+    /// Runs `work`, timed when on the main thread: a wait longer than `slowMainThreadWait` logs `operation` and how long
+    /// the main thread waited (`[DataArea] the main thread waited <ms> ms for <operation>`). Every wait of the main thread
+    /// for file work that is left goes through here.
+    public static func timingMainThreadWait<T>(_ operation: @autoclosure () -> String, _ work: () throws -> T) rethrows -> T {
+        guard Thread.isMainThread else { return try work() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            let seconds = TimeInterval(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000_000
+            let rules = mainThreadRules.withLock { ($0.slowWait, $0.slowWaitLog) }
+            if seconds > rules.0 {
+                let name = operation()
+                Logger.database.errorFile("[DataArea] the main thread waited \(Int((seconds * 1000).rounded())) ms for \(name)")
+                rules.1?(name, seconds)
+            }
+        }
+        return try work()
+    }
+
+    // MARK: Running Work
+
+    /// Runs `work` on the queue and waits for it; at once when already on it. For callers off the main thread: on the
+    /// main thread it asserts in DEBUG once `forbidsMainThreadWaits` is set, and the wait is timed
+    /// (`timingMainThreadWait`), its work run at the main thread's priority (no priority inversion while it waits).
+    /// - Parameter operation: what the work is, for the assert and the log of a slow wait.
+    public func run<T>(_ operation: @autoclosure () -> String = "file work", _ work: () throws -> T) throws -> T {
         if isCurrent { return try work() }
-        let qos: DispatchQoS = Thread.isMainThread ? .userInteractive : .unspecified
-        return try withoutActuallyEscaping(work) { work in
+        guard Thread.isMainThread else { return try wait(for: work, qos: .unspecified) }
+        #if DEBUG
+            if Self.forbidsMainThreadWaits { assertionFailure("the main thread waits for file work: \(operation())") }
+        #endif
+        return try Self.timingMainThreadWait(operation()) { try wait(for: work, qos: .userInteractive) }
+    }
+
+    private func wait<T>(for work: () throws -> T, qos: DispatchQoS) throws -> T {
+        try withoutActuallyEscaping(work) { work in
             let box = WorkBox(work)
             let done = DispatchSemaphore(value: 0)
             queue.async(qos: qos, flags: qos == .unspecified ? [] : .enforceQoS) {
@@ -69,9 +131,10 @@ public final class DataAreaQueue: @unchecked Sendable {
         queue.async(execute: work)
     }
 
-    /// Runs `work` where it is when that is not the main thread, otherwise on `shared` (waiting for it).
-    public static func offMain<T>(_ work: () throws -> T) throws -> T {
-        Thread.isMainThread ? try shared.run(work) : try work()
+    /// Runs `work` where it is when that is not the main thread, otherwise on `shared`, waiting for it (`run`: asserted
+    /// in DEBUG once the main thread must not wait, and timed).
+    public static func offMain<T>(_ operation: @autoclosure () -> String = "file work", _ work: () throws -> T) throws -> T {
+        Thread.isMainThread ? try shared.run(operation(), work) : try work()
     }
 }
 
@@ -120,6 +183,15 @@ public enum DataAreaFiles {
     }
 
     private static let probeLock = OSAllocatedUnfairLock<(@Sendable (Bool) -> Void)?>(initialState: nil)
+
+    /// How long every coordinated access takes at least, held inside the coordination as a slow iCloud item would hold
+    /// it (step 3, commit 3.5): tests slow every file operation with it to see that the main thread never waits for one.
+    public static var coordinationDelay: TimeInterval? {
+        get { delayLock.withLock { $0 } }
+        set { delayLock.withLock { $0 = newValue } }
+    }
+
+    private static let delayLock = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
     private static let coordinatingKey = "wiki.qaq.flowdown.data-area.coordinating"
 
     /// Whether the current thread is inside a coordinated access (`reading`, `writing`).
@@ -129,7 +201,7 @@ public enum DataAreaFiles {
 
     /// Runs `body` with the item's URL inside a coordinated read, off the main thread.
     public static func reading<T>(_ url: URL, options: NSFileCoordinator.ReadingOptions = [], _ body: (URL) throws -> T) throws -> T {
-        try DataAreaQueue.offMain {
+        try DataAreaQueue.offMain("a coordinated read of \(url.lastPathComponent)") {
             try coordinate(.read(url, options)) { actual, _, _ in try body(actual) }
         }
     }
@@ -137,7 +209,7 @@ public enum DataAreaFiles {
     /// Runs `body` with the item's URL inside a coordinated write, off the main thread. Throws `DataAreaError.readOnly`
     /// for an item of a read-only data area.
     public static func writing<T>(_ url: URL, options: NSFileCoordinator.WritingOptions = [], _ body: (URL) throws -> T) throws -> T {
-        try DataAreaQueue.offMain {
+        try DataAreaQueue.offMain("a coordinated write of \(url.lastPathComponent)") {
             try DataAreaRegistry.checkWritable(url)
             return try coordinate(.write(url, options)) { actual, _, _ in try body(actual) }
         }
@@ -146,7 +218,7 @@ public enum DataAreaFiles {
     /// Runs `body` with both URLs inside one coordinated read of `source` and write of `destination` (a copy into a
     /// data area): one coordination, so the two never nest.
     public static func reading<T>(_ source: URL, writing destination: URL, _ body: (URL, URL) throws -> T) throws -> T {
-        try DataAreaQueue.offMain {
+        try DataAreaQueue.offMain("a coordinated copy of \(source.lastPathComponent) to \(destination.lastPathComponent)") {
             try DataAreaRegistry.checkWritable(destination)
             return try coordinate(.readWrite(source, destination)) { read, write, _ in try body(read, write) }
         }
@@ -185,6 +257,7 @@ public enum DataAreaFiles {
             assert(!onMain, "a coordinated file access on the main thread: \(request.path)")
             thread.threadDictionary[coordinatingKey] = true
             defer { thread.threadDictionary[coordinatingKey] = nil }
+            if let delay = coordinationDelay { Thread.sleep(forTimeInterval: delay) }
             result = Result { try body(first, second, coordinator) }
         }
         switch request {
@@ -256,7 +329,7 @@ public enum DataAreaFiles {
 
     /// Moves a file or a package to where nothing is yet, its folder made.
     public static func move(_ source: URL, to destination: URL) throws {
-        try DataAreaQueue.offMain {
+        try DataAreaQueue.offMain("a coordinated move of \(source.lastPathComponent)") {
             try DataAreaRegistry.checkWritable(source)
             try DataAreaRegistry.checkWritable(destination)
             try coordinate(.move(source, destination)) { from, to, coordinator in

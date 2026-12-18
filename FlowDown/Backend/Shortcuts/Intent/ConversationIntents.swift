@@ -98,11 +98,12 @@ struct ContinueConversationIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
 
         let conversationID = conversation.id
         let dependencies = InferenceIntentHandler.defaultDependencies
         let (session, effectiveModel, resolvedModelID, capabilities) = try await MainActor.run { () throws -> (ConversationSession, ShortcutsEntities.ModelEntity?, ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
-            guard let record = sdb.conversationWith(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
+            guard let record = ConversationManager.shared.conversation(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
             let session = ConversationSessionManager.shared.session(for: record.id)
             let effectiveModel: ShortcutsEntities.ModelEntity? = model ?? record.modelId?.nilIfEmpty.flatMap { storedID -> ShortcutsEntities.ModelEntity? in
                 guard ShortcutsModelCatalog.isModelAvailable(storedID) else { return nil }
@@ -112,6 +113,9 @@ struct ContinueConversationIntent: AppIntent {
             return (session, effectiveModel, resolvedID, dependencies.modelCapabilities(resolvedID))
         }
 
+        // The 6.0 path (step 3, commit 3.5): the conversation's file opens off the main thread; its messages are read once
+        // it is open.
+        await session.waitUntilOpen()
         var priorMessages: [ChatRequestBody.Message] = []
         await session.buildInitialRequestMessages(&priorMessages, capabilities, contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: resolvedModelID))
 
@@ -159,9 +163,10 @@ struct FillConversationMessageIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
 
         let identifier = conversation.id
-        guard await MainActor.run(body: { sdb.conversationWith(identifier: identifier) != nil }) else {
+        guard await MainActor.run(body: { ConversationManager.shared.conversationExists(identifier) }) else {
             throw ShortcutUtilitiesError.conversationNotFound
         }
 
@@ -226,6 +231,7 @@ struct CreateNewConversationIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<ShortcutsEntities.ConversationEntity> {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
+        await ConversationManager.shared.conversationFilesListed()
         let trimmedTitle = title?.nilIfEmpty
 
         let conversation = try await MainActor.run { () throws -> Conversation in
@@ -247,7 +253,7 @@ struct CreateNewConversationIntent: AppIntent {
             if let resolvedTemplate {
                 let id = ChatTemplateManager.shared.createConversationFromTemplate(resolvedTemplate)
                 if validatedModelID != nil || trimmedTitle != nil { ConversationManager.shared.editConversation(identifier: id) { applyOverrides($0) } }
-                guard let created = sdb.conversationWith(identifier: id) else { throw ShortcutUtilitiesError.conversationNotFound }
+                guard let created = ConversationManager.shared.conversation(identifier: id) else { throw ShortcutUtilitiesError.conversationNotFound }
                 return created
             }
             return ConversationManager.shared.createNewConversation(applyOverrides, autoSelect: false)
@@ -334,8 +340,9 @@ struct GetLatestConversationDetailsIntent: AppIntent {
 
 private func selectConversation(id: Conversation.ID, triggerSend: Bool, dialog: String) async throws -> some IntentResult & ProvidesDialog {
     try ShortcutEnvironmentGuard.ensureBootstrapped()
+    await ConversationManager.shared.conversationFilesListed()
     try await MainActor.run {
-        guard sdb.conversationWith(identifier: id) != nil else {
+        guard ConversationManager.shared.conversationExists(id) else {
             Logger.app.errorFile("conversation not found: \(id)")
             throw ShortcutUtilitiesError.conversationNotFound
         }

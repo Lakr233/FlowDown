@@ -57,6 +57,8 @@ struct FDConvActionsTests {
     @MainActor
     static func waitIdle(_ h: Harness) async throws {
         try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil }
+        // And the file work handed to the conversation's queue (step 3, commit 3.5).
+        try await h.settle()
     }
 
     /// Every live record of the file (any branch), as `describe` gives them.
@@ -100,7 +102,7 @@ struct FDConvActionsTests {
             h.session.restorePreviousVersion(id: first.objectId, for: second.objectId)
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant First."] }
             #expect(try Self.versions(h, "assistant First.") == ["Second."])
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First."], "the branch chosen stays open: \(h.rows)")
             #expect(try Self.versions(h, "assistant First.") == ["Second."])
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
@@ -129,7 +131,7 @@ struct FDConvActionsTests {
             #expect(versions.first.map { ReplyErrorDocument.description(in: $0.document) != nil } == true)
             let bodies = h.script.bodies
             #expect(bodies.count == 2 && Self.sent(bodies[1]) == Self.sent(bodies[0]))
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant Recovered."], "\(h.rows)")
             #expect(h.databaseRows.messages == 0)
         }
@@ -188,7 +190,7 @@ struct FDConvActionsTests {
             h.session.restorePreviousVersion(id: old.id, for: third.objectId)
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant First.", "user Question.", "assistant Second."] }
             #expect(try Self.versions(h, "assistant Second.") == ["Third."])
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First.", "user Question.", "assistant Second."], "\(h.rows)")
             #expect(h.databaseRows.messages == 0)
         }
@@ -231,7 +233,7 @@ struct FDConvActionsTests {
             #expect(h.script.bodies.count == 3)
             #expect(Array(Self.sent(h.script.bodies[2]).dropLast()) == Array(Self.sent(h.script.bodies[1]).dropLast()), "only the message differs")
 
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First.", "user Look again.", "assistant Third."], "\(h.rows)")
             #expect(h.session.attachments(for: try Self.row(h, "user Look again.").objectId).count == 1)
             #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
@@ -261,7 +263,7 @@ struct FDConvActionsTests {
             try await ConvTest.waitUntil { h.rows == ["user Hi.", "assistant Edited reply."] }
             #expect(S.replies(h.store.tree).map { FDConvDisplayRows.texts($0.content) } == ["First."], "the record is as written")
 
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hi.", "assistant Edited reply."], "\(h.rows)")
             #expect(h.session.message(for: reply.objectId)?.reasoningContent == "New thinking.")
 
@@ -299,7 +301,7 @@ struct FDConvActionsTests {
             let replyEntry = try #require(h.store.tree.activePath.first { S.reply($0) != nil })
             #expect(edits == [replyEntry.id], "one context edit, on the reply")
             #expect(S.replies(h.store.tree).map { FDConvDisplayRows.texts($0.content) } == ["First."], "the record is as written")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First, edited."], "\(h.rows)")
             #expect(h.databaseRows.messages == 0)
         }
@@ -322,7 +324,7 @@ struct FDConvActionsTests {
             #expect(h.store.tree.entries.filter(\.isErased).count == 2)
             h.session.delete(messageIdentifier: try Self.row(h, "assistant One.").objectId)
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant Two."] }
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant Two."], "\(h.rows)")
             try await h.sendAndWait("Again.")
             #expect(h.rows == ["user Hello.", "assistant Two.", "user Again.", "assistant Three."], "\(h.rows)")
@@ -348,7 +350,7 @@ struct FDConvActionsTests {
             h.session.delete(messageIdentifier: try Self.row(h, "assistant Second.").objectId)
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant First."] }
             #expect(try Self.versions(h, "assistant First.").isEmpty)
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First."], "\(h.rows)")
             #expect(try Self.versions(h, "assistant First.").isEmpty)
             #expect(FDConv.piLastLinePath(h.store.tree) == FDConv.livePath(h.store.tree))
@@ -399,7 +401,7 @@ struct FDConvActionsTests {
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant One."] }
             #expect(Self.liveRecords(h) == ["user Hello.", "assistant stop One."], "\(Self.liveRecords(h))")
             #expect(try Self.versions(h, "assistant One.").isEmpty)
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant One."], "\(h.rows)")
             #expect(try Self.versions(h, "assistant One.").isEmpty)
 
@@ -498,7 +500,7 @@ struct FDConvActionsTests {
                 $0.update(\.document, to: "From the database.")
             }
 
-            h.reopen()
+            await h.reopen()
             let engine = try #require(h.session.engine)
             #expect(engine.openError != nil && engine.store.isClosed)
             let row = try #require(h.session.messages.first)
@@ -537,6 +539,7 @@ struct FDConvActionsTests {
             #expect(names.count == 1 && names.allSatisfy { store.attachmentData($0) == h.store.attachmentData($0) && store.attachmentData($0) != nil })
             #expect(sdb.listMessages(within: copyId).isEmpty)
             let session = ConversationSessionManager.shared.session(for: copyId)
+            await session.waitUntilOpen()
             #expect(session.messages.map(S.describe) == h.rows, "\(session.messages.map(S.describe))")
             #expect(sdb.listMessages(within: copyId).isEmpty)
         }

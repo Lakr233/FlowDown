@@ -74,6 +74,7 @@ struct FDConvReviewTests {
         defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
         ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id)
         let session = ConversationSessionManager.shared.session(for: conversation.id)
+        await session.waitUntilOpen()
         let engine = try #require(session.engine, "a conversation opened with the switch on runs on the 6.0 path")
         #expect(engine.openError == nil)
         engine.httpClient = h.script
@@ -86,6 +87,7 @@ struct FDConvReviewTests {
         let finished = ConvTest.Flag()
         session.doInfere(modelID: model, inputObject: .init(text: text, options: [.tools: .bool(false)])) { finished.value = true }
         try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+        try await DataAreaQueue.conversation(session.id).perform {}
     }
 
     @MainActor
@@ -131,7 +133,7 @@ struct FDConvReviewTests {
             h.session.restorePreviousVersion(id: old.id, for: third.objectId)
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant First, edited.", "user Question.", "assistant Second."] }
             #expect(try A.versions(h, "assistant Second.") == ["Third."])
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First, edited.", "user Question.", "assistant Second."], "\(h.rows)")
             #expect(try A.versions(h, "assistant Second.") == ["Third."])
         }
@@ -160,7 +162,7 @@ struct FDConvReviewTests {
             h.session.restorePreviousVersion(id: old.id, for: third.objectId)
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant First.", "user Question.", "assistant Second."] }
             #expect(try A.versions(h, "assistant First.") == ["Third."])
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant First.", "user Question.", "assistant Second."], "\(h.rows)")
         }
     }
@@ -177,7 +179,7 @@ struct FDConvReviewTests {
             h.engine.applyRewrite(reply.objectId, text: "Rewritten.")
             try await ConvTest.waitUntil { h.rows == ["user Hello.", "assistant Rewritten."] }
             #expect(S.replies(h.store.tree).map { FDConvDisplayRows.texts($0.content) } == ["First."], "the record is as written")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hello.", "assistant Rewritten."], "\(h.rows)")
             try await h.sendAndWait("Next.")
             let assistant = KWWKBridgeTests.messages(try #require(h.script.bodies.last)).first { $0["role"] as? String == "assistant" }
@@ -200,7 +202,7 @@ struct FDConvReviewTests {
             let cancelled = InferenceUserCancellationError().localizedDescription
             #expect(h.rows == ["user Hi.", "assistant Sec", "hint \(cancelled)"], "\(h.rows)")
             #expect(h.store.tree.activeLeafId == h.store.tree.activePath.last { if case .contextEdit = $0.body { true } else { false } }?.id)
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == ["user Hi.", "assistant Sec", "hint \(cancelled)"], "\(h.rows)")
             #expect(try A.versions(h, "assistant Sec") == ["First."])
         }
@@ -222,7 +224,7 @@ struct FDConvReviewTests {
             try await A.waitIdle(h)
             #expect(h.session.message(for: first.objectId)?.reasoningContent == "New thinking.")
             #expect(h.rows.contains("assistant Hel") && h.rows.last == "hint \(InferenceUserCancellationError().localizedDescription)", "\(h.rows)")
-            h.reopen()
+            await h.reopen()
             #expect(h.session.message(for: first.objectId)?.reasoningContent == "New thinking.", "\(h.rows)")
         }
     }
@@ -268,7 +270,7 @@ struct FDConvReviewTests {
             let expected = ["user Hello.", "assistant First.", "user Edited question.", "assistant Third.", "user Instead.", "hint \(P.earlierMessagesChanged)", "assistant Fifth."]
             #expect(h.rows == expected, "\(h.rows)")
             #expect(!A.liveRecords(h).contains { $0.contains("Another.") || $0.contains("Fou") }, "\(A.liveRecords(h))")
-            h.reopen()
+            await h.reopen()
             #expect(h.rows == expected, "\(h.rows)")
             #expect(h.databaseRows.messages == 0)
         }
@@ -403,6 +405,7 @@ struct FDConvReviewTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
             #expect(h.records == ["user Say hello.", "assistant stop Hello."], "\(h.records)")
             let copy = ConversationSessionManager.shared.session(for: copyId)
+            await copy.waitUntilOpen()
             #expect(copy.engine?.openError == nil)
             #expect(Self.rows(copy) == ["user Say hello."], "\(Self.rows(copy))")
             #expect(sdb.listMessages(within: copyId).isEmpty)
@@ -421,7 +424,7 @@ struct FDConvReviewTests {
             var lines = String(decoding: try Data(contentsOf: file), as: UTF8.self).components(separatedBy: "\n")
             lines[0] = lines[0].replacingOccurrences(of: h.store.conversationId, with: "another-conversation")
             try Data(lines.joined(separator: "\n").utf8).write(to: file)
-            h.reopen()
+            await h.reopen()
             #expect(h.engine.openError != nil)
             #expect(ConversationManager.shared.duplicateConversation(identifier: id) == nil)
             ConversationSessionManager.shared.invalidateSession(for: id)
@@ -558,7 +561,7 @@ struct FDConvReviewTests {
                 #expect(h.records == ["user Draw a gradient.", "assistant stop Here it is.", "user Received an image +1 image"], "\(h.records)")
                 let holder = try #require(h.session.messages.last)
                 #expect(h.session.attachments(for: holder.objectId).map(\.name) == ["Generated Image"])
-                h.reopen()
+                await h.reopen()
                 #expect(h.rows == rows, "\(h.rows)")
                 #expect(h.session.attachments(for: try #require(h.session.messages.last).objectId).first?.imageRepresentation == (ImageAttachmentProcessor.sendablePayload(for: png)?.data ?? png))
             }
@@ -606,6 +609,7 @@ struct FDConvReviewTests {
             ConversationSessionManager.usesConversationFile = { true }
 
             let session = ConversationSessionManager.shared.session(for: conversation.id)
+            await session.waitUntilOpen()
             let engine = try #require(session.engine)
             engine.httpClient = h.script
             session.models.chat = h.modelID

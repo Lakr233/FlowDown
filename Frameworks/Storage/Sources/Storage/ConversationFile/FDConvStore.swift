@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// The 6.0 path's file store for one conversation: its `.fdconv` package, the file's parsed contents and its tree, and
 /// every write to it (component C1 of the step 2 design).
@@ -7,8 +8,12 @@ import Foundation
 /// time. The store keeps the file and its tree in step: every write goes to the file first, then into memory.
 ///
 /// Files (step 3, commit 2): every read and write of the package runs on the conversation's serial queue
-/// (`DataAreaQueue.conversation`), never on the main thread, in a coordinated access (`DataAreaFiles`); the caller waits
-/// for it. Records are appended (the file stays append-only); a turn ends with the file flushed
+/// (`DataAreaQueue.conversation`), never on the main thread, in a coordinated access (`DataAreaFiles`). The main thread
+/// never waits for it (step 3, commit 3.5; Ato 5711 item 1): a write from the main thread changes memory at once and
+/// hands its file work to the queue, which runs it after every write handed to it before (`handsFileWorkOver`); a
+/// failure there is logged, and memory keeps the write until the file is read again. A caller that can await
+/// (`appendWaitingForFile`, `storeAttachmentWaitingForFile`) gets the file's failure instead, and a caller off the main
+/// thread waits for the queue as before. Records are appended (the file stays append-only); a turn ends with the file flushed
 /// (`keepLastLineOnActiveBranch`, `synchronize`); an erase writes the whole file again through a temporary file and a
 /// rename. What is local to this device is kept beside the folder of conversations, never in it
 /// (`localStateFolder(forRoot:)`): the reply draft (`Local/ReplyDrafts/<id>.json`) and the list of deletions in progress
@@ -172,7 +177,7 @@ public final class FDConvStore {
         now: @escaping () -> Date = { Date() }
     ) throws -> FDConvStore {
         let id = conversationId.lowercased()
-        return try DataAreaQueue.conversation(id).run {
+        return try DataAreaQueue.conversation(id).run("open the file of conversation \(id)") {
             try openOnQueue(id: id, conversationId: conversationId, creation: creation, root: root, storage: storage, localModels: localModels, now: now)
         }
     }
@@ -289,7 +294,8 @@ public final class FDConvStore {
     /// crash or a power loss once it ends, a torn last line at most before. Nothing when the store is closed.
     public func synchronize() throws {
         guard !isClosed else { return }
-        try queue.run { try DataAreaFiles.synchronize(jsonlURL) }
+        let url = jsonlURL
+        try fileWork("flush the file of conversation \(conversationId)") { try DataAreaFiles.synchronize(url) }
     }
 
     /// Opens the branch that ends at `leafId` (a leaf from `ConversationTree.branches(at:)` or `leafId(below:)`): a
@@ -871,7 +877,7 @@ public final class FDConvStore {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         let data = try LocalStateFiles.encoded(draft)
         let url = replyDraftURL
-        try queue.run {
+        try fileWork("write the reply draft of conversation \(conversationId)") {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
         }
@@ -880,13 +886,13 @@ public final class FDConvStore {
     /// The draft, nil when there is none or it cannot be read.
     public func readReplyDraft() -> ReplyDraft? {
         let url = replyDraftURL
-        guard let data = try? queue.run({ try Data(contentsOf: url) }) else { return nil }
+        guard let data = try? queue.run("read the reply draft of conversation \(conversationId)", { try Data(contentsOf: url) }) else { return nil }
         return try? JSONDecoder().decode(ReplyDraft.self, from: data)
     }
 
     public func removeReplyDraft() {
         let url = replyDraftURL
-        try? queue.run {
+        try? fileWork("remove the reply draft of conversation \(conversationId)") {
             let manager = FileManager.default
             guard manager.fileExists(atPath: url.path) else { return }
             try manager.removeItem(at: url)
@@ -895,7 +901,7 @@ public final class FDConvStore {
 
     private func hasReplyDraft() -> Bool {
         let url = replyDraftURL
-        return (try? queue.run { FileManager.default.fileExists(atPath: url.path) }) ?? false
+        return (try? queue.run("look for the reply draft of conversation \(conversationId)") { FileManager.default.fileExists(atPath: url.path) }) ?? false
     }
 
     /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, in
@@ -963,28 +969,64 @@ public final class FDConvStore {
     /// Puts bytes into the package's `attachments/` under their content name (`ConversationAttachmentFile.fileName`),
     /// unless a file of that name is there already, and returns the name for a block's `fd.file`. Empty bytes store
     /// nothing and give nil, as the converter leaves out an empty file.
+    /// From the main thread the file is written on the conversation's queue, before every record handed to it after this
+    /// (`handsFileWorkOver`), and the name comes back at once.
     @discardableResult
     public func storeAttachment(_ data: Data, type: ConversationAttachmentFile.FileType) throws -> String? {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         guard !data.isEmpty else { return nil }
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
-        try queue.run {
-            try DataAreaFiles.writing(url) { actual in
-                let manager = FileManager.default
-                guard !manager.fileExists(atPath: actual.path) else { return }
-                try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try DataAreaFiles.replaceItem(at: actual, with: data)
-            }
-        }
+        try DataAreaRegistry.checkWritable(url)
+        try fileWork("store an attachment of conversation \(conversationId)") { try Self.writeAttachment(data, to: url) }
         return name
     }
 
-    /// The bytes of an attachment file of the package; nil when there is none.
+    /// `storeAttachment` for a caller that awaits the file (the files of the user's message, step 3, commit 3.5): written
+    /// on the conversation's queue while the caller awaits, so a file that cannot be stored throws before the record that
+    /// names it is written. On the main actor, where the app's stores are used: only the file work leaves it.
+    @MainActor
+    public func storeAttachmentWaitingForFile(_ data: Data, type: ConversationAttachmentFile.FileType) async throws -> String? {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        guard !data.isEmpty else { return nil }
+        let name = ConversationAttachmentFile.fileName(for: data, type: type)
+        let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
+        try DataAreaRegistry.checkWritable(url)
+        try await queue.perform { try Self.writeAttachment(data, to: url) }
+        return name
+    }
+
+    /// An attachment file, in a coordinated write, unless a file of its name is there (names are content hashes).
+    private static func writeAttachment(_ data: Data, to url: URL) throws {
+        try DataAreaFiles.writing(url) { actual in
+            let manager = FileManager.default
+            guard !manager.fileExists(atPath: actual.path) else { return }
+            try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try DataAreaFiles.replaceItem(at: actual, with: data)
+        }
+    }
+
+    /// The bytes of an attachment file of the package; nil when there is none. Waits for the conversation's queue: off the
+    /// main thread only (a request's projection); the main thread reads them with `loadAttachmentData`.
     public func attachmentData(_ fileName: String) -> Data? {
         guard !fileName.isEmpty, !fileName.contains("/") else { return nil }
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: fileName)
-        return try? queue.run { try DataAreaFiles.readIfPresent(url) }
+        return try? queue.run("read an attachment of conversation \(conversationId)") { try DataAreaFiles.readIfPresent(url) }
+    }
+
+    /// The bytes of attachment files of the package (step 3, commit 3.5): read on the conversation's queue, after every
+    /// write handed to it before, without the caller waiting; `completion` gets them there, by name (a name with no file
+    /// left out).
+    public func loadAttachmentData(_ fileNames: Set<String>, completion: @escaping @Sendable ([String: Data]) -> Void) {
+        let package = packageURL
+        let names = fileNames.filter { !$0.isEmpty && !$0.contains("/") }
+        queue.enqueue {
+            var found: [String: Data] = [:]
+            for name in names.sorted() {
+                if let data = try? DataAreaFiles.readIfPresent(ConversationPackage.attachmentURL(package: package, fileName: name)) { found[name] = data }
+            }
+            completion(found)
+        }
     }
 
     // MARK: Content Edits
@@ -1059,7 +1101,8 @@ public final class FDConvStore {
     // MARK: The Package
 
     /// Writes a copy of the conversation as the package of another one (Duplicate): the same lines under a header with
-    /// the copy's id and creation time, and the same attachment files. Returns the copy's package.
+    /// the copy's id and creation time, and the same attachment files. Returns the copy's package. Waits for the
+    /// conversation's queue: off the main thread only; the app's Duplicate uses `duplicate(conversationId:…)`.
     @discardableResult
     public func duplicate(as copyId: String, creation: Date, root: URL) throws -> URL {
         let id = copyId.lowercased()
@@ -1068,33 +1111,85 @@ public final class FDConvStore {
             let existing = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
             throw StoreError.sessionMismatch(existing: ConversationFileContents.parse(existing ?? Data()).header?.id, expected: id)
         }
-        var header: [String: ConversationJSON] = contents.header?.json.objectValue ?? (try? ConversationJSONCoding.encode(PISessionHeader(id: id, timestamp: "")))?.objectValue ?? [:]
-        header["id"] = .string(id)
+        let data = Self.copiedContents(contents, as: id, creation: creation).serialized()
+        let source = packageURL
+        try queue.run("copy the file of conversation \(conversationId)") {
+            try Self.copyPackage(source, to: package, jsonl: data)
+        }
+        return package
+    }
+
+    /// Duplicate without the caller waiting (step 3, commit 3.5; the conversation list's Duplicate): on the copy's queue,
+    /// which first waits for the original's (`run`, off the main thread), so the copy is of the file with every write
+    /// handed over before, and a session of the copy opened next opens the copy. The original's package is read there:
+    /// the same lines under a header with the copy's id and creation time, and the same attachment files
+    /// (`duplicate(as:creation:root:)`). Then `wanted` (what the copy says about itself, its title "… Copy") is written
+    /// to it as records, where its lines say otherwise. `completion` runs on the copy's queue with the copy's package, nil
+    /// when the original has no package, or the error. `root` is resolved there too: while the data area is being opened
+    /// the copy's queue waits for its folder, not the main thread.
+    public static func duplicate(
+        conversationId: String, creation: Date, root: @autoclosure @escaping @Sendable () throws -> URL, as copyId: String, copyCreation: Date,
+        wanted: ConversationInfo? = nil, iconPicture: Data? = nil, completion: @escaping @Sendable (Result<URL?, Error>) -> Void,
+    ) {
+        let id = conversationId.lowercased()
+        let copy = copyId.lowercased()
+        DataAreaQueue.conversation(copy).enqueue {
+            completion(Result {
+                let root = try root()
+                let source = packageURL(conversationId: id, creation: creation, root: root)
+                let package = packageURL(conversationId: copy, creation: copyCreation, root: root)
+                let read: ConversationFileContents? = try DataAreaQueue.conversation(id).run("copy the file of conversation \(id)") {
+                    guard packageStatus(of: source) != .missing else { return nil }
+                    guard packageStatus(of: package) == .missing else {
+                        let existing = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
+                        throw StoreError.sessionMismatch(existing: ConversationFileContents.parse(existing ?? Data()).header?.id, expected: copy)
+                    }
+                    let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: source)))
+                    try copyPackage(source, to: package, jsonl: copiedContents(contents, as: copy, creation: copyCreation).serialized())
+                    return contents
+                }
+                guard let read else { return nil }
+                if let wanted {
+                    let change = ConversationInfo(contents: read).changes(to: wanted)
+                    if !change.isEmpty {
+                        let store = try openOnQueue(id: copy, conversationId: copy, creation: copyCreation, root: root, storage: nil, localModels: [:], now: { Date() })
+                        try store.describe(change, iconPicture: iconPicture)
+                    }
+                }
+                return package
+            })
+        }
+    }
+
+    /// The lines of `contents` under a header with `copyId` and the creation time (Duplicate).
+    static func copiedContents(_ contents: ConversationFileContents, as copyId: String, creation: Date) -> ConversationFileContents {
+        var header: [String: ConversationJSON] = contents.header?.json.objectValue ?? (try? ConversationJSONCoding.encode(PISessionHeader(id: copyId, timestamp: "")))?.objectValue ?? [:]
+        header["id"] = .string(copyId)
         header["timestamp"] = .string(ConversationTimestamp.string(milliseconds: ConversationTimestamp.milliseconds(of: creation)))
         var copy = contents
         copy.header = ConversationLine(json: .object(header))
-        let data = copy.serialized()
-        let source = packageURL
-        // A copy that fails leaves nothing behind (review item 7 of commit 7): the folder is removed when this made it.
-        // One coordinated access: the package read, the copy written.
-        try queue.run {
-            try DataAreaFiles.reading(source, writing: package) { source, package in
-                let manager = FileManager.default
-                let existed = manager.fileExists(atPath: package.path)
-                do {
-                    try manager.createDirectory(at: package, withIntermediateDirectories: true)
-                    let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-                    if manager.fileExists(atPath: folder.path) {
-                        try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
-                    }
-                    try DataAreaFiles.replaceItem(at: ConversationPackage.jsonlURL(package: package), with: data)
-                } catch {
-                    if !existed { try? manager.removeItem(at: package) }
-                    throw error
+        return copy
+    }
+
+    /// The package `source` copied to `package` with `jsonl` as its file, in one coordinated access (the package read,
+    /// the copy written). A copy that fails leaves nothing behind (review item 7 of commit 7): the folder is removed when
+    /// this made it.
+    private static func copyPackage(_ source: URL, to package: URL, jsonl data: Data) throws {
+        try DataAreaFiles.reading(source, writing: package) { source, package in
+            let manager = FileManager.default
+            let existed = manager.fileExists(atPath: package.path)
+            do {
+                try manager.createDirectory(at: package, withIntermediateDirectories: true)
+                let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+                if manager.fileExists(atPath: folder.path) {
+                    try manager.copyItem(at: folder, to: package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true))
                 }
+                try DataAreaFiles.replaceItem(at: ConversationPackage.jsonlURL(package: package), with: data)
+            } catch {
+                if !existed { try? manager.removeItem(at: package) }
+                throw error
             }
         }
-        return package
     }
 
     /// Every package under `root` (`yyyy-MM/yyyy-MM-dd/<name>.fdconv`) that is downloaded (`packageItems` lists those
@@ -1226,10 +1321,20 @@ public final class FDConvStore {
         try addPendingDeletions([deletion], in: file)
     }
 
+    /// Runs right before `addPendingDeletions` writes the local pending-deletions file (step 3, commit 3.5): tests slow
+    /// this remaining main-thread write with it to verify the slow-wait log.
+    public static var beforePendingDeletionWrite: (@Sendable () -> Void)? {
+        get { beforePendingDeletionWriteLock.withLock { $0 } }
+        set { beforePendingDeletionWriteLock.withLock { $0 = newValue } }
+    }
+
+    private static let beforePendingDeletionWriteLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
     /// Adds conversations to the list in one write, in place of the entries they had. A conversation can come with more
     /// than one package (`Storage.filesOfDeletedConversations`): each is an entry of its own.
     public static func addPendingDeletions(_ deletions: [PendingDeletion], in file: URL) throws {
         guard !deletions.isEmpty else { return }
+        beforePendingDeletionWrite?()
         try pendingDeletionsLock.withLock {
             var list = try readPendingDeletions(file)
             let ids = Set(deletions.map(\.conversationId))
@@ -1295,12 +1400,13 @@ public final class FDConvStore {
         return path.hasPrefix(top) ? String(path.dropFirst(top.count)) : nil
     }
 
-    /// Closes the store and removes its package. The app's delete of a conversation in a data area writes its deletion
-    /// marker first (`ConversationDeletion.delete`, step 3).
+    /// Closes the store and removes its package (after every write handed to its queue before; from the main thread
+    /// without waiting, `handsFileWorkOver`). The app's delete of a conversation in a data area writes its deletion marker
+    /// first (`ConversationDeletion.delete`, step 3).
     public func deletePackage() throws {
         close()
         let url = packageURL
-        try queue.run { try DataAreaFiles.remove(url) }
+        try fileWork("remove the file of conversation \(conversationId)") { try DataAreaFiles.remove(url) }
     }
 
     // MARK: Internals
@@ -1364,17 +1470,48 @@ public final class FDConvStore {
 
     /// `max(now, latest in the file + 1 ms, parent + 1 ms)`.
     func nextTimestamp(parentId: String?) -> String {
+        nextTimestamp(parentId: parentId, after: latestMilliseconds)
+    }
+
+    /// `nextTimestamp(parentId:)` with `latest` as the latest time in the file.
+    func nextTimestamp(parentId: String?, after latest: Int64?) -> String {
         var ms = ConversationTimestamp.milliseconds(of: now())
-        if let latestMilliseconds { ms = max(ms, latestMilliseconds + 1) }
+        if let latest { ms = max(ms, latest + 1) }
         if let parentId, let parentMs = tree.line(id: parentId)?.timestampMilliseconds { ms = max(ms, parentMs + 1) }
         return ConversationTimestamp.string(milliseconds: ms)
     }
 
+    // MARK: Where The File Work Runs
+
+    /// Whether a write hands its file work to the conversation's queue and goes on (step 3, commit 3.5; Ato 5711 item
+    /// 1): from the main thread, which never waits for a file. Memory changes at once; the queue runs the file work after
+    /// every write handed to it before. On the queue already (a store opened there), and off the main thread, the file is
+    /// written before memory, as before, and a failure throws.
+    var handsFileWorkOver: Bool { Thread.isMainThread && !queue.isCurrent }
+
+    /// Rewrites of the whole file (erases) handed to the queue from the main thread and not done yet: a file read before
+    /// one of them is done does not say what another device changed (`isChanged(by:)`).
+    public private(set) var rewritesInFlight = 0
+
+    /// Runs a write's file work: at once on the conversation's queue, handed to it from the main thread
+    /// (`handsFileWorkOver`; a failure is logged), and on it, waiting, from any other thread.
+    private func fileWork(_ operation: String, _ work: @escaping @Sendable () throws -> Void) throws {
+        if queue.isCurrent { return try work() }
+        guard Thread.isMainThread else { return try queue.run(operation, work) }
+        queue.enqueue {
+            do { try work() } catch {
+                Logger.database.errorFile("[KWWK] cannot \(operation): \(error)")
+            }
+        }
+    }
+
     /// Appends each record to the file, then to memory, and rebuilds the tree once. A parent written earlier in the
-    /// same call is older than the latest time, so the time rule holds without the tree.
+    /// same call is older than the latest time, so the time rule holds without the tree. From the main thread the records
+    /// go into memory and the file is written on the queue (`handsFileWorkOver`, `appendWithoutWaiting`).
     @discardableResult
     private func write(_ records: [Record]) throws -> [ConversationEntry] {
         guard !isClosed else { throw StoreError.closed(conversationId) }
+        if handsFileWorkOver { return try appendWithoutWaiting(records) }
         var written: [ConversationEntry] = []
         var writtenIds: Set<String> = []
         defer { if !written.isEmpty { rebuildTree() } }
@@ -1385,7 +1522,7 @@ public final class FDConvStore {
             let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
             let line = try ConversationLine(encoding: entry)
             let url = jsonlURL
-            try queue.run { try DataAreaFiles.append(entry, to: url) }
+            try queue.run("append to the file of conversation \(conversationId)") { try DataAreaFiles.append(entry, to: url) }
             remember(line)
             written.append(entry)
             writtenIds.insert(entry.id)
@@ -1454,6 +1591,51 @@ public final class FDConvStore {
         return written
     }
 
+    /// `append` for a caller that awaits the file (the user's message, step 3, commit 3.5): the records are written on
+    /// the conversation's queue while the caller awaits, after every write handed to it before, then put into memory, so a
+    /// file that refuses them throws and changes nothing, as before; the main thread is free meanwhile. Then the last line
+    /// is kept on the active branch unless told not to (`append`). On the main actor, where the app's stores are used:
+    /// only the file work leaves it.
+    @MainActor
+    @discardableResult
+    public func appendWaitingForFile(_ records: [Record], keepingLastLineOnActiveBranch: Bool = true) async throws -> [ConversationEntry] {
+        guard !isClosed else { throw StoreError.closed(conversationId) }
+        let url = jsonlURL
+        try DataAreaRegistry.checkWritable(url)
+        var written: [ConversationEntry] = []
+        var lines: [ConversationLine] = []
+        var writtenIds: Set<String> = []
+        var latest = latestMilliseconds
+        for record in records {
+            if let parent = record.parentId, tree.entry(id: parent) == nil, !writtenIds.contains(parent) {
+                throw StoreError.unknownEntry(parent)
+            }
+            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId, after: latest), fd: record.fd, body: record.body)
+            let line = try ConversationLine(encoding: entry)
+            lines.append(line)
+            written.append(entry)
+            writtenIds.insert(entry.id)
+            if let ms = line.timestampMilliseconds { latest = max(latest ?? ms, ms) }
+        }
+        guard !written.isEmpty else { return [] }
+        // Later records are later than these, whatever is written while the file is.
+        latestMilliseconds = latest
+        let entries = written
+        try await queue.perform {
+            for entry in entries {
+                try DataAreaFiles.append(entry, to: url)
+            }
+        }
+        // The package watcher may have read them from the file meanwhile (`adopt`): each line once.
+        let known = Set(contents.lines.compactMap(\.id))
+        for line in lines where !(line.id.map(known.contains) ?? false) {
+            remember(line)
+        }
+        rebuildTree()
+        if keepingLastLineOnActiveBranch { try keepLastLineOnActiveBranch() }
+        return written
+    }
+
     // MARK: Another Device's Changes
 
     /// Whether `file` (the package's jsonl as read now) holds a line this store does not have: written by another device
@@ -1461,7 +1643,12 @@ public final class FDConvStore {
     /// writes come back to the package watcher too (`ConversationPackageWatcher`); they are lines it has, and a file that
     /// lacks some of its lines (appends still on their way, `appendWithoutWaiting`) is not changed by that. A file of
     /// another conversation changes nothing.
+    ///
+    /// While a rewrite handed to the queue is not done (`rewritesInFlight`, step 3, commit 3.5), nothing is changed: the
+    /// file may have been read before it, and would bring back what this store erased. The rewrite's own write comes back
+    /// to the watcher, which reads the file again after it.
     public func isChanged(by file: ConversationFileContents) -> Bool {
+        guard rewritesInFlight == 0 else { return false }
         guard file.header?.id.map({ $0.lowercased() == conversationId }) ?? true else { return false }
         let known = Set(contents.lines.map(\.raw))
         return file.lines.contains { !known.contains($0.raw) }
@@ -1487,8 +1674,35 @@ public final class FDConvStore {
         guard !ids.isEmpty else { return }
         let rev = ConversationTimestamp.milliseconds(of: now())
         let url = jsonlURL
+        if handsFileWorkOver {
+            // From the main thread (step 3, commit 3.5): the same erase in memory at once (the lines are erased one by one,
+            // `ConversationErasure`, so memory and the file end the same), and in the file on the queue, after every write
+            // handed to it before. Lines the file has that memory does not (another device's) are kept there.
+            try DataAreaRegistry.checkWritable(url)
+            var contents = contents
+            contents.lines = contents.lines.map { line in
+                guard let id = line.id, ids.contains(id) else { return line }
+                return ConversationErasure.erasedLine(line, rev: rev, keepToolCalls: !dropToolCalls.contains(id))
+            }
+            let id = conversationId
+            rewritesInFlight += 1
+            let done = RewriteDone(self)
+            queue.enqueue {
+                do {
+                    try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+                        let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
+                        try DataAreaFiles.replaceItem(at: actual, with: erased)
+                    }
+                } catch {
+                    Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id): \(error)")
+                }
+                DispatchQueue.main.async { done.store?.rewritesInFlight -= 1 }
+            }
+            load(contents)
+            return
+        }
         // Read, erased and written again in one coordinated write: a temporary file renamed over the jsonl.
-        let erased = try queue.run {
+        let erased = try queue.run("erase records in the file of conversation \(conversationId)") {
             try DataAreaFiles.writing(url, options: .forReplacing) { actual in
                 let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
                 try DataAreaFiles.replaceItem(at: actual, with: erased)
@@ -1518,4 +1732,10 @@ public final class FDConvStore {
     private func rebuildTree() {
         tree = ConversationTree(header: contents.header, lines: treeLines, entries: treeEntries)
     }
+}
+
+/// The store a rewrite handed to the queue tells, on the main thread, that it is done (`FDConvStore.rewritesInFlight`).
+private final class RewriteDone: @unchecked Sendable {
+    weak var store: FDConvStore?
+    init(_ store: FDConvStore) { self.store = store }
 }
