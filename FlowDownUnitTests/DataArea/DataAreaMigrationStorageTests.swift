@@ -457,7 +457,7 @@ struct DataAreaMigrationStorageTests {
             recordType: Conversation.tableName,
             recordID: CKRecord.ID(recordName: "\(sampleConv.objectId):\(Conversation.tableName)", zoneID: zoneID),
         )
-        convRecord.encryptedValues[.payload] = try Storage.encodePayloadSyncable(sampleConv) as CKRecordValue
+        convRecord.encryptedValues[.payload] = try Storage.encodePayloadSyncable(sampleConv)
 
         let sampleModel = CloudModel(
             deviceId: "ck-dev",

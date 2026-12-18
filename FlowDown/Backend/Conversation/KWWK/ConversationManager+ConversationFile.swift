@@ -29,8 +29,11 @@ extension ConversationManager {
         switch FDConvSession.rootState() {
         case let .ready(known): root = known
         case .opening:
-            // The launch is opening the data area: whether a conversation the list has no file for has one cannot be told
-            // without waiting; no copy, rather than one of rows it may have outgrown (review item 7).
+            // In a 6.0 data area, never fall back to `.noFile` / `sdb.conversationDuplicate` (Ato 5824 H4).
+            if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
+                Logger.app.errorFile("[KWWK] duplicate: failed-migration conversation \(identifier) cannot be duplicated")
+                return .failed
+            }
             guard files.known(identifier) == .described || ConversationSessionManager.shared.cachedSession(for: identifier)?.engine != nil else {
                 Logger.app.errorFile("[KWWK] duplicate: the data area is still being opened, \(identifier) is not copied")
                 return .failed
@@ -42,19 +45,19 @@ extension ConversationManager {
             return .failed
         }
         if DataAreaRegistry.area(containing: root) != nil {
+            if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
+                Logger.app.errorFile("[KWWK] duplicate: failed-migration conversation \(identifier) cannot be duplicated")
+                return .failed
+            }
             if files.isDownloading(identifier) {
                 Logger.app.errorFile("[KWWK] duplicate: conversation \(identifier) is still downloading from iCloud")
                 return .failed
             }
             if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine {
                 guard engine.isOpening || engine.openError == nil else { return .failed }
-            } else if files.known(identifier) != .described {
-                // Pre-6.0 database conversation not yet in the index: rows only when no package exists.
-                let found = DataAreaQueue.timingMainThreadWait("look for the file of conversation \(identifier)") {
-                    FDConvStore.hasPackage(conversationId: identifier, creation: source.creation, root: root)
-                }
-                guard found else { return .noFile }
             }
+            // Always duplicate via the data-area queue (converting unmigrated legacy conversations on-demand off-main);
+            // NEVER probe `FDConvStore.hasPackage` on main or fall back to writable `sdb.conversationDuplicate` (Ato 5824 H4).
             return duplicateConversationInDataArea(source, root: root)
         }
         // Step 2's folder (no data area: tests): the original's store, waited for as before (an engine still opening has

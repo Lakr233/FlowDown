@@ -444,7 +444,15 @@ final class FDConvSession: @unchecked Sendable {
                     let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
                     let relPath = packageRelativePath ?? package.lastPathComponent
                     return .notDownloaded(unavailable, DataAreaError.notDownloaded(path: relPath), root: root)
-                case .notFoundInLegacyDB, .readOnly:
+                case .readOnly:
+                    if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
+                        Logger.app.infoFile("[Migration] data area is read-only; opening legacy conversation \(id) in read-only fallback mode")
+                        return .readOnlyMigrationFallback
+                    }
+                    let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                    let version: Int? = if case let .readOnly(v) = area.access { v } else { nil }
+                    return .unavailable(unavailable, DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version))
+                case .notFoundInLegacyDB:
                     break
                 }
             } catch {
@@ -467,6 +475,11 @@ final class FDConvSession: @unchecked Sendable {
             }
             return .opened(store, attachments: shownAttachments(of: store, conversationId: id))
         } catch {
+            if let areaError = error as? DataAreaError, case .readOnly = areaError {
+                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                Logger.app.errorFile("[KWWK] data area is read-only; refusing fallback to writable database for \(id): \(areaError)")
+                return .unavailable(unavailable, areaError)
+            }
             if hadPackage || !allowsCreatingPackage {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
                 if let areaError = error as? DataAreaError, case .notDownloaded = areaError {

@@ -78,7 +78,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
 
     func applyMigrationProgress(_ progress: MigrationProgress) {
         let shouldShow = ConversationSessionManager.usesConversationFile()
-            && progress.isMigrating
+            && progress.phase == .conversations
             && progress.total > 0
         guard shouldShow else {
             migrationProgressBanner.isHidden = true
@@ -242,11 +242,16 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
                 done(true)
             }
         }.with { $0.image = UIImage(systemName: "trash") }
-        return UISwipeActionsConfiguration(actions: [delete, duplicate]).with { $0.performsFirstActionWithFullSwipe = true }
+        let isFailedReadOnly = DataAreaMigrationCoordinator.shared.isFailedConversation(id)
+        let actions = isFailedReadOnly ? [delete] : [delete, duplicate]
+        return UISwipeActionsConfiguration(actions: actions).with { $0.performsFirstActionWithFullSwipe = true }
     }
 
     func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let id = dataSource.itemIdentifier(for: indexPath), let conv = ConversationManager.shared.conversation(identifier: id) else { return nil }
+        guard let id = dataSource.itemIdentifier(for: indexPath),
+              !DataAreaMigrationCoordinator.shared.isFailedConversation(id),
+              let conv = ConversationManager.shared.conversation(identifier: id)
+        else { return nil }
         let isFavorite = conv.isFavorite
         let action = UIContextualAction(style: .normal, title: nil) { _, _, done in
             ConversationManager.shared.editConversation(identifier: id) { $0.update(\.isFavorite, to: !isFavorite) }

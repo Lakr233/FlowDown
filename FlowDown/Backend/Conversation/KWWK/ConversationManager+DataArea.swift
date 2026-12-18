@@ -1490,10 +1490,14 @@ extension ConversationManager {
                             )
                             if outcome == .deleted || outcome == .readOnly {
                                 fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                                fileList.removeOptimistic(conversationId)
+                                DispatchQueue.main.async { ConversationManager.shared.scanAll() }
                                 return
                             }
                         } catch {
                             fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                            fileList.removeOptimistic(conversationId)
+                            DispatchQueue.main.async { ConversationManager.shared.scanAll() }
                             return
                         }
                     }
@@ -1543,12 +1547,32 @@ extension ConversationManager {
         let icon = ConversationIcon.icon(of: copy.icon)
         let wanted = ConversationInfo(title: copy.title, icon: icon.icon, isFavorite: copy.isFavorite, autoRename: copy.shouldAutoRename)
         let sourceId = source.id
+        let sourceLowerId = sourceId.lowercased()
+        let sourceCreation = source.creation
+        let localModels = FDConvSession.localModelNames()
         let copyId = copy.id
         FDConvSession.beginDuplicate(copyId)
         let relPath = ConversationPackage.relativePath(conversationId: copyId, creationMilliseconds: now)
         let reconciler = files.activeReconciler
+        // Convert an unmigrated legacy source conversation on its serial queue BEFORE `FDConvStore.duplicate` reads
+        // it on that same queue (step 3, commit 7.1; Ato 5824 H4). Zero main-thread I/O, zero `Objects.db` writes.
+        if !sourceLowerId.hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            DataAreaQueue.conversation(sourceLowerId).enqueue {
+                guard let resolvedRoot = try? root ?? FDConvSession.packageRoot(),
+                      let area = DataAreaRegistry.area(containing: resolvedRoot)
+                else { return }
+                let sourcePkg = FDConvStore.packageURL(conversationId: sourceLowerId, creation: sourceCreation, root: resolvedRoot)
+                guard FDConvStore.packageStatus(of: sourcePkg) == .missing else { return }
+                _ = try? DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
+                    id: sourceId,
+                    area: area,
+                    storage: sdb,
+                    localModels: localModels,
+                )
+            }
+        }
         FDConvStore.duplicate(
-            conversationId: sourceId, creation: source.creation, root: try root ?? FDConvSession.packageRoot(), as: copyId, copyCreation: creation, wanted: wanted,
+            conversationId: sourceId, creation: sourceCreation, root: try root ?? FDConvSession.packageRoot(), as: copyId, copyCreation: creation, wanted: wanted,
             iconPicture: icon.picture,
         ) { result in
             switch result {

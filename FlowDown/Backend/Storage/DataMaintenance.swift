@@ -180,7 +180,7 @@ enum DataMaintenance {
                             knownMCPIds: sdbMCPServerIds,
                             knownTemplateIds: sdbTemplateIds,
                         )
-                        DataAreaMigrationCoordinator.shared.clearAllFailedItemsOnQueue(for: area)
+                        DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
                 }
                 if activeArea?.kind == .iCloud {

@@ -120,18 +120,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Whether a specific small file is currently listed in `failedItems` for `area`.
-    func isFailedSmallFile(kind: SmallFileKind, id: String, for area: (any DataArea)?) -> Bool {
-        guard ConversationSessionManager.usesConversationFile(), let area else { return false }
-        let key = MigrationState.failureKey(kind: MigrationItemKind(kind), id: id)
-        return state.withLock { s in
-            guard let migrationState = s.activeMigrationState,
-                  migrationState.matchesAreaIdentity(area.identity)
-            else { return false }
-            return migrationState.failedItems[key] != nil
-        }
-    }
-
     /// Whether `ConversationManager` should overlay normal legacy read-only `sdb` conversation rows.
     /// Retires (`false`) once Phase 2 (`conversationsCompleted`) completes for `area` (Ato 5817 item 2).
     func shouldOverlayLegacyConversations(for area: (any DataArea)?) -> Bool {
@@ -258,11 +246,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         // Phase 1: Migrate local small files FIRST (fast, local-only, never blocks on 60 s CloudKit network wait)
         // so default model and Keychain keys are ready BEFORE showing the conversation list (Ato Q4 item 1).
+        let config = state.withLock { $0.configurationProvider() }
         let hasSecretFailures = !LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
         let needsPhase1 = !area.access.isReadOnly
-            && (!initialState.matchesAreaIdentity(area.identity) || !initialState.smallFilesCompleted || hasSecretFailures)
+            && (!initialState.matchesAreaIdentity(area.identity)
+                || !initialState.smallFilesCompleted
+                || initialState.hasRetriableSmallFileFailures(maxAutoRetryAttempts: config.maxAutoRetryAttempts)
+                || hasSecretFailures)
         if needsPhase1 {
-            let config = state.withLock { $0.configurationProvider() }
             let phase1Orchestrator = makeOrchestrator(
                 area: area,
                 secretStore: secretStore,
@@ -294,20 +285,16 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         guard isCurrentGeneration(generation) else { return }
 
-        // Optionally pause before Phase 2 when a unit test wants to exercise mid-migration user actions deterministically.
-        await waitIfPausedBeforePhase2ForTesting()
-        guard isCurrentGeneration(generation) else { return }
-
         // Start background CloudKit pull + Phase 2 (conversations newest-to-oldest).
-        startBackgroundMigrationIfNeeded(for: area, generation: generation)
+        startBackgroundMigrationIfNeeded(for: area, generation: generation, phase1AlreadyRanThisLaunch: needsPhase1)
     }
 
-    private func waitIfPausedBeforePhase2ForTesting() async {
-        let shouldPause = state.withLock { $0.shouldPauseBeforePhase2 }
-        guard shouldPause else { return }
+    private func waitIfPausedBeforePhase2ForTesting(generation: Int) async {
+        let shouldPause = state.withLock { $0.shouldPauseBeforePhase2 && $0.generation == generation }
+        guard shouldPause, !Task.isCancelled else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let resumeNow = state.withLock { s -> Bool in
-                guard s.shouldPauseBeforePhase2 else { return true }
+                guard s.shouldPauseBeforePhase2, s.generation == generation, !Task.isCancelled else { return true }
                 s.pausePhase2Gate = continuation
                 return false
             }
@@ -316,15 +303,27 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Starts background CloudKit pull + Phase 2 migration for `area` if any work remains.
-    private func startBackgroundMigrationIfNeeded(for area: any DataArea, generation: Int) {
+    private func startBackgroundMigrationIfNeeded(
+        for area: any DataArea,
+        generation: Int,
+        phase1AlreadyRanThisLaunch: Bool = false,
+    ) {
         guard !area.access.isReadOnly else { return }
         let stateURL = MigrationStateStore.fileURL(for: area)
         let diskState = MigrationStateStore.read(from: stateURL)
         applyStateSnapshot(diskState, for: area)
 
+        let config = state.withLock { $0.configurationProvider() }
+        let hasRetriableConversations = diskState.failedItems.values.contains {
+            $0.kind == .conversation && $0.attempts < config.maxAutoRetryAttempts
+        }
+        let hasRetriableSmallFiles = !phase1AlreadyRanThisLaunch
+            && diskState.hasRetriableSmallFileFailures(maxAutoRetryAttempts: config.maxAutoRetryAttempts)
         let needsWork = !diskState.matchesAreaIdentity(area.identity)
             || !diskState.smallFilesCompleted
             || !diskState.conversationsCompleted
+            || hasRetriableConversations
+            || hasRetriableSmallFiles
             || diskState.pendingLegacyCloudPull
             || (SyncEngine.isSyncEnabled && !diskState.legacyPullCompletedOnce)
         guard needsWork else {
@@ -333,11 +332,18 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
 
         let task = Task.detached(priority: .utility) { [weak self] () -> MigrationRunResult? in
-            guard let self, isCurrentGeneration(generation) else { return nil }
+            guard let self else { return nil }
+            // Optionally pause before Phase 2 starts so unit tests can exercise mid-migration actions deterministically
+            // after `waitForLaunchReady()` returns.
+            await waitIfPausedBeforePhase2ForTesting(generation: generation)
+            guard isCurrentGeneration(generation), !Task.isCancelled else { return nil }
             let localModels = await MainActor.run { FDConvSession.localModelNames() }
             let secretStore = ModelManager.shared.secretStore
             let reconciler = ConversationManager.shared.files.activeReconciler
-            let config = state.withLock { $0.configurationProvider() }
+            var runConfig = state.withLock { $0.configurationProvider() }
+            if phase1AlreadyRanThisLaunch {
+                runConfig.skipSmallFilesWhenNoPullChanges = true
+            }
             let orchestrator = makeOrchestrator(
                 area: area,
                 secretStore: secretStore,
@@ -346,7 +352,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 publishProgress: true,
             )
             do {
-                let result = try await orchestrator.run(configuration: config)
+                let result = try await orchestrator.run(configuration: runConfig)
                 guard isCurrentGeneration(generation) else { return result }
                 applyStateSnapshot(result.state, for: area)
                 if result.legacyPullHadSmallFileChanges || result.smallFilesMigrated > 0 {
@@ -445,107 +451,114 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Forces a read-only CloudKit pull from the legacy `FlowDownSync` zone and idempotently merges any missing or
     /// newer items into the active 6.0 data area (table 5). Never modifies `Objects.db` or uploads to CloudKit.
+    /// Serialized through `DataAreaSwitchCoordinator` so it never races with sync switches, account changes, or erase
+    /// (Ato 5824 M2).
     func reimportFromPreviousICloud() async throws -> DataAreaReimportOutcome {
         guard ConversationSessionManager.usesConversationFile() else {
             return DataAreaReimportOutcome(deferred: false, result: MigrationRunResult())
         }
-        await stopAndWait()
+        return try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
+            await stopAndWait()
 
-        let area = try await resolveActiveAreaForAction()
-        if case let .readOnly(version) = area.access {
-            throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
-        }
+            let area = try await resolveActiveAreaForAction()
+            if case let .readOnly(version) = area.access {
+                throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
+            }
 
-        let gen = state.withLock { s -> Int in
-            s.isStarted = true
-            s.generation += 1
-            return s.generation
-        }
+            let gen = state.withLock { s -> Int in
+                s.isStarted = true
+                s.generation += 1
+                return s.generation
+            }
 
-        let localModels = await MainActor.run { FDConvSession.localModelNames() }
-        let secretStore = ModelManager.shared.secretStore
-        let reconciler = ConversationManager.shared.files.activeReconciler
-        var config = state.withLock { $0.configurationProvider() }
-        config.forceLegacyCloudPull = true
-        config.skipLegacyCloudPull = false
+            let localModels = await MainActor.run { FDConvSession.localModelNames() }
+            let secretStore = ModelManager.shared.secretStore
+            let reconciler = ConversationManager.shared.files.activeReconciler
+            var config = state.withLock { $0.configurationProvider() }
+            config.forceLegacyCloudPull = true
+            config.skipLegacyCloudPull = false
 
-        let orchestrator = makeOrchestrator(
-            area: area,
-            secretStore: secretStore,
-            localModels: localModels,
-            reconciler: reconciler,
-            publishProgress: true,
-        )
-        let result = try await orchestrator.run(configuration: config)
-        if isCurrentGeneration(gen) {
-            applyStateSnapshot(result.state, for: area)
+            let orchestrator = makeOrchestrator(
+                area: area,
+                secretStore: secretStore,
+                localModels: localModels,
+                reconciler: reconciler,
+                publishProgress: true,
+            )
+            let result = try await orchestrator.run(configuration: config)
+            if isCurrentGeneration(gen) {
+                applyStateSnapshot(result.state, for: area)
+            }
+            await SmallFilesCoordinator.shared.reloadNow()
+            await MainActor.run {
+                ConversationManager.shared.scanAll()
+                DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
+            }
+            publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: result.state.failedItems.count))
+            return DataAreaReimportOutcome(deferred: result.legacyPullDeferred, result: result)
         }
-        await SmallFilesCoordinator.shared.reloadNow()
-        await MainActor.run {
-            ConversationManager.shared.scanAll()
-            DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
-        }
-        publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: result.state.failedItems.count))
-        return DataAreaReimportOutcome(deferred: result.legacyPullDeferred, result: result)
     }
 
     /// Manually retries all failed items (ignoring the 3-attempt automatic cap; `includeExhaustedRetries: true`).
+    /// Serialized through `DataAreaSwitchCoordinator` to prevent re-entrancy or races with area switches (Ato 5824 M2).
     @discardableResult
     func retryFailedItems() async throws -> MigrationRunResult {
         guard ConversationSessionManager.usesConversationFile() else {
             return MigrationRunResult()
         }
-        await stopAndWait()
+        return try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
+            await stopAndWait()
 
-        let area = try await resolveActiveAreaForAction()
-        if case let .readOnly(version) = area.access {
-            throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
-        }
-
-        let stateURL = MigrationStateStore.fileURL(for: area)
-        let previouslyFailedConvIds = MigrationStateStore.read(from: stateURL).failedConversationIds
-
-        let gen = state.withLock { s -> Int in
-            s.isStarted = true
-            s.generation += 1
-            return s.generation
-        }
-
-        let localModels = await MainActor.run { FDConvSession.localModelNames() }
-        let secretStore = ModelManager.shared.secretStore
-        let reconciler = ConversationManager.shared.files.activeReconciler
-        var config = state.withLock { $0.configurationProvider() }
-        config.includeExhaustedRetries = true
-        config.skipLegacyCloudPull = !MigrationStateStore.read(from: stateURL).pendingLegacyCloudPull
-
-        let orchestrator = makeOrchestrator(
-            area: area,
-            secretStore: secretStore,
-            localModels: localModels,
-            reconciler: reconciler,
-            publishProgress: true,
-        )
-        let result = try await orchestrator.run(configuration: config)
-        if isCurrentGeneration(gen) {
-            applyStateSnapshot(result.state, for: area)
-        }
-        await SmallFilesCoordinator.shared.reloadNow()
-
-        let recoveredIds = previouslyFailedConvIds.subtracting(result.state.failedConversationIds)
-        await MainActor.run {
-            for recoveredLowerId in recoveredIds {
-                for existingId in ConversationManager.shared.conversations.value.keys
-                    where existingId.lowercased() == recoveredLowerId
-                {
-                    ConversationSessionManager.shared.invalidateSession(for: existingId)
-                }
-                ConversationSessionManager.shared.invalidateSession(for: recoveredLowerId)
+            let area = try await resolveActiveAreaForAction()
+            if case let .readOnly(version) = area.access {
+                throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version)
             }
-            ConversationManager.shared.scanAll()
-            DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
+
+            let stateURL = MigrationStateStore.fileURL(for: area)
+            let previouslyFailedConvIds = MigrationStateStore.read(from: stateURL).failedConversationIds
+
+            let gen = state.withLock { s -> Int in
+                s.isStarted = true
+                s.generation += 1
+                return s.generation
+            }
+
+            let localModels = await MainActor.run { FDConvSession.localModelNames() }
+            let secretStore = ModelManager.shared.secretStore
+            let reconciler = ConversationManager.shared.files.activeReconciler
+            var config = state.withLock { $0.configurationProvider() }
+            config.includeExhaustedRetries = true
+            config.skipLegacyCloudPull = !MigrationStateStore.read(from: stateURL).pendingLegacyCloudPull
+
+            let orchestrator = makeOrchestrator(
+                area: area,
+                secretStore: secretStore,
+                localModels: localModels,
+                reconciler: reconciler,
+                publishProgress: true,
+            )
+            let result = try await orchestrator.run(configuration: config)
+            if isCurrentGeneration(gen) {
+                applyStateSnapshot(result.state, for: area)
+            }
+            await SmallFilesCoordinator.shared.reloadNow()
+
+            let recoveredIds = previouslyFailedConvIds.subtracting(result.state.failedConversationIds)
+            await MainActor.run {
+                for recoveredLowerId in recoveredIds {
+                    for existingId in ConversationManager.shared.conversations.value.keys
+                        where existingId.lowercased() == recoveredLowerId
+                    {
+                        ConversationSessionManager.shared.invalidateSession(for: existingId)
+                    }
+                    ConversationSessionManager.shared.invalidateSession(for: recoveredLowerId)
+                }
+                ConversationManager.shared.scanAll()
+                DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
+            }
+            publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: result.state.failedItems.count))
+            return result
         }
-        publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: result.state.failedItems.count))
-        return result
     }
 
     // MARK: Root Switching, Deletion & Maintenance Coordination
@@ -611,18 +624,25 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Clears all `failedItems` in `Local/migration.json` after `DataMaintenance.eraseAllData()`.
-    func clearAllFailedItemsOnQueue(for area: any DataArea) {
+    /// Marks migration completed and clears all `failedItems` for `area` after `DataMaintenance.eraseAllData()` writes
+    /// deletion markers for every legacy DB item, closing temporary read-only overlays immediately (Ato 5824 M4).
+    func markMigrationCompletedAfterEraseOnQueue(for area: any DataArea) {
         let stateURL = MigrationStateStore.fileURL(for: area)
-        guard FileManager.default.fileExists(atPath: stateURL.path) else {
-            publishFailedItems([])
-            return
-        }
         if let updated = try? MigrationStateStore.update(at: stateURL, { state in
+            state.prepareForAreaIdentity(area.identity)
+            state.smallFilesCompleted = true
+            state.conversationsCompleted = true
             state.failedItems.removeAll()
         }) {
             applyStateSnapshot(updated, for: area)
+        } else {
+            var fallback = MigrationState()
+            fallback.targetAreaIdentity = area.identity
+            fallback.smallFilesCompleted = true
+            fallback.conversationsCompleted = true
+            applyStateSnapshot(fallback, for: area)
         }
+        publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0))
     }
 
     /// Resets coordinator state and test hooks back to production defaults (tests).

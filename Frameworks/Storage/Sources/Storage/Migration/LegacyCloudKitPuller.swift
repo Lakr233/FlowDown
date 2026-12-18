@@ -85,7 +85,7 @@ public struct LegacyCloudModelRow: Hashable, Sendable {
 }
 
 /// Sendable read-only snapshot of a legacy `ModelContextServer` row (never logged; may hold `header`).
-public struct LegacyMCPServerRow: Hashable, Sendable {
+public struct LegacyMCPServerRow: Equatable, Sendable {
     public var objectId: String
     public var deviceId: String
     public var name: String

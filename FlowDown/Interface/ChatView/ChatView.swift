@@ -10,6 +10,7 @@ class ChatView: UIView {
     var conversationIdentifier: Conversation.ID?
     var cancellables = Set<AnyCancellable>()
     private var toolApprovalCancellable: AnyCancellable?
+    private var readOnlyFallbackCancellable: AnyCancellable?
     let handlerColor = UIColor { $0.userInterfaceStyle == .light ? .white : .gray.withAlphaComponent(0.1) }
 
     #if !targetEnvironment(macCatalyst)
@@ -208,6 +209,9 @@ class ChatView: UIView {
             if let listView = messageListViews[id], listView.session !== latestSession {
                 listView.session = latestSession
             }
+            readOnlyFallbackCancellable = latestSession.readOnlyMigrationFallback.ensureMainThread().sink { [weak self] _ in
+                self?.updateReadOnlyMigrationState()
+            }
         }
         updateReadOnlyMigrationState()
     }
@@ -233,6 +237,7 @@ class ChatView: UIView {
         }
         conversationIdentifier = nil
         toolApprovalCancellable = nil
+        readOnlyFallbackCancellable = nil
         editor.showToolApproval(nil)
         editor.prepareForReuse()
         updateReadOnlyMigrationState()
@@ -288,6 +293,9 @@ class ChatView: UIView {
         updateReadOnlyMigrationState()
         updateCurrentMessageListInsets()
         toolApprovalCancellable = openedSession.toolApprovalGate.pendingRequest.ensureMainThread().sink { [weak self] in self?.editor.showToolApproval($0) }
+        readOnlyFallbackCancellable = openedSession.readOnlyMigrationFallback.ensureMainThread().sink { [weak self] _ in
+            self?.updateReadOnlyMigrationState()
+        }
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         removeUnusedListViews()
         focusLinkedMessageIfNeeded(in: conversation)

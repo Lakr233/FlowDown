@@ -127,6 +127,20 @@ public struct MigrationState: Codable, Equatable, Sendable {
         Set(failedItems.values.filter { $0.kind == .conversation }.map { $0.id.lowercased() })
     }
 
+    /// Whether any failed item still has automatic retry attempts remaining (`attempts < maxAutoRetryAttempts`; Ato 5824 M1).
+    public func hasRetriableFailures(
+        maxAutoRetryAttempts: Int = DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
+    ) -> Bool {
+        failedItems.values.contains { $0.attempts < maxAutoRetryAttempts }
+    }
+
+    /// Whether any failed small-file item (`model`, `mcp`, `template`) still has automatic retries remaining (Ato 5824 M1).
+    public func hasRetriableSmallFileFailures(
+        maxAutoRetryAttempts: Int = DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
+    ) -> Bool {
+        failedItems.values.contains { $0.kind != .conversation && $0.attempts < maxAutoRetryAttempts }
+    }
+
     /// Returns whether this state's completion flags apply to `areaIdentity`.
     public func matchesAreaIdentity(_ areaIdentity: String) -> Bool {
         targetAreaIdentity == areaIdentity

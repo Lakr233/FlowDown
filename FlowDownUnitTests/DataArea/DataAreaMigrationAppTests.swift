@@ -467,8 +467,10 @@ struct DataAreaMigrationAppTests {
                     #expect(!F.exists(pkg))
                 }
 
-                // Action A: Open unmigrated conversation -> on-demand converts to `.fdconv` cleanly.
-                let openSession = ConversationSessionManager.shared.session(for: convOpen.id)
+                // Action A: Open unmigrated uppercase-UUID conversation using the sidebar's canonical lowercase ID (Ato 5824 H1).
+                let openLowerId = convOpen.id.lowercased()
+                #expect(convOpen.id != openLowerId, "legacy DB UUID must be uppercase to exercise H1 case-insensitive lookup")
+                let openSession = ConversationSessionManager.shared.session(for: openLowerId)
                 await openSession.waitUntilOpen()
                 #expect(!openSession.isReadOnlyMigrationFallback)
                 #expect(openSession.engine != nil)
@@ -476,8 +478,9 @@ struct DataAreaMigrationAppTests {
                 let openPkg = try #require(openSession.engine?.store.packageURL)
                 #expect(F.exists(openPkg))
 
-                // Action B: Send a new message in an unmigrated conversation -> on-demand converts & appends cleanly.
-                let sendSession = ConversationSessionManager.shared.session(for: convSend.id)
+                // Action B: Send a new message in an unmigrated conversation using its lowercase ID -> converts & appends cleanly.
+                let sendLowerId = convSend.id.lowercased()
+                let sendSession = ConversationSessionManager.shared.session(for: sendLowerId)
                 await sendSession.waitUntilOpen()
                 let sendEngine = try #require(sendSession.engine)
                 sendEngine.httpClient = Script([.stream(Script.text("Mid-migration assistant answer."))])
@@ -488,13 +491,14 @@ struct DataAreaMigrationAppTests {
                     inputObject: .init(text: "New mid-migration question", attachments: [], options: [.tools: .bool(false)]),
                 ) { sendDone.value = true }
                 try await ConvTest.waitUntil(timeout: .seconds(15)) { sendDone.value }
-                try await DataAreaQueue.conversation(convSend.id.lowercased()).perform {}
+                try await DataAreaQueue.conversation(sendLowerId).perform {}
                 #expect(sendSession.messages.contains { $0.document == "Original send prompt" })
                 #expect(sendSession.messages.contains { $0.document == "New mid-migration question" })
                 #expect(sendSession.messages.contains { $0.document == "Mid-migration assistant answer." })
 
-                // Action C: Rename, favorite, and icon change on an unmigrated conversation -> converts & writes to `.fdconv`.
-                ConversationManager.shared.editConversation(identifier: convEdit.id) {
+                // Action C: Rename, favorite, and icon change using lowercase ID -> converts WITH original history & writes to `.fdconv`.
+                let editLowerId = convEdit.id.lowercased()
+                ConversationManager.shared.editConversation(identifier: editLowerId) {
                     $0.update(\.title, to: "Renamed Mid-Migration")
                     $0.update(\.isFavorite, to: true)
                     $0.update(\.icon, to: ConversationIcon.data(emoji: "🚀"))
@@ -502,7 +506,7 @@ struct DataAreaMigrationAppTests {
                 await DataAreaQueue.drainAllQueues()
                 let editPkg = ConversationPackage.packageURL(
                     root: area.conversationsURL,
-                    conversationId: convEdit.id.lowercased(),
+                    conversationId: editLowerId,
                     creationMilliseconds: ConversationTimestamp.milliseconds(of: convEdit.creation),
                 )
                 #expect(F.exists(editPkg))
@@ -510,16 +514,20 @@ struct DataAreaMigrationAppTests {
                 let editInfo = ConversationInfo(contents: editContents)
                 #expect(editInfo.title == "Renamed Mid-Migration")
                 #expect(editInfo.isFavorite == true)
+                let editTree = ConversationTree(contents: editContents)
+                let editRows = FDConvDisplayRows.rows(of: editTree, conversationId: editLowerId, attachmentData: { _ in nil })
+                #expect(editRows.messages.contains { $0.document == "Original edit prompt" })
 
-                // Action D: Delete an unmigrated conversation -> writes tombstone immediately, hides from list, zero DB writes.
-                ConversationManager.shared.deleteConversation(identifier: convDelete.id)
+                // Action D: Delete an unmigrated conversation using lowercase ID -> tombstone immediately, hidden, zero DB writes.
+                let deleteLowerId = convDelete.id.lowercased()
+                ConversationManager.shared.deleteConversation(identifier: deleteLowerId)
                 await DataAreaQueue.drainAllQueues()
-                let deleteMarker = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: convDelete.id.lowercased())
+                let deleteMarker = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: deleteLowerId)
                 #expect(F.exists(deleteMarker))
-                #expect(ConversationManager.shared.conversation(identifier: convDelete.id) == nil)
+                #expect(ConversationManager.shared.conversation(identifier: deleteLowerId) == nil)
                 let deletePkg = ConversationPackage.packageURL(
                     root: area.conversationsURL,
-                    conversationId: convDelete.id.lowercased(),
+                    conversationId: deleteLowerId,
                     creationMilliseconds: ConversationTimestamp.milliseconds(of: convDelete.creation),
                 )
                 #expect(!F.exists(deletePkg))
@@ -530,11 +538,11 @@ struct DataAreaMigrationAppTests {
                 await DataAreaQueue.drainAllQueues()
 
                 #expect(!F.exists(deletePkg))
-                #expect(ConversationManager.shared.conversation(identifier: convDelete.id) == nil)
-                #expect(ConversationManager.shared.conversation(identifier: convOpen.id) != nil)
-                #expect(ConversationManager.shared.conversation(identifier: convSend.id) != nil)
-                #expect(ConversationManager.shared.conversation(identifier: convEdit.id)?.title == "Renamed Mid-Migration")
-                #expect(ConversationManager.shared.conversation(identifier: convEdit.id)?.isFavorite == true)
+                #expect(ConversationManager.shared.conversation(identifier: deleteLowerId) == nil)
+                #expect(ConversationManager.shared.conversation(identifier: openLowerId) != nil)
+                #expect(ConversationManager.shared.conversation(identifier: sendLowerId) != nil)
+                #expect(ConversationManager.shared.conversation(identifier: editLowerId)?.title == "Renamed Mid-Migration")
+                #expect(ConversationManager.shared.conversation(identifier: editLowerId)?.isFavorite == true)
                 #expect(ConversationManager.shared.conversations.value.count == 3)
 
                 // ZERO mutating SQL statements hit `Objects.db` throughout!

@@ -174,6 +174,36 @@ public extension Storage {
         let objects: [ChatTemplateRecord] = try db.getObjects(fromTable: ChatTemplateRecord.tableName)
         return objects.map(LegacyChatTemplateRow.init)
     }
+
+    /// Read-only reverse lookup: parent lowercased `conversationId`s for a set of lowercased `Message.objectId`s.
+    func legacyConversationLowerIds(forMessageLowerIds lowerIds: Set<String>) -> Set<String> {
+        guard !lowerIds.isEmpty else { return [] }
+        let m = Message.Properties.self
+        let select = StatementSelect().select(m.objectId, m.conversationId).from(Message.tableName)
+        guard let rows = try? db.getRows(from: select) else { return [] }
+        var result: Set<String> = []
+        for row in rows {
+            if lowerIds.contains(row[0].stringValue.lowercased()) {
+                result.insert(row[1].stringValue.lowercased())
+            }
+        }
+        return result
+    }
+
+    /// Read-only reverse lookup: parent lowercased `messageId`s for a set of lowercased `Attachment.objectId`s.
+    func legacyMessageLowerIds(forAttachmentLowerIds lowerIds: Set<String>) -> Set<String> {
+        guard !lowerIds.isEmpty else { return [] }
+        let a = Attachment.Properties.self
+        let select = StatementSelect().select(a.objectId, a.messageId).from(Attachment.tableName)
+        guard let rows = try? db.getRows(from: select) else { return [] }
+        var result: Set<String> = []
+        for row in rows {
+            if lowerIds.contains(row[0].stringValue.lowercased()) {
+                result.insert(row[1].stringValue.lowercased())
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - Deterministic In-Memory ID Repair
@@ -232,6 +262,10 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     private let deletedMCPLowerIds: Set<String>
     private let deletedTemplatesLowerIds: Set<String>
     private let deletedOriginalIdsByTableAndLowerId: [String: [String: String]]
+    private let touchedConversationLowerIds: Set<String>
+    private let touchedModelLowerIds: Set<String>
+    private let touchedMCPLowerIds: Set<String>
+    private let touchedTemplateLowerIds: Set<String>
 
     public init(storage: Storage, delta: LegacyPullDelta = LegacyPullDelta(), localModels: [String: String] = [:]) {
         self.storage = storage
@@ -286,6 +320,64 @@ public final class LegacyMigrationSource: @unchecked Sendable {
         deletedMCPLowerIds = delMCP
         deletedTemplatesLowerIds = delTpl
         deletedOriginalIdsByTableAndLowerId = origByTable
+
+        // Track every item touched by `delta` (including older messages/attachments/deletions) so a prior offline
+        // `completedConversations[id] = doneMs` never skips merging them (Ato 5824 H3).
+        var touchedModels = delModel
+        for row in delta.cloudModels {
+            touchedModels.insert(DeterministicLegacyID.repairedCloudModelId(row).lowercased())
+        }
+        touchedModelLowerIds = touchedModels
+
+        var touchedMCP = delMCP
+        for row in delta.mcpServers {
+            touchedMCP.insert(DeterministicLegacyID.repairedMCPServerId(row).lowercased())
+        }
+        touchedMCPLowerIds = touchedMCP
+
+        var touchedTemplates = delTpl
+        for row in delta.chatTemplates {
+            touchedTemplates.insert(row.objectId.lowercased())
+            touchedTemplates.insert(DeterministicLegacyID.repairedChatTemplateUUID(row).uuidString.lowercased())
+        }
+        touchedTemplateLowerIds = touchedTemplates
+
+        var touchedConvs = delConv
+        touchedConvs.formUnion(convMap.keys)
+        touchedConvs.formUnion(msgByConv.keys)
+        var touchedMsgLowerIds = delMsg
+        for att in delta.attachments {
+            touchedMsgLowerIds.insert(att.messageId.lowercased())
+        }
+        if !delAtt.isEmpty {
+            touchedMsgLowerIds.formUnion(storage.legacyMessageLowerIds(forAttachmentLowerIds: delAtt))
+            for att in delta.attachments where delAtt.contains(att.objectId.lowercased()) {
+                touchedMsgLowerIds.insert(att.messageId.lowercased())
+            }
+        }
+        if !touchedMsgLowerIds.isEmpty {
+            for pulled in delta.messages where touchedMsgLowerIds.contains(pulled.row.objectId.lowercased()) {
+                touchedConvs.insert(pulled.conversationId.lowercased())
+            }
+            touchedConvs.formUnion(storage.legacyConversationLowerIds(forMessageLowerIds: touchedMsgLowerIds))
+        }
+        touchedConversationLowerIds = touchedConvs
+    }
+
+    public func isCloudModelTouchedByPull(_ id: String) -> Bool {
+        touchedModelLowerIds.contains(id.lowercased())
+    }
+
+    public func isMCPServerTouchedByPull(_ id: String) -> Bool {
+        touchedMCPLowerIds.contains(id.lowercased())
+    }
+
+    public func isChatTemplateTouchedByPull(_ id: String) -> Bool {
+        touchedTemplateLowerIds.contains(id.lowercased())
+    }
+
+    public func isConversationTouchedByPull(_ id: String) -> Bool {
+        touchedConversationLowerIds.contains(id.lowercased())
     }
 
     public func mergedCloudModels() throws -> [LegacyCloudModelRow] {
@@ -524,14 +616,17 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     public func modelLookup() throws -> LegacyConversationConverter.ModelLookup {
         let baseLookup = try storage.legacyModelLookup(localModels: localModels)
         var remoteTable: [String: LegacyModelInfo] = [:]
+        var remoteLowerTable: [String: LegacyModelInfo] = [:]
         for row in delta.cloudModels {
             let id = DeterministicLegacyID.repairedCloudModelId(row)
             let host = URL(string: row.endpoint)?.host ?? ""
             let api = row.response_format == .responses ? "openai-responses" : "openai-completions"
-            remoteTable[id] = LegacyModelInfo(model: row.model_identifier, provider: host, api: api)
+            let info = LegacyModelInfo(model: row.model_identifier, provider: host, api: api)
+            remoteTable[id] = info
+            remoteLowerTable[id.lowercased()] = info
         }
         return { id in
-            remoteTable[id] ?? baseLookup(id)
+            remoteTable[id] ?? remoteLowerTable[id.lowercased()] ?? baseLookup(id)
         }
     }
 }
@@ -562,6 +657,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         public var forceLegacyCloudPull: Bool
         /// Skip CloudKit pull completely (used by fast local Phase 1 before revealing conversation list).
         public var skipLegacyCloudPull: Bool
+        /// Skip re-running Phase 1 small files when Phase 1 already ran in the same launch and the CloudKit pull
+        /// brought no small-file changes (prevents burning 2 automatic retry attempts in a single launch; Ato 5824 M1).
+        public var skipSmallFilesWhenNoPullChanges: Bool
 
         public init(
             legacyPullTimeout: TimeInterval = 60,
@@ -571,6 +669,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             includeExhaustedRetries: Bool = false,
             forceLegacyCloudPull: Bool = false,
             skipLegacyCloudPull: Bool = false,
+            skipSmallFilesWhenNoPullChanges: Bool = false,
         ) {
             self.legacyPullTimeout = legacyPullTimeout
             self.flushItemThreshold = flushItemThreshold
@@ -579,6 +678,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.includeExhaustedRetries = includeExhaustedRetries
             self.forceLegacyCloudPull = forceLegacyCloudPull
             self.skipLegacyCloudPull = skipLegacyCloudPull
+            self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
         }
     }
 
@@ -683,7 +783,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             if shouldPull {
                 onProgress?(MigrationProgress(phase: .pullingLegacyCloud, completed: 0, total: 0, failedCount: state.failedItems.count))
                 let pullResult = await cloudPuller.pull(
-                    sinceChangeToken: state.legacyPullChangeToken,
+                    sinceChangeToken: configuration.forceLegacyCloudPull ? nil : state.legacyPullChangeToken,
                     force: configuration.forceLegacyCloudPull,
                     timeout: configuration.legacyPullTimeout,
                 )
@@ -713,140 +813,146 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let source = LegacyMigrationSource(storage: storage, delta: pulledDelta, localModels: localModels)
 
         // Step 2 (Phase 1): Small files FIRST (`Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`).
-        let cloudModels = try source.mergedCloudModels()
-        let mcpServers = try source.mergedMCPServers()
-        let chatTemplates = try source.mergedChatTemplates()
-        let totalSmallFiles = cloudModels.count + mcpServers.count + chatTemplates.count
         var itemIndex = 0
-        var smallCompletedProgress = 0
+        let shouldRunSmallFiles = !(configuration.skipSmallFilesWhenNoPullChanges && !result.legacyPullHadSmallFileChanges && state.smallFilesCompleted)
+        if shouldRunSmallFiles {
+            let cloudModels = try source.mergedCloudModels()
+            let mcpServers = try source.mergedMCPServers()
+            let chatTemplates = try source.mergedChatTemplates()
+            let totalSmallFiles = cloudModels.count + mcpServers.count + chatTemplates.count
+            var smallCompletedProgress = 0
 
-        onProgress?(MigrationProgress(phase: .smallFiles, completed: 0, total: totalSmallFiles, failedCount: state.failedItems.count))
+            onProgress?(MigrationProgress(phase: .smallFiles, completed: 0, total: totalSmallFiles, failedCount: state.failedItems.count))
 
-        for row in cloudModels {
-            if let reason = checkStopReason() {
-                result.stoppedEarly = true
-                result.stoppedReason = reason
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-                return result
-            }
-            let key = MigrationItemKey(kind: .model, id: row.objectId)
-            do {
-                try beforeItem?(key, itemIndex)
-            } catch {
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                throw error
-            }
-            itemIndex += 1
+            for row in cloudModels {
+                if let reason = checkStopReason() {
+                    result.stoppedEarly = true
+                    result.stoppedReason = reason
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+                    return result
+                }
+                let key = MigrationItemKey(kind: .model, id: row.objectId)
+                do {
+                    try beforeItem?(key, itemIndex)
+                } catch {
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    throw error
+                }
+                itemIndex += 1
 
-            let outcome = try await migrateCloudModel(
-                row,
-                state: &state,
-                writer: writer,
-                configuration: configuration,
-                startedAreaIdentity: startedAreaIdentity,
-            )
-            switch outcome {
-            case .migrated: result.smallFilesMigrated += 1
-            case .skipped: result.smallFilesSkipped += 1
-            case .deferredNotDownloaded: result.smallFilesDeferredNotDownloaded += 1
-            case .failed: result.smallFilesFailed += 1
-            case let .stopped(reason):
-                result.stoppedEarly = true
-                result.stoppedReason = reason
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-                return result
+                let outcome = try await migrateCloudModel(
+                    row,
+                    touchedByPull: source.isCloudModelTouchedByPull(row.objectId),
+                    state: &state,
+                    writer: writer,
+                    configuration: configuration,
+                    startedAreaIdentity: startedAreaIdentity,
+                )
+                switch outcome {
+                case .migrated: result.smallFilesMigrated += 1
+                case .skipped: result.smallFilesSkipped += 1
+                case .deferredNotDownloaded: result.smallFilesDeferredNotDownloaded += 1
+                case .failed: result.smallFilesFailed += 1
+                case let .stopped(reason):
+                    result.stoppedEarly = true
+                    result.stoppedReason = reason
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+                    return result
+                }
+                smallCompletedProgress += 1
+                onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
             }
-            smallCompletedProgress += 1
-            onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+
+            for row in mcpServers {
+                if let reason = checkStopReason() {
+                    result.stoppedEarly = true
+                    result.stoppedReason = reason
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+                    return result
+                }
+                let key = MigrationItemKey(kind: .mcp, id: row.objectId)
+                do {
+                    try beforeItem?(key, itemIndex)
+                } catch {
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    throw error
+                }
+                itemIndex += 1
+
+                let outcome = try await migrateMCPServer(
+                    row,
+                    touchedByPull: source.isMCPServerTouchedByPull(row.objectId),
+                    state: &state,
+                    writer: writer,
+                    configuration: configuration,
+                    startedAreaIdentity: startedAreaIdentity,
+                )
+                switch outcome {
+                case .migrated: result.smallFilesMigrated += 1
+                case .skipped: result.smallFilesSkipped += 1
+                case .deferredNotDownloaded: result.smallFilesDeferredNotDownloaded += 1
+                case .failed: result.smallFilesFailed += 1
+                case let .stopped(reason):
+                    result.stoppedEarly = true
+                    result.stoppedReason = reason
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+                    return result
+                }
+                smallCompletedProgress += 1
+                onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+            }
+
+            for row in chatTemplates {
+                if let reason = checkStopReason() {
+                    result.stoppedEarly = true
+                    result.stoppedReason = reason
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+                    return result
+                }
+                let key = MigrationItemKey(kind: .template, id: row.objectId)
+                do {
+                    try beforeItem?(key, itemIndex)
+                } catch {
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    throw error
+                }
+                itemIndex += 1
+
+                let outcome = try await migrateChatTemplate(
+                    row,
+                    touchedByPull: source.isChatTemplateTouchedByPull(row.objectId),
+                    state: &state,
+                    writer: writer,
+                    configuration: configuration,
+                    startedAreaIdentity: startedAreaIdentity,
+                )
+                switch outcome {
+                case .migrated: result.smallFilesMigrated += 1
+                case .skipped: result.smallFilesSkipped += 1
+                case .deferredNotDownloaded: result.smallFilesDeferredNotDownloaded += 1
+                case .failed: result.smallFilesFailed += 1
+                case let .stopped(reason):
+                    result.stoppedEarly = true
+                    result.stoppedReason = reason
+                    result.state = (try? writer.flushNow(state: state)) ?? state
+                    onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+                    return result
+                }
+                smallCompletedProgress += 1
+                onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
+            }
+
+            if result.smallFilesDeferredNotDownloaded == 0 {
+                state.smallFilesCompleted = true
+            }
+            state = try writer.flushNow(state: state)
+            await onPhase1Completed?(state)
         }
-
-        for row in mcpServers {
-            if let reason = checkStopReason() {
-                result.stoppedEarly = true
-                result.stoppedReason = reason
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-                return result
-            }
-            let key = MigrationItemKey(kind: .mcp, id: row.objectId)
-            do {
-                try beforeItem?(key, itemIndex)
-            } catch {
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                throw error
-            }
-            itemIndex += 1
-
-            let outcome = try await migrateMCPServer(
-                row,
-                state: &state,
-                writer: writer,
-                configuration: configuration,
-                startedAreaIdentity: startedAreaIdentity,
-            )
-            switch outcome {
-            case .migrated: result.smallFilesMigrated += 1
-            case .skipped: result.smallFilesSkipped += 1
-            case .deferredNotDownloaded: result.smallFilesDeferredNotDownloaded += 1
-            case .failed: result.smallFilesFailed += 1
-            case let .stopped(reason):
-                result.stoppedEarly = true
-                result.stoppedReason = reason
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-                return result
-            }
-            smallCompletedProgress += 1
-            onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-        }
-
-        for row in chatTemplates {
-            if let reason = checkStopReason() {
-                result.stoppedEarly = true
-                result.stoppedReason = reason
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-                return result
-            }
-            let key = MigrationItemKey(kind: .template, id: row.objectId)
-            do {
-                try beforeItem?(key, itemIndex)
-            } catch {
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                throw error
-            }
-            itemIndex += 1
-
-            let outcome = try await migrateChatTemplate(
-                row,
-                state: &state,
-                writer: writer,
-                configuration: configuration,
-                startedAreaIdentity: startedAreaIdentity,
-            )
-            switch outcome {
-            case .migrated: result.smallFilesMigrated += 1
-            case .skipped: result.smallFilesSkipped += 1
-            case .deferredNotDownloaded: result.smallFilesDeferredNotDownloaded += 1
-            case .failed: result.smallFilesFailed += 1
-            case let .stopped(reason):
-                result.stoppedEarly = true
-                result.stoppedReason = reason
-                result.state = (try? writer.flushNow(state: state)) ?? state
-                onProgress?(MigrationProgress(phase: .stopped, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-                return result
-            }
-            smallCompletedProgress += 1
-            onProgress?(MigrationProgress(phase: .smallFiles, completed: smallCompletedProgress, total: totalSmallFiles, failedCount: state.failedItems.count))
-        }
-
-        if result.smallFilesDeferredNotDownloaded == 0 {
-            state.smallFilesCompleted = true
-        }
-        state = try writer.flushNow(state: state)
-        await onPhase1Completed?(state)
 
         guard runPhase2 else {
             result.state = state
@@ -1117,6 +1223,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
     private func migrateCloudModel(
         _ row: LegacyCloudModelRow,
+        touchedByPull: Bool,
         state: inout MigrationState,
         writer: MigrationCheckpointWriter,
         configuration: Configuration,
@@ -1135,7 +1242,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let expectsSecret = !row.removed && CloudModel.expectsSecret(token: row.token, headers: row.headers)
         let needsKeychainRetry = expectsSecret && LocalSecretFailures.hasFailure(kind: .model, id: row.objectId, in: failureFile)
 
-        if let doneMs = state.completedSmallFiles[compKey], doneMs >= row.modifiedMs, !needsKeychainRetry {
+        if !touchedByPull, let doneMs = state.completedSmallFiles[compKey], doneMs >= row.modifiedMs, !needsKeychainRetry {
             return .skipped
         }
 
@@ -1175,6 +1282,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 if area.status(of: targetURL) == .notDownloaded {
                     try? area.startDownloading(targetURL)
                     return .deferredNotDownloaded
+                }
+
+                // Resolve conflicts & check whether a strictly newer 6.0 `.fdmodel` already exists BEFORE touching
+                // Keychain or `LocalSecretFailures` so older 5.x keys never clobber newer 6.0 iCloud Keychain secrets (Ato 5824 H2).
+                if Self.isExistingSmallFileStrictlyNewer(CloudModelFile.self, than: row.modifiedMs, at: targetURL, in: area) {
+                    return .migrated
                 }
 
                 // Write Keychain secret when `expectsSecret == true` (or when non-empty headers/token exist).
@@ -1218,7 +1331,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     hasSecret: expectsSecret,
                 )
 
-                let existingWasNewer = try writeSmallFileRespectingNewer(file, to: targetURL, in: area)
+                let existingWasNewer = try Self.writeSmallFileRespectingNewer(file, to: targetURL, in: area)
                 try Self.verifyCloudModel(
                     expected: file,
                     expectedSecret: secretPayload,
@@ -1231,7 +1344,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
             switch queueOutcome {
             case .migrated:
-                state.completedSmallFiles[compKey] = row.modifiedMs
+                state.completedSmallFiles[compKey] = max(state.completedSmallFiles[compKey] ?? .min, row.modifiedMs)
                 state.failedItems.removeValue(forKey: failKey)
                 try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 return .migrated
@@ -1253,6 +1366,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
     private func migrateMCPServer(
         _ row: LegacyMCPServerRow,
+        touchedByPull: Bool,
         state: inout MigrationState,
         writer: MigrationCheckpointWriter,
         configuration: Configuration,
@@ -1271,7 +1385,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let expectsSecret = !row.removed && ModelContextServer.expectsSecret(header: row.header)
         let needsKeychainRetry = expectsSecret && LocalSecretFailures.hasFailure(kind: .mcp, id: row.objectId, in: failureFile)
 
-        if let doneMs = state.completedSmallFiles[compKey], doneMs >= row.modifiedMs, !needsKeychainRetry {
+        if !touchedByPull, let doneMs = state.completedSmallFiles[compKey], doneMs >= row.modifiedMs, !needsKeychainRetry {
             return .skipped
         }
 
@@ -1312,6 +1426,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     return .deferredNotDownloaded
                 }
 
+                // Resolve conflicts & check whether a strictly newer 6.0 `.fdmcp` already exists BEFORE touching
+                // Keychain or `LocalSecretFailures` (Ato 5824 H2).
+                if Self.isExistingSmallFileStrictlyNewer(MCPServerFile.self, than: row.modifiedMs, at: targetURL, in: area) {
+                    return .migrated
+                }
+
                 let headerPayload: String? = expectsSecret ? row.header : nil
                 var keychainWriteFailed = false
                 if let headerPayload {
@@ -1350,7 +1470,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     hasSecret: expectsSecret,
                 )
 
-                let existingWasNewer = try writeSmallFileRespectingNewer(file, to: targetURL, in: area)
+                let existingWasNewer = try Self.writeSmallFileRespectingNewer(file, to: targetURL, in: area)
                 try Self.verifyMCPServer(
                     expected: file,
                     expectedHeader: headerPayload,
@@ -1363,7 +1483,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
             switch queueOutcome {
             case .migrated:
-                state.completedSmallFiles[compKey] = row.modifiedMs
+                state.completedSmallFiles[compKey] = max(state.completedSmallFiles[compKey] ?? .min, row.modifiedMs)
                 state.failedItems.removeValue(forKey: failKey)
                 try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 return .migrated
@@ -1385,6 +1505,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
     private func migrateChatTemplate(
         _ row: LegacyChatTemplateRow,
+        touchedByPull: Bool,
         state: inout MigrationState,
         writer: MigrationCheckpointWriter,
         configuration: Configuration,
@@ -1398,7 +1519,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         {
             return .skipped
         }
-        if let doneMs = state.completedSmallFiles[compKey], doneMs >= row.modifiedMs {
+        if !touchedByPull, let doneMs = state.completedSmallFiles[compKey], doneMs >= row.modifiedMs {
             return .skipped
         }
 
@@ -1450,7 +1571,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     modifiedMs: row.modifiedMs,
                 )
 
-                let existingWasNewer = try writeSmallFileRespectingNewer(file, to: targetURL, in: area)
+                let existingWasNewer = try Self.writeSmallFileRespectingNewer(file, to: targetURL, in: area)
                 try Self.verifyChatTemplate(
                     expected: file,
                     at: targetURL,
@@ -1460,7 +1581,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
             switch queueOutcome {
             case .migrated:
-                state.completedSmallFiles[compKey] = row.modifiedMs
+                state.completedSmallFiles[compKey] = max(state.completedSmallFiles[compKey] ?? .min, row.modifiedMs)
                 state.failedItems.removeValue(forKey: failKey)
                 try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 return .migrated
@@ -1520,8 +1641,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             return .failed
         }
 
+        let touchedByPull = source.isConversationTouchedByPull(summary.objectId)
         let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
-        if let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
+        if !touchedByPull, let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
             return .skipped
         }
 
@@ -1614,7 +1736,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
             switch queueOutcome {
             case .migrated:
-                state.completedConversations[lower] = maxModifiedMs
+                state.completedConversations[lower] = max(state.completedConversations[lower] ?? .min, maxModifiedMs)
                 state.failedItems.removeValue(forKey: failKey)
                 try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 return .migrated
@@ -1636,9 +1758,27 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
     // MARK: Write & Post-Write Verification Helpers
 
+    /// Resolves any conflict versions at `targetURL` and reports whether an existing downloaded small file has a
+    /// strictly newer `effectiveModifiedMs` than `modifiedMs` (Ato 5824 H2).
+    private static func isExistingSmallFileStrictlyNewer<T: SmallFilePayload>(
+        _: T.Type,
+        than modifiedMs: Int64,
+        at targetURL: URL,
+        in area: any DataArea,
+    ) -> Bool {
+        guard area.status(of: targetURL) == .downloaded else { return false }
+        if !area.conflictVersions(of: targetURL).isEmpty {
+            _ = try? SmallFileStore.resolveConflicts(at: targetURL, as: T.self, in: area)
+        }
+        guard let existingData = try? DataAreaFiles.readIfPresent(targetURL),
+              let existing = try? T.decode(from: existingData)
+        else { return false }
+        return existing.effectiveModifiedMs > modifiedMs
+    }
+
     /// Writes `payload` to `targetURL` unless an existing downloaded file has a strictly newer `effectiveModifiedMs`
     /// (preserving newer 6.0 edits made on another device). Returns `true` if a strictly newer file was preserved.
-    private func writeSmallFileRespectingNewer<T: SmallFilePayload>(
+    private static func writeSmallFileRespectingNewer<T: SmallFilePayload>(
         _ payload: T,
         to targetURL: URL,
         in area: any DataArea,
@@ -1848,7 +1988,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         existedBefore: Bool,
     ) throws {
         if existedBefore {
-            try? ConversationConflicts.resolve(package: packageURL, versions: area.versions)
+            _ = try? ConversationConflicts.resolve(package: packageURL, versions: area.versions)
         }
         try DataAreaFiles.writing(packageURL) { actual in
             try ConversationPackage.write(jsonl: converted.jsonl, attachments: converted.attachments, to: actual)
@@ -1924,8 +2064,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             } else {
                 // In a merged package, an existing 6.0 record may legitimately have a newer revision or erasure.
                 if actualLine.json != expectedLine.json {
-                    let actualRev = actualLine.revision ?? .min
-                    let expectedRev = expectedLine.revision ?? .min
+                    let actualRev = actualLine.rev ?? .min
+                    let expectedRev = expectedLine.rev ?? .min
                     let superseded = actualLine.isErased || actualRev >= expectedRev
                     guard superseded else {
                         throw MigrationVerificationError.conversationRecordMismatch(id: convId, recordId: recordId)

@@ -178,9 +178,10 @@ final class ConversationSession: Identifiable {
     /// The 6.0 path, when the session was made with the development switch on: the methods here that read or write
     /// message rows hand over to it (`if let engine`). Nil on today's path.
     private(set) var engine: FDConvSession?
-    /// True when a 5.x conversation failed migration into the 6.0 data area: readable & exportable strictly read-only
-    /// from `Objects.db` with sending and all mutations disabled (table 2.1 item 6).
-    private(set) var isReadOnlyMigrationFallback = false
+    /// Publishes `true` when a 5.x conversation opens in read-only fallback mode (either after migration failure or
+    /// inside a read-only data area with a newer format version; table 2.1 item 6, Ato 5824 M3).
+    let readOnlyMigrationFallback = CurrentValueSubject<Bool, Never>(false)
+    var isReadOnlyMigrationFallback: Bool { readOnlyMigrationFallback.value }
 
     private(set) var messages: [Message] = []
     /// Read off the main thread too: the message list builds its rows on a queue of its own (`MessageListView`), while
@@ -222,7 +223,7 @@ final class ConversationSession: Identifiable {
         #endif
         if usesConversationFile {
             if DataAreaMigrationCoordinator.shared.isFailedConversation(id) {
-                isReadOnlyMigrationFallback = true
+                readOnlyMigrationFallback.send(true)
             } else {
                 engine = FDConvSession.open(for: self)
             }
@@ -268,7 +269,7 @@ final class ConversationSession: Identifiable {
         assert(Thread.isMainThread)
         guard self.engine === engine else { return }
         self.engine = nil
-        isReadOnlyMigrationFallback = true
+        readOnlyMigrationFallback.send(true)
         endActivity()
         refreshContentsFromDatabase(sanitizeInterrupted: true)
     }
@@ -430,7 +431,11 @@ final class ConversationSession: Identifiable {
         attachments = loaded
         if !interrupted.isEmpty, !isReadOnlyMigrationFallback { sdb.messagePut(messages: interrupted) }
         #if DEBUG
-            assert(messages.allSatisfy { $0.conversationId == id })
+            assert(messages.allSatisfy {
+                isReadOnlyMigrationFallback
+                    ? $0.conversationId.caseInsensitiveCompare(id) == .orderedSame
+                    : $0.conversationId == id
+            })
         #endif
         notifyMessagesDidChange()
     }

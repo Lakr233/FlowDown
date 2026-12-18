@@ -59,11 +59,30 @@ public extension Storage {
     /// One conversation with all its message and attachment rows, removed rows included, for the converter. Nil when
     /// the conversation does not exist; throws when any of its rows cannot be read (the migration of that conversation
     /// stops instead of writing a file with rows missing).
+    /// Performs an exact primary lookup first and falls back to case-insensitive matching so canonical lowercase 6.0
+    /// conversation ids resolve uppercase 5.x UUID rows and all of their messages/attachments (Ato 5824 H1).
     func legacyConversationSnapshot(identifier: Conversation.ID) throws -> LegacyConversationSnapshot? {
-        guard let conversation: Conversation = try db.getObject(fromTable: Conversation.tableName, where: Conversation.Properties.objectId == identifier) else {
-            return nil
+        let resolvedConversation: Conversation?
+        if let exact: Conversation = try db.getObject(
+            fromTable: Conversation.tableName,
+            where: Conversation.Properties.objectId == identifier,
+        ) {
+            resolvedConversation = exact
+        } else {
+            let lower = identifier.lowercased()
+            let allIds = try legacyConversationIdentifiers()
+            if let matchedId = allIds.first(where: { $0.lowercased() == lower }) {
+                resolvedConversation = try db.getObject(
+                    fromTable: Conversation.tableName,
+                    where: Conversation.Properties.objectId == matchedId,
+                )
+            } else {
+                resolvedConversation = nil
+            }
         }
-        let messages = try legacyMessageRows(conversationId: identifier)
+        guard let conversation = resolvedConversation else { return nil }
+        let dbConversationId = conversation.objectId
+        let messages = try legacyMessageRows(conversationId: dbConversationId)
         var attachments: [LegacyAttachmentRow] = []
         let ids = messages.map(\.objectId)
         for start in stride(from: 0, to: ids.count, by: 500) {
@@ -160,15 +179,23 @@ public extension Storage {
     /// (every assistant would lose its model otherwise).
     func legacyModelLookup(localModels: [String: String] = [:]) throws -> LegacyConversationConverter.ModelLookup {
         var table: [String: LegacyModelInfo] = [:]
+        var lowerTable: [String: LegacyModelInfo] = [:]
         let c = CloudModel.Properties.self
         // Only the columns named here are read; `token`, headers and body fields stay in the database.
         let select = StatementSelect().select(c.objectId, c.model_identifier, c.endpoint, c.response_format).from(CloudModel.tableName)
         for row in try db.getRows(from: select) {
+            let id = row[0].stringValue
             let host = URL(string: row[2].stringValue)?.host ?? ""
             let api = CloudModel.ResponseFormat(rawValue: row[3].stringValue) == .responses ? "openai-responses" : "openai-completions"
-            table[row[0].stringValue] = LegacyModelInfo(model: row[1].stringValue, provider: host, api: api)
+            let info = LegacyModelInfo(model: row[1].stringValue, provider: host, api: api)
+            table[id] = info
+            lowerTable[id.lowercased()] = info
         }
-        for (id, name) in localModels { table[id] = LegacyModelInfo(model: name, provider: LegacyModelInfo.localProvider, api: "") }
-        return { table[$0] }
+        for (id, name) in localModels {
+            let info = LegacyModelInfo(model: name, provider: LegacyModelInfo.localProvider, api: "")
+            table[id] = info
+            lowerTable[id.lowercased()] = info
+        }
+        return { table[$0] ?? lowerTable[$0.lowercased()] }
     }
 }

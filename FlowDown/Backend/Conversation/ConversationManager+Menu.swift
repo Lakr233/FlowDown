@@ -214,6 +214,10 @@ extension ConversationManager {
             if let first = ConversationManager.shared.conversations.value.values.first?.id { ChatSelection.shared.select(first) }
         }
 
+        // Failed-migration conversations open strictly read-only from `Objects.db`: hide write actions while keeping
+        // Export and Delete cleanly available (Ato 5824 L2).
+        let isFailedReadOnly = DataAreaMigrationCoordinator.shared.isFailedConversation(conv.id)
+
         let mainMenu = UIMenu(title: dateFormatter.string(from: conv.creation), options: [.displayInline], children: [
             UIAction(title: String(localized: "Rename"), image: UIImage(systemName: "pencil.tip.crop.circle.badge.arrow.forward")) { _ in
                 let initialText = ConversationManager.shared.conversationHasKnownTitle(conv.id) ? conv.title : ""
@@ -340,6 +344,17 @@ extension ConversationManager {
             }
             deleteChildren.append(UIAction(title: String(localized: "Delete Conversation"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in deleteAndSelectFirst() })
             managementGroup.append(UIMenu(title: String(localized: "Delete"), options: [.displayInline], children: deleteChildren))
+        }
+
+        if isFailedReadOnly {
+            var readOnlyChildren: [UIMenuElement] = []
+            if !isEmpty {
+                readOnlyChildren.append(UIMenu(title: dateFormatter.string(from: conv.creation), options: [.displayInline], children: [saveImageMenu, exportDocumentMenu]))
+            }
+            readOnlyChildren.append(UIMenu(options: [.displayInline], children: [
+                UIAction(title: String(localized: "Delete Conversation"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in deleteAndSelectFirst() },
+            ]))
+            return UIMenu(options: [.displayInline], children: readOnlyChildren)
         }
 
         let management = UIMenu(title: String(localized: "Other"), image: UIImage(systemName: "ellipsis.circle"), options: managementGroup.count <= 3 ? .displayInline : [], children: managementGroup)
