@@ -70,6 +70,7 @@ final class ConversationSessionManager {
     }
 
     private func handleMessageChanged(_ notification: Notification) {
+        guard !Self.usesConversationFile() else { return }
         guard let info = notification.userInfo?[SyncEngine.MessageNotificationKey] as? MessageNotificationInfo else {
             logger.infoFile("MessageChanged without detail; refreshing all cached sessions")
             sessions.values.forEach(refreshSafely)

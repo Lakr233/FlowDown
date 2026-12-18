@@ -137,6 +137,7 @@ public struct LegacyConversationSummary: Hashable, Sendable {
 public extension Storage {
     /// Lists every conversation summary (active and removed) strictly read-only for Phase 2 newest-to-oldest ordering.
     func legacyAllConversationSummaries() throws -> [LegacyConversationSummary] {
+        guard hasBackingDatabase else { return [] }
         let c = Conversation.Properties.self
         let select = StatementSelect()
             .select(c.objectId, c.title, c.creation, c.modified, c.removed)
@@ -159,25 +160,28 @@ public extension Storage {
 
     /// Lists every `CloudModel` row (active and removed, including dirty empty `objectId` rows) strictly read-only.
     func legacyAllCloudModels() throws -> [LegacyCloudModelRow] {
+        guard hasBackingDatabase else { return [] }
         let objects: [CloudModel] = try db.getObjects(fromTable: CloudModel.tableName)
         return objects.map(LegacyCloudModelRow.init)
     }
 
     /// Lists every `ModelContextServer` row (active and removed) strictly read-only.
     func legacyAllMCPServers() throws -> [LegacyMCPServerRow] {
+        guard hasBackingDatabase else { return [] }
         let objects: [ModelContextServer] = try db.getObjects(fromTable: ModelContextServer.tableName)
         return objects.map(LegacyMCPServerRow.init)
     }
 
     /// Lists every `ChatTemplateRecord` row (active and removed) strictly read-only.
     func legacyAllChatTemplates() throws -> [LegacyChatTemplateRow] {
+        guard hasBackingDatabase else { return [] }
         let objects: [ChatTemplateRecord] = try db.getObjects(fromTable: ChatTemplateRecord.tableName)
         return objects.map(LegacyChatTemplateRow.init)
     }
 
     /// Read-only reverse lookup: parent lowercased `conversationId`s for a set of lowercased `Message.objectId`s.
     func legacyConversationLowerIds(forMessageLowerIds lowerIds: Set<String>) -> Set<String> {
-        guard !lowerIds.isEmpty else { return [] }
+        guard hasBackingDatabase, !lowerIds.isEmpty else { return [] }
         let m = Message.Properties.self
         let select = StatementSelect().select(m.objectId, m.conversationId).from(Message.tableName)
         guard let rows = try? db.getRows(from: select) else { return [] }
@@ -192,7 +196,7 @@ public extension Storage {
 
     /// Read-only reverse lookup: parent lowercased `messageId`s for a set of lowercased `Attachment.objectId`s.
     func legacyMessageLowerIds(forAttachmentLowerIds lowerIds: Set<String>) -> Set<String> {
-        guard !lowerIds.isEmpty else { return [] }
+        guard hasBackingDatabase, !lowerIds.isEmpty else { return [] }
         let a = Attachment.Properties.self
         let select = StatementSelect().select(a.objectId, a.messageId).from(Attachment.tableName)
         guard let rows = try? db.getRows(from: select) else { return [] }
@@ -1260,6 +1264,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
                 let markerURL = SmallFileKind.model.markerURL(in: area, id: row.objectId)
                 if SmallFileStore.hasDeletionMarker(id: row.objectId, kind: .model, in: area) {
+                    try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
                     return .migrated
                 }
 
@@ -1285,8 +1290,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 }
 
                 // Resolve conflicts & check whether a strictly newer 6.0 `.fdmodel` already exists BEFORE touching
-                // Keychain or `LocalSecretFailures` so older 5.x keys never clobber newer 6.0 iCloud Keychain secrets (Ato 5824 H2).
+                // Keychain so older 5.x keys never clobber newer 6.0 iCloud Keychain secrets (Ato 5824 H2). Clear any
+                // stale local failure entry so future launches do not re-run an empty Phase 1 check (Ato 5827).
                 if Self.isExistingSmallFileStrictlyNewer(CloudModelFile.self, than: row.modifiedMs, at: targetURL, in: area) {
+                    try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
                     return .migrated
                 }
 
@@ -1403,6 +1410,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
                 let markerURL = SmallFileKind.mcp.markerURL(in: area, id: row.objectId)
                 if SmallFileStore.hasDeletionMarker(id: row.objectId, kind: .mcp, in: area) {
+                    try? LocalSecretFailures.clearFailure(kind: .mcp, id: row.objectId, in: failureFile)
                     return .migrated
                 }
 
@@ -1427,8 +1435,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 }
 
                 // Resolve conflicts & check whether a strictly newer 6.0 `.fdmcp` already exists BEFORE touching
-                // Keychain or `LocalSecretFailures` (Ato 5824 H2).
+                // Keychain (Ato 5824 H2). Clear any stale local failure entry so future launches do not re-run an
+                // empty Phase 1 check (Ato 5827).
                 if Self.isExistingSmallFileStrictlyNewer(MCPServerFile.self, than: row.modifiedMs, at: targetURL, in: area) {
+                    try? LocalSecretFailures.clearFailure(kind: .mcp, id: row.objectId, in: failureFile)
                     return .migrated
                 }
 

@@ -115,7 +115,7 @@ class ModelManager: NSObject {
         )
         .debounce(for: .seconds(2), scheduler: RunLoop.main)
         .sink { [weak self] _ in
-            guard let self else { return }
+            guard let self, !ConversationSessionManager.usesConversationFile() else { return }
             cloudModels.send(scanCloudModels())
         }
         .store(in: &cancellables)

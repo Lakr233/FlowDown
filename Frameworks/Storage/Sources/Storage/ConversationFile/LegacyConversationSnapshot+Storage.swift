@@ -53,7 +53,8 @@ public enum LegacySnapshotError: Error, Equatable, CustomStringConvertible {
 public extension Storage {
     /// Every conversation id in the database, removed conversations included. Throws when the table cannot be read.
     func legacyConversationIdentifiers() throws -> [Conversation.ID] {
-        try db.getColumn(on: Conversation.Properties.objectId, fromTable: Conversation.tableName).map(\.stringValue)
+        guard hasBackingDatabase else { return [] }
+        return try db.getColumn(on: Conversation.Properties.objectId, fromTable: Conversation.tableName).map(\.stringValue)
     }
 
     /// One conversation with all its message and attachment rows, removed rows included, for the converter. Nil when
@@ -62,6 +63,7 @@ public extension Storage {
     /// Performs an exact primary lookup first and falls back to case-insensitive matching so canonical lowercase 6.0
     /// conversation ids resolve uppercase 5.x UUID rows and all of their messages/attachments (Ato 5824 H1).
     func legacyConversationSnapshot(identifier: Conversation.ID) throws -> LegacyConversationSnapshot? {
+        guard hasBackingDatabase else { return nil }
         let resolvedConversation: Conversation?
         if let exact: Conversation = try db.getObject(
             fromTable: Conversation.tableName,
@@ -180,16 +182,18 @@ public extension Storage {
     func legacyModelLookup(localModels: [String: String] = [:]) throws -> LegacyConversationConverter.ModelLookup {
         var table: [String: LegacyModelInfo] = [:]
         var lowerTable: [String: LegacyModelInfo] = [:]
-        let c = CloudModel.Properties.self
-        // Only the columns named here are read; `token`, headers and body fields stay in the database.
-        let select = StatementSelect().select(c.objectId, c.model_identifier, c.endpoint, c.response_format).from(CloudModel.tableName)
-        for row in try db.getRows(from: select) {
-            let id = row[0].stringValue
-            let host = URL(string: row[2].stringValue)?.host ?? ""
-            let api = CloudModel.ResponseFormat(rawValue: row[3].stringValue) == .responses ? "openai-responses" : "openai-completions"
-            let info = LegacyModelInfo(model: row[1].stringValue, provider: host, api: api)
-            table[id] = info
-            lowerTable[id.lowercased()] = info
+        if hasBackingDatabase {
+            let c = CloudModel.Properties.self
+            // Only the columns named here are read; `token`, headers and body fields stay in the database.
+            let select = StatementSelect().select(c.objectId, c.model_identifier, c.endpoint, c.response_format).from(CloudModel.tableName)
+            for row in try db.getRows(from: select) {
+                let id = row[0].stringValue
+                let host = URL(string: row[2].stringValue)?.host ?? ""
+                let api = CloudModel.ResponseFormat(rawValue: row[3].stringValue) == .responses ? "openai-responses" : "openai-completions"
+                let info = LegacyModelInfo(model: row[1].stringValue, provider: host, api: api)
+                table[id] = info
+                lowerTable[id.lowercased()] = info
+            }
         }
         for (id, name) in localModels {
             let info = LegacyModelInfo(model: name, provider: LegacyModelInfo.localProvider, api: "")

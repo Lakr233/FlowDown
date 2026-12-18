@@ -38,7 +38,10 @@ class ChatTemplateManager {
             NotificationCenter.default.publisher(for: SyncEngine.LocalDataDeleted),
         )
         .debounce(for: .seconds(1), scheduler: RunLoop.main)
-        .sink { [weak self] _ in self?.reloadFromStorage() }
+        .sink { [weak self] _ in
+            guard !ConversationSessionManager.usesConversationFile() else { return }
+            self?.reloadFromStorage()
+        }
         .store(in: &cancellables)
     }
 
@@ -143,6 +146,7 @@ class ChatTemplateManager {
     }
 
     private func migrateLegacyTemplatesIfNeeded() {
+        guard !usesDataAreaForTemplates else { return }
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: legacyMigrationFlagKey) else { return }
         defer {

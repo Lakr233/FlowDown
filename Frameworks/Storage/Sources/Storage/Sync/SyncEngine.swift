@@ -26,7 +26,7 @@ public extension SyncEngine {
 }
 
 public final actor SyncEngine: Sendable {
-    public enum Mode { case live, mock }
+    public enum Mode: Equatable, Sendable { case live, mock }
 
     public nonisolated static let syncEnabledDefaultsKey = "com.flowdown.storage.sync.manually.enabled"
     private static let SyncEngineStateKey = "FlowDownSyncEngineState"
@@ -77,8 +77,11 @@ public final actor SyncEngine: Sendable {
         }
     }
 
+    public let mode: Mode
+    public let isAutomaticallySyncing: Bool
     private let createSyncEngine: (@Sendable (SyncEngine) -> any SyncEngineProtocol)?
     private var _syncEngine: (any SyncEngineProtocol)?
+    package var isEngineInitialized: Bool { _syncEngine != nil }
 
     let storage: Storage
     package let container: any CloudContainer
@@ -87,8 +90,21 @@ public final actor SyncEngine: Sendable {
     private var fetchingChangesCount = 0
     private var sendingChangesCount = 0
 
-    public init(storage: Storage, containerIdentifier: String, mode: Mode, automaticallySync _: Bool = true) {
+    public init(storage: Storage, containerIdentifier: String, mode: Mode, automaticallySync: Bool = true) {
         self.storage = storage
+
+        if storage.isReadOnly {
+            // 6.0 read-only legacy `Objects.db` path: NEVER instantiate `CKContainer`/`CKSyncEngine`, NEVER attach
+            // upload hooks, NEVER create temporary CloudKit asset folders, and NEVER spawn zone creation tasks.
+            self.mode = .mock
+            isAutomaticallySyncing = false
+            container = MockCloudContainer.createContainer(identifier: containerIdentifier)
+            createSyncEngine = nil
+            return
+        }
+
+        self.mode = mode
+        isAutomaticallySyncing = automaticallySync
 
         let makeEngine: @Sendable (SyncEngine) -> any SyncEngineProtocol
         if case .mock = mode {
@@ -107,7 +123,7 @@ public final actor SyncEngine: Sendable {
                     stateSerialization: SyncEngine.decodeStateSerialization(),
                     delegate: engine,
                 )
-                config.automaticallySync = true
+                config.automaticallySync = automaticallySync
                 return CKSyncEngine(config)
             }
         }
@@ -163,6 +179,7 @@ public extension SyncEngine {
     }
 
     func deleteLocalData() async throws {
+        guard !storage.isReadOnly else { return }
         Logger.syncEngine.infoFile("Deleting local data")
         try storage.clearLocalData(tables: SyncEngine.syncedTables)
         SyncEngine.stateSerializationData = nil
@@ -181,7 +198,7 @@ public extension SyncEngine {
     }
 
     func reloadDataForcefully() async throws {
-        guard SyncEngine.isCloudSyncSupported else { return }
+        guard !storage.isReadOnly, SyncEngine.isCloudSyncSupported else { return }
         Logger.syncEngine.infoFile("Reload data forcefully")
         await _syncEngine?.cancelOperations()
         SyncEngine.stateSerializationData = nil
@@ -215,7 +232,7 @@ extension SyncEngine {
 
 private extension SyncEngine {
     func withReadyEngine(requireEnabled: Bool, label: String, _ action: (any SyncEngineProtocol) async throws -> Void) async throws {
-        guard SyncEngine.isCloudSyncSupported, !requireEnabled || SyncEngine.isSyncEnabled else { return }
+        guard !storage.isReadOnly, SyncEngine.isCloudSyncSupported, !requireEnabled || SyncEngine.isSyncEnabled else { return }
         let (syncEngine, initialized) = try ensureSyncEngine()
         Logger.syncEngine.infoFile(label)
         if initialized { try await Task.sleep(nanoseconds: 1_000_000_000) }
@@ -223,7 +240,7 @@ private extension SyncEngine {
     }
 
     func ensureSyncEngine() throws -> (any SyncEngineProtocol, initialized: Bool) {
-        guard SyncEngine.isCloudSyncSupported else { throw NSError(domain: "Storage.SyncEngine", code: 1) }
+        guard !storage.isReadOnly, SyncEngine.isCloudSyncSupported else { throw NSError(domain: "Storage.SyncEngine", code: 1) }
         let initialized = _syncEngine == nil
         if initialized { initializeSyncEngine() }
         guard let syncEngine = _syncEngine else { throw NSError(domain: "Storage.SyncEngine", code: 2) }
@@ -231,7 +248,7 @@ private extension SyncEngine {
     }
 
     func initializeSyncEngine() {
-        guard SyncEngine.isCloudSyncSupported, let createSyncEngine else {
+        guard !storage.isReadOnly, SyncEngine.isCloudSyncSupported, let createSyncEngine else {
             _syncEngine = nil
             return
         }
@@ -241,7 +258,7 @@ private extension SyncEngine {
     }
 
     func createCustomZoneIfNeeded() async {
-        guard SyncEngine.isCloudSyncSupported, SyncEngine.isSyncEnabled else { return }
+        guard !storage.isReadOnly, SyncEngine.isCloudSyncSupported, SyncEngine.isSyncEnabled else { return }
         do {
             let zones = try await container.privateCloudDatabase.allRecordZones()
             guard !zones.contains(where: { $0.zoneID == SyncEngine.zoneID }) else { return }
@@ -253,6 +270,7 @@ private extension SyncEngine {
     }
 
     func onUploadQueueEnqueue() {
+        guard !storage.isReadOnly else { return }
         debounceEnqueueTask?.cancel()
         debounceEnqueueTask = Task { [weak self] in
             // 3s debounce reduces churn during streaming inference.
@@ -264,7 +282,7 @@ private extension SyncEngine {
 
     func scheduleUploadIfNeeded() async throws {
         try Task.checkCancellation()
-        guard SyncEngine.isCloudSyncSupported, SyncEngine.isSyncEnabled else { return }
+        guard !storage.isReadOnly, SyncEngine.isCloudSyncSupported, SyncEngine.isSyncEnabled else { return }
         let accountStatus = try await container.accountStatus()
         guard accountStatus == .available else {
             Logger.syncEngine.infoFile("Skip scheduleUploadIfNeeded because accountStatus=\(accountStatus.rawValue)")

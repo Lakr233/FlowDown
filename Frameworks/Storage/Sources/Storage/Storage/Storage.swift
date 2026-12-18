@@ -35,6 +35,8 @@ public class Storage {
 
     let db: Database
     let initVersion: DBVersion
+    public let isReadOnly: Bool
+    let hasBackingDatabase: Bool
     public let databaseDir: URL
     public let databaseLocation: URL
     package weak var syncEngine: SyncEngine?
@@ -72,33 +74,48 @@ public class Storage {
         static let databaseBaseName = "Objects"
     #endif
 
-    public static func db() throws -> Storage {
+    public static func db(readOnly: Bool = false) throws -> Storage {
         if let instance { return instance }
-        let new = try Storage(name: "Main")
+        let new = try Storage(name: "Main", readOnly: readOnly)
         instance = new
         return new
     }
 
-    public static func setSyncEngine(_ syncEngine: SyncEngine) { instance?.syncEngine = syncEngine }
+    public static func setSyncEngine(_ syncEngine: SyncEngine) {
+        guard let instance, !instance.isReadOnly else { return }
+        instance.syncEngine = syncEngine
+    }
 
-    convenience init(name: String) throws {
+    public func detachSyncEngine() {
+        syncEngine = nil
+        uploadQueueEnqueueHandler = nil
+    }
+
+    convenience init(name: String, readOnly: Bool = false) throws {
         try self.init(
             name: name,
             documentsDirectory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!,
             baseName: Storage.databaseBaseName,
+            readOnly: readOnly,
         )
     }
 
     /// Opens `<baseName>.db` in `documentsDirectory`, applying any scheduled recovery first
     /// and setting aside an unreadable database as `<baseName>+Recovery+<timestamp>.db`.
+    /// When `readOnly` is `true`, legacy `Objects.db` is NEVER recovered, moved, mutated, or created on disk.
     convenience init(
         name: String,
         documentsDirectory: URL,
         baseName: String,
         defaults: UserDefaults = .standard,
         fileManager: FileManager = .default,
+        readOnly: Bool = false,
     ) throws {
         let databaseDir = documentsDirectory.appendingPathComponent("\(baseName).db")
+        if readOnly {
+            try self.init(name: name, databaseDir: databaseDir, readOnly: true)
+            return
+        }
         let recovery = DatabaseRecovery(documentsDirectory: documentsDirectory, baseName: baseName, defaults: defaults, fileManager: fileManager)
         if let swap = recovery.performScheduledRecovery(databaseDir: databaseDir) {
             do {
@@ -123,12 +140,48 @@ public class Storage {
         }
     }
 
-    package init(name: String, databaseDir: URL) throws {
+    package init(name: String, databaseDir: URL, readOnly: Bool = false) throws {
+        isReadOnly = readOnly
         self.databaseDir = databaseDir
         databaseLocation = databaseDir.appendingPathComponent("database").appendingPathExtension("db")
         existsDatabaseFile = FileManager.default.fileExists(atPath: databaseLocation.path)
+        hasBackingDatabase = !readOnly || existsDatabaseFile
         migrations = DBMigrations.all(deviceId: Storage.deviceId, includeV0ToV1: existsDatabaseFile, requiresDataMigration: existsDatabaseFile)
         initVersion = existsDatabaseFile ? .Version0 : .Version1
+
+        if readOnly {
+            if existsDatabaseFile {
+                db = Database(at: databaseLocation, readOnly: true)
+                db.setAutoBackup(enable: false)
+                db.setAutoMigration(enable: false)
+                db.enableAutoCompression(false)
+                db.setConfig(
+                    named: "FlowDownReadOnly",
+                    withInvocation: { handle in
+                        try handle.exec(StatementPragma().pragma(.queryOnly).to(true))
+                    },
+                    withPriority: .high,
+                )
+                Logger.database.infoFile("[*] database location (read-only): \(self.databaseLocation)")
+            } else {
+                // Fresh 6.0 install: never create an empty `Documents/Objects.db` on disk.
+                db = Database.createInMemoryDatabase()
+                db.setConfig(
+                    named: "FlowDownReadOnly",
+                    withInvocation: { handle in
+                        try handle.exec(StatementPragma().pragma(.queryOnly).to(true))
+                    },
+                    withPriority: .low,
+                )
+                try db.exec(StatementPragma().pragma(.queryOnly).to(true))
+                Logger.database.infoFile("[*] database absent at \(self.databaseLocation); using empty read-only backing")
+            }
+
+            #if DEBUG
+                db.traceSQL { _, _, _, sql, _ in print("[\(name)-sql]: \(sql)") }
+            #endif
+            return
+        }
 
         db = Database(at: databaseLocation.path)
         db.setAutoBackup(enable: true)
@@ -201,7 +254,8 @@ public class Storage {
 
     @discardableResult
     public func clearDeletedRecords() -> Task<Void, Never> {
-        Task.detached(priority: .utility) { [weak self] in
+        guard !isReadOnly else { return Task {} }
+        return Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             let nowDate = Date.now
             let deleteAt = nowDate.addingTimeInterval(-Storage.DeleteAfterDuration)
@@ -289,12 +343,18 @@ public class Storage {
 
     // Export strips content from removed Message/Attachment rows while keeping tombstones for iCloud sync.
     private func copyTableForExport<T: Syncable>(_: T.Type, to target: Handle) throws {
+        guard hasBackingDatabase else { return }
         let objects: [T] = try db.getObjects(fromTable: T.tableName)
         objects.filter(\.removed).forEach { $0.clearContentForExport() }
         try target.insert(objects, intoTable: T.tableName)
     }
 
     public func importDatabase(from url: URL, completeHandler: @escaping (Result<Void, Error>) -> Void) {
+        guard !isReadOnly else {
+            let error = NSError(domain: "Storage", code: -1, userInfo: [NSLocalizedDescriptionKey: "Database is read-only"])
+            Task { @MainActor in completeHandler(.failure(error)) }
+            return
+        }
         // Blocking stays held on success because the app restarts immediately after swapping files.
         maintenanceGate.beginBlocking()
 
@@ -349,8 +409,24 @@ public class Storage {
     // MARK: - Testing Seams
 
     #if DEBUG
-        package static func makeForTesting(name: String = "Test", databaseDir: URL) throws -> Storage {
-            try Storage(name: name, databaseDir: databaseDir)
+        package static func makeForTesting(name: String = "Test", databaseDir: URL, readOnly: Bool = false) throws -> Storage {
+            try Storage(name: name, databaseDir: databaseDir, readOnly: readOnly)
+        }
+
+        package static func makeForTesting(
+            name: String = "Test",
+            documentsDirectory: URL,
+            baseName: String,
+            defaults: UserDefaults = .standard,
+            readOnly: Bool = false,
+        ) throws -> Storage {
+            try Storage(
+                name: name,
+                documentsDirectory: documentsDirectory,
+                baseName: baseName,
+                defaults: defaults,
+                readOnly: readOnly,
+            )
         }
 
         package static func runMigrationsFromVersion0ForTesting(databaseDir: URL, upTo lastVersion: Int = DBVersion.latest.rawValue) -> Error? {

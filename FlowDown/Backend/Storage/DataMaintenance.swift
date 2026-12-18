@@ -291,8 +291,9 @@ enum DataMaintenance {
                 // leaving `LocalData/` and `MCPOAuthStore` untouched.
                 try secretStore.clearAllFlowDownSecrets()
 
-                // Also delete legacy 5.x CloudKit zone (table section 7): treat missing zone / unauthenticated
-                // states as already clean so legacy CloudKit never blocks file-based iCloud deletion.
+                // Also delete legacy 5.x CloudKit zone (table section 7) directly without spinning up `CKSyncEngine`:
+                // treat missing zone / unauthenticated states as already clean so legacy CloudKit never blocks
+                // file-based iCloud deletion.
                 if let legacyHook = legacyCloudKitDeleteHandler {
                     do {
                         try await legacyHook(timeout)
@@ -301,7 +302,7 @@ enum DataMaintenance {
                     }
                 } else if SyncEngine.isCloudSyncSupported {
                     do {
-                        try await deleteLegacyCloudKitZone(timeout: timeout)
+                        try await deleteLegacyCloudKitZoneDirectly(timeout: timeout)
                     } catch where isBenignLegacyCloudKitDeleteError(error) {
                         Logger.app.infoFile("[DataMaintenance] legacy CloudKit zone already absent or unavailable: \(error)")
                     }
@@ -564,11 +565,60 @@ enum DataMaintenance {
         try await confirmation.wait(timeout: timeout)
     }
 
+    /// Deletes the legacy 5.x `FlowDownSync` CloudKit zone directly via `CKModifyRecordZonesOperation` on the private
+    /// CloudKit database without initializing or starting `CKSyncEngine` (step 3, commit 8).
+    private static func deleteLegacyCloudKitZoneDirectly(timeout: Duration) async throws {
+        let zoneID = LegacyCloudKitPuller.zoneID
+        let database = CKContainer(identifier: CloudKitConfig.containerIdentifier).privateCloudDatabase
+        let confirmation = ZoneDeletionConfirmation()
+        let zoneError = OSAllocatedUnfairLock<Error?>(initialState: nil)
+
+        let operation = CKModifyRecordZonesOperation(recordZonesToSave: nil, recordZoneIDsToDelete: [zoneID])
+        operation.qualityOfService = .userInitiated
+        operation.perRecordZoneDeleteBlock = { deletedZoneID, result in
+            guard deletedZoneID == zoneID else { return }
+            if case let .failure(error) = result {
+                zoneError.withLock { $0 = error }
+            }
+        }
+        operation.modifyRecordZonesResultBlock = { result in
+            let specificError = zoneError.withLock { $0 }
+            switch result {
+            case .success:
+                if let specificError {
+                    confirmation.finish(.failure(specificError))
+                } else {
+                    confirmation.finish(.success(()))
+                }
+            case let .failure(error):
+                confirmation.finish(.failure(specificError ?? error))
+            }
+        }
+
+        try await withTaskCancellationHandler {
+            database.add(operation)
+            do {
+                try await confirmation.wait(timeout: timeout)
+            } catch {
+                operation.cancel()
+                throw error
+            }
+        } onCancel: {
+            operation.cancel()
+            confirmation.finish(.failure(CancellationError()))
+        }
+    }
+
     private static func isBenignLegacyCloudKitDeleteError(_ error: Error) -> Bool {
         guard let ckError = error as? CKError else { return false }
         switch ckError.code {
         case .zoneNotFound, .unknownItem, .notAuthenticated, .userDeletedZone:
             return true
+        case .partialFailure:
+            if let partial = ckError.partialErrorsByItemID, !partial.isEmpty {
+                return partial.values.allSatisfy { isBenignLegacyCloudKitDeleteError($0) }
+            }
+            return false
         default:
             return false
         }
@@ -659,7 +709,11 @@ enum DatabaseShrinkScheduler {
     private static var observers: [NSObjectProtocol] = []
     private static var current: Run?
 
+    static var isInstalled: Bool { !observers.isEmpty }
+
     static func install() {
+        // Legacy `Objects.db` is strictly read-only on 6.0; never schedule database shrink.
+        guard !ConversationSessionManager.usesConversationFile(), !sdb.isReadOnly else { return }
         guard observers.isEmpty else { return }
         let center = NotificationCenter.default
         observers = [
@@ -668,7 +722,20 @@ enum DatabaseShrinkScheduler {
         ]
     }
 
+    static func resetForTesting() {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers = []
+        current?.cancelled.withLock { $0 = true }
+        if let run = current {
+            end(run)
+            current = nil
+        }
+    }
+
     private static func begin() {
+        guard !ConversationSessionManager.usesConversationFile(), !sdb.isReadOnly else { return }
         guard current == nil, !SyncEngine.isSynchronizing, !ConversationSessionManager.shared.hasExecutingSessions else { return }
         let run = Run()
         current = run

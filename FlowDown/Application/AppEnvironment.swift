@@ -17,6 +17,14 @@ nonisolated enum AppEnvironment {
 
     nonisolated static func bootstrap(_ newValue: Container) {
         container = newValue
+        let usesConversationFile = ConversationSessionManager.usesConversationFile()
+        if usesConversationFile || newValue.storage.isReadOnly {
+            // 6.0 data-area path (step 3, commit 8): never attach CloudKit upload hooks or legacy DB-driven
+            // conversation-file deletion callbacks.
+            newValue.storage.detachSyncEngine()
+            newValue.storage.conversationFilesRoot = nil
+            return
+        }
         Storage.setSyncEngine(newValue.syncEngine)
         // The files of conversations whose rows the database removes for good go on the list the launch clean-up reads,
         // switch on or off (review of commit 9, M-1). Not those of a data area (step 3): there deletion markers decide,
@@ -32,14 +40,48 @@ nonisolated enum AppEnvironment {
 
 nonisolated extension AppEnvironment.Container {
     nonisolated static func live() throws -> AppEnvironment.Container {
-        let storage = try Storage.db()
-        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let usesConversationFile = ConversationSessionManager.usesConversationFile()
+        let storage = if usesConversationFile {
+            try Storage.db(readOnly: true)
+        } else {
+            try Storage.db()
+        }
+        return makeLive(
+            storage: storage,
+            usesConversationFile: usesConversationFile,
+            isRunningTests: ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+        )
+    }
+
+    nonisolated static func makeLive(
+        storage: Storage,
+        usesConversationFile: Bool,
+        isRunningTests: Bool,
+    ) -> AppEnvironment.Container {
+        #if DEBUG
+            if !isRunningTests {
+                assert((Bundle.main.infoDictionary?["UIApplicationSupportsMultipleScenes"] as? Bool) == false)
+            }
+        #endif
+        if usesConversationFile {
+            // 6.0 data-area path (step 3, commit 8): NEVER initialize a live CKSyncEngine and NEVER overwrite
+            // `SyncEngine.isSyncEnabled` (which controls file-based iCloud Drive sync on 6.0, even on simulators).
+            let syncEngine = SyncEngine(
+                storage: storage,
+                containerIdentifier: CloudKitConfig.containerIdentifier,
+                mode: .mock,
+                automaticallySync: false,
+            )
+            return .init(storage: storage, syncEngine: syncEngine)
+        }
         let shouldUseMockSync = isRunningTests || !SyncEngine.isCloudSyncSupported(containerIdentifier: CloudKitConfig.containerIdentifier)
         if shouldUseMockSync { SyncEngine.setSyncEnabled(false) }
-        #if DEBUG
-            assert((Bundle.main.infoDictionary?["UIApplicationSupportsMultipleScenes"] as? Bool) == false)
-        #endif
-        let syncEngine = SyncEngine(storage: storage, containerIdentifier: CloudKitConfig.containerIdentifier, mode: shouldUseMockSync ? .mock : .live, automaticallySync: !shouldUseMockSync)
+        let syncEngine = SyncEngine(
+            storage: storage,
+            containerIdentifier: CloudKitConfig.containerIdentifier,
+            mode: shouldUseMockSync ? .mock : .live,
+            automaticallySync: !shouldUseMockSync,
+        )
         return .init(storage: storage, syncEngine: syncEngine)
     }
 }

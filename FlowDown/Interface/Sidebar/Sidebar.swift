@@ -144,6 +144,10 @@ class SidebarSyncLabel: UIView {
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
     func updateSyncStatus() {
+        guard !ConversationSessionManager.usesConversationFile() else {
+            textLabel.text = ""
+            return
+        }
         if SyncEngine.isSynchronizing {
             textLabel.text = String(localized: "Syncing with iCloud")
         } else if let date = SyncEngine.LastSyncDate,

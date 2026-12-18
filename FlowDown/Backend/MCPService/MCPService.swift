@@ -79,7 +79,9 @@ class MCPService {
     }
 
     private init() {
-        for server in sdb.modelContextServerList() { updateServerStatus(server.id, status: .disconnected) }
+        if !usesDataAreaForMCP {
+            for server in sdb.modelContextServerList() { updateServerStatus(server.id, status: .disconnected) }
+        }
         refreshFromDatabase()
 
         servers.combineLatest(enabledServerIDs)
@@ -92,6 +94,7 @@ class MCPService {
         NotificationCenter.default.publisher(for: SyncEngine.ModelContextServerChanged)
             .debounce(for: .seconds(2), scheduler: RunLoop.main)
             .sink { [weak self] _ in
+                guard !ConversationSessionManager.usesConversationFile() else { return }
                 logger.infoFile("Recived SyncEngine.ModelContextServerChanged")
                 self?.refreshFromDatabase()
             }

@@ -36,7 +36,10 @@ class ConversationManager: NSObject {
             NotificationCenter.default.publisher(for: SyncEngine.LocalDataDeleted),
         )
         .debounce(for: .seconds(2), scheduler: RunLoop.main)
-        .sink { [weak self] _ in self?.scanAll() }
+        .sink { [weak self] _ in
+            guard !ConversationSessionManager.usesConversationFile() else { return }
+            self?.scanAll()
+        }
         .store(in: &cancellables)
     }
 

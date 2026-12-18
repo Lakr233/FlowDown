@@ -16,12 +16,12 @@ private func boot() throws -> Never {
         RecoveryMode.assertSandboxed()
     #endif
 
-    AppEnvironment.bootstrap(try AppEnvironment.Container.live())
-
     #if DEBUG
         logger.infoFile("running in DEBUG mode")
         ConfigurableKit.storage = UserDefaultKeyValueStorage(suite: .standard, prefix: "in-house.")
     #endif
+
+    AppEnvironment.bootstrap(try AppEnvironment.Container.live())
 
     #if targetEnvironment(simulator) || arch(x86_64)
         ConfigurableKit.set(value: false, forKey: MLX.GPU.isSupportedKey)

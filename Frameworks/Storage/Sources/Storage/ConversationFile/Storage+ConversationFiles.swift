@@ -16,6 +16,11 @@ extension Storage {
     package struct DeletedConversation: Sendable {
         package let id: String
         package let creation: Date
+
+        package init(id: String, creation: Date) {
+            self.id = id
+            self.creation = creation
+        }
     }
 
     /// The conversations `condition` picks, read in `handle` (before their rows go).
@@ -36,7 +41,7 @@ extension Storage {
     /// end of their name once (`packagesByShortId`): each conversation then looks up its own, not every package (review
     /// of commit 12, L-2: Erase All Data passes every conversation).
     func filesOfDeletedConversations(_ conversations: [DeletedConversation]) -> (list: URL, entries: [FDConvStore.PendingDeletion])? {
-        guard !conversations.isEmpty, let root = conversationFilesRoot?() else { return nil }
+        guard !isReadOnly, !conversations.isEmpty, let root = conversationFilesRoot?() else { return nil }
         let manager = FileManager.default
         guard manager.fileExists(atPath: root.path) else { return nil }
         let packages = Self.packagesByShortId(FDConvStore.packages(root: root))
@@ -75,6 +80,7 @@ extension Storage {
     /// without a root, or without a file there.
     @discardableResult
     func listFilesOfDeletedConversations(_ conversations: [DeletedConversation]) throws -> Int {
+        guard !isReadOnly else { return 0 }
         guard let files = filesOfDeletedConversations(conversations), !files.entries.isEmpty else { return 0 }
         try FDConvStore.addPendingDeletions(files.entries, in: files.list)
         Logger.database.infoFile("[KWWK] listed the files of \(files.entries.count) deleted conversations for the next launch to remove")
