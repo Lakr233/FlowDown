@@ -7,7 +7,7 @@ import Testing
 /// 二.中.1); appends from two queues are serialized; a torn last line is handled as in step 2; whole-file rewrites go
 /// through a temporary file and a rename; nothing runs on the main thread; conflict versions through a fake provider.
 /// Every test ends with its temporary data area scanned (`DataAreaSandbox.finish`).
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct DataAreaFilesTests {
     typealias F = DataAreaFixtures
     typealias Sandbox = DataAreaSandbox

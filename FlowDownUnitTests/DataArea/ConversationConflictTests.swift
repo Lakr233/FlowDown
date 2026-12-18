@@ -8,7 +8,7 @@ import Testing
 /// the attachments the current package lacks copied in first, the result written with a coordinated replace, and the
 /// versions removed inside that same coordinated write. Merging again changes nothing. Every test ends with its data
 /// area scanned.
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationConflictTests {
     typealias F = DataAreaFixtures
     typealias Sandbox = DataAreaSandbox

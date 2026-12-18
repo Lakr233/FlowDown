@@ -368,3 +368,95 @@ public enum DataAreaFiles {
         }
     }
 }
+
+/// Registers and unregisters `NSFilePresenter` instances on a dedicated serial background queue so main-thread callers
+/// (`ConversationPackageWatcher`, `LocalDirectoryPackageScanner`) never block inside `NSFileCoordinator.addFilePresenter`
+/// or `NSFileCoordinator.removeFilePresenter` while slow coordinated I/O is in flight.
+///
+/// Strict FIFO ordering on the serial queue guarantees `add` precedes any later `remove` for the same presenter, strong
+/// references keep each presenter alive until `removeFilePresenter` returns, and calling `remove` before a queued `add`
+/// executes cancels registration without touching Foundation.
+enum DataAreaFilePresenterRegistry {
+    private static let queue = DispatchQueue(label: "wiki.qaq.flowdown.file-presenters", qos: .utility)
+
+    /// Retains a presenter across async dispatch so it never deallocates while registered with `NSFileCoordinator`.
+    private final class Box: @unchecked Sendable {
+        let presenter: any NSFilePresenter
+        init(_ presenter: any NSFilePresenter) { self.presenter = presenter }
+    }
+
+    private struct State {
+        var active: Set<ObjectIdentifier> = []
+        var registered: Set<ObjectIdentifier> = []
+        var onRegistration: (@Sendable (_ isAdd: Bool, _ isMainThread: Bool) -> Void)?
+    }
+
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    /// Optional test hook invoked right before `NSFileCoordinator.addFilePresenter` / `removeFilePresenter`.
+    static var onRegistration: (@Sendable (_ isAdd: Bool, _ isMainThread: Bool) -> Void)? {
+        get { state.withLock { $0.onRegistration } }
+        set { state.withLock { $0.onRegistration = newValue } }
+    }
+
+    /// Schedules `NSFileCoordinator.addFilePresenter(presenter)` off the main thread.
+    /// `onRegistered` runs on the registry queue right after registration completes (only while still active).
+    static func add(_ presenter: any NSFilePresenter, onRegistered: (@Sendable () -> Void)? = nil) {
+        let id = ObjectIdentifier(presenter)
+        let shouldEnqueue = state.withLock { s -> Bool in
+            guard !s.active.contains(id) else { return false }
+            s.active.insert(id)
+            return true
+        }
+        guard shouldEnqueue else { return }
+        let box = Box(presenter)
+        queue.async {
+            let (stillActive, hook) = state.withLock { ($0.active.contains(id), $0.onRegistration) }
+            guard stillActive else { return }
+            hook?(true, Thread.isMainThread)
+            NSFileCoordinator.addFilePresenter(box.presenter)
+            let (activeAfterAdd, removeHook) = state.withLock { s -> (Bool, (@Sendable (Bool, Bool) -> Void)?) in
+                s.registered.insert(id)
+                return (s.active.contains(id), s.onRegistration)
+            }
+            if !activeAfterAdd {
+                removeHook?(false, Thread.isMainThread)
+                NSFileCoordinator.removeFilePresenter(box.presenter)
+                state.withLock { _ = $0.registered.remove(id) }
+                return
+            }
+            onRegistered?()
+        }
+    }
+
+    /// Marks `presenter` inactive synchronously and schedules `NSFileCoordinator.removeFilePresenter(presenter)` off
+    /// the main thread, retaining `presenter` until unregistration completes.
+    static func remove(_ presenter: any NSFilePresenter) {
+        let id = ObjectIdentifier(presenter)
+        let wasActive = state.withLock { $0.active.remove(id) != nil }
+        guard wasActive else { return }
+        let box = Box(presenter)
+        queue.async {
+            let (needsRemove, hook) = state.withLock { s -> (Bool, (@Sendable (Bool, Bool) -> Void)?) in
+                (s.registered.remove(id) != nil, s.onRegistration)
+            }
+            if needsRemove {
+                hook?(false, Thread.isMainThread)
+                NSFileCoordinator.removeFilePresenter(box.presenter)
+            }
+        }
+    }
+
+    /// Waits for queued add/remove operations to finish (strictly off the main thread).
+    static func waitForPendingOperations() {
+        guard !Thread.isMainThread else { return }
+        queue.sync {}
+    }
+
+    /// Awaits all queued add/remove operations without blocking the caller's thread.
+    static func waitForPendingOperationsAsync() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+}

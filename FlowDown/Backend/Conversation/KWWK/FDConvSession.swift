@@ -137,7 +137,17 @@ final class FDConvSession: @unchecked Sendable {
     /// Work queued while the package opens off the main thread (`afterOpening`).
     private enum OpeningWork {
         case writeRow(Row, [RichEditorView.Object.Attachment])
-        case describe(ConversationInfo, Data?)
+        case describe(ConversationInfo, Data?, Int?)
+    }
+
+    private static func maxQueuedDescribeGeneration(in work: [OpeningWork]) -> Int? {
+        var maxGen: Int?
+        for item in work {
+            if case let .describe(_, _, gen?) = item {
+                maxGen = max(maxGen ?? gen, gen)
+            }
+        }
+        return maxGen
     }
 
     /// Waiters awaiting `waitUntilOpen()`, behind a lock so task cancellation and `deinit` can resume them safely from
@@ -328,6 +338,7 @@ final class FDConvSession: @unchecked Sendable {
     private enum Opening {
         case opened(FDConvStore, attachments: [String: Data])
         case notDownloaded(FDConvStore, Error, root: URL)
+        case placeholderDownloaded(FDConvStore, Error, package: URL, root: URL)
         case unavailable(FDConvStore, Error)
         case todaysPath
     }
@@ -385,6 +396,29 @@ final class FDConvSession: @unchecked Sendable {
         }
         let package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
             ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
+        // A placeholder session (`fdconv-pending:<path>`) must never load a real `FDConvStore` or run
+        // `applyPendingEdits` on the placeholder queue (Ato 5768 H3): wait while `.notDownloaded`, and hand off to
+        // `reconciler.reconcilePackage(at:)` once `.downloaded` so the real UUID queue flushes pending edits and
+        // `applyIndexUpdate` transitions `ChatSelection` cleanly to the real UUID session.
+        if id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+            let relPath = packageRelativePath
+                ?? FDConvStore.relativePath(ofPackage: package, root: root)
+                ?? package.lastPathComponent
+            let error = DataAreaError.notDownloaded(path: relPath)
+            switch FDConvStore.packageStatus(of: package) {
+            case .notDownloaded:
+                try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                Logger.app.infoFile("[KWWK] placeholder conversation \(id) is not downloaded yet, waiting for it")
+                return .notDownloaded(unavailable, error, root: root)
+            case .downloaded:
+                Logger.app.infoFile("[KWWK] placeholder conversation \(id) is downloaded, handing off to index reconciler")
+                return .placeholderDownloaded(unavailable, error, package: package, root: root)
+            case .missing:
+                Logger.app.errorFile("[KWWK] placeholder conversation \(id) has no package on disk")
+                return .unavailable(unavailable, FDConvStore.StoreError.missingPackage(id))
+            }
+        }
         let hadPackage = FDConvStore.packageStatus(of: package) != .missing
         do {
             let store = try FDConvStore.open(
@@ -439,8 +473,14 @@ final class FDConvSession: @unchecked Sendable {
         isOpening = false
         let work = afterOpening
         afterOpening = []
+        let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: work)
         defer { resumeOpenWaiters() }
-        guard !isDeleted, let session else { return }
+        guard !isDeleted, let session else {
+            if let maxDescribeGen {
+                ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
+            }
+            return
+        }
         switch opening {
         case let .opened(opened, attachments):
             store = opened
@@ -451,6 +491,10 @@ final class FDConvSession: @unchecked Sendable {
             store = unavailable
             openError = error
             waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root)
+        case let .placeholderDownloaded(unavailable, error, package, root):
+            store = unavailable
+            openError = error
+            handoffDownloadedPlaceholder(package: package, creation: creation, packageRelativePath: packageRelativePath, root: root)
         case let .unavailable(unavailable, error):
             store = unavailable
             openError = error
@@ -463,13 +507,15 @@ final class FDConvSession: @unchecked Sendable {
             case let .writeRow(row, files):
                 guard openError == nil, !store.isClosed, tail.contains(where: { $0 === row }) else { continue }
                 write(row, files: files)
-            case let .describe(change, iconPicture):
+            case let .describe(change, iconPicture, writeGen):
                 if openError == nil, !store.isClosed {
-                    describe(change, iconPicture: iconPicture)
-                } else if let creation = ConversationManager.shared.conversation(identifier: conversationId)?.creation {
+                    if !describe(change, iconPicture: iconPicture, writeGeneration: writeGen), let writeGen {
+                        ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGen)
+                    }
+                } else {
                     Self.describeOnQueue(
                         change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
-                        packagePath: packageRelativePath,
+                        packagePath: packageRelativePath, writeGeneration: writeGen,
                     )
                 }
             }
@@ -487,8 +533,11 @@ final class FDConvSession: @unchecked Sendable {
         for item in work {
             switch item {
             case let .writeRow(row, files): queuedFiles[row.objectId] = files
-            case let .describe(change, iconPicture): describes.append((change, iconPicture))
+            case let .describe(change, iconPicture, _): describes.append((change, iconPicture))
             }
+        }
+        if let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: work) {
+            ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
         }
         let queuedPending = pending
         tail.removeAll()
@@ -592,26 +641,71 @@ final class FDConvSession: @unchecked Sendable {
     /// commit 3.5), and on the conversation's queue when it then could not be opened, as for a conversation with no
     /// session. False when the store could not take it (logged).
     @discardableResult
-    func describe(_ change: ConversationInfo, iconPicture: Data?) -> Bool {
+    func describe(_ change: ConversationInfo, iconPicture: Data?, writeGeneration: Int? = nil) -> Bool {
         guard !isOpening else {
-            afterOpening.append(.describe(change, iconPicture))
+            afterOpening.append(.describe(change, iconPicture, writeGeneration))
             return true
         }
-        do { try store.describe(change, iconPicture: iconPicture) } catch {
+        do {
+            let written = try store.describe(change, iconPicture: iconPicture)
+            if written.isEmpty, let writeGeneration {
+                ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+            }
+        } catch {
             Logger.app.errorFile("[KWWK] cannot write the info of conversation \(conversationId): \(error)")
+            if let writeGeneration {
+                ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+            }
             return false
         }
         return true
     }
 
     private static func describeOnQueue(
-        _ change: ConversationInfo, iconPicture: Data?, conversationId: Conversation.ID, creation: Date, packagePath: String?,
+        _ change: ConversationInfo,
+        iconPicture: Data?,
+        conversationId: Conversation.ID,
+        creation: Date,
+        packagePath: String?,
+        writeGeneration: Int?,
     ) {
+        let reconciler = ConversationManager.shared.files.activeReconciler
+        let fileList = ConversationManager.shared.files
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
             root: try FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
             createIfMissing: !hasDuplicateState(conversationId),
-        )
+        ) { error in
+            let clearPending = {
+                if let writeGeneration {
+                    fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                }
+            }
+            guard error == nil, let reconciler, let resolvedRoot = try? FDConvSession.packageRoot() else {
+                clearPending()
+                return
+            }
+            let relPath = packagePath
+                ?? ConversationIndex.packagePath(fromPlaceholderId: conversationId.lowercased())
+                ?? ConversationPackage.relativePath(
+                    conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
+                )
+            let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
+            if FDConvStore.packageStatus(of: package) == .downloaded {
+                reconciler.reconcilePackage(at: package) {
+                    clearPending()
+                }
+            } else {
+                // Handed off to `PendingConversationEdits`: clear `localInfoGeneration` so future remote updates are
+                // never masked (Ato 5768 M2).
+                clearPending()
+                let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                DispatchQueue.main.async {
+                    fileList.refreshPendingEdits(pending)
+                    ConversationManager.shared.scanAll()
+                }
+            }
+        }
     }
 
     /// On-device model ids and their names, which the conversion stores with a reply.
@@ -655,6 +749,13 @@ final class FDConvSession: @unchecked Sendable {
             ConversationManager.shared.conversationFileDescribed(conversationId, info: store.info, replace: true)
             ConversationSessionManager.shared.refreshFromFile(session)
         }
+        store.onReloadFailed = { [weak self] in
+            guard let self, !isDeleted, !store.isClosed else { return }
+            Logger.app.errorFile("[KWWK] failed to reload open conversation \(conversationId) from disk after async write failure")
+            if !store.hasAsyncWritesInFlight {
+                ConversationManager.shared.files.clearLocalInfoPending(conversationId)
+            }
+        }
         store.onAsyncWriteSucceeded = { [weak self] in
             guard let self, !isDeleted, !store.isClosed else { return }
             ConversationManager.shared.conversationFileWritten(
@@ -679,6 +780,9 @@ final class FDConvSession: @unchecked Sendable {
         closedState.withLock { $0 = true }
         watcher?.stop()
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+        if let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: afterOpening) {
+            ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
+        }
         resumeOpenWaiters()
     }
 
@@ -688,12 +792,36 @@ final class FDConvSession: @unchecked Sendable {
         return true
     }
 
+    /// Hands off a newly downloaded placeholder package to the index reconciler so the real UUID's serial queue flushes
+    /// pending offline edits and `applyIndexUpdate` transitions `ChatSelection` to the real UUID session (Ato 5768 H3).
+    private func handoffDownloadedPlaceholder(
+        package: URL,
+        creation: Date,
+        packageRelativePath: String?,
+        root: URL,
+        retryDelay: TimeInterval = 1,
+    ) {
+        let id = conversationId
+        guard !isDeleted, session != nil else { return }
+        if let reconciler = ConversationManager.shared.files.activeReconciler {
+            reconciler.reconcilePackage(at: package, replacingPlaceholderId: id) { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !isDeleted, session != nil else { return }
+                    waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: retryDelay)
+                }
+            }
+        } else {
+            waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: retryDelay)
+        }
+    }
+
     /// Looks at the package again after `delay` on the conversation's queue, without the main thread waiting, until it is
-    /// downloaded; then opens it there and gives the session the engine of the package (`ConversationSession.replaceEngine`).
-    /// The package is never removed or made meanwhile (a placeholder stays one). Stops once the conversation is deleted
-    /// or its session gone.
+    /// downloaded. For a placeholder id (`fdconv-pending:<path>`), hands off to `reconciler.reconcilePackage` instead
+    /// of loading a real `FDConvStore` on the placeholder queue (Ato 5768 H3). For an evicted real-UUID conversation,
+    /// opens it on its own queue and gives the session the new engine (`ConversationSession.replaceEngine`).
     private func waitForDownload(creation: Date, packageRelativePath: String?, root: URL, delay: TimeInterval = 1) {
         let id = conversationId
+        let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
         let package = store.packageURL
         let models = Self.localModelNames()
         let closedState = closedState
@@ -701,6 +829,25 @@ final class FDConvSession: @unchecked Sendable {
             guard let self, !isDeleted, session != nil else { return }
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
+                if isPlaceholder {
+                    let downloaded = FDConvStore.packageStatus(of: package) == .downloaded
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !isDeleted, session != nil else { return }
+                        if downloaded {
+                            handoffDownloadedPlaceholder(
+                                package: package,
+                                creation: creation,
+                                packageRelativePath: packageRelativePath,
+                                root: root,
+                                retryDelay: min(delay * 2, 10),
+                            )
+                        } else {
+                            waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: min(delay * 2, 10))
+                        }
+                    }
+                    return
+                }
+                var deletedStop = false
                 let opened: OpenedStore?
                 if FDConvStore.packageStatus(of: package) == .downloaded {
                     do {
@@ -708,6 +855,9 @@ final class FDConvSession: @unchecked Sendable {
                             conversationId: id, creation: creation, root: root, packageOverride: package, localModels: models,
                         )
                         opened = OpenedStore(store, attachments: Self.shownAttachments(of: store, conversationId: id))
+                    } catch let storeError as FDConvStore.StoreError where storeError == .conversationDeleted(id.lowercased()) {
+                        deletedStop = true
+                        opened = nil
                     } catch {
                         Logger.app.errorFile("[KWWK] the downloaded conversation file of \(id) cannot be opened yet: \(error)")
                         opened = nil
@@ -717,6 +867,7 @@ final class FDConvSession: @unchecked Sendable {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, let session else { return }
+                    if deletedStop { return }
                     guard let opened else { return waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: min(delay * 2, 10)) }
                     Logger.app.infoFile("[KWWK] conversation \(id) downloaded, opened from \(opened.store.packageURL.lastPathComponent)")
                     ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)

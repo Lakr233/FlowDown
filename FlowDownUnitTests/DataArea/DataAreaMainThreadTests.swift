@@ -96,10 +96,12 @@ struct DataAreaMainThreadTests {
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
         let originalProbe = DataAreaFiles.threadProbe
+        let originalGuide = ConversationManager.shouldShowGuideMessage
         let probe = DataAreaNotes<Bool>()
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
         ConversationSessionManager.usesConversationFile = { true }
+        ConversationManager.shouldShowGuideMessage = false
         DataAreaQueue.forbidsMainThreadWaits = true
         DataAreaFiles.coordinationDelay = 0.35
         DataAreaFiles.threadProbe = { probe.add($0) }
@@ -116,6 +118,7 @@ struct DataAreaMainThreadTests {
                 try? DataAreaQueue.conversation(id).run {}
             }
             ConversationSessionManager.usesConversationFile = originalSwitch
+            ConversationManager.shouldShowGuideMessage = originalGuide
             FDConvSession.packageRootSource = originalSource
             manager.files.reset()
             manager.scanAll()

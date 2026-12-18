@@ -7,7 +7,7 @@ import Testing
 /// keeps in `Local/state.json`; `format.json` and a newer format; what step 2 left in `Application Support/Conversations/`
 /// (reply drafts and the list of deletions to `Local/`, packages into the data area); backups (Ato, question 3). Every
 /// test ends with its temporary data areas scanned (`DataAreaSandbox.finish`).
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct DataAreaSetupTests {
     typealias F = DataAreaFixtures
     typealias Sandbox = DataAreaSandbox

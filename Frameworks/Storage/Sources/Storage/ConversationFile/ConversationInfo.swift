@@ -19,6 +19,12 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         case attachment(String)
         /// No icon: it was taken away (`iconEmoji` empty).
         case removed
+
+        /// Whether this icon references a picture file inside the package's `attachments/`.
+        public var isAttachment: Bool {
+            if case .attachment = self { return true }
+            return false
+        }
     }
 
     /// The fields of `flowdown.meta` this reads and writes.
@@ -183,8 +189,40 @@ public extension FDConvStore {
         DataAreaQueue.conversation(id).enqueue {
             do {
                 let resolvedRoot = try root()
-                let resolvedPath = packagePath ?? ConversationPackage.relativePath(conversationId: id, creationMilliseconds: creationMs)
+                let resolvedPath = packagePath
+                    ?? ConversationIndex.packagePath(fromPlaceholderId: id)
+                    ?? ConversationPackage.relativePath(conversationId: id, creationMilliseconds: creationMs)
                 let package = resolvedRoot.appendingPathComponent(resolvedPath, isDirectory: true)
+                if id.hasPrefix(ConversationIndex.placeholderIdPrefix) {
+                    let status = packageStatus(of: package)
+                    if status == .downloaded,
+                       let realId = Self.conversationId(ofPackage: package),
+                       ConversationDeletion.isValidMarkerConversationId(realId)
+                    {
+                        // Never open or write a real package on the placeholder queue (Ato 5768 H3): forward onto the
+                        // real conversation's serial queue once its header UUID is known.
+                        describe(
+                            change, iconPicture: iconPicture, conversationId: realId, creation: creation,
+                            packagePath: resolvedPath, root: resolvedRoot, storage: rows.storage,
+                            localModels: localModels, createIfMissing: false, completion: completion,
+                        )
+                        return
+                    }
+                    let edit = PendingConversationEdit(
+                        conversationId: nil,
+                        packagePath: resolvedPath,
+                        creationMs: creationMs,
+                        info: change,
+                        iconPicture: iconPicture,
+                    )
+                    try PendingConversationEdits.record(edit, in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                    if status == .notDownloaded {
+                        try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                    }
+                    Logger.database.infoFile("[KWWK] recorded pending info edit in Local/ for placeholder conversation \(resolvedPath)")
+                    completion?(nil)
+                    return
+                }
                 let store = try openOnQueue(
                     id: id, conversationId: conversationId, creation: creation, root: resolvedRoot, packageOverride: package,
                     storage: rows.storage, localModels: localModels, createIfMissing: createIfMissing, now: { Date() },

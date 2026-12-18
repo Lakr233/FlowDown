@@ -162,6 +162,37 @@ public enum PendingConversationEdits {
         }
     }
 
+    /// Decision before flushing a pending offline metadata edit into a downloaded package (Ato 5768 M3).
+    public enum FlushDecision: Equatable, Sendable {
+        /// Safe to append pending edits into the downloaded package.
+        case flush
+        /// A downloaded deletion marker exists and the package has no newer non-erased records: discard the local
+        /// pending edit so flushing it never resurrects the deleted conversation under the post-delete reply rule.
+        case discardDeleted
+        /// A deletion marker exists in iCloud and is not downloaded yet: wait before deciding.
+        case deferUndownloadedMarker
+    }
+
+    /// Evaluates whether a pending offline edit for `conversationId` should be flushed into `contents`, discarded
+    /// because a downloaded deletion marker exists, or deferred because its deletion marker is not downloaded yet.
+    public static func flushDecision(
+        for conversationId: String,
+        contents: ConversationFileContents,
+        root: URL,
+    ) -> FlushDecision {
+        let id = conversationId.lowercased()
+        guard ConversationDeletion.isValidMarkerConversationId(id) else { return .discardDeleted }
+        let markerURL = ConversationDeletion.markerURL(root: root, conversationId: id)
+        switch ConversationDeletion.marker(at: markerURL) {
+        case nil:
+            return .flush
+        case .notDownloaded:
+            return .deferUndownloadedMarker
+        case let .deletedAt(deletedAt):
+            return ConversationDeletion.hasRecords(after: deletedAt, in: contents) ? .flush : .discardDeleted
+        }
+    }
+
     /// Writes any pending edit for a now-downloaded package to disk on the conversation's queue, and removes the local
     /// record only after the coordinated write and fsync succeed. Returns `true` when an edit was flushed.
     @discardableResult
@@ -173,6 +204,7 @@ public enum PendingConversationEdits {
         localModels: [String: String] = [:],
     ) throws -> Bool {
         let id = conversationId.lowercased()
+        guard ConversationDeletion.isValidMarkerConversationId(id) else { return false }
         let file = fileURL(root: root)
         guard matching(conversationId: id, packagePath: packagePath, in: file) != nil else { return false }
         let package = root.appendingPathComponent(packagePath, isDirectory: true)
@@ -195,8 +227,17 @@ public enum PendingConversationEdits {
                 applyPendingEdits: false,
                 now: { Date() },
             )
-            try applyPending(pending, to: store, file: file)
-            return true
+            switch flushDecision(for: store.conversationId, contents: store.contents, root: root) {
+            case .flush:
+                try applyPending(pending, to: store, file: file)
+                return true
+            case .discardDeleted:
+                try removeWritten(pending, in: file)
+                Logger.database.infoFile("[KWWK] discarded pending local edits for deleted conversation \(store.conversationId)")
+                return false
+            case .deferUndownloadedMarker:
+                return false
+            }
         }
     }
 

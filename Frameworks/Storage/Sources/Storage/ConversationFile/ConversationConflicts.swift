@@ -85,6 +85,28 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         var stopped = false
         var scheduled = false
         var looks = 0
+        var presenter: PackagePresenter?
+    }
+
+    /// Child `NSFilePresenter` registered via `DataAreaFilePresenterRegistry` so `start()`, `stop()`, and `deinit`
+    /// never block the main thread in `NSFileCoordinator.addFilePresenter` / `removeFilePresenter` and never retain
+    /// `ConversationPackageWatcher` during `deinit`.
+    private final class PackagePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
+        let presentedItemURL: URL?
+        let presentedItemOperationQueue: OperationQueue
+        private let onChange: @Sendable () -> Void
+
+        init(url: URL, queue: OperationQueue, onChange: @escaping @Sendable () -> Void) {
+            presentedItemURL = url
+            presentedItemOperationQueue = queue
+            self.onChange = onChange
+            super.init()
+        }
+
+        func presentedItemDidChange() { onChange() }
+        func presentedSubitemDidChange(at _: URL) { onChange() }
+        func presentedItemDidGain(_: NSFileVersion) { onChange() }
+        func presentedSubitem(at _: URL, didGain _: NSFileVersion) { onChange() }
     }
 
     /// - Parameters:
@@ -103,28 +125,43 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         super.init()
     }
 
+    deinit {
+        stop()
+    }
+
     /// How many times the package was looked at (tests).
     public var looks: Int { state.withLock { $0.looks } }
 
-    /// Starts watching, and looks at the package once (versions that came while it was closed).
+    /// Starts watching, and looks at the package once (versions that came while it was closed). Registration runs off
+    /// the main thread via `DataAreaFilePresenterRegistry`; a follow-up `check()` after registration catches any write
+    /// that arrived while registering.
     public func start() {
-        let starts = state.withLock { state -> Bool in
-            guard !state.started, !state.stopped else { return false }
+        let presenter = state.withLock { state -> PackagePresenter? in
+            guard !state.started, !state.stopped else { return nil }
             state.started = true
-            return true
+            let proxy = PackagePresenter(url: package, queue: presentedItemOperationQueue) { [weak self] in
+                self?.check()
+            }
+            state.presenter = proxy
+            return proxy
         }
-        guard starts else { return }
-        NSFileCoordinator.addFilePresenter(self)
+        guard let presenter else { return }
+        DataAreaFilePresenterRegistry.add(presenter) { [weak self] in
+            self?.check()
+        }
         check()
     }
 
-    /// Stops watching; nothing more is handed over.
+    /// Stops watching synchronously so callbacks drop immediately, and unregisters the file presenter off the main
+    /// thread without blocking in `NSFileCoordinator.removeFilePresenter`.
     public func stop() {
-        let removes = state.withLock { state -> Bool in
-            defer { state.stopped = true }
-            return state.started && !state.stopped
+        let presenter = state.withLock { state -> PackagePresenter? in
+            state.stopped = true
+            let current = state.presenter
+            state.presenter = nil
+            return current
         }
-        if removes { NSFileCoordinator.removeFilePresenter(self) }
+        if let presenter { DataAreaFilePresenterRegistry.remove(presenter) }
     }
 
     /// Looks at the package on the conversation's queue, unless a look is waiting there already.

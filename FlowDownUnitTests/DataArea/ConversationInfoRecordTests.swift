@@ -68,7 +68,7 @@ enum ConvArea {
 /// `ConversationInfo`): a change appends a title record and one `flowdown.meta` record with only the fields that changed;
 /// a reader takes, per field, the record latest by (time, id); two devices that changed the conversation offline read the
 /// same once their files are merged, whichever merged first. Every test ends with its data area scanned.
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationInfoRecordTests {
     typealias F = DataAreaFixtures
     typealias Sandbox = DataAreaSandbox

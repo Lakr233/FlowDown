@@ -96,7 +96,10 @@ public final class FDConvStore {
         var isClosed = false
         var asyncWritesInFlight = 0
         var rewritesInFlight = 0
+        var asyncWriteGeneration: UInt64 = 0
+        var pendingTailReloadGeneration: UInt64 = 0
         var onReloadedFromFile: (@Sendable () -> Void)?
+        var onReloadFailed: (@Sendable () -> Void)?
         var onAsyncWriteSucceeded: (@Sendable () -> Void)?
     }
 
@@ -113,6 +116,13 @@ public final class FDConvStore {
     public var onReloadedFromFile: (@Sendable () -> Void)? {
         get { runtimeState.withLock { $0.onReloadedFromFile } }
         set { runtimeState.withLock { $0.onReloadedFromFile = newValue } }
+    }
+
+    /// Called on the main thread when reloading from disk after an async write failure also fails (`diskContents == nil`),
+    /// so callers know reload did not succeed (Ato 5768 M1).
+    public var onReloadFailed: (@Sendable () -> Void)? {
+        get { runtimeState.withLock { $0.onReloadFailed } }
+        set { runtimeState.withLock { $0.onReloadFailed = newValue } }
     }
 
     /// Called on the main thread after an async file write succeeds on disk, so the index can refresh this package.
@@ -253,6 +263,15 @@ public final class FDConvStore {
     ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
         var package = packageOverride ?? ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
+        // A placeholder id (`fdconv-pending:<path>`) must never open a real `FDConvStore` or flush pending edits on the
+        // placeholder's queue (Ato 5768 H3): the reconciler reads the real UUID and runs on the real conversation queue.
+        if id.hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            if packageStatus(of: package) == .notDownloaded {
+                try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                throw DataAreaError.notDownloaded(path: relativePath(ofPackage: package, root: root) ?? package.lastPathComponent)
+            }
+            throw StoreError.sessionMismatch(existing: nil, expected: id)
+        }
         // The package folders this open makes: removed again when it fails, wherever the conversion put them, so the next
         // open starts again; a folder that was there before (attachments without a jsonl, say) stays.
         var made = MadeFolders(root: root)
@@ -267,6 +286,7 @@ public final class FDConvStore {
                 // A conversation deleted in a data area (its marker in `Deleted/`, step 3) is not made again, from its rows
                 // or empty: the marker says it is gone on every device.
                 if DataAreaRegistry.area(containing: root) != nil,
+                   ConversationDeletion.isValidMarkerConversationId(id),
                    DataAreaItems.status(of: ConversationDeletion.markerURL(root: root, conversationId: id)) != .missing
                 {
                     throw StoreError.conversationDeleted(id)
@@ -289,7 +309,7 @@ public final class FDConvStore {
             // Parsed once: the header check and the store read the same contents.
             let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
             let resolvedId = contents.header?.id?.lowercased() ?? id
-            if let header = contents.header?.id, !id.hasPrefix(ConversationIndex.placeholderIdPrefix), header.lowercased() != id {
+            if let header = contents.header?.id, header.lowercased() != id {
                 throw StoreError.sessionMismatch(existing: header, expected: id)
             }
             let store = FDConvStore(conversationId: resolvedId, root: root, packageURL: package, contents: contents, now: now)
@@ -297,10 +317,18 @@ public final class FDConvStore {
                 let pendingFile = PendingConversationEdits.fileURL(root: root)
                 let relPath = relativePath(ofPackage: package, root: root)
                 if let pending = PendingConversationEdits.matching(conversationId: resolvedId, packagePath: relPath, in: pendingFile) {
-                    do {
-                        try PendingConversationEdits.applyPending(pending, to: store, file: pendingFile)
-                    } catch {
-                        Logger.database.errorFile("[KWWK] cannot flush pending local edits on open for conversation \(resolvedId): \(error)")
+                    switch PendingConversationEdits.flushDecision(for: resolvedId, contents: contents, root: root) {
+                    case .flush:
+                        do {
+                            try PendingConversationEdits.applyPending(pending, to: store, file: pendingFile)
+                        } catch {
+                            Logger.database.errorFile("[KWWK] cannot flush pending local edits on open for conversation \(resolvedId): \(error)")
+                        }
+                    case .discardDeleted:
+                        try? PendingConversationEdits.removeWritten(pending, in: pendingFile)
+                        Logger.database.infoFile("[KWWK] discarded pending local edits on open for deleted conversation \(resolvedId)")
+                    case .deferUndownloadedMarker:
+                        break
                     }
                 }
             }
@@ -1351,15 +1379,24 @@ public final class FDConvStore {
         /// lists its conversation as marked, since nothing can stop it once it is listed (no row is marked), and the launch
         /// finishes it (`ConversationDeletion.cleanUp`).
         public var marked: Bool
+        /// Original deletion timestamp in milliseconds (UTC), kept so a pending deletion finished later (for example,
+        /// after a not-downloaded placeholder package arrives) writes its marker with the original deletion time.
+        public var deletedAt: Int64?
 
-        public init(conversationId: String, package: String, marked: Bool = false) {
+        /// True when this entry tracks a not-downloaded placeholder package whose real UUID is not known yet.
+        public var isPlaceholder: Bool {
+            conversationId.hasPrefix(ConversationIndex.placeholderIdPrefix) || conversationId.isEmpty
+        }
+
+        public init(conversationId: String, package: String, marked: Bool = false, deletedAt: Int64? = nil) {
             self.conversationId = conversationId.lowercased()
             self.package = package
             self.marked = marked
+            self.deletedAt = deletedAt
         }
 
         private enum CodingKeys: String, CodingKey {
-            case conversationId, package, marked
+            case conversationId, package, marked, deletedAt
         }
 
         public init(from decoder: any Decoder) throws {
@@ -1367,6 +1404,7 @@ public final class FDConvStore {
             conversationId = try container.decode(String.self, forKey: .conversationId)
             package = try container.decode(String.self, forKey: .package)
             marked = try container.decodeIfPresent(Bool.self, forKey: .marked) ?? false
+            deletedAt = try container.decodeIfPresent(Int64.self, forKey: .deletedAt)
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -1374,6 +1412,7 @@ public final class FDConvStore {
             try container.encode(conversationId, forKey: .conversationId)
             try container.encode(package, forKey: .package)
             if marked { try container.encode(true, forKey: .marked) }
+            if let deletedAt { try container.encode(deletedAt, forKey: .deletedAt) }
         }
     }
 
@@ -1677,7 +1716,11 @@ public final class FDConvStore {
             }
         } else {
             let wasOnMain = Thread.isMainThread
-            runtimeState.withLock { $0.asyncWritesInFlight += 1 }
+            let writeGen: UInt64 = runtimeState.withLock { state in
+                state.asyncWritesInFlight += 1
+                state.asyncWriteGeneration += 1
+                return state.asyncWriteGeneration
+            }
             let storeRef = StoreBox(self)
             queue.enqueue {
                 let rules = Self.asyncWriteRules.withLock { $0 }
@@ -1708,22 +1751,43 @@ public final class FDConvStore {
                 }
                 if let error = lastError {
                     Logger.database.errorFile("[KWWK] cannot write \(entries.count) records to the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error)")
+                    let stateAfter: (closed: Bool, hasLaterWrites: Bool, shouldNotify: Bool)? = storeRef.store?.runtimeState.withLock { state in
+                        state.asyncWritesInFlight = max(0, state.asyncWritesInFlight - 1)
+                        let later = state.asyncWriteGeneration > writeGen
+                            || state.asyncWritesInFlight > 0
+                            || state.rewritesInFlight > 0
+                        let notify = wasOnMain || state.onReloadedFromFile != nil || state.onReloadFailed != nil
+                        return (state.isClosed, later, notify)
+                    }
+                    guard let stateAfter, !stateAfter.closed, stateAfter.shouldNotify else { return }
+                    if stateAfter.hasLaterWrites {
+                        storeRef.store?.enqueueTailReloadFromFile()
+                        return
+                    }
                     let diskContents: ConversationFileContents?
                     do {
                         diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
                     } catch {
-                        Logger.database.errorFile("[KWWK] cannot read the file of conversation \(id) while reloading after write failure: \(error)")
+                        Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after write failure: \(error)")
                         diskContents = nil
                     }
-                    let outcome: (closed: Bool, callback: (@Sendable () -> Void)?)? = storeRef.store?.runtimeState.withLock { state in
-                        state.asyncWritesInFlight = max(0, state.asyncWritesInFlight - 1)
-                        return (state.isClosed, state.onReloadedFromFile)
-                    }
-                    if let outcome, !outcome.closed, wasOnMain || outcome.callback != nil {
-                        DispatchQueue.main.async {
-                            guard let store = storeRef.store, !store.isClosed else { return }
-                            if let diskContents { store.replaceContentsFromFile(diskContents) }
+                    DispatchQueue.main.async {
+                        guard let store = storeRef.store, !store.isClosed else { return }
+                        let isStale = store.runtimeState.withLock { state in
+                            state.asyncWriteGeneration > writeGen
+                                || state.asyncWritesInFlight > 0
+                                || state.rewritesInFlight > 0
+                        }
+                        if isStale {
+                            store.enqueueTailReloadFromFile()
+                            return
+                        }
+                        if let diskContents {
+                            store.replaceContentsFromFile(diskContents)
                             store.onReloadedFromFile?()
+                        } else {
+                            Logger.database.errorFile("[KWWK] skipping memory reload for conversation \(id): disk read returned no contents")
+                            store.onReloadFailed?()
                         }
                     }
                 } else {
@@ -1849,7 +1913,11 @@ public final class FDConvStore {
                 return ConversationErasure.erasedLine(line, rev: rev, keepToolCalls: !dropToolCalls.contains(id))
             }
             let id = conversationId
-            runtimeState.withLock { $0.rewritesInFlight += 1 }
+            let writeGen: UInt64 = runtimeState.withLock { state in
+                state.rewritesInFlight += 1
+                state.asyncWriteGeneration += 1
+                return state.asyncWriteGeneration
+            }
             let done = StoreBox(self)
             queue.enqueue {
                 let rules = Self.asyncWriteRules.withLock { $0 }
@@ -1874,13 +1942,42 @@ public final class FDConvStore {
                 }
                 if let error = lastError {
                     Logger.database.errorFile("[KWWK] cannot erase \(ids.count) records in the file of conversation \(id) after \(totalAttempts) attempts, reloading from file: \(error)")
-                    let diskContents = try? ConversationFileContents.parse(DataAreaFiles.read(url))
+                    let hasLaterWrites = done.store?.runtimeState.withLock { state in
+                        state.asyncWriteGeneration > writeGen
+                            || state.asyncWritesInFlight > 0
+                            || state.rewritesInFlight > 1
+                    } ?? false
+                    let diskContents: ConversationFileContents?
+                    if hasLaterWrites {
+                        diskContents = nil
+                    } else {
+                        do {
+                            diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
+                        } catch {
+                            Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after erase failure: \(error)")
+                            diskContents = nil
+                        }
+                    }
                     DispatchQueue.main.async {
                         guard let store = done.store else { return }
-                        store.runtimeState.withLock { $0.rewritesInFlight = max(0, $0.rewritesInFlight - 1) }
+                        let isStale: Bool = store.runtimeState.withLock { state in
+                            state.rewritesInFlight = max(0, state.rewritesInFlight - 1)
+                            return state.asyncWriteGeneration > writeGen
+                                || state.asyncWritesInFlight > 0
+                                || state.rewritesInFlight > 0
+                        }
                         guard !store.isClosed else { return }
-                        if let diskContents { store.replaceContentsFromFile(diskContents) }
-                        store.onReloadedFromFile?()
+                        if isStale || hasLaterWrites {
+                            store.enqueueTailReloadFromFile()
+                            return
+                        }
+                        if let diskContents {
+                            store.replaceContentsFromFile(diskContents)
+                            store.onReloadedFromFile?()
+                        } else {
+                            Logger.database.errorFile("[KWWK] skipping memory reload for conversation \(id): disk read returned no contents")
+                            store.onReloadFailed?()
+                        }
                     }
                 } else {
                     DispatchQueue.main.async {
@@ -1902,6 +1999,59 @@ public final class FDConvStore {
             }
         }
         load(erased)
+    }
+
+    /// Enqueues a fresh read from disk at the tail of `queue` so a failed async write never clobbers newer writes that
+    /// were already queued or succeeded after it (Ato 5768 M1).
+    private func enqueueTailReloadFromFile() {
+        let reloadGen: UInt64? = runtimeState.withLock { state in
+            guard !state.isClosed else { return nil }
+            let gen = state.asyncWriteGeneration
+            guard state.pendingTailReloadGeneration < gen else { return nil }
+            state.pendingTailReloadGeneration = gen
+            return gen
+        }
+        guard let reloadGen else { return }
+        let url = jsonlURL
+        let id = conversationId
+        let storeRef = StoreBox(self)
+        queue.enqueue {
+            guard let store = storeRef.store, !store.isClosed else { return }
+            let supersededOnQueue = store.runtimeState.withLock { $0.asyncWriteGeneration > reloadGen }
+            if supersededOnQueue {
+                store.enqueueTailReloadFromFile()
+                return
+            }
+            let diskContents: ConversationFileContents?
+            do {
+                diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
+            } catch {
+                Logger.database.errorFile("[KWWK] tail reload from disk failed for conversation \(id): \(error)")
+                diskContents = nil
+            }
+            DispatchQueue.main.async {
+                guard let store = storeRef.store, !store.isClosed else { return }
+                let isStale = store.runtimeState.withLock { state in
+                    state.asyncWriteGeneration > reloadGen
+                        || state.asyncWritesInFlight > 0
+                        || state.rewritesInFlight > 0
+                }
+                if isStale {
+                    store.runtimeState.withLock { state in
+                        if state.pendingTailReloadGeneration == reloadGen { state.pendingTailReloadGeneration = 0 }
+                    }
+                    store.enqueueTailReloadFromFile()
+                    return
+                }
+                if let diskContents {
+                    store.replaceContentsFromFile(diskContents)
+                    store.onReloadedFromFile?()
+                } else {
+                    Logger.database.errorFile("[KWWK] skipping tail memory reload for conversation \(id): disk read returned no contents")
+                    store.onReloadFailed?()
+                }
+            }
+        }
     }
 
     private func load(_ data: Data) { load(ConversationFileContents.parse(data)) }

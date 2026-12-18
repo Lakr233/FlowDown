@@ -9,7 +9,7 @@ import Testing
 /// `DataAreaPackageScanner` (`LocalDirectoryPackageScanner` & `UbiquitousMetadataPackageScanner`), pending edits for
 /// not-downloaded packages (`PendingConversationEdits`), open-conversation async write retry/reload, root-id isolation,
 /// and large-library timings. Every test ends with `DataAreaSandbox.finish`.
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationIndexTests {
     typealias F = DataAreaFixtures
 
@@ -342,17 +342,26 @@ struct ConversationIndexTests {
             let placeholderPkg = ConversationPackage.packageURL(
                 root: iCloudArea.conversationsURL, conversationId: F.newId(), creationMilliseconds: foreignMs + 40_000,
             )
-            let markerURL = ConversationDeletion.markerURL(root: iCloudArea.conversationsURL, conversationId: "deadbeef-0000-4000-8000-000000000001")
+            let downloadedMarkerURL = ConversationDeletion.markerURL(
+                root: iCloudArea.conversationsURL,
+                conversationId: "deadbeef-0000-4000-8000-000000000001",
+            )
+            let undownloadedMarkerURL = ConversationDeletion.markerURL(
+                root: iCloudArea.conversationsURL,
+                conversationId: "deadbeef-0000-4000-8000-000000000002",
+            )
             let parsed = UbiquitousMetadataPackageScanner.discovery(
                 from: [
                     .init(url: dlPkg, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent),
                     .init(url: placeholderPkg, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded),
-                    .init(url: markerURL, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded),
+                    .init(url: downloadedMarkerURL, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent),
+                    .init(url: undownloadedMarkerURL, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded),
                 ],
                 conversationsURL: iCloudArea.conversationsURL,
                 deletedURL: iCloudArea.deletedURL,
             )
             #expect(parsed.deletedIds == ["deadbeef-0000-4000-8000-000000000001"])
+            #expect(parsed.undownloadedDeletedIds == ["deadbeef-0000-4000-8000-000000000002"])
             #expect(parsed.packages.count == 2)
             #expect(parsed.packages.first?.isDownloaded == false, "newest package is placeholder and listed first")
             #expect(parsed.packages.last?.isDownloaded == true)

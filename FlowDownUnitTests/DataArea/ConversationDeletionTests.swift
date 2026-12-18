@@ -10,7 +10,7 @@ import Testing
 /// delete stays, and the marker goes. An empty or unreadable marker deletes at no particular time and always wins. The
 /// markers of two data areas merge both ways without bringing anything back. Every test ends with its data areas
 /// scanned.
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationDeletionTests {
     typealias F = DataAreaFixtures
     typealias Sandbox = DataAreaSandbox

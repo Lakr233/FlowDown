@@ -41,6 +41,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var initialDelivered = false
         var isFullBuildPending = false
         var requestedDownloads: Set<String> = []
+        var requestedMarkerDownloads: Set<String> = []
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void)?
     }
@@ -51,6 +52,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         self.scanner = scanner ?? DataAreaPackageScanners.make(for: area)
         queue = DispatchQueue(label: "wiki.qaq.flowdown.index.\(area.identity)", qos: .utility)
         downloadQueue = DispatchQueue(label: "wiki.qaq.flowdown.index-downloads.\(area.identity)", qos: .background)
+    }
+
+    deinit {
+        stop()
     }
 
     /// Starts live reconciliation off the main thread.
@@ -102,6 +107,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         stop()
         queue.sync {}
         downloadQueue.sync {}
+        DataAreaFilePresenterRegistry.waitForPendingOperations()
     }
 
     /// Async version of `stopAndWait()` for `@MainActor` tests so teardown never blocks the main thread.
@@ -113,6 +119,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         await withCheckedContinuation { continuation in
             downloadQueue.async { continuation.resume() }
         }
+        await DataAreaFilePresenterRegistry.waitForPendingOperationsAsync()
     }
 
     /// Performs an on-demand scan and reconciliation on the reconciler queue (off main thread).
@@ -130,8 +137,14 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
-    /// Refreshes a single package row in `index.sqlite` after a local write, off the main thread.
-    public func reconcilePackage(at packageURL: URL, completion: (@Sendable () -> Void)? = nil) {
+    /// Refreshes a single package row in `index.sqlite` after a local write or placeholder download arrival, off the
+    /// main thread. Flushes any pending offline edits on the real conversation queue, enforces pending placeholder
+    /// deletions and post-delete reply resurrection, and replaces any placeholder row with the real conversation id.
+    public func reconcilePackage(
+        at packageURL: URL,
+        replacingPlaceholderId: String? = nil,
+        completion: (@Sendable () -> Void)? = nil,
+    ) {
         queue.async { [weak self] in
             var completed = false
             let finish = {
@@ -144,39 +157,128 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             guard let relPath = FDConvStore.relativePath(ofPackage: packageURL, root: area.conversationsURL) else { return }
             let status = FDConvStore.packageStatus(of: packageURL)
             guard status == .downloaded else { return }
-            let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
-            let stat = LocalDirectoryPackageScanner.jsonlStat(of: jsonlURL)
-            var deletedIds: Set<String> = []
-            for item in DataAreaItems.list(in: area.deletedURL) where !item.isDirectory {
-                deletedIds.insert(item.name.lowercased())
-            }
+
             let existing = try? index.entry(packagePath: relPath)
-            let outcome = ConversationPackageIndexer.parse(
+            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
+            if let pendingPlaceholder = FDConvStore.pendingDeletions(in: pendingDeletionsFile).first(where: {
+                $0.isPlaceholder && $0.package == relPath
+            }) {
+                var removals: [String] = []
+                if let existing { removals.append(existing.id) }
+                if let replacingPlaceholderId {
+                    let lower = replacingPlaceholderId.lowercased()
+                    if !removals.contains(lower) { removals.append(lower) }
+                }
+                switch ConversationDeletion.completePendingPlaceholderDeletion(pendingPlaceholder, root: area.conversationsURL) {
+                case let .completed(realId, _):
+                    if !removals.contains(realId) { removals.append(realId) }
+                    do {
+                        try index.delete(ids: removals)
+                        try index.recordDeletedId(realId)
+                    } catch {
+                        Logger.database.errorFile("[Index] cannot record finalized placeholder deletion \(realId): \(error)")
+                    }
+                case .missing, .waitingForDownload, .failed:
+                    try? index.delete(ids: removals)
+                }
+                notifyChange(replacedPlaceholders: [:])
+                finish()
+                return
+            }
+
+            let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
+            var stat = LocalDirectoryPackageScanner.jsonlStat(of: jsonlURL)
+            var effectiveDeletedIds: Set<String> = []
+            var undownloadedMarkerIds: Set<String> = []
+            for item in DataAreaItems.list(in: area.deletedURL) where !item.isDirectory {
+                let id = item.name.lowercased()
+                guard ConversationDeletion.isValidMarkerConversationId(id) else { continue }
+                switch item.status {
+                case .downloaded: effectiveDeletedIds.insert(id)
+                case .notDownloaded: undownloadedMarkerIds.insert(id)
+                case .missing: break
+                }
+            }
+            if !undownloadedMarkerIds.isEmpty {
+                requestMarkerDownloads(for: undownloadedMarkerIds)
+            }
+
+            var resurrectedIds: Set<String> = []
+            let checkDeleted: (String, ConversationFileContents) -> Bool = { id, contents in
+                self.resolveDeletionMarker(
+                    id: id,
+                    contents: contents,
+                    effectiveDeletedIds: &effectiveDeletedIds,
+                    resurrectedIds: &resurrectedIds,
+                )
+            }
+            var outcome = ConversationPackageIndexer.parse(
                 packageURL: packageURL,
                 relativePath: relPath,
                 jsonlSize: stat.size,
                 jsonlMtimeMs: stat.mtimeMs,
-                deletedIds: deletedIds,
+                isDeleted: checkDeleted,
             )
+
+            let pendingFile = PendingConversationEdits.fileURL(root: area.conversationsURL)
+            if case let .parsed(parsedEntry, _) = outcome,
+               PendingConversationEdits.matching(conversationId: parsedEntry.id, packagePath: relPath, in: pendingFile) != nil
+            {
+                do {
+                    if try PendingConversationEdits.flushIfDownloaded(
+                        conversationId: parsedEntry.id,
+                        packagePath: relPath,
+                        root: area.conversationsURL,
+                    ) {
+                        stat = LocalDirectoryPackageScanner.jsonlStat(of: jsonlURL)
+                        outcome = ConversationPackageIndexer.parse(
+                            packageURL: packageURL,
+                            relativePath: relPath,
+                            jsonlSize: stat.size,
+                            jsonlMtimeMs: stat.mtimeMs,
+                            isDeleted: checkDeleted,
+                        )
+                    }
+                } catch {
+                    Logger.database.errorFile("[Index] cannot flush pending edit for \(parsedEntry.id) in single-package reconcile: \(error)")
+                }
+            }
+
             var replaced: [String: String] = [:]
             do {
                 switch outcome {
                 case let .deleted(id):
+                    try? PendingConversationEdits.remove(conversationId: id, packagePath: relPath, in: pendingFile)
                     var removals = [id]
                     if let existing, existing.id != id { removals.append(existing.id) }
+                    if let replacingPlaceholderId {
+                        let lower = replacingPlaceholderId.lowercased()
+                        if !removals.contains(lower) { removals.append(lower) }
+                    }
                     try index.delete(ids: removals)
+                    try index.recordDeletedId(id)
                 case let .parsed(entry, messages):
+                    if resurrectedIds.contains(entry.id) {
+                        try index.removeDeletedId(entry.id)
+                    }
                     var removals: [String] = []
                     if let existing, existing.id != entry.id {
                         removals.append(existing.id)
                         if existing.isPlaceholderId { replaced[existing.id] = entry.id }
                     }
+                    if let replacingPlaceholderId {
+                        let lower = replacingPlaceholderId.lowercased()
+                        if lower != entry.id {
+                            if !removals.contains(lower) { removals.append(lower) }
+                            replaced[lower] = entry.id
+                        }
+                    }
                     try index.upsertBatch([.init(entry: entry, messages: messages, replaceFTS: true)], removingIds: removals)
                 case .unreadable:
                     return
                 }
-                finish()
                 notifyChange(replacedPlaceholders: replaced)
+                finish()
             } catch {
                 Logger.database.errorFile("[Index] cannot refresh single package \(relPath): \(error)")
             }
@@ -245,9 +347,72 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
+    /// Requests downloads of undownloaded deletion markers in `Deleted/` without prematurely hiding conversations.
+    private func requestMarkerDownloads(for markerIds: Set<String>) {
+        guard !markerIds.isEmpty else { return }
+        let toRequest: [String] = state.withLock { s in
+            guard !s.stopped else { return [] }
+            var fresh: [String] = []
+            for id in markerIds.sorted() where s.requestedMarkerDownloads.insert(id).inserted {
+                fresh.append(id)
+            }
+            return fresh
+        }
+        guard !toRequest.isEmpty else { return }
+        downloadQueue.async { [weak self] in
+            guard let self else { return }
+            for id in toRequest {
+                guard !isStopped else { return }
+                let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
+                do {
+                    try area.startDownloading(markerURL)
+                } catch {
+                    Logger.database.errorFile("[Index] cannot request download for deletion marker \(id): \(error)")
+                }
+            }
+        }
+    }
+
     // MARK: Internals
 
     private var isStopped: Bool { state.withLock { $0.stopped } }
+
+    /// Evaluates a downloaded deletion marker against a downloaded package's contents: if newer non-erased records
+    /// exist after `deletedAt`, removes the deletion marker so the conversation resurrects and returns `false`; if the
+    /// marker is missing or not downloaded yet, returns `false`; otherwise returns `true` (keep hidden/deleted).
+    private func resolveDeletionMarker(
+        id: String,
+        contents: ConversationFileContents,
+        effectiveDeletedIds: inout Set<String>,
+        resurrectedIds: inout Set<String>,
+    ) -> Bool {
+        guard effectiveDeletedIds.contains(id) else { return false }
+        let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
+        switch ConversationDeletion.marker(at: markerURL) {
+        case nil:
+            effectiveDeletedIds.remove(id)
+            resurrectedIds.insert(id)
+            return false
+        case .notDownloaded:
+            effectiveDeletedIds.remove(id)
+            return false
+        case let .deletedAt(deletedAt):
+            if ConversationDeletion.hasRecords(after: deletedAt, in: contents) {
+                do {
+                    try DataAreaQueue.conversation(id).run("remove resurrected deletion marker for \(id)") {
+                        try DataAreaFiles.remove(markerURL)
+                    }
+                    Logger.database.infoFile("[Index] conversation \(id) has records written after its delete: removed marker and keeping conversation")
+                } catch {
+                    Logger.database.errorFile("[Index] cannot remove deletion marker of resurrected conversation \(id): \(error)")
+                }
+                effectiveDeletedIds.remove(id)
+                resurrectedIds.insert(id)
+                return false
+            }
+            return true
+        }
+    }
 
     private func enqueueDiscovery(_ discovery: DataAreaDiscovery) {
         queue.async { [weak self] in
@@ -264,20 +429,36 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         do {
             let existing = try index.allEntries()
             let existingDeleted = try index.allDeletedIds()
-            if existingDeleted != discovery.deletedIds {
-                try index.replaceDeletedIds(discovery.deletedIds)
-                stats.changed = true
+            var effectiveDeletedIds = discovery.deletedIds
+            var persistedDeletedIds = existingDeleted
+            var resurrectedIds: Set<String> = []
+
+            func syncDeletedIds() throws {
+                if persistedDeletedIds != effectiveDeletedIds {
+                    try index.replaceDeletedIds(effectiveDeletedIds)
+                    persistedDeletedIds = effectiveDeletedIds
+                    stats.changed = true
+                }
             }
+
+            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
+            let pendingDeletions = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
+            var pendingPlaceholderByPath: [String: FDConvStore.PendingDeletion] = [:]
+            for entry in pendingDeletions where entry.isPlaceholder && !entry.package.isEmpty {
+                pendingPlaceholderByPath[entry.package] = entry
+            }
+
             var byPath: [String: ConversationIndexEntry] = [:]
             for row in existing { byPath[row.packagePath] = row }
 
-            // 1. Drop rows whose packages vanished or whose known id gained a deletion marker.
+            // 1. Drop rows whose packages vanished or are pending placeholder deletions. Rows for downloaded packages
+            //    with downloaded markers are evaluated in step 2 so post-delete reply resurrection can run first.
             let discoveredPaths = Set(discovery.packages.map(\.relativePath))
             var initialRemovals: [String] = []
             for row in existing {
                 let vanished = !discoveredPaths.contains(row.packagePath)
-                let marked = !row.isPlaceholderId && discovery.deletedIds.contains(row.id)
-                if vanished || marked {
+                let pendingPlaceholderDelete = pendingPlaceholderByPath[row.packagePath] != nil
+                if vanished || pendingPlaceholderDelete {
                     initialRemovals.append(row.id)
                     byPath[row.packagePath] = nil
                 }
@@ -307,6 +488,37 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     guard !isStopped else { return stats }
                     let current = byPath[pkg.relativePath]
 
+                    // Pending deletion of a placeholder conversation (Ato 5768 H1): keep hidden while not downloaded,
+                    // and finalize `Deleted/<realUUID>` + remove package once downloaded without ever exposing in UI.
+                    if let pendingPlaceholder = pendingPlaceholderByPath[pkg.relativePath] {
+                        if !pkg.isDownloaded {
+                            if let current {
+                                removals.append(current.id)
+                                byPath[pkg.relativePath] = nil
+                                stats.removedCount += 1
+                            }
+                            continue
+                        }
+                        switch ConversationDeletion.completePendingPlaceholderDeletion(pendingPlaceholder, root: area.conversationsURL) {
+                        case let .completed(realId, _):
+                            effectiveDeletedIds.insert(realId)
+                            stats.skippedMarkedCount += 1
+                            if let current {
+                                removals.append(current.id)
+                                byPath[pkg.relativePath] = nil
+                                stats.removedCount += 1
+                            }
+                            if realId != current?.id { removals.append(realId) }
+                        case .missing, .waitingForDownload, .failed:
+                            if let current {
+                                removals.append(current.id)
+                                byPath[pkg.relativePath] = nil
+                                stats.removedCount += 1
+                            }
+                        }
+                        continue
+                    }
+
                     if !pkg.isDownloaded {
                         stats.placeholderCount += 1
                         if var known = current {
@@ -334,31 +546,42 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     }
 
                     // Downloaded package: check if unchanged (same jsonl size + mtime, already indexed with real id,
-                    // not deleted, and no pending local edit waiting to flush into it).
+                    // no downloaded deletion marker to evaluate, no pending local edit to flush, and no missing
+                    // custom attachment icon bytes).
                     let hasPendingEdit = !pendingEdits.isEmpty && pendingEdits.contains {
                         $0.matches(conversationId: current?.isPlaceholderId == false ? current?.id : nil, packagePath: pkg.relativePath)
                     }
+                    let missingAttachmentIcon = current?.icon?.isAttachment == true && current?.iconData == nil
                     if let current,
                        current.isDownloaded,
                        !current.isPlaceholderId,
                        current.jsonlSize == pkg.jsonlSize,
                        current.jsonlMtimeMs == pkg.jsonlMtimeMs,
-                       !discovery.deletedIds.contains(current.id),
-                       !hasPendingEdit
+                       !effectiveDeletedIds.contains(current.id),
+                       !hasPendingEdit,
+                       !missingAttachmentIcon
                     {
                         stats.skippedUnchangedCount += 1
                         continue
                     }
 
-                    // Parse the package off-main via coordinated read.
+                    // Parse the package off-main via coordinated read, evaluating any downloaded deletion marker.
                     var statSize = pkg.jsonlSize
                     var statMtime = pkg.jsonlMtimeMs
+                    let checkDeleted: (String, ConversationFileContents) -> Bool = { id, contents in
+                        self.resolveDeletionMarker(
+                            id: id,
+                            contents: contents,
+                            effectiveDeletedIds: &effectiveDeletedIds,
+                            resurrectedIds: &resurrectedIds,
+                        )
+                    }
                     var outcome = ConversationPackageIndexer.parse(
                         packageURL: pkg.packageURL,
                         relativePath: pkg.relativePath,
                         jsonlSize: statSize,
                         jsonlMtimeMs: statMtime,
-                        deletedIds: discovery.deletedIds,
+                        isDeleted: checkDeleted,
                     )
 
                     if case let .parsed(parsedEntry, _) = outcome {
@@ -379,7 +602,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                                         relativePath: pkg.relativePath,
                                         jsonlSize: statSize,
                                         jsonlMtimeMs: statMtime,
-                                        deletedIds: discovery.deletedIds,
+                                        isDeleted: checkDeleted,
                                     )
                                 }
                             } catch {
@@ -390,6 +613,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
                     switch outcome {
                     case let .deleted(deletedId):
+                        try? PendingConversationEdits.remove(conversationId: deletedId, packagePath: pkg.relativePath, in: pendingFile)
                         stats.skippedMarkedCount += 1
                         if let current {
                             removals.append(current.id)
@@ -400,6 +624,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     case .unreadable:
                         continue
                     case let .parsed(entry, messages):
+                        if let current, current == entry, missingAttachmentIcon {
+                            stats.skippedUnchangedCount += 1
+                            continue
+                        }
                         if let current, current.id != entry.id {
                             removals.append(current.id)
                             if current.isPlaceholderId {
@@ -419,6 +647,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 }
 
                 if progressive {
+                    try syncDeletedIds()
                     if !didDeliverProgressiveInitial {
                         didDeliverProgressiveInitial = true
                         deliverInitialBatchIfNeeded()
@@ -428,6 +657,15 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 }
             }
 
+            // Remove any pending placeholder deletion whose package is no longer in the data area.
+            for (path, entry) in pendingPlaceholderByPath where !discoveredPaths.contains(path) {
+                let package = area.conversationsURL.appendingPathComponent(path, isDirectory: true)
+                if FDConvStore.packageStatus(of: package) == .missing {
+                    try? FDConvStore.removePendingDeletion(entry, in: pendingDeletionsFile)
+                }
+            }
+
+            try syncDeletedIds()
             index.markRebuildCompleted()
 
             if !didDeliverProgressiveInitial {
@@ -437,7 +675,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 notifyChange(replacedPlaceholders: stats.replacedPlaceholders)
             }
 
-            // Request downloads of all not-downloaded packages newest-to-oldest in the background (mapping section 四).
+            // Request downloads of undownloaded deletion markers and all not-downloaded packages newest-to-oldest.
+            requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
             requestDownloadsNewestFirst(from: discovery.packages)
             return stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption && allowCorruptionRetry {

@@ -7,17 +7,59 @@ import UIKit
 /// file keeps an emoji as the character (`flowdown.meta` `iconEmoji`), not a picture. The places that set an
 /// emoji icon draw it here, which notes the emoji the picture was drawn from, so the change is written as the emoji.
 enum ConversationIcon {
-    private static let drawn = OSAllocatedUnfairLock<[Data: String]>(initialState: [:])
+    private struct Cache {
+        var emojiByData: [Data: String] = [:]
+        var dataByEmoji: [String: Data] = [:]
+        var onDrawEmoji: (@Sendable (_ emoji: String, _ isMainThread: Bool) -> Void)?
+    }
 
-    /// The picture of an emoji icon, as `Conversation.icon` holds it (drawn as before step 3).
+    private static let cache = OSAllocatedUnfairLock<Cache>(initialState: Cache())
+
+    /// Optional test hook invoked whenever `textToImage` draws an uncached emoji icon (`emoji`, `isMainThread`).
+    static var onDrawEmoji: (@Sendable (_ emoji: String, _ isMainThread: Bool) -> Void)? {
+        get { cache.withLock { $0.onDrawEmoji } }
+        set { cache.withLock { $0.onDrawEmoji = newValue } }
+    }
+
+    /// Clears the in-memory emoji PNG cache (tests).
+    static func resetCache() {
+        cache.withLock {
+            $0.emojiByData.removeAll()
+            $0.dataByEmoji.removeAll()
+        }
+    }
+
+    /// Returns previously drawn PNG bytes for `emoji` without invoking UIKit (safe on any thread and under locks).
+    static func cachedData(emoji: String) -> Data? {
+        cache.withLock { $0.dataByEmoji[emoji] }
+    }
+
+    /// The picture of an emoji icon, as `Conversation.icon` holds it (drawn as before step 3). Cached by emoji so
+    /// repeated refreshes do not redraw via UIKit.
     static func data(emoji: String) -> Data {
+        if let existing = cachedData(emoji: emoji) { return existing }
+        let hook = cache.withLock { $0.onDrawEmoji }
+        hook?(emoji, Thread.isMainThread)
         let data = emoji.textToImage(size: 128)?.pngData() ?? .init()
-        if !data.isEmpty { drawn.withLock { $0[data] = emoji } }
+        if !data.isEmpty {
+            cache.withLock {
+                $0.emojiByData[data] = emoji
+                $0.dataByEmoji[emoji] = data
+            }
+        }
         return data
     }
 
+    /// Pre-draws uncached emoji icons on the main thread outside any `ConversationFileList` lock.
+    static func prewarmEmojis(_ emojis: Set<String>) {
+        guard Thread.isMainThread, !emojis.isEmpty else { return }
+        for emoji in emojis where cachedData(emoji: emoji) == nil {
+            _ = data(emoji: emoji)
+        }
+    }
+
     /// The emoji `data` was drawn from (`data(emoji:)`), if it was.
-    static func emoji(of data: Data) -> String? { drawn.withLock { $0[data] } }
+    static func emoji(of data: Data) -> String? { cache.withLock { $0.emojiByData[data] } }
 
     /// What the file says for the icon the list holds as `data`: removed when empty, the emoji it was drawn from, or a
     /// picture of the package (named by its content) with its bytes.
@@ -28,12 +70,32 @@ enum ConversationIcon {
         return (.attachment(name), data)
     }
 
-    /// Resolves icon bytes for display from `ConversationInfo.Icon` and optional cached attachment bytes.
-    static func resolvedData(for icon: ConversationInfo.Icon?, cachedAttachmentData: Data?) -> Data? {
+    /// Resolves icon bytes from cache/attachments only without ever invoking UIKit drawing (safe under locks and off
+    /// the main thread).
+    static func resolvedCachedData(for icon: ConversationInfo.Icon?, cachedAttachmentData: Data?) -> Data? {
         switch icon {
-        case let .emoji(emoji)?: data(emoji: emoji)
+        case let .emoji(emoji)?: cachedData(emoji: emoji)
         case .attachment?: cachedAttachmentData
         case .removed?, nil: nil
+        }
+    }
+
+    /// Resolves icon bytes for display from `ConversationInfo.Icon` and optional cached attachment bytes. Emoji drawing
+    /// via UIKit runs only when `renderEmoji` is true AND on the main thread (Ato 5768 H4).
+    static func resolvedData(
+        for icon: ConversationInfo.Icon?,
+        cachedAttachmentData: Data?,
+        renderEmoji: Bool = true,
+    ) -> Data? {
+        switch icon {
+        case let .emoji(emoji)?:
+            if let cached = cachedData(emoji: emoji) { return cached }
+            guard renderEmoji, Thread.isMainThread else { return nil }
+            return data(emoji: emoji)
+        case .attachment?:
+            return cachedAttachmentData
+        case .removed?, nil:
+            return nil
         }
     }
 }
@@ -102,7 +164,7 @@ final class ConversationFileList: @unchecked Sendable {
             id = entry.originalId
             creation = entry.creationDate
             info = entry.info
-            iconData = ConversationIcon.resolvedData(for: entry.icon, cachedAttachmentData: entry.iconData)
+            iconData = ConversationIcon.resolvedCachedData(for: entry.icon, cachedAttachmentData: entry.iconData)
             packagePath = entry.packagePath
             isDownloaded = entry.isDownloaded
             lastActivity = entry.lastActivityDate
@@ -118,8 +180,15 @@ final class ConversationFileList: @unchecked Sendable {
     private let lock = NSLock()
     /// By lowercased id.
     private var entries: [String: Described] = [:]
-    /// Conversations with a deletion marker or deleted locally during this launch, by lowercased id.
-    private var deletedIds: Set<String> = []
+    /// Remote deletion markers synced from the reconciler / `index.sqlite`, replaced on reconciled updates so
+    /// resurrected conversations reappear immediately (Ato 5768 H2).
+    private var remoteDeletedIds: Set<String> = []
+    /// Locally initiated deletions not yet reflected in the reconciler's remote marker set, keyed by lowercased id
+    /// -> deletion timestamp in ms.
+    private var localPendingDeletes: [String: Int64] = [:]
+    /// Relative package paths of locally deleted placeholder conversations (`fdconv-pending:<path>`) kept hidden
+    /// until the package downloads and its real-UUID marker is written (Ato 5768 H1).
+    private var localPendingDeletedPaths: Set<String> = []
     /// Conversations created locally whose package may not be discovered by a concurrent background scan yet.
     private var optimisticCreatedIds: Set<String> = []
     /// Conversations with an in-flight local metadata write (create/edit) that has not yet been re-indexed from disk,
@@ -134,6 +203,30 @@ final class ConversationFileList: @unchecked Sendable {
     private var generation = 0
     private var reconciler: ConversationIndexReconciler?
     private var index: ConversationIndex?
+
+    private func isDeletedLocked(_ key: String) -> Bool {
+        remoteDeletedIds.contains(key) || localPendingDeletes[key] != nil
+    }
+
+    private func isHiddenLocked(_ entry: ConversationIndexEntry) -> Bool {
+        let key = entry.id.lowercased()
+        if isDeletedLocked(key) { return true }
+        if !entry.packagePath.isEmpty, localPendingDeletedPaths.contains(entry.packagePath) { return true }
+        return false
+    }
+
+    private static func emojisIn(_ entries: [ConversationIndexEntry]?, _ edits: [PendingConversationEdit]) -> Set<String> {
+        var emojis: Set<String> = []
+        if let entries {
+            for entry in entries {
+                if case let .emoji(emoji)? = entry.icon { emojis.insert(emoji) }
+            }
+        }
+        for edit in edits {
+            if case let .emoji(emoji)? = edit.icon { emojis.insert(emoji) }
+        }
+        return emojis
+    }
 
     private static let placeholderDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -159,6 +252,27 @@ final class ConversationFileList: @unchecked Sendable {
     /// the switch is off or no data area is in use.
     func merging(rows: [Conversation]) -> [Conversation] {
         guard ConversationSessionManager.usesConversationFile() else { return rows }
+        if Thread.isMainThread {
+            let uncachedEmojis: Set<String> = lock.withLock {
+                guard inUse else { return [] }
+                var emojis: Set<String> = []
+                for described in entries.values {
+                    if case let .emoji(emoji)? = described.info.icon,
+                       described.iconData == nil,
+                       ConversationIcon.cachedData(emoji: emoji) == nil
+                    {
+                        emojis.insert(emoji)
+                    }
+                }
+                for edit in pendingEdits {
+                    if case let .emoji(emoji)? = edit.icon, ConversationIcon.cachedData(emoji: emoji) == nil {
+                        emojis.insert(emoji)
+                    }
+                }
+                return emojis
+            }
+            ConversationIcon.prewarmEmojis(uncachedEmojis)
+        }
         return lock.withLock {
             guard inUse else { return rows }
             var result: [Conversation] = []
@@ -166,18 +280,22 @@ final class ConversationFileList: @unchecked Sendable {
             for row in rows {
                 let key = row.id.lowercased()
                 seen.insert(key)
-                guard !deletedIds.contains(key) else { continue }
+                guard !isDeletedLocked(key) else { continue }
                 if let described = entries[key] {
-                    let effective = Self.applyingPendingEdit(pendingEdits, to: described)
+                    let effective = Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false)
                     Self.apply(effective, to: row, preserveExistingTitleWhenUnset: true)
                 } else if let pending = Self.matchingPendingEdit(pendingEdits, id: key, packagePath: nil) {
                     Self.applyPendingEditFields(pending, to: row)
                 }
                 result.append(row)
             }
-            for key in entries.keys.sorted() where !seen.contains(key) && !deletedIds.contains(key) {
+            for key in entries.keys.sorted() where !seen.contains(key) && !isDeletedLocked(key) {
                 guard var described = entries[key] else { continue }
-                let effective = Self.applyingPendingEdit(pendingEdits, to: described)
+                if described.iconData == nil, case let .emoji(emoji)? = described.info.icon {
+                    described.iconData = ConversationIcon.cachedData(emoji: emoji)
+                    entries[key] = described
+                }
+                let effective = Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false)
                 if described.conversation == nil {
                     let conversation = Conversation.inMemory(id: described.id, creation: described.creation)
                     described.conversation = conversation
@@ -196,14 +314,30 @@ final class ConversationFileList: @unchecked Sendable {
         return pendingEdits.first { $0.matches(conversationId: id, packagePath: packagePath) }
     }
 
-    private static func applyingPendingEdit(_ pendingEdits: [PendingConversationEdit], to described: Described) -> Described {
-        guard let pending = matchingPendingEdit(pendingEdits, id: described.id.lowercased(), packagePath: described.packagePath) else {
-            return described
-        }
+    private static func applyingPendingEdit(
+        _ pendingEdits: [PendingConversationEdit],
+        to described: Described,
+        renderEmojiIcon: Bool,
+    ) -> Described {
+        let pending = matchingPendingEdit(pendingEdits, id: described.id.lowercased(), packagePath: described.packagePath)
+        return applyingPendingEdit(pending, to: described, renderEmojiIcon: renderEmojiIcon)
+    }
+
+    private static func applyingPendingEdit(
+        _ pending: PendingConversationEdit?,
+        to described: Described,
+        renderEmojiIcon: Bool,
+    ) -> Described {
         var copy = described
-        copy.info = copy.info.applying(pending.info)
-        if let icon = pending.icon {
-            copy.iconData = ConversationIcon.resolvedData(for: icon, cachedAttachmentData: pending.iconPicture)
+        if let pending {
+            copy.info = copy.info.applying(pending.info)
+            if let icon = pending.icon {
+                copy.iconData = renderEmojiIcon
+                    ? ConversationIcon.resolvedData(for: icon, cachedAttachmentData: pending.iconPicture, renderEmoji: true)
+                    : ConversationIcon.resolvedCachedData(for: icon, cachedAttachmentData: pending.iconPicture)
+            }
+        } else if renderEmojiIcon, copy.iconData == nil, let icon = copy.info.icon {
+            copy.iconData = ConversationIcon.resolvedData(for: icon, cachedAttachmentData: nil, renderEmoji: true)
         }
         return copy
     }
@@ -235,7 +369,7 @@ final class ConversationFileList: @unchecked Sendable {
     private static func applyPendingEditFields(_ pending: PendingConversationEdit, to conversation: Conversation) {
         if let title = pending.title { conversation.update(\.title, to: title) }
         if let icon = pending.icon {
-            conversation.update(\.icon, to: ConversationIcon.resolvedData(for: icon, cachedAttachmentData: pending.iconPicture) ?? .init())
+            conversation.update(\.icon, to: ConversationIcon.resolvedCachedData(for: icon, cachedAttachmentData: pending.iconPicture) ?? .init())
         }
         if let isFavorite = pending.isFavorite { conversation.update(\.isFavorite, to: isFavorite) }
         if let autoRename = pending.autoRename { conversation.update(\.shouldAutoRename, to: autoRename) }
@@ -249,7 +383,9 @@ final class ConversationFileList: @unchecked Sendable {
                 conversationId: key,
                 creationMilliseconds: ConversationTimestamp.milliseconds(of: conversation.creation),
             )
-            deletedIds.remove(key)
+            remoteDeletedIds.remove(key)
+            localPendingDeletes.removeValue(forKey: key)
+            localPendingDeletedPaths.remove(relPath)
             optimisticCreatedIds.insert(key)
             entries[key] = Described(
                 id: conversation.id,
@@ -265,6 +401,15 @@ final class ConversationFileList: @unchecked Sendable {
                 conversation: conversation,
             )
             inUse = true
+        }
+    }
+
+    /// Refreshes the in-memory pending offline edits overlay (used when an async open/describe hands off to
+    /// `PendingConversationEdits`).
+    func refreshPendingEdits(_ edits: [PendingConversationEdit]) {
+        ConversationIcon.prewarmEmojis(Self.emojisIn(nil, edits))
+        lock.withLock {
+            pendingEdits = edits
         }
     }
 
@@ -317,14 +462,19 @@ final class ConversationFileList: @unchecked Sendable {
     /// What the file of an open conversation says now (another device changed it in `FDConvSession.reload`, or a failed
     /// write reloaded from disk with `replace: true`). Returns whether the list changes.
     func described(_ id: String, info: ConversationInfo, replace: Bool = false) -> Bool {
-        lock.withLock {
+        let emojiData: Data? = if case let .emoji(emoji)? = info.icon {
+            Thread.isMainThread ? ConversationIcon.data(emoji: emoji) : ConversationIcon.cachedData(emoji: emoji)
+        } else {
+            nil
+        }
+        return lock.withLock {
             let key = id.lowercased()
             if replace { localInfoGeneration.removeValue(forKey: key) }
             guard inUse, var described = entries[key] else { return false }
             guard replace || described.info != info else { return false }
             if info.icon != described.info.icon || replace {
                 switch info.icon {
-                case let .emoji(emoji)?: described.iconData = ConversationIcon.data(emoji: emoji)
+                case .emoji?: described.iconData = emojiData
                 case .removed?, nil: described.iconData = nil
                 case .attachment?: break
                 }
@@ -335,8 +485,9 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// What the list knows of a conversation from the index/files: deleted (a marker), there (indexed or created), or
-    /// unknown (fall back to the database rows; always unknown when the switch is off or no data area is in use).
+    /// What the list knows of a conversation from the in-memory index cache: deleted (a marker or pending local
+    /// delete), there (indexed or created), or unknown (fall back to the database rows; always unknown when the switch
+    /// is off or no data area is in use). Never synchronously queries SQLite (Ato 5768 H4).
     enum Known { case deleted, described, unknown }
 
     func known(_ id: String) -> Known {
@@ -344,33 +495,29 @@ final class ConversationFileList: @unchecked Sendable {
         return lock.withLock {
             let key = id.lowercased()
             guard inUse else { return .unknown }
-            if deletedIds.contains(key) { return .deleted }
+            if isDeletedLocked(key) { return .deleted }
             if entries[key] != nil { return .described }
-            if let index, (try? index.entry(id: key)) != nil { return .described }
             return .unknown
         }
     }
 
-    /// Thread-safe lookup of a data-area conversation by id (case-insensitive; used by `ScriptConversationAPI`,
-    /// Shortcuts, and `ConversationManager.conversation(identifier:)`). Returns nil if deleted or not indexed.
-    func conversation(for id: String) -> Conversation? {
+    /// Thread-safe in-memory lookup of a data-area conversation by id (case-insensitive; used by `ScriptConversationAPI`,
+    /// Shortcuts, and `ConversationManager.conversation(identifier:)`). Never synchronously queries SQLite and never
+    /// triggers UIKit emoji drawing under `lock` or off the main thread (Ato 5768 H4).
+    func conversation(for id: String, renderEmojiIcon: Bool = true) -> Conversation? {
         guard ConversationSessionManager.usesConversationFile() else { return nil }
-        return lock.withLock {
+        let snapshot: (described: Described, pending: PendingConversationEdit?)? = lock.withLock {
             let key = id.lowercased()
-            guard inUse, !deletedIds.contains(key) else { return nil }
-            let described: Described
-            if let cached = entries[key] {
-                described = cached
-            } else if let index, let row = try? index.entry(id: key) {
-                described = Described(indexEntry: row)
-            } else {
-                return nil
-            }
-            let effective = Self.applyingPendingEdit(pendingEdits, to: described)
-            let result = Conversation.inMemory(id: described.id, creation: described.creation)
-            Self.apply(effective, to: result, preserveExistingTitleWhenUnset: false)
-            return result
+            guard inUse, !isDeletedLocked(key), let cached = entries[key] else { return nil }
+            let pending = Self.matchingPendingEdit(pendingEdits, id: key, packagePath: cached.packagePath)
+            return (cached, pending)
         }
+        guard let snapshot else { return nil }
+        let allowEmojiDraw = renderEmojiIcon && Thread.isMainThread
+        let effective = Self.applyingPendingEdit(snapshot.pending, to: snapshot.described, renderEmojiIcon: allowEmojiDraw)
+        let result = Conversation.inMemory(id: snapshot.described.id, creation: snapshot.described.creation)
+        Self.apply(effective, to: result, preserveExistingTitleWhenUnset: false)
+        return result
     }
 
     /// Whether the conversation's package is currently not downloaded from iCloud.
@@ -389,7 +536,7 @@ final class ConversationFileList: @unchecked Sendable {
         return lock.withLock {
             let key = id.lowercased()
             guard inUse, let described = entries[key] else { return true }
-            let effective = Self.applyingPendingEdit(pendingEdits, to: described)
+            let effective = Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false)
             return effective.info.title != nil || described.isDownloaded
         }
     }
@@ -400,7 +547,7 @@ final class ConversationFileList: @unchecked Sendable {
         return lock.withLock {
             guard inUse else { return nil }
             let key = id.lowercased()
-            guard !deletedIds.contains(key) else { return nil }
+            guard !isDeletedLocked(key) else { return nil }
             return entries[key]
         }
     }
@@ -428,17 +575,37 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// A conversation deleted locally: left out from now on and cleared from any pending local edits.
-    func deleted(_ id: String) {
+    /// A conversation deleted locally: hidden immediately until the reconciler reflects its marker (or, for a
+    /// placeholder, until the package downloads and its real-UUID marker is written).
+    func deleted(
+        _ id: String,
+        packagePath: String? = nil,
+        deletedAt: Int64 = ConversationTimestamp.milliseconds(of: Date()),
+    ) {
         lock.withLock {
             let key = id.lowercased()
-            let path = entries[key]?.packagePath
-            deletedIds.insert(key)
+            let path = packagePath ?? entries[key]?.packagePath ?? ConversationIndex.packagePath(fromPlaceholderId: key)
+            localPendingDeletes[key] = deletedAt
+            if key.hasPrefix(ConversationIndex.placeholderIdPrefix), let path, !path.isEmpty {
+                localPendingDeletedPaths.insert(path)
+            }
             optimisticCreatedIds.remove(key)
             localInfoGeneration.removeValue(forKey: key)
             entries[key] = nil
             pendingEdits.removeAll { $0.matches(conversationId: key, packagePath: path) }
             inUse = true
+        }
+    }
+
+    /// Rolls back an optimistically created entry (such as a failed duplicate) without recording a deletion marker.
+    func removeOptimistic(_ id: String) {
+        lock.withLock {
+            let key = id.lowercased()
+            let path = entries[key]?.packagePath
+            optimisticCreatedIds.remove(key)
+            localInfoGeneration.removeValue(forKey: key)
+            entries[key] = nil
+            pendingEdits.removeAll { $0.matches(conversationId: key, packagePath: path) }
         }
     }
 
@@ -448,7 +615,9 @@ final class ConversationFileList: @unchecked Sendable {
         let (waiters, oldReconciler, oldIndex): ([() -> Void], ConversationIndexReconciler?, ConversationIndex?) = lock.withLock {
             generation += 1
             entries.removeAll()
-            deletedIds.removeAll()
+            remoteDeletedIds.removeAll()
+            localPendingDeletes.removeAll()
+            localPendingDeletedPaths.removeAll()
             optimisticCreatedIds.removeAll()
             localInfoGeneration.removeAll()
             pendingEdits.removeAll()
@@ -533,13 +702,22 @@ final class ConversationFileList: @unchecked Sendable {
         indexEntries found: [ConversationIndexEntry]?,
         deletedIds markers: Set<String> = [],
         pendingEdits edits: [PendingConversationEdit],
+        activePendingDeletionPaths: Set<String> = [],
+        localPendingDeletedIds: [String: Int64] = [:],
         generation token: Int? = nil,
         beforeNotifying: () -> Void = {},
     ) {
+        ConversationIcon.prewarmEmojis(Self.emojisIn(found, edits))
         let waiters: [() -> Void] = lock.withLock {
             if let token, generation != token { return [] }
             if let found {
-                mergeReconciledLocked(found, deletedIds: markers, pendingEdits: edits)
+                mergeReconciledLocked(
+                    found,
+                    deletedIds: markers,
+                    pendingEdits: edits,
+                    activePendingDeletionPaths: activePendingDeletionPaths,
+                    seedLocalPendingDeletedIds: localPendingDeletedIds,
+                )
                 inUse = true
             }
             launch = .listed
@@ -552,30 +730,77 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// Applies a live reconciler update (foreign package added/changed, download finished, deletion marker added).
+    /// Applies a live reconciler update (foreign package added/changed, download finished, deletion marker added or
+    /// removed on resurrection).
     func applyReconciled(
         indexEntries found: [ConversationIndexEntry],
         deletedIds markers: Set<String> = [],
         pendingEdits edits: [PendingConversationEdit],
+        activePendingDeletionPaths: Set<String> = [],
         generation token: Int? = nil,
     ) -> Bool {
-        lock.withLock {
+        ConversationIcon.prewarmEmojis(Self.emojisIn(found, edits))
+        return lock.withLock {
             if let token, generation != token { return false }
-            mergeReconciledLocked(found, deletedIds: markers, pendingEdits: edits)
+            mergeReconciledLocked(
+                found,
+                deletedIds: markers,
+                pendingEdits: edits,
+                activePendingDeletionPaths: activePendingDeletionPaths,
+            )
             inUse = true
             return true
         }
     }
 
-    private func mergeReconciledLocked(_ found: [ConversationIndexEntry], deletedIds markers: Set<String>, pendingEdits edits: [PendingConversationEdit]) {
+    private func mergeReconciledLocked(
+        _ found: [ConversationIndexEntry],
+        deletedIds markers: Set<String>,
+        pendingEdits edits: [PendingConversationEdit],
+        activePendingDeletionPaths: Set<String> = [],
+        seedLocalPendingDeletedIds: [String: Int64] = [:],
+    ) {
         pendingEdits = edits
-        deletedIds.formUnion(markers)
+        // Replace the remote marker set rather than unioning monotonically so resurrected conversations immediately
+        // reappear in the sidebar (Ato 5768 H2).
+        remoteDeletedIds = markers
+        for (id, deletedAt) in seedLocalPendingDeletedIds where localPendingDeletes[id] == nil {
+            localPendingDeletes[id] = deletedAt
+        }
+        localPendingDeletedPaths.formUnion(activePendingDeletionPaths)
+
+        var foundById: [String: ConversationIndexEntry] = [:]
+        var foundPaths: Set<String> = []
+        for entry in found {
+            foundById[entry.id.lowercased()] = entry
+            if !entry.packagePath.isEmpty { foundPaths.insert(entry.packagePath) }
+        }
+
+        // Promote locally pending deletes once the reconciler reflects them (or clear them if a newer reply after the
+        // local delete resurrected the conversation and removed its marker).
+        for (key, localDeletedAt) in Array(localPendingDeletes) {
+            if key.hasPrefix(ConversationIndex.placeholderIdPrefix) {
+                let path = ConversationIndex.packagePath(fromPlaceholderId: key) ?? ""
+                if !activePendingDeletionPaths.contains(path), !foundPaths.contains(path) {
+                    localPendingDeletes.removeValue(forKey: key)
+                    if !path.isEmpty { localPendingDeletedPaths.remove(path) }
+                }
+            } else if markers.contains(key) {
+                localPendingDeletes.removeValue(forKey: key)
+            } else if let entry = foundById[key], !entry.isPlaceholderId, entry.lastActivityMs > localDeletedAt {
+                localPendingDeletes.removeValue(forKey: key)
+            }
+        }
+        for path in Array(localPendingDeletedPaths) where !activePendingDeletionPaths.contains(path) && !foundPaths.contains(path) {
+            localPendingDeletedPaths.remove(path)
+        }
+
         var next: [String: Described] = [:]
         var foundIds: Set<String> = []
         for entry in found {
             let key = entry.id.lowercased()
             foundIds.insert(key)
-            guard !deletedIds.contains(key) else { continue }
+            guard !isHiddenLocked(entry) else { continue }
             let existing = entries[key]
             var described = Described(indexEntry: entry, existingConversation: existing?.conversation)
             // Keep locally edited metadata while a local create/edit write is still being flushed and re-indexed so an
@@ -583,15 +808,14 @@ final class ConversationFileList: @unchecked Sendable {
             if localInfoGeneration[key] != nil, let existing {
                 described.info = existing.info
                 described.iconData = existing.iconData
-            } else if described.info.icon == existing?.info.icon, let cachedIcon = existing?.iconData {
-                // Keep locally known icon bytes when the icon did not change to avoid redrawing emojis on every refresh.
+            } else if described.iconData == nil, described.info.icon == existing?.info.icon, let cachedIcon = existing?.iconData {
                 described.iconData = cachedIcon
             }
             next[key] = described
             optimisticCreatedIds.remove(key)
         }
         // Keep conversations just created on this device whose package write has not yet been picked up by a scan.
-        for key in optimisticCreatedIds where !foundIds.contains(key) && !deletedIds.contains(key) {
+        for key in optimisticCreatedIds where !foundIds.contains(key) && !isDeletedLocked(key) {
             if let kept = entries[key] { next[key] = kept }
         }
         entries = next
@@ -670,6 +894,7 @@ extension ConversationManager {
 
             let indexURL = ConversationIndex.defaultFileURL(for: area)
             let pendingFile = PendingConversationEdits.fileURL(root: root)
+            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: root)
             let index: ConversationIndex
             do {
                 index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
@@ -685,10 +910,31 @@ extension ConversationManager {
             let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
             guard shared.files.attach(reconciler: reconciler, index: index, generation: token) else { return }
 
+            let readPendingDeletionState: @Sendable () -> (ids: [String: Int64], paths: Set<String>) = {
+                let entries = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
+                var ids: [String: Int64] = [:]
+                var paths: Set<String> = []
+                for entry in entries where entry.marked {
+                    ids[entry.conversationId] = entry.deletedAt ?? .max
+                    if entry.isPlaceholder, !entry.package.isEmpty {
+                        paths.insert(entry.package)
+                    }
+                }
+                return (ids, paths)
+            }
+
             let onChange: @Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void = { entries, deleted, replaced in
                 let pending = PendingConversationEdits.all(in: pendingFile)
+                let pendingDel = readPendingDeletionState()
                 DispatchQueue.main.async {
-                    shared.applyIndexUpdate(entries: entries, deletedIds: deleted, pendingEdits: pending, replacedPlaceholders: replaced, generation: token)
+                    shared.applyIndexUpdate(
+                        entries: entries,
+                        deletedIds: deleted,
+                        pendingEdits: pending,
+                        activePendingDeletionPaths: pendingDel.paths,
+                        replacedPlaceholders: replaced,
+                        generation: token,
+                    )
                 }
             }
 
@@ -696,9 +942,17 @@ extension ConversationManager {
                 let cached = (try? index.allEntries()) ?? []
                 let deleted = (try? index.allDeletedIds()) ?? []
                 let pending = PendingConversationEdits.all(in: pendingFile)
+                let pendingDel = readPendingDeletionState()
                 DispatchQueue.main.async {
                     guard shared.files.isCurrentGeneration(token) else { return }
-                    shared.files.adopt(indexEntries: cached, deletedIds: deleted, pendingEdits: pending, generation: token) { shared.scanAll() }
+                    shared.files.adopt(
+                        indexEntries: cached,
+                        deletedIds: deleted,
+                        pendingEdits: pending,
+                        activePendingDeletionPaths: pendingDel.paths,
+                        localPendingDeletedIds: pendingDel.ids,
+                        generation: token,
+                    ) { shared.scanAll() }
                     Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
                     reconciler.start(
                         initialFullBuild: false,
@@ -713,8 +967,16 @@ extension ConversationManager {
                     beforeFirstScan: { FDConvSession.removeDeletedPackages() },
                     onInitialBatch: { entries, deleted in
                         let pending = PendingConversationEdits.all(in: pendingFile)
+                        let pendingDel = readPendingDeletionState()
                         DispatchQueue.main.async {
-                            shared.files.adopt(indexEntries: entries, deletedIds: deleted, pendingEdits: pending, generation: token) { shared.scanAll() }
+                            shared.files.adopt(
+                                indexEntries: entries,
+                                deletedIds: deleted,
+                                pendingEdits: pending,
+                                activePendingDeletionPaths: pendingDel.paths,
+                                localPendingDeletedIds: pendingDel.ids,
+                                generation: token,
+                            ) { shared.scanAll() }
                             Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
                         }
                     },
@@ -730,13 +992,23 @@ extension ConversationManager {
         entries: [ConversationIndexEntry],
         deletedIds: Set<String> = [],
         pendingEdits: [PendingConversationEdit],
+        activePendingDeletionPaths: Set<String> = [],
         replacedPlaceholders: [String: String],
         generation token: Int? = nil,
     ) {
-        guard files.applyReconciled(indexEntries: entries, deletedIds: deletedIds, pendingEdits: pendingEdits, generation: token) else { return }
+        guard files.applyReconciled(
+            indexEntries: entries,
+            deletedIds: deletedIds,
+            pendingEdits: pendingEdits,
+            activePendingDeletionPaths: activePendingDeletionPaths,
+            generation: token,
+        ) else { return }
         scanAll()
         for (oldId, newId) in replacedPlaceholders {
-            ConversationSessionManager.shared.cachedSession(for: oldId)?.engine?.close()
+            if let oldSession = ConversationSessionManager.shared.cachedSession(for: oldId) {
+                oldSession.engine?.close()
+                oldSession.cancelCurrentTask {}
+            }
             ConversationSessionManager.shared.invalidateSession(for: oldId)
             if ChatSelection.shared.latestSelection.identifier == oldId {
                 ChatSelection.shared.select(newId)
@@ -759,11 +1031,12 @@ extension ConversationManager {
         files.packagePath(for: identifier)
     }
 
-    /// Thread-safe lookup of a conversation by id (index + pre-6.0 DB fallback; safe from background script threads).
+    /// Thread-safe lookup of a conversation by id (in-memory index cache + pre-6.0 DB fallback; safe from background
+    /// script threads, never queries SQLite under `files.lock` and never triggers UIKit emoji drawing; Ato 5768 H4).
     func lookupConversation(identifier: Conversation.ID) -> Conversation? {
         switch files.known(identifier) {
         case .deleted: return nil
-        case .described: return files.conversation(for: identifier)
+        case .described: return files.conversation(for: identifier, renderEmojiIcon: false)
         case .unknown: return sdb.conversationWith(identifier: identifier)
         }
     }
@@ -892,7 +1165,7 @@ extension ConversationManager {
             if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine,
                engine.isOpening || (engine.openError == nil && !engine.store.isClosed)
             {
-                guard engine.describe(change, iconPicture: picture) else {
+                guard engine.describe(change, iconPicture: picture, writeGeneration: writeGen) else {
                     files.clearLocalInfoPending(identifier, ifAtMost: writeGen)
                     return
                 }
@@ -994,6 +1267,11 @@ extension ConversationManager {
                 }
             } else {
                 fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                DispatchQueue.main.async {
+                    fileList.refreshPendingEdits(pending)
+                    ConversationManager.shared.scanAll()
+                }
             }
         }
     }
@@ -1068,7 +1346,7 @@ extension ConversationManager {
     /// cancelled, and any stray package removed on its queue (step 3, commit 3.6; Ato 5757 H2).
     func duplicateFailed(_ copyId: Conversation.ID, creation: Date) {
         let id = copyId.lowercased()
-        files.deleted(copyId)
+        files.removeOptimistic(copyId)
         files.activeReconciler?.removeOptimistic(id: copyId, recordDeletedMarker: false)
         if let session = ConversationSessionManager.shared.cachedSession(for: copyId) {
             session.engine?.close()
@@ -1105,33 +1383,57 @@ extension ConversationManager {
     /// first, as on step 2's path.
     func deleteConversationInDataArea(identifier: Conversation.ID, session: ConversationSession?, package: URL?, root: URL) {
         let id = identifier.lowercased()
+        let isPlaceholder = id.hasPrefix(ConversationIndex.placeholderIdPrefix)
         let list = FDConvSession.pendingDeletionsURL(root: root)
-        let path = package.flatMap { FDConvStore.relativePath(ofPackage: $0, root: root) } ?? files.packagePath(for: identifier) ?? ""
+        let path = package.flatMap { FDConvStore.relativePath(ofPackage: $0, root: root) }
+            ?? files.packagePath(for: identifier)
+            ?? ConversationIndex.packagePath(fromPlaceholderId: id)
+            ?? ""
+        let deletedAt = ConversationTimestamp.milliseconds(of: Date())
+        let pendingEntry = FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true, deletedAt: deletedAt)
         // On the main thread, before anything else (step 3, commit 3.5): a small local file (`Local/`, never in the data
         // area nor coordinated, so iCloud never holds it), written first so an app killed right after the tap still
         // finishes the delete at the next launch, even while the conversation's queue is busy with a slow file. Timed: a
         // write that takes longer than 100 ms is logged.
         do {
             try DataAreaQueue.timingMainThreadWait("list conversation \(id) for deletion") {
-                try FDConvStore.addPendingDeletion(FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true), in: list)
-                try? PendingConversationEdits.remove(conversationId: id, packagePath: path.isEmpty ? nil : path, in: PendingConversationEdits.fileURL(root: root))
+                try FDConvStore.addPendingDeletion(pendingEntry, in: list)
+                try? PendingConversationEdits.remove(
+                    conversationId: isPlaceholder ? nil : id,
+                    packagePath: path.isEmpty ? nil : path,
+                    in: PendingConversationEdits.fileURL(root: root),
+                )
             }
         } catch {
             Logger.app.errorFile("[KWWK] cannot list conversation \(identifier) for deletion, its marker decides: \(error)")
         }
         session?.engine?.close()
         session?.cancelCurrentTask {}
-        let deletedAt = ConversationTimestamp.milliseconds(of: Date())
-        DataAreaQueue.conversation(id).enqueue {
-            do {
-                try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: deletedAt)
-                Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
-            } catch {
-                Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error)")
+        let reconciler = files.activeReconciler
+        if isPlaceholder {
+            // Never write a `Deleted/` marker with a `fdconv-pending:` placeholder id (Ato 5768 H1): keep hidden in
+            // list and index, request download of the package, and once downloaded read the real UUID from its header,
+            // write `Deleted/<realUUID>` with the original `deletedAt`, and delete the package.
+            files.deleted(id, packagePath: path.isEmpty ? nil : path, deletedAt: deletedAt)
+            reconciler?.removeOptimistic(id: id, recordDeletedMarker: false)
+            DispatchQueue.global(qos: .utility).async {
+                if case let .completed(realId, _) = ConversationDeletion.completePendingPlaceholderDeletion(pendingEntry, root: root) {
+                    reconciler?.removeOptimistic(id: realId, recordDeletedMarker: true)
+                    reconciler?.scanner.triggerScan()
+                }
             }
+        } else {
+            DataAreaQueue.conversation(id).enqueue {
+                do {
+                    try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: deletedAt)
+                    Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
+                } catch {
+                    Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error)")
+                }
+            }
+            files.deleted(id, packagePath: path.isEmpty ? nil : path, deletedAt: deletedAt)
+            reconciler?.removeOptimistic(id: id, recordDeletedMarker: true)
         }
-        files.deleted(id)
-        files.activeReconciler?.removeOptimistic(id: id)
         try? Storage.db().deleteSummary(forConversation: identifier.description)
         setRichEditorObject(identifier: identifier, nil)
         scanAll()

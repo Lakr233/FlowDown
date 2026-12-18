@@ -39,12 +39,20 @@ public struct DataAreaPackageSnapshot: Equatable, Hashable, Sendable {
 public struct DataAreaDiscovery: Equatable, Sendable {
     /// Packages sorted newest-first (`pathCreatedMs` descending, then `relativePath` descending).
     public var packages: [DataAreaPackageSnapshot]
-    /// Lowercased conversation ids present in `Deleted/` (downloaded or not).
+    /// Lowercased conversation ids whose deletion marker in `Deleted/` is downloaded locally.
     public var deletedIds: Set<String>
+    /// Lowercased conversation ids whose deletion marker in `Deleted/` is in iCloud and not downloaded yet
+    /// (download is requested; never applied as deleted until downloaded).
+    public var undownloadedDeletedIds: Set<String>
 
-    public init(packages: [DataAreaPackageSnapshot] = [], deletedIds: Set<String> = []) {
+    public init(
+        packages: [DataAreaPackageSnapshot] = [],
+        deletedIds: Set<String> = [],
+        undownloadedDeletedIds: Set<String> = [],
+    ) {
         self.packages = packages
         self.deletedIds = deletedIds
+        self.undownloadedDeletedIds = undownloadedDeletedIds
     }
 }
 
@@ -108,6 +116,10 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
         presenterOperationQueue = opQueue
     }
 
+    deinit {
+        stop()
+    }
+
     public func scan() -> DataAreaDiscovery {
         Self.scanDirectories(conversationsURL: conversationsURL, deletedURL: deletedURL)
     }
@@ -129,7 +141,7 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
         guard shouldStart else { return }
         let presenters = state.withLock { $0.presenters }
         for presenter in presenters {
-            NSFileCoordinator.addFilePresenter(presenter)
+            DataAreaFilePresenterRegistry.add(presenter)
         }
         scanQueue.async { [weak self] in
             guard let self, !state.withLock({ $0.stopped }) else { return }
@@ -160,7 +172,7 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
         }
         pending?.cancel()
         for presenter in presenters {
-            NSFileCoordinator.removeFilePresenter(presenter)
+            DataAreaFilePresenterRegistry.remove(presenter)
         }
     }
 
@@ -185,8 +197,18 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
     /// Scans `conversationsURL` and `deletedURL` using metadata-only resource values (never reads jsonl contents).
     public static func scanDirectories(conversationsURL: URL, deletedURL: URL) -> DataAreaDiscovery {
         var deletedIds: Set<String> = []
+        var undownloadedDeletedIds: Set<String> = []
         for item in DataAreaItems.list(in: deletedURL) where !item.isDirectory {
-            deletedIds.insert(item.name.lowercased())
+            let id = item.name.lowercased()
+            guard ConversationDeletion.isValidMarkerConversationId(id) else { continue }
+            switch item.status {
+            case .downloaded:
+                deletedIds.insert(id)
+            case .notDownloaded:
+                undownloadedDeletedIds.insert(id)
+            case .missing:
+                break
+            }
         }
 
         var packages: [DataAreaPackageSnapshot] = []
@@ -208,7 +230,7 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
             }
         }
         packages.sort(by: Self.isNewerPackage)
-        return DataAreaDiscovery(packages: packages, deletedIds: deletedIds)
+        return DataAreaDiscovery(packages: packages, deletedIds: deletedIds, undownloadedDeletedIds: undownloadedDeletedIds)
     }
 
     static func snapshot(forPackageURL packageURL: URL, relativePath: String, packageStatus: DataAreaItemStatus) -> DataAreaPackageSnapshot? {
@@ -345,6 +367,10 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         operationQueue = queue
     }
 
+    deinit {
+        stop()
+    }
+
     /// Configures a new `NSMetadataQuery` scoped to `NSMetadataQueryUbiquitousDataScope` on `operationQueue`.
     public func makeMetadataQuery() -> NSMetadataQuery {
         let query = NSMetadataQuery()
@@ -433,6 +459,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         let convPrefix = normalizedPrefix(of: conversationsURL)
         let delPrefix = normalizedPrefix(of: deletedURL)
         var deletedIds: Set<String> = []
+        var undownloadedDeletedIds: Set<String> = []
         var byPath: [String: DataAreaPackageSnapshot] = [:]
 
         for item in items {
@@ -440,9 +467,19 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             if resolvedPath.hasPrefix(delPrefix) {
                 let rel = String(resolvedPath.dropFirst(delPrefix.count))
                 guard !rel.isEmpty, !rel.contains("/") else { continue }
+                let isPlaceholderName = DataAreaItems.placeholderTarget(rel) != nil
                 let targetName = DataAreaItems.placeholderTarget(rel) ?? rel
                 guard !targetName.hasPrefix(".") else { continue }
-                deletedIds.insert(targetName.lowercased())
+                let id = targetName.lowercased()
+                guard ConversationDeletion.isValidMarkerConversationId(id) else { continue }
+                let markerURL = deletedURL.appendingPathComponent(targetName, isDirectory: false)
+                let downloaded = !isPlaceholderName && isMarkerDownloaded(item.downloadingStatus, markerURL: markerURL)
+                if downloaded {
+                    deletedIds.insert(id)
+                    undownloadedDeletedIds.remove(id)
+                } else if !deletedIds.contains(id) {
+                    undownloadedDeletedIds.insert(id)
+                }
                 continue
             }
             guard resolvedPath.hasPrefix(convPrefix) else { continue }
@@ -496,7 +533,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             }
         }
         let sorted = byPath.values.sorted(by: LocalDirectoryPackageScanner.isNewerPackage)
-        return DataAreaDiscovery(packages: sorted, deletedIds: deletedIds)
+        return DataAreaDiscovery(packages: sorted, deletedIds: deletedIds, undownloadedDeletedIds: undownloadedDeletedIds)
     }
 
     private static func normalizedPrefix(of url: URL) -> String {
@@ -529,5 +566,17 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             }
         }
         return FDConvStore.packageStatus(of: packageURL) == .downloaded
+    }
+
+    private static func isMarkerDownloaded(_ status: String?, markerURL: URL) -> Bool {
+        if let status {
+            if status == NSMetadataUbiquitousItemDownloadingStatusNotDownloaded { return false }
+            if status == NSMetadataUbiquitousItemDownloadingStatusCurrent
+                || status == NSMetadataUbiquitousItemDownloadingStatusDownloaded
+            {
+                return true
+            }
+        }
+        return DataAreaItems.status(of: markerURL) == .downloaded
     }
 }

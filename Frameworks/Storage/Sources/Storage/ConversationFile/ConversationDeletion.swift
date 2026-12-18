@@ -22,12 +22,67 @@ import Foundation
 /// (`FDConvSession.removeDeletedPackages`), for the conversations of a data area; a folder of conversations that is not
 /// a data area's (step 2's own, a test's) keeps that rule.
 public enum ConversationDeletion {
+    /// Validation errors for deletion markers.
+    public enum DeletionError: Error, Equatable, CustomStringConvertible {
+        /// A placeholder id (`fdconv-pending:...`) or path-containing id was passed where a real conversation id is
+        /// required.
+        case invalidConversationId(String)
+
+        public var description: String {
+            switch self {
+            case let .invalidConversationId(id):
+                "invalid conversation id for deletion marker: \(id)"
+            }
+        }
+    }
+
+    /// Outcome of finalizing a locally recorded pending deletion for a not-downloaded placeholder package.
+    public enum PlaceholderDeletionResult: Equatable, Sendable {
+        /// Package downloaded; real UUID read from header, `Deleted/<realId>` written with the original `deletedAt`,
+        /// package removed, and pending deletion cleared.
+        case completed(realId: String, removedPackage: URL?)
+        /// Package is still in iCloud and not downloaded yet; download was requested and the local entry stays.
+        case waitingForDownload
+        /// Package is already gone from the data area; local entry cleared.
+        case missing
+        /// Package is downloaded but could not be read or removed yet; local entry stays so a later attempt retries.
+        case failed
+    }
+
     /// What a marker says about the time of the delete.
     public enum Marker: Equatable, Sendable {
         /// The conversation was deleted at this time (milliseconds; `Int64.max` for a marker that says no time).
         case deletedAt(Int64)
         /// The marker is in iCloud and not on this device yet: its download was asked for.
         case notDownloaded
+    }
+
+    /// Whether `conversationId` is a valid flat filename under `Deleted/`: never empty, never hidden, never containing
+    /// path separators, and never a `fdconv-pending:` placeholder id.
+    public static func isValidMarkerConversationId(_ conversationId: String) -> Bool {
+        let lower = conversationId.lowercased()
+        guard !lower.isEmpty, lower != "..", !lower.hasPrefix(".") else { return false }
+        guard !lower.hasPrefix(ConversationIndex.placeholderIdPrefix) else { return false }
+        guard !lower.contains("/"), !lower.contains("\\") else { return false }
+        return true
+    }
+
+    static func validateMarkerURL(_ url: URL) throws {
+        let standardized = url.standardizedFileURL
+        let name = standardized.lastPathComponent
+        guard isValidMarkerConversationId(name) else {
+            throw DeletionError.invalidConversationId(name)
+        }
+        let components = standardized.pathComponents
+        if components.contains(where: { $0.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) }) {
+            throw DeletionError.invalidConversationId(url.path)
+        }
+        if let deletedIndex = components.lastIndex(of: ConversationPackage.deletedDirectoryName),
+           deletedIndex != components.count - 2
+        {
+            let nested = components[(deletedIndex + 1)...].joined(separator: "/")
+            throw DeletionError.invalidConversationId(nested)
+        }
     }
 
     /// The marker of a conversation of the folder of conversations `root`.
@@ -83,10 +138,12 @@ public enum ConversationDeletion {
 
     /// Writes a conversation's marker (a small file, `DataAreaFiles.writeSmallFile` in one coordinated write with the
     /// read of the one there): a marker that says a later time, or none, stays as it is, so a marker is never moved
-    /// earlier. Returns whether it was written.
+    /// earlier. Rejects any nested path under `Deleted/` or any `fdconv-pending:` placeholder id. Returns whether it
+    /// was written.
     @discardableResult
     public static func writeMarker(at url: URL, deletedAt: Int64) throws -> Bool {
-        try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+        try validateMarkerURL(url)
+        return try DataAreaFiles.writing(url, options: .forReplacing) { actual in
             let manager = FileManager.default
             if manager.fileExists(atPath: actual.path) {
                 let existing = Self.deletedAt(markerData: try Data(contentsOf: actual))
@@ -114,11 +171,71 @@ public enum ConversationDeletion {
     /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`).
     public static func delete(conversationId: String, package: URL?, root: URL, deletedAt: Int64) throws {
         let id = conversationId.lowercased()
+        guard isValidMarkerConversationId(id) else {
+            throw DeletionError.invalidConversationId(conversationId)
+        }
         try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
         if let package, FDConvStore.packageStatus(of: package) == .downloaded {
             try DataAreaFiles.remove(package)
         }
         try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
+    }
+
+    /// Finishes deleting a placeholder conversation (`fdconv-pending:<path>`) whose `package` and original `deletedAt`
+    /// were recorded in `Local/pending-deletions.json`: requests download while `.notDownloaded`, and once `.downloaded`
+    /// reads the real UUID from the package header, writes `Deleted/<realUUID>` with the original `deletedAt`, removes
+    /// the package, clears any pending offline edits, and removes the local pending-deletion entry without ever exposing
+    /// the conversation in the UI.
+    @discardableResult
+    public static func completePendingPlaceholderDeletion(
+        _ entry: FDConvStore.PendingDeletion,
+        root: URL,
+        now: Date = Date(),
+    ) -> PlaceholderDeletionResult {
+        let list = FDConvStore.pendingDeletionsURL(root: root)
+        guard !entry.package.isEmpty else {
+            try? FDConvStore.removePendingDeletion(entry, in: list)
+            return .missing
+        }
+        let package = root.appendingPathComponent(entry.package, isDirectory: true)
+        switch FDConvStore.packageStatus(of: package) {
+        case .missing:
+            try? FDConvStore.removePendingDeletion(entry, in: list)
+            return .missing
+        case .notDownloaded:
+            try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+            return .waitingForDownload
+        case .downloaded:
+            guard let realId = FDConvStore.conversationId(ofPackage: package),
+                  isValidMarkerConversationId(realId)
+            else {
+                Logger.database.errorFile("[KWWK] cannot read real conversation id from downloaded placeholder package \(entry.package)")
+                return .failed
+            }
+            do {
+                let deletedAt = entry.deletedAt ?? ConversationTimestamp.milliseconds(of: now)
+                let removed: URL? = try DataAreaQueue.conversation(realId).run("finish pending placeholder deletion for \(realId)") {
+                    try writeMarker(at: markerURL(root: root, conversationId: realId), deletedAt: deletedAt)
+                    try? PendingConversationEdits.remove(
+                        conversationId: realId,
+                        packagePath: entry.package,
+                        in: PendingConversationEdits.fileURL(root: root),
+                    )
+                    var removedPackage: URL?
+                    if FDConvStore.packageStatus(of: package) == .downloaded {
+                        try DataAreaFiles.remove(package)
+                        removedPackage = package
+                    }
+                    try FDConvStore.removePendingDeletion(entry, in: list)
+                    return removedPackage
+                }
+                Logger.database.infoFile("[KWWK] finished pending placeholder deletion: wrote marker for \(realId) and removed \(entry.package)")
+                return .completed(realId: realId, removedPackage: removed)
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot finish pending placeholder deletion for \(entry.package) (\(realId)): \(error)")
+                return .failed
+            }
+        }
     }
 
     // MARK: The Launch
@@ -167,7 +284,24 @@ public enum ConversationDeletion {
         }
         var finishing: [FDConvStore.PendingDeletion] = []
         for entry in FDConvStore.pendingDeletions(in: list) {
+            if entry.isPlaceholder {
+                switch completePendingPlaceholderDeletion(entry, root: root, now: now) {
+                case let .completed(realId, removedPackage):
+                    result.markersWritten.append(realId)
+                    if let removedPackage { result.removed.append(removedPackage) }
+                case .missing:
+                    break
+                case .waitingForDownload, .failed:
+                    result.stillListed.append(entry.conversationId)
+                }
+                continue
+            }
             let id = entry.conversationId
+            guard isValidMarkerConversationId(id) else {
+                Logger.database.errorFile("[KWWK] ignoring invalid pending deletion id \(id)")
+                try? FDConvStore.removePendingDeletion(entry, in: list)
+                continue
+            }
             let url = markerURL(root: root, conversationId: id)
             let marker = marker(at: url)
             if marker == nil, !entry.marked {
@@ -187,7 +321,7 @@ public enum ConversationDeletion {
             }
             if marker == nil {
                 do {
-                    try writeMarker(at: url, deletedAt: nowMs)
+                    try writeMarker(at: url, deletedAt: entry.deletedAt ?? nowMs)
                     result.markersWritten.append(id)
                 } catch {
                     Logger.database.errorFile("[KWWK] cannot write the deletion marker of conversation \(id): \(error)")

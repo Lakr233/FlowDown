@@ -201,6 +201,12 @@ public final class ConversationIndex: @unchecked Sendable {
         lock.withLock { closeLocked() }
     }
 
+    /// Runs `body` while holding the SQLite serialization lock (tests verify main-thread list lookups never contend on
+    /// `ConversationIndex.lock`; Ato 5768 H4).
+    func withLockForTesting(_ body: () -> Void) {
+        lock.withLock(body)
+    }
+
     public func markRebuildCompleted() {
         lock.withLock { _needsFullRebuild = false }
     }
@@ -238,17 +244,18 @@ public final class ConversationIndex: @unchecked Sendable {
     /// Replaces the cached `deleted_markers` set in one transaction so warm launch drops pre-6.0 DB rows whose
     /// deletion marker exists in `Deleted/` without scanning the data area.
     public func replaceDeletedIds(_ ids: Set<String>) throws {
+        let validIds = ids.map { $0.lowercased() }.filter { ConversationDeletion.isValidMarkerConversationId($0) }
         try lock.withLock {
             let db = try requireHandleLocked()
             try inTransactionLocked(db) {
                 try execLocked(db, "DELETE FROM deleted_markers")
-                guard !ids.isEmpty else { return }
+                guard !validIds.isEmpty else { return }
                 let stmt = try prepareLocked(db, "INSERT OR IGNORE INTO deleted_markers (id) VALUES (?)")
                 defer { sqlite3_finalize(stmt) }
-                for id in ids.sorted() {
+                for id in Set(validIds).sorted() {
                     sqlite3_reset(stmt)
                     sqlite3_clear_bindings(stmt)
-                    bindText(stmt, 1, id.lowercased())
+                    bindText(stmt, 1, id)
                     try stepDoneLocked(db, stmt)
                 }
             }
@@ -257,9 +264,21 @@ public final class ConversationIndex: @unchecked Sendable {
 
     public func recordDeletedId(_ id: String) throws {
         let lower = id.lowercased()
+        guard ConversationDeletion.isValidMarkerConversationId(lower) else { return }
         try lock.withLock {
             let db = try requireHandleLocked()
             let stmt = try prepareLocked(db, "INSERT OR IGNORE INTO deleted_markers (id) VALUES (?)")
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, lower)
+            try stepDoneLocked(db, stmt)
+        }
+    }
+
+    public func removeDeletedId(_ id: String) throws {
+        let lower = id.lowercased()
+        try lock.withLock {
+            let db = try requireHandleLocked()
+            let stmt = try prepareLocked(db, "DELETE FROM deleted_markers WHERE id = ?")
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, lower)
             try stepDoneLocked(db, stmt)
@@ -843,6 +862,22 @@ public enum ConversationPackageIndexer {
         jsonlMtimeMs: Int64,
         deletedIds: Set<String>,
     ) -> ParseOutcome {
+        parse(
+            packageURL: packageURL,
+            relativePath: relativePath,
+            jsonlSize: jsonlSize,
+            jsonlMtimeMs: jsonlMtimeMs,
+            isDeleted: { id, _ in deletedIds.contains(id) },
+        )
+    }
+
+    public static func parse(
+        packageURL: URL,
+        relativePath: String,
+        jsonlSize: Int64,
+        jsonlMtimeMs: Int64,
+        isDeleted: (String, ConversationFileContents) -> Bool,
+    ) -> ParseOutcome {
         let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
         let data: Data
         do {
@@ -857,7 +892,7 @@ public enum ConversationPackageIndexer {
             relativePath: relativePath,
             jsonlSize: jsonlSize,
             jsonlMtimeMs: jsonlMtimeMs,
-            deletedIds: deletedIds,
+            isDeleted: isDeleted,
         )
     }
 
@@ -869,17 +904,43 @@ public enum ConversationPackageIndexer {
         jsonlMtimeMs: Int64,
         deletedIds: Set<String>,
     ) -> ParseOutcome {
+        parse(
+            jsonlData: jsonlData,
+            packageURL: packageURL,
+            relativePath: relativePath,
+            jsonlSize: jsonlSize,
+            jsonlMtimeMs: jsonlMtimeMs,
+            isDeleted: { id, _ in deletedIds.contains(id) },
+        )
+    }
+
+    public static func parse(
+        jsonlData: Data,
+        packageURL: URL,
+        relativePath: String,
+        jsonlSize: Int64,
+        jsonlMtimeMs: Int64,
+        isDeleted: (String, ConversationFileContents) -> Bool,
+    ) -> ParseOutcome {
         let contents = ConversationFileContents.parse(jsonlData)
         guard let rawId = contents.header?.id, !rawId.isEmpty,
               let createdMs = contents.header?.timestampMilliseconds
         else { return .unreadable }
         let id = rawId.lowercased()
-        if deletedIds.contains(id) { return .deleted(id) }
+        if isDeleted(id, contents) { return .deleted(id) }
 
         let info = ConversationInfo(contents: contents)
         var iconData: Data?
         if case let .attachment(name)? = info.icon {
-            iconData = try? DataAreaFiles.readIfPresent(ConversationPackage.attachmentURL(package: packageURL, fileName: name))
+            let iconURL = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
+            switch DataAreaItems.status(of: iconURL) {
+            case .downloaded:
+                iconData = try? DataAreaFiles.readIfPresent(iconURL)
+            case .notDownloaded:
+                try? DataAreaRegistry.area(containing: iconURL)?.startDownloading(iconURL)
+            case .missing:
+                break
+            }
         }
 
         let tree = ConversationTree(contents: contents)

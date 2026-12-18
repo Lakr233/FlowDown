@@ -116,7 +116,7 @@ extension ConversationManager {
             let session = ConversationSessionManager.shared.cachedSession(for: identifier)
             session?.engine?.close()
             session?.cancelCurrentTask {}
-            files.deleted(identifier)
+            files.deleted(identifier, packagePath: capturedPath)
             try? Storage.db().deleteSummary(forConversation: identifier.description)
             setRichEditorObject(identifier: identifier, nil)
             scanAll()
