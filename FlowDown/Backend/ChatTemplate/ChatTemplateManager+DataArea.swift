@@ -207,22 +207,24 @@ extension ChatTemplateManager {
         let snapshot = templateDataArea.snapshot(forAreaPath: area?.rootURL.standardizedFileURL.path)
 
         var mergedByLowerId: [String: ChatTemplateFile] = [:]
-        // Pre-6.0 DB overlay (read-only until commit 7 migration; never writes back to `sdb`).
-        for record in sdb.templateList() {
-            let key = record.objectId.lowercased()
-            guard !snapshot.deletedIds.contains(key), let uuid = UUID(uuidString: record.objectId) else { continue }
-            mergedByLowerId[key] = ChatTemplateFile(
-                id: uuid,
-                name: record.name,
-                avatar: record.avatar,
-                prompt: record.prompt,
-                inheritApplicationPrompt: record.inheritApplicationPrompt,
-                deviceId: record.deviceId,
-                sortIndex: Int(record.sortIndex.rounded()),
-                creation: record.creation,
-                modified: record.modified,
-                modifiedMs: ConversationTimestamp.milliseconds(of: record.modified),
-            )
+        // Pre-6.0 DB overlay (retired once Phase 1 small-file migration completes for `area`; Ato 5817 item 2).
+        if DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) {
+            for record in sdb.templateList() {
+                let key = record.objectId.lowercased()
+                guard !snapshot.deletedIds.contains(key), let uuid = UUID(uuidString: record.objectId) else { continue }
+                mergedByLowerId[key] = ChatTemplateFile(
+                    id: uuid,
+                    name: record.name,
+                    avatar: record.avatar,
+                    prompt: record.prompt,
+                    inheritApplicationPrompt: record.inheritApplicationPrompt,
+                    deviceId: record.deviceId,
+                    sortIndex: Int(record.sortIndex.rounded()),
+                    creation: record.creation,
+                    modified: record.modified,
+                    modifiedMs: ConversationTimestamp.milliseconds(of: record.modified),
+                )
+            }
         }
         // Data-area `.fdtemplate` files override DB rows by UUID.
         for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {

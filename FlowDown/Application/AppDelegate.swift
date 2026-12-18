@@ -56,8 +56,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             // The main thread never waits for the files of the data area (step 3, commit 3.5): a wait left on it asserts in
             // DEBUG (not in tests, which wait on purpose to check what was written) and is timed.
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { DataAreaQueue.forbidsMainThreadWaits = true }
-            ConversationManager.listConversationFilesAtLaunch()
-            SmallFilesCoordinator.shared.startAtLaunch()
+            DataAreaMigrationCoordinator.shared.startAtLaunch()
             DataAreaSyncStatusMonitor.shared.start()
         }
         DatabaseShrinkScheduler.install()

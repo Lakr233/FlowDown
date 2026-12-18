@@ -25,6 +25,11 @@ extension ChatView: RichEditorView.Delegate {
             assertionFailure()
             return
         }
+        let session = ConversationSessionManager.shared.session(for: conversationID)
+        if session.isReadOnlyMigrationFallback || isReadOnlyMigrationFallback {
+            completion(false)
+            return
+        }
         guard let modelID = modelIdentifier(), !modelID.isEmpty else {
             let hasNoModels = ModelManager.shared.localModels.value.isEmpty && ModelManager.shared.cloudModels.value.isEmpty
             if hasNoModels {
@@ -38,7 +43,6 @@ extension ChatView: RichEditorView.Delegate {
             completion(false)
             return
         }
-        let session = ConversationSessionManager.shared.session(for: conversationID)
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         completion(true)
         session.doInfere(modelID: modelID, inputObject: object) {}

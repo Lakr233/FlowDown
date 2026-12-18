@@ -375,6 +375,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// data-area queue off-main so no stale presenter or write can race a transition.
     @discardableResult
     func stopActiveSessionsAndWatchers() async -> Conversation.ID? {
+        await DataAreaMigrationCoordinator.shared.stopAndWait()
         _ = await ConversationManager.shared.endAllRepliesBeforeErase()
         let previousSelection = await MainActor.run { () -> Conversation.ID? in
             let current = ChatSelection.shared.latestSelection.identifier
@@ -391,6 +392,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     func activateArea(_ area: any DataArea, preferredSelection: Conversation.ID? = nil) async {
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)
+        DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area)
         await MainActor.run {
             ConversationManager.shared.scanAll()
             if let preferredSelection, ConversationManager.shared.conversationExists(preferredSelection) {

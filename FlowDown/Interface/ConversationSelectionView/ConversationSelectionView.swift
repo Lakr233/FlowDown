@@ -22,6 +22,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
         $0.hidesWhenStopped = true
         $0.isUserInteractionEnabled = false
     }
+    /// Subtle top progress banner shown while 6.0 background migration converts legacy conversations (step 3, commit 7).
+    let migrationProgressBanner = MigrationProgressBannerView().with {
+        $0.isHidden = true
+    }
     var cancellables: Set<AnyCancellable> = []
     /// Last selection scrolled to, so list refreshes do not yank the user's scroll position.
     private var lastRevealedSelection: Conversation.ID?
@@ -57,6 +61,55 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
             .ensureMainThread()
             .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
             .store(in: &cancellables)
+
+        applyMigrationProgress(DataAreaMigrationCoordinator.shared.progress.value)
+        DataAreaMigrationCoordinator.shared.progress
+            .ensureMainThread()
+            .sink { [weak self] progress in self?.applyMigrationProgress(progress) }
+            .store(in: &cancellables)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if tableView.tableHeaderView === migrationProgressBanner {
+            layoutMigrationProgressBanner()
+        }
+    }
+
+    func applyMigrationProgress(_ progress: MigrationProgress) {
+        let shouldShow = ConversationSessionManager.usesConversationFile()
+            && progress.isMigrating
+            && progress.total > 0
+        guard shouldShow else {
+            migrationProgressBanner.isHidden = true
+            if tableView.tableHeaderView === migrationProgressBanner {
+                tableView.tableHeaderView = nil
+            }
+            return
+        }
+        migrationProgressBanner.apply(progress)
+        migrationProgressBanner.isHidden = false
+        layoutMigrationProgressBanner()
+        if tableView.tableHeaderView !== migrationProgressBanner {
+            tableView.tableHeaderView = migrationProgressBanner
+        }
+    }
+
+    private func layoutMigrationProgressBanner() {
+        let width = max(tableView.bounds.width, bounds.width, 240)
+        let targetSize = CGSize(width: width, height: UIView.layoutFittingCompressedSize.height)
+        let fitted = migrationProgressBanner.systemLayoutSizeFitting(
+            targetSize,
+            withHorizontalFittingPriority: .required,
+            verticalFittingPriority: .fittingSizeLevel,
+        )
+        let newFrame = CGRect(x: 0, y: 0, width: width, height: max(fitted.height, 36))
+        if migrationProgressBanner.frame != newFrame {
+            migrationProgressBanner.frame = newFrame
+            if tableView.tableHeaderView === migrationProgressBanner {
+                tableView.tableHeaderView = migrationProgressBanner
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -225,6 +278,45 @@ class ConversationSelectionView: UIView, UITableViewDelegate {
     private static let sectionDateFormatter = DateFormatter().with {
         $0.dateStyle = .medium
         $0.locale = .current
+    }
+
+    final class MigrationProgressBannerView: UIView {
+        let label = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .footnote)
+            $0.textColor = .secondaryLabel
+            $0.numberOfLines = 1
+            $0.lineBreakMode = .byTruncatingTail
+        }
+        let progressView = UIProgressView(progressViewStyle: .default).with {
+            $0.tintColor = .accent
+            $0.trackTintColor = .tertiarySystemFill
+        }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            let stack = UIStackView(arrangedSubviews: [label, progressView]).with {
+                $0.axis = .vertical
+                $0.spacing = 6
+            }
+            addSubview(stack)
+            stack.snp.makeConstraints { make in
+                make.edges.equalToSuperview().inset(UIEdgeInsets(top: 8, left: 20, bottom: 8, right: 20))
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) { fatalError() }
+
+        func apply(_ progress: MigrationProgress) {
+            let shownCompleted = min(progress.completed, progress.total)
+            label.text = String(
+                format: String(localized: "Updating conversations (%1$d/%2$d)"),
+                shownCompleted,
+                progress.total,
+            )
+            progressView.progress = Float(progress.fractionCompleted)
+        }
     }
 
     class Cell: UITableViewCell, UIContextMenuInteractionDelegate {

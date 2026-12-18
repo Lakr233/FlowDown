@@ -103,7 +103,7 @@ enum DataAreaScan {
             let name = url.lastPathComponent
             let hidden = name.hasPrefix(".") && DataAreaItems.placeholderTarget(name) == nil
             let draft = name == FDConvStore.replyDraftsFolderName || name.contains("reply-draft")
-            let list = name.contains("pending-deletions") || name.contains("pending-info-edits") || name.contains("secret-failures")
+            let list = name.contains("pending-deletions") || name.contains("pending-info-edits") || name.contains("secret-failures") || name.contains("migration.json")
             let index = name == ConversationIndex.fileName || name.hasPrefix("\(ConversationIndex.fileName)-")
             if hidden || draft || list || index { found.append(relativePath(of: url, in: root)) }
         }

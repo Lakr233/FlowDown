@@ -137,6 +137,7 @@ enum DataMaintenance {
         }
 
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+            await DataAreaMigrationCoordinator.shared.stopAndWait()
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
             let sdbConversationIds = sdb.conversationList().map(\.id)
             let sdbCloudModelIds = sdb.cloudModelList().map(\.objectId)
@@ -179,6 +180,7 @@ enum DataMaintenance {
                             knownMCPIds: sdbMCPServerIds,
                             knownTemplateIds: sdbTemplateIds,
                         )
+                        DataAreaMigrationCoordinator.shared.clearAllFailedItemsOnQueue(for: area)
                     }
                 }
                 if activeArea?.kind == .iCloud {

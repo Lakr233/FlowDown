@@ -13,6 +13,10 @@ extension SettingController.SettingContent {
         weak var unreadableWarningRow: ConfigurableInfoView?
         weak var unreadableWarningContainer: UIView?
         weak var unreadableWarningSeparator: UIView?
+        weak var reimportICloudRow: ConfigurableActionView?
+        weak var upgradeIssuesRow: ConfigurableInfoView?
+        weak var upgradeIssuesContainer: UIView?
+        weak var upgradeIssuesSeparator: UIView?
         weak var syncFooterView: ConfigurableSectionFooterView?
         weak var importDatabaseRow: UIView?
 
@@ -201,6 +205,30 @@ extension SettingController.SettingContent {
             unreadableWarningContainer = warningContainer
             unreadableWarningSeparator = warningSeparator
 
+            let reimportRow = addActionRow(
+                icon: "icloud.and.arrow.down",
+                title: "Re-import from Previous iCloud",
+                description: "Bring in any remaining conversations, models, and templates from an earlier version of FlowDown.",
+            ) { [weak self] controller in
+                self?.performPreviousICloudReimport(from: controller)
+            }
+            reimportICloudRow = reimportRow
+
+            let issuesRow = makeInfoRow(
+                icon: "exclamationmark.triangle",
+                title: "Items Not Updated",
+                description: "Some items from an earlier version could not be updated. Tap to review or try again.",
+            ) { [weak self] _ in
+                self?.navigationController?.pushViewController(UpgradeIssuesController(), animated: true)
+            }
+            issuesRow.iconView.tintColor = .systemOrange
+            let issuesContainer = stackView.addArrangedSubviewWithMargin(issuesRow)
+            let issuesSeparator = SeparatorView()
+            stackView.addArrangedSubview(issuesSeparator)
+            upgradeIssuesRow = issuesRow
+            upgradeIssuesContainer = issuesContainer
+            upgradeIssuesSeparator = issuesSeparator
+
             let footer = ConfigurableSectionFooterView().with(
                 footer: "To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.",
             )
@@ -210,6 +238,7 @@ extension SettingController.SettingContent {
 
             applySyncStatus(DataAreaSyncStatusMonitor.shared.status.value)
             applyUnreadableSummary(DataAreaSyncStatusMonitor.shared.unreadableSummary.value)
+            applyUpgradeIssues(DataAreaMigrationCoordinator.shared.failedItems.value)
 
             DataAreaSyncStatusMonitor.shared.status
                 .receive(on: DispatchQueue.main)
@@ -219,6 +248,11 @@ extension SettingController.SettingContent {
             DataAreaSyncStatusMonitor.shared.unreadableSummary
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] summary in self?.applyUnreadableSummary(summary) }
+                .store(in: &cancellables)
+
+            DataAreaMigrationCoordinator.shared.failedItems
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] items in self?.applyUpgradeIssues(items) }
                 .store(in: &cancellables)
         }
 
@@ -248,6 +282,32 @@ extension SettingController.SettingContent {
             row.descriptionLabel.text = summary.localizedDescription
         }
 
+        private func applyUpgradeIssues(_ items: [MigrationFailureRecord]) {
+            let isEmpty = items.isEmpty
+            upgradeIssuesContainer?.isHidden = isEmpty
+            upgradeIssuesSeparator?.isHidden = isEmpty
+            guard !isEmpty, let row = upgradeIssuesRow else { return }
+            row.iconView.tintColor = .systemOrange
+            row.configure(value: "\(items.count)", isDestructive: true)
+        }
+
+        private func performPreviousICloudReimport(from controller: UIViewController) {
+            Indicator.progress(title: "Importing...", controller: controller) { completion in
+                let outcome = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
+                await completion {
+                    if outcome.deferred {
+                        controller.presentSettingAlert(
+                            title: "Could Not Connect to iCloud",
+                            message: "Check your internet connection and iCloud settings, then try again.",
+                            allowSimpleDispose: true,
+                        )
+                    } else {
+                        Indicator.present(title: "Import Finished", preset: .done, referencingView: controller.view)
+                    }
+                }
+            }
+        }
+
         private func performDatabaseImport(from url: URL, controller: UIViewController) {
             Indicator.progress(title: "Importing...", controller: controller) { completion in
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -265,6 +325,85 @@ extension SettingController.SettingContent {
                     )
                     self?.documentPickerImportHandler = nil
                 }
+            }
+        }
+    }
+
+    class UpgradeIssuesController: SettingPageController {
+        private var cancellables: Set<AnyCancellable> = []
+        private(set) var itemRows: [ConfigurableInfoView] = []
+        weak var retryRow: ConfigurableActionView?
+
+        init() { super.init(title: "Items Not Updated") }
+
+        override func setupContentViews() {
+            super.setupContentViews()
+            rebuildContent(for: DataAreaMigrationCoordinator.shared.failedItems.value)
+            DataAreaMigrationCoordinator.shared.failedItems
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] items in self?.rebuildContent(for: items) }
+                .store(in: &cancellables)
+        }
+
+        private func rebuildContent(for items: [MigrationFailureRecord]) {
+            for view in stackView.arrangedSubviews {
+                stackView.removeArrangedSubview(view)
+                view.removeFromSuperview()
+            }
+            itemRows.removeAll()
+            retryRow = nil
+            addSeparator()
+
+            guard !items.isEmpty else {
+                addFooter("All items have been updated.")
+                return
+            }
+
+            let retry = addActionRow(
+                icon: "arrow.clockwise",
+                title: "Try Again",
+                description: "Retry updating all listed items.",
+            ) { [weak self] controller in
+                self?.performRetry(from: controller)
+            }
+            retryRow = retry
+
+            for item in items {
+                let row = ConfigurableInfoView()
+                row.configure(icon: UIImage(systemName: Self.iconName(for: item.kind)))
+                row.iconView.tintColor = .systemOrange
+                let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                row.titleLabel.text = trimmedTitle.isEmpty ? String(localized: "Untitled") : trimmedTitle
+                row.descriptionLabel.text = Self.categoryName(for: item.kind)
+                addRow(row)
+                itemRows.append(row)
+            }
+
+            addFooter("These items could not be updated automatically. Their original content is still kept safely on this device.")
+        }
+
+        private func performRetry(from controller: UIViewController) {
+            Indicator.progress(title: "Updating...", controller: controller) { completion in
+                _ = try await DataAreaMigrationCoordinator.shared.retryFailedItems()
+                await completion {}
+            }
+        }
+
+        private static func iconName(for kind: MigrationItemKind) -> String {
+            switch kind {
+            case .conversation: "bubble.left.and.bubble.right"
+            case .model: "cloud"
+            case .mcp: "server.rack"
+            case .template: "doc.text"
+            }
+        }
+
+        private static func categoryName(for kind: MigrationItemKind) -> String {
+            switch kind {
+            case .conversation: String(localized: "Conversation")
+            case .model: String(localized: "Cloud Model")
+            case .mcp: String(localized: "MCP Server")
+            case .template: String(localized: "Template")
             }
         }
     }

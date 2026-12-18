@@ -365,18 +365,20 @@ extension MCPService {
         let store = secretStore
 
         var mergedByLowerId: [String: ModelContextServer] = [:]
-        // Pre-6.0 DB overlay (read-only until commit 7 migration).
-        for row in sdb.modelContextServerList() {
-            let key = row.objectId.lowercased()
-            guard !key.isEmpty, !snapshot.deletedIds.contains(key) else { continue }
-            if let rt = snapshot.runtimeStatus[key] {
-                mergedByLowerId[key] = row.clone(
-                    lastConnected: .some(rt.lastConnected ?? row.lastConnected),
-                    connectionStatus: rt.connectionStatus,
-                    capabilities: rt.capabilities ?? row.capabilities,
-                )
-            } else {
-                mergedByLowerId[key] = row.clone(connectionStatus: .disconnected)
+        // Pre-6.0 DB overlay (retired once Phase 1 small-file migration completes for `area`; Ato 5817 item 2).
+        if DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) {
+            for row in sdb.modelContextServerList() {
+                let key = row.objectId.lowercased()
+                guard !key.isEmpty, !snapshot.deletedIds.contains(key) else { continue }
+                if let rt = snapshot.runtimeStatus[key] {
+                    mergedByLowerId[key] = row.clone(
+                        lastConnected: .some(rt.lastConnected ?? row.lastConnected),
+                        connectionStatus: rt.connectionStatus,
+                        capabilities: rt.capabilities ?? row.capabilities,
+                    )
+                } else {
+                    mergedByLowerId[key] = row.clone(connectionStatus: .disconnected)
+                }
             }
         }
         // Data-area `.fdmcp` files override DB rows, hydrate header live from Keychain, and overlay runtime status.
@@ -418,7 +420,9 @@ extension MCPService {
                 capabilities: lookup.runtime?.capabilities,
             )
         }
-        guard let row = sdb.modelContextServerWith(identifier) else { return nil }
+        guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
+              let row = sdb.modelContextServerWith(identifier)
+        else { return nil }
         if let rt = lookup.runtime {
             return row.clone(
                 lastConnected: .some(rt.lastConnected ?? row.lastConnected),
@@ -596,7 +600,9 @@ extension MCPService {
                 capabilities: lookup.runtime?.capabilities,
             )
         } else {
-            guard let row = sdb.modelContextServerWith(identifier) else { return }
+            guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
+                  let row = sdb.modelContextServerWith(identifier)
+            else { return }
             liveHeader = nil
             if let rt = lookup.runtime {
                 previous = row.clone(

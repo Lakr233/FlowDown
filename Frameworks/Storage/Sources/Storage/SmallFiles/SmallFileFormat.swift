@@ -238,6 +238,30 @@ public struct CloudModelFile: SmallFilePayload {
         hasSecret = try c.decodeIfPresent(Bool.self, forKey: .hasSecret)
     }
 
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(objectId, forKey: .objectId)
+        try c.encode(deviceId, forKey: .deviceId)
+        try c.encode(model_identifier, forKey: .model_identifier)
+        try c.encode(model_list_endpoint, forKey: .model_list_endpoint)
+        try c.encode(creation, forKey: .creation)
+        try c.encode(endpoint, forKey: .endpoint)
+        try c.encode(token, forKey: .token)
+        try c.encode(headers, forKey: .headers)
+        try c.encode(bodyFields, forKey: .bodyFields)
+        // Encode capabilities in canonical raw-value order so two devices migrating the same model write identical bytes.
+        try c.encode(capabilities.sorted { $0.rawValue < $1.rawValue }, forKey: .capabilities)
+        try c.encode(context, forKey: .context)
+        try c.encode(response_format, forKey: .response_format)
+        try c.encode(comment, forKey: .comment)
+        try c.encode(name, forKey: .name)
+        try c.encode(temperature_preference, forKey: .temperature_preference)
+        try c.encode(removed, forKey: .removed)
+        try c.encode(modified, forKey: .modified)
+        try c.encodeIfPresent(modifiedMs, forKey: .modifiedMs)
+        try c.encodeIfPresent(hasSecret, forKey: .hasSecret)
+    }
+
     /// Direct hydration into a `CloudModel` without resetting `objectId`, `deviceId`, or timestamps.
     public func makeCloudModel(secret: ModelSecret? = nil) -> CloudModel {
         let model = CloudModel(

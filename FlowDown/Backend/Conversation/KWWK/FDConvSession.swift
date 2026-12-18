@@ -340,6 +340,7 @@ final class FDConvSession: @unchecked Sendable {
         case notDownloaded(FDConvStore, Error, root: URL)
         case placeholderDownloaded(FDConvStore, Error, package: URL, root: URL)
         case unavailable(FDConvStore, Error)
+        case readOnlyMigrationFallback
         case todaysPath
     }
 
@@ -420,9 +421,40 @@ final class FDConvSession: @unchecked Sendable {
             }
         }
         let hadPackage = FDConvStore.packageStatus(of: package) != .missing
+        var effectivePackage = package
+        if !hadPackage, allowsCreatingPackage, let area = DataAreaRegistry.area(containing: root) {
+            if DataAreaMigrationCoordinator.shared.isFailedConversation(id, for: area) {
+                Logger.app.infoFile("[Migration] opening previously failed conversation \(id) in read-only fallback mode")
+                return .readOnlyMigrationFallback
+            }
+            do {
+                let outcome = try DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
+                    id: id,
+                    area: area,
+                    storage: storage,
+                    localModels: localModels,
+                )
+                switch outcome {
+                case let .migrated(migratedPackage):
+                    effectivePackage = migratedPackage
+                case .deleted:
+                    let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                    return .unavailable(unavailable, FDConvStore.StoreError.conversationDeleted(id.lowercased()))
+                case .notDownloaded:
+                    let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                    let relPath = packageRelativePath ?? package.lastPathComponent
+                    return .notDownloaded(unavailable, DataAreaError.notDownloaded(path: relPath), root: root)
+                case .notFoundInLegacyDB, .readOnly:
+                    break
+                }
+            } catch {
+                Logger.app.errorFile("[Migration] on-demand migration failed for \(id); falling back to read-only viewer: \(error)")
+                return .readOnlyMigrationFallback
+            }
+        }
         do {
             let store = try FDConvStore.open(
-                conversationId: id, creation: creation, root: root, packageOverride: package,
+                conversationId: id, creation: creation, root: root, packageOverride: effectivePackage,
                 storage: storage, localModels: localModels, createIfMissing: allowsCreatingPackage,
             )
             Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
@@ -498,6 +530,15 @@ final class FDConvSession: @unchecked Sendable {
         case let .unavailable(unavailable, error):
             store = unavailable
             openError = error
+        case .readOnlyMigrationFallback:
+            if let maxDescribeGen {
+                ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
+            }
+            tail.removeAll()
+            tailAttachments.removeAll()
+            pending.removeAll()
+            session.enterReadOnlyMigrationFallback(self)
+            return
         case .todaysPath:
             replayQueuedWorkOnTodaysPath(work, into: session)
             return

@@ -378,11 +378,13 @@ extension ModelManager {
         let store = secretStore
 
         var mergedByLowerId: [String: CloudModel] = [:]
-        // Pre-6.0 DB overlay (read-only until commit 7 migration).
-        for row in sdb.cloudModelList() {
-            let key = row.objectId.lowercased()
-            guard !key.isEmpty, !snapshot.deletedIds.contains(key) else { continue }
-            mergedByLowerId[key] = row
+        // Pre-6.0 DB overlay (retired once Phase 1 small-file migration completes for `area`; Ato 5817 item 2).
+        if DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) {
+            for row in sdb.cloudModelList() {
+                let key = row.objectId.lowercased()
+                guard !key.isEmpty, !snapshot.deletedIds.contains(key) else { continue }
+                mergedByLowerId[key] = row
+            }
         }
         // Data-area `.fdmodel` files override DB rows by objectId and hydrate live from Keychain.
         for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {
@@ -412,6 +414,7 @@ extension ModelManager {
             }
             return file.makeCloudModel(secret: liveSecret)
         }
+        guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) else { return nil }
         return sdb.cloudModel(with: identifier)
     }
 
@@ -563,7 +566,9 @@ extension ModelManager {
             }
             existing = file.makeCloudModel(secret: liveSecret)
         } else {
-            guard let row = sdb.cloudModel(with: identifier) else { return }
+            guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
+                  let row = sdb.cloudModel(with: identifier)
+            else { return }
             liveSecret = nil
             existing = row
         }

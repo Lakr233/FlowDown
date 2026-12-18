@@ -932,6 +932,76 @@ extension ConversationManager {
         }
     }
 
+    /// Active data area for conversations when `KWWKPathSwitch` is on (nil when switch off or non-data-area folder).
+    func activeDataAreaForConversations() -> (any DataArea)? {
+        guard ConversationSessionManager.usesConversationFile() else { return nil }
+        if let root = FDConvSession.packageRootWithoutWaiting(), let area = DataAreaRegistry.area(containing: root) {
+            return area
+        }
+        return FDConvDataArea.activeArea
+    }
+
+    private func normalizedLegacyOverlayRow(_ row: Conversation, normalizeId: Bool) -> Conversation {
+        guard normalizeId else { return row }
+        let lower = row.id.lowercased()
+        guard row.id != lower else { return row }
+        let copy = row.copy()
+        copy.update(\.objectId, to: lower)
+        return copy
+    }
+
+    /// Read-only legacy `sdb` conversation rows to overlay into `ConversationFileList.merging(rows:)`.
+    /// Retires normal legacy `sdb` rows once Phase 2 migration completes (`conversationsCompleted == true`),
+    /// keeping ONLY conversations in `failedItems` visible from read-only `Objects.db` (Ato 5817 item 2).
+    /// When migration is active, normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
+    /// never flashes or loses selection as conversations move from read-only `Objects.db` to `.fdconv` packages.
+    func legacyConversationRowsForOverlay() -> [Conversation] {
+        guard ConversationSessionManager.usesConversationFile(), let area = activeDataAreaForConversations() else {
+            return sdb.conversationList()
+        }
+        let normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
+        if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) {
+            return sdb.conversationList().map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+        }
+        let failedIds = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
+        guard !failedIds.isEmpty else { return [] }
+        return sdb.conversationList()
+            .filter { failedIds.contains($0.id.lowercased()) }
+            .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+    }
+
+    /// Read-only fallback lookup of one legacy `sdb` conversation row (respecting Phase 2 overlay retirement).
+    func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
+        var normalizeId = false
+        if ConversationSessionManager.usesConversationFile(), let area = activeDataAreaForConversations() {
+            let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
+                || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
+            guard allowsOverlay else { return nil }
+            normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
+        }
+        if let exact = sdb.conversationWith(identifier: identifier) {
+            return normalizedLegacyOverlayRow(exact, normalizeId: normalizeId)
+        }
+        let lower = identifier.lowercased()
+        if let matched = sdb.conversationList().first(where: { $0.id.lowercased() == lower }) {
+            return normalizedLegacyOverlayRow(matched, normalizeId: normalizeId)
+        }
+        return nil
+    }
+
+    /// Attaches `area` to `ConversationManager` for a launch whose Phase 1 small-file migration has already completed
+    /// (step 3, commit 7; Ato question 4 item 1), awaiting initial index adoption without blocking the main thread.
+    static func attachDataAreaForLaunch(area: any DataArea, token: Int) async {
+        let scannerFactory = makePackageScanner
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                attachDataAreaOnBackground(area: area, token: token, scannerFactory: scannerFactory) {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     /// Switches `ConversationManager` live to `area` (step 3, commit 6): stops any previous reconciler, opens the new
     /// per-root `index.sqlite`, starts background reconciliation, and awaits the initial index adoption without
     /// blocking the main thread.
@@ -1154,7 +1224,7 @@ extension ConversationManager {
         switch files.known(identifier) {
         case .deleted: return nil
         case .described: return files.conversation(for: identifier, renderEmojiIcon: false)
-        case .unknown: return sdb.conversationWith(identifier: identifier)
+        case .unknown: return legacyConversationOverlayRow(identifier: identifier)
         }
     }
 
@@ -1164,7 +1234,7 @@ extension ConversationManager {
         switch files.known(identifier) {
         case .deleted: false
         case .described: true
-        case .unknown: sdb.conversationWith(identifier: identifier) != nil
+        case .unknown: legacyConversationOverlayRow(identifier: identifier) != nil
         }
     }
 
@@ -1253,6 +1323,10 @@ extension ConversationManager {
     /// `Local/pending-info-edits.json` immediately, download is requested off main, and the list shows the new value
     /// across relaunches until the package arrives and the records are written.
     func editConversationInDataArea(identifier: Conversation.ID, root: URL?, block: (inout Conversation) -> Void) {
+        if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
+            Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
+            return
+        }
         guard let current = conversation(identifier: identifier) else { return }
         var edited = current.copy()
         block(&edited)
@@ -1365,31 +1439,69 @@ extension ConversationManager {
     ) {
         let reconciler = files.activeReconciler
         let fileList = files
-        FDConvStore.describe(
-            change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
-            root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
-            createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
-        ) { error in
-            guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
-                fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
-                return
-            }
-            let relPath = packagePath ?? ConversationPackage.relativePath(
-                conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
-            )
-            let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
-            if FDConvStore.packageStatus(of: package) == .downloaded {
-                reconciler.reconcilePackage(at: package) {
+        let localModels = FDConvSession.localModelNames()
+        let lowerId = conversationId.lowercased()
+        let runDescribe: @Sendable () -> Void = {
+            FDConvStore.describe(
+                change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
+                root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: localModels,
+                createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
+            ) { error in
+                guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
                     fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                    return
                 }
-            } else {
-                fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
-                let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: resolvedRoot))
-                DispatchQueue.main.async {
-                    fileList.refreshPendingEdits(pending)
-                    ConversationManager.shared.scanAll()
+                let relPath = packagePath ?? ConversationPackage.relativePath(
+                    conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
+                )
+                let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
+                if FDConvStore.packageStatus(of: package) == .downloaded {
+                    reconciler.reconcilePackage(at: package) {
+                        fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                    }
+                } else {
+                    fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                    let pending = PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: resolvedRoot))
+                    DispatchQueue.main.async {
+                        fileList.refreshPendingEdits(pending)
+                        ConversationManager.shared.scanAll()
+                    }
                 }
             }
+        }
+        // On-demand verified migration BEFORE writing metadata when the conversation is not yet migrated
+        // (step 3, commit 7; Ato Q4 item 3): runs on the same serial conversation queue right ahead of `FDConvStore.describe`.
+        if !lowerId.hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            DataAreaQueue.conversation(lowerId).enqueue {
+                if let resolvedRoot = try? root ?? FDConvSession.packageRoot(),
+                   let area = DataAreaRegistry.area(containing: resolvedRoot)
+                {
+                    let relPath = packagePath ?? ConversationPackage.relativePath(
+                        conversationId: lowerId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
+                    )
+                    let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
+                    if FDConvStore.packageStatus(of: package) == .missing {
+                        do {
+                            let outcome = try DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
+                                id: conversationId,
+                                area: area,
+                                storage: sdb,
+                                localModels: localModels,
+                            )
+                            if outcome == .deleted || outcome == .readOnly {
+                                fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                                return
+                            }
+                        } catch {
+                            fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
+                            return
+                        }
+                    }
+                }
+                runDescribe()
+            }
+        } else {
+            runDescribe()
         }
     }
 
@@ -1552,7 +1664,8 @@ extension ConversationManager {
             files.deleted(id, packagePath: path.isEmpty ? nil : path, deletedAt: deletedAt)
             reconciler?.removeOptimistic(id: id, recordDeletedMarker: true)
         }
-        try? Storage.db().deleteSummary(forConversation: identifier.description)
+        // Never mutate `Objects.db` (including `ConversationSummary`) when deleting inside a 6.0 data area (table 5).
+        DataAreaMigrationCoordinator.shared.clearFailedItem(kind: .conversation, id: id)
         setRichEditorObject(identifier: identifier, nil)
         scanAll()
         ConversationSessionManager.shared.invalidateSession(for: identifier)

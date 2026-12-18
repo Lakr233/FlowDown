@@ -178,6 +178,9 @@ final class ConversationSession: Identifiable {
     /// The 6.0 path, when the session was made with the development switch on: the methods here that read or write
     /// message rows hand over to it (`if let engine`). Nil on today's path.
     private(set) var engine: FDConvSession?
+    /// True when a 5.x conversation failed migration into the 6.0 data area: readable & exportable strictly read-only
+    /// from `Objects.db` with sending and all mutations disabled (table 2.1 item 6).
+    private(set) var isReadOnlyMigrationFallback = false
 
     private(set) var messages: [Message] = []
     /// Read off the main thread too: the message list builds its rows on a queue of its own (`MessageListView`), while
@@ -217,7 +220,13 @@ final class ConversationSession: Identifiable {
             assert(Self.allowedInit == id)
             Self.allowedInit = nil
         #endif
-        if usesConversationFile { engine = FDConvSession.open(for: self) }
+        if usesConversationFile {
+            if DataAreaMigrationCoordinator.shared.isFailedConversation(id) {
+                isReadOnlyMigrationFallback = true
+            } else {
+                engine = FDConvSession.open(for: self)
+            }
+        }
         refreshContentsFromDatabase(sanitizeInterrupted: true)
         updateModels()
     }
@@ -251,6 +260,17 @@ final class ConversationSession: Identifiable {
         engine = opened
         endActivity()
         refreshContentsFromDatabase()
+    }
+
+    /// The 6.0 path (step 3, commit 7): on-demand conversion of a legacy conversation failed, so this session opens in
+    /// read-only fallback mode (messages readable from `Objects.db`, export allowed, sending & DB writes disabled).
+    func enterReadOnlyMigrationFallback(_ engine: FDConvSession) {
+        assert(Thread.isMainThread)
+        guard self.engine === engine else { return }
+        self.engine = nil
+        isReadOnlyMigrationFallback = true
+        endActivity()
+        refreshContentsFromDatabase(sanitizeInterrupted: true)
     }
 
     /// The 6.0 path (step 3, commit 3.5): `engine` opened the conversation's file off the main thread and could make none
@@ -311,6 +331,12 @@ final class ConversationSession: Identifiable {
     @discardableResult
     func appendNewMessage(role: Message.Role, _ block: Storage.MessageMakeInitDataBlock? = nil) -> Message {
         if let engine { return engine.appendRow(role: role, block) }
+        if isReadOnlyMigrationFallback {
+            return sdb.makeMessage(with: id, skipSave: true) {
+                block?($0)
+                $0.update(\.role, to: role)
+            }
+        }
         let message = sdb.makeMessage(with: id) {
             block?($0)
             $0.update(\.role, to: role)
@@ -332,6 +358,7 @@ final class ConversationSession: Identifiable {
 
     func addAttachments(_ attachments: [RichEditorView.Object.Attachment], to message: Message) {
         if let engine { return engine.addAttachments(attachments, to: message) }
+        if isReadOnlyMigrationFallback { return }
         let messageID = message.objectId
         let mapped = attachments.map { obj in sdb.attachmentMake(with: messageID, skipSave: true) { self.updateAttachment($0, using: obj) } }
         sdb.attachmentsUpdate(mapped)
@@ -340,6 +367,7 @@ final class ConversationSession: Identifiable {
 
     func updateAttachments(_ attachments: [RichEditorView.Object.Attachment], for message: Message) {
         if let engine { return engine.updateAttachments(attachments, for: message) }
+        if isReadOnlyMigrationFallback { return }
         let current = self.attachments[message.objectId] ?? []
         for attachment in attachments {
             if let existing = current.first(where: { $0.objectId == attachment.id.uuidString }) { updateAttachment(existing, using: attachment) }
@@ -373,7 +401,14 @@ final class ConversationSession: Identifiable {
         assert(Thread.isMainThread, "refreshContentsFromDatabase must be called on main thread for UI coherence")
         if let engine { return engine.reload() }
         changeAttachments { $0.removeAll() }
-        messages = sdb.listMessages(within: id)
+        var loadedMessages = sdb.listMessages(within: id)
+        if isReadOnlyMigrationFallback, loadedMessages.isEmpty {
+            let lower = id.lowercased()
+            if let dbId = sdb.conversationList().first(where: { $0.id.lowercased() == lower })?.id, dbId != id {
+                loadedMessages = sdb.listMessages(within: dbId)
+            }
+        }
+        messages = loadedMessages
         linkedContents.removeAll()
         var interrupted: [Message] = []
         var loaded: [Message.ID: [Attachment]] = [:]
@@ -393,7 +428,7 @@ final class ConversationSession: Identifiable {
             }
         }
         attachments = loaded
-        if !interrupted.isEmpty { sdb.messagePut(messages: interrupted) }
+        if !interrupted.isEmpty, !isReadOnlyMigrationFallback { sdb.messagePut(messages: interrupted) }
         #if DEBUG
             assert(messages.allSatisfy { $0.conversationId == id })
         #endif
@@ -402,6 +437,7 @@ final class ConversationSession: Identifiable {
 
     @inlinable func save() {
         if let engine { return engine.save() }
+        if isReadOnlyMigrationFallback { return }
         sdb.messagePut(messages: messages)
     }
 
@@ -417,6 +453,7 @@ final class ConversationSession: Identifiable {
 
     func delete(messageIdentifier: Message.ID) {
         if let engine { return engine.afterStopping { engine.delete(messageIdentifier) } }
+        if isReadOnlyMigrationFallback { return }
         cancelCurrentTask { [self] in
             sdb.deleteSupplementMessage(nextTo: messageIdentifier)
             sdb.delete(messageIdentifier: messageIdentifier)
@@ -426,6 +463,7 @@ final class ConversationSession: Identifiable {
 
     func discard(messageIdentifier: Message.ID) {
         if let engine { return engine.discard(messageIdentifier) }
+        if isReadOnlyMigrationFallback { return }
         sdb.delete(messageIdentifier: messageIdentifier)
         messages.removeAll { $0.objectId == messageIdentifier }
         changeAttachments { $0[messageIdentifier] = nil }
@@ -438,6 +476,10 @@ final class ConversationSession: Identifiable {
                 engine.deleteCurrentAndAfter(messageIdentifier)
                 completion()
             }
+        }
+        if isReadOnlyMigrationFallback {
+            completion()
+            return
         }
         cancelCurrentTask { [self] in
             sdb.deleteAfter(messageIdentifier: messageIdentifier)
@@ -454,6 +496,7 @@ final class ConversationSession: Identifiable {
 
     func update(messageIdentifier: Message.ID, content: String) {
         if let engine { return engine.afterStopping { engine.edit(messageIdentifier, text: content) } }
+        if isReadOnlyMigrationFallback { return }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier) else { return }
             message.update(\.document, to: content.nilIfEmpty == nil ? String(localized: "Empty message.") : content)
@@ -464,6 +507,7 @@ final class ConversationSession: Identifiable {
 
     func update(messageIdentifier: Message.ID, reasoningContent: String) {
         if let engine { return engine.afterStopping { engine.edit(messageIdentifier, thinking: reasoningContent) } }
+        if isReadOnlyMigrationFallback { return }
         guard let message = self.message(for: messageIdentifier) else { return }
         message.update(\.reasoningContent, to: reasoningContent)
         sdb.messagePut(messages: [message])
@@ -489,6 +533,7 @@ final class ConversationSession: Identifiable {
 
     func retry(byClearAfter messageIdentifier: Message.ID) {
         if let engine { return engine.retry(from: messageIdentifier, modelID: models.chat, object: ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()) }
+        if isReadOnlyMigrationFallback { return }
         guard let nearest = nearestUserMessage(beforeOrEqual: messageIdentifier), let modelID = models.chat else { return assertionFailure() }
         var editorObject = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
         editorObject.text = nearest.document

@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Legacy Rows
 
 /// A value copy of one `Conversation` row.
-public struct LegacyConversationRow: Hashable {
+public struct LegacyConversationRow: Hashable, Sendable {
     public var objectId: String
     public var title: String
     public var creation: Date
@@ -26,7 +26,7 @@ public struct LegacyConversationRow: Hashable {
 }
 
 /// A value copy of one `Message` row, removed rows included.
-public struct LegacyMessageRow: Hashable {
+public struct LegacyMessageRow: Hashable, Sendable {
     public var objectId: String
     public var creation: Date
     public var modified: Date
@@ -62,7 +62,7 @@ public struct LegacyMessageRow: Hashable {
 }
 
 /// A value copy of one `Attachment` row. `data`, `deviceId` are not migrated.
-public struct LegacyAttachmentRow: Hashable {
+public struct LegacyAttachmentRow: Hashable, Sendable {
     public var objectId: String
     public var messageId: String
     public var type: String
@@ -98,7 +98,7 @@ public struct LegacyAttachmentRow: Hashable {
     }
 }
 
-public struct LegacyConversationSnapshot {
+public struct LegacyConversationSnapshot: Sendable {
     public var conversation: LegacyConversationRow
     /// Every message row of the conversation, removed rows included, in any order.
     public var messages: [LegacyMessageRow]

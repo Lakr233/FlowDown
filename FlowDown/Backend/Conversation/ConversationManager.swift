@@ -43,7 +43,15 @@ class ConversationManager: NSObject {
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
     func clearRichEditorObject() { temporaryEditorObjects.removeAll() }
-    func message(within conv: Conversation.ID) -> [Message] { sdb.listMessages(within: conv) }
+    func message(within conv: Conversation.ID) -> [Message] {
+        let exact = sdb.listMessages(within: conv)
+        if !exact.isEmpty || !ConversationSessionManager.usesConversationFile() { return exact }
+        let lower = conv.lowercased()
+        if let dbId = sdb.conversationList().first(where: { $0.id.lowercased() == lower })?.id, dbId != conv {
+            return sdb.listMessages(within: dbId)
+        }
+        return exact
+    }
 
     func removeAllEditorObjects() {
         clearRichEditorObject()
@@ -68,7 +76,7 @@ class ConversationManager: NSObject {
     }
 
     func scanAll() {
-        let items = files.merging(rows: sdb.conversationList())
+        let items = files.merging(rows: legacyConversationRowsForOverlay())
         Logger.database.infoFile("scanned \(items.count) conversations")
         conversations.send(OrderedDictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
     }
@@ -146,9 +154,9 @@ class ConversationManager: NSObject {
     func conversation(identifier: Conversation.ID?) -> Conversation? {
         guard let identifier else { return nil }
         if files.known(identifier) == .deleted { return nil }
-        if let cached = conversations.value[identifier] { return cached }
+        if let cached = conversations.value[identifier] ?? conversations.value[identifier.lowercased()] { return cached }
         if let indexed = files.conversation(for: identifier) { return indexed }
-        return sdb.conversationWith(identifier: identifier)
+        return legacyConversationOverlayRow(identifier: identifier)
     }
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {

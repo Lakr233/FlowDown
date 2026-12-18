@@ -34,6 +34,7 @@ public struct LocalDirectories: Equatable, Sendable {
         indexDirectory(forIdentity: identity).appendingPathComponent("index.sqlite", isDirectory: false)
     }
     public var state: URL { local.appendingPathComponent("state.json", isDirectory: false) }
+    public var migration: URL { local.appendingPathComponent(MigrationStateStore.fileName, isDirectory: false) }
     public var pendingDeletions: URL { local.appendingPathComponent(FDConvStore.pendingDeletionsFileName, isDirectory: false) }
     public var replyDrafts: URL { local.appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true) }
     public var secretFailures: URL { local.appendingPathComponent(LocalSecretFailures.fileName, isDirectory: false) }

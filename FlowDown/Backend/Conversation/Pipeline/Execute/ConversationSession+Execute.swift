@@ -68,6 +68,11 @@ extension ConversationSession {
     func doInfere(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resendsLastMessage: Bool? = nil, completion: @escaping () -> Void) {
         assert(Thread.isMainThread)
         if let engine { return engine.send(modelID: modelID, object: inputObject, completion: completion) }
+        if isReadOnlyMigrationFallback {
+            Logger.app.infoFile("[Migration] refusing send on read-only failed conversation \(id)")
+            completion()
+            return
+        }
         let resending = resendsLastMessage ?? resendsLastMessageOnNextSend
         resendsLastMessageOnNextSend = false
         cancelCurrentTask { [self] in

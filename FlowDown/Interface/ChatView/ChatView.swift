@@ -73,6 +73,10 @@ class ChatView: UIView {
     }
 
     let title = TitleBar()
+    /// Read-only notice shown beneath `title` when a 5.x conversation failed migration (step 3, commit 7).
+    let migrationReadOnlyBanner = MigrationReadOnlyBannerView().with {
+        $0.isHidden = true
+    }
     var onCreateNewChat: (() -> Void)?
     var onSuggestNewChat: ((Conversation.ID) -> Void)?
 
@@ -80,11 +84,11 @@ class ChatView: UIView {
         super.init(frame: .zero)
         #if !targetEnvironment(macCatalyst)
             let escapeButtonGlass = escapeButton.wrappedInFloatingButtonSurface()
-            ([bottomEdgeBlur, bottomEdgeFill, editorBackgroundView, editor] + [topEdgeBlur, topEdgeTint].compactMap(\.self) + [pullHintLabel, title, escapeButtonGlass]).forEach(addSubview)
+            ([bottomEdgeBlur, bottomEdgeFill, editorBackgroundView, editor] + [topEdgeBlur, topEdgeTint].compactMap(\.self) + [pullHintLabel, title, migrationReadOnlyBanner, escapeButtonGlass]).forEach(addSubview)
             editor.cardFillColor = .background
             let editorBounds: ConstraintRelatableTarget = safeAreaLayoutGuide
         #else
-            [editorBackgroundView, editor, title].forEach(addSubview)
+            [editorBackgroundView, editor, title, migrationReadOnlyBanner].forEach(addSubview)
             let editorBounds: ConstraintRelatableTarget = self
         #endif
 
@@ -130,6 +134,11 @@ class ChatView: UIView {
             setupTitleLayout()
         #endif
 
+        migrationReadOnlyBanner.snp.makeConstraints { make in
+            make.top.equalTo(title.snp.bottom).offset(8)
+            make.left.right.equalTo(safeAreaLayoutGuide).inset(16)
+        }
+
         title.onCreateNewChat = { [weak self] in self?.onCreateNewChat?() }
         title.onSuggestSelection = { [weak self] in self?.onSuggestNewChat?($0) }
         updateEditorWidth(for: MessageContentWidth.current)
@@ -144,6 +153,7 @@ class ChatView: UIView {
             if let id { self?.use(conversation: id) }
         }
         onMain(ModelManager.shared.modelChangedPublisher) { [weak self] _ in self?.editor.updateModelinfoFile() }
+        onMain(DataAreaMigrationCoordinator.shared.failedItems) { [weak self] _ in self?.handleFailedItemsUpdated() }
         observeConversationNotification("RefreshRichEditor") { [weak self] _ in self?.editor.restoreEditorStatusIfPossible() }
         observeConversationNotification("TriggerSendMessage") { [weak self] id in
             _ = ShortcutPendingSendCoordinator.shared.consumePendingSend(for: id)
@@ -162,7 +172,45 @@ class ChatView: UIView {
         }
     }
 
-    func focusEditor() { editor.focus() }
+    var isReadOnlyMigrationFallback: Bool {
+        guard ConversationSessionManager.usesConversationFile(), let id = conversationIdentifier else { return false }
+        if DataAreaMigrationCoordinator.shared.isFailedConversation(id) { return true }
+        return sessionManager.cachedSession(for: id)?.isReadOnlyMigrationFallback ?? false
+    }
+
+    func focusEditor() {
+        guard !isReadOnlyMigrationFallback else { return }
+        editor.focus()
+    }
+
+    func updateReadOnlyMigrationState() {
+        let readOnly = isReadOnlyMigrationFallback
+        let wasHidden = migrationReadOnlyBanner.isHidden
+        migrationReadOnlyBanner.isHidden = !readOnly
+        editor.isUserInteractionEnabled = !readOnly
+        editor.alpha = readOnly ? 0.45 : 1.0
+        if readOnly {
+            editor.endEditing(true)
+        }
+        if wasHidden != migrationReadOnlyBanner.isHidden {
+            setNeedsLayout()
+            updateCurrentMessageListInsets()
+        }
+    }
+
+    private func handleFailedItemsUpdated() {
+        guard ConversationSessionManager.usesConversationFile() else {
+            updateReadOnlyMigrationState()
+            return
+        }
+        if let id = conversationIdentifier {
+            let latestSession = sessionManager.session(for: id)
+            if let listView = messageListViews[id], listView.session !== latestSession {
+                listView.session = latestSession
+            }
+        }
+        updateReadOnlyMigrationState()
+    }
 
     private func focusLinkedMessageIfNeeded(in conversation: Conversation.ID) {
         if let messageID = FlowDownLinkRouter.takePendingFocus(for: conversation) { currentMessageListView?.focus(onMessage: messageID) }
@@ -187,6 +235,7 @@ class ChatView: UIView {
         toolApprovalCancellable = nil
         editor.showToolApproval(nil)
         editor.prepareForReuse()
+        updateReadOnlyMigrationState()
     }
 
     func setupTitleLayout(_ height: CGFloat? = nil) {
@@ -236,6 +285,7 @@ class ChatView: UIView {
         let openedSession = sessionManager.session(for: conversation)
         DispatchQueue.main.async { openedSession.applyFallbackTitleIfNeeded() }
         editor.setProcessingMode(sessionManager.isSessionExecuting(conversation), animated: false)
+        updateReadOnlyMigrationState()
         updateCurrentMessageListInsets()
         toolApprovalCancellable = openedSession.toolApprovalGate.pendingRequest.ensureMainThread().sink { [weak self] in self?.editor.showToolApproval($0) }
         offloadModelsToSession(modelIdentifier: modelIdentifier())
@@ -393,13 +443,16 @@ class ChatView: UIView {
         guard let listView = currentMessageListView else { return }
         let visibleEditorTop = min(editor.frame.minY, editorBackgroundView.frame.minY)
         let contentBottom = bounds.height - visibleEditorTop + 16
-        listView.contentSafeAreaInsets = UIEdgeInsets(top: title.frame.maxY + 16, left: 0, bottom: contentBottom, right: 0)
+        let topAnchor = migrationReadOnlyBanner.isHidden
+            ? title.frame.maxY
+            : max(title.frame.maxY, migrationReadOnlyBanner.frame.maxY)
+        listView.contentSafeAreaInsets = UIEdgeInsets(top: topAnchor + 16, left: 0, bottom: contentBottom, right: 0)
         #if targetEnvironment(macCatalyst)
             let indicatorBottom = bounds.height - visibleEditorTop
         #else
             let indicatorBottom = contentBottom
         #endif
-        listView.scrollIndicatorInsets = UIEdgeInsets(top: title.frame.maxY, left: 0, bottom: indicatorBottom, right: 0)
+        listView.scrollIndicatorInsets = UIEdgeInsets(top: topAnchor, left: 0, bottom: indicatorBottom, right: 0)
     }
 
     private func removeUnusedListViews() {
@@ -409,6 +462,43 @@ class ChatView: UIView {
 }
 
 extension ChatView {
+    final class MigrationReadOnlyBannerView: UIView {
+        let iconView = UIImageView(image: UIImage(systemName: "exclamationmark.triangle.fill")).with {
+            $0.tintColor = .systemOrange
+            $0.contentMode = .scaleAspectFit
+            $0.setContentHuggingPriority(.required, for: .horizontal)
+            $0.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        let label = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .footnote)
+            $0.textColor = .secondaryLabel
+            $0.numberOfLines = 0
+            $0.text = String(
+                localized: "This conversation could not be updated. You can view and export it, but cannot send new messages.",
+            )
+        }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .secondarySystemBackground
+            layer.cornerRadius = 10
+            layer.cornerCurve = .continuous
+            let stack = UIStackView(arrangedSubviews: [iconView, label]).with {
+                $0.axis = .horizontal
+                $0.alignment = .top
+                $0.spacing = 8
+            }
+            addSubview(stack)
+            iconView.snp.makeConstraints { $0.width.height.equalTo(16) }
+            stack.snp.makeConstraints { make in
+                make.edges.equalToSuperview().inset(UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) { fatalError() }
+    }
+
     class TitleBar: UIView {
         class EasyMenuButton: UIButton {
             open var easyHitInsets = UIEdgeInsets(top: -16, left: -16, bottom: -16, right: -16)

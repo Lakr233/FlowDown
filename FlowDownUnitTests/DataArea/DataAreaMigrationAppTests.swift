@@ -1,0 +1,948 @@
+import Combine
+import ConfigurableKit
+@preconcurrency @testable import FlowDown
+import Foundation
+import OrderedCollections
+import os
+@testable import Storage
+import Testing
+import UIKit
+
+/// Step 3, commit 7 (App-level migration orchestrator, launch sequencing, mid-migration actions, & upgrade UX tests):
+/// 1. Phase 1 before Phase 2 (Ato Q4 #1) + retirement of temporary read-only `sdb` overlays once each phase completes
+///    (Ato 5817 #2), leaving `Objects.db` intact on disk.
+/// 2. Deduplicated conversation list merge (indexed + unmigrated DB) + subtle top progress bar in
+///    `ConversationSelectionView` (auto-hides on completion with zero alert, zero middle dots, zero jargon).
+/// 3. Mid-migration user actions on not-yet-migrated conversations (Ato Q4 #3 & Ato 5817 #3):
+///    open, send (`doInfere`), rename/favorite/icon edit, and delete (tombstone written immediately, skipped by Phase 2)
+///    all with zero writes to `Objects.db`.
+/// 4. Failed conversation read-only fallback in `ChatView`: banner shown, composer disabled, send/submit refused with
+///    zero `Objects.db` writes, while Plain Text and Markdown export both succeed.
+/// 5. Settings `"Re-import from Previous iCloud"` (idempotent, zero duplicates) + `"Items Not Updated"` / `"Try Again"`
+///    (clears failure and restores writable `.fdconv` session) + 8-language compiled `.lproj` string audit.
+/// 6. Strict `KWWKPathSwitch` OFF isolation + zero main-thread waits (`forbidsMainThreadWaits = true`,
+///    `coordinationDelay = 0.05`).
+/// Every data-area test ends with `DataAreaSandbox.finish`.
+@Suite(.serialized, .globalAppState)
+struct DataAreaMigrationAppTests {
+    typealias Sandbox = DataAreaSandbox
+    typealias F = DataAreaFixtures
+    typealias Script = FDConvSessionTests.Script
+
+    private static let baseDate = Date(timeIntervalSince1970: 1_765_500_000)
+
+    private static func allLabels(in view: UIView) -> [UILabel] {
+        var result: [UILabel] = []
+        if let label = view as? UILabel { result.append(label) }
+        for sub in view.subviews {
+            result.append(contentsOf: allLabels(in: sub))
+        }
+        return result
+    }
+
+    @MainActor
+    private static func clearLegacyDBRows() {
+        ChatSelection.shared.select(.none)
+        for conv in sdb.conversationList() { sdb.conversationRemove(conversationWith: conv.id) }
+        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
+        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
+        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
+    }
+
+    private final class MockPuller: LegacyCloudKitPulling, @unchecked Sendable {
+        private let resultProvider: @Sendable () -> LegacyCloudKitPullResult
+        private let calls = OSAllocatedUnfairLock(initialState: 0)
+
+        var callCount: Int { calls.withLock { $0 } }
+
+        init(result: @escaping @Sendable () -> LegacyCloudKitPullResult) {
+            resultProvider = result
+        }
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            calls.withLock { $0 += 1 }
+            return resultProvider()
+        }
+    }
+
+    @MainActor
+    private final class AppTestHarness {
+        let origSwitch = ConversationSessionManager.usesConversationFile
+        let origRootSource = FDConvSession.packageRootSource
+        let origPrepare = ConversationManager.prepareDataAreaAtLaunch
+        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origGuide = ConversationManager.shouldShowGuideMessage
+        let origModelSecrets = ModelManager.shared.secretStore
+        let origMCPSecrets = MCPService.shared.secretStore
+        let origMCPFactory = MCPService.shared.connectionFactory
+        let origDefaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
+        let origForbids = DataAreaQueue.forbidsMainThreadWaits
+        let origDelay = DataAreaFiles.coordinationDelay
+        let origSlowObserver = DataAreaQueue.slowMainThreadWaitObserver
+        let origSlowThreshold = DataAreaQueue.slowMainThreadWait
+        let origThreadProbe = DataAreaFiles.threadProbe
+        let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
+
+        init() {
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+        }
+
+        func configureSandbox(
+            _ sandbox: Sandbox,
+            secretStore: SecretStore,
+            iCloud: Bool = false,
+            syncEnabled: Bool = false,
+            skipCloudPull: Bool = true,
+            puller: (any LegacyCloudKitPulling)? = nil,
+        ) {
+            let container = sandbox.container
+            let directories = sandbox.directories
+            FDConvDataArea.resetForTesting()
+            FDConvDataArea.directoriesProvider = { directories }
+            FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
+            FDConvDataArea.environmentProvider = { enabled in
+                DataAreaEnvironment(
+                    ubiquityContainer: iCloud ? container : nil,
+                    ubiquityIdentityToken: iCloud ? Sandbox.tokenA : nil,
+                    syncEnabled: enabled,
+                    isDebug: false,
+                )
+            }
+            FDConvSession.packageRootSource = .init(
+                resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
+                state: { FDConvDataArea.rootState(switchOn: true) },
+            )
+            ConversationManager.prepareDataAreaAtLaunch = {
+                _ = try FDConvDataArea.prepare(switchOn: true)
+            }
+            ConversationSessionManager.usesConversationFile = { true }
+            ConversationManager.shouldShowGuideMessage = false
+            ModelManager.shared.secretStore = secretStore
+            MCPService.shared.secretStore = secretStore
+            MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
+            SyncEngine.setSyncEnabled(syncEnabled)
+
+            DataAreaMigrationCoordinator.shared.configurationProvider = {
+                var cfg = DataAreaMigrationOrchestrator.Configuration()
+                cfg.skipLegacyCloudPull = skipCloudPull
+                return cfg
+            }
+            if let puller {
+                DataAreaMigrationCoordinator.shared.cloudPullerFactory = { puller }
+            } else {
+                DataAreaMigrationCoordinator.shared.cloudPullerFactory = {
+                    MockPuller { .completed(LegacyPullDelta()) }
+                }
+            }
+        }
+
+        func restore() async {
+            sdb.traceStatements { _, _ in }
+            DataAreaFiles.coordinationDelay = origDelay
+            DataAreaFiles.threadProbe = origThreadProbe
+            DataAreaQueue.slowMainThreadWaitObserver = origSlowObserver
+            DataAreaQueue.slowMainThreadWait = origSlowThreshold
+            DataAreaQueue.forbidsMainThreadWaits = origForbids
+
+            await DataAreaMigrationCoordinator.shared.resetForTesting()
+            ChatSelection.shared.select(.none)
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            await ConversationManager.shared.files.resetAndStopReconciler()
+            await SmallFilesCoordinator.shared.deactivate()
+            await DataAreaQueue.drainAllQueues()
+            FDConvDataArea.resetForTesting()
+            DataAreaSyncStatusMonitor.shared.resetForTesting()
+            DataAreaStorageQuotaTracker.shared.reset()
+            DataMaintenance.resetHooksForTesting()
+
+            SyncEngine.setSyncEnabled(origSyncEnabled)
+            ConversationManager.shouldShowGuideMessage = origGuide
+            ConversationSessionManager.usesConversationFile = origSwitch
+            FDConvSession.packageRootSource = origRootSource
+            ConversationManager.prepareDataAreaAtLaunch = origPrepare
+            ModelManager.shared.secretStore = origModelSecrets
+            MCPService.shared.secretStore = origMCPSecrets
+            MCPService.shared.connectionFactory = origMCPFactory
+            ModelManager.ModelIdentifier.defaultModelForConversation = origDefaultModel
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
+
+            DataAreaMigrationAppTests.clearLegacyDBRows()
+            ConversationManager.shared.scanAll()
+            ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+            MCPService.shared.updateFromDatabase()
+            ChatTemplateManager.shared.reloadFromStorage()
+        }
+    }
+
+    // MARK: 1. Phase 1 Before Phase 2 & Overlay Retirement (Ato Q4 #1 + Ato 5817 #2)
+
+    @Test @MainActor
+    func `phase 1 small files and keys populate managers before list reveal, and overlays retire on completion`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-phase-order") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let backend = FakeKeychainBackend()
+                let secretStore = SecretStore(backend: backend)
+                harness.configureSandbox(sandbox, secretStore: secretStore)
+
+                // Seed legacy sdb rows (model + key, MCP, template, and 2 conversations).
+                let model = CloudModel(
+                    deviceId: Storage.deviceId,
+                    objectId: "11110000-1111-4111-8111-111111111111",
+                    model_identifier: "gpt-4.1",
+                    creation: Self.baseDate.addingTimeInterval(10),
+                    endpoint: KWWKParity.endpoint,
+                    token: "demo-phase1-token",
+                    capabilities: [.tool, .visual],
+                    name: "Phase 1 Default Model",
+                    response_format: .chatCompletions,
+                )
+                try sdb.cloudModelPut(model)
+                ModelManager.ModelIdentifier.defaultModelForConversation = model.id
+
+                let mcp = sdb.modelContextServerMake {
+                    $0.update(\.objectId, to: "22220000-2222-4222-8222-222222222222")
+                    $0.update(\.name, to: "Phase 1 MCP")
+                    $0.update(\.endpoint, to: "https://phase1-mcp.example.com/sse")
+                }
+                let tpl = ChatTemplateRecord(
+                    deviceId: Storage.deviceId,
+                    objectId: "33330000-3333-4333-8333-333333333333",
+                    name: "Phase 1 Template",
+                    prompt: "Always respond concisely.",
+                    sortIndex: 1,
+                    creation: Self.baseDate.addingTimeInterval(20),
+                )
+                sdb.templateSave(record: tpl)
+
+                let conv1 = sdb.conversationMake {
+                    $0.update(\.objectId, to: "44440000-4444-4444-8444-444444444444")
+                    $0.update(\.title, to: "Legacy Chat One")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
+                }
+                let msg1 = Message(deviceId: Storage.deviceId)
+                msg1.update(\.conversationId, to: conv1.id)
+                msg1.update(\.role, to: .user)
+                msg1.update(\.document, to: "Hello from legacy DB")
+                sdb.messagePut(object: msg1)
+
+                let conv2 = sdb.conversationMake {
+                    $0.update(\.objectId, to: "55550000-5555-4555-8555-555555555555")
+                    $0.update(\.title, to: "Legacy Chat Two")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
+                }
+                _ = conv2
+
+                // Observe right after Phase 1 + SmallFilesCoordinator.activate and BEFORE conversation list reveal!
+                struct Phase1Check: Sendable {
+                    let listStillLoading: Bool
+                    let smallFilesDone: Bool
+                    let modelPresent: Bool
+                    let secretPresent: Bool
+                    let mcpPresent: Bool
+                    let templatePresent: Bool
+                    let smallOverlayRetired: Bool
+                }
+                let captured = OSAllocatedUnfairLock<Phase1Check?>(initialState: nil)
+                DataAreaMigrationCoordinator.shared.phase1DidCompleteObserver = { migrationState in
+                    let area = FDConvDataArea.activeArea
+                    let check = DispatchQueue.main.sync {
+                        Phase1Check(
+                            listStillLoading: ConversationManager.shared.isListingConversationFiles,
+                            smallFilesDone: migrationState.smallFilesCompleted,
+                            modelPresent: ModelManager.shared.cloudModels.value.contains { $0.id == model.id },
+                            secretPresent: secretStore.readModelSecret(for: model.id)?.token == "demo-phase1-token",
+                            mcpPresent: MCPService.shared.servers.value.contains { $0.id == mcp.id },
+                            templatePresent: ChatTemplateManager.shared.templates[UUID(uuidString: tpl.objectId)!] != nil,
+                            smallOverlayRetired: !DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
+                        )
+                    }
+                    captured.withLock { $0 = check }
+                }
+
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+
+                let phase1 = try #require(captured.withLock { $0 })
+                #expect(phase1.listStillLoading, "Phase 1 must complete BEFORE revealing the conversation list")
+                #expect(phase1.smallFilesDone)
+                #expect(phase1.modelPresent)
+                #expect(phase1.secretPresent)
+                #expect(phase1.mcpPresent)
+                #expect(phase1.templatePresent)
+                #expect(phase1.smallOverlayRetired)
+                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == model.id)
+
+                // After Phase 2 finishes, normal conversation overlay is ALSO retired!
+                let activeArea = try #require(FDConvDataArea.activeArea)
+                #expect(!DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: activeArea))
+
+                // Insert an unmigrated dummy conversation & model directly into `sdb` to prove overlays are retired.
+                let strayConv = sdb.conversationMake { $0.update(\.title, to: "Stray Legacy DB Only Chat") }
+                let strayModel = CloudModel(
+                    deviceId: Storage.deviceId,
+                    model_identifier: "stray-db-model",
+                    endpoint: "https://stray.invalid",
+                    name: "Stray DB Model",
+                )
+                try sdb.cloudModelPut(strayModel)
+
+                ConversationManager.shared.scanAll()
+                let scannedModels = ModelManager.shared.scanCloudModels()
+                #expect(ConversationManager.shared.conversation(identifier: strayConv.id) == nil)
+                #expect(!scannedModels.contains { $0.id == strayModel.id })
+
+                // Migrated conversations remain visible and original `sdb` rows remain intact on disk.
+                #expect(ConversationManager.shared.conversation(identifier: conv1.id) != nil)
+                #expect(sdb.conversationWith(identifier: conv1.id) != nil)
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    // MARK: 2. List Deduplication & Subtle Top Progress Bar (Ato Q4 #2 & #5)
+
+    @Test @MainActor
+    func `conversation list deduplicates migrated and unmigrated rows and progress bar auto-hides on completion`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-progress-bar") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configureSandbox(sandbox, secretStore: secretStore)
+
+                let c1 = sdb.conversationMake {
+                    $0.update(\.title, to: "Progress Chat 1")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
+                }
+                let c2 = sdb.conversationMake {
+                    $0.update(\.title, to: "Progress Chat 2")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
+                }
+                let c3 = sdb.conversationMake {
+                    $0.update(\.title, to: "Progress Chat 3")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(300))
+                }
+
+                DataAreaMigrationCoordinator.shared.pausesBeforePhase2ForTesting = true
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+
+                // Migrate only c1 on-demand so c1 is in ConversationFileList while c2 and c3 remain unmigrated in sdb.
+                let onDemand = try await DataAreaMigrationCoordinator.shared.ensureConversationMigrated(id: c1.id)
+                if case .migrated = onDemand {} else {
+                    Issue.record("expected c1 on-demand migration to succeed, got \(onDemand)")
+                }
+                await DataAreaQueue.drainAllQueues()
+                ConversationManager.shared.scanAll()
+
+                let listed = ConversationManager.shared.conversations.value
+                #expect(listed.count == 3)
+                #expect(listed[c1.id.lowercased()] != nil)
+                #expect(listed[c2.id.lowercased()] != nil)
+                #expect(listed[c3.id.lowercased()] != nil)
+                let idsBeforePhase2Complete = Array(listed.keys)
+
+                // Verify ConversationSelectionView progress banner behavior.
+                let selectionView = ConversationSelectionView()
+                selectionView.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+                selectionView.layoutIfNeeded()
+                #expect(selectionView.migrationProgressBanner.isHidden)
+                #expect(selectionView.tableView.tableHeaderView == nil)
+
+                // Publish mid-migration progress -> banner appears with plain copy, zero middle dots, zero jargon.
+                DataAreaMigrationCoordinator.shared.progress.send(
+                    MigrationProgress(phase: .conversations, completed: 1, total: 3, failedCount: 0),
+                )
+                try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                    !selectionView.migrationProgressBanner.isHidden
+                        && selectionView.tableView.tableHeaderView === selectionView.migrationProgressBanner
+                }
+                let bannerText = selectionView.migrationProgressBanner.label.text ?? ""
+                #expect(bannerText.contains("1/3"))
+                #expect(!bannerText.contains(" · "))
+                #expect(!bannerText.contains("•"))
+                for jargon in ["database", "migration", "cloudkit", "sqlite"] {
+                    #expect(!bannerText.lowercased().contains(jargon))
+                }
+
+                // Resume Phase 2 -> finishes, banner auto-hides with NO alert, and list IDs stay 100% stable (no jump/flash!).
+                DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+
+                try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                    selectionView.migrationProgressBanner.isHidden
+                        && selectionView.tableView.tableHeaderView == nil
+                }
+                #expect(ConversationManager.shared.conversations.value.count == 3)
+                #expect(Array(ConversationManager.shared.conversations.value.keys) == idsBeforePhase2Complete)
+            } catch {
+                DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    // MARK: 3. Mid-Migration User Actions (Open, Send, Edit, Delete) Without Touching Objects.db
+
+    @Test @MainActor
+    func `mid-migration open, send, rename-favorite-icon edit, and delete work cleanly without mutating Objects.db`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-mid-actions") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configureSandbox(sandbox, secretStore: secretStore)
+
+                let model = CloudModel(
+                    deviceId: Storage.deviceId,
+                    objectId: "66660000-6666-4666-8666-666666666666",
+                    model_identifier: "gpt-4.1",
+                    creation: Self.baseDate.addingTimeInterval(10),
+                    endpoint: KWWKParity.endpoint,
+                    token: KWWKParity.token,
+                    capabilities: [.tool, .visual],
+                    name: "Send Model",
+                    response_format: .chatCompletions,
+                )
+                try sdb.cloudModelPut(model)
+
+                func seedConv(_ title: String, offset: TimeInterval, text: String) -> Conversation {
+                    let conv = sdb.conversationMake {
+                        $0.update(\.title, to: title)
+                        $0.update(\.creation, to: Self.baseDate.addingTimeInterval(offset))
+                        $0.update(\.shouldAutoRename, to: false)
+                    }
+                    let msg = Message(deviceId: Storage.deviceId)
+                    msg.update(\.conversationId, to: conv.id)
+                    msg.update(\.role, to: .user)
+                    msg.update(\.document, to: text)
+                    msg.update(\.creation, to: Self.baseDate.addingTimeInterval(offset + 1))
+                    sdb.messagePut(object: msg)
+                    return conv
+                }
+
+                let convOpen = seedConv("Open Mid", offset: 100, text: "Original open message")
+                let convSend = seedConv("Send Mid", offset: 200, text: "Original send prompt")
+                let convEdit = seedConv("Edit Mid", offset: 300, text: "Original edit prompt")
+                let convDelete = seedConv("Delete Mid", offset: 400, text: "Will be deleted mid-migration")
+
+                // Trace all SQL statements on `sdb` after seeding to assert ZERO mutations during migration & actions.
+                let mutatingSQL = DataAreaNotes<String>()
+                sdb.traceStatements { _, sql in
+                    let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE")
+                        || upper.hasPrefix("REPLACE") || upper.hasPrefix("DROP") || upper.hasPrefix("ALTER")
+                    {
+                        mutatingSQL.add(sql)
+                    }
+                }
+
+                DataAreaMigrationCoordinator.shared.pausesBeforePhase2ForTesting = true
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
+                let area = try #require(FDConvDataArea.activeArea)
+                sandbox.track(area)
+
+                // Verify none of the 4 conversations have been migrated into `.fdconv` yet.
+                for conv in [convOpen, convSend, convEdit, convDelete] {
+                    let pkg = ConversationPackage.packageURL(
+                        root: area.conversationsURL,
+                        conversationId: conv.id.lowercased(),
+                        creationMilliseconds: ConversationTimestamp.milliseconds(of: conv.creation),
+                    )
+                    #expect(!F.exists(pkg))
+                }
+
+                // Action A: Open unmigrated conversation -> on-demand converts to `.fdconv` cleanly.
+                let openSession = ConversationSessionManager.shared.session(for: convOpen.id)
+                await openSession.waitUntilOpen()
+                #expect(!openSession.isReadOnlyMigrationFallback)
+                #expect(openSession.engine != nil)
+                #expect(openSession.messages.contains { $0.document == "Original open message" })
+                let openPkg = try #require(openSession.engine?.store.packageURL)
+                #expect(F.exists(openPkg))
+
+                // Action B: Send a new message in an unmigrated conversation -> on-demand converts & appends cleanly.
+                let sendSession = ConversationSessionManager.shared.session(for: convSend.id)
+                await sendSession.waitUntilOpen()
+                let sendEngine = try #require(sendSession.engine)
+                sendEngine.httpClient = Script([.stream(Script.text("Mid-migration assistant answer."))])
+                sendSession.models.chat = model.id
+                let sendDone = ConvTest.Flag()
+                sendSession.doInfere(
+                    modelID: model.id,
+                    inputObject: .init(text: "New mid-migration question", attachments: [], options: [.tools: .bool(false)]),
+                ) { sendDone.value = true }
+                try await ConvTest.waitUntil(timeout: .seconds(15)) { sendDone.value }
+                try await DataAreaQueue.conversation(convSend.id.lowercased()).perform {}
+                #expect(sendSession.messages.contains { $0.document == "Original send prompt" })
+                #expect(sendSession.messages.contains { $0.document == "New mid-migration question" })
+                #expect(sendSession.messages.contains { $0.document == "Mid-migration assistant answer." })
+
+                // Action C: Rename, favorite, and icon change on an unmigrated conversation -> converts & writes to `.fdconv`.
+                ConversationManager.shared.editConversation(identifier: convEdit.id) {
+                    $0.update(\.title, to: "Renamed Mid-Migration")
+                    $0.update(\.isFavorite, to: true)
+                    $0.update(\.icon, to: ConversationIcon.data(emoji: "🚀"))
+                }
+                await DataAreaQueue.drainAllQueues()
+                let editPkg = ConversationPackage.packageURL(
+                    root: area.conversationsURL,
+                    conversationId: convEdit.id.lowercased(),
+                    creationMilliseconds: ConversationTimestamp.milliseconds(of: convEdit.creation),
+                )
+                #expect(F.exists(editPkg))
+                let editContents = ConversationFileContents.parse(try Data(contentsOf: ConversationPackage.jsonlURL(package: editPkg)))
+                let editInfo = ConversationInfo(contents: editContents)
+                #expect(editInfo.title == "Renamed Mid-Migration")
+                #expect(editInfo.isFavorite == true)
+
+                // Action D: Delete an unmigrated conversation -> writes tombstone immediately, hides from list, zero DB writes.
+                ConversationManager.shared.deleteConversation(identifier: convDelete.id)
+                await DataAreaQueue.drainAllQueues()
+                let deleteMarker = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: convDelete.id.lowercased())
+                #expect(F.exists(deleteMarker))
+                #expect(ConversationManager.shared.conversation(identifier: convDelete.id) == nil)
+                let deletePkg = ConversationPackage.packageURL(
+                    root: area.conversationsURL,
+                    conversationId: convDelete.id.lowercased(),
+                    creationMilliseconds: ConversationTimestamp.milliseconds(of: convDelete.creation),
+                )
+                #expect(!F.exists(deletePkg))
+
+                // Resume Phase 2 -> skips deleted conversation, keeps all edits & messages, zero duplicates!
+                DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+
+                #expect(!F.exists(deletePkg))
+                #expect(ConversationManager.shared.conversation(identifier: convDelete.id) == nil)
+                #expect(ConversationManager.shared.conversation(identifier: convOpen.id) != nil)
+                #expect(ConversationManager.shared.conversation(identifier: convSend.id) != nil)
+                #expect(ConversationManager.shared.conversation(identifier: convEdit.id)?.title == "Renamed Mid-Migration")
+                #expect(ConversationManager.shared.conversation(identifier: convEdit.id)?.isFavorite == true)
+                #expect(ConversationManager.shared.conversations.value.count == 3)
+
+                // ZERO mutating SQL statements hit `Objects.db` throughout!
+                #expect(mutatingSQL.all.isEmpty, "Unexpected SQL writes to Objects.db: \(mutatingSQL.all)")
+            } catch {
+                DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    // MARK: 4. Failed Conversation Read-Only Fallback in ChatView & Export Allowed
+
+    @Test @MainActor
+    func `failed conversation opens read-only in ChatView with banner, blocks sending, and allows export`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-readonly-fallback") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configureSandbox(sandbox, secretStore: secretStore)
+
+                let failedConv = sdb.conversationMake {
+                    $0.update(\.title, to: "Corrupt Upgrade Chat")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
+                }
+                let uMsg = Message(deviceId: Storage.deviceId)
+                uMsg.update(\.conversationId, to: failedConv.id)
+                uMsg.update(\.role, to: .user)
+                uMsg.update(\.document, to: "Preserved user question")
+                uMsg.update(\.creation, to: Self.baseDate.addingTimeInterval(105))
+                sdb.messagePut(object: uMsg)
+
+                let aMsg = Message(deviceId: Storage.deviceId)
+                aMsg.update(\.conversationId, to: failedConv.id)
+                aMsg.update(\.role, to: .assistant)
+                aMsg.update(\.document, to: "Preserved assistant answer")
+                aMsg.update(\.creation, to: Self.baseDate.addingTimeInterval(110))
+                sdb.messagePut(object: aMsg)
+
+                struct ForcedMigrationFailure: Error {}
+                DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
+                    if key.kind == .conversation, key.id.lowercased() == failedConv.id.lowercased() {
+                        throw ForcedMigrationFailure()
+                    }
+                }
+
+                let mutatingSQL = DataAreaNotes<String>()
+                sdb.traceStatements { _, sql in
+                    let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE") {
+                        mutatingSQL.add(sql)
+                    }
+                }
+
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+
+                // Still visible in list despite Phase 2 completing because it is in `failedItems`.
+                #expect(DataAreaMigrationCoordinator.shared.isFailedConversation(failedConv.id))
+                #expect(ConversationManager.shared.conversation(identifier: failedConv.id) != nil)
+
+                // Open in `ChatView` using the canonical lowercase list id: banner visible, composer disabled, messages readable!
+                let listId = failedConv.id.lowercased()
+                let chatView = ChatView()
+                chatView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+                chatView.use(conversation: listId)
+                chatView.layoutIfNeeded()
+
+                #expect(chatView.isReadOnlyMigrationFallback)
+                #expect(!chatView.migrationReadOnlyBanner.isHidden)
+                #expect(!chatView.editor.isUserInteractionEnabled)
+                let bannerText = chatView.migrationReadOnlyBanner.label.text ?? ""
+                #expect(!bannerText.isEmpty)
+                #expect(!bannerText.contains(" · "))
+                #expect(!bannerText.contains("•"))
+                for jargon in ["database", "migration", "cloudkit", "sqlite"] {
+                    #expect(!bannerText.lowercased().contains(jargon))
+                }
+
+                let session = ConversationSessionManager.shared.session(for: listId)
+                #expect(session.isReadOnlyMigrationFallback)
+                #expect(session.messages.contains { $0.document == "Preserved user question" })
+                #expect(session.messages.contains { $0.document == "Preserved assistant answer" })
+
+                // Submitting via RichEditor delegate is refused without writing to Objects.db.
+                let submitResult = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+                chatView.onRichEditorSubmit(object: RichEditorView.Object(text: "Blocked send")) { accepted in
+                    submitResult.withLock { $0 = accepted }
+                }
+                #expect(submitResult.withLock { $0 } == false)
+                session.save()
+                #expect(mutatingSQL.all.isEmpty)
+
+                // Exporting Plain Text and Markdown BOTH succeed!
+                let plainText: String = try await withCheckedThrowingContinuation { cont in
+                    ConversationManager.shared.exportConversation(identifier: listId, exportFormat: .plainText) {
+                        cont.resume(with: $0)
+                    }
+                }
+                #expect(plainText.contains("Preserved user question"))
+                #expect(plainText.contains("Preserved assistant answer"))
+
+                let markdown: String = try await withCheckedThrowingContinuation { cont in
+                    ConversationManager.shared.exportConversation(identifier: listId, exportFormat: .markdown) {
+                        cont.resume(with: $0)
+                    }
+                }
+                #expect(markdown.contains("Preserved user question"))
+                #expect(markdown.contains("Preserved assistant answer"))
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    // MARK: 5. Settings "Re-import from Previous iCloud", "Items Not Updated" / "Try Again", & 8-Language Audit
+
+    @Test @MainActor
+    func `settings re-import and upgrade issues retry work end-to-end and all 8 localizations pass copy audit`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-settings-ux") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                let remoteConvId = "99990000-9999-4999-8999-999999999999"
+                let remoteModelId = "88880000-8888-4888-8888-888888888888"
+
+                var pullDelta = LegacyPullDelta()
+                pullDelta.conversations = [
+                    LegacyConversationRow(
+                        objectId: remoteConvId,
+                        title: "Previous iCloud Chat",
+                        creation: Self.baseDate.addingTimeInterval(500),
+                        icon: Data(),
+                        isFavorite: false,
+                        shouldAutoRename: false,
+                        removed: false,
+                        modified: Self.baseDate.addingTimeInterval(510),
+                    ),
+                ]
+                pullDelta.messages = [
+                    LegacyPulledMessage(
+                        conversationId: remoteConvId,
+                        row: LegacyMessageRow(
+                            objectId: "99990001-9999-4999-8999-999999999999",
+                            creation: Self.baseDate.addingTimeInterval(505),
+                            modified: Self.baseDate.addingTimeInterval(505),
+                            role: Message.Role.user.rawValue,
+                            document: "Hello from previous iCloud",
+                        ),
+                    ),
+                ]
+                pullDelta.cloudModels = [
+                    LegacyCloudModelRow(
+                        objectId: remoteModelId,
+                        model_identifier: "reimport-model",
+                        model_list_endpoint: "$INFERENCE_ENDPOINT$/../../models",
+                        creation: Self.baseDate.addingTimeInterval(520),
+                        modified: Self.baseDate.addingTimeInterval(525),
+                        removed: false,
+                        endpoint: "https://reimport.example.com/v1/chat/completions",
+                        token: "demo-reimport-cred",
+                        headers: [:],
+                        bodyFields: "",
+                        capabilities: [.tool],
+                        context: .medium_64k,
+                        response_format: .chatCompletions,
+                        comment: "",
+                        name: "Reimported Cloud Model",
+                    ),
+                ]
+                pullDelta.nextChangeToken = Data("tok-reimport".utf8)
+                let capturedDelta = pullDelta
+                let puller = MockPuller { .completed(capturedDelta) }
+
+                harness.configureSandbox(sandbox, secretStore: secretStore, skipCloudPull: true, puller: puller)
+
+                let retryConv = sdb.conversationMake {
+                    $0.update(\.title, to: "Needs Manual Retry")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
+                }
+                let msg = Message(deviceId: Storage.deviceId)
+                msg.update(\.conversationId, to: retryConv.id)
+                msg.update(\.role, to: .user)
+                msg.update(\.document, to: "Content to recover")
+                sdb.messagePut(object: msg)
+
+                struct SecretTechnicalError: LocalizedError {
+                    var errorDescription: String? { "SQLITE_INTERNAL_DIAGNOSTIC_TOKEN" }
+                }
+                let shouldFail = OSAllocatedUnfairLock(initialState: true)
+                DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
+                    if shouldFail.withLock({ $0 }), key.kind == .conversation, key.id.lowercased() == retryConv.id.lowercased() {
+                        throw SecretTechnicalError()
+                    }
+                }
+
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+
+                // Open DataControlController & UpgradeIssuesController while failure is active.
+                let dataControl = SettingController.SettingContent.DataControlController()
+                dataControl.loadViewIfNeeded()
+                dataControl.view.layoutIfNeeded()
+                #expect(dataControl.reimportICloudRow != nil)
+                #expect(dataControl.upgradeIssuesContainer?.isHidden == false)
+                #expect(dataControl.upgradeIssuesRow?.value == "1")
+
+                let issuesVC = SettingController.SettingContent.UpgradeIssuesController()
+                issuesVC.loadViewIfNeeded()
+                issuesVC.view.layoutIfNeeded()
+                #expect(issuesVC.retryRow != nil)
+                #expect(issuesVC.itemRows.count == 1)
+                #expect(issuesVC.itemRows.first?.titleLabel.text == "Needs Manual Retry")
+                #expect(issuesVC.itemRows.first?.descriptionLabel.text == String(localized: "Conversation"))
+
+                // Never leak internal error strings into the UI!
+                let renderedTexts = Self.allLabels(in: issuesVC.view).compactMap(\.text)
+                    + Self.allLabels(in: dataControl.view).compactMap(\.text)
+                for text in renderedTexts {
+                    #expect(!text.contains("SQLITE_INTERNAL_DIAGNOSTIC_TOKEN"))
+                    #expect(!text.contains(" · "))
+                    #expect(!text.contains("•"))
+                }
+
+                // Clear the fault and invoke `retryFailedItems()` ("Try Again").
+                shouldFail.withLock { $0 = false }
+                let retryResult = try await DataAreaMigrationCoordinator.shared.retryFailedItems()
+                #expect(retryResult.state.failedItems.isEmpty)
+                await DataAreaQueue.drainAllQueues()
+
+                try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                    dataControl.upgradeIssuesContainer?.isHidden == true && issuesVC.itemRows.isEmpty
+                }
+                // Session was invalidated and now opens writable on `.fdconv`!
+                let recoveredSession = ConversationSessionManager.shared.session(for: retryConv.id)
+                await recoveredSession.waitUntilOpen()
+                #expect(!recoveredSession.isReadOnlyMigrationFallback)
+                #expect(recoveredSession.engine != nil)
+
+                // Invoke "Re-import from Previous iCloud" twice -> pulls remote items and is 100% idempotent.
+                let reimport1 = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
+                #expect(!reimport1.deferred)
+                await DataAreaQueue.drainAllQueues()
+                #expect(ConversationManager.shared.conversation(identifier: remoteConvId) != nil)
+                #expect(ModelManager.shared.cloudModels.value.contains { $0.id == remoteModelId })
+                let countAfterFirst = ConversationManager.shared.conversations.value.count
+                let modelCountAfterFirst = ModelManager.shared.cloudModels.value.count
+
+                let reimport2 = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
+                #expect(!reimport2.deferred)
+                await DataAreaQueue.drainAllQueues()
+                #expect(ConversationManager.shared.conversations.value.count == countAfterFirst)
+                #expect(ModelManager.shared.cloudModels.value.count == modelCountAfterFirst)
+
+                // Audit ALL 13 new Commit 7 localized strings across ALL 8 compiled `.lproj` bundles!
+                let bundle = Bundle(for: SettingController.SettingContent.DataControlController.self)
+                let languages = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"]
+                let keys = [
+                    "Updating conversations (%1$d/%2$d)",
+                    "This conversation could not be updated. You can view and export it, but cannot send new messages.",
+                    "Re-import from Previous iCloud",
+                    "Bring in any remaining conversations, models, and templates from an earlier version of FlowDown.",
+                    "Import Finished",
+                    "Could Not Connect to iCloud",
+                    "Check your internet connection and iCloud settings, then try again.",
+                    "Items Not Updated",
+                    "Some items from an earlier version could not be updated. Tap to review or try again.",
+                    "Try Again",
+                    "Retry updating all listed items.",
+                    "All items have been updated.",
+                    "These items could not be updated automatically. Their original content is still kept safely on this device.",
+                ]
+                let forbiddenJargon = [
+                    "database", "migration", "migrate", "cloudkit", "sqlite",
+                    "\u{6570}\u{636E}\u{5E93}", "\u{8CC7}\u{6599}\u{5EAB}",
+                    "\u{8FC1}\u{79FB}", "\u{9077}\u{79FB}",
+                    "\u{30DE}\u{30A4}\u{30B0}\u{30EC}\u{30FC}\u{30B7}\u{30E7}\u{30F3}",
+                    "\u{B9C8}\u{C774}\u{ADF8}\u{B808}\u{C774}\u{C158}",
+                    "datenbank", "base de datos", "base de donn\u{00E9}es",
+                ]
+                let zhBrand = "\u{6D6E}\u{671B}"
+                for lang in languages {
+                    let lprojPath = try #require(bundle.path(forResource: lang, ofType: "lproj"), "Missing \(lang).lproj")
+                    let langBundle = try #require(Bundle(path: lprojPath))
+                    for key in keys {
+                        let translated = langBundle.localizedString(forKey: key, value: "__MISSING__", table: nil)
+                        #expect(translated != "__MISSING__", "Missing key '\(key)' in \(lang)")
+                        #expect(!translated.isEmpty, "Empty translation for '\(key)' in \(lang)")
+                        if lang != "en" {
+                            #expect(translated != key, "Untranslated English fallback for '\(key)' in \(lang)")
+                        }
+                        #expect(!translated.contains("\u{00B7}"), "Forbidden middle dot in \(lang): \(translated)")
+                        #expect(!translated.contains("\u{2022}"), "Forbidden bullet dot in \(lang): \(translated)")
+                        #expect(!translated.contains("\u{30FB}"), "Forbidden katakana middle dot in \(lang): \(translated)")
+                        let lowered = translated.lowercased()
+                        for jargon in forbiddenJargon {
+                            #expect(!lowered.contains(jargon), "Forbidden jargon '\(jargon)' in \(lang): \(translated)")
+                        }
+                        if lang == "zh-Hans" || lang == "zh-Hant" {
+                            #expect(
+                                !translated.contains(" \(zhBrand)") && !translated.contains("\(zhBrand) "),
+                                "Spaced Chinese brand name in \(lang): \(translated)",
+                            )
+                        }
+                    }
+                }
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    // MARK: 6. Strict KWWKPathSwitch OFF Isolation & Zero Main-Thread Waits Under Slowed I/O
+
+    @Test @MainActor
+    func `switch OFF stays 100 percent untouched and switch ON migration has zero main-thread waits under slowed IO`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-switch-and-main-thread") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                // Part A: Strict KWWKPathSwitch OFF isolation.
+                ConversationSessionManager.usesConversationFile = { false }
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                #expect(DataAreaMigrationCoordinator.shared.currentState == nil)
+
+                let selectionOff = ConversationSelectionView()
+                selectionOff.applyMigrationProgress(MigrationProgress(phase: .conversations, completed: 1, total: 5, failedCount: 0))
+                #expect(selectionOff.migrationProgressBanner.isHidden)
+                #expect(selectionOff.tableView.tableHeaderView == nil)
+
+                let chatOff = ChatView()
+                chatOff.updateReadOnlyMigrationState()
+                #expect(!chatOff.isReadOnlyMigrationFallback)
+                #expect(chatOff.migrationReadOnlyBanner.isHidden)
+
+                let dataControlOff = SettingController.SettingContent.DataControlController()
+                dataControlOff.loadViewIfNeeded()
+                #expect(dataControlOff.reimportICloudRow == nil)
+                #expect(dataControlOff.upgradeIssuesRow == nil)
+
+                // Part B: Switch ON with `forbidsMainThreadWaits = true` and `coordinationDelay = 0.05`.
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configureSandbox(sandbox, secretStore: secretStore)
+
+                let slowWaits = DataAreaNotes<(String, TimeInterval)>()
+                let mainThreadAccesses = DataAreaNotes<Bool>()
+                DataAreaQueue.forbidsMainThreadWaits = true
+                DataAreaQueue.slowMainThreadWait = 0.1
+                DataAreaQueue.slowMainThreadWaitObserver = { op, sec in slowWaits.add((op, sec)) }
+                DataAreaFiles.threadProbe = { onMain in mainThreadAccesses.add(onMain) }
+                DataAreaFiles.coordinationDelay = 0.05
+
+                let model = CloudModel(
+                    deviceId: Storage.deviceId,
+                    model_identifier: "gpt-4.1",
+                    endpoint: KWWKParity.endpoint,
+                    token: "demo-slow-io-token",
+                    name: "Slow IO Model",
+                )
+                try sdb.cloudModelPut(model)
+                let c1 = sdb.conversationMake {
+                    $0.update(\.title, to: "Slow IO Chat 1")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
+                }
+                let c2 = sdb.conversationMake {
+                    $0.update(\.title, to: "Slow IO Chat 2")
+                    $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
+                }
+                _ = c2
+
+                let selectionOn = ConversationSelectionView()
+                selectionOn.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+                let chatOn = ChatView()
+                chatOn.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
+                chatOn.use(conversation: c1.id)
+                selectionOn.layoutIfNeeded()
+                chatOn.layoutIfNeeded()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+
+                #expect(ConversationManager.shared.conversations.value.count == 2)
+                #expect(!mainThreadAccesses.all.contains(true), "Main thread touched data-area files during migration!")
+                #expect(slowWaits.all.isEmpty, "Main thread waited >100 ms during migration: \(slowWaits.all)")
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+}

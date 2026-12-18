@@ -117,7 +117,8 @@ extension ConversationManager {
             session?.engine?.close()
             session?.cancelCurrentTask {}
             files.deleted(identifier, packagePath: capturedPath)
-            try? Storage.db().deleteSummary(forConversation: identifier.description)
+            // Never mutate `Objects.db` when deleting inside a 6.0 data area (table 5).
+            DataAreaMigrationCoordinator.shared.clearFailedItem(kind: .conversation, id: identifier)
             setRichEditorObject(identifier: identifier, nil)
             scanAll()
             ConversationSessionManager.shared.invalidateSession(for: identifier)
