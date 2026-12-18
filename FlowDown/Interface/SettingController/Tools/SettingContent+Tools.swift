@@ -71,6 +71,9 @@ extension SettingController.SettingContent {
             MCPService.shared.servers.combineLatest(MCPService.shared.enabledServerIDs).ensureMainThread()
                 .sink { [weak self] servers, _ in self?.applyMCPServers(servers.map(\.id)) }
                 .store(in: &mcpCancellables)
+            MCPService.shared.secretStateChangedPublisher.ensureMainThread()
+                .sink { [weak self] _ in self?.applyMCPServers(MCPService.shared.servers.value.map(\.id)) }
+                .store(in: &mcpCancellables)
         }
 
         override func viewWillAppear(_ animated: Bool) {
@@ -194,7 +197,10 @@ extension SettingController.SettingContent {
 
                 let isEnabled = MCPService.shared.isEnabled(for: clientId)
                 let auth = MCPService.shared.authorizationState(for: clientId)
-                let status: (String, UIColor) = if isEnabled, client.connectionStatus != .connected, auth.needsSignIn {
+                let missingSecret = MCPService.shared.missingSecretMessage(forServer: clientId)
+                let status: (String, UIColor) = if let missingSecret {
+                    (missingSecret, .systemOrange)
+                } else if isEnabled, client.connectionStatus != .connected, auth.needsSignIn {
                     (String(localized: "Sign-In Required"), .systemOrange)
                 } else if isEnabled, client.connectionStatus != .connected, case .unsupported = auth {
                     (String(localized: "Authorization Required"), .systemRed)

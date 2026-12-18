@@ -57,6 +57,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             // DEBUG (not in tests, which wait on purpose to check what was written) and is timed.
             if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { DataAreaQueue.forbidsMainThreadWaits = true }
             ConversationManager.listConversationFilesAtLaunch()
+            SmallFilesCoordinator.shared.startAtLaunch()
         }
         DatabaseShrinkScheduler.install()
         #if !targetEnvironment(macCatalyst)

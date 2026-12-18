@@ -1,0 +1,483 @@
+import Foundation
+import os
+import Security
+
+/// Cloud model credentials stored in iCloud Keychain (`wiki.qaq.flow.model-secret`, account = `<model objectId>`).
+/// Never logged or written into data-area `.fdmodel` files (mapping section 3; Ato question 1).
+public struct ModelSecret: Codable, Equatable, Sendable {
+    public var token: String
+    public var headers: [String: String]
+
+    public init(token: String = "", headers: [String: String] = [:]) {
+        self.token = token
+        self.headers = headers
+    }
+
+    public var isEmpty: Bool { token.isEmpty && headers.isEmpty }
+}
+
+/// MCP server header payload stored in iCloud Keychain (`wiki.qaq.flow.mcp-header`, account = `<server objectId>`).
+/// Never logged or written into data-area `.fdmcp` files (mapping section 2.6, 3; Ato question 1).
+public struct MCPSecret: Codable, Equatable, Sendable {
+    public var header: String
+
+    public init(header: String = "") {
+        self.header = header
+    }
+
+    public var isEmpty: Bool { header.isEmpty }
+}
+
+/// Errors returned by a `KeychainBackend` (never containing secret values).
+public enum KeychainError: Error, Equatable, Sendable, CustomStringConvertible {
+    /// Synchronizable Keychain is unavailable on this build/host (e.g. Developer ID Mac without sync entitlement).
+    case syncEntitlementUnavailable(OSStatus)
+    case osStatus(OSStatus)
+    case encodingFailed
+
+    public var description: String {
+        switch self {
+        case let .syncEntitlementUnavailable(status): "synchronizable Keychain unavailable (status \(status))"
+        case let .osStatus(status): "Keychain error (status \(status))"
+        case .encodingFailed: "Keychain payload encoding failed"
+        }
+    }
+}
+
+/// Low-level Keychain storage protocol behind `SecretStore` so unit tests can inspect exact attributes,
+/// inject entitlement failures, simulate delayed iCloud Keychain delivery, and verify service isolation.
+public protocol KeychainBackend: AnyObject, Sendable {
+    func read(service: String, account: String, synchronizable: Bool) -> Result<Data?, KeychainError>
+    func write(_ data: Data, service: String, account: String, synchronizable: Bool, accessible: String) -> Result<Void, KeychainError>
+    func delete(service: String, account: String, synchronizable: Bool) -> Result<Void, KeychainError>
+    func deleteAll(service: String, synchronizable: Bool) -> Result<Void, KeychainError>
+}
+
+/// Live Security.framework Keychain backend using Data Protection Keychain (`kSecUseDataProtectionKeychain = true`),
+/// with automatic legacy-keychain fallback for non-synchronizable writes on Developer ID macOS builds when the
+/// Data Protection Keychain entitlement is absent.
+public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock()
+
+    public init() {}
+
+    static func isSyncEntitlementStatus(_ status: OSStatus) -> Bool {
+        status == errSecMissingEntitlement || status == errSecNotAvailable || status == errSecUnimplemented || status == errSecParam
+    }
+
+    private func baseQuery(service: String, account: String?, synchronizable: Bool, dataProtection: Bool) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: (synchronizable ? kCFBooleanTrue : kCFBooleanFalse) as Any,
+        ]
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        if let account {
+            query[kSecAttrAccount as String] = account
+        }
+        return query
+    }
+
+    public func read(service: String, account: String, synchronizable: Bool) -> Result<Data?, KeychainError> {
+        lock.withLockUnchecked {
+            let primary = readOnce(service: service, account: account, synchronizable: synchronizable, dataProtection: true)
+            if !synchronizable {
+                switch primary {
+                case .success(.none), .failure(.osStatus(errSecMissingEntitlement)):
+                    let legacy = readOnce(service: service, account: account, synchronizable: false, dataProtection: false)
+                    if case let .success(data?) = legacy { return .success(data) }
+                    if case .failure(.osStatus(errSecMissingEntitlement)) = primary { return legacy }
+                default:
+                    break
+                }
+            }
+            return primary
+        }
+    }
+
+    private func readOnce(service: String, account: String, synchronizable: Bool, dataProtection: Bool) -> Result<Data?, KeychainError> {
+        var query = baseQuery(service: service, account: account, synchronizable: synchronizable, dataProtection: dataProtection)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess {
+            return .success(result as? Data)
+        }
+        if status == errSecItemNotFound {
+            return .success(nil)
+        }
+        if synchronizable, Self.isSyncEntitlementStatus(status) {
+            return .failure(.syncEntitlementUnavailable(status))
+        }
+        return .failure(.osStatus(status))
+    }
+
+    public func write(_ data: Data, service: String, account: String, synchronizable: Bool, accessible: String) -> Result<Void, KeychainError> {
+        lock.withLockUnchecked {
+            let primary = writeOnce(data, service: service, account: account, synchronizable: synchronizable, accessible: accessible, dataProtection: true)
+            if !synchronizable, case .failure(.osStatus(errSecMissingEntitlement)) = primary {
+                return writeOnce(data, service: service, account: account, synchronizable: false, accessible: accessible, dataProtection: false)
+            }
+            return primary
+        }
+    }
+
+    private func writeOnce(
+        _ data: Data,
+        service: String,
+        account: String,
+        synchronizable: Bool,
+        accessible: String,
+        dataProtection: Bool,
+    ) -> Result<Void, KeychainError> {
+        let query = baseQuery(service: service, account: account, synchronizable: synchronizable, dataProtection: dataProtection)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: accessible,
+        ]
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil)
+        }
+        if status == errSecSuccess {
+            return .success(())
+        }
+        if synchronizable, Self.isSyncEntitlementStatus(status) {
+            return .failure(.syncEntitlementUnavailable(status))
+        }
+        return .failure(.osStatus(status))
+    }
+
+    public func delete(service: String, account: String, synchronizable: Bool) -> Result<Void, KeychainError> {
+        lock.withLockUnchecked {
+            let primary = deleteOnce(service: service, account: account, synchronizable: synchronizable, dataProtection: true)
+            if !synchronizable {
+                let legacy = deleteOnce(service: service, account: account, synchronizable: false, dataProtection: false)
+                if case .failure(.osStatus(errSecMissingEntitlement)) = primary { return legacy }
+            }
+            return primary
+        }
+    }
+
+    public func deleteAll(service: String, synchronizable: Bool) -> Result<Void, KeychainError> {
+        lock.withLockUnchecked {
+            let primary = deleteOnce(service: service, account: nil, synchronizable: synchronizable, dataProtection: true)
+            if !synchronizable {
+                let legacy = deleteOnce(service: service, account: nil, synchronizable: false, dataProtection: false)
+                if case .failure(.osStatus(errSecMissingEntitlement)) = primary { return legacy }
+            }
+            return primary
+        }
+    }
+
+    private func deleteOnce(service: String, account: String?, synchronizable: Bool, dataProtection: Bool) -> Result<Void, KeychainError> {
+        let query = baseQuery(service: service, account: account, synchronizable: synchronizable, dataProtection: dataProtection)
+        let status = SecItemDelete(query as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound {
+            return .success(())
+        }
+        if synchronizable, Self.isSyncEntitlementStatus(status) {
+            return .failure(.syncEntitlementUnavailable(status))
+        }
+        return .failure(.osStatus(status))
+    }
+}
+
+/// FlowDown 6.0 iCloud Keychain secrets store (step 3, commit 5; mapping section 3; Ato question 1 items 1-5):
+///
+/// - Cloud models: service `wiki.qaq.flow.model-secret`, account = `<model objectId>`, payload JSON `{token, headers}`.
+/// - MCP servers: service `wiki.qaq.flow.mcp-header`, account = `<server objectId>`, payload JSON `{header}`.
+/// - Attributes: `kSecAttrSynchronizable = true` and `kSecAttrAccessible = kSecAttrAccessibleAfterFirstUnlock` (so
+///   locked-device Shortcuts and background tasks can read them).
+/// - Developer ID Mac fallback: if a synchronizable write fails with an entitlement/sync error, falls back cleanly to
+///   local non-synchronizable Keychain (`kSecAttrSynchronizable = false`) and logs once; reads try synchronizable first,
+///   then local fallback.
+/// - NEVER caches "missing secret": every read queries Keychain live so delayed iCloud Keychain arrival takes effect
+///   immediately without user action.
+/// - NEVER logs or prints API keys, headers, or secret payloads.
+public final class SecretStore: @unchecked Sendable {
+    public static let modelSecretService = "wiki.qaq.flow.model-secret"
+    public static let mcpHeaderService = "wiki.qaq.flow.mcp-header"
+    public static let defaultAccessible: String = kSecAttrAccessibleAfterFirstUnlock as String
+
+    public static let shared = SecretStore(backend: SystemKeychainBackend())
+
+    public let backend: any KeychainBackend
+    private let didLogSyncFallback = OSAllocatedUnfairLock(initialState: false)
+
+    public init(backend: any KeychainBackend = SystemKeychainBackend()) {
+        self.backend = backend
+    }
+
+    // MARK: Cloud Models
+
+    /// Reads `{token, headers}` for `modelId` live from Keychain (synchronizable first, then local fallback).
+    /// Never caches a nil result.
+    public func readModelSecret(for modelId: String) -> ModelSecret? {
+        guard !modelId.isEmpty else { return nil }
+        guard let data = readRaw(service: Self.modelSecretService, account: modelId) else { return nil }
+        guard let decoded = try? JSONDecoder().decode(ModelSecret.self, from: data), !decoded.isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Writes `{token, headers}` for `modelId` to iCloud Keychain (with local fallback on entitlement error), or
+    /// deletes the item when `secret` is nil or empty.
+    public func writeModelSecret(_ secret: ModelSecret?, for modelId: String) throws {
+        guard !modelId.isEmpty else { return }
+        guard let secret, !secret.isEmpty else {
+            try deleteModelSecret(for: modelId)
+            return
+        }
+        let data = try encodeJSON(secret)
+        try writeRaw(data, service: Self.modelSecretService, account: modelId)
+    }
+
+    /// Deletes both synchronizable and local fallback Keychain entries for `modelId`.
+    public func deleteModelSecret(for modelId: String) throws {
+        guard !modelId.isEmpty else { return }
+        try deleteRaw(service: Self.modelSecretService, account: modelId)
+    }
+
+    // MARK: MCP Servers
+
+    /// Reads the MCP header string for `serverId` live from Keychain (synchronizable first, then local fallback).
+    /// Never caches a nil result.
+    public func readMCPHeader(for serverId: String) -> String? {
+        guard !serverId.isEmpty else { return nil }
+        guard let data = readRaw(service: Self.mcpHeaderService, account: serverId), !data.isEmpty else { return nil }
+        if let decoded = try? JSONDecoder().decode(MCPSecret.self, from: data) {
+            return decoded.header.isEmpty ? nil : decoded.header
+        }
+        if let raw = String(data: data, encoding: .utf8), !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    /// Writes the MCP header string for `serverId` to iCloud Keychain (with local fallback on entitlement error), or
+    /// deletes the item when `header` is nil or empty.
+    public func writeMCPHeader(_ header: String?, for serverId: String) throws {
+        guard !serverId.isEmpty else { return }
+        guard let header, !header.isEmpty else {
+            try deleteMCPHeader(for: serverId)
+            return
+        }
+        let data = try encodeJSON(MCPSecret(header: header))
+        try writeRaw(data, service: Self.mcpHeaderService, account: serverId)
+    }
+
+    /// Deletes both synchronizable and local fallback Keychain entries for `serverId`.
+    public func deleteMCPHeader(for serverId: String) throws {
+        guard !serverId.isEmpty else { return }
+        try deleteRaw(service: Self.mcpHeaderService, account: serverId)
+    }
+
+    // MARK: Clear All FlowDown Secrets (Ato question 1 item 4)
+
+    /// Deletes ALL FlowDown secret Keychain items across both `wiki.qaq.flow.model-secret` and
+    /// `wiki.qaq.flow.mcp-header` (both synchronizable and local fallback) while leaving unrelated services (such as
+    /// local `MCPOAuthStore`) untouched. Wired into "Delete iCloud Data" and "Erase All Data" in commit 6.
+    public func clearAllFlowDownSecrets() throws {
+        var firstError: KeychainError?
+        for service in [Self.modelSecretService, Self.mcpHeaderService] {
+            if case let .failure(error) = backend.deleteAll(service: service, synchronizable: true) {
+                if case .syncEntitlementUnavailable = error {
+                    // Expected on hosts without sync entitlement; continue clearing local fallback.
+                } else if firstError == nil {
+                    firstError = error
+                }
+            }
+            if case let .failure(error) = backend.deleteAll(service: service, synchronizable: false), firstError == nil {
+                firstError = error
+            }
+        }
+        if let firstError {
+            Logger.database.errorFile("[Keychain] failed to clear FlowDown secrets: \(firstError)")
+            throw firstError
+        }
+    }
+
+    // MARK: Internal Helpers
+
+    private func encodeJSON(_ value: some Encodable) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        do { return try encoder.encode(value) } catch { throw KeychainError.encodingFailed }
+    }
+
+    private func readRaw(service: String, account: String) -> Data? {
+        switch backend.read(service: service, account: account, synchronizable: true) {
+        case let .success(data?):
+            return data
+        case .success(.none):
+            break
+        case let .failure(.syncEntitlementUnavailable(status)):
+            logSyncFallbackOnce(status: status)
+        case let .failure(error):
+            Logger.database.errorFile("[Keychain] synchronizable read failed for \(service): \(error)")
+        }
+        switch backend.read(service: service, account: account, synchronizable: false) {
+        case let .success(data):
+            return data
+        case let .failure(error):
+            Logger.database.errorFile("[Keychain] local read failed for \(service): \(error)")
+            return nil
+        }
+    }
+
+    private func writeRaw(_ data: Data, service: String, account: String) throws {
+        switch backend.write(data, service: service, account: account, synchronizable: true, accessible: Self.defaultAccessible) {
+        case .success:
+            // Remove any older local fallback entry so reads always see the synchronizable item.
+            _ = backend.delete(service: service, account: account, synchronizable: false)
+        case let .failure(.syncEntitlementUnavailable(status)):
+            logSyncFallbackOnce(status: status)
+            switch backend.write(data, service: service, account: account, synchronizable: false, accessible: Self.defaultAccessible) {
+            case .success:
+                return
+            case let .failure(localError):
+                Logger.database.errorFile("[Keychain] local fallback write failed for \(service): \(localError)")
+                throw localError
+            }
+        case let .failure(error):
+            Logger.database.errorFile("[Keychain] synchronizable write failed for \(service): \(error)")
+            throw error
+        }
+    }
+
+    private func deleteRaw(service: String, account: String) throws {
+        var firstError: KeychainError?
+        if case let .failure(error) = backend.delete(service: service, account: account, synchronizable: true) {
+            if case let .syncEntitlementUnavailable(status) = error {
+                logSyncFallbackOnce(status: status)
+            } else {
+                firstError = error
+            }
+        }
+        if case let .failure(error) = backend.delete(service: service, account: account, synchronizable: false), firstError == nil {
+            firstError = error
+        }
+        if let firstError {
+            Logger.database.errorFile("[Keychain] delete failed for \(service): \(firstError)")
+            throw firstError
+        }
+    }
+
+    private func logSyncFallbackOnce(status: OSStatus) {
+        let shouldLog = didLogSyncFallback.withLock { logged -> Bool in
+            guard !logged else { return false }
+            logged = true
+            return true
+        }
+        if shouldLog {
+            Logger.database.infoFile("[Keychain] iCloud Keychain sync unavailable (status \(status)); using local Keychain fallback")
+        }
+    }
+}
+
+// MARK: - Local Per-Device Keychain Failure Tracking (Never Synced)
+
+/// One per-device Keychain write failure record (never contains secrets; stored only in `Local/secret-failures.json`,
+/// never inside the data area; read by commit 5 UI and commit 7 migration).
+public struct LocalSecretFailure: Codable, Equatable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case model
+        case mcp
+    }
+
+    public var kind: Kind
+    /// Lowercased object id.
+    public var id: String
+    public var failedAtMs: Int64
+
+    public init(kind: Kind, id: String, failedAtMs: Int64 = ConversationTimestamp.milliseconds(of: Date())) {
+        self.kind = kind
+        self.id = id.lowercased()
+        self.failedAtMs = failedAtMs
+    }
+}
+
+/// Manages `Application Support/FlowDown/Local/secret-failures.json` (never inside the data area) for tracking
+/// per-device Keychain write failures (Ato question 1 item 3; ready for commit 7 migration).
+public enum LocalSecretFailures {
+    public static let fileName = "secret-failures.json"
+    private static let lock = NSLock()
+
+    /// `<local state>/secret-failures.json` for `area`, resolved via `DataAreaRegistry`.
+    public static func fileURL(for area: any DataArea) -> URL {
+        let folder = DataAreaRegistry.localFolder(for: area)
+            ?? FDConvStore.localStateFolder(forRoot: area.conversationsURL)
+        return folder.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public static func all(in file: URL) -> [LocalSecretFailure] {
+        lock.withLock {
+            do { return try read(file) } catch {
+                Logger.database.errorFile("[Keychain] cannot read local secret failures: \(error)")
+                return []
+            }
+        }
+    }
+
+    public static func hasFailure(kind: LocalSecretFailure.Kind, id: String, in file: URL) -> Bool {
+        let key = id.lowercased()
+        return all(in: file).contains { $0.kind == kind && $0.id == key }
+    }
+
+    public static func recordFailure(
+        kind: LocalSecretFailure.Kind,
+        id: String,
+        in file: URL,
+        now: Date = Date(),
+    ) throws {
+        let key = id.lowercased()
+        guard !key.isEmpty else { return }
+        try lock.withLock {
+            var list = try read(file)
+            let entry = LocalSecretFailure(kind: kind, id: key, failedAtMs: ConversationTimestamp.milliseconds(of: now))
+            if let idx = list.firstIndex(where: { $0.kind == kind && $0.id == key }) {
+                list[idx] = entry
+            } else {
+                list.append(entry)
+            }
+            try write(list, to: file)
+        }
+    }
+
+    public static func clearFailure(kind: LocalSecretFailure.Kind, id: String, in file: URL) throws {
+        let key = id.lowercased()
+        try lock.withLock {
+            let list = try read(file)
+            let kept = list.filter { !($0.kind == kind && $0.id == key) }
+            guard kept.count != list.count else { return }
+            try write(kept, to: file)
+        }
+    }
+
+    private static func read(_ file: URL) throws -> [LocalSecretFailure] {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: file.path) else { return [] }
+        let data = try Data(contentsOf: file)
+        do { return try JSONDecoder().decode([LocalSecretFailure].self, from: data) } catch {
+            let aside = LocalStateFiles.asideURL(for: file)
+            try manager.moveItem(at: file, to: aside)
+            Logger.database.errorFile("[Keychain] local secret failures cannot be decoded (\(error)), moved aside as \(aside.lastPathComponent)")
+            return []
+        }
+    }
+
+    private static func write(_ list: [LocalSecretFailure], to file: URL) throws {
+        let manager = FileManager.default
+        guard !list.isEmpty else {
+            if manager.fileExists(atPath: file.path) { try manager.removeItem(at: file) }
+            return
+        }
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try LocalStateFiles.encoded(list).write(to: file, options: .atomic)
+    }
+}

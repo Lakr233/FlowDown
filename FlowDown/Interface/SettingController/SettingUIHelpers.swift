@@ -364,12 +364,11 @@ enum ModelActions {
 
     static func exportCloud(identifier: CloudModel.ID, from controller: UIViewController, barItem: UIBarButtonItem? = nil) {
         guard let model = ModelManager.shared.cloudModel(identifier: identifier) else { return }
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .xml
         do {
             let suffix = barItem != nil ? model.auxiliaryIdentifier : ""
             DisposableExporter(
-                data: try encoder.encode(model), name: "Export-\(model.modelDisplayName.sanitizedFileName)\(suffix)",
+                data: try ModelManager.shared.exportCloudModelData(identifier: identifier),
+                name: "Export-\(model.modelDisplayName.sanitizedFileName)\(suffix)",
                 pathExtension: ModelManager.flowdownModelConfigurationExtension, title: "Export Model",
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch { Logger.model.errorFile("failed to export model: \(error)") }

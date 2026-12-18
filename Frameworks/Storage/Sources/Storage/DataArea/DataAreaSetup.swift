@@ -36,6 +36,7 @@ public struct LocalDirectories: Equatable, Sendable {
     public var state: URL { local.appendingPathComponent("state.json", isDirectory: false) }
     public var pendingDeletions: URL { local.appendingPathComponent(FDConvStore.pendingDeletionsFileName, isDirectory: false) }
     public var replyDrafts: URL { local.appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true) }
+    public var secretFailures: URL { local.appendingPathComponent(LocalSecretFailures.fileName, isDirectory: false) }
     /// Where step 2's internal builds kept the conversation packages (`FDConvStore.defaultRoot()`), with their local
     /// state beside them; moved into the data area by `StepTwoFiles`.
     public var legacyConversationsRoot: URL { applicationSupport.appendingPathComponent("Conversations", isDirectory: true) }
@@ -249,7 +250,8 @@ public enum DataAreaSetup {
             let area = DataAreaChooser.choose(environment, directories: directories, versions: versions)
             let format = DataAreaFormat.prepare(area, downloadWait: formatDownloadWait)
             if !format.access.isReadOnly {
-                for folder in [area.conversationsURL, area.deletedURL] where area.status(of: folder) == .missing {
+                let folders = [area.conversationsURL, area.deletedURL, area.modelsURL, area.mcpURL, area.templatesURL]
+                for folder in folders where area.status(of: folder) == .missing {
                     try DataAreaFiles.writing(folder) { try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true) }
                 }
             }
@@ -268,7 +270,7 @@ public enum DataAreaSetup {
                 // Posted from a queue of their own: an observer on the main queue must not wait for a main thread that
                 // waits for this setup.
                 let readOnlyArea = format.access.isReadOnly ? area : nil
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: .userInitiated).async {
                     if let change { NotificationCenter.default.post(name: rootDidChange, object: change) }
                     if let readOnlyArea { NotificationCenter.default.post(name: readOnly, object: readOnlyArea) }
                 }

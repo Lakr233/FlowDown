@@ -50,8 +50,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         self.area = area
         self.index = index
         self.scanner = scanner ?? DataAreaPackageScanners.make(for: area)
-        queue = DispatchQueue(label: "wiki.qaq.flowdown.index.\(area.identity)", qos: .utility)
-        downloadQueue = DispatchQueue(label: "wiki.qaq.flowdown.index-downloads.\(area.identity)", qos: .background)
+        queue = DispatchQueue(label: "wiki.qaq.flowdown.index.\(area.identity)", qos: .userInitiated)
+        downloadQueue = DispatchQueue(label: "wiki.qaq.flowdown.index-downloads.\(area.identity)", qos: .default)
     }
 
     deinit {
@@ -137,6 +137,15 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
+    /// Outcome of a single-package reconciliation (`reconcilePackage(at:replacingPlaceholderId:onResult:)`).
+    public enum PackageReconcileResult: Equatable, Sendable {
+        case indexed(id: String, replacedPlaceholder: Bool)
+        case deleted(id: String?)
+        case missing
+        case notDownloaded
+        case unreadable
+    }
+
     /// Refreshes a single package row in `index.sqlite` after a local write or placeholder download arrival, off the
     /// main thread. Flushes any pending offline edits on the real conversation queue, enforces pending placeholder
     /// deletions and post-delete reply resurrection, and replaces any placeholder row with the real conversation id.
@@ -145,21 +154,55 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         replacingPlaceholderId: String? = nil,
         completion: (@Sendable () -> Void)? = nil,
     ) {
+        reconcilePackage(at: packageURL, replacingPlaceholderId: replacingPlaceholderId) { _ in
+            completion?()
+        }
+    }
+
+    /// Single-package reconciliation reporting the exact `PackageReconcileResult` (Ato 5778 edge case 2).
+    public func reconcilePackage(
+        at packageURL: URL,
+        replacingPlaceholderId: String? = nil,
+        onResult: @escaping @Sendable (PackageReconcileResult) -> Void,
+    ) {
         queue.async { [weak self] in
             var completed = false
-            let finish = {
+            let finish: (PackageReconcileResult) -> Void = { result in
                 guard !completed else { return }
                 completed = true
-                completion?()
+                onResult(result)
             }
-            defer { finish() }
+            defer { finish(.unreadable) }
             guard let self, !isStopped else { return }
-            guard let relPath = FDConvStore.relativePath(ofPackage: packageURL, root: area.conversationsURL) else { return }
-            let status = FDConvStore.packageStatus(of: packageURL)
-            guard status == .downloaded else { return }
-
+            guard let relPath = FDConvStore.relativePath(ofPackage: packageURL, root: area.conversationsURL) else {
+                finish(.missing)
+                return
+            }
             let existing = try? index.entry(packagePath: relPath)
+            let status = FDConvStore.packageStatus(of: packageURL)
+            switch status {
+            case .missing:
+                var removals: [String] = []
+                if let existing { removals.append(existing.id) }
+                if let replacingPlaceholderId {
+                    let lower = replacingPlaceholderId.lowercased()
+                    if !removals.contains(lower) { removals.append(lower) }
+                }
+                if !removals.isEmpty {
+                    try? index.delete(ids: removals)
+                    notifyChange(replacedPlaceholders: [:])
+                }
+                finish(.missing)
+                return
+            case .notDownloaded:
+                finish(.notDownloaded)
+                return
+            case .downloaded:
+                break
+            }
+
             let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
+            var resurrectedPlaceholderId: String?
             if let pendingPlaceholder = FDConvStore.pendingDeletions(in: pendingDeletionsFile).first(where: {
                 $0.isPlaceholder && $0.package == relPath
             }) {
@@ -178,12 +221,28 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     } catch {
                         Logger.database.errorFile("[Index] cannot record finalized placeholder deletion \(realId): \(error)")
                     }
-                case .missing, .waitingForDownload, .failed:
+                    notifyChange(replacedPlaceholders: [:])
+                    finish(.deleted(id: realId))
+                    return
+                case let .resurrected(realId):
+                    resurrectedPlaceholderId = realId
+                    try? index.removeDeletedId(realId)
+                case .missing:
                     try? index.delete(ids: removals)
+                    notifyChange(replacedPlaceholders: [:])
+                    finish(.missing)
+                    return
+                case .waitingForDownload:
+                    try? index.delete(ids: removals)
+                    notifyChange(replacedPlaceholders: [:])
+                    finish(.notDownloaded)
+                    return
+                case .failed:
+                    try? index.delete(ids: removals)
+                    notifyChange(replacedPlaceholders: [:])
+                    finish(.unreadable)
+                    return
                 }
-                notifyChange(replacedPlaceholders: [:])
-                finish()
-                return
             }
 
             let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
@@ -204,6 +263,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             }
 
             var resurrectedIds: Set<String> = []
+            if let resurrectedPlaceholderId { resurrectedIds.insert(resurrectedPlaceholderId) }
             let checkDeleted: (String, ConversationFileContents) -> Bool = { id, contents in
                 self.resolveDeletionMarker(
                     id: id,
@@ -257,6 +317,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     }
                     try index.delete(ids: removals)
                     try index.recordDeletedId(id)
+                    notifyChange(replacedPlaceholders: [:])
+                    finish(.deleted(id: id))
                 case let .parsed(entry, messages):
                     if resurrectedIds.contains(entry.id) {
                         try index.removeDeletedId(entry.id)
@@ -274,13 +336,14 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                         }
                     }
                     try index.upsertBatch([.init(entry: entry, messages: messages, replaceFTS: true)], removingIds: removals)
+                    notifyChange(replacedPlaceholders: replaced)
+                    finish(.indexed(id: entry.id, replacedPlaceholder: !replaced.isEmpty))
                 case .unreadable:
-                    return
+                    finish(.unreadable)
                 }
-                notifyChange(replacedPlaceholders: replaced)
-                finish()
             } catch {
                 Logger.database.errorFile("[Index] cannot refresh single package \(relPath): \(error)")
+                finish(.unreadable)
             }
         }
     }
@@ -499,6 +562,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                             }
                             continue
                         }
+                        var placeholderResurrected = false
                         switch ConversationDeletion.completePendingPlaceholderDeletion(pendingPlaceholder, root: area.conversationsURL) {
                         case let .completed(realId, _):
                             effectiveDeletedIds.insert(realId)
@@ -509,6 +573,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                                 stats.removedCount += 1
                             }
                             if realId != current?.id { removals.append(realId) }
+                        case let .resurrected(realId):
+                            effectiveDeletedIds.remove(realId)
+                            resurrectedIds.insert(realId)
+                            placeholderResurrected = true
                         case .missing, .waitingForDownload, .failed:
                             if let current {
                                 removals.append(current.id)
@@ -516,7 +584,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                                 stats.removedCount += 1
                             }
                         }
-                        continue
+                        if !placeholderResurrected { continue }
                     }
 
                     if !pkg.isDownloaded {

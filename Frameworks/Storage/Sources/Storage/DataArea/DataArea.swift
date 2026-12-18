@@ -144,6 +144,9 @@ public final class FileVersionProvider: DataAreaVersionProvider {
 public extension DataArea {
     var conversationsURL: URL { rootURL.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true) }
     var deletedURL: URL { rootURL.appendingPathComponent(DataAreaLayout.deleted, isDirectory: true) }
+    var modelsURL: URL { rootURL.appendingPathComponent(DataAreaLayout.models, isDirectory: true) }
+    var mcpURL: URL { rootURL.appendingPathComponent(DataAreaLayout.mcp, isDirectory: true) }
+    var templatesURL: URL { rootURL.appendingPathComponent(DataAreaLayout.templates, isDirectory: true) }
     var formatURL: URL { rootURL.appendingPathComponent(DataAreaFormat.fileName, isDirectory: false) }
 
     /// The entries of a folder of the data area, placeholders as not downloaded (`DataAreaItems.list(in:)`).
@@ -167,6 +170,9 @@ public extension DataArea {
 public enum DataAreaLayout {
     public static let conversations = "Conversations"
     public static let deleted = ConversationPackage.deletedDirectoryName
+    public static let models = "Models"
+    public static let mcp = "MCP"
+    public static let templates = "Templates"
     /// The iCloud container's folder of the data area: Debug builds keep theirs apart (iCloud Documents has no development
     /// environment, as CloudKit has), as the database does (`Objects+Debug`).
     public static func iCloudFolderName(isDebug: Bool) -> String { isDebug ? "FlowDown-Debug" : "FlowDown" }
@@ -323,6 +329,10 @@ public enum DataAreaRegistry {
 
     static func localFolder(forConversationsRoot root: URL) -> URL? {
         state.withLock { $0.localFolders[root.standardizedFileURL.path] }
+    }
+
+    public static func localFolder(for area: any DataArea) -> URL? {
+        localFolder(forConversationsRoot: area.conversationsURL)
     }
 
     /// Keeps the index cache of the conversations under `conversationsRoot` in `indexFolder`.

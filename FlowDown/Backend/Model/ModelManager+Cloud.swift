@@ -61,6 +61,7 @@ extension CloudModel.ResponseFormat {
 
 extension ModelManager {
     func scanCloudModels() -> [CloudModel] {
+        if usesDataAreaForCloudModels { return scanCloudModelsInDataArea() }
         let models = sdb.cloudModelList()
         for model in models where model.id.isEmpty {
             model.update(\.objectId, to: UUID().uuidString)
@@ -84,25 +85,42 @@ extension ModelManager {
     }
 
     func insertCloudModel(_ model: CloudModel) {
+        if usesDataAreaForCloudModels {
+            saveCloudModelInDataArea(model)
+            return
+        }
         try? sdb.cloudModelPut(model)
         cloudModels.send(scanCloudModels())
     }
 
-    func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? { identifier.flatMap { sdb.cloudModel(with: $0) } }
+    func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? {
+        guard let identifier else { return nil }
+        if usesDataAreaForCloudModels { return cloudModelInDataArea(identifier: identifier) }
+        return sdb.cloudModel(with: identifier)
+    }
 
     func removeCloudModel(identifier: CloudModelIdentifier) {
+        if usesDataAreaForCloudModels {
+            removeCloudModelInDataArea(identifier: identifier)
+            return
+        }
         sdb.cloudModelRemove(identifier: identifier)
         cloudModels.send(scanCloudModels())
     }
 
     func editCloudModel(identifier: CloudModelIdentifier?, block: @escaping (inout CloudModel) -> Void) {
         guard let identifier else { return }
+        if usesDataAreaForCloudModels {
+            editCloudModelInDataArea(identifier: identifier, block: block)
+            return
+        }
         sdb.cloudModelEdit(identifier: identifier, block)
         cloudModels.send(scanCloudModels())
     }
 
     func fetchModelList(identifier: CloudModelIdentifier?, block: @escaping ([String]) -> Void) {
         guard let model = cloudModel(identifier: identifier) else { return block([]) }
+        if isMissingSecret(forCloudModel: model.id) { return block([]) }
         var endpoint = model.model_list_endpoint
         if endpoint.contains("$INFERENCE_ENDPOINT$") {
             guard !model.endpoint.isEmpty else { return block([]) }

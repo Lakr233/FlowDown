@@ -45,6 +45,9 @@ public enum ConversationDeletion {
         case waitingForDownload
         /// Package is already gone from the data area; local entry cleared.
         case missing
+        /// Another device wrote a non-erased record after the local offline delete timestamp; package kept and
+        /// local pending deletion cleared without writing a marker (Ato 5778 edge case 1).
+        case resurrected(realId: String)
         /// Package is downloaded but could not be read or removed yet; local entry stays so a later attempt retries.
         case failed
     }
@@ -58,12 +61,13 @@ public enum ConversationDeletion {
     }
 
     /// Whether `conversationId` is a valid flat filename under `Deleted/`: never empty, never hidden, never containing
-    /// path separators, and never a `fdconv-pending:` placeholder id.
+    /// path separators, never a `fdconv-pending:` placeholder id, and never a small-file marker (`.fdmodel`/`.fdmcp`/`.fdtemplate`).
     public static func isValidMarkerConversationId(_ conversationId: String) -> Bool {
         let lower = conversationId.lowercased()
         guard !lower.isEmpty, lower != "..", !lower.hasPrefix(".") else { return false }
         guard !lower.hasPrefix(ConversationIndex.placeholderIdPrefix) else { return false }
         guard !lower.contains("/"), !lower.contains("\\") else { return false }
+        guard SmallFileKind.parseMarkerName(lower) == nil else { return false }
         return true
     }
 
@@ -127,10 +131,11 @@ public enum ConversationDeletion {
         }
     }
 
-    /// Every marker in a folder of markers, by conversation id (lowercased).
+    /// Every conversation deletion marker in a folder of markers, by conversation id (lowercased).
     public static func markers(in folder: URL) -> [String: Marker] {
         var found: [String: Marker] = [:]
         for item in DataAreaItems.list(in: folder) where !item.isDirectory {
+            guard isValidMarkerConversationId(item.name) else { continue }
             if let marker = marker(at: item.url) { found[item.name.lowercased()] = marker }
         }
         return found
@@ -197,6 +202,9 @@ public enum ConversationDeletion {
             try? FDConvStore.removePendingDeletion(entry, in: list)
             return .missing
         }
+        guard FDConvStore.pendingDeletions(in: list).contains(where: { $0.isPlaceholder && $0.package == entry.package }) else {
+            return .missing
+        }
         let package = root.appendingPathComponent(entry.package, isDirectory: true)
         switch FDConvStore.packageStatus(of: package) {
         case .missing:
@@ -206,7 +214,15 @@ public enum ConversationDeletion {
             try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
             return .waitingForDownload
         case .downloaded:
-            guard let realId = FDConvStore.conversationId(ofPackage: package),
+            let jsonlURL = ConversationPackage.jsonlURL(package: package)
+            let contents: ConversationFileContents
+            do {
+                contents = ConversationFileContents.parse(try DataAreaFiles.read(jsonlURL))
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot read downloaded placeholder package \(entry.package): \(error)")
+                return .failed
+            }
+            guard let realId = contents.header?.id?.lowercased(),
                   isValidMarkerConversationId(realId)
             else {
                 Logger.database.errorFile("[KWWK] cannot read real conversation id from downloaded placeholder package \(entry.package)")
@@ -214,8 +230,32 @@ public enum ConversationDeletion {
             }
             do {
                 let deletedAt = entry.deletedAt ?? ConversationTimestamp.milliseconds(of: now)
-                let removed: URL? = try DataAreaQueue.conversation(realId).run("finish pending placeholder deletion for \(realId)") {
-                    try writeMarker(at: markerURL(root: root, conversationId: realId), deletedAt: deletedAt)
+                let outcome: PlaceholderDeletionResult = try DataAreaQueue.conversation(realId).run("finish pending placeholder deletion for \(realId)") {
+                    guard FDConvStore.pendingDeletions(in: list).contains(where: { $0.isPlaceholder && $0.package == entry.package }) else {
+                        return .missing
+                    }
+                    let markerPath = markerURL(root: root, conversationId: realId)
+                    let existingMarker = marker(at: markerPath)
+                    let effectiveDeletedAt: Int64
+                    switch existingMarker {
+                    case .notDownloaded:
+                        return .waitingForDownload
+                    case let .deletedAt(existingMs)?:
+                        effectiveDeletedAt = max(existingMs, deletedAt)
+                    case nil:
+                        effectiveDeletedAt = deletedAt
+                    }
+                    // Ato 5778 edge case 1: if another device wrote a non-erased record after the offline delete
+                    // timestamp (and no newer marker supersedes it), keep the package and clear the local pending
+                    // deletion instead of writing a marker and destroying the reply.
+                    if hasRecords(after: effectiveDeletedAt, in: contents) {
+                        if existingMarker != nil {
+                            try? DataAreaFiles.remove(markerPath)
+                        }
+                        try FDConvStore.removePendingDeletion(entry, in: list)
+                        return .resurrected(realId: realId)
+                    }
+                    try writeMarker(at: markerPath, deletedAt: deletedAt)
                     try? PendingConversationEdits.remove(
                         conversationId: realId,
                         packagePath: entry.package,
@@ -227,10 +267,17 @@ public enum ConversationDeletion {
                         removedPackage = package
                     }
                     try FDConvStore.removePendingDeletion(entry, in: list)
-                    return removedPackage
+                    return .completed(realId: realId, removedPackage: removedPackage)
                 }
-                Logger.database.infoFile("[KWWK] finished pending placeholder deletion: wrote marker for \(realId) and removed \(entry.package)")
-                return .completed(realId: realId, removedPackage: removed)
+                switch outcome {
+                case .completed:
+                    Logger.database.infoFile("[KWWK] finished pending placeholder deletion: wrote marker for \(realId) and removed \(entry.package)")
+                case .resurrected:
+                    Logger.database.infoFile("[KWWK] downloaded placeholder \(entry.package) (\(realId)) has records written after its offline delete: kept and cleared from pending deletions")
+                default:
+                    break
+                }
+                return outcome
             } catch {
                 Logger.database.errorFile("[KWWK] cannot finish pending placeholder deletion for \(entry.package) (\(realId)): \(error)")
                 return .failed
@@ -289,6 +336,8 @@ public enum ConversationDeletion {
                 case let .completed(realId, removedPackage):
                     result.markersWritten.append(realId)
                     if let removedPackage { result.removed.append(removedPackage) }
+                case let .resurrected(realId):
+                    result.cameBack.append(realId)
                 case .missing:
                     break
                 case .waitingForDownload, .failed:
@@ -335,28 +384,36 @@ public enum ConversationDeletion {
         let markers = markers(in: markersFolder(root: root))
         if !markers.isEmpty {
             for package in FDConvStore.packages(root: root) {
-                guard let id = FDConvStore.conversationId(ofPackage: package), case let .deletedAt(deletedAt)? = markers[id] else { continue }
-                let contents: ConversationFileContents
-                do { contents = ConversationFileContents.parse(try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))) } catch {
-                    Logger.database.errorFile("[KWWK] cannot read the file of deleted conversation \(id), it stays: \(error)")
-                    continue
-                }
-                if hasRecords(after: deletedAt, in: contents) {
-                    do {
-                        try DataAreaFiles.remove(markerURL(root: root, conversationId: id))
-                        result.cameBack.append(id)
-                        Logger.database.infoFile("[KWWK] conversation \(id) has records written after its delete: it stays, its deletion marker goes")
-                    } catch {
-                        Logger.database.errorFile("[KWWK] cannot remove the deletion marker of conversation \(id), which came back: \(error)")
+                guard let id = FDConvStore.conversationId(ofPackage: package), case .deletedAt? = markers[id] else { continue }
+                let outcome: (removed: URL?, cameBack: String?) = (try? DataAreaQueue.conversation(id).run("clean up deleted conversation \(id)") {
+                    guard FDConvStore.packageStatus(of: package) == .downloaded,
+                          case let .deletedAt(deletedAt)? = marker(at: markerURL(root: root, conversationId: id))
+                    else { return (nil, nil) }
+                    let contents: ConversationFileContents
+                    do { contents = ConversationFileContents.parse(try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))) } catch {
+                        Logger.database.errorFile("[KWWK] cannot read the file of deleted conversation \(id), it stays: \(error)")
+                        return (nil, nil)
                     }
-                    continue
-                }
-                do {
-                    try DataAreaFiles.remove(package)
-                    result.removed.append(package)
-                } catch {
-                    Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
-                }
+                    if hasRecords(after: deletedAt, in: contents) {
+                        do {
+                            try DataAreaFiles.remove(markerURL(root: root, conversationId: id))
+                            Logger.database.infoFile("[KWWK] conversation \(id) has records written after its delete: it stays, its deletion marker goes")
+                            return (nil, id)
+                        } catch {
+                            Logger.database.errorFile("[KWWK] cannot remove the deletion marker of conversation \(id), which came back: \(error)")
+                            return (nil, nil)
+                        }
+                    }
+                    do {
+                        try DataAreaFiles.remove(package)
+                        return (package, nil)
+                    } catch {
+                        Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")
+                        return (nil, nil)
+                    }
+                }) ?? (nil, nil)
+                if let removed = outcome.removed { result.removed.append(removed) }
+                if let cameBack = outcome.cameBack { result.cameBack.append(cameBack) }
             }
         }
 

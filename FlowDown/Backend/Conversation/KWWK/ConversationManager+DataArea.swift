@@ -770,20 +770,28 @@ final class ConversationFileList: @unchecked Sendable {
         localPendingDeletedPaths.formUnion(activePendingDeletionPaths)
 
         var foundById: [String: ConversationIndexEntry] = [:]
+        var foundByPath: [String: ConversationIndexEntry] = [:]
         var foundPaths: Set<String> = []
         for entry in found {
             foundById[entry.id.lowercased()] = entry
-            if !entry.packagePath.isEmpty { foundPaths.insert(entry.packagePath) }
+            if !entry.packagePath.isEmpty {
+                foundPaths.insert(entry.packagePath)
+                foundByPath[entry.packagePath] = entry
+            }
         }
 
         // Promote locally pending deletes once the reconciler reflects them (or clear them if a newer reply after the
-        // local delete resurrected the conversation and removed its marker).
+        // local delete resurrected the conversation and removed its marker, including offline-deleted placeholders per
+        // Ato 5778 edge case 1).
         for (key, localDeletedAt) in Array(localPendingDeletes) {
             if key.hasPrefix(ConversationIndex.placeholderIdPrefix) {
                 let path = ConversationIndex.packagePath(fromPlaceholderId: key) ?? ""
-                if !activePendingDeletionPaths.contains(path), !foundPaths.contains(path) {
-                    localPendingDeletes.removeValue(forKey: key)
-                    if !path.isEmpty { localPendingDeletedPaths.remove(path) }
+                if !activePendingDeletionPaths.contains(path) {
+                    let resurrected = foundByPath[path].map { !$0.isPlaceholderId && $0.lastActivityMs > localDeletedAt } ?? false
+                    if !foundPaths.contains(path) || resurrected {
+                        localPendingDeletes.removeValue(forKey: key)
+                        if !path.isEmpty { localPendingDeletedPaths.remove(path) }
+                    }
                 }
             } else if markers.contains(key) {
                 localPendingDeletes.removeValue(forKey: key)
@@ -791,8 +799,16 @@ final class ConversationFileList: @unchecked Sendable {
                 localPendingDeletes.removeValue(forKey: key)
             }
         }
-        for path in Array(localPendingDeletedPaths) where !activePendingDeletionPaths.contains(path) && !foundPaths.contains(path) {
-            localPendingDeletedPaths.remove(path)
+        for path in Array(localPendingDeletedPaths) where !activePendingDeletionPaths.contains(path) {
+            let placeholderKey = ConversationIndex.placeholderId(forPackagePath: path)
+            let localDeletedAt = localPendingDeletes[placeholderKey]
+            let resurrected = foundByPath[path].map { entry in
+                !entry.isPlaceholderId && (localDeletedAt == nil || entry.lastActivityMs > localDeletedAt!)
+            } ?? false
+            if !foundPaths.contains(path) || resurrected {
+                localPendingDeletedPaths.remove(path)
+                localPendingDeletes.removeValue(forKey: placeholderKey)
+            }
         }
 
         var next: [String: Described] = [:]
@@ -879,7 +895,7 @@ extension ConversationManager {
         let token = shared.files.startListing()
         let prepare = prepareDataAreaAtLaunch
         let scannerFactory = makePackageScanner
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             do { try prepare() } catch {
                 Logger.app.errorFile("[DataArea] cannot open the data area: \(error)")
             }
@@ -1416,7 +1432,7 @@ extension ConversationManager {
             // write `Deleted/<realUUID>` with the original `deletedAt`, and delete the package.
             files.deleted(id, packagePath: path.isEmpty ? nil : path, deletedAt: deletedAt)
             reconciler?.removeOptimistic(id: id, recordDeletedMarker: false)
-            DispatchQueue.global(qos: .utility).async {
+            DataAreaQueue.conversation(id).enqueue {
                 if case let .completed(realId, _) = ConversationDeletion.completePendingPlaceholderDeletion(pendingEntry, root: root) {
                     reconciler?.removeOptimistic(id: realId, recordDeletedMarker: true)
                     reconciler?.scanner.triggerScan()
@@ -1425,7 +1441,8 @@ extension ConversationManager {
         } else {
             DataAreaQueue.conversation(id).enqueue {
                 do {
-                    try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: deletedAt)
+                    let effectiveDeletedAt = max(deletedAt, ConversationTimestamp.milliseconds(of: Date()))
+                    try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: effectiveDeletedAt)
                     Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
                 } catch {
                     Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error)")

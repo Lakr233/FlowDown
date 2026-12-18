@@ -50,11 +50,15 @@ enum KWWKModelRegistry {
         for cloud in cloudModels {
             let configuration = KWWKModelFactory.Configuration(cloud)
             let provider: any APIProvider
-            do {
-                provider = try KWWKModelFactory.provider(configuration, tools: tools, client: client)
-            } catch {
-                // An endpoint that makes no URL: the model fails with today's error when it is used, not before.
-                provider = KWWKFailingProvider(api: configuration.api, message: error.localizedDescription)
+            if let missingMessage = manager.missingSecretMessage(forCloudModel: cloud.id) {
+                provider = KWWKFailingProvider(api: configuration.api, message: missingMessage)
+            } else {
+                do {
+                    provider = try KWWKModelFactory.provider(configuration, tools: tools, client: client)
+                } catch {
+                    // An endpoint that makes no URL: the model fails with today's error when it is used, not before.
+                    provider = KWWKFailingProvider(api: configuration.api, message: error.localizedDescription)
+                }
             }
             await registry.register(provider, scope: configuration.providerScope)
         }

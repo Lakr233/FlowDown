@@ -5,6 +5,7 @@ import Storage
 
 enum MCPError: Swift.Error, LocalizedError, Equatable {
     case connectionFailed, invalidConfiguration, signInRequired(String), clientIDRequired(String), authorizationUnsupported(String)
+    case missingSecret(String)
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +14,7 @@ enum MCPError: Swift.Error, LocalizedError, Equatable {
         case let .signInRequired(name): String(localized: "\(name) needs you to sign in. Go to Settings > Tools > MCP Tools and tap Sign In for this server.")
         case let .clientIDRequired(name): String(localized: "\(name) needs you to sign in, but can't set it up automatically. Enter a Client ID from the ⋯ menu in this server's settings, then sign in.")
         case let .authorizationUnsupported(name): String(localized: "\(name) doesn't support sign-in. Fill in the Authorization field in this server's settings instead.")
+        case let .missingSecret(message): message
         }
     }
 }
@@ -52,6 +54,8 @@ class MCPService {
 
     let servers = CurrentValueSubject<[ModelContextServer], Never>([])
     let enabledServerIDs = CurrentValueSubject<Set<ModelContextServer.ID>, Never>([])
+    let secretStateChangedPublisher = PassthroughSubject<Void, Never>()
+    let mcpDataArea = MCPDataAreaBox()
     var enabledStore = MCPServerDeviceEnabledStore() { didSet { syncEnabledStateFromStore() } }
     private var cancellables = Set<AnyCancellable>()
     var oauth: MCPOAuthManager = .shared
@@ -110,10 +114,11 @@ class MCPService {
         syncEnabledStateFromStore()
     }
     func purgeOrphanedEnabledStates() {
-        enabledStore.purge(keeping: Set(sdb.modelContextServerList().map(\.id)))
+        let known = usesDataAreaForMCP ? Set(allServersInDataArea().map(\.id)) : Set(sdb.modelContextServerList().map(\.id))
+        enabledStore.purge(keeping: known)
         syncEnabledStateFromStore()
     }
-    private func syncEnabledStateFromStore() {
+    func syncEnabledStateFromStore() {
         let current = enabledStore.enabledServerIDs()
         if enabledServerIDs.value != current { enabledServerIDs.send(current) }
     }
@@ -130,10 +135,14 @@ class MCPService {
                 group.addTask { [self] in
                     let name = server.displayName
                     do {
+                        if let missing = self.missingSecretMessage(forServer: server.id) {
+                            return (name, MCPError.missingSecret(missing))
+                        }
                         if await MainActor.run(body: { self.connections[server.id]?.isConnected ?? false }) { return (name, nil) }
-                        let flight = await MainActor.run { self.connectionTask(for: server) }
+                        let freshServer = self.server(with: server.id) ?? server
+                        let flight = await MainActor.run { self.connectionTask(for: freshServer) }
                         let conn = try await awaitCancellable(timeout: Self.conversationWaitTimeout) { await flight.value }
-                        return (name, conn != nil ? nil : (self.authorizationError(for: server) ?? MCPError.connectionFailed))
+                        return (name, conn != nil ? nil : (self.authorizationError(for: freshServer) ?? MCPError.connectionFailed))
                     } catch { return (name, error) }
                 }
             }
@@ -150,6 +159,10 @@ class MCPService {
     }
 
     func insert(_ server: ModelContextServer) {
+        if usesDataAreaForMCP {
+            saveServerInDataArea(server)
+            return
+        }
         sdb.modelContextServerPut(object: server)
         updateFromDatabase()
     }
@@ -173,10 +186,11 @@ class MCPService {
     }
 
     func exportServerData(_ server: ModelContextServer) throws -> Data {
-        try Self.requireEndpoint(of: server, domain: "MCPExport")
+        let target = hydratedServerForExport(server)
+        try Self.requireEndpoint(of: target, domain: "MCPExport")
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .xml
-        let data = try encoder.encode(server)
+        let data = try encoder.encode(target)
         _ = try ModelContextServer.decodeCompatible(from: data)
         return data
     }
@@ -199,6 +213,7 @@ class MCPService {
         Task {
             do {
                 guard let server = server(with: serverID) else { throw MCPError.invalidConfiguration }
+                if let missing = missingSecretMessage(forServer: serverID) { throw MCPError.missingSecret(missing) }
                 let generation = await MainActor.run {
                     self.disconnectAndReset(serverID)
                     return self.connectionGeneration[serverID, default: 0]
@@ -245,6 +260,11 @@ class MCPService {
     @MainActor
     private func connectionTask(for server: ModelContextServer) -> Task<(any MCPConnectionControlling)?, Never> {
         let serverID = server.id
+        if isMissingSecret(forServer: serverID) {
+            updateServerStatus(serverID, status: .disconnected)
+            return Task { nil }
+        }
+        let server = self.server(with: serverID) ?? server
         let fingerprint = Self.configFingerprint(server)
         if let existing = connectionFlights[serverID] {
             if existing.fingerprint == fingerprint { return existing.task }
@@ -299,7 +319,7 @@ class MCPService {
     }
 
     @MainActor
-    private func disconnectAndReset(_ serverID: ModelContextServer.ID) {
+    func disconnectAndReset(_ serverID: ModelContextServer.ID) {
         dropConnection(for: serverID)
         updateServerStatus(serverID, status: .disconnected)
     }
@@ -441,27 +461,60 @@ class MCPService {
         if let server = server(with: serverID), isEnabled(for: serverID) { _ = connectionTask(for: server) }
     }
     func purgeOrphanedAuthorization() {
-        let known = Set(sdb.modelContextServerList().map(\.id))
+        let known = usesDataAreaForMCP ? Set(allServersInDataArea().map(\.id)) : Set(sdb.modelContextServerList().map(\.id))
         let oauth = oauth
         Task.detached(priority: .utility) { oauth.purge(keeping: known) }
     }
 
-    func updateFromDatabase() { servers.send(sdb.modelContextServerList()) }
-    func server(with identifier: ModelContextServer.ID?) -> ModelContextServer? { identifier.flatMap { sdb.modelContextServerWith($0) } }
+    func updateFromDatabase() {
+        if usesDataAreaForMCP {
+            servers.send(allServersInDataArea())
+            return
+        }
+        servers.send(sdb.modelContextServerList())
+    }
+
+    func server(with identifier: ModelContextServer.ID?) -> ModelContextServer? {
+        guard let identifier else { return nil }
+        if usesDataAreaForMCP { return serverInDataArea(with: identifier) }
+        return sdb.modelContextServerWith(identifier)
+    }
+
     func create(block: Storage.ModelContextServerMakeInitDataBlock? = nil) -> ModelContextServer {
+        if usesDataAreaForMCP {
+            let server = ModelContextServer()
+            block?(server)
+            server.repairEmptyObjectIdIfNeeded()
+            let now = Date.now
+            server.update(\.creation, to: now)
+            server.markModified(now)
+            setEnabled(server.isEnabled, for: server.id)
+            saveServerInDataArea(server)
+            return server
+        }
         let server = sdb.modelContextServerMake(block)
         setEnabled(server.isEnabled, for: server.id)
         updateFromDatabase()
         return server
     }
+
     func remove(_ identifier: ModelContextServer.ID) {
+        if usesDataAreaForMCP {
+            removeServerInDataArea(identifier)
+            return
+        }
         defer { updateFromDatabase() }
         sdb.modelContextServerRemove(identifier: identifier)
         enabledStore.remove(serverID: identifier)
         syncEnabledStateFromStore()
         oauth.removeAll(for: identifier)
     }
+
     func edit(identifier: ModelContextServer.ID, skipSync: Bool = false, block: @escaping (inout ModelContextServer) -> Void) {
+        if usesDataAreaForMCP {
+            editServerInDataArea(identifier: identifier, skipSync: skipSync, block: block)
+            return
+        }
         defer { updateFromDatabase() }
         let previous = sdb.modelContextServerWith(identifier)
         sdb.modelContextServerEdit(identifier: identifier, skipSync: skipSync, block)

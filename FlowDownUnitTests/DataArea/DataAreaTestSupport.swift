@@ -1,4 +1,6 @@
 import Foundation
+import os
+import Security
 @testable import Storage
 import Testing
 
@@ -101,7 +103,7 @@ enum DataAreaScan {
             let name = url.lastPathComponent
             let hidden = name.hasPrefix(".") && DataAreaItems.placeholderTarget(name) == nil
             let draft = name == FDConvStore.replyDraftsFolderName || name.contains("reply-draft")
-            let list = name.contains("pending-deletions") || name.contains("pending-info-edits")
+            let list = name.contains("pending-deletions") || name.contains("pending-info-edits") || name.contains("secret-failures")
             let index = name == ConversationIndex.fileName || name.hasPrefix("\(ConversationIndex.fileName)-")
             if hidden || draft || list || index { found.append(relativePath(of: url, in: root)) }
         }
@@ -138,6 +140,106 @@ final class FakeVersionProvider: DataAreaVersionProvider, @unchecked Sendable {
     }
 
     var removedInsideCoordinatedWrites: [Bool] { lock.withLock { removals.map(\.insideCoordinatedWrite) } }
+}
+
+/// In-memory Keychain backend (`KeychainBackend`) for testing `SecretStore` attributes, entitlement fallbacks,
+/// delayed iCloud Keychain delivery, failure tracking, and service isolation without touching the host Keychain.
+final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
+    struct EntryKey: Hashable, Sendable {
+        let service: String
+        let account: String
+        let synchronizable: Bool
+    }
+
+    struct StoredItem: Equatable, Sendable {
+        let data: Data
+        let accessible: String
+    }
+
+    private struct State {
+        var items: [EntryKey: StoredItem] = [:]
+        var syncEntitlementError: OSStatus?
+        var forcedWriteError: OSStatus?
+        var readCount = 0
+        var writeCount = 0
+        var deleteCount = 0
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var syncEntitlementError: OSStatus? {
+        get { state.withLock { $0.syncEntitlementError } }
+        set { state.withLock { $0.syncEntitlementError = newValue } }
+    }
+
+    var forcedWriteError: OSStatus? {
+        get { state.withLock { $0.forcedWriteError } }
+        set { state.withLock { $0.forcedWriteError = newValue } }
+    }
+
+    var readCount: Int { state.withLock { $0.readCount } }
+    var writeCount: Int { state.withLock { $0.writeCount } }
+    var deleteCount: Int { state.withLock { $0.deleteCount } }
+
+    func storedItem(service: String, account: String, synchronizable: Bool) -> StoredItem? {
+        state.withLock { $0.items[EntryKey(service: service, account: account, synchronizable: synchronizable)] }
+    }
+
+    func allEntries(forService service: String) -> [EntryKey: StoredItem] {
+        state.withLock { $0.items.filter { $0.key.service == service } }
+    }
+
+    func setRaw(_ data: Data, service: String, account: String, synchronizable: Bool, accessible: String = SecretStore.defaultAccessible) {
+        state.withLock {
+            $0.items[EntryKey(service: service, account: account, synchronizable: synchronizable)] = StoredItem(data: data, accessible: accessible)
+        }
+    }
+
+    func read(service: String, account: String, synchronizable: Bool) -> Result<Data?, KeychainError> {
+        state.withLock { s in
+            s.readCount += 1
+            if synchronizable, let err = s.syncEntitlementError {
+                return .failure(.syncEntitlementUnavailable(err))
+            }
+            return .success(s.items[EntryKey(service: service, account: account, synchronizable: synchronizable)]?.data)
+        }
+    }
+
+    func write(_ data: Data, service: String, account: String, synchronizable: Bool, accessible: String) -> Result<Void, KeychainError> {
+        state.withLock { s in
+            s.writeCount += 1
+            if synchronizable, let err = s.syncEntitlementError {
+                return .failure(.syncEntitlementUnavailable(err))
+            }
+            if let err = s.forcedWriteError {
+                return .failure(.osStatus(err))
+            }
+            s.items[EntryKey(service: service, account: account, synchronizable: synchronizable)] = StoredItem(data: data, accessible: accessible)
+            return .success(())
+        }
+    }
+
+    func delete(service: String, account: String, synchronizable: Bool) -> Result<Void, KeychainError> {
+        state.withLock { s in
+            s.deleteCount += 1
+            if synchronizable, let err = s.syncEntitlementError {
+                return .failure(.syncEntitlementUnavailable(err))
+            }
+            s.items.removeValue(forKey: EntryKey(service: service, account: account, synchronizable: synchronizable))
+            return .success(())
+        }
+    }
+
+    func deleteAll(service: String, synchronizable: Bool) -> Result<Void, KeychainError> {
+        state.withLock { s in
+            s.deleteCount += 1
+            if synchronizable, let err = s.syncEntitlementError {
+                return .failure(.syncEntitlementUnavailable(err))
+            }
+            s.items = s.items.filter { !($0.key.service == service && $0.key.synchronizable == synchronizable) }
+            return .success(())
+        }
+    }
 }
 
 /// Values noted from any thread.

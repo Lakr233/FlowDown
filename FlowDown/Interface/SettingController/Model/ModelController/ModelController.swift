@@ -79,7 +79,12 @@ extension SettingController.SettingContent {
                 if item.type == .local, let model = ModelManager.shared.localModel(identifier: item.identifier) {
                     cell.configure(icon: .modelLocal, title: model.modelDisplayName, description: model.tags.joined(separator: ", "))
                 } else if item.type == .cloud, let model = ModelManager.shared.cloudModel(identifier: item.identifier) {
-                    cell.configure(icon: .modelCloud, title: model.modelDisplayName, description: model.tags.joined(separator: ", "))
+                    let description: String = if let missing = ModelManager.shared.missingSecretMessage(forCloudModel: model.id) {
+                        ([missing] + model.tags).joined(separator: ", ")
+                    } else {
+                        model.tags.joined(separator: ", ")
+                    }
+                    cell.configure(icon: .modelCloud, title: model.modelDisplayName, description: description)
                 }
                 return cell
             }
@@ -88,6 +93,8 @@ extension SettingController.SettingContent {
             title = String(localized: "Model Management")
             Publishers.CombineLatest(ModelManager.shared.localModels.removeDuplicates(), ModelManager.shared.cloudModels.removeDuplicates())
                 .ensureMainThread().sink { [weak self] _ in self?.updateDataSource() }.store(in: &cancellable)
+            ModelManager.shared.secretStateChangedPublisher
+                .ensureMainThread().sink { [weak self] _ in self?.updateVisibleItems() }.store(in: &cancellable)
         }
 
         @available(*, unavailable)
@@ -249,9 +256,8 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
         guard let item = dataSource.itemIdentifier(for: indexPath), item.type == .cloud,
               let model = ModelManager.shared.cloudModel(identifier: item.identifier) else { return [] }
         do {
-            let encoder = PropertyListEncoder()
-            encoder.outputFormat = .xml
-            let provider = NSItemProvider(item: try encoder.encode(model) as NSSecureCoding, typeIdentifier: "wiki.qaq.fdmodel")
+            let data = try ModelManager.shared.exportCloudModelData(identifier: item.identifier)
+            let provider = NSItemProvider(item: data as NSSecureCoding, typeIdentifier: "wiki.qaq.fdmodel")
             provider.suggestedName = "Export-\(model.modelDisplayName.sanitizedFileName)\(model.auxiliaryIdentifier).fdmodel"
             let dragItem = UIDragItem(itemProvider: provider)
             dragItem.localObject = model

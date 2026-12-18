@@ -235,6 +235,7 @@ extension ModelManager {
             }
         }
         if let model = cloudModel(identifier: identifier) {
+            try ensureCloudModelSecretAvailable(for: model.id)
             let endpoint = Self.resolveEndpointComponents(from: model.endpoint)
             let deps = Self.remoteChatClientDependencies
             return switch model.response_format {

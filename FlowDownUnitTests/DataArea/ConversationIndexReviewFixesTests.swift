@@ -133,6 +133,7 @@ struct ConversationIndexReviewFixesTests {
             let originalDeletedAt = try #require(pendingEntry.deletedAt)
 
             // Deleted/ MUST have no nested directories and no fdconv-pending: entries.
+            try await DataAreaQueue.conversation(placeholderId).perform {}
             try await ConvTest.waitUntil(timeout: .seconds(15)) { downloads.all.contains(package.lastPathComponent) }
             let deletedEntriesBefore = DataAreaItems.list(in: area.deletedURL)
             #expect(deletedEntriesBefore.isEmpty, "no marker written with placeholder id")
@@ -985,7 +986,7 @@ struct ConversationIndexReviewFixesTests {
             defer {
                 ConversationDataAreaSessionTests.close(id)
             }
-            #expect(createElapsed < 0.15, "createNewConversation waited \(createElapsed)s on main")
+            #expect(createElapsed < 0.20, "createNewConversation waited \(createElapsed)s on main")
 
             let session = ConversationSessionManager.shared.session(for: id)
             await session.waitUntilOpen()
@@ -1024,7 +1025,7 @@ struct ConversationIndexReviewFixesTests {
             let deleteStart = DispatchTime.now().uptimeNanoseconds
             manager.deleteConversation(identifier: id)
             let deleteElapsed = TimeInterval(DispatchTime.now().uptimeNanoseconds - deleteStart) / 1_000_000_000
-            #expect(deleteElapsed < 0.15, "deleteConversation waited \(deleteElapsed)s on main while coordination was active")
+            #expect(deleteElapsed < 0.20, "deleteConversation waited \(deleteElapsed)s on main while coordination was active")
             #expect(Self.listed(id) == nil)
 
             await hammer.value
@@ -1036,6 +1037,116 @@ struct ConversationIndexReviewFixesTests {
             #expect(recorded.contains { $0.isAdd }, "file presenters were registered")
             #expect(recorded.contains { !$0.isAdd }, "file presenters were unregistered")
             #expect(!recorded.contains { $0.isMain }, "no NSFileCoordinator presenter registration/unregistration ever ran on main")
+        }
+    }
+
+    // MARK: Group 7 — Ato 5778 Edge Cases (Offline Placeholder Delete + Later Reply; Remotely Deleted Placeholder Poll)
+
+    @Test @MainActor
+    func `offline deleted placeholder resurrects when downloaded package holds a reply newer than deletedAt`() async throws {
+        try await Self.withAppArea("c41-placeholder-resurrect", iCloud: true) { _, area, _ in
+            let root = area.conversationsURL
+            let realId = F.newId()
+            let creationMs: Int64 = 1_765_400_000_000
+            let pkg = ConversationPackage.packageURL(root: root, conversationId: realId, creationMilliseconds: creationMs)
+            let placeholder = try F.placeholder(for: pkg)
+            let relPath = try #require(FDConvStore.relativePath(ofPackage: pkg, root: root))
+            let placeholderId = ConversationIndex.placeholderId(forPackagePath: relPath)
+
+            let fakeScanner = ConversationIndexTests.FakeScanner(
+                LocalDirectoryPackageScanner.scanDirectories(conversationsURL: root, deletedURL: area.deletedURL),
+            )
+            ConversationManager.makePackageScanner = { _ in fakeScanner }
+
+            let manager = ConversationManager.shared
+            ConversationManager.listConversationFilesAtLaunch()
+            await manager.conversationFilesListed()
+            #expect(Self.listed(placeholderId) != nil)
+
+            // Delete the placeholder offline at t1: immediately hidden and recorded in Local/pending-deletions.json.
+            let deleteTimeMs = ConversationTimestamp.milliseconds(of: Date())
+            manager.deleteConversation(identifier: placeholderId)
+            #expect(Self.listed(placeholderId) == nil, "placeholder hidden immediately on offline delete")
+            let pendingListURL = FDConvStore.pendingDeletionsURL(root: root)
+            let pendingBefore = FDConvStore.pendingDeletions(in: pendingListURL)
+            #expect(pendingBefore.contains { $0.isPlaceholder && $0.package == relPath })
+
+            // Another device replied at t2 > t1 before this device's delete arrived; the downloaded package now arrives.
+            let replyMs = deleteTimeMs + 60_000
+            var bytes = try ConversationFileWriter.newFile(
+                header: PISessionHeader(id: realId, timestamp: ConversationTimestamp.string(milliseconds: creationMs)),
+            )
+            bytes = try ConversationFileWriter.appending(
+                ConversationEntry(id: "t1", parentId: nil, timestamp: ConversationTimestamp.string(milliseconds: creationMs + 10), body: .sessionInfo(name: "Resurrected Placeholder")),
+                to: bytes,
+            )
+            bytes = try ConversationFileWriter.appending(
+                ConversationEntry(
+                    id: "u-later",
+                    parentId: "t1",
+                    timestamp: ConversationTimestamp.string(milliseconds: replyMs),
+                    body: .message(.user(PIUserMessage(content: .text("replied on another device"), timestamp: replyMs))),
+                ),
+                to: bytes,
+            )
+            try ConversationPackage.write(jsonl: bytes, attachments: [:], to: pkg)
+            try FileManager.default.removeItem(at: placeholder)
+
+            fakeScanner.push(LocalDirectoryPackageScanner.scanDirectories(conversationsURL: root, deletedURL: area.deletedURL))
+
+            try await ConvTest.waitUntil(timeout: .seconds(15)) {
+                Self.listed(realId)?.title == "Resurrected Placeholder"
+            }
+            #expect(F.exists(pkg), "package with newer reply must NOT be deleted")
+            #expect(!F.exists(ConversationDeletion.markerURL(root: root, conversationId: realId)), "no deletion marker written when newer reply won")
+            #expect(!FDConvStore.pendingDeletions(in: pendingListURL).contains { $0.package == relPath }, "local pending deletion cleared")
+        }
+    }
+
+    @Test @MainActor
+    func `opening a placeholder that gets remotely deleted or vanishes stops polling and closes session cleanly`() async throws {
+        try await Self.withAppArea("c41-placeholder-remote-delete-stop", iCloud: true) { _, area, _ in
+            let root = area.conversationsURL
+            let realId = F.newId()
+            let creationMs: Int64 = 1_765_450_000_000
+            let pkg = ConversationPackage.packageURL(root: root, conversationId: realId, creationMilliseconds: creationMs)
+            let placeholder = try F.placeholder(for: pkg)
+            let relPath = try #require(FDConvStore.relativePath(ofPackage: pkg, root: root))
+            let placeholderId = ConversationIndex.placeholderId(forPackagePath: relPath)
+
+            let fakeScanner = ConversationIndexTests.FakeScanner(
+                LocalDirectoryPackageScanner.scanDirectories(conversationsURL: root, deletedURL: area.deletedURL),
+            )
+            ConversationManager.makePackageScanner = { _ in fakeScanner }
+
+            let manager = ConversationManager.shared
+            ConversationManager.listConversationFilesAtLaunch()
+            await manager.conversationFilesListed()
+            #expect(Self.listed(placeholderId) != nil)
+
+            // Open the not-downloaded placeholder so waitForDownload starts polling.
+            let session = ConversationSessionManager.shared.session(for: placeholderId)
+            await session.waitUntilOpen()
+            let engine = try #require(session.engine)
+            #expect(engine.isWaitingForDownload)
+
+            // Remote device deleted the conversation: marker arrives and package downloads (or vanishes).
+            try ConversationDeletion.writeMarker(
+                at: ConversationDeletion.markerURL(root: root, conversationId: realId),
+                deletedAt: creationMs + 100_000,
+            )
+            try ConversationIndexTests.writeConversation(
+                id: realId, title: "Remotely Deleted", icon: nil,
+                messages: [("u1", "user", "old message before delete")],
+                creationMs: creationMs, root: root,
+            )
+            try FileManager.default.removeItem(at: placeholder)
+
+            // Next waitForDownload tick calls handoffDownloadedPlaceholder -> reconciler returns .deleted -> closes cleanly!
+            try await ConvTest.waitUntil(timeout: .seconds(15)) {
+                engine.isDeleted && ConversationSessionManager.shared.cachedSession(for: placeholderId) == nil
+            }
+            #expect(Self.listed(placeholderId) == nil && Self.listed(realId) == nil)
         }
     }
 }

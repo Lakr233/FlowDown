@@ -232,7 +232,7 @@ final class FDConvSession: @unchecked Sendable {
     /// How many times the rows were built again from what another device wrote (tests: own writes never count).
     private(set) var foreignReloads = 0
     /// The conversation is being deleted (`close()`).
-    private var isDeleted = false
+    private(set) var isDeleted = false
     /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
     private var resending: String?
     /// The rows are shown up to this one only (including it or not), until the send that replaces what follows it ends:
@@ -792,8 +792,19 @@ final class FDConvSession: @unchecked Sendable {
         return true
     }
 
+    /// Closes and invalidates a placeholder session whose package vanished or was remotely deleted (Ato 5778 edge case 2).
+    private func closeMissingOrDeletedPlaceholder() {
+        let id = conversationId
+        let currentSession = session
+        close()
+        currentSession?.cancelCurrentTask {}
+        ConversationSessionManager.shared.invalidateSession(for: id)
+    }
+
     /// Hands off a newly downloaded placeholder package to the index reconciler so the real UUID's serial queue flushes
     /// pending offline edits and `applyIndexUpdate` transitions `ChatSelection` to the real UUID session (Ato 5768 H3).
+    /// Stops polling and closes the placeholder session cleanly if reconciliation finds the conversation remotely deleted
+    /// or its package missing (Ato 5778 edge case 2).
     private func handoffDownloadedPlaceholder(
         package: URL,
         creation: Date,
@@ -804,10 +815,18 @@ final class FDConvSession: @unchecked Sendable {
         let id = conversationId
         guard !isDeleted, session != nil else { return }
         if let reconciler = ConversationManager.shared.files.activeReconciler {
-            reconciler.reconcilePackage(at: package, replacingPlaceholderId: id) { [weak self] in
+            reconciler.reconcilePackage(at: package, replacingPlaceholderId: id) { [weak self] result in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, session != nil else { return }
-                    waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: retryDelay)
+                    switch result {
+                    case .deleted, .missing:
+                        closeMissingOrDeletedPlaceholder()
+                    case .indexed(_, replacedPlaceholder: true):
+                        // `applyIndexUpdate` transitions and closes the placeholder session; avoid rescheduling poll.
+                        return
+                    case .indexed(_, replacedPlaceholder: false), .notDownloaded, .unreadable:
+                        waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: retryDelay)
+                    }
                 }
             }
         } else {
@@ -829,11 +848,12 @@ final class FDConvSession: @unchecked Sendable {
             guard let self, !isDeleted, session != nil else { return }
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
+                let status = FDConvStore.packageStatus(of: package)
                 if isPlaceholder {
-                    let downloaded = FDConvStore.packageStatus(of: package) == .downloaded
                     DispatchQueue.main.async { [weak self] in
                         guard let self, !isDeleted, session != nil else { return }
-                        if downloaded {
+                        switch status {
+                        case .downloaded:
                             handoffDownloadedPlaceholder(
                                 package: package,
                                 creation: creation,
@@ -841,7 +861,9 @@ final class FDConvSession: @unchecked Sendable {
                                 root: root,
                                 retryDelay: min(delay * 2, 10),
                             )
-                        } else {
+                        case .missing:
+                            closeMissingOrDeletedPlaceholder()
+                        case .notDownloaded:
                             waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: min(delay * 2, 10))
                         }
                     }
@@ -849,7 +871,7 @@ final class FDConvSession: @unchecked Sendable {
                 }
                 var deletedStop = false
                 let opened: OpenedStore?
-                if FDConvStore.packageStatus(of: package) == .downloaded {
+                if status == .downloaded {
                     do {
                         let store = try FDConvStore.open(
                             conversationId: id, creation: creation, root: root, packageOverride: package, localModels: models,
@@ -863,6 +885,7 @@ final class FDConvSession: @unchecked Sendable {
                         opened = nil
                     }
                 } else {
+                    if status == .missing { deletedStop = true }
                     opened = nil
                 }
                 DispatchQueue.main.async { [weak self] in
@@ -1915,6 +1938,7 @@ final class FDConvSession: @unchecked Sendable {
         try await session.prepareMCPServersBeforeRun(checkingCancellation: { [self] in try checkCancelled() })
 
         guard let model = KWWKModelRegistry.model(for: modelID) else { throw NSError.localized(String(localized: "Model not found.")) }
+        try manager.ensureCloudModelSecretAvailable(for: modelID)
 
         let toolSet: ModelToolSet = modelWillExecuteTools ? await ModelToolsManager.shared.makeToolSet() : .empty
         let bridge = KWWKToolBridge(

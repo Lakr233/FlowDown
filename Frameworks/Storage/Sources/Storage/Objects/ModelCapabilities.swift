@@ -1,13 +1,13 @@
 import Foundation
 import WCDBSwift
 
-public enum ModelCapabilities: String, Codable, CaseIterable, Equatable, ColumnCodable {
+public enum ModelCapabilities: String, Codable, CaseIterable, Equatable, Sendable, ColumnCodable {
     case visual, auditory, tool, developerRole
     /// Thinking models whose prior reasoning must be sent back as `reasoning_content`.
     case preservedThinking
 }
 
-public enum ModelContextLength: Int, Codable, CaseIterable, Equatable, ColumnCodable {
+public enum ModelContextLength: Int, Codable, CaseIterable, Equatable, Sendable, ColumnCodable {
     case short_4k = 4000
     case short_8k = 8000
     case medium_16k = 16000
@@ -23,7 +23,7 @@ public enum ModelContextLength: Int, Codable, CaseIterable, Equatable, ColumnCod
     public static var columnType: ColumnType { .integer64 }
 }
 
-public enum ModelTemperaturePreference: String, CaseIterable, Equatable, Codable, ColumnCodable {
+public enum ModelTemperaturePreference: String, CaseIterable, Equatable, Codable, Sendable, ColumnCodable {
     case inherit
     case custom
 

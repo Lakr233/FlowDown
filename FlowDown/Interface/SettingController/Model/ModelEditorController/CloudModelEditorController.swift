@@ -8,6 +8,7 @@ class CloudModelEditorController: SettingPageController {
     var cancellables: Set<AnyCancellable> = []
     private var shouldPresentAuthorizationOnAppear: Bool
     weak var tokenInfoView: ConfigurableInfoView?
+    weak var headerInfoView: ConfigurableInfoView?
     weak var responseFormatInfoView: ConfigurableInfoView?
     let serverModelListLoader = ServerModelListLoader()
     let actionsBarItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), style: .plain, target: nil, action: nil)
@@ -25,8 +26,17 @@ class CloudModelEditorController: SettingPageController {
             menu: deferredMenu { [weak self] in self?.makeActionMenuElements() ?? [] },
         )
         observePopWhenRemoved(ModelManager.shared.cloudModels, contains: { [identifier] in $0.contains { $0.id == identifier } }, storeIn: &cancellables)
+        ModelManager.shared.secretStateChangedPublisher
+            .ensureMainThread()
+            .sink { [weak self] _ in self?.refreshSecretIndicators() }
+            .store(in: &cancellables)
         // Prefetch so the Model Identifier menu usually has the server list on first open.
         if let model = ModelManager.shared.cloudModel(identifier: identifier) { _ = serverModelListLoader.load(.init(model: model)) }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refreshSecretIndicators()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -62,7 +72,7 @@ class CloudModelEditorController: SettingPageController {
         addInfoRow(icon: "link", title: "Inference Endpoint", description: "This endpoint is used to send inference requests.", value: endpoint.isEmpty ? notConfigured : endpoint, menu: { [weak self] view in
             self?.buildEndpointMenu(for: self?.identifier ?? "", view: view) ?? []
         })
-        tokenInfoView = addInfoRow(icon: "key.horizontal", title: "Authorization (Optional)", description: "This token is sent as a Bearer credential in the Authorization header.", value: (model?.token.isEmpty ?? true) ? notConfigured : configured, tap: { [weak self] view in
+        tokenInfoView = addInfoRow(icon: "key.horizontal", title: "Authorization (Optional)", description: "This token is sent as a Bearer credential in the Authorization header.", value: authorizationDisplayValue(for: model), tap: { [weak self] view in
             self?.presentAuthorizationEditor(for: view)
         })
         let modelID = model?.model_identifier ?? ""
@@ -97,7 +107,7 @@ class CloudModelEditorController: SettingPageController {
         addFooter("We cannot determine the context length supported by the model. Please choose the correct configuration here. Configuring a context length smaller than the capacity can save costs. A context that is too long may be truncated during inference.")
 
         addHeader("Networking (Advanced)")
-        addInfoRow(icon: "pencil", title: "Header", description: "This value will be added to the request as additional header.", value: (model?.headers.isEmpty ?? true) ? notConfigured : configured, tap: { [weak self] view in
+        headerInfoView = addInfoRow(icon: "pencil", title: "Header", description: "This value will be added to the request as additional header.", value: (model?.headers.isEmpty ?? true) ? notConfigured : configured, tap: { [weak self] view in
             guard let self, let current = ModelManager.shared.cloudModel(identifier: identifier) else { return }
             let raw = (try? JSONSerialization.data(withJSONObject: current.headers, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
             (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Header", text: raw) { object in
@@ -144,6 +154,20 @@ class CloudModelEditorController: SettingPageController {
         addIdentifierFooter(image: .modelCloud, tintColor: .separator, identifier: identifier)
     }
 
+    private func authorizationDisplayValue(for model: CloudModel?) -> String {
+        if let missing = ModelManager.shared.missingSecretMessage(forCloudModel: identifier) {
+            return missing
+        }
+        return (model?.token.isEmpty ?? true) ? String(localized: "Not Configured") : String(localized: "Configured")
+    }
+
+    /// Reads Keychain live (Ato question 1 item 1) so secrets arriving late from iCloud Keychain clear missing-key status automatically.
+    func refreshSecretIndicators() {
+        let model = ModelManager.shared.cloudModel(identifier: identifier)
+        tokenInfoView?.configure(value: authorizationDisplayValue(for: model))
+        headerInfoView?.configure(value: (model?.headers.isEmpty ?? true) ? String(localized: "Not Configured") : String(localized: "Configured"))
+    }
+
     func presentAuthorizationEditor(for view: ConfigurableInfoView) {
         guard let currentModel = ModelManager.shared.cloudModel(identifier: identifier) else { return }
         let oldToken = currentModel.token
@@ -154,9 +178,12 @@ class CloudModelEditorController: SettingPageController {
         ) { [weak self] newToken in
             guard let self else { return }
             ModelManager.shared.editCloudModel(identifier: currentModel.id) { $0.update(\.token, to: newToken) }
-            view.configure(value: newToken.isEmpty ? String(localized: "Not Configured") : String(localized: "Configured"))
+            refreshSecretIndicators()
             if let updated = ModelManager.shared.cloudModel(identifier: currentModel.id) { _ = serverModelListLoader.load(.init(model: updated)) }
-            let affected = ModelManager.shared.cloudModels.value.filter { $0.endpoint == currentModel.endpoint && $0.token == oldToken && $0.id != currentModel.id }
+            let affected = ModelManager.shared.cloudModels.value.filter {
+                $0.id != currentModel.id && $0.endpoint == currentModel.endpoint
+                    && ModelManager.shared.cloudModel(identifier: $0.id)?.token == oldToken
+            }
             guard !affected.isEmpty else { return }
             (view.parentViewController ?? self).presentSettingAlert(
                 title: "Update All Models",

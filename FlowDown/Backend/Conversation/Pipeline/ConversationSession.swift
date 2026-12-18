@@ -12,8 +12,13 @@ final class ConversationSessionManager {
     let executingSessionsPublisher = CurrentValueSubject<Set<Conversation.ID>, Never>([])
     private(set) var streamingSessionTextCount = 0
     private var cancellables: Set<AnyCancellable> = []
+    private static let usesConversationFileLock = NSLock()
+    private nonisolated(unsafe) static var usesConversationFileValue: () -> Bool = { KWWKPathSwitch.isEnabled() }
     /// Whether a session made now runs on the 6.0 path (`FDConvSession`): the development switch. Tests set their own.
-    static var usesConversationFile: () -> Bool = { KWWKPathSwitch.isEnabled() }
+    static var usesConversationFile: () -> Bool {
+        get { usesConversationFileLock.withLock { usesConversationFileValue } }
+        set { usesConversationFileLock.withLock { usesConversationFileValue = newValue } }
+    }
 
     private init() {
         NotificationCenter.default.publisher(for: SyncEngine.MessageChanged)

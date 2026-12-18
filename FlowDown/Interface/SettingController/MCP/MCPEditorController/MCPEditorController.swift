@@ -23,6 +23,9 @@ class MCPEditorController: SettingPageController {
         MCPService.shared.authorizationStates.map { [serverId] in $0[serverId] }.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)
             .sink { [weak self] _ in if let self, isVisible { refreshUI() } }
             .store(in: &cancellables)
+        MCPService.shared.secretStateChangedPublisher.ensureMainThread()
+            .sink { [weak self] _ in if let self, isVisible { refreshUI() } }
+            .store(in: &cancellables)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -97,7 +100,12 @@ class MCPEditorController: SettingPageController {
                 view.configure(value: endpoint.isEmpty ? String(localized: "Not Configured") : endpoint)
             }
         })
-        addInfoRow(icon: "list.bullet", title: "Headers", description: "This value will be added to the request as additional header.", value: server.header.isEmpty ? String(localized: "No Headers") : String(localized: "Configured"), tap: { [weak self] view in
+        let headerValue: String = if let missing = MCPService.shared.missingSecretMessage(forServer: serverId) {
+            missing
+        } else {
+            server.header.isEmpty ? String(localized: "No Headers") : String(localized: "Configured")
+        }
+        addInfoRow(icon: "list.bullet", title: "Headers", description: "This value will be added to the request as additional header.", value: headerValue, tap: { [weak self] view in
             guard let self, let client = MCPService.shared.server(with: serverId) else { return }
             (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Headers", text: client.header) { [weak self] object in
                 let json = (try? JSONSerialization.data(withJSONObject: object, options: .prettyPrinted)).flatMap { String(data: $0, encoding: .utf8) } ?? ""

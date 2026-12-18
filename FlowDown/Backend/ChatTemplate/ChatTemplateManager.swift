@@ -23,7 +23,12 @@ class ChatTemplateManager {
     private let legacyStoreKey = "ChatTemplates"
     private let legacyMigrationFlagKey = "ChatTemplatesMigratedToStorage"
     private var cancellables = Set<AnyCancellable>()
+    let templateDataArea = ChatTemplateDataAreaBox()
     @Published private(set) var templates: OrderedDictionary<ChatTemplate.ID, ChatTemplate> = [:]
+
+    func replaceTemplates(_ next: OrderedDictionary<ChatTemplate.ID, ChatTemplate>) {
+        templates = next
+    }
 
     private init() {
         reloadFromStorage()
@@ -39,19 +44,32 @@ class ChatTemplateManager {
 
     func addTemplate(_ template: ChatTemplate) {
         assert(Thread.isMainThread)
+        if usesDataAreaForTemplates {
+            addTemplateInDataArea(template)
+            return
+        }
         sdb.templateSave(record: makeRecord(from: template, existing: nil, sortIndex: sdb.templateNextSortIndex()))
         reloadFromStorage()
     }
 
     @discardableResult
     func importTemplate(from data: Data) throws -> ChatTemplate {
-        var template = try PropertyListDecoder().decode(ChatTemplate.self, from: data)
-        template.id = UUID()
+        let file = try ChatTemplateFile.decode(from: data)
+        let template = ChatTemplate(
+            id: UUID(),
+            name: file.name,
+            avatar: file.avatar,
+            prompt: file.prompt,
+            inheritApplicationPrompt: file.inheritApplicationPrompt,
+        )
         addTemplate(template)
         return template
     }
 
     func exportTemplateData(_ template: ChatTemplate) throws -> Data {
+        if usesDataAreaForTemplates {
+            return try exportTemplateFileDataInDataArea(template)
+        }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .xml
         let data = try encoder.encode(template)
@@ -66,6 +84,10 @@ class ChatTemplateManager {
 
     func update(_ template: ChatTemplate) {
         assert(Thread.isMainThread)
+        if usesDataAreaForTemplates {
+            updateTemplateInDataArea(template)
+            return
+        }
         guard let record = sdb.template(with: template.id.uuidString) else { return addTemplate(template) }
         sdb.templateSave(record: makeRecord(from: template, existing: record, sortIndex: record.sortIndex, shouldMarkModified: true))
         reloadFromStorage()
@@ -73,6 +95,10 @@ class ChatTemplateManager {
 
     func remove(for itemIdentifier: ChatTemplate.ID) {
         assert(Thread.isMainThread)
+        if usesDataAreaForTemplates {
+            removeTemplateInDataArea(for: itemIdentifier)
+            return
+        }
         sdb.templateMarkDelete(identifier: itemIdentifier.uuidString)
         reloadFromStorage()
     }
@@ -80,11 +106,19 @@ class ChatTemplateManager {
     func reorderTemplates(_ orderedIDs: [ChatTemplate.ID]) {
         assert(Thread.isMainThread)
         guard !orderedIDs.isEmpty else { return }
+        if usesDataAreaForTemplates {
+            reorderTemplatesInDataArea(orderedIDs)
+            return
+        }
         sdb.templateReorder(orderedIDs.map(\.uuidString))
         reloadFromStorage()
     }
 
     func reloadFromStorage() {
+        if usesDataAreaForTemplates {
+            reloadFromDataArea()
+            return
+        }
         templates = OrderedDictionary(uniqueKeysWithValues: sdb.templateList().map(makeTemplate(from:)).map { ($0.id, $0) })
         Logger.model.infoFile("loaded \(templates.count) chat templates from storage")
     }

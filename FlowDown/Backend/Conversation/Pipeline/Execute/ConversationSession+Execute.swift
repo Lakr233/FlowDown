@@ -234,7 +234,7 @@ extension ConversationSession {
         var appended = false
         for case let mcpError as MCPError in errors {
             switch mcpError {
-            case .signInRequired, .clientIDRequired, .authorizationUnsupported:
+            case .signInRequired, .clientIDRequired, .authorizationUnsupported, .missingSecret:
                 if mcpAuthorizationHintsShown.insert(mcpError.localizedDescription).inserted {
                     appendNewMessage(role: .hint) { $0.update(\.document, to: mcpError.localizedDescription) }
                     appended = true

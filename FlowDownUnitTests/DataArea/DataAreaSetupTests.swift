@@ -121,15 +121,18 @@ struct DataAreaSetupTests {
             // Sync on again, with account A: reported, and posted from a queue (an observer on the main queue never waits
             // for a main thread that waits for the setup).
             let posted = DataAreaNotes<DataAreaRootChange>()
+            let received = DispatchSemaphore(value: 0)
             let observer = NotificationCenter.default.addObserver(forName: DataAreaSetup.rootDidChange, object: nil, queue: nil) { note in
-                if let change = note.object as? DataAreaRootChange, change.previous.identity == "local" { posted.add(change) }
+                if let change = note.object as? DataAreaRootChange, change.previous.identity == "local" {
+                    posted.add(change)
+                    received.signal()
+                }
             }
             defer { NotificationCenter.default.removeObserver(observer) }
             let back = try DataAreaSetup.run(environment: accountA, directories: sandbox.directories, versions: FakeVersionProvider())
             sandbox.track(back.area)
             #expect(back.rootChange?.current == first.state)
-            let deadline = Date().addingTimeInterval(10)
-            while posted.all.isEmpty, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+            _ = received.wait(timeout: .now() + .seconds(10))
             #expect(posted.all == [try #require(back.rootChange)])
         }
     }

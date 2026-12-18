@@ -108,11 +108,11 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
     public init(area: any DataArea) {
         conversationsURL = area.conversationsURL.standardizedFileURL
         deletedURL = area.deletedURL.standardizedFileURL
-        scanQueue = DispatchQueue(label: "wiki.qaq.flowdown.index-scanner.local.\(area.identity)", qos: .utility)
+        scanQueue = DispatchQueue(label: "wiki.qaq.flowdown.index-scanner.local.\(area.identity)", qos: .default)
         let opQueue = OperationQueue()
         opQueue.name = "wiki.qaq.flowdown.index-presenter.\(area.identity)"
         opQueue.maxConcurrentOperationCount = 1
-        opQueue.qualityOfService = .utility
+        opQueue.qualityOfService = .default
         presenterOperationQueue = opQueue
     }
 

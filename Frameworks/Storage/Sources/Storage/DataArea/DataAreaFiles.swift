@@ -38,6 +38,17 @@ public final class DataAreaQueue: @unchecked Sendable {
         }
     }
 
+    /// Serial background queue for one small-file kind (`Models/`, `MCP/`, `Templates/`).
+    public static func smallFiles(_ kind: SmallFileKind) -> DataAreaQueue {
+        let key = "small-files.\(kind.rawValue)"
+        return queues.withLock { queues in
+            if let queue = queues[key] { return queue }
+            let queue = DataAreaQueue(label: "wiki.qaq.flowdown.\(key)")
+            queues[key] = queue
+            return queue
+        }
+    }
+
     /// Whether the current code runs on this queue.
     public var isCurrent: Bool { DispatchQueue.getSpecific(key: Self.key) == ObjectIdentifier(self) }
 
@@ -377,7 +388,7 @@ public enum DataAreaFiles {
 /// references keep each presenter alive until `removeFilePresenter` returns, and calling `remove` before a queued `add`
 /// executes cancels registration without touching Foundation.
 enum DataAreaFilePresenterRegistry {
-    private static let queue = DispatchQueue(label: "wiki.qaq.flowdown.file-presenters", qos: .utility)
+    private static let queue = DispatchQueue(label: "wiki.qaq.flowdown.file-presenters", qos: .userInitiated)
 
     /// Retains a presenter across async dispatch so it never deallocates while registered with `NSFileCoordinator`.
     private final class Box: @unchecked Sendable {
