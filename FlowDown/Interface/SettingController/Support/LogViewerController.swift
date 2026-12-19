@@ -79,7 +79,7 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         navigationItem.rightBarButtonItem = MenuHost.barButtonItem(
             title: String(localized: "More Actions"),
             symbol: "ellipsis",
-            priority: .standard,
+            priority: .low,
             menu: pageMenuHost.barButtonMenu(
                 for: .page(.logViewer),
                 facts: { [weak self] in self?.logViewerFacts() ?? MenuFacts(hasLogs: false) },

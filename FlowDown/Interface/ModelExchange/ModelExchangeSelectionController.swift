@@ -88,8 +88,24 @@ final class ModelExchangeSelectionController: UIViewController, UITableViewDataS
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
-        navigationItem.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "xmark"), style: .plain, target: self, action: #selector(cancelTapped)).with { $0.title = String(localized: "Cancel") }
-        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "checkmark"), style: .done, target: self, action: #selector(confirmTapped)).with { $0.title = String(localized: "Done") }
+        let cancelItem = UIBarButtonItem.duoItem(
+            title: String(localized: "Cancel"),
+            symbol: "xmark",
+            priority: .high,
+        )
+        cancelItem.target = self
+        cancelItem.action = #selector(cancelTapped)
+        navigationItem.leftBarButtonItem = cancelItem
+
+        let doneItem = UIBarButtonItem.duoItem(
+            title: String(localized: "Done"),
+            symbol: "checkmark",
+            priority: .high,
+        )
+        doneItem.style = .done
+        doneItem.target = self
+        doneItem.action = #selector(confirmTapped)
+        navigationItem.rightBarButtonItem = doneItem
 
         let icon = UIImageView(image: UIImage(systemName: "square.and.arrow.up.badge.clock")).with {
             $0.preferredSymbolConfiguration = .init(pointSize: 32, weight: .regular)

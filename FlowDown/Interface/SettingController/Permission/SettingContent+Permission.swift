@@ -40,11 +40,17 @@ extension SettingController.SettingContent {
 
         override func viewDidLoad() {
             super.viewDidLoad()
-            navigationItem.rightBarButtonItem = .init(systemItem: .refresh, primaryAction: .init { [weak self] _ in
-                guard let self else { return }
-                updateValues()
-                Indicator.present(title: "Refreshed", referencingView: view)
-            })
+            navigationItem.rightBarButtonItem = UIBarButtonItem.duoItem(
+                title: String(localized: "Refresh"),
+                symbol: "arrow.clockwise",
+                accessibilityLabel: String(localized: "Refresh"),
+                priority: .standard,
+                primaryAction: UIAction { [weak self] _ in
+                    guard let self else { return }
+                    updateValues()
+                    Indicator.present(title: "Refreshed", referencingView: view)
+                },
+            )
         }
 
         override func setupContentViews() {

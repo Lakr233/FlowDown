@@ -45,6 +45,7 @@ class QuickSettingBar: EditorSectionView {
         buttons.forEach(scrollView.addSubview)
 
         toolsToggle.onValueChanged = { [weak self] in self?.editor?.handleToolsToggleChanged() }
+        toolsToggle.accessibilityLabel = String(localized: "Tools")
         terminateButton.iconView.image = UIImage(systemName: "stop.circle")?.withRenderingMode(.alwaysTemplate)
         terminateButton.isAccessibilityElement = true
         terminateButton.accessibilityLabel = NSLocalizedString("Terminate", comment: "")
@@ -128,7 +129,9 @@ class QuickSettingBar: EditorSectionView {
     func setModelName(_ name: String?, icon: UIImage? = nil) {
         defer { setNeedsLayout() }
         modelPicker.iconView.image = icon?.withRenderingMode(.alwaysTemplate) ?? Self.defaultModelIcon
-        modelPicker.textLabel.text = (name?.isEmpty == false) ? name : NSLocalizedString("No Model", comment: "")
+        let displayText = (name?.isEmpty == false) ? name : NSLocalizedString("No Model", comment: "")
+        modelPicker.textLabel.text = displayText
+        modelPicker.accessibilityLabel = displayText ?? String(localized: "Model")
     }
 
     func updateToolCallAvailability(_ availability: Bool) {

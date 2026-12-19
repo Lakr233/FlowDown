@@ -272,7 +272,7 @@ extension UIViewController {
         doneItem.action = doneSelector
         actionsItem.title = String(localized: "More Actions")
         actionsItem.accessibilityLabel = String(localized: "More Actions")
-        actionsItem.applyDuoPriority(.standard)
+        actionsItem.applyDuoPriority(.low)
         MenuHost.attachMenu(menu, to: actionsItem)
         return [doneItem, actionsItem]
     }

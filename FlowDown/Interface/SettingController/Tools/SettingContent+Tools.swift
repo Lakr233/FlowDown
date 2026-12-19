@@ -80,7 +80,7 @@ extension SettingController.SettingContent {
                 title: String(localized: "Add MCP Server"),
                 symbol: "plus",
                 accessibilityLabel: String(localized: "Add MCP Server"),
-                priority: .high,
+                priority: .standard,
             ) { [weak self] in
                 self?.createAddClientMenuItems() ?? []
             }

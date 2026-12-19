@@ -41,14 +41,28 @@ class InputEditor: EditorSectionView {
                 self?.editor?.openCamera()
             #endif
         }
+        bossButton.isAccessibilityElement = true
+        bossButton.accessibilityTraits = .button
+        #if targetEnvironment(macCatalyst)
+            bossButton.accessibilityLabel = String(localized: "File")
+        #else
+            bossButton.accessibilityLabel = String(localized: "Camera")
+        #endif
         voiceButton.tapAction = { [weak self] in self?.editor?.presentSpeechRecognition() }
+        voiceButton.isAccessibilityElement = true
+        voiceButton.accessibilityTraits = .button
+        voiceButton.accessibilityLabel = String(localized: "Speech Recognition")
         moreButton.tapAction = { [weak self] in
             self?.isControlPanelOpened.toggle()
             self?.setNeedsLayout()
             self?.toggleMore()
         }
+        moreButton.isAccessibilityElement = true
+        moreButton.accessibilityTraits = .button
+        moreButton.accessibilityLabel = String(localized: "More")
         sendButton.tapAction = { [weak self] in self?.editor?.submitValues() }
         sendButton.isAccessibilityElement = true
+        sendButton.accessibilityTraits = .button
         sendButton.accessibilityLabel = String(localized: "Send")
 
         textView.font = font

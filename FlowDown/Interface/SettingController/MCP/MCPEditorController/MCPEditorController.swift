@@ -6,7 +6,11 @@ import UIKit
 class MCPEditorController: SettingPageController {
     let serverId: ModelContextServer.ID
     var cancellables: Set<AnyCancellable> = []
-    let moreActionsBarItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), style: .plain, target: nil, action: nil)
+    let moreActionsBarItem = UIBarButtonItem.duoItem(
+        title: String(localized: "More Actions"),
+        symbol: "ellipsis",
+        priority: .low,
+    )
     lazy var menuHost = MenuHost.makeMCPServerHost(
         viewController: self,
         screen: .mcpEditorBar,

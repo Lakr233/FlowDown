@@ -11,7 +11,11 @@ class CloudModelEditorController: SettingPageController {
     weak var headerInfoView: ConfigurableInfoView?
     weak var responseFormatInfoView: ConfigurableInfoView?
     let serverModelListLoader = ServerModelListLoader()
-    let actionsBarItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), style: .plain, target: nil, action: nil)
+    let actionsBarItem = UIBarButtonItem.duoItem(
+        title: String(localized: "More Actions"),
+        symbol: "ellipsis",
+        priority: .low,
+    )
     lazy var menuHost = MenuHost.makeModelHost(
         viewController: self,
         screen: .modelEditorBar,

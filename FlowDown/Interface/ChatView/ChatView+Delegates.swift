@@ -169,6 +169,16 @@ extension ChatView: RichEditorView.Delegate {
         noteToolsChange(toolsEnabledBefore: before, selectionChanged: false)
     }
 
+    func toggleToolsFromMenu() {
+        guard !isReadOnlyMigrationFallback else { return }
+        let supportsTools = modelIdentifier().map(onRichEditorCheckIfModelSupportsToolCall) ?? false
+        guard supportsTools else { return }
+        applyToolsToggleChange { [weak self] next in
+            self?.editor.quickSettingBar.reloadToolsState(next)
+            self?.editor.publishNewEditorStatus()
+        }
+    }
+
     func applyToolSelectionChange(requestReload: (Bool) -> Void, change: () -> Bool) {
         let before = toolsToggleIsOn
         let turnedOn = change()

@@ -60,9 +60,9 @@ class EvaluationHistoryController: UIViewController, UITableViewDelegate, UIDocu
         title = String(localized: "Evaluation History")
         view.backgroundColor = .systemBackground
         navigationItem.rightBarButtonItems = [
-            EvaluationUI.barButton(symbol: "trash", title: String(localized: "Delete All"), tintColor: .systemRed, target: self, action: #selector(deleteAllTapped)),
+            EvaluationUI.barButton(symbol: "trash", title: String(localized: "Delete All"), tintColor: .systemRed, priority: .low, target: self, action: #selector(deleteAllTapped)),
             // A symbol lets the item join a vertical bar, the title labels it in the overflow menu.
-            EvaluationUI.barButton(symbol: "square.and.arrow.down", title: String(localized: "Import"), target: self, action: #selector(importTapped)),
+            EvaluationUI.barButton(symbol: "square.and.arrow.down", title: String(localized: "Import"), priority: .standard, target: self, action: #selector(importTapped)),
         ]
         view.addSubview(tableView)
         tableView.snp.makeConstraints { $0.edges.equalToSuperview() }

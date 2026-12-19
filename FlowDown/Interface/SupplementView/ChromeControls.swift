@@ -118,6 +118,7 @@ class SearchControllerOpenButton: UIButton {
     init() {
         super.init(frame: .zero)
         configureSidebarSymbol("magnifyingglass", action: #selector(didTap))
+        accessibilityLabel = String(localized: "Search Conversations")
     }
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
@@ -132,6 +133,7 @@ class SettingButton: UIButton {
     init() {
         super.init(frame: .zero)
         configureSidebarSymbol("gear", action: #selector(buttonAction))
+        accessibilityLabel = String(localized: "Settings")
     }
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }

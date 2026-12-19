@@ -43,6 +43,7 @@ final class MenuHost {
     var imageProvider: ((MenuPlanItem) -> UIImage?)?
     var performer: (MenuPlanItem, MenuSubject) -> Void
     var resolvePending: (([MenuActionID], MenuSubject) async -> [MenuPlanNode])?
+    var confirmationPresenter: ((MenuConfirmation, @escaping @MainActor () -> Void) -> Bool)?
 
     private(set) var isShowingContextMenu = false
     private(set) var openContextMenuID: MenuItemID?
@@ -126,6 +127,9 @@ final class MenuHost {
         _ confirmation: MenuConfirmation,
         onConfirm: @escaping @MainActor () -> Void,
     ) -> Bool {
+        if let confirmationPresenter {
+            return confirmationPresenter(confirmation, onConfirm)
+        }
         let alert = AlertViewController(
             title: String.LocalizationValue("\(confirmation.title)"),
             message: String.LocalizationValue("\(confirmation.message)"),
@@ -146,8 +150,9 @@ final class MenuHost {
     func execute(_ item: MenuPlanItem, subject: MenuSubject) {
         guard !item.isDisabled else { return }
         if item.confirms, let confirmation = item.confirmation {
-            presentConfirmation(confirmation) { [weak self] in
-                self?.performer(item, subject)
+            let perform = performer
+            presentConfirmation(confirmation) {
+                perform(item, subject)
             }
         } else {
             performer(item, subject)

@@ -37,7 +37,7 @@ final class EvaluationCaseDetailController: StackScrollController {
             title: String(localized: "Actions"),
             symbol: "ellipsis",
             accessibilityLabel: String(localized: "Actions"),
-            priority: .standard,
+            priority: .low,
             menu: caseMenuHost.barButtonMenu(
                 subject: { [weak self] in
                     guard let self else { return nil }
