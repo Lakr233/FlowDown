@@ -18,6 +18,8 @@ enum MenuPlanner {
             return planMessageAttachment(ref, facts: facts)
         case let .toolAttachments(_, _, imageCount):
             return planToolAttachments(imageCount: imageCount)
+        case let .traceSearchSource(ref):
+            return planTraceSearchSource(ref)
         case let .model(ref):
             return planModel(ref, place: place, surface: surface)
         case let .chatTemplate(ref):
@@ -321,6 +323,19 @@ enum MenuPlanner {
             group1.append(.item(MenuLayout.item(.addAttachmentToInput)))
         }
         return MenuPlan(header: ref.fileName, sections: [group1])
+    }
+
+    private static func planTraceSearchSource(_ ref: MenuTraceSourceRef) -> MenuPlan {
+        let header = ref.host.isEmpty ? nil : ref.host
+        guard ref.opensInBrowser else {
+            return MenuPlan(header: header, sections: [[.item(MenuLayout.item(.shareTraceSource))]])
+        }
+        let group: [MenuPlanNode] = [
+            .item(MenuLayout.item(.viewTraceSource)),
+            .item(MenuLayout.item(.shareTraceSource)),
+            .item(MenuLayout.item(.openTraceSourceInBrowser)),
+        ]
+        return MenuPlan(header: header, sections: [group])
     }
 
     // MARK: - Model

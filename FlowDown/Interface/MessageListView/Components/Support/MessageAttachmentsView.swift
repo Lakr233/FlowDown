@@ -73,10 +73,26 @@ final class MessageImageGrid: UIView {
     private static let maximumWidth: CGFloat = 540
 
     var onPreview: ((Item) -> Void)?
+    var menuContext: MessageAttachmentMenuContext? {
+        didSet {
+            if oldValue == nil, menuContext == nil { return }
+            if let menuContext,
+               oldValue?.hasSameScope(as: menuContext) == true,
+               tileInteractions.count == tiles.count
+            {
+                for interaction in tileInteractions {
+                    interaction.context = menuContext
+                }
+                return
+            }
+            updateTileInteractions()
+        }
+    }
     var maximumSize: CGSize = .zero { didSet { if maximumSize != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
     private var items: [Item] = []
-    private var tiles: [UIButton] = []
+    private(set) var tiles: [UIButton] = []
+    private(set) var tileInteractions: [MessageAttachmentTileInteraction] = []
     private var aspectRatios: [CGFloat] = []
     private var pixelSizes: [CGSize?] = []
     private let background = MessageAccentGradientView()
@@ -94,8 +110,16 @@ final class MessageImageGrid: UIView {
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
     func show(_ images: [Item]) {
-        guard images.map(\.id) != items.map(\.id) else { return }
+        guard images.map(\.id) != items.map(\.id) else {
+            let interactionsMatch = (menuContext == nil && tileInteractions.isEmpty)
+                || (menuContext != nil && tileInteractions.count == tiles.count)
+            if !interactionsMatch {
+                updateTileInteractions()
+            }
+            return
+        }
         items = images
+        detachTileInteractions()
         tiles.forEach { $0.removeFromSuperview() }
         tiles = []
         let previews = MessageAttachmentPreviews.shared
@@ -114,7 +138,32 @@ final class MessageImageGrid: UIView {
             content.addSubview(tile)
             tiles.append(tile)
         }
+        updateTileInteractions()
         setNeedsLayout()
+    }
+
+    private func detachTileInteractions() {
+        for (tile, interaction) in zip(tiles, tileInteractions) {
+            interaction.detach(from: tile)
+        }
+        tileInteractions.removeAll()
+    }
+
+    private func updateTileInteractions() {
+        detachTileInteractions()
+        guard let menuContext else { return }
+        for (tile, item) in zip(tiles, items) {
+            let interaction = MessageAttachmentTileInteraction(
+                tileView: tile,
+                item: item,
+                context: menuContext,
+                onPreview: { [weak self] previewItem in
+                    self?.onPreview?(previewItem)
+                },
+            )
+            interaction.attach(to: tile)
+            tileInteractions.append(interaction)
+        }
     }
 
     override func layoutSubviews() {
@@ -153,10 +202,26 @@ final class MessageAttachmentsView: UIView {
 
     var alignment: Alignment = .trailing { didSet { if alignment != oldValue { setNeedsLayout() } } }
     var onPreview: ((Item) -> Void)?
+    var menuContext: MessageAttachmentMenuContext? {
+        didSet {
+            if oldValue == nil, menuContext == nil { return }
+            grid.menuContext = menuContext
+            if let menuContext, oldValue?.hasSameScope(as: menuContext) == true {
+                fileMenuCoordinator.updateContext(menuContext) { [weak self] item in
+                    self?.onPreview?(item)
+                }
+            } else {
+                fileMenuCoordinator.configure(bar: filesBar, context: menuContext) { [weak self] item in
+                    self?.onPreview?(item)
+                }
+            }
+        }
+    }
     var previewHeightLimit: CGFloat = 0 { didSet { if previewHeightLimit != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
     private let grid = MessageImageGrid()
-    private let filesBar = AttachmentsBar().with {
+    private let fileMenuCoordinator = MessageAttachmentsFileBarMenuCoordinator()
+    let filesBar = AttachmentsBar().with {
         $0.translatesAutoresizingMaskIntoConstraints = true
         $0.inset = .zero
         $0.collectionViewLayout.sectionInset = .zero

@@ -251,7 +251,18 @@ final class TraceController: UITableViewController {
 final class TraceSearchController: UITableViewController {
     private static let cellIdentifier = "Row"
     let stepID: String
-    private var search: TraceSearch
+    private(set) var search: TraceSearch
+    private var pendingSearch: TraceSearch?
+
+    private(set) lazy var menuHost: MenuHost = MenuHost.makeTraceSearchHost(viewController: self) { [weak self] ref in
+        guard let self else { return nil }
+        if let indexPath = indexPath(for: MenuItemID.traceSource(ref.id)),
+           let cell = tableView.cellForRow(at: indexPath)
+        {
+            return cell
+        }
+        return tableView
+    }
 
     init(stepID: String, search: TraceSearch, title: String) {
         self.stepID = stepID
@@ -268,6 +279,24 @@ final class TraceSearchController: UITableViewController {
     }
 
     func show(_ search: TraceSearch) {
+        if menuHost.isShowingContextMenu {
+            pendingSearch = search
+            let sourceURLs = Set(search.sources.map(\.url.absoluteString))
+            menuHost.dismissContextMenu(in: tableView) { itemID in
+                sourceURLs.contains(itemID.payload)
+            }
+            menuHost.afterContextMenuCloses { [weak self] in
+                guard let self, let pending = pendingSearch else { return }
+                pendingSearch = nil
+                applySearch(pending)
+            }
+            return
+        }
+        pendingSearch = nil
+        applySearch(search)
+    }
+
+    private func applySearch(_ search: TraceSearch) {
         guard search != self.search else { return }
         self.search = search
         if isViewLoaded { tableView.reloadData() }
@@ -292,10 +321,17 @@ final class TraceSearchController: UITableViewController {
             content.secondaryTextProperties.color = .secondaryLabel
             cell.selectionStyle = .default
             cell.accessibilityTraits = .link
+            let ref = traceSourceRef(for: source)
+            cell.accessibilityCustomActions = menuHost.accessibilityCustomActions(
+                for: .traceSearchSource(ref),
+                facts: MenuFacts(),
+                excludingPrimary: .viewTraceSource,
+            )
         } else {
             content.text = search.queries[indexPath.row]
             cell.selectionStyle = .none
             cell.accessibilityTraits = .staticText
+            cell.accessibilityCustomActions = nil
         }
         cell.contentConfiguration = content
         return cell
@@ -307,22 +343,69 @@ final class TraceSearchController: UITableViewController {
         if let source = source(at: indexPath), source.url.isWebLink { Indicator.present(source.url, referencedView: tableView) }
     }
 
-    override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
+    override func tableView(
+        _: UITableView,
+        contextMenuConfigurationForRowAt indexPath: IndexPath,
+        point _: CGPoint,
+    ) -> UIContextMenuConfiguration? {
         guard let source = source(at: indexPath) else { return nil }
+        let ref = traceSourceRef(for: source)
+        return menuHost.contextMenuConfiguration(
+            for: .traceSearchSource(ref),
+            id: MenuItemID.traceSource(ref.id),
+            facts: { MenuFacts() },
+        )
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration,
+    ) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration,
+    ) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    override func tableView(
+        _: UITableView,
+        willDisplayContextMenu configuration: UIContextMenuConfiguration,
+        animator _: (any UIContextMenuInteractionAnimating)?,
+    ) {
+        menuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    override func tableView(
+        _: UITableView,
+        willEndContextMenuInteraction _: UIContextMenuConfiguration,
+        animator _: (any UIContextMenuInteractionAnimating)?,
+    ) {
+        menuHost.contextMenuWillEnd()
+    }
+
+    private func traceSourceRef(for source: Message.WebSearchStatus.SearchResult) -> MenuTraceSourceRef {
         // Only web addresses open; anything else could route back into this or another app.
-        let opensInBrowser = source.url.isWebLink
-        return UIContextMenuConfiguration(actionProvider: { [weak self, weak tableView] _ in
-            let share = UIAction(title: String(localized: "Share"), image: UIImage(systemName: "square.and.arrow.up")) { _ in
-                guard let anchor = tableView?.cellForRow(at: indexPath) ?? self?.view else { return }
-                DisposableExporter(data: Data(source.url.absoluteString.utf8), pathExtension: "txt").run(anchor: anchor, mode: .text)
-            }
-            guard opensInBrowser else { return UIMenu(title: source.url.host ?? "", children: [share]) }
-            return UIMenu(title: source.url.host ?? "", children: [
-                UIAction(title: String(localized: "View"), image: UIImage(systemName: "eye")) { _ in Indicator.present(source.url, referencedView: tableView) },
-                share,
-                UIAction(title: String(localized: "Open in Default Browser"), image: UIImage(systemName: "safari")) { _ in UIApplication.shared.open(source.url) },
-            ])
-        })
+        MenuTraceSourceRef(
+            id: source.url.absoluteString,
+            host: source.url.host ?? "",
+            urlString: source.url.absoluteString,
+            opensInBrowser: source.url.isWebLink,
+        )
+    }
+
+    private func indexPath(for itemID: MenuItemID) -> IndexPath? {
+        guard itemID.kind == "traceSource",
+              let row = search.sources.firstIndex(where: { $0.url.absoluteString == itemID.payload })
+        else { return nil }
+        return IndexPath(row: row, section: 1)
     }
 
     private func source(at indexPath: IndexPath) -> Message.WebSearchStatus.SearchResult? {

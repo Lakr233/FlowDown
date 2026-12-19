@@ -37,6 +37,10 @@ final class AiMessageView: MessageListRowView {
     private var representedIsStreaming = false
     var attachmentHeightLimit: CGFloat = 0 { didSet { if attachmentHeightLimit != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
+    var attachmentMenuContext: MessageAttachmentMenuContext? {
+        get { attachmentsView.menuContext }
+        set { attachmentsView.menuContext = newValue }
+    }
     var onOpenPreviousVersions: (() -> Void)?
 
     override func setup() {
@@ -160,6 +164,7 @@ final class AiMessageView: MessageListRowView {
         hasText = true
         markdownView.isHidden = false
         attachments = []
+        attachmentsView.menuContext = nil
         attachmentsView.show([], animated: false)
         attachmentsView.isHidden = true
         previewDataSource = nil
@@ -296,6 +301,10 @@ final class ToolAttachmentsView: MessageListRowView {
 
     var attachmentHeightLimit: CGFloat = 0 { didSet { if attachmentHeightLimit != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
+    var attachmentMenuContext: MessageAttachmentMenuContext? {
+        get { attachmentsView.menuContext }
+        set { attachmentsView.menuContext = newValue }
+    }
 
     override func setup() {
         attachmentsView.onPreview = { [weak self] item in
@@ -308,6 +317,7 @@ final class ToolAttachmentsView: MessageListRowView {
         super.prepareForReuse()
         shownID = nil
         items = []
+        attachmentsView.menuContext = nil
         attachmentsView.show([], animated: false)
         previewDataSource = nil
     }

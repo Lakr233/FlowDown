@@ -418,6 +418,49 @@ struct MenuPlannerOutlineTests {
             facts: MenuFacts(),
         )
         #expect(readOnlyTilePlan.outline == "«diagram.png» [Quick Look|Copy Image|Share]")
+
+        let webTraceSource = MenuTraceSourceRef(
+            id: "https://example.com/article",
+            host: "example.com",
+            urlString: "https://example.com/article",
+            opensInBrowser: true,
+        )
+        let webTracePlan = MenuPlanner.plan(
+            subject: .traceSearchSource(webTraceSource),
+            place: MenuPlace(screen: .traceSearchRow),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(webTracePlan.outline == "«example.com» [View|Share|Open in Default Browser]")
+
+        let nonWebTraceSource = MenuTraceSourceRef(
+            id: "flowdown://chat/123",
+            host: "chat",
+            urlString: "flowdown://chat/123",
+            opensInBrowser: false,
+        )
+        let nonWebTracePlan = MenuPlanner.plan(
+            subject: .traceSearchSource(nonWebTraceSource),
+            place: MenuPlace(screen: .traceSearchRow),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(nonWebTracePlan.outline == "«chat» [Share]")
+
+        let hostlessTraceSource = MenuTraceSourceRef(
+            id: "mailto:test@example.com",
+            host: "",
+            urlString: "mailto:test@example.com",
+            opensInBrowser: false,
+        )
+        let hostlessTracePlan = MenuPlanner.plan(
+            subject: .traceSearchSource(hostlessTraceSource),
+            place: MenuPlace(screen: .traceSearchRow),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(hostlessTracePlan.header == nil)
+        #expect(hostlessTracePlan.outline == "[Share]")
     }
 
     // MARK: - Settings, Evaluations & Logs

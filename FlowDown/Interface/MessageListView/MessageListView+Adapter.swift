@@ -36,6 +36,7 @@ extension MessageListView {
                 configure: { list, row, p in
                     row.attachmentHeightLimit = list.attachmentPreviewHeightLimit
                     row.displayScale = list.attachmentDisplayScale
+                    row.attachmentMenuContext = list.attachmentMenuContext(for: p.0.id)
                     row.show(p.0, attachments: p.1)
                 },
             )
@@ -57,6 +58,7 @@ extension MessageListView {
                 configure: { list, row, p in
                     row.attachmentHeightLimit = list.attachmentPreviewHeightLimit
                     row.displayScale = list.attachmentDisplayScale
+                    row.attachmentMenuContext = list.attachmentMenuContext(for: p.0)
                     row.show(p.1, for: p.0)
                 },
             )
@@ -84,6 +86,7 @@ extension MessageListView {
                     prepare(row, for: entry)
                     row.attachmentHeightLimit = attachmentPreviewHeightLimit
                     row.displayScale = attachmentDisplayScale
+                    row.attachmentMenuContext = attachmentMenuContext(for: messageID)
                     let package = message.content.isEmpty ? nil : markdownPackageCache.package(for: message, theme: theme)
                     row.setMarkdownPackage(package, for: messageID, isStreaming: message.isStreaming)
                     row.setAttachments(attachments.items, for: messageID)
@@ -194,6 +197,11 @@ extension MessageListView {
             let pointInList = listView.convert(pointInRow, from: rowView.contentView)
             return hasActivatedEventOnLabel(location: pointInList) ? nil : contextMenu(for: entry, referenceView: rowView)
         }
+        if session != nil {
+            rowView.accessibilityCustomActions = accessibilityCustomActions(for: entry)
+        } else {
+            rowView.accessibilityCustomActions = nil
+        }
     }
 
     private func hasActivatedEventOnLabel(location: CGPoint) -> Bool {
@@ -211,23 +219,81 @@ extension MessageListView {
     }
 
     func contextMenu(for entry: Entry, referenceView: UIView?) -> UIMenu? {
-        switch entry {
-        case let .userContent(id, rep, _), let .aiContent(id, rep, _), let .error(id, rep, _):
-            buildMenu(for: id, representation: rep, referenceView: referenceView)
-        case .toolAttachments:
-            buildToolAttachmentsMenu(referenceView: referenceView)
-        default: nil
+        guard let resolved = MessageMenuExecutor.subjectAndFacts(for: entry, in: self) else {
+            return nil
         }
+        if let referenceView, let messageID = referenceMessageID(for: entry) {
+            lastContextMenuReference = (messageID, WeakViewBox(referenceView))
+        }
+        messageMenuHost.place = resolved.place
+        let plan = MenuPlanner.plan(
+            subject: resolved.subject,
+            place: resolved.place,
+            surface: .contextMenu,
+            facts: resolved.facts,
+        )
+        guard !plan.isEmpty else { return nil }
+        return messageMenuHost.makeRenderer(for: resolved.subject).menu(for: plan)
     }
 
-    private func buildToolAttachmentsMenu(referenceView: UIView?) -> UIMenu {
-        UIMenu(children: [
-            UIAction(title: String(localized: "Copy as Image"), image: UIImage(systemName: "text.below.photo")) { [weak self] _ in
-                guard let self, let rowView = referenceView else { return }
-                UIPasteboard.general.image = Self.image(ofRow: rowView)
-                Indicator.present(title: "Copied", preset: .done, referencingView: self)
+    func accessibilityCustomActions(for entry: Entry) -> [UIAccessibilityCustomAction] {
+        guard let resolved = MessageMenuExecutor.subjectAndFacts(for: entry, in: self) else {
+            return []
+        }
+        messageMenuHost.place = resolved.place
+        return messageMenuHost.accessibilityCustomActions(
+            for: resolved.subject,
+            facts: resolved.facts,
+        )
+    }
+
+    func findRichEditor() -> RichEditorView? {
+        if let chatView = ancestor(of: ChatView.self) {
+            return chatView.editor
+        }
+        var editor: RichEditorView?
+        window?.walkDescendants { view in
+            guard let found = view as? RichEditorView else { return false }
+            editor = found
+            return true
+        }
+        return editor
+    }
+
+    func resolvedReferenceView(for messageID: Message.ID, entryID: String) -> UIView? {
+        if let cached = lastContextMenuReference, cached.id == messageID, let view = cached.view.view {
+            return view
+        }
+        return listView.rowView(for: entryID)
+    }
+
+    func attachmentMenuContext(for messageID: Message.ID) -> MessageAttachmentMenuContext {
+        let isReadOnly = MessageMenuExecutor.isSessionReadOnly(session)
+        let conversationID = session?.id ?? ""
+        return MessageAttachmentMenuContext(
+            messageID: messageID,
+            conversationID: conversationID,
+            isFailedMigrationReadOnly: isReadOnly,
+            onAddToInput: { [weak self] item in
+                guard let self,
+                      !MessageMenuExecutor.isSessionReadOnly(session),
+                      let editor = findRichEditor()
+                else { return }
+                if editor.importMessageAttachment(item) != nil {
+                    Indicator.present(title: "Added", preset: .done, referencingView: self)
+                }
             },
-        ])
+            viewControllerProvider: { [weak self] in self?.parentViewController },
+        )
+    }
+
+    private func referenceMessageID(for entry: Entry) -> Message.ID? {
+        switch entry {
+        case let .userContent(id, _, _), let .aiContent(id, _, _), let .error(id, _, _), let .toolAttachments(id, _):
+            return id
+        default:
+            return nil
+        }
     }
 
     private func presentErrorDetails(_ details: String, from sourceView: UIView, at sourceRect: CGRect) {
@@ -291,100 +357,7 @@ extension MessageListView {
             }
             holder.modalPresentationStyle = .formSheet
         #endif
-        parentViewController?.present(holder, animated: true)
-    }
-
-    private func buildMenu(for messageIdentifier: Message.ID, representation: MessageRepresentation, referenceView: UIView?) -> UIMenu {
-        func action(_ title: String, icon: String, destructive: Bool = false, handler: @escaping () -> Void) -> UIAction {
-            UIAction(title: title, image: UIImage(systemName: icon), attributes: destructive ? .destructive : []) { _ in handler() }
-        }
-        var retryActions: [UIAction] = []
-        if let message = session.message(for: messageIdentifier) {
-            if (message.role == .user || message.role == .assistant), session.nearestUserMessage(beforeOrEqual: messageIdentifier) != nil {
-                retryActions.append(action(String(localized: "Retry"), icon: "arrow.clockwise") { [weak self] in
-                    self?.session.retry(byClearAfter: messageIdentifier)
-                })
-            }
-            if message.role == .user {
-                var editor: RichEditorView?
-                window?.walkDescendants { view in
-                    guard let found = view as? RichEditorView else { return false }
-                    editor = found
-                    return true
-                }
-                if let editor {
-                    retryActions.append(action(String(localized: "Redo (Edit)"), icon: "arrow.clockwise") { [weak self] in
-                        guard let self else { return }
-                        let attachments = session.attachments(for: messageIdentifier).compactMap(\.editorAttachment).map {
-                            RichEditorView.Object.Attachment(type: $0.type, name: $0.name, previewImage: $0.previewImage, imageRepresentation: $0.imageRepresentation, textRepresentation: $0.textRepresentation, storageSuffix: $0.storageSuffix)
-                        }
-                        editor.refill(withText: message.document, attachments: attachments)
-                        session.noteResending(messageIdentifier)
-                        session.deleteCurrentAndAfter(messageIdentifier: messageIdentifier)
-                        Task { @MainActor in editor.focus() }
-                    })
-                }
-            }
-        }
-        let hasText = !representation.content.isEmpty
-        var topLevel: [UIMenuElement] = [
-            UIMenu(options: [.displayInline], children: retryActions),
-        ]
-        if hasText {
-            let rewriteActions = RewriteAction.allCases.map { rewrite in
-                UIAction(title: rewrite.title, image: rewrite.icon) { [weak self] _ in
-                    if let self { rewrite.send(to: session, message: messageIdentifier, bindView: self) }
-                }
-            }
-            topLevel.append(UIMenu(options: [.displayInline], children: [
-                action(String(localized: "Copy"), icon: "doc.on.doc") {
-                    UIPasteboard.general.string = representation.content
-                    Indicator.present(title: "Copied", preset: .done, referencingView: self)
-                },
-                action(String(localized: "View Raw"), icon: "eye") { [weak self] in
-                    self?.presentAndReturnDetailCodeController(code: .init(string: representation.content), language: "markdown", title: String(localized: "Raw Content"))
-                },
-            ]))
-            topLevel.append(UIMenu(title: String(localized: "Rewrite"), image: UIImage(systemName: "arrow.uturn.left"), children: rewriteActions))
-        }
-        var moreSections: [UIMenuElement] = [
-            UIMenu(title: String(localized: "More"), options: [.displayInline], children: [
-                action(String(localized: "Copy as Image"), icon: "text.below.photo") { [weak self] in
-                    guard let self, let rowView = referenceView else { return }
-                    UIPasteboard.general.image = Self.image(ofRow: rowView)
-                    Indicator.present(title: "Copied", preset: .done, referencingView: self)
-                },
-            ]),
-        ]
-        if hasText {
-            moreSections.append(UIMenu(options: [.displayInline], children: [
-                action(String(localized: "Edit"), icon: "pencil") { [weak self] in
-                    let viewer = self?.presentAndReturnDetailCodeController(code: .init(string: representation.content), language: "markdown", title: String(localized: "Edit"))
-                    guard let viewer = viewer as? CodeEditorController else {
-                        assertionFailure()
-                        return
-                    }
-                    viewer.collectEditedContent { [weak self] text in
-                        Logger.ui.infoFile("edited \(messageIdentifier) content: \(text)")
-                        self?.session?.update(messageIdentifier: messageIdentifier, content: text)
-                    }
-                },
-                action(String(localized: "Share"), icon: "doc.on.doc") { [weak self] in
-                    guard let self else { return }
-                    DisposableExporter(data: Data(representation.content.utf8), pathExtension: "txt").run(anchor: referenceView ?? self, mode: .text)
-                },
-            ]))
-        }
-        moreSections.append(UIMenu(options: [.displayInline], children: [
-            action(String(localized: "Delete"), icon: "trash", destructive: true) { [weak self] in
-                self?.session.delete(messageIdentifier: messageIdentifier)
-            },
-            action(String(localized: "Delete w/ After"), icon: "trash", destructive: true) { [weak self] in
-                self?.session?.deleteCurrentAndAfter(messageIdentifier: messageIdentifier)
-            },
-        ]))
-        topLevel.append(UIMenu(title: String(localized: "More"), image: UIImage(systemName: "ellipsis.circle"), children: moreSections))
-        return UIMenu(children: topLevel)
+        parentViewController?.presentOnTop(holder, animated: true)
     }
 
     @discardableResult

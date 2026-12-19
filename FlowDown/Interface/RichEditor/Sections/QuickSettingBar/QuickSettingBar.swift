@@ -57,28 +57,37 @@ class QuickSettingBar: EditorSectionView {
         }
 
         setModelName(nil)
-        modelPicker.showsMenuAsPrimaryAction = true
-        modelPicker.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] completion in
-            guard let self else {
-                completion([])
-                return
-            }
+        MenuHost.attachDeferredButtonMenu(to: modelPicker) { [weak self] in
+            guard let self else { return [] }
             scrollView.doWithAnimation { self.scrollView.contentOffset.x = 0 }
-            completion(editor?.delegate?.onRichEditorBuildModelSelectionMenu { [weak self] in self?.editor?.updateModelinfoFile() } ?? [])
-        }])
-
-        var requestReload: ((Bool) -> Void)!
-        requestReload = { [weak self] input in
-            Self.toolsEnabledValue = input
-            self?.toolsToggle.isOn = input
-            self?.toolsToggle.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] provider in
-                provider(self?.editor?.delegate?.onRichEditorBuildAlternativeToolsMenu(isEnabled: self?.toolsToggle.isOn ?? false, requestReload: requestReload) ?? [])
-            }])
+            return editor?.delegate?.onRichEditorBuildModelSelectionMenu { [weak self] in
+                self?.editor?.updateModelinfoFile()
+            } ?? []
         }
-        requestReload(Self.toolsEnabledValue)
-        toolsToggle.showsMenuAsPrimaryAction = true
+
+        toolsToggle.isOn = Self.toolsEnabledValue
+        MenuHost.attachDeferredButtonMenu(to: toolsToggle) { [weak self] in
+            self?.buildToolsMenuElements() ?? []
+        }
         heightPublisher.send(computedHeight)
         updateToolCallAvailability(false)
+    }
+
+    private func buildToolsMenuElements() -> [UIMenuElement] {
+        editor?.delegate?.onRichEditorBuildAlternativeToolsMenu(
+            isEnabled: toolsToggle.isOn,
+            requestReload: { [weak self] input in
+                self?.reloadToolsState(input)
+            },
+        ) ?? []
+    }
+
+    func reloadToolsState(_ input: Bool) {
+        Self.toolsEnabledValue = input
+        toolsToggle.isOn = input
+        MenuHost.refreshVisibleButtonMenu(on: toolsToggle) { [weak self] in
+            self?.buildToolsMenuElements() ?? []
+        }
     }
 
     override func layoutSubviews() {

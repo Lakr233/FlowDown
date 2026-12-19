@@ -104,6 +104,10 @@ extension ChatView: RichEditorView.Delegate {
         ModelManager.shared.modelCapabilities(identifier: modelIdentifier).contains(.tool)
     }
 
+    func onRichEditorIsReadOnly() -> Bool {
+        isReadOnlyMigrationFallback
+    }
+
     func onRichEditorBuildModelSelectionMenu(completion: @escaping () -> Void) -> [UIMenuElement] {
         guard conversationIdentifier != nil else { return [] }
         return ModelManager.shared.buildModelSelectionMenu(currentSelection: modelIdentifier()) { id in
@@ -198,5 +202,39 @@ extension ChatView: RichEditorView.Delegate {
         Logger.model.infoFile("offloaded model to session: \(id)")
         Logger.model.debugFile("chat: \(ModelManager.shared.modelName(identifier: session.models.chat))")
         Logger.model.debugFile("task: \(ModelManager.shared.modelName(identifier: session.models.auxiliary))")
+    }
+}
+
+extension ChatView: UIDropInteractionDelegate {
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        guard !isReadOnlyMigrationFallback, !editor.toolApproval.isPresenting else { return false }
+        return editor.dropInteraction(interaction, canHandle: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        guard !isReadOnlyMigrationFallback, !editor.toolApproval.isPresenting else {
+            return UIDropProposal(operation: .forbidden)
+        }
+        return editor.dropInteraction(interaction, sessionDidUpdate: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnter session: UIDropSession) {
+        editor.dropInteraction(interaction, sessionDidEnter: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
+        editor.dropInteraction(interaction, sessionDidExit: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
+        editor.dropInteraction(interaction, sessionDidEnd: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+        guard !isReadOnlyMigrationFallback, !editor.toolApproval.isPresenting else {
+            editor.dropInteraction(interaction, sessionDidEnd: session)
+            return
+        }
+        editor.dropInteraction(interaction, performDrop: session)
     }
 }

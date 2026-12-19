@@ -95,6 +95,7 @@ class ChatView: UIView {
 
         editor.handlerColor = handlerColor
         editor.delegate = self
+        addInteraction(UIDropInteraction(delegate: self))
         editor.toolApproval.onDecision = { [weak self] request, decision in
             if let self, let id = conversationIdentifier { sessionManager.session(for: id).toolApprovalGate.resolve(request.id, with: decision) }
         }

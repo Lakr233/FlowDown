@@ -9,6 +9,7 @@ struct MenuPlace: Hashable, Sendable {
         case messageRow
         case messageAttachmentTile
         case toolAttachmentsRow
+        case traceSearchRow
         case inputQuickBar
         case modelListRow
         case modelListBar
