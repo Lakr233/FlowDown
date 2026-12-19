@@ -490,6 +490,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 applyStateSnapshot(result.state, for: area)
             }
             await SmallFilesCoordinator.shared.reloadNow()
+            if let reconciler {
+                await reconciler.drain()
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
             await MainActor.run {
                 ConversationManager.shared.scanAll()
                 DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
@@ -542,6 +548,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 applyStateSnapshot(result.state, for: area)
             }
             await SmallFilesCoordinator.shared.reloadNow()
+            if let reconciler {
+                await reconciler.drain()
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
 
             let recoveredIds = previouslyFailedConvIds.subtracting(result.state.failedConversationIds)
             await MainActor.run {

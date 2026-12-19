@@ -52,7 +52,9 @@ struct ConversationIndexAppTests {
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
         let originalAccessProbe = DataAreaFiles.accessProbe
+        let originalAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
 
+        ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
         ConversationSessionManager.usesConversationFile = { true }
         ConversationManager.prepareDataAreaAtLaunch = {}
@@ -70,6 +72,7 @@ struct ConversationIndexAppTests {
             ConversationManager.shared.files.activeReconciler?.stopAndWait()
             ConversationManager.shared.files.reset()
             ChatSelection.shared.select(.none)
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = originalAutoCreate
             ConversationManager.shared.scanAll()
         }
 

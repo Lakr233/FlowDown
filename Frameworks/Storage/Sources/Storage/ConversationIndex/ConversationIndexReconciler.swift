@@ -144,6 +144,13 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         await DataAreaFilePresenterRegistry.waitForPendingOperationsAsync()
     }
 
+    /// Waits for all work already queued on the reconciler queue (such as `reconcilePackage` calls) to complete.
+    public func drain() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
     /// Performs an on-demand scan and reconciliation on the reconciler queue (off main thread).
     @discardableResult
     public func reconcileNow(progressive: Bool? = nil) -> ReconcileStats {
