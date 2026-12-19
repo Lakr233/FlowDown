@@ -503,6 +503,9 @@ struct DataAreaMigrationAppTests {
                     $0.update(\.isFavorite, to: true)
                     $0.update(\.icon, to: ConversationIcon.data(emoji: "🚀"))
                 }
+                // `describeConversationOnQueue` runs on-demand migration on `DataAreaQueue.conversation` (hop 1)
+                // and then enqueues `FDConvStore.describe` onto the same serial queue (hop 2); drain both hops.
+                await DataAreaQueue.drainAllQueues()
                 await DataAreaQueue.drainAllQueues()
                 let editPkg = ConversationPackage.packageURL(
                     root: area.conversationsURL,
