@@ -37,8 +37,10 @@ extension UIViewController {
 @MainActor
 final class MenuHost {
     weak var viewController: UIViewController?
+    var viewControllerProvider: (@MainActor () -> UIViewController?)?
     var place: MenuPlace
     var deferredFactory: MenuRenderer.DeferredFactory
+    var imageProvider: ((MenuPlanItem) -> UIImage?)?
     var performer: (MenuPlanItem, MenuSubject) -> Void
     var resolvePending: (([MenuActionID], MenuSubject) async -> [MenuPlanNode])?
 
@@ -46,16 +48,24 @@ final class MenuHost {
     private(set) var openContextMenuID: MenuItemID?
     private var afterCloseQueue: [@MainActor () -> Void] = []
 
+    var resolvedViewController: UIViewController? {
+        viewController ?? viewControllerProvider?()
+    }
+
     init(
         viewController: UIViewController? = nil,
+        viewControllerProvider: (@MainActor () -> UIViewController?)? = nil,
         place: MenuPlace,
         deferredFactory: MenuRenderer.DeferredFactory? = nil,
+        imageProvider: ((MenuPlanItem) -> UIImage?)? = nil,
         performer: @escaping (MenuPlanItem, MenuSubject) -> Void = { _, _ in },
         resolvePending: (([MenuActionID], MenuSubject) async -> [MenuPlanNode])? = nil,
     ) {
         self.viewController = viewController
+        self.viewControllerProvider = viewControllerProvider
         self.place = place
         self.deferredFactory = deferredFactory ?? MenuRenderer.uncached
+        self.imageProvider = imageProvider
         self.performer = performer
         self.resolvePending = resolvePending
     }
@@ -130,7 +140,7 @@ final class MenuHost {
                 }
             }
         }
-        return viewController?.presentOnTop(alert, animated: true) ?? false
+        return resolvedViewController?.presentOnTop(alert, animated: true) ?? false
     }
 
     func execute(_ item: MenuPlanItem, subject: MenuSubject) {
@@ -198,6 +208,39 @@ final class MenuHost {
         return UIMenu(title: "", children: [element])
     }
 
+    func attachButtonMenu(
+        to button: UIButton,
+        subject: @escaping @MainActor () -> MenuSubject?,
+        facts: @escaping @MainActor () -> MenuFacts,
+        place: (@MainActor () -> MenuPlace)? = nil,
+    ) {
+        let element = deferredFactory { [weak self] completion in
+            guard let self, let resolvedSubject = subject() else {
+                completion([])
+                return
+            }
+            let activePlace = place?() ?? self.place
+            self.place = activePlace
+            let plan = MenuPlanner.plan(
+                subject: resolvedSubject,
+                place: activePlace,
+                surface: .barButton,
+                facts: facts(),
+            )
+            guard !plan.isEmpty else {
+                completion([])
+                return
+            }
+            let rendered = makeRenderer(for: resolvedSubject).menu(for: plan, inlineHeader: true)
+            completion(rendered.children)
+        }
+        button.menu = UIMenu(title: "", children: [element])
+    }
+
+    func detachButtonMenu(from button: UIButton) {
+        button.menu = nil
+    }
+
     func leadingSwipeActions(
         for subject: MenuSubject,
         facts: MenuFacts,
@@ -240,7 +283,7 @@ final class MenuHost {
 
     // MARK: - Private
 
-    private func makeRenderer(for subject: MenuSubject) -> MenuRenderer {
+    func makeRenderer(for subject: MenuSubject) -> MenuRenderer {
         let pendingResolver: (([MenuActionID]) async -> [MenuPlanNode])? = resolvePending.map { resolver in
             { actionIDs in
                 await resolver(actionIDs, subject)
@@ -248,6 +291,7 @@ final class MenuHost {
         }
         return MenuRenderer(
             deferredFactory: deferredFactory,
+            imageProvider: imageProvider,
             perform: { [weak self] item in
                 self?.execute(item, subject: subject)
             },

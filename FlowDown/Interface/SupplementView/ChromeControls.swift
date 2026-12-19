@@ -69,6 +69,13 @@ class ImageCircleButton: UIView {
 class NewChatButton: UIButton {
     weak var delegate: Delegate?
     private var cancellables: Set<AnyCancellable> = []
+    private lazy var menuHost: MenuHost = MenuHost.makeConversationHost(
+        viewControllerProvider: { [weak self] in self?.parentViewController },
+        place: MenuPlace(screen: .sidebarBar),
+        anchorViewProvider: { [weak self] in self },
+        onCreateNewChat: { [weak self] in self?.createNewConversation() },
+        onSelectConversation: { [weak self] id in self?.delegate?.newChatDidCreated(id) },
+    )
 
     init() {
         super.init(frame: .zero)
@@ -80,6 +87,7 @@ class NewChatButton: UIButton {
             imageView?.contentMode = .center
         #endif
         tintColor = .label
+        accessibilityLabel = String(localized: "New Chat")
         updateMenu()
         ChatTemplateManager.shared.$templates
             .delay(for: .seconds(0.1), scheduler: DispatchQueue.main)
@@ -89,38 +97,18 @@ class NewChatButton: UIButton {
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
-    private func updateMenu() {
-        let templates = ChatTemplateManager.shared.templates
-        removeTarget(nil, action: nil, for: .touchUpInside)
-        showsMenuAsPrimaryAction = !templates.isEmpty
-        if templates.isEmpty {
-            addTarget(self, action: #selector(createNewConversation), for: .touchUpInside)
-            menu = nil
-        } else {
-            menu = UIMenu(children: buildMenu(templates: templates.values))
-        }
+    func updateMenu() {
+        let hasTemplates = !ChatTemplateManager.shared.templates.isEmpty
+        menuHost.attachNewChatButtonMenu(
+            to: self,
+            hasTemplates: hasTemplates,
+            primaryTapTarget: self,
+            primaryTapAction: #selector(createNewConversation),
+        )
     }
 
     @objc private func createNewConversation() {
         delegate?.newChatDidCreated(ConversationManager.shared.createNewConversation().id)
-    }
-
-    private func buildMenu(templates: some Sequence<ChatTemplate>) -> [UIMenuElement] {
-        let newEmpty = UIAction(title: String(localized: "New Conversation"), image: UIImage(systemName: "plus")) { [weak self] _ in self?.createNewConversation() }
-        let side = UIFont.preferredFont(forTextStyle: .body).pointSize
-        let actions = templates.map { template in
-            let image = UIImage(data: template.avatar).map { original in
-                let ratio = original.size.width / original.size.height
-                let size = ratio > 1 ? CGSize(width: side, height: side / ratio) : CGSize(width: side * ratio, height: side)
-                return UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
-                    original.draw(in: CGRect(x: (side - size.width) / 2, y: (side - size.height) / 2, width: size.width, height: size.height))
-                }
-            }
-            return UIAction(title: template.name, image: image) { [weak self] _ in
-                self?.delegate?.newChatDidCreated(ChatTemplateManager.shared.createConversationFromTemplate(template))
-            }
-        }
-        return [newEmpty, UIMenu(title: String(localized: "Choose Template"), image: UIImage(systemName: "folder"), options: [.displayInline], children: actions)]
     }
 }
 

@@ -1547,10 +1547,6 @@ MENU_UNIFICATION_ADVICE: dict[str, str] = {
 # Shrink or remove entries in each migration PR; both increases and stale counts fail lint.
 MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
     "menus_through_host": {
-        "FlowDown/Interface/ConversationSelectionView/ConversationSelectionView.swift": (
-            6,
-            "Stage 2 migration to MenuHost",
-        ),
         "FlowDown/Interface/Evaluation/EvaluationHistoryController/EvaluationHistoryController.swift": (
             2,
             "Stage 4 migration to MenuHost",
@@ -1593,10 +1589,6 @@ MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
         "FlowDown/Extension/ConfigurableView.swift": (
             1,
             "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/ChatView/ChatView.swift": (
-            1,
-            "Stage 2 migration to MenuHost",
         ),
         "FlowDown/Interface/Evaluation/EvaluationAssistantController/EvaluationAssistantController.swift": (
             1,
@@ -1646,10 +1638,6 @@ MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
             1,
             "Stage 4 migration to MenuHost",
         ),
-        "FlowDown/Interface/SupplementView/ChromeControls.swift": (
-            1,
-            "Stage 2 migration to MenuHost",
-        ),
         # Permanent chrome forwarding wrapper: copies UIBarButtonItem.menu onto its floating UIButton.
         "FlowDown/Interface/SupplementView/FadeBarNavigationController.swift": (
             2,
@@ -1668,12 +1656,7 @@ MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
         ),
     },
     "no_deferred_menu_cached": {},
-    "no_destructive_full_swipe": {
-        "FlowDown/Interface/ConversationSelectionView/ConversationSelectionView.swift": (
-            2,
-            "Stage 2 migration to MenuHost swipe configuration",
-        ),
-    },
+    "no_destructive_full_swipe": {},
     "no_network_in_menu_builder": {},
 }
 

@@ -44,9 +44,23 @@ enum MenuPlanner {
         facts: MenuFacts,
     ) -> MenuPlan {
         let readOnly = ref.isFailedMigrationReadOnly || facts.isFailedMigrationReadOnly
+        let deleteConfirmation: MenuConfirmation? = if ref.isEmpty {
+            nil
+        } else {
+            MenuConfirmation(
+                title: String(localized: "Delete Conversation"),
+                message: ref.title.isEmpty
+                    ? String(localized: "Are you sure you want to delete this conversation? This action cannot be undone.")
+                    : String(localized: "Are you sure you want to delete \"\(ref.title)\"? This action cannot be undone."),
+                confirmTitle: String(localized: "Delete"),
+                cancelTitle: String(localized: "Cancel"),
+                isDestructive: true,
+            )
+        }
         let deleteItem = MenuLayout.item(
             .deleteConversation,
             confirmsOverride: !ref.isEmpty,
+            confirmationOverride: deleteConfirmation,
         )
 
         if surface == .leadingSwipe {
@@ -161,11 +175,14 @@ enum MenuPlanner {
         }
 
         let count = refs.count
+        let title = count == 1
+            ? String(localized: "Delete Conversation")
+            : String(localized: "Delete \(count) Conversations")
         let message = count == 1
             ? String(localized: "Are you sure you want to delete this conversation? This action cannot be undone.")
             : String(localized: "Are you sure you want to delete \(count) conversations? This action cannot be undone.")
         let confirmation = MenuConfirmation(
-            title: String(localized: "Delete Conversations"),
+            title: title,
             message: message,
             confirmTitle: String(localized: "Delete"),
             cancelTitle: String(localized: "Cancel"),
