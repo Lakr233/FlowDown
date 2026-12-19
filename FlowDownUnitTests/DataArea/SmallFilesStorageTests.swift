@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 @testable import Storage
 import Testing
@@ -503,5 +504,236 @@ struct SmallFilesStorageTests {
             #expect(parsed.affectedKinds == [.model, .mcp, .template])
             #expect(parsed.notDownloadedURLs.map(\.lastPathComponent).sorted() == ["m1.fdmodel", "t1.fdtemplate"])
         }
+    }
+
+    // MARK: 5. SystemKeychainBackend Legacy macOS deleteAll Loop And Fallback Status Matrix
+
+    /// Thread-safe simulated macOS Keychain where Data Protection queries fail with a configurable status and
+    /// legacy file-based Keychain deletes at most ONE matching item per `SecItemDelete` call (matching real macOS).
+    private final class SimulatedLegacyMacKeychain: @unchecked Sendable {
+        private struct State {
+            var dpError: OSStatus
+            var legacyItems: [String: [String: Data]] = [:]
+            var dpCalls = 0
+            var legacyDeleteCalls = 0
+            var sawMatchLimitOnDelete = false
+        }
+
+        private let state: OSAllocatedUnfairLock<State>
+
+        init(dpError: OSStatus = errSecMissingEntitlement) {
+            state = OSAllocatedUnfairLock(initialState: State(dpError: dpError))
+        }
+
+        var legacyDeleteCalls: Int { state.withLock { $0.legacyDeleteCalls } }
+        var sawMatchLimitOnDelete: Bool { state.withLock { $0.sawMatchLimitOnDelete } }
+
+        func count(service: String) -> Int {
+            state.withLock { $0.legacyItems[service]?.count ?? 0 }
+        }
+
+        func storedData(service: String, account: String) -> Data? {
+            state.withLock { $0.legacyItems[service]?[account] }
+        }
+
+        func makeOps() -> SystemKeychainBackend.Ops {
+            SystemKeychainBackend.Ops(
+                copyMatching: { [self] query, result in
+                    let dict = query as? [String: Any] ?? [:]
+                    let isDP = (dict[kSecUseDataProtectionKeychain as String] as? Bool) == true
+                    let isSync = (dict[kSecAttrSynchronizable as String] as? Bool) == true
+                    let service = dict[kSecAttrService as String] as? String ?? ""
+                    let account = dict[kSecAttrAccount as String] as? String ?? ""
+                    return state.withLock { s in
+                        if isDP || isSync {
+                            s.dpCalls += 1
+                            return s.dpError
+                        }
+                        guard let data = s.legacyItems[service]?[account] else {
+                            return errSecItemNotFound
+                        }
+                        result?.pointee = data as CFData
+                        return errSecSuccess
+                    }
+                },
+                update: { [self] query, attributes in
+                    let dict = query as? [String: Any] ?? [:]
+                    let attrs = attributes as? [String: Any] ?? [:]
+                    let isDP = (dict[kSecUseDataProtectionKeychain as String] as? Bool) == true
+                    let isSync = (dict[kSecAttrSynchronizable as String] as? Bool) == true
+                    let service = dict[kSecAttrService as String] as? String ?? ""
+                    let account = dict[kSecAttrAccount as String] as? String ?? ""
+                    return state.withLock { s in
+                        if isDP || isSync {
+                            s.dpCalls += 1
+                            return s.dpError
+                        }
+                        guard s.legacyItems[service]?[account] != nil, let data = attrs[kSecValueData as String] as? Data else {
+                            return errSecItemNotFound
+                        }
+                        s.legacyItems[service, default: [:]][account] = data
+                        return errSecSuccess
+                    }
+                },
+                add: { [self] query, _ in
+                    let dict = query as? [String: Any] ?? [:]
+                    let isDP = (dict[kSecUseDataProtectionKeychain as String] as? Bool) == true
+                    let isSync = (dict[kSecAttrSynchronizable as String] as? Bool) == true
+                    let service = dict[kSecAttrService as String] as? String ?? ""
+                    let account = dict[kSecAttrAccount as String] as? String ?? ""
+                    return state.withLock { s in
+                        if isDP || isSync {
+                            s.dpCalls += 1
+                            return s.dpError
+                        }
+                        guard let data = dict[kSecValueData as String] as? Data else { return errSecParam }
+                        if s.legacyItems[service]?[account] != nil { return errSecDuplicateItem }
+                        s.legacyItems[service, default: [:]][account] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { [self] query in
+                    let dict = query as? [String: Any] ?? [:]
+                    let isDP = (dict[kSecUseDataProtectionKeychain as String] as? Bool) == true
+                    let isSync = (dict[kSecAttrSynchronizable as String] as? Bool) == true
+                    let service = dict[kSecAttrService as String] as? String ?? ""
+                    let account = dict[kSecAttrAccount as String] as? String
+                    return state.withLock { s in
+                        if dict[kSecMatchLimit as String] != nil {
+                            s.sawMatchLimitOnDelete = true
+                        }
+                        if isDP || isSync {
+                            s.dpCalls += 1
+                            return s.dpError
+                        }
+                        s.legacyDeleteCalls += 1
+                        if let account {
+                            guard s.legacyItems[service]?.removeValue(forKey: account) != nil else {
+                                return errSecItemNotFound
+                            }
+                            return errSecSuccess
+                        }
+                        // Real macOS legacy file-based Keychain deletes at most ONE matching item per SecItemDelete call.
+                        guard let firstKey = s.legacyItems[service]?.keys.sorted().first else {
+                            return errSecItemNotFound
+                        }
+                        s.legacyItems[service]?.removeValue(forKey: firstKey)
+                        return errSecSuccess
+                    }
+                },
+            )
+        }
+    }
+
+    private static func voidError(_ result: Result<Void, KeychainError>) -> KeychainError? {
+        if case let .failure(error) = result { return error }
+        return nil
+    }
+
+    @Test
+    func `SystemKeychainBackend legacy macOS deleteAll deletes every item across services while isolating unrelated services and capping runaway loops`() throws {
+        let sim = SimulatedLegacyMacKeychain(dpError: errSecMissingEntitlement)
+        let backend = SystemKeychainBackend(ops: sim.makeOps())
+        let secrets = SecretStore(backend: backend)
+
+        let unrelatedService = "wiki.qaq.flow.mcp-oauth"
+        let unrelatedPayload = Data("{\"oauth\":true}".utf8)
+        let unrelatedWrite = backend.write(
+            unrelatedPayload,
+            service: unrelatedService,
+            account: "server-1/tokens",
+            synchronizable: false,
+            accessible: SecretStore.defaultAccessible,
+        )
+        #expect(Self.voidError(unrelatedWrite) == nil)
+
+        func populateFourSecrets() throws {
+            try secrets.writeModelSecret(ModelSecret(token: "model-tok-1", headers: ["X-A": "1"]), for: "model-1")
+            try secrets.writeModelSecret(ModelSecret(token: "model-tok-2", headers: [:]), for: "model-2")
+            try secrets.writeMCPHeader("Bearer mcp-hdr-1", for: "mcp-1")
+            try secrets.writeMCPHeader("Bearer mcp-hdr-2", for: "mcp-2")
+            #expect(sim.count(service: SecretStore.modelSecretService) == 2)
+            #expect(sim.count(service: SecretStore.mcpHeaderService) == 2)
+        }
+
+        // 1. clearLocalFallbackSecrets removes ALL 4 items (2 models + 2 MCPs) on 1-item-per-call legacy Keychain.
+        try populateFourSecrets()
+        try secrets.clearLocalFallbackSecrets()
+        #expect(sim.count(service: SecretStore.modelSecretService) == 0)
+        #expect(sim.count(service: SecretStore.mcpHeaderService) == 0)
+        #expect(secrets.readModelSecret(for: "model-1") == nil && secrets.readModelSecret(for: "model-2") == nil)
+        #expect(secrets.readMCPHeader(for: "mcp-1") == nil && secrets.readMCPHeader(for: "mcp-2") == nil)
+        #expect(sim.storedData(service: unrelatedService, account: "server-1/tokens") == unrelatedPayload)
+
+        // 2. clearAllFlowDownSecrets removes ALL 4 items and ignores sync entitlement unavailable on sync pass.
+        try populateFourSecrets()
+        try secrets.clearAllFlowDownSecrets()
+        #expect(sim.count(service: SecretStore.modelSecretService) == 0)
+        #expect(sim.count(service: SecretStore.mcpHeaderService) == 0)
+        #expect(secrets.readModelSecret(for: "model-1") == nil && secrets.readModelSecret(for: "model-2") == nil)
+        #expect(secrets.readMCPHeader(for: "mcp-1") == nil && secrets.readMCPHeader(for: "mcp-2") == nil)
+        #expect(sim.storedData(service: unrelatedService, account: "server-1/tokens") == unrelatedPayload)
+        #expect(!sim.sawMatchLimitOnDelete, "kSecMatchLimit must never be passed on SecItemDelete")
+
+        // 3. Safety cap prevents an infinite loop if SecItemDelete anomalously returns errSecSuccess forever.
+        let deleteAttempts = OSAllocatedUnfairLock(initialState: 0)
+        let runawayOps = SystemKeychainBackend.Ops(
+            copyMatching: { _, _ in errSecItemNotFound },
+            update: { _, _ in errSecItemNotFound },
+            add: { _, _ in errSecSuccess },
+            delete: { query in
+                let dict = query as? [String: Any] ?? [:]
+                if (dict[kSecUseDataProtectionKeychain as String] as? Bool) == true {
+                    return errSecMissingEntitlement
+                }
+                deleteAttempts.withLock { $0 += 1 }
+                return errSecSuccess
+            },
+        )
+        let boundedBackend = SystemKeychainBackend(ops: runawayOps, maxLegacyDeletes: 5)
+        let cappedResult = boundedBackend.deleteAll(service: SecretStore.modelSecretService, synchronizable: false)
+        #expect(Self.voidError(cappedResult) == .osStatus(errSecInternalComponent))
+        #expect(deleteAttempts.withLock { $0 } == 5)
+    }
+
+    @Test
+    func `SystemKeychainBackend falls back from Data Protection to legacy keychain across all entitlement status codes and propagates non-fallback errors`() {
+        let fallbackStatuses: [OSStatus] = [
+            errSecMissingEntitlement,
+            errSecNotAvailable,
+            errSecUnimplemented,
+            errSecParam,
+        ]
+        let payload = Data("{\"token\":\"probe\"}".utf8)
+        let service = SecretStore.modelSecretService
+
+        for status in fallbackStatuses {
+            let sim = SimulatedLegacyMacKeychain(dpError: status)
+            let backend = SystemKeychainBackend(ops: sim.makeOps())
+
+            // Synchronizable calls classify all four statuses as .syncEntitlementUnavailable.
+            #expect(backend.read(service: service, account: "a1", synchronizable: true) == .failure(.syncEntitlementUnavailable(status)))
+            #expect(Self.voidError(backend.write(payload, service: service, account: "a1", synchronizable: true, accessible: SecretStore.defaultAccessible)) == .syncEntitlementUnavailable(status))
+            #expect(Self.voidError(backend.delete(service: service, account: "a1", synchronizable: true)) == .syncEntitlementUnavailable(status))
+            #expect(Self.voidError(backend.deleteAll(service: service, synchronizable: true)) == .syncEntitlementUnavailable(status))
+
+            // Non-synchronizable calls fall back cleanly to legacy keychain on every entitlement/availability status.
+            #expect(Self.voidError(backend.write(payload, service: service, account: "a1", synchronizable: false, accessible: SecretStore.defaultAccessible)) == nil)
+            #expect(Self.voidError(backend.write(payload, service: service, account: "a2", synchronizable: false, accessible: SecretStore.defaultAccessible)) == nil)
+            #expect(backend.read(service: service, account: "a1", synchronizable: false) == .success(payload))
+            #expect(Self.voidError(backend.delete(service: service, account: "a1", synchronizable: false)) == nil)
+            #expect(backend.read(service: service, account: "a1", synchronizable: false) == .success(nil))
+            #expect(Self.voidError(backend.deleteAll(service: service, synchronizable: false)) == nil)
+            #expect(backend.read(service: service, account: "a2", synchronizable: false) == .success(nil))
+        }
+
+        // Non-fallback errors (e.g. locked keychain errSecInteractionNotAllowed) must NOT silently fall back.
+        let lockedSim = SimulatedLegacyMacKeychain(dpError: errSecInteractionNotAllowed)
+        let lockedBackend = SystemKeychainBackend(ops: lockedSim.makeOps())
+        #expect(lockedBackend.read(service: service, account: "a1", synchronizable: false) == .failure(.osStatus(errSecInteractionNotAllowed)))
+        #expect(Self.voidError(lockedBackend.write(payload, service: service, account: "a1", synchronizable: false, accessible: SecretStore.defaultAccessible)) == .osStatus(errSecInteractionNotAllowed))
+        #expect(Self.voidError(lockedBackend.delete(service: service, account: "a1", synchronizable: false)) == .osStatus(errSecInteractionNotAllowed))
+        #expect(Self.voidError(lockedBackend.deleteAll(service: service, synchronizable: false)) == .osStatus(errSecInteractionNotAllowed))
+        #expect(lockedSim.count(service: service) == 0)
     }
 }

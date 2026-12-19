@@ -57,12 +57,44 @@ public protocol KeychainBackend: AnyObject, Sendable {
 /// with automatic legacy-keychain fallback for non-synchronizable writes on Developer ID macOS builds when the
 /// Data Protection Keychain entitlement is absent.
 public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock()
+    static let defaultMaxLegacyDeletes = 10_000
 
-    public init() {}
+    /// Injectable Security.framework primitives for unit tests; production `init()` uses live `Security.framework`.
+    struct Ops: Sendable {
+        var copyMatching: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+        var update: @Sendable (CFDictionary, CFDictionary) -> OSStatus
+        var add: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+        var delete: @Sendable (CFDictionary) -> OSStatus
+
+        static let live = Ops(
+            copyMatching: { SecItemCopyMatching($0, $1) },
+            update: { SecItemUpdate($0, $1) },
+            add: { SecItemAdd($0, $1) },
+            delete: { SecItemDelete($0) },
+        )
+    }
+
+    private let lock = OSAllocatedUnfairLock()
+    private let ops: Ops
+    private let maxLegacyDeletes: Int
+
+    public init() {
+        ops = .live
+        maxLegacyDeletes = Self.defaultMaxLegacyDeletes
+    }
+
+    init(ops: Ops, maxLegacyDeletes: Int = defaultMaxLegacyDeletes) {
+        self.ops = ops
+        self.maxLegacyDeletes = max(1, maxLegacyDeletes)
+    }
 
     static func isSyncEntitlementStatus(_ status: OSStatus) -> Bool {
         status == errSecMissingEntitlement || status == errSecNotAvailable || status == errSecUnimplemented || status == errSecParam
+    }
+
+    private static func isLegacyFallbackFailure<T>(_ result: Result<T, KeychainError>) -> Bool {
+        guard case let .failure(.osStatus(status)) = result else { return false }
+        return isSyncEntitlementStatus(status)
     }
 
     private func baseQuery(service: String, account: String?, synchronizable: Bool, dataProtection: Bool) -> [String: Any] {
@@ -84,13 +116,12 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
         lock.withLockUnchecked {
             let primary = readOnce(service: service, account: account, synchronizable: synchronizable, dataProtection: true)
             if !synchronizable {
-                switch primary {
-                case .success(.none), .failure(.osStatus(errSecMissingEntitlement)):
+                let primaryMissing: Bool = if case .success(.none) = primary { true } else { false }
+                let fallbackNeeded = Self.isLegacyFallbackFailure(primary)
+                if primaryMissing || fallbackNeeded {
                     let legacy = readOnce(service: service, account: account, synchronizable: false, dataProtection: false)
                     if case let .success(data?) = legacy { return .success(data) }
-                    if case .failure(.osStatus(errSecMissingEntitlement)) = primary { return legacy }
-                default:
-                    break
+                    if fallbackNeeded { return legacy }
                 }
             }
             return primary
@@ -102,7 +133,7 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = ops.copyMatching(query as CFDictionary, &result)
         if status == errSecSuccess {
             return .success(result as? Data)
         }
@@ -118,7 +149,7 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
     public func write(_ data: Data, service: String, account: String, synchronizable: Bool, accessible: String) -> Result<Void, KeychainError> {
         lock.withLockUnchecked {
             let primary = writeOnce(data, service: service, account: account, synchronizable: synchronizable, accessible: accessible, dataProtection: true)
-            if !synchronizable, case .failure(.osStatus(errSecMissingEntitlement)) = primary {
+            if !synchronizable, Self.isLegacyFallbackFailure(primary) {
                 return writeOnce(data, service: service, account: account, synchronizable: false, accessible: accessible, dataProtection: false)
             }
             return primary
@@ -138,9 +169,9 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
             kSecValueData as String: data,
             kSecAttrAccessible as String: accessible,
         ]
-        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        var status = ops.update(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil)
+            status = ops.add(query.merging(attributes) { $1 } as CFDictionary, nil)
         }
         if status == errSecSuccess {
             return .success(())
@@ -156,7 +187,7 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
             let primary = deleteOnce(service: service, account: account, synchronizable: synchronizable, dataProtection: true)
             if !synchronizable {
                 let legacy = deleteOnce(service: service, account: account, synchronizable: false, dataProtection: false)
-                if case .failure(.osStatus(errSecMissingEntitlement)) = primary { return legacy }
+                if Self.isLegacyFallbackFailure(primary) { return legacy }
             }
             return primary
         }
@@ -167,7 +198,7 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
             let primary = deleteOnce(service: service, account: nil, synchronizable: synchronizable, dataProtection: true)
             if !synchronizable {
                 let legacy = deleteOnce(service: service, account: nil, synchronizable: false, dataProtection: false)
-                if case .failure(.osStatus(errSecMissingEntitlement)) = primary { return legacy }
+                if Self.isLegacyFallbackFailure(primary) { return legacy }
             }
             return primary
         }
@@ -175,7 +206,27 @@ public final class SystemKeychainBackend: KeychainBackend, @unchecked Sendable {
 
     private func deleteOnce(service: String, account: String?, synchronizable: Bool, dataProtection: Bool) -> Result<Void, KeychainError> {
         let query = baseQuery(service: service, account: account, synchronizable: synchronizable, dataProtection: dataProtection)
-        let status = SecItemDelete(query as CFDictionary)
+        if account == nil, !dataProtection {
+            // On legacy macOS file-based Keychain, `SecItemDelete` without `kSecAttrAccount` deletes at most one
+            // matching item per call and returns `errSecSuccess`, leaving items 2..N behind. Loop until
+            // `errSecItemNotFound` without setting `kSecMatchLimit` (which is rejected on Data Protection queries).
+            for _ in 0 ..< maxLegacyDeletes {
+                let status = ops.delete(query as CFDictionary)
+                if status == errSecItemNotFound {
+                    return .success(())
+                }
+                if status == errSecSuccess {
+                    continue
+                }
+                if synchronizable, Self.isSyncEntitlementStatus(status) {
+                    return .failure(.syncEntitlementUnavailable(status))
+                }
+                return .failure(.osStatus(status))
+            }
+            Logger.database.errorFile("[Keychain] legacy deleteAll for \(service) exceeded \(maxLegacyDeletes) iterations")
+            return .failure(.osStatus(errSecInternalComponent))
+        }
+        let status = ops.delete(query as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound {
             return .success(())
         }

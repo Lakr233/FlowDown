@@ -108,7 +108,7 @@ public struct ConversationIndexMessageText: Equatable, Hashable, Sendable {
 /// lightweight WAL-mode SQLite with native FTS5 (`unicode61`), explicit `PRAGMA user_version`, and automatic
 /// delete-and-rebuild on version mismatch, root-id mismatch, missing schema, or corruption.
 public final class ConversationIndex: @unchecked Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
     public static let fileName = "index.sqlite"
     public static let placeholderIdPrefix = "fdconv-pending:"
 
@@ -386,7 +386,7 @@ public final class ConversationIndex: @unchecked Sendable {
         let lower = conversationId.lowercased()
         return try lock.withLock {
             let db = try requireHandleLocked()
-            let stmt = try prepareLocked(db, "SELECT count(*) FROM message_fts WHERE conversation_id = ?")
+            let stmt = try prepareLocked(db, "SELECT count(*) FROM message_fts_map WHERE conversation_id = ?")
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, lower)
             let rc = sqlite3_step(stmt)
@@ -469,19 +469,22 @@ public final class ConversationIndex: @unchecked Sendable {
                     """
                 let upsertStmt = try prepareLocked(db, upsertSQL)
                 defer { sqlite3_finalize(upsertStmt) }
-                let deleteFTSSQL = "DELETE FROM message_fts WHERE conversation_id = ?"
-                let deleteFTSStmt = try prepareLocked(db, deleteFTSSQL)
-                defer { sqlite3_finalize(deleteFTSStmt) }
+                let ftsDelete = try prepareFTSDeleteStatementsLocked(db)
+                defer { ftsDelete.finalize() }
                 let insertFTSSQL = "INSERT INTO message_fts (conversation_id, message_id, role, created_ms, content) VALUES (?, ?, ?, ?, ?)"
                 let insertFTSStmt = try prepareLocked(db, insertFTSSQL)
                 defer { sqlite3_finalize(insertFTSStmt) }
+                let insertFTSMapSQL = "INSERT INTO message_fts_map (fts_rowid, conversation_id) VALUES (?, ?)"
+                let insertFTSMapStmt = try prepareLocked(db, insertFTSMapSQL)
+                defer { sqlite3_finalize(insertFTSMapStmt) }
 
                 for item in items {
                     let e = item.entry
+                    let canonicalId = e.id.lowercased()
                     let encodedIcon = Self.encodeIcon(e.icon)
                     sqlite3_reset(upsertStmt)
                     sqlite3_clear_bindings(upsertStmt)
-                    bindText(upsertStmt, 1, e.id)
+                    bindText(upsertStmt, 1, canonicalId)
                     bindText(upsertStmt, 2, e.originalId)
                     bindText(upsertStmt, 3, e.packagePath)
                     sqlite3_bind_int64(upsertStmt, 4, e.createdMs)
@@ -501,19 +504,23 @@ public final class ConversationIndex: @unchecked Sendable {
                     try stepDoneLocked(db, upsertStmt)
 
                     if item.replaceFTS {
-                        sqlite3_reset(deleteFTSStmt)
-                        sqlite3_clear_bindings(deleteFTSStmt)
-                        bindText(deleteFTSStmt, 1, e.id)
-                        try stepDoneLocked(db, deleteFTSStmt)
+                        try deleteFTSForConversationLocked(db, conversationId: canonicalId, statements: ftsDelete)
                         for msg in item.messages ?? [] {
                             sqlite3_reset(insertFTSStmt)
                             sqlite3_clear_bindings(insertFTSStmt)
-                            bindText(insertFTSStmt, 1, msg.conversationId)
+                            bindText(insertFTSStmt, 1, canonicalId)
                             bindText(insertFTSStmt, 2, msg.messageId)
                             bindText(insertFTSStmt, 3, msg.role)
                             sqlite3_bind_int64(insertFTSStmt, 4, msg.createdMs)
                             bindText(insertFTSStmt, 5, msg.content)
                             try stepDoneLocked(db, insertFTSStmt)
+
+                            let ftsRowId = sqlite3_last_insert_rowid(db)
+                            sqlite3_reset(insertFTSMapStmt)
+                            sqlite3_clear_bindings(insertFTSMapStmt)
+                            sqlite3_bind_int64(insertFTSMapStmt, 1, ftsRowId)
+                            bindText(insertFTSMapStmt, 2, canonicalId)
+                            try stepDoneLocked(db, insertFTSMapStmt)
                         }
                     }
                 }
@@ -611,6 +618,11 @@ public final class ConversationIndex: @unchecked Sendable {
                     content,
                     tokenize = 'unicode61'
                 );
+                CREATE TABLE message_fts_map (
+                    fts_rowid INTEGER PRIMARY KEY NOT NULL,
+                    conversation_id TEXT NOT NULL
+                );
+                CREATE INDEX idx_message_fts_map_conversation ON message_fts_map (conversation_id);
                 """)
             let metaStmt = try prepareLocked(db, "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)")
             defer { sqlite3_finalize(metaStmt) }
@@ -629,7 +641,7 @@ public final class ConversationIndex: @unchecked Sendable {
         guard try scalarTextLocked(db, "PRAGMA quick_check(1)") == "ok" else { return false }
         let version = try scalarIntLocked(db, "PRAGMA user_version")
         guard version == schemaVersion else { return false }
-        for table in ["index_meta", "deleted_markers", "conversations", "message_fts"] {
+        for table in ["index_meta", "deleted_markers", "conversations", "message_fts", "message_fts_map"] {
             let count = try scalarIntLocked(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '\(table)'")
             guard count == 1 else { return false }
         }
@@ -681,22 +693,83 @@ public final class ConversationIndex: @unchecked Sendable {
         return handle
     }
 
+    private struct FTSDeleteStatements {
+        let selectRowids: OpaquePointer
+        let deleteFTSByRowid: OpaquePointer
+        let deleteMap: OpaquePointer
+
+        func finalize() {
+            sqlite3_finalize(selectRowids)
+            sqlite3_finalize(deleteFTSByRowid)
+            sqlite3_finalize(deleteMap)
+        }
+    }
+
+    private func prepareFTSDeleteStatementsLocked(_ db: OpaquePointer) throws -> FTSDeleteStatements {
+        let selectRowids = try prepareLocked(db, "SELECT fts_rowid FROM message_fts_map WHERE conversation_id = ?")
+        do {
+            let deleteFTSByRowid = try prepareLocked(db, "DELETE FROM message_fts WHERE rowid = ?")
+            do {
+                let deleteMap = try prepareLocked(db, "DELETE FROM message_fts_map WHERE conversation_id = ?")
+                return FTSDeleteStatements(selectRowids: selectRowids, deleteFTSByRowid: deleteFTSByRowid, deleteMap: deleteMap)
+            } catch {
+                sqlite3_finalize(deleteFTSByRowid)
+                throw error
+            }
+        } catch {
+            sqlite3_finalize(selectRowids)
+            throw error
+        }
+    }
+
+    private func deleteFTSForConversationLocked(
+        _ db: OpaquePointer,
+        conversationId: String,
+        statements: FTSDeleteStatements,
+    ) throws {
+        sqlite3_reset(statements.selectRowids)
+        sqlite3_clear_bindings(statements.selectRowids)
+        bindText(statements.selectRowids, 1, conversationId)
+        var rowids: [Int64] = []
+        while true {
+            let rc = sqlite3_step(statements.selectRowids)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                sqlite3_reset(statements.selectRowids)
+                throw lastErrorLocked(db, code: rc)
+            }
+            rowids.append(sqlite3_column_int64(statements.selectRowids, 0))
+        }
+        sqlite3_reset(statements.selectRowids)
+        guard !rowids.isEmpty else { return }
+
+        for rowid in rowids {
+            sqlite3_reset(statements.deleteFTSByRowid)
+            sqlite3_clear_bindings(statements.deleteFTSByRowid)
+            sqlite3_bind_int64(statements.deleteFTSByRowid, 1, rowid)
+            try stepDoneLocked(db, statements.deleteFTSByRowid)
+        }
+
+        sqlite3_reset(statements.deleteMap)
+        sqlite3_clear_bindings(statements.deleteMap)
+        bindText(statements.deleteMap, 1, conversationId)
+        try stepDoneLocked(db, statements.deleteMap)
+    }
+
     private func deleteIdsInsideTransactionLocked(_ db: OpaquePointer, ids: [String]) throws {
         guard !ids.isEmpty else { return }
         let delConv = try prepareLocked(db, "DELETE FROM conversations WHERE id = ?")
         defer { sqlite3_finalize(delConv) }
-        let delFTS = try prepareLocked(db, "DELETE FROM message_fts WHERE conversation_id = ?")
-        defer { sqlite3_finalize(delFTS) }
+        let ftsDelete = try prepareFTSDeleteStatementsLocked(db)
+        defer { ftsDelete.finalize() }
         for id in ids {
+            let lower = id.lowercased()
             sqlite3_reset(delConv)
             sqlite3_clear_bindings(delConv)
-            bindText(delConv, 1, id)
+            bindText(delConv, 1, lower)
             try stepDoneLocked(db, delConv)
 
-            sqlite3_reset(delFTS)
-            sqlite3_clear_bindings(delFTS)
-            bindText(delFTS, 1, id)
-            try stepDoneLocked(db, delFTS)
+            try deleteFTSForConversationLocked(db, conversationId: lower, statements: ftsDelete)
         }
     }
 

@@ -652,4 +652,233 @@ struct ConversationIndexTests {
             index.close()
         }
     }
+
+    // MARK: 7. Schema v2 message_fts_map Rebuild & Lifecycle Parity
+
+    private static func sqliteScalarInt(at url: URL, sql: String) throws -> Int {
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil)
+        guard rc == SQLITE_OK, let db else {
+            sqlite3_close(db)
+            throw ConversationIndex.IndexError(code: rc, message: "cannot open sqlite file")
+        }
+        defer { sqlite3_close_v2(db) }
+        var stmt: OpaquePointer?
+        let prep = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prep == SQLITE_OK, let stmt else {
+            throw ConversationIndex.IndexError(code: prep, message: String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_ROW else {
+            throw ConversationIndex.IndexError(code: step, message: String(cString: sqlite3_errmsg(db)))
+        }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    @Test
+    func `opening a legacy schema v1 index without message_fts_map automatically rebuilds to schema v2`() throws {
+        try DataAreaSandbox.with("index-schema-v1-to-v2") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let indexURL = ConversationIndex.defaultFileURL(for: area)
+            try FileManager.default.createDirectory(at: indexURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            let convId = F.newId()
+            let creationMs: Int64 = 1_767_571_200_000
+            try Self.writeConversation(
+                id: convId,
+                title: "Schema Upgrade Check",
+                messages: [
+                    ("u1", "user", "Verify schema migration from v1 to v2"),
+                    ("a1", "assistant", "Indexed message_fts_map keeps FTS replacements fast."),
+                ],
+                creationMs: creationMs,
+                root: area.conversationsURL,
+            )
+
+            // Create a genuine schema v1 index.sqlite (user_version = 1, NO message_fts_map table).
+            var v1db: OpaquePointer?
+            #expect(sqlite3_open_v2(indexURL.path, &v1db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK)
+            let v1SQL = """
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE index_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+                CREATE TABLE deleted_markers (id TEXT PRIMARY KEY NOT NULL);
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY NOT NULL, original_id TEXT NOT NULL, package_path TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL, title TEXT, icon_kind TEXT, icon_value TEXT, icon_data BLOB,
+                    is_favorite INTEGER NOT NULL DEFAULT 0, auto_rename INTEGER NOT NULL DEFAULT 1,
+                    last_activity_ms INTEGER NOT NULL, last_message_preview TEXT, row_count INTEGER NOT NULL DEFAULT 0,
+                    has_chat_messages INTEGER NOT NULL DEFAULT 0, jsonl_size INTEGER NOT NULL DEFAULT -1,
+                    jsonl_mtime_ms INTEGER NOT NULL DEFAULT -1, is_downloaded INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE VIRTUAL TABLE message_fts USING fts5(
+                    conversation_id UNINDEXED, message_id UNINDEXED, role UNINDEXED, created_ms UNINDEXED,
+                    content, tokenize = 'unicode61'
+                );
+                INSERT INTO index_meta (key, value) VALUES ('root_id', '\(area.identity)');
+                PRAGMA user_version = 1;
+                """
+            #expect(sqlite3_exec(v1db, v1SQL, nil, nil, nil) == SQLITE_OK)
+            sqlite3_close_v2(v1db)
+
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "PRAGMA user_version") == 1)
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'message_fts_map'") == 0)
+
+            // Opening with current ConversationIndex wipes and rebuilds cleanly to v2 without touching the data area.
+            let dataAreaBefore = DataAreaSandbox.snapshot(of: area.rootURL)
+            let index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
+            #expect(index.schemaVersion == 2)
+            #expect(index.needsFullRebuild)
+            #expect(index.rebuildCount == 1)
+
+            let reconciler = ConversationIndexReconciler(area: area, index: index)
+            let stats = reconciler.reconcileNow(progressive: true)
+            #expect(stats.parsedCount == 1)
+            #expect(!index.needsFullRebuild)
+            #expect(try index.fullTextRowCount(conversationId: convId) == 2)
+            #expect(try index.fullTextTotalRowCount() == 2)
+            #expect(try index.searchFullText("message_fts_map").map(\.conversationId) == [convId])
+            reconciler.stopAndWait()
+            index.close()
+
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "PRAGMA user_version") == 2)
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'message_fts_map'") == 1)
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_message_fts_map_conversation'") == 1)
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM message_fts") == 2)
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM message_fts_map") == 2)
+            #expect(DataAreaSandbox.snapshot(of: area.rootURL) == dataAreaBefore)
+
+            // Reopening the rebuilt v2 database requires no rebuild.
+            let reopened = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
+            #expect(!reopened.needsFullRebuild && reopened.rebuildCount == 0)
+            reopened.close()
+        }
+    }
+
+    @Test
+    func `indexed message_fts_map preserves exact parity across upsert, repeated replaceFTS, uppercase ids, delete by id, and delete by packagePath`() throws {
+        try DataAreaSandbox.with("index-fts-map-parity") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let indexURL = ConversationIndex.defaultFileURL(for: area)
+            let index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
+            defer { index.close() }
+
+            func assertParity(_ expectedTotal: Int, perConv: [(id: String, count: Int)]) throws {
+                let ftsTotal = try index.fullTextTotalRowCount()
+                let rawFTSTotal = try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM message_fts")
+                let rawMapTotal = try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM message_fts_map")
+                let joinedTotal = try Self.sqliteScalarInt(
+                    at: indexURL,
+                    sql: "SELECT count(*) FROM message_fts f INNER JOIN message_fts_map m ON f.rowid = m.fts_rowid AND f.conversation_id = m.conversation_id",
+                )
+                #expect(ftsTotal == expectedTotal)
+                #expect(rawFTSTotal == expectedTotal)
+                #expect(rawMapTotal == expectedTotal)
+                #expect(joinedTotal == expectedTotal, "every FTS row matches its message_fts_map rowid and conversation_id")
+                for check in perConv {
+                    #expect(try index.fullTextRowCount(conversationId: check.id) == check.count)
+                    #expect(try index.fullTextRowCount(conversationId: check.id.uppercased()) == check.count)
+                }
+            }
+
+            let entryA = ConversationIndexEntry(
+                id: "CONV-AAA-1111",
+                originalId: "CONV-AAA-1111",
+                packagePath: "2026-01/2026-01-05/10-00-00-convaaa1.fdconv",
+                createdMs: 1_767_600_000_000,
+                title: "Alpha",
+                isDownloaded: true,
+            )
+            let entryB = ConversationIndexEntry(
+                id: "conv-bbb-2222",
+                packagePath: "2026-01/2026-01-05/10-01-00-convbbb2.fdconv",
+                createdMs: 1_767_600_060_000,
+                title: "Beta",
+                isDownloaded: true,
+            )
+            let entryC = ConversationIndexEntry(
+                id: "conv-ccc-3333",
+                packagePath: "2026-01/2026-01-05/10-02-00-convccc3.fdconv",
+                createdMs: 1_767_600_120_000,
+                title: "Gamma",
+                isDownloaded: true,
+            )
+
+            // 1. Initial batch insert across three conversations (including uppercase conversationId input).
+            try index.upsertBatch([
+                .init(
+                    entry: entryA,
+                    messages: [
+                        .init(conversationId: "CONV-AAA-1111", messageId: "a-m1", role: "user", createdMs: 1, content: "obsidian falcon initial"),
+                        .init(conversationId: "CONV-AAA-1111", messageId: "a-m2", role: "assistant", createdMs: 2, content: "emerald river response"),
+                    ],
+                    replaceFTS: true,
+                ),
+                .init(
+                    entry: entryB,
+                    messages: [
+                        .init(conversationId: entryB.id, messageId: "b-m1", role: "user", createdMs: 3, content: "sapphire mountain query"),
+                    ],
+                    replaceFTS: true,
+                ),
+                .init(
+                    entry: entryC,
+                    messages: [
+                        .init(conversationId: entryC.id, messageId: "c-m1", role: "user", createdMs: 4, content: "amber desert question"),
+                        .init(conversationId: entryC.id, messageId: "c-m2", role: "assistant", createdMs: 5, content: "cobalt ocean reply"),
+                    ],
+                    replaceFTS: true,
+                ),
+            ], removingIds: [])
+            try assertParity(5, perConv: [(entryA.id, 2), (entryB.id, 1), (entryC.id, 2)])
+            #expect(try index.searchFullText("obsidian").map(\.conversationId) == ["conv-aaa-1111"])
+
+            // 2. Repeated replaceFTS updates on convA (uppercase entry.id mutated post-init, then empty, then restored).
+            var mutatedA = entryA
+            mutatedA.id = "CONV-AAA-1111"
+            try index.upsert(
+                mutatedA,
+                messages: [
+                    .init(conversationId: "CONV-AAA-1111", messageId: "a-m3", role: "user", createdMs: 6, content: "crimson comet revised"),
+                ],
+                replaceFTS: true,
+            )
+            try assertParity(4, perConv: [(entryA.id, 1), (entryB.id, 1), (entryC.id, 2)])
+            #expect(try index.searchFullText("obsidian").isEmpty, "stale FTS text removed on replaceFTS")
+            #expect(try index.searchFullText("crimson").map(\.conversationId) == ["conv-aaa-1111"])
+
+            try index.upsert(mutatedA, messages: [], replaceFTS: true)
+            try assertParity(3, perConv: [(entryA.id, 0), (entryB.id, 1), (entryC.id, 2)])
+            #expect(try index.searchFullText("crimson").isEmpty)
+
+            try index.upsert(
+                mutatedA,
+                messages: [
+                    .init(conversationId: "CONV-AAA-1111", messageId: "a-m4", role: "user", createdMs: 7, content: "violet nebula restored"),
+                    .init(conversationId: "CONV-AAA-1111", messageId: "a-m5", role: "assistant", createdMs: 8, content: "silver aurora followup"),
+                    .init(conversationId: "CONV-AAA-1111", messageId: "a-m6", role: "user", createdMs: 9, content: "golden horizon closing"),
+                ],
+                replaceFTS: true,
+            )
+            try assertParity(6, perConv: [(entryA.id, 3), (entryB.id, 1), (entryC.id, 2)])
+            #expect(try index.searchFullText("nebula").map(\.conversationId) == ["conv-aaa-1111"])
+
+            // 3. Delete convA by uppercase id.
+            try index.delete(ids: ["CONV-AAA-1111"])
+            try assertParity(3, perConv: [(entryA.id, 0), (entryB.id, 1), (entryC.id, 2)])
+            #expect(try index.searchFullText("nebula").isEmpty)
+            #expect(try index.searchFullText("sapphire").map(\.conversationId) == [entryB.id])
+
+            // 4. Delete convB by packagePath.
+            try index.delete(packagePath: entryB.packagePath)
+            try assertParity(2, perConv: [(entryA.id, 0), (entryB.id, 0), (entryC.id, 2)])
+            #expect(try index.searchFullText("sapphire").isEmpty)
+            #expect(try index.searchFullText("cobalt").map(\.conversationId) == [entryC.id])
+
+            // 5. Delete final convC via upsertBatch removal -> 0 rows in both tables.
+            try index.upsertBatch([], removingIds: [entryC.id.uppercased()])
+            try assertParity(0, perConv: [(entryA.id, 0), (entryB.id, 0), (entryC.id, 0)])
+            #expect(try index.searchFullText("cobalt").isEmpty)
+        }
+    }
 }
