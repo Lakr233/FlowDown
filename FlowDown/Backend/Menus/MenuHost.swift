@@ -241,6 +241,31 @@ final class MenuHost {
         button.menu = nil
     }
 
+    /// Attaches a single live uncached deferred menu to `button` so opening always reflects current state
+    /// without reassigning `button.menu` repeatedly.
+    static func attachDeferredButtonMenu(
+        to button: UIButton,
+        showsMenuAsPrimaryAction: Bool = true,
+        elements: @escaping @MainActor () -> [UIMenuElement],
+    ) {
+        button.showsMenuAsPrimaryAction = showsMenuAsPrimaryAction
+        button.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { completion in
+                completion(elements())
+            },
+        ])
+    }
+
+    /// Refreshes an already-open `.keepsMenuPresented` button menu in place without reassigning `button.menu`.
+    static func refreshVisibleButtonMenu(
+        on button: UIButton,
+        elements: @escaping @MainActor () -> [UIMenuElement],
+    ) {
+        button.contextMenuInteraction?.updateVisibleMenu { _ in
+            UIMenu(children: elements())
+        }
+    }
+
     func leadingSwipeActions(
         for subject: MenuSubject,
         facts: MenuFacts,

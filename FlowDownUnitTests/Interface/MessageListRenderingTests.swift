@@ -507,7 +507,8 @@ struct MessageListAssistantAndToolAttachmentsTests {
                 row.attachmentsView.layoutIfNeeded()
                 #expect(abs(grid.frame.maxX - row.attachmentsView.bounds.width) < 0.5, "mirrored in RTL: \(grid.frame)")
 
-                // Context menu omits text-only actions on image-only assistant replies, keeps Retry/Copy as Image/Delete.
+                // Context menu omits text-only actions on image-only assistant replies, keeps Retry/Copy as Image/Delete,
+                // and omits Delete w/ After when it is the last message.
                 let menu = try #require(list.contextMenu(for: entries[1], referenceView: row))
                 let titles = Self.menuTitles(menu)
                 #expect(!titles.contains(String(localized: "Copy")))
@@ -518,7 +519,16 @@ struct MessageListAssistantAndToolAttachmentsTests {
                 #expect(titles.contains(String(localized: "Retry")))
                 #expect(titles.contains(String(localized: "Copy as Image")))
                 #expect(titles.contains(String(localized: "Delete")))
-                #expect(titles.contains(String(localized: "Delete w/ After")))
+                #expect(!titles.contains(String(localized: "Delete w/ After")))
+
+                // Once another message follows, Delete w/ After appears.
+                session.addUser("Draw another one.")
+                let updatedEntries = session.nonHintEntries()
+                list.listView.apply(updatedEntries)
+                list.listView.layoutIfNeeded()
+                let updatedMenu = try #require(list.contextMenu(for: updatedEntries[1], referenceView: row))
+                let updatedTitles = Self.menuTitles(updatedMenu)
+                #expect(updatedTitles.contains(String(localized: "Delete w/ After")))
             }
         }
     }
@@ -588,7 +598,7 @@ struct MessageListAssistantAndToolAttachmentsTests {
                 #expect(abs(row.contentView.bounds.height - expectedHeight) < 1.0)
 
                 let menu = try #require(list.contextMenu(for: entries[2], referenceView: row))
-                #expect(Self.menuTitles(menu) == [String(localized: "Copy as Image")])
+                #expect(Self.menuTitles(menu) == [String(localized: "Copy as Image"), String(localized: "Share")])
             }
         }
     }

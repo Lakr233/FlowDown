@@ -13,6 +13,8 @@ class RichEditorView: EditorSectionView {
     static var didRequestAutomaticModelSelection = false
 
     var storage = TemporaryStorage(id: "-1")
+    let importQueue = MenuSerialImportQueue()
+    var activeDropInteractions: Set<ObjectIdentifier> = []
     let attachmentsBar = AttachmentsBar()
     let inputEditor = InputEditor()
     let visualInputHint = VisualInputHintBar()
@@ -357,9 +359,11 @@ extension RichEditorView {
         func onRichEditorBuildModelSelectionMenu(completion: @escaping () -> Void) -> [UIMenuElement]
         func onRichEditorCheckIfModelSupportsToolCall(_ modelIdentifier: String) -> Bool
         func onRichEditorBuildAlternativeToolsMenu(isEnabled: Bool, requestReload: @escaping (Bool) -> Void) -> [UIMenuElement]
+        func onRichEditorIsReadOnly() -> Bool
     }
 }
 
 extension RichEditorView.Delegate {
     func onRichEditorRequestCurrentModelIcon() -> UIImage? { nil }
+    func onRichEditorIsReadOnly() -> Bool { false }
 }

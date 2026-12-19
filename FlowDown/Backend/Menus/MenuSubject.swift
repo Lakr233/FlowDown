@@ -216,6 +216,25 @@ struct MenuLogEntryRef: Hashable, Sendable {
     }
 }
 
+struct MenuTraceSourceRef: Hashable, Sendable {
+    var id: String
+    var host: String
+    var urlString: String
+    var opensInBrowser: Bool
+
+    init(
+        id: String,
+        host: String,
+        urlString: String,
+        opensInBrowser: Bool,
+    ) {
+        self.id = id
+        self.host = host
+        self.urlString = urlString
+        self.opensInBrowser = opensInBrowser
+    }
+}
+
 enum MenuPage: String, CaseIterable, Hashable, Sendable {
     case sidebar
     case chat
@@ -239,6 +258,7 @@ enum MenuSubject: Hashable, Sendable {
     case message(MenuMessageRef)
     case messageAttachment(MenuAttachmentRef)
     case toolAttachments(messageID: String, conversationID: String, imageCount: Int)
+    case traceSearchSource(MenuTraceSourceRef)
     case model(MenuModelRef)
     case mcpServer(MenuMCPServerRef)
     case chatTemplate(MenuChatTemplateRef)
@@ -316,6 +336,10 @@ struct MenuItemID: Hashable, Sendable {
 
     static func toolAttachments(messageID: String) -> MenuItemID {
         MenuItemID(rawValue: "toolAttachments:\(messageID)")
+    }
+
+    static func traceSource(_ id: String) -> MenuItemID {
+        MenuItemID(rawValue: "traceSource:\(id)")
     }
 
     static func model(_ id: String) -> MenuItemID {

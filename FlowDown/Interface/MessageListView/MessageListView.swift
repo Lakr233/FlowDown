@@ -91,7 +91,14 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     #endif
 
     weak var openTrace: TraceController?
+    private(set) lazy var messageMenuHost: MenuHost = MenuHost.makeMessageHost(for: self)
+    var lastContextMenuReference: (id: Message.ID, view: WeakViewBox)?
     private(set) lazy var markdownSizingViewPool = MarkdownSizingViewPool()
+
+    final class WeakViewBox {
+        weak var view: UIView?
+        init(_ view: UIView) { self.view = view }
+    }
     let markdownPackageCache = MarkdownPackageCache()
     let toolReasons = ToolReasonCache()
     private var inlineStepsUpstream = InlineStepsUpstream()

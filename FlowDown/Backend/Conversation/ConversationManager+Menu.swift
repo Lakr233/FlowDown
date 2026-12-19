@@ -216,6 +216,7 @@ enum RewriteAction: String, CaseIterable, Hashable {
     }
 
     var title: String { descriptor.title }
+    var symbolName: String { descriptor.icon }
     var icon: UIImage? { UIImage(systemName: descriptor.icon) }
     var prompt: String { descriptor.prompt }
 

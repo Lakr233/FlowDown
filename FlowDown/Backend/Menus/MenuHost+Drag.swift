@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Storage
 import UIKit
 import UniformTypeIdentifiers
@@ -9,6 +10,21 @@ final class MenuLocalConversationDrag: NSObject {
 
     init(conversationID: Conversation.ID) {
         self.conversationID = conversationID
+        super.init()
+    }
+}
+
+/// Local drag token attached to `UIDragItem.localObject` when dragging a message attachment
+/// from `MessageImageGrid` directly into `RichEditorView` or `ChatView`.
+final class MenuDraggedMessageAttachment: NSObject {
+    let item: AttachmentsBar.Item
+    let conversationID: Conversation.ID
+    let messageID: Message.ID
+
+    init(item: AttachmentsBar.Item, conversationID: Conversation.ID, messageID: Message.ID) {
+        self.item = item
+        self.conversationID = conversationID
+        self.messageID = messageID
         super.init()
     }
 }
@@ -105,6 +121,132 @@ extension MenuHost {
         case .cancel:
             UITableViewDropProposal(operation: .cancel)
         }
+    }
+
+    /// Translates a pure `MenuDropProposal` to UIKit's `UIDropProposal`.
+    static func dropProposal(from proposal: MenuDropProposal) -> UIDropProposal {
+        switch proposal.operation {
+        case .move:
+            UIDropProposal(operation: .move)
+        case .copy:
+            UIDropProposal(operation: .copy)
+        case .forbidden:
+            UIDropProposal(operation: .forbidden)
+        case .cancel:
+            UIDropProposal(operation: .cancel)
+        }
+    }
+
+    /// Builds a drag item for a single message image tile exporting full-resolution image data
+    /// for external apps (Finder, Photos, Notes, Split View) and attaching a local token for chat input drop-in.
+    static func dragItem(
+        for attachment: AttachmentsBar.Item,
+        conversationID: Conversation.ID,
+        messageID: Message.ID,
+    ) -> UIDragItem {
+        let rawData = attachment.imageRepresentation.isEmpty ? attachment.previewImage : attachment.imageRepresentation
+        let provider = NSItemProvider()
+        provider.suggestedName = suggestedAttachmentBaseName(for: attachment)
+
+        if !rawData.isEmpty {
+            let nativeType = detectedImageUTType(for: rawData, storageSuffix: attachment.storageSuffix)
+            provider.registerDataRepresentation(forTypeIdentifier: nativeType.identifier, visibility: .all) { completion in
+                completion(rawData, nil)
+                return nil
+            }
+            if let image = UIImage(data: rawData) {
+                provider.registerObject(image, visibility: .all)
+            }
+        }
+
+        let dragItem = UIDragItem(itemProvider: provider)
+        dragItem.localObject = MenuDraggedMessageAttachment(
+            item: attachment,
+            conversationID: conversationID,
+            messageID: messageID,
+        )
+        return dragItem
+    }
+
+    /// Extracts local message attachment payloads carried by an in-app drag session.
+    static func localDraggedAttachments(in session: UIDropSession) -> [MenuDraggedMessageAttachment] {
+        guard let localItems = session.localDragSession?.items else { return [] }
+        return localItems.compactMap { $0.localObject as? MenuDraggedMessageAttachment }
+    }
+
+    /// Classifies an incoming chat input / chat area drop session into a pure `MenuDragPayload`.
+    static func chatInputDropPayload(for session: UIDropSession) -> MenuDragPayload {
+        if session.localDragSession != nil {
+            let localAttachments = localDraggedAttachments(in: session)
+            guard let first = localAttachments.first else {
+                return .unsupported
+            }
+            return .messageImage(messageID: first.messageID, attachmentID: first.item.id.uuidString)
+        }
+
+        guard !session.items.isEmpty else { return .unsupported }
+        let providers = session.items.map(\.itemProvider)
+
+        if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.folder.identifier) }) {
+            return .externalFolder
+        }
+
+        var fileCount = 0
+        var imageCount = 0
+        var hasText = false
+
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                fileCount += 1
+            } else if provider.canLoadObject(ofClass: UIImage.self)
+                || provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            {
+                imageCount += 1
+            } else if provider.canLoadObject(ofClass: NSString.self)
+                || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+            {
+                hasText = true
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                fileCount += 1
+            }
+        }
+
+        if fileCount > 0 {
+            return .externalFiles(count: fileCount + imageCount)
+        }
+        if imageCount > 0 {
+            return .externalImages(count: imageCount)
+        }
+        if hasText {
+            return .externalText
+        }
+        return .unsupported
+    }
+
+    private static func suggestedAttachmentBaseName(for attachment: AttachmentsBar.Item) -> String {
+        let trimmed = attachment.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.isEmpty ? "Image" : trimmed
+        let withoutExtension = URL(fileURLWithPath: candidate).deletingPathExtension().lastPathComponent
+        let base = withoutExtension.isEmpty ? candidate : withoutExtension
+        return base.sanitizedFileName
+    }
+
+    private static func detectedImageUTType(for data: Data, storageSuffix: String) -> UTType {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let typeIdentifier = CGImageSourceGetType(source) as String?,
+           let detected = UTType(typeIdentifier),
+           detected.conforms(to: .image)
+        {
+            return detected
+        }
+        let suffixExt = URL(fileURLWithPath: storageSuffix).pathExtension
+        if !suffixExt.isEmpty,
+           let fromSuffix = UTType(filenameExtension: suffixExt),
+           fromSuffix.conforms(to: .image)
+        {
+            return fromSuffix
+        }
+        return .png
     }
 
     /// Applies a local conversation drop onto the sidebar Favorite or Date section, skipping read-only items.

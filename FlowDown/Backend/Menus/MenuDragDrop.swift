@@ -46,6 +46,63 @@ struct MenuDropProposal: Hashable, Sendable {
 }
 
 enum MenuDragDrop {
+    static let maxFolderDropFileCount = 20
+
+    /// Recursively collects regular non-hidden files from `rootURL` in deterministic sorted order
+    /// up to `maxCount`, stopping early so large directories never block the drop handler.
+    static func collectImportableFiles(
+        from rootURL: URL,
+        maxCount: Int = maxFolderDropFileCount,
+    ) -> (files: [URL], truncated: Bool) {
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: rootURL.path, isDirectory: &isDirectory) else {
+            return ([], false)
+        }
+        if !isDirectory.boolValue {
+            guard !rootURL.lastPathComponent.hasPrefix(".") else { return ([], false) }
+            return maxCount > 0 ? ([rootURL], false) : ([], true)
+        }
+
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isHiddenKey, .isSymbolicLinkKey]
+        let keySet = Set(keys)
+        var collected: [URL] = []
+        var truncated = false
+
+        func walk(_ directory: URL) {
+            guard !truncated else { return }
+            guard let children = try? fileManager.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles],
+            ) else { return }
+
+            let sorted = children.sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            }
+
+            for child in sorted {
+                guard !truncated else { return }
+                if child.lastPathComponent.hasPrefix(".") { continue }
+                guard let values = try? child.resourceValues(forKeys: keySet) else { continue }
+                if values.isHidden == true || values.isSymbolicLink == true { continue }
+                if values.isDirectory == true {
+                    walk(child)
+                } else if values.isRegularFile == true {
+                    if collected.count < maxCount {
+                        collected.append(child)
+                    } else {
+                        truncated = true
+                        return
+                    }
+                }
+            }
+        }
+
+        walk(rootURL)
+        return (collected, truncated)
+    }
+
     static func propose(
         payload: MenuDragPayload,
         destination: MenuDropDestination,

@@ -1560,10 +1560,6 @@ MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
             1,
             "permanent PR #505/#506 solid message preview card host",
         ),
-        "FlowDown/Interface/MessageListView/Trace/TraceController.swift": (
-            1,
-            "Stage 3 migration to MenuHost",
-        ),
         "FlowDown/Interface/SettingController/Inference/ChatTemplateListController.swift": (
             3,
             "Stage 4 migration to MenuHost",
@@ -1601,10 +1597,6 @@ MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
         "FlowDown/Interface/Evaluation/EvaluationStatusController/EvaluationStatusController.swift": (
             1,
             "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/RichEditor/Sections/QuickSettingBar/QuickSettingBar.swift": (
-            2,
-            "Stage 3 migration to MenuHost",
         ),
         "FlowDown/Interface/SettingController/Inference/ChatTemplateListController.swift": (
             1,

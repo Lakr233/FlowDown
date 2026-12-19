@@ -1,0 +1,755 @@
+import Foundation
+import ImageIO
+import Storage
+import UIKit
+import UniformTypeIdentifiers
+
+/// Context supplied by message rows so single-attachment tiles and read-only file chips can build
+/// `MenuHost` context menus, VoiceOver actions, and drag items without reaching back into session storage.
+@MainActor
+struct MessageAttachmentMenuContext {
+    var messageID: Message.ID
+    var conversationID: Conversation.ID
+    var isFailedMigrationReadOnly: Bool
+    var onAddToInput: (@MainActor (AttachmentsBar.Item) -> Void)?
+    var viewControllerProvider: @MainActor () -> UIViewController?
+
+    func hasSameScope(as other: MessageAttachmentMenuContext?) -> Bool {
+        guard let other else { return false }
+        return messageID == other.messageID
+            && conversationID == other.conversationID
+            && isFailedMigrationReadOnly == other.isFailedMigrationReadOnly
+    }
+}
+
+extension MenuFacts {
+    @MainActor
+    static func forMessages(isFailedMigrationReadOnly: Bool) -> MenuFacts {
+        let rewriteChoices = RewriteAction.allCases.map { action in
+            MenuChoice(
+                id: action.rawValue,
+                title: action.title,
+                symbol: action.symbolName,
+            )
+        }
+        return MenuFacts(
+            isFailedMigrationReadOnly: isFailedMigrationReadOnly,
+            rewriteChoices: rewriteChoices,
+        )
+    }
+}
+
+/// Single action executor for message rows, tool attachment rows, single attachment tiles/chips,
+/// and trace search source rows.
+@MainActor
+enum MessageMenuExecutor {
+    static func isSessionReadOnly(_ session: ConversationSession?) -> Bool {
+        guard let session else { return false }
+        return session.isReadOnlyMigrationFallback || MenuConversationRef.isFailedMigrationReadOnlyCheck(session.id)
+    }
+
+    static func entryMessageID(_ entry: MessageListView.Entry) -> Message.ID? {
+        switch entry {
+        case let .userContent(id, _, _), let .aiContent(id, _, _), let .error(id, _, _):
+            return id
+        default:
+            return nil
+        }
+    }
+
+    /// Counts visible chat message entries strictly after `messageID` so "Delete w/ After"
+    /// displays the exact user-visible deletion count (`1 + followingMessageCount`).
+    /// Falls back to `session.messages` tail count when `entries` has not been populated.
+    static func followingMessageCount(
+        for messageID: Message.ID,
+        in entries: [MessageListView.Entry],
+        session: ConversationSession?,
+    ) -> Int {
+        if let index = entries.firstIndex(where: { entryMessageID($0) == messageID }) {
+            return entries[(index + 1)...].count { entryMessageID($0) != nil }
+        }
+        guard let session,
+              let position = session.messages.firstIndex(where: { $0.objectId == messageID })
+        else { return 0 }
+        return session.messages[(position + 1)...].count { message in
+            (message.role == .user || message.role == .assistant) && !session.isAttachmentHolder(message)
+        }
+    }
+
+    static func subjectAndFacts(
+        for entry: MessageListView.Entry,
+        in listView: MessageListView,
+    ) -> (subject: MenuSubject, facts: MenuFacts, place: MenuPlace)? {
+        let session = listView.session
+        let isReadOnly = isSessionReadOnly(session)
+        let conversationID = session?.id ?? ""
+
+        switch entry {
+        case let .userContent(id, rep, attachments):
+            let hasText = !rep.content.isEmpty
+            let canRetry = session?.nearestUserMessage(beforeOrEqual: id) != nil
+            let canRedoEdit = listView.findRichEditor() != nil
+            let following = followingMessageCount(for: id, in: listView.entries, session: session)
+            let imageCount = attachments.items.count(where: Self.isRenderableImage)
+            let ref = MenuMessageRef(
+                id: id,
+                conversationID: conversationID,
+                role: .user,
+                hasText: hasText,
+                hasAttachments: !attachments.items.isEmpty,
+                imageCount: imageCount,
+                isFailedMigrationReadOnly: isReadOnly,
+                canRetry: canRetry,
+                canRedoEdit: canRedoEdit,
+                canRewrite: hasText,
+                canEdit: hasText,
+                canShare: hasText,
+                canCopyAsImage: true,
+                followingMessageCount: following,
+            )
+            return (
+                .message(ref),
+                MenuFacts.forMessages(isFailedMigrationReadOnly: isReadOnly),
+                MenuPlace(screen: .messageRow),
+            )
+
+        case let .aiContent(id, rep, attachments):
+            let hasText = !rep.content.isEmpty
+            let canRetry = session?.nearestUserMessage(beforeOrEqual: id) != nil
+            let following = followingMessageCount(for: id, in: listView.entries, session: session)
+            let imageCount = attachments.items.count(where: Self.isRenderableImage)
+            let ref = MenuMessageRef(
+                id: id,
+                conversationID: conversationID,
+                role: .assistant,
+                hasText: hasText,
+                hasAttachments: !attachments.items.isEmpty,
+                imageCount: imageCount,
+                isFailedMigrationReadOnly: isReadOnly,
+                canRetry: canRetry,
+                canRedoEdit: false,
+                canRewrite: hasText,
+                canEdit: hasText,
+                canShare: hasText,
+                canCopyAsImage: true,
+                followingMessageCount: following,
+            )
+            return (
+                .message(ref),
+                MenuFacts.forMessages(isFailedMigrationReadOnly: isReadOnly),
+                MenuPlace(screen: .messageRow),
+            )
+
+        case let .error(id, rep, _):
+            let hasText = !rep.content.isEmpty
+            let canRetry = session?.nearestUserMessage(beforeOrEqual: id) != nil
+            let following = followingMessageCount(for: id, in: listView.entries, session: session)
+            let ref = MenuMessageRef(
+                id: id,
+                conversationID: conversationID,
+                role: .error,
+                hasText: hasText,
+                hasAttachments: false,
+                imageCount: 0,
+                isFailedMigrationReadOnly: isReadOnly,
+                canRetry: canRetry,
+                canRedoEdit: false,
+                canRewrite: false,
+                canEdit: false,
+                canShare: hasText,
+                canCopyAsImage: true,
+                followingMessageCount: following,
+            )
+            return (
+                .message(ref),
+                MenuFacts.forMessages(isFailedMigrationReadOnly: isReadOnly),
+                MenuPlace(screen: .messageRow),
+            )
+
+        case let .toolAttachments(id, attachments):
+            let imageCount = attachments.items.count(where: Self.isRenderableImage)
+            return (
+                .toolAttachments(messageID: id, conversationID: conversationID, imageCount: imageCount),
+                MenuFacts(isFailedMigrationReadOnly: isReadOnly),
+                MenuPlace(screen: .toolAttachmentsRow),
+            )
+
+        case .hint, .activity, .activityReporting:
+            return nil
+        }
+    }
+
+    static func perform(
+        _ item: MenuPlanItem,
+        subject: MenuSubject,
+        in listView: MessageListView,
+    ) {
+        switch subject {
+        case let .message(ref):
+            performMessageAction(item, ref: ref, in: listView)
+        case let .toolAttachments(messageID, _, _):
+            performToolAttachmentsAction(item, messageID: messageID, in: listView)
+        default:
+            break
+        }
+    }
+
+    // MARK: - Message Row Actions
+
+    private static func performMessageAction(
+        _ item: MenuPlanItem,
+        ref: MenuMessageRef,
+        in listView: MessageListView,
+    ) {
+        let session = listView.session
+        let entryID = entryID(for: ref)
+        let referenceView = listView.resolvedReferenceView(for: ref.id, entryID: entryID)
+        let content = messageText(for: ref.id, in: listView)
+
+        switch item.action {
+        case .retryMessage:
+            guard let session, !isSessionReadOnly(session) else { return }
+            session.retry(byClearAfter: ref.id)
+
+        case .redoEditMessage:
+            guard let session,
+                  !isSessionReadOnly(session),
+                  let message = session.message(for: ref.id),
+                  let editor = listView.findRichEditor()
+            else { return }
+            let attachments = session.attachments(for: ref.id).compactMap(\.editorAttachment).map {
+                RichEditorView.Object.Attachment(
+                    type: $0.type,
+                    name: $0.name,
+                    previewImage: $0.previewImage,
+                    imageRepresentation: $0.imageRepresentation,
+                    textRepresentation: $0.textRepresentation,
+                    storageSuffix: $0.storageSuffix,
+                )
+            }
+            editor.refill(withText: message.document, attachments: attachments)
+            session.noteResending(ref.id)
+            session.deleteCurrentAndAfter(messageIdentifier: ref.id)
+            Task { @MainActor in editor.focus() }
+
+        case .copyMessage:
+            guard !content.isEmpty else { return }
+            UIPasteboard.general.string = content
+            Indicator.present(title: "Copied", preset: .done, referencingView: listView)
+
+        case .viewRawMessage:
+            guard !content.isEmpty else { return }
+            listView.presentAndReturnDetailCodeController(
+                code: NSAttributedString(string: content),
+                language: "markdown",
+                title: String(localized: "Raw Content"),
+            )
+
+        case .copyAsImage:
+            guard let rowView = referenceView else { return }
+            UIPasteboard.general.image = MessageListView.image(ofRow: rowView)
+            Indicator.present(title: "Copied", preset: .done, referencingView: listView)
+
+        case .shareMessage:
+            guard !content.isEmpty else { return }
+            DisposableExporter(data: Data(content.utf8), pathExtension: "txt")
+                .run(anchor: referenceView ?? listView, mode: .text)
+
+        case .rewriteMessage:
+            guard let session,
+                  !isSessionReadOnly(session),
+                  let rawValue = item.payloadID,
+                  let rewrite = RewriteAction(rawValue: rawValue)
+            else { return }
+            rewrite.send(to: session, message: ref.id, bindView: listView)
+
+        case .editMessage:
+            guard let session, !isSessionReadOnly(session), !content.isEmpty else { return }
+            let viewer = listView.presentAndReturnDetailCodeController(
+                code: NSAttributedString(string: content),
+                language: "markdown",
+                title: String(localized: "Edit"),
+            )
+            guard let editorController = viewer as? CodeEditorController else {
+                assertionFailure()
+                return
+            }
+            let messageID = ref.id
+            editorController.collectEditedContent { [weak listView] text in
+                guard let currentSession = listView?.session, !Self.isSessionReadOnly(currentSession) else { return }
+                Logger.ui.infoFile("edited \(messageID) content: \(text)")
+                currentSession.update(messageIdentifier: messageID, content: text)
+            }
+
+        case .deleteMessage:
+            guard let session, !isSessionReadOnly(session) else { return }
+            session.delete(messageIdentifier: ref.id)
+
+        case .deleteMessageAndAfter:
+            guard let session, !isSessionReadOnly(session) else { return }
+            session.deleteCurrentAndAfter(messageIdentifier: ref.id)
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Tool Attachments Row Actions
+
+    private static func performToolAttachmentsAction(
+        _ item: MenuPlanItem,
+        messageID: Message.ID,
+        in listView: MessageListView,
+    ) {
+        let entryID = "ToolAttachments.\(messageID)"
+        let referenceView = listView.resolvedReferenceView(for: messageID, entryID: entryID)
+        let attachments = toolAttachmentItems(for: messageID, in: listView)
+
+        switch item.action {
+        case .copyAsImage:
+            guard let rowView = referenceView else { return }
+            UIPasteboard.general.image = MessageListView.image(ofRow: rowView)
+            Indicator.present(title: "Copied", preset: .done, referencingView: listView)
+
+        case .saveAllImages:
+            let files = attachments.filter(Self.isRenderableImage).compactMap(Self.exportFile(for:))
+            DisposableExporter.make(files: files, title: "Save All Images")?
+                .run(anchor: referenceView ?? listView, mode: .file)
+
+        case .shareAttachment:
+            let files = attachments.compactMap(Self.exportFile(for:))
+            DisposableExporter.make(files: files, title: "Share")?
+                .run(anchor: referenceView ?? listView, mode: .text)
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Single Attachment Actions
+
+    static func performAttachmentAction(
+        _ item: MenuPlanItem,
+        attachment: AttachmentsBar.Item,
+        context: MessageAttachmentMenuContext,
+        anchorView: UIView?,
+        onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
+    ) {
+        switch item.action {
+        case .quickLookAttachment:
+            onPreview(attachment)
+
+        case .copyAttachmentImage:
+            let image = (!attachment.imageRepresentation.isEmpty ? UIImage(data: attachment.imageRepresentation) : nil)
+                ?? UIImage(data: attachment.previewImage)
+            guard let image else { return }
+            UIPasteboard.general.image = image
+            Indicator.present(title: "Copied", preset: .done, referencingView: anchorView)
+
+        case .shareAttachment:
+            guard let anchor = anchorView ?? context.viewControllerProvider()?.view,
+                  let file = exportFile(for: attachment)
+            else { return }
+            DisposableExporter.make(files: [file], title: "Share")?
+                .run(anchor: anchor, mode: .text)
+
+        case .addAttachmentToInput:
+            guard !context.isFailedMigrationReadOnly else { return }
+            context.onAddToInput?(attachment)
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Trace Search Source Actions
+
+    static func performTraceSourceAction(
+        _ item: MenuPlanItem,
+        ref: MenuTraceSourceRef,
+        anchorView: UIView?,
+    ) {
+        guard let url = URL(string: ref.urlString) else { return }
+        switch item.action {
+        case .viewTraceSource:
+            guard url.isWebLink else { return }
+            Indicator.present(url, referencedView: anchorView)
+
+        case .shareTraceSource:
+            guard let anchor = anchorView else { return }
+            DisposableExporter(data: Data(ref.urlString.utf8), pathExtension: "txt")
+                .run(anchor: anchor, mode: .text)
+
+        case .openTraceSourceInBrowser:
+            guard url.isWebLink else { return }
+            UIApplication.shared.open(url)
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Helpers
+
+    static func isRenderableImage(_ item: AttachmentsBar.Item) -> Bool {
+        item.type == .image && (!item.imageRepresentation.isEmpty || !item.previewImage.isEmpty)
+    }
+
+    static func exportFile(for item: AttachmentsBar.Item) -> (data: Data, name: String, pathExtension: String)? {
+        switch item.type {
+        case .image:
+            let data = item.imageRepresentation.isEmpty ? item.previewImage : item.imageRepresentation
+            guard !data.isEmpty else { return nil }
+            let ext = detectedImageExtension(for: data, storageSuffix: item.storageSuffix)
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (data, name.isEmpty ? "Image" : name, ext)
+
+        case .audio:
+            guard !item.imageRepresentation.isEmpty else { return nil }
+            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
+            let ext = suffixExt.isEmpty ? "m4a" : suffixExt
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (item.imageRepresentation, name.isEmpty ? "Audio" : name, ext)
+
+        case .text:
+            let data = Data(item.textRepresentation.utf8)
+            let nameExt = URL(fileURLWithPath: item.name).pathExtension
+            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
+            let ext = !nameExt.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (data, name.isEmpty ? "Attachment" : name, ext)
+        }
+    }
+
+    private static func detectedImageExtension(for data: Data, storageSuffix: String) -> String {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let typeID = CGImageSourceGetType(source) as String?,
+           let type = UTType(typeID),
+           let preferred = type.preferredFilenameExtension
+        {
+            return preferred
+        }
+        let suffixExt = URL(fileURLWithPath: storageSuffix).pathExtension
+        return suffixExt.isEmpty ? "png" : suffixExt
+    }
+
+    private static func entryID(for ref: MenuMessageRef) -> String {
+        switch ref.role {
+        case .user: "UserContent.\(ref.id)"
+        case .assistant: "AiContent.\(ref.id)"
+        case .error: "Error.\(ref.id)"
+        case .tool: "ToolAttachments.\(ref.id)"
+        case .hint: "Hint.\(ref.id)"
+        }
+    }
+
+    private static func messageText(for messageID: Message.ID, in listView: MessageListView) -> String {
+        for entry in listView.entries {
+            switch entry {
+            case let .userContent(id, rep, _) where id == messageID:
+                return rep.content
+            case let .aiContent(id, rep, _) where id == messageID:
+                return rep.content
+            case let .error(id, rep, _) where id == messageID:
+                return rep.content
+            default:
+                continue
+            }
+        }
+        return listView.session?.message(for: messageID)?.document.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func toolAttachmentItems(for messageID: Message.ID, in listView: MessageListView) -> [AttachmentsBar.Item] {
+        for entry in listView.entries {
+            if case let .toolAttachments(id, attachments) = entry, id == messageID {
+                return attachments.items
+            }
+        }
+        return listView.session?.attachments(for: messageID).compactMap(\.editorAttachment) ?? []
+    }
+}
+
+// MARK: - Single Attachment Tile Interaction (Context Menu + Drag + VoiceOver)
+
+/// Owns the `UIContextMenuInteractionDelegate`, `UIDragInteractionDelegate`, and `MenuHost`
+/// for one image tile inside `MessageImageGrid`.
+@MainActor
+final class MessageAttachmentTileInteraction: NSObject, UIContextMenuInteractionDelegate, UIDragInteractionDelegate {
+    weak var tileView: UIView?
+    let item: AttachmentsBar.Item
+    var context: MessageAttachmentMenuContext
+    private let onPreview: @MainActor (AttachmentsBar.Item) -> Void
+    private weak var contextMenuInteractionRef: UIContextMenuInteraction?
+    private weak var dragInteractionRef: UIDragInteraction?
+
+    private(set) lazy var menuHost: MenuHost = MenuHost(
+        viewControllerProvider: { [weak self] in self?.context.viewControllerProvider() },
+        place: MenuPlace(screen: .messageAttachmentTile),
+        performer: { [weak self] planItem, _ in
+            guard let self else { return }
+            MessageMenuExecutor.performAttachmentAction(
+                planItem,
+                attachment: item,
+                context: context,
+                anchorView: tileView,
+                onPreview: onPreview,
+            )
+        },
+    )
+
+    init(
+        tileView: UIView,
+        item: AttachmentsBar.Item,
+        context: MessageAttachmentMenuContext,
+        onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
+    ) {
+        self.tileView = tileView
+        self.item = item
+        self.context = context
+        self.onPreview = onPreview
+        super.init()
+    }
+
+    var attachmentRef: MenuAttachmentRef {
+        MenuAttachmentRef(
+            id: item.id.uuidString,
+            messageID: context.messageID,
+            conversationID: context.conversationID,
+            kind: .image,
+            fileName: item.name,
+            isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
+        )
+    }
+
+    func attach(to tile: UIButton) {
+        tileView = tile
+        let menuInteraction = UIContextMenuInteraction(delegate: self)
+        tile.addInteraction(menuInteraction)
+        contextMenuInteractionRef = menuInteraction
+
+        let dragInteraction = UIDragInteraction(delegate: self)
+        dragInteraction.isEnabled = true
+        tile.addInteraction(dragInteraction)
+        dragInteractionRef = dragInteraction
+
+        tile.accessibilityCustomActions = menuHost.accessibilityCustomActions(
+            for: .messageAttachment(attachmentRef),
+            facts: MenuFacts(isFailedMigrationReadOnly: context.isFailedMigrationReadOnly),
+            excludingPrimary: .quickLookAttachment,
+        )
+    }
+
+    func detach(from tile: UIButton) {
+        if let menuInteraction = contextMenuInteractionRef {
+            tile.removeInteraction(menuInteraction)
+        }
+        if let dragInteraction = dragInteractionRef {
+            tile.removeInteraction(dragInteraction)
+        }
+        tile.accessibilityCustomActions = nil
+    }
+
+    // MARK: UIContextMenuInteractionDelegate
+
+    func contextMenuInteraction(
+        _: UIContextMenuInteraction,
+        configurationForMenuAtLocation _: CGPoint,
+    ) -> UIContextMenuConfiguration? {
+        let ref = attachmentRef
+        let isReadOnly = context.isFailedMigrationReadOnly
+        return menuHost.contextMenuConfiguration(
+            for: .messageAttachment(ref),
+            id: MenuItemID.attachment(item.id.uuidString),
+            facts: { MenuFacts(isFailedMigrationReadOnly: isReadOnly) },
+        )
+    }
+
+    func contextMenuInteraction(
+        _: UIContextMenuInteraction,
+        configuration _: UIContextMenuConfiguration,
+        highlightPreviewForItemWithIdentifier _: any NSCopying,
+    ) -> UITargetedPreview? {
+        #if targetEnvironment(macCatalyst)
+            return nil
+        #else
+            let radius = MessageImageGrid.cornerRadius(for: tileView?.bounds.size ?? .zero)
+            return MenuPreview.targetedPreview(for: tileView, cornerRadius: radius, backgroundColor: .clear)
+        #endif
+    }
+
+    func contextMenuInteraction(
+        _: UIContextMenuInteraction,
+        configuration _: UIContextMenuConfiguration,
+        dismissalPreviewForItemWithIdentifier _: any NSCopying,
+    ) -> UITargetedPreview? {
+        #if targetEnvironment(macCatalyst)
+            return nil
+        #else
+            let radius = MessageImageGrid.cornerRadius(for: tileView?.bounds.size ?? .zero)
+            return MenuPreview.targetedPreview(for: tileView, cornerRadius: radius, backgroundColor: .clear)
+        #endif
+    }
+
+    // MARK: UIDragInteractionDelegate
+
+    func dragInteraction(_: UIDragInteraction, itemsForBeginning _: any UIDragSession) -> [UIDragItem] {
+        [MenuHost.dragItem(for: item, conversationID: context.conversationID, messageID: context.messageID)]
+    }
+}
+
+// MARK: - Read-Only File Chip Bar Menu Coordinator
+
+/// Wires `MessageAttachmentsView.filesBar` (`isDeletable == false`) to `MenuHost` so file chips
+/// receive Quick Look, Share, Add to Input (when writable), safe previews, and VoiceOver actions.
+@MainActor
+final class MessageAttachmentsFileBarMenuCoordinator {
+    private weak var bar: AttachmentsBar?
+    private var context: MessageAttachmentMenuContext?
+    private var onPreview: (@MainActor (AttachmentsBar.Item) -> Void)?
+    private var menuHost: MenuHost?
+
+    func updateContext(
+        _ context: MessageAttachmentMenuContext,
+        onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
+    ) {
+        self.context = context
+        self.onPreview = onPreview
+    }
+
+    func configure(
+        bar: AttachmentsBar,
+        context: MessageAttachmentMenuContext?,
+        onPreview: @escaping @MainActor (AttachmentsBar.Item) -> Void,
+    ) {
+        if let context,
+           self.bar === bar,
+           menuHost != nil,
+           self.context?.hasSameScope(as: context) == true
+        {
+            updateContext(context, onPreview: onPreview)
+            return
+        }
+
+        self.bar = bar
+        self.context = context
+
+        guard context != nil else {
+            self.onPreview = nil
+            menuHost = nil
+            bar.contextMenuConfigurationProvider = nil
+            bar.accessibilityCustomActionsProvider = nil
+            bar.previewForContextMenuProvider = nil
+            return
+        }
+
+        self.onPreview = onPreview
+
+        let host = MenuHost(
+            viewControllerProvider: { [weak self] in self?.context?.viewControllerProvider() },
+            place: MenuPlace(screen: .messageAttachmentTile),
+            performer: { [weak self, weak bar] planItem, subject in
+                guard case let .messageAttachment(ref) = subject,
+                      let self,
+                      let context = self.context,
+                      let bar,
+                      let uuid = UUID(uuidString: ref.id),
+                      let attachment = bar.attachments[uuid]
+                else { return }
+                let cellView = bar.indexPath(for: uuid).flatMap { bar.collectionView.cellForItem(at: $0) }
+                MessageMenuExecutor.performAttachmentAction(
+                    planItem,
+                    attachment: attachment,
+                    context: context,
+                    anchorView: cellView ?? bar,
+                    onPreview: { [weak self] item in
+                        self?.onPreview?(item)
+                    },
+                )
+            },
+        )
+        menuHost = host
+
+        bar.contextMenuConfigurationProvider = { [weak self, weak host] item, _ in
+            guard let self, let host, let context = self.context else { return nil }
+            let ref = MenuAttachmentRef(
+                id: item.id.uuidString,
+                messageID: context.messageID,
+                conversationID: context.conversationID,
+                kind: item.type == .image ? .image : .file,
+                fileName: item.name,
+                isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
+            )
+            return host.contextMenuConfiguration(
+                for: .messageAttachment(ref),
+                id: MenuItemID.attachment(item.id.uuidString),
+                facts: { MenuFacts(isFailedMigrationReadOnly: context.isFailedMigrationReadOnly) },
+            )
+        }
+
+        bar.accessibilityCustomActionsProvider = { [weak self, weak host] item in
+            guard let self, let host, let context = self.context else { return [] }
+            let ref = MenuAttachmentRef(
+                id: item.id.uuidString,
+                messageID: context.messageID,
+                conversationID: context.conversationID,
+                kind: item.type == .image ? .image : .file,
+                fileName: item.name,
+                isFailedMigrationReadOnly: context.isFailedMigrationReadOnly,
+            )
+            return host.accessibilityCustomActions(
+                for: .messageAttachment(ref),
+                facts: MenuFacts(isFailedMigrationReadOnly: context.isFailedMigrationReadOnly),
+                excludingPrimary: .quickLookAttachment,
+            )
+        }
+
+        bar.previewForContextMenuProvider = { [weak bar] collectionView, configuration in
+            #if targetEnvironment(macCatalyst)
+                return nil
+            #else
+                return MenuPreview.targetedPreview(
+                    for: configuration,
+                    in: collectionView,
+                    cornerRadius: AttachmentsBar.itemCornerRadius,
+                    backgroundColor: .clear,
+                ) { itemID in
+                    guard let uuid = UUID(uuidString: itemID.payload) else { return nil }
+                    return bar?.indexPath(for: uuid)
+                }
+            #endif
+        }
+    }
+}
+
+// MARK: - MenuHost Factories
+
+extension MenuHost {
+    static func makeMessageHost(for listView: MessageListView) -> MenuHost {
+        MenuHost(
+            viewControllerProvider: { [weak listView] in listView?.parentViewController },
+            place: MenuPlace(screen: .messageRow),
+            performer: { [weak listView] item, subject in
+                guard let listView else { return }
+                MessageMenuExecutor.perform(item, subject: subject, in: listView)
+            },
+        )
+    }
+
+    static func makeTraceSearchHost(
+        viewController: UIViewController?,
+        anchorViewProvider: @escaping @MainActor (MenuTraceSourceRef) -> UIView?,
+    ) -> MenuHost {
+        MenuHost(
+            viewController: viewController,
+            place: MenuPlace(screen: .traceSearchRow),
+            performer: { item, subject in
+                guard case let .traceSearchSource(ref) = subject else { return }
+                MessageMenuExecutor.performTraceSourceAction(
+                    item,
+                    ref: ref,
+                    anchorView: anchorViewProvider(ref),
+                )
+            },
+        )
+    }
+}

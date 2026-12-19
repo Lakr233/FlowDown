@@ -44,6 +44,26 @@ enum MenuPreview {
         return targetedPreview(for: target, cornerRadius: cornerRadius, backgroundColor: backgroundColor)
     }
 
+    /// Locates the current collection cell for `configuration.identifier` and builds a safe targeted preview.
+    /// Returns `nil` when the cell has disappeared or detached from its window.
+    static func targetedPreview(
+        for configuration: UIContextMenuConfiguration,
+        in collectionView: UICollectionView,
+        cornerRadius: CGFloat = 14,
+        backgroundColor: UIColor = .secondarySystemBackground,
+        targetView: ((UICollectionViewCell) -> UIView)? = nil,
+        locate: (MenuItemID) -> IndexPath?,
+    ) -> UITargetedPreview? {
+        guard let itemID = MenuItemID(identifier: configuration.identifier),
+              let indexPath = locate(itemID),
+              let cell = collectionView.cellForItem(at: indexPath)
+        else {
+            return nil
+        }
+        let target = targetView?(cell) ?? cell
+        return targetedPreview(for: target, cornerRadius: cornerRadius, backgroundColor: backgroundColor)
+    }
+
     static func dragParameters(
         for view: UIView,
         cornerRadius: CGFloat = 14,

@@ -82,6 +82,11 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case shareAttachment
     case addAttachmentToInput
 
+    // Trace search sources
+    case viewTraceSource
+    case shareTraceSource
+    case openTraceSourceInBrowser
+
     // Models
     case newChatWithModel
     case validateModel
@@ -450,6 +455,26 @@ enum MenuCatalogue {
                 id: .addAttachmentToInput,
                 title: String(localized: "Add to Input"),
                 symbol: "arrow.turn.down.left",
+            )
+
+        // Trace Search Source
+        case .viewTraceSource:
+            MenuActionDefinition(
+                id: .viewTraceSource,
+                title: String(localized: "View"),
+                symbol: "eye",
+            )
+        case .shareTraceSource:
+            MenuActionDefinition(
+                id: .shareTraceSource,
+                title: String(localized: "Share"),
+                symbol: "square.and.arrow.up",
+            )
+        case .openTraceSourceInBrowser:
+            MenuActionDefinition(
+                id: .openTraceSourceInBrowser,
+                title: String(localized: "Open in Default Browser"),
+                symbol: "safari",
             )
 
         // Model
