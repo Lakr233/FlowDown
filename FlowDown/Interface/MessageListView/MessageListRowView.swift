@@ -164,6 +164,7 @@ class MessageListRowView: ListRowView, UIContextMenuInteractionDelegate {
         handCardsToWindow()
         showContentAfterMenu()
         contextMenuProvider = nil
+        accessibilityCustomActions = nil
         walkDescendants {
             ($0 as? TextLabelView)?.clearSelection()
             return false

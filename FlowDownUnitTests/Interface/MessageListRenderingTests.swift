@@ -12,9 +12,9 @@ private func sampleReply(_ prefix: String = "Paragraph", paragraphs: Int) -> Str
 }
 
 @MainActor
-private func makeAIEntry(in session: ConversationSession, _ text: String) -> MessageListView.Entry {
+private func makeAIEntry(in session: ConversationSession, _ text: String, attachments: MessageListView.Attachments = .init(items: [])) -> MessageListView.Entry {
     let rep = MessageListView.MessageRepresentation(from: session.addAssistant(text))
-    return .aiContent(rep.id, rep)
+    return .aiContent(rep.id, rep, attachments)
 }
 
 @MainActor
@@ -228,12 +228,12 @@ struct MessageListOwnRowHeightTests {
             let list = MessageListView()
             list.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
             list.layoutIfNeeded()
-            try body(list, message, .aiContent(message.id, message))
+            try body(list, message, .aiContent(message.id, message, .init(items: [])))
         }
     }
 
     private func pooledHeight(_ list: MessageListView, _ message: MessageListView.MessageRepresentation, width: CGFloat) -> CGFloat {
-        list.aiRowHeight(for: message, of: .aiContent("unlisted", message), inListWidth: width, buildsRow: false)
+        list.aiRowHeight(for: message, of: .aiContent("unlisted", message, .init(items: [])), inListWidth: width, buildsRow: false)
     }
 
     @Test
@@ -256,7 +256,7 @@ struct MessageListOwnRowHeightTests {
 
             var longer = message
             longer.content = sampleRichMarkdown + "\n\nAnd a paragraph the row has not been handed yet."
-            let updatedHeight = list.aiRowHeight(for: longer, of: .aiContent(longer.id, longer), inListWidth: 600, buildsRow: true)
+            let updatedHeight = list.aiRowHeight(for: longer, of: .aiContent(longer.id, longer, .init(items: [])), inListWidth: 600, buildsRow: true)
             #expect(abs(updatedHeight - pooledHeight(list, longer, width: 600)) < 0.5 && updatedHeight > built.bounds.height)
 
             let package = list.markdownPackageCache.package(for: longer, theme: list.theme)
@@ -281,7 +281,7 @@ struct MessageListOwnRowHeightTests {
         try await withList { list, message, _ in
             var streaming = message
             streaming.isStreaming = true
-            let entry = MessageListView.Entry.aiContent(streaming.id, streaming)
+            let entry = MessageListView.Entry.aiContent(streaming.id, streaming, .init(items: []))
             #expect(!list.prepareAiRow(for: streaming, of: entry, inListWidth: 600) && list.listView.row(for: entry.id) == nil)
             #expect(list.aiRowHeight(for: streaming, of: entry, inListWidth: 600, buildsRow: true) > 0 && list.listView.row(for: entry.id) == nil)
         }
@@ -440,5 +440,191 @@ struct MessageListErrorAndRetainingTests {
         list3.frame.size.width = 280
         list3.layoutIfNeeded()
         #expect(prepared.bounds.width == 320 && !list3.prepareRetainedRows(budget: .infinity) && prepared.bounds.size == CGSize(width: 280, height: 100) && declined.bounds.width == 320)
+    }
+}
+
+@Suite(.serialized)
+@MainActor
+struct MessageListAssistantAndToolAttachmentsTests {
+    private static func makeImageItem(width: CGFloat = 240, height: CGFloat = 160, name: String = "Generated Image") -> AttachmentsBar.Item {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let data = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { context in
+            UIColor.systemIndigo.setFill()
+            context.fill(CGRect(origin: .zero, size: CGSize(width: width, height: height)))
+        }.pngData() ?? Data()
+        return .init(type: .image, name: name, previewImage: data, imageRepresentation: data, textRepresentation: "", storageSuffix: UUID().uuidString)
+    }
+
+    private static func descendants<View: UIView>(of view: UIView, _: View.Type) -> [View] {
+        view.subviews.flatMap { subview in [subview as? View].compactMap { $0 } + descendants(of: subview, View.self) }
+    }
+
+    private static func menuTitles(_ menu: UIMenu) -> Set<String> {
+        var titles: Set<String> = []
+        for child in menu.children {
+            if !child.title.isEmpty { titles.insert(child.title) }
+            if let sub = child as? UIMenu { titles.formUnion(menuTitles(sub)) }
+        }
+        return titles
+    }
+
+    @Test
+    func `image-only assistant row hides markdown, aligns left in LTR, mirrors in RTL, and omits text-only menu actions`() async throws {
+        try await withTemporarySession { session in
+            session.addUser("Draw a square.")
+            let assistant = session.addAssistant("")
+            let item = Self.makeImageItem(width: 200, height: 150)
+            session.addAttachments([item], to: assistant)
+
+            let entries = session.nonHintEntries()
+            #expect(entries.count == 2)
+            #expect(entries[1].aiReply?.content == "" && entries[1].aiAttachments?.items.count == 1)
+
+            try withWindow(size: CGSize(width: 600, height: 800)) { window, _ in
+                let list = makeHostedList(in: window, entries: entries)
+                list.session = session
+                let row = try #require(list.listView.rowView(for: entries[1].id) as? AiMessageView)
+                row.layoutIfNeeded()
+
+                #expect(row.markdownView.isHidden && row.markdownView.frame == .zero)
+                #expect(!row.attachmentsView.isHidden && row.attachmentsView.frame.minY == 0)
+                let grid = try #require(Self.descendants(of: row.attachmentsView, MessageImageGrid.self).first)
+                #expect(abs(grid.frame.minX) < 0.5, "leading-aligned in LTR: \(grid.frame)")
+                #expect(grid.frame.width > 0 && grid.frame.width < row.contentView.bounds.width)
+
+                // Height equals pure attachment height + bottom inset (zero blank text height).
+                let expectedContentHeight = ceil(MessageAttachmentsView.height(
+                    for: [item], width: row.contentView.bounds.width,
+                    maximumPreviewHeight: row.attachmentHeightLimit, displayScale: row.displayScale,
+                ))
+                #expect(abs(row.contentView.bounds.height - expectedContentHeight) < 1.0)
+
+                // RTL mirrors grid to trailing edge.
+                row.attachmentsView.semanticContentAttribute = .forceRightToLeft
+                row.attachmentsView.setNeedsLayout()
+                row.attachmentsView.layoutIfNeeded()
+                #expect(abs(grid.frame.maxX - row.attachmentsView.bounds.width) < 0.5, "mirrored in RTL: \(grid.frame)")
+
+                // Context menu omits text-only actions on image-only assistant replies, keeps Retry/Copy as Image/Delete,
+                // and omits Delete w/ After when it is the last message.
+                let menu = try #require(list.contextMenu(for: entries[1], referenceView: row))
+                let titles = Self.menuTitles(menu)
+                #expect(!titles.contains(String(localized: "Copy")))
+                #expect(!titles.contains(String(localized: "View Raw")))
+                #expect(!titles.contains(String(localized: "Rewrite")))
+                #expect(!titles.contains(String(localized: "Edit")))
+                #expect(!titles.contains(String(localized: "Share")))
+                #expect(titles.contains(String(localized: "Retry")))
+                #expect(titles.contains(String(localized: "Copy as Image")))
+                #expect(titles.contains(String(localized: "Delete")))
+                #expect(!titles.contains(String(localized: "Delete w/ After")))
+
+                // Once another message follows, Delete w/ After appears.
+                session.addUser("Draw another one.")
+                let updatedEntries = session.nonHintEntries()
+                list.listView.apply(updatedEntries)
+                list.listView.layoutIfNeeded()
+                let updatedMenu = try #require(list.contextMenu(for: updatedEntries[1], referenceView: row))
+                let updatedTitles = Self.menuTitles(updatedMenu)
+                #expect(updatedTitles.contains(String(localized: "Delete w/ After")))
+            }
+        }
+    }
+
+    @Test
+    func `text-plus-image assistant row stacks markdown, spacing, attachments, and previous versions footer`() async throws {
+        try await withTemporarySession { session in
+            session.addUser("Draw a cat.")
+            let assistant = session.addAssistant("Here is your cat.")
+            let item = Self.makeImageItem(width: 240, height: 180)
+            session.addAttachments([item], to: assistant)
+            session.encodePreviousVersions([AssistantReplyVersion(document: "Older attempt")], on: assistant)
+
+            let entries = session.nonHintEntries()
+            #expect(entries.count == 2)
+            #expect(entries[1].aiReply?.content == "Here is your cat." && entries[1].aiAttachments?.items.count == 1)
+
+            try withWindow(size: CGSize(width: 600, height: 800)) { window, _ in
+                let list = makeHostedList(in: window, entries: entries)
+                list.session = session
+                let row = try #require(list.listView.rowView(for: entries[1].id) as? AiMessageView)
+                row.layoutIfNeeded()
+
+                #expect(!row.markdownView.isHidden && row.markdownView.frame.height > 0)
+                #expect(!row.attachmentsView.isHidden && row.attachmentsView.frame.height > 0)
+                #expect(abs(row.attachmentsView.frame.minY - (row.markdownView.frame.maxY + MessageListView.rowSpacing)) < 1.0)
+                let buttons = row.contentView.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+                let versionsButton = try #require(buttons.first)
+                #expect(versionsButton.frame.minY >= row.attachmentsView.frame.maxY + AiMessageView.previousVersionsTopSpacing - 0.5)
+
+                // Text+image assistant keeps Copy/View Raw/Rewrite/Edit/Share in its menu.
+                let menu = try #require(list.contextMenu(for: entries[1], referenceView: row))
+                let titles = Self.menuTitles(menu)
+                #expect(titles.contains(String(localized: "Copy")))
+                #expect(titles.contains(String(localized: "Edit")))
+                #expect(titles.contains(String(localized: "Retry")))
+            }
+        }
+    }
+
+    @Test
+    func `tool attachments render in a left-aligned ToolAttachmentsView right below ActivitySummary`() async throws {
+        try await withTemporarySession { session in
+            session.addUser("Read logo.png")
+            let tool = session.addTool("flowdown_script", state: 1, message: "Collected 1 attachments from tool flowdown_script.")
+            let item = Self.makeImageItem(width: 180, height: 180, name: "Tool Provided Image")
+            session.addAttachments([item], to: tool)
+            session.addAssistant("Here is the logo.")
+
+            let entries = session.nonHintEntries()
+            #expect(entries.count == 4, "user, activity, toolAttachments, aiContent: \(entries.map(\.id))")
+            #expect(entries[1].activity != nil)
+            #expect(entries[2].toolAttachments?.items.count == 1)
+            #expect(entries[3].aiReply?.content == "Here is the logo.")
+
+            try withWindow(size: CGSize(width: 600, height: 800)) { window, _ in
+                let list = makeHostedList(in: window, entries: entries)
+                list.session = session
+                let row = try #require(list.listView.rowView(for: entries[2].id) as? ToolAttachmentsView)
+                row.layoutIfNeeded()
+                let grid = try #require(Self.descendants(of: row.attachmentsView, MessageImageGrid.self).first)
+                #expect(abs(grid.frame.minX) < 0.5 && grid.frame.width > 0)
+                let expectedHeight = ToolAttachmentsView.height(
+                    for: .init(items: [item]), containerWidth: row.contentView.bounds.width,
+                    attachmentHeightLimit: row.attachmentHeightLimit, displayScale: row.displayScale,
+                )
+                #expect(abs(row.contentView.bounds.height - expectedHeight) < 1.0)
+
+                let menu = try #require(list.contextMenu(for: entries[2], referenceView: row))
+                #expect(Self.menuTitles(menu) == [String(localized: "Copy as Image"), String(localized: "Share")])
+            }
+        }
+    }
+
+    @Test
+    func `PreviousVersionsController renders image-only previous version card without markdown or Copy button`() throws {
+        let item = Self.makeImageItem(width: 220, height: 140)
+        let imageVersion = AssistantReplyVersion(id: "ver-img", document: "", reasoningContent: "")
+        let controller = PreviousVersionsController(
+            versions: [imageVersion],
+            theme: ChatMarkdownView.chatTheme(from: .default),
+            attachmentsForVersion: { $0 == "ver-img" ? [item] : [] },
+            onRestore: { _ in },
+        )
+        try withWindow(size: CGSize(width: 500, height: 700)) { window, host in
+            controller.view.frame = host.view.bounds
+            host.view.addSubview(controller.view)
+            controller.view.setNeedsLayout()
+            controller.view.layoutIfNeeded()
+            let markdowns = Self.descendants(of: controller.view, ChatMarkdownView.self)
+            #expect(markdowns.count == 1 && markdowns[0].isHidden && markdowns[0].frame == .zero)
+            let grids = Self.descendants(of: controller.view, MessageImageGrid.self)
+            #expect(grids.count == 1 && grids[0].frame.height > 0 && grids[0].frame.width > 0)
+            let copyTitle = String(localized: "Copy")
+            let copyButtons = Self.descendants(of: controller.view, UIButton.self).filter { $0.configuration?.title == copyTitle }
+            #expect(copyButtons.count == 1 && copyButtons[0].isHidden)
+        }
     }
 }

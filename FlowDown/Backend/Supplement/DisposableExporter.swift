@@ -6,11 +6,20 @@ final class DisposableExporter: NSObject {
 
     @MainActor private static var activeExporters: [UUID: DisposableExporter] = [:]
     private let identifier = UUID()
-    private let deletableItem: URL
+    private let items: [URL]
+    private let cleanupTargets: [URL]
     private let title: String?
 
     init(deletableItem: URL, title: String.LocalizationValue? = nil) {
-        self.deletableItem = deletableItem
+        items = [deletableItem]
+        cleanupTargets = [deletableItem]
+        self.title = title.map { String(localized: $0) }
+        super.init()
+    }
+
+    init(deletableItems: [URL], cleanupURLs: [URL]? = nil, title: String.LocalizationValue? = nil) {
+        items = deletableItems
+        cleanupTargets = cleanupURLs ?? deletableItems
         self.title = title.map { String(localized: $0) }
         super.init()
     }
@@ -20,6 +29,43 @@ final class DisposableExporter: NSObject {
         try? FileManager.default.createDirectory(at: disposableResourcesDir, withIntermediateDirectories: true)
         try? data.write(to: tempURL)
         self.init(deletableItem: tempURL, title: title)
+    }
+
+    static func make(
+        files: [(data: Data, name: String, pathExtension: String)],
+        title: String.LocalizationValue? = nil,
+    ) -> DisposableExporter? {
+        guard !files.isEmpty else { return nil }
+        let stagingDir = disposableResourcesDir.appendingPathComponent(UUID().uuidString)
+        guard (try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)) != nil else {
+            return nil
+        }
+
+        var stagedURLs: [URL] = []
+        var usedNames: Set<String> = []
+        for (index, file) in files.enumerated() {
+            let trimmed = file.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = URL(fileURLWithPath: trimmed).deletingPathExtension().lastPathComponent
+            let base = (stripped.isEmpty ? "File-\(index + 1)" : stripped).sanitizedFileName
+            let ext = file.pathExtension.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            var candidateName = ext.isEmpty ? base : "\(base).\(ext)"
+            var suffix = 2
+            while usedNames.contains(candidateName.lowercased()) {
+                candidateName = ext.isEmpty ? "\(base)-\(suffix)" : "\(base)-\(suffix).\(ext)"
+                suffix += 1
+            }
+            usedNames.insert(candidateName.lowercased())
+            let url = stagingDir.appendingPathComponent(candidateName)
+            if (try? file.data.write(to: url, options: .atomic)) != nil {
+                stagedURLs.append(url)
+            }
+        }
+
+        guard !stagedURLs.isEmpty else {
+            try? FileManager.default.removeItem(at: stagingDir)
+            return nil
+        }
+        return DisposableExporter(deletableItems: stagedURLs, cleanupURLs: [stagingDir], title: title)
     }
 
     private enum Anchor {
@@ -41,21 +87,25 @@ final class DisposableExporter: NSObject {
         case let .view(view): view.parentViewController
         case let .barButtonItem(_, vc): vc
         }
-        guard let presenter else { return cleanup() }
+        guard let presenter, !items.isEmpty else { return cleanup() }
         Self.activeExporters[identifier] = self
 
         #if targetEnvironment(macCatalyst)
             if mode == .file {
-                let picker = UIDocumentPickerViewController(forExporting: [deletableItem])
+                let picker = UIDocumentPickerViewController(forExporting: items)
                 picker.delegate = self
                 if let title { picker.title = title }
-                presenter.present(picker, animated: true)
+                if !presenter.presentOnTop(picker, animated: true) {
+                    cleanup()
+                }
                 return
             }
         #endif
 
-        let activityVC = UIActivityViewController(activityItems: [deletableItem], applicationActivities: nil)
-        activityVC.completionWithItemsHandler = { _, _, _, _ in self.cleanup() }
+        let activityVC = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        activityVC.completionWithItemsHandler = { _, _, _, _ in
+            Task { @MainActor in self.cleanup() }
+        }
         if let popover = activityVC.popoverPresentationController {
             switch anchor {
             case let .view(toView):
@@ -65,12 +115,16 @@ final class DisposableExporter: NSObject {
                 popover.sourceItem = item
             }
         }
-        presenter.present(activityVC, animated: true)
+        if !presenter.presentOnTop(activityVC, animated: true) {
+            cleanup()
+        }
     }
 
     @MainActor
     private func cleanup() {
-        try? FileManager.default.removeItem(at: deletableItem)
+        for target in cleanupTargets {
+            try? FileManager.default.removeItem(at: target)
+        }
         Self.activeExporters.removeValue(forKey: identifier)
     }
 }

@@ -9,12 +9,14 @@ extension Storage {
         where extra: WCDBSwift.Expression? = nil,
         orderBy: [any OrderingTermConvertible]? = nil,
     ) -> [T] {
+        guard hasBackingDatabase else { return [] }
         let condition: WCDBSwift.Expression = if let extra { extra && SyncColumn.removed == false } else { SyncColumn.removed == false }
         return (try? db.getObjects(fromTable: T.tableName, where: condition, orderBy: orderBy)) ?? []
     }
 
     func activeObject<T: Syncable>(_: T.Type, id: String) -> T? {
-        try? db.getObject(fromTable: T.tableName, where: SyncColumn.objectId == id && SyncColumn.removed == false)
+        guard hasBackingDatabase else { return nil }
+        return try? db.getObject(fromTable: T.tableName, where: SyncColumn.objectId == id && SyncColumn.removed == false)
     }
 
     func insertSyncable<T: Syncable>(_ object: T, skipSave: Bool = false, configure: ((T) -> Void)? = nil) -> T {
@@ -32,7 +34,7 @@ extension Storage {
     func putAndSync<T: Syncable>(_ objects: [T]) {
         guard !objects.isEmpty else { return }
         try? putSyncable(objects)
-        Task { try? await syncEngine?.sendChanges() }
+        if !isReadOnly { Task { try? await syncEngine?.sendChanges() } }
     }
 
     func editSyncable<T: Syncable>(_: T.Type, id: String, restoreInsertModified: Bool = true, skipSync: Bool = false, _ block: (inout T) -> Void) {
@@ -145,10 +147,11 @@ public extension Storage {
             try handle.insertOrReplace(updates, intoTable: ChatTemplateRecord.tableName)
             try pendingUploadEnqueue(sources: updates.map { ($0, .update) }, handle: handle)
         }
-        Task { try? await syncEngine?.sendChanges() }
+        if !isReadOnly { Task { try? await syncEngine?.sendChanges() } }
     }
 
     func templateNextSortIndex() -> Double {
+        guard hasBackingDatabase else { return 0 }
         let select = StatementSelect().select(ChatTemplateRecord.Properties.sortIndex.max())
             .from(ChatTemplateRecord.tableName)
             .where(ChatTemplateRecord.Properties.removed == false)
@@ -180,8 +183,30 @@ public extension Storage {
     }
 
     func conversationListAllIdentifiers() -> Set<Conversation.ID> {
+        guard hasBackingDatabase else { return [] }
         let ids = try? db.getColumn(on: Conversation.Properties.objectId, fromTable: Conversation.tableName, where: Conversation.Properties.removed == false)
         return Set(ids?.map(\.stringValue) ?? [])
+    }
+
+    /// The ids of the conversations that are not deleted; throws when the database cannot be read (unlike
+    /// `conversationListAllIdentifiers`, whose empty set cannot be told from a failed read).
+    func conversationActiveIdentifiers() throws -> Set<Conversation.ID> {
+        guard hasBackingDatabase else { return [] }
+        let ids = try db.getColumn(on: Conversation.Properties.objectId, fromTable: Conversation.tableName, where: Conversation.Properties.removed == false)
+        return Set(ids.map(\.stringValue))
+    }
+
+    /// The ids of the conversation rows, those not deleted and those marked deleted (`removed`), read at once; throws
+    /// when the database cannot be read. A conversation in neither has no row.
+    func conversationIdentifiersByRemoval() throws -> (active: Set<Conversation.ID>, removed: Set<Conversation.ID>) {
+        guard hasBackingDatabase else { return ([], []) }
+        let select = StatementSelect().select(Conversation.Properties.objectId, Conversation.Properties.removed).from(Conversation.tableName)
+        var active: Set<Conversation.ID> = []
+        var removed: Set<Conversation.ID> = []
+        for row in try db.getRows(from: select) {
+            if row[1].int64Value != 0 { removed.insert(row[0].stringValue) } else { active.insert(row[0].stringValue) }
+        }
+        return (active, removed)
     }
 
     func conversationMake(skipSave: Bool = false, _ block: ConversationMakeInitDataBlock?) -> Conversation {
@@ -193,7 +218,7 @@ public extension Storage {
     func conversationWith(identifier: Conversation.ID) -> Conversation? { activeObject(Conversation.self, id: identifier) }
 
     func conversationIds(by messageIds: [Message.ID]) -> [Conversation.ID: [Message.ID]] {
-        guard !messageIds.isEmpty else { return [:] }
+        guard hasBackingDatabase, !messageIds.isEmpty else { return [:] }
         let select = StatementSelect().select(Message.Properties.conversationId, Message.Properties.objectId)
             .from(Message.tableName)
             .where(Message.Properties.objectId.in(messageIds))
@@ -204,8 +229,14 @@ public extension Storage {
     }
 
     func conversationRemove(conversationWith identifier: Conversation.ID) {
+        try? conversationMarkRemoved(conversationWith: identifier)
+    }
+
+    /// `conversationRemove` that throws when the row cannot be marked deleted: the 6.0 path then keeps the conversation's
+    /// file (review of commit 8, L4).
+    func conversationMarkRemoved(conversationWith identifier: Conversation.ID) throws {
         guard !identifier.isEmpty else { return }
-        try? runTransaction { [self] in try conversationMarkDelete(conversationId: identifier, handle: $0) }
+        try runTransaction { [self] in try conversationMarkDelete(conversationId: identifier, handle: $0) }
     }
 
     @discardableResult
@@ -314,14 +345,18 @@ public extension Storage {
     }
 
     func getSummary(forConversation conversationId: String) throws -> ConversationSummary? {
-        try db.getObject(
+        guard hasBackingDatabase else { return nil }
+        if isReadOnly, try !db.isTableExists(ConversationSummary.tableName) { return nil }
+        return try db.getObject(
             fromTable: ConversationSummary.tableName,
             where: ConversationSummary.Properties.conversationId == conversationId && ConversationSummary.Properties.removed == false,
         )
     }
 
     func getRecentSummaries(limit: Int = 15) throws -> [ConversationSummary] {
-        try db.getObjects(
+        guard hasBackingDatabase else { return [] }
+        if isReadOnly, try !db.isTableExists(ConversationSummary.tableName) { return [] }
+        return try db.getObjects(
             fromTable: ConversationSummary.tableName,
             where: ConversationSummary.Properties.removed == false,
             orderBy: [ConversationSummary.Properties.modified.order(.descending)],

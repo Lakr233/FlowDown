@@ -43,6 +43,7 @@ public extension SyncEngine {
 
 extension SyncEngine {
     package func migrateSyncScopeIfNeeded(defaults: UserDefaults, isSyncEnabled: Bool) async {
+        guard !storage.isReadOnly else { return }
         switch SyncScopeMigration.plan(defaults: defaults, isSyncEnabled: isSyncEnabled) {
         case .none:
             return

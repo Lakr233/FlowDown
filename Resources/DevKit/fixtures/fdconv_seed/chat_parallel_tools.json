@@ -1,0 +1,282 @@
+{
+ "name": "chat_parallel_tools",
+ "recorded_at": "2026-12-15",
+ "source": "api.deepseek.com chat/completions, stream=true (response bodies only, no request headers)",
+ "request": {
+  "model": "deepseek-chat",
+  "max_tokens": 400,
+  "messages": [
+   {
+    "role": "user",
+    "content": "What's the weather like in Tokyo and in Paris right now? Check both cities."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. Tokyo"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_time",
+     "description": "Get the current local time in a timezone.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "timezone": {
+        "type": "string",
+        "description": "IANA timezone, e.g. Asia/Shanghai"
+       }
+      },
+      "required": [
+       "timezone"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "finish_reason": "tool_calls",
+ "usage": {
+  "prompt_tokens": 364,
+  "completion_tokens": 67,
+  "total_tokens": 431,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  },
+  "prompt_cache_hit_tokens": 0,
+  "prompt_cache_miss_tokens": 364
+ },
+ "sse_keepalive_comments": 0,
+ "samples": {
+  "first": {
+   "id": "939a41cc-8c50-4411-96ff-7a16239be74b",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "role": "assistant",
+      "content": ""
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "tool_call_head": {
+   "id": "939a41cc-8c50-4411-96ff-7a16239be74b",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "tool_calls": [
+       {
+        "index": 0,
+        "id": "call_00_sdHFn8BEoJYMZInpxdXo3664",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": ""
+        }
+       }
+      ]
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "tool_call_arguments": {
+   "id": "939a41cc-8c50-4411-96ff-7a16239be74b",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "tool_calls": [
+       {
+        "index": 0,
+        "function": {
+         "arguments": "{\""
+        }
+       }
+      ]
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "finish_with_usage": {
+   "id": "939a41cc-8c50-4411-96ff-7a16239be74b",
+   "object": "chat.completion.chunk",
+   "created": 1797323928,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": ""
+     },
+     "logprobs": null,
+     "finish_reason": "tool_calls"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 364,
+    "completion_tokens": 67,
+    "total_tokens": 431,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 364
+   }
+  }
+ },
+ "deltas": [
+  [
+   "t",
+   0,
+   "call_00_sdHFn8BEoJYMZInpxdXo3664",
+   "get_weather",
+   ""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "{\""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "city"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "\""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   ": \""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "Tokyo"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "\""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "}"
+  ],
+  [
+   "t",
+   1,
+   "call_01_MpT1gvRlKXPV0fOa78gh4912",
+   "get_weather",
+   ""
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   "{\""
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   "city"
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   "\""
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   ": \""
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   "Paris"
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   "\""
+  ],
+  [
+   "t",
+   1,
+   null,
+   null,
+   "}"
+  ]
+ ]
+}

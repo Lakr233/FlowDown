@@ -94,6 +94,7 @@ public struct HiddenReplyFilter: Sendable, Equatable {
 public extension Storage {
     /// Active conversations, reading only the columns that describe them.
     func conversationOutlines() -> [ConversationOutline] {
+        guard hasBackingDatabase else { return [] }
         let select = StatementSelect()
             .select(Conversation.Properties.objectId, Conversation.Properties.title, Conversation.Properties.creation, Conversation.Properties.isFavorite)
             .from(Conversation.tableName)
@@ -111,7 +112,7 @@ public extension Storage {
     func listMessageTexts(
         within conversationID: Conversation.ID, roles: Set<Message.Role>, includesReasoning: Bool = true, hiding filter: HiddenReplyFilter? = nil,
     ) -> [MessageTextRecord] {
-        guard !conversationID.isEmpty, !roles.isEmpty else { return [] }
+        guard hasBackingDatabase, !conversationID.isEmpty, !roles.isEmpty else { return [] }
         let select = includesReasoning
             ? StatementSelect().select(
                 Message.Properties.objectId, Message.Properties.role, Message.Properties.creation,
@@ -141,7 +142,7 @@ public extension Storage {
     /// Count and latest creation time of active messages with the given roles, per conversation, counted by the database.
     /// With a `hiding` filter, the replies it describes are not counted, as when they are read without reasoning.
     func messageActivity(roles: Set<Message.Role>, hiding filter: HiddenReplyFilter? = nil) -> [Conversation.ID: ConversationMessageActivity] {
-        guard !roles.isEmpty else { return [:] }
+        guard hasBackingDatabase, !roles.isEmpty else { return [:] }
         var condition = Message.Properties.removed == false && Message.Properties.role.in(roles.map(\.rawValue))
         if let filter { condition = condition && !filter.hiddenRows(showingReasoning: false) }
         let select = StatementSelect()
@@ -161,7 +162,7 @@ public extension Storage {
 
     /// File names of the active attachments of the given messages, in the order they were added.
     func attachmentNames(forMessages messageIDs: [Message.ID]) -> [Message.ID: [String]] {
-        guard !messageIDs.isEmpty else { return [:] }
+        guard hasBackingDatabase, !messageIDs.isEmpty else { return [:] }
         let select = StatementSelect()
             .select(Attachment.Properties.messageId, Attachment.Properties.name, Attachment.Properties.type)
             .from(Attachment.tableName)

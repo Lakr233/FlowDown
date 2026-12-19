@@ -143,7 +143,6 @@ final class TranslationProviderViewController: UIViewController {
     func selectModel(_ model: TranslationModelOption) {
         selectedModelIdentifier = model.id
         defaults.set(model.id, forKey: Self.selectedModelKey)
-        rebuildMenus()
         updateCaption(animated: true)
         updateChromeState(animated: true)
         translate()
@@ -152,7 +151,6 @@ final class TranslationProviderViewController: UIViewController {
     func selectLanguage(_ language: CommonTranslationLanguage) {
         selectedLanguageHint = language.localizedDescription
         defaults.set(language.localizedDescription, forKey: Self.selectedLanguageKey)
-        rebuildMenus()
         updateCaption(animated: true)
         translate()
     }
@@ -206,7 +204,7 @@ final class TranslationProviderViewController: UIViewController {
             buttonsRow.heightAnchor.constraint(equalToConstant: 44),
         ])
 
-        rebuildMenus()
+        attachMenus()
         updateCaption(animated: false)
         updateChromeState(animated: false)
     }
@@ -249,20 +247,35 @@ final class TranslationProviderViewController: UIViewController {
             }
         }
         let textToTranslate = inputSync.sync(incomingRawText: rawText)
-        rebuildMenus()
         updateCaption(animated: false)
         updateChromeState(animated: view.window != nil)
         if let textToTranslate { translate(inputText: textToTranslate) }
     }
 
-    private func rebuildMenus() {
+    private func attachMenus() {
+        DeferredButtonMenuHost.attachUncached(to: modelMenuButton, showsMenuAsPrimaryAction: true) { [weak self] in
+            self?.buildModelMenuActions() ?? []
+        }
+        DeferredButtonMenuHost.attachUncached(to: languageMenuButton, showsMenuAsPrimaryAction: true) { [weak self] in
+            self?.buildLanguageMenuActions() ?? []
+        }
+    }
+
+    func buildModelMenuActions() -> [UIAction] {
         let currentID = selectedModel?.id
-        modelMenuButton.menu = UIMenu(children: models.map { model in
-            UIAction(title: model.displayName, state: currentID == model.id ? .on : .off) { [weak self] _ in self?.selectModel(model) }
-        })
-        languageMenuButton.menu = UIMenu(children: CommonTranslationLanguage.allCases.map { language in
-            UIAction(title: language.title, state: selectedLanguageHint == language.localizedDescription ? .on : .off) { [weak self] _ in self?.selectLanguage(language) }
-        })
+        return models.map { model in
+            UIAction(title: model.displayName, state: currentID == model.id ? .on : .off) { [weak self] _ in
+                self?.selectModel(model)
+            }
+        }
+    }
+
+    func buildLanguageMenuActions() -> [UIAction] {
+        CommonTranslationLanguage.allCases.map { language in
+            UIAction(title: language.title, state: selectedLanguageHint == language.localizedDescription ? .on : .off) { [weak self] _ in
+                self?.selectLanguage(language)
+            }
+        }
     }
 
     private func updateCaption(animated: Bool) {

@@ -1,5 +1,6 @@
 import ChatClientKit
 import Foundation
+import os
 
 class EvaluationSession: Codable, @unchecked Sendable {
     let id: UUID
@@ -12,6 +13,7 @@ class EvaluationSession: Codable, @unchecked Sendable {
     /// Stands in for live inference on each attempt so tests can drive a run without a model.
     var singleShotOverride: ((EvaluationManifest.Suite.Case) async -> EvaluationManifest.Suite.Case.Result.Outcome)?
 
+    private let taskLock = OSAllocatedUnfairLock()
     private var runningTask: Task<Void, Never>?
     private let persistenceQueue = DispatchQueue(label: "FlowDown.EvaluationSession.persistence")
     private var pendingSaveWorkItem: DispatchWorkItem?
@@ -31,7 +33,7 @@ class EvaluationSession: Codable, @unchecked Sendable {
         shots = options.options.shots
     }
 
-    var isRunning: Bool { runningTask != nil }
+    var isRunning: Bool { taskLock.withLock { runningTask != nil } }
     var allCases: [EvaluationManifest.Suite.Case] { manifests.flatMap(\.suites).flatMap(\.cases) }
 
     var isCompleted: Bool {
@@ -42,15 +44,21 @@ class EvaluationSession: Codable, @unchecked Sendable {
     }
 
     func stopAndDispose(save: Bool = true) {
-        runningTask?.cancel()
-        runningTask = nil
+        let task = taskLock.withLock { () -> Task<Void, Never>? in
+            let current = runningTask
+            runningTask = nil
+            return current
+        }
+        task?.cancel()
         cancelPendingSave()
         if save { _ = try? EvaluationSessionManager.shared.save(self) }
     }
 
     func resume() {
-        guard runningTask == nil else { return }
-        runningTask = Task { [weak self] in await self?.startEvaluation() }
+        taskLock.withLock {
+            guard runningTask == nil else { return }
+            runningTask = Task { [weak self] in await self?.startEvaluation() }
+        }
     }
 
     func verify(response: ChatResponse, verifiers: [EvaluationManifest.Suite.Case.Verifier]) -> EvaluationManifest.Suite.Case.Result.Outcome {
@@ -140,7 +148,7 @@ private extension EvaluationSession {
         _ = try? EvaluationSessionManager.shared.save(self)
 
         await MainActor.run {
-            self.runningTask = nil
+            self.taskLock.withLock { self.runningTask = nil }
             NotificationCenter.default.post(name: .evaluationSessionDidUpdate, object: self)
         }
     }

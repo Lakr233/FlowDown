@@ -43,29 +43,27 @@ extension CloudModelEditorController {
         let activeBudgetPreset = BodyFieldsPreset.activeReasoningBudgetPreset(in: dictionary)
         let activeFormat = BodyFieldsPreset.activeReasoningFormat(in: dictionary)
 
-        var offAndClear: [UIMenuElement] = [
-            action(String(localized: "Disable Reasoning"), active: BodyFieldsPreset.isReasoningDisabled(in: dictionary)) { BodyFieldsPreset.toggleDisableReasoning(in: &$0) },
+        var reasoningSections: [UIMenuElement] = [
+            inlineMenu([
+                action(String(localized: "Disable Reasoning"), active: BodyFieldsPreset.isReasoningDisabled(in: dictionary)) { BodyFieldsPreset.toggleDisableReasoning(in: &$0) },
+            ]),
+            UIMenu(title: String(localized: "Effort"), subtitle: activeEffort?.localizedTitle, options: [.displayInline], children: BodyFieldsPreset.ReasoningEffort.allCases.map { effort in
+                action(effort.localizedTitle, active: activeEffort == effort) { BodyFieldsPreset.setReasoningEffort(effort, in: &$0) }
+            }),
+            UIMenu(title: String(localized: "Budget"), subtitle: activeBudget.map { String(localized: "\($0) Tokens") }, options: [.displayInline], children: BodyFieldsPreset.ReasoningBudget.allCases.map { budget in
+                action(budget.localizedTitle, active: activeBudgetPreset == budget) { BodyFieldsPreset.setReasoningBudget(budget, in: &$0) }
+            }),
+            UIMenu(title: String(localized: "Parameter Format"), subtitle: activeFormat?.rawValue, options: [.displayInline], children: BodyFieldsPreset.ReasoningFormat.allCases.map { format in
+                action(format.rawValue, subtitle: format.localizedSubtitle, active: activeFormat == format) { BodyFieldsPreset.setReasoningFormat(format, in: &$0) }
+            }),
         ]
         if BodyFieldsPreset.hasAnyReasoningKey(in: dictionary) {
-            offAndClear.append(action(String(localized: "Clear Reasoning"), attributes: [.destructive]) { BodyFieldsPreset.clearReasoning(in: &$0) })
+            reasoningSections.append(inlineMenu([
+                action(String(localized: "Clear Reasoning"), attributes: [.destructive]) { BodyFieldsPreset.clearReasoning(in: &$0) },
+            ]))
         }
 
-        let reasoningMenu = UIMenu(title: String(localized: "Reasoning"), image: UIImage(systemName: "brain.head.profile"), children: [
-            inlineMenu(offAndClear),
-            inlineMenu([
-                UIMenu(title: String(localized: "Effort"), subtitle: activeEffort?.localizedTitle, children: BodyFieldsPreset.ReasoningEffort.allCases.map { effort in
-                    action(effort.localizedTitle, active: activeEffort == effort) { BodyFieldsPreset.setReasoningEffort(effort, in: &$0) }
-                }),
-                UIMenu(title: String(localized: "Budget"), subtitle: activeBudget.map { String(localized: "\($0) Tokens") }, children: BodyFieldsPreset.ReasoningBudget.allCases.map { budget in
-                    action(budget.localizedTitle, active: activeBudgetPreset == budget) { BodyFieldsPreset.setReasoningBudget(budget, in: &$0) }
-                }),
-            ]),
-            inlineMenu([
-                UIMenu(title: String(localized: "Parameter Format"), subtitle: activeFormat?.rawValue, children: BodyFieldsPreset.ReasoningFormat.allCases.map { format in
-                    action(format.rawValue, subtitle: format.localizedSubtitle, active: activeFormat == format) { BodyFieldsPreset.setReasoningFormat(format, in: &$0) }
-                }),
-            ]),
-        ])
+        let reasoningMenu = UIMenu(title: String(localized: "Reasoning"), image: UIImage(systemName: "brain.head.profile"), children: reasoningSections)
 
         let samplingActions: ([BodyFieldsPreset.SamplingParameter]) -> [UIAction] = { params in
             params.map { param in
@@ -74,7 +72,7 @@ extension CloudModelEditorController {
         }
         let samplingMenu = UIMenu(title: String(localized: "Sampling"), image: UIImage(systemName: "slider.horizontal.3"), children: [
             inlineMenu(samplingActions(BodyFieldsPreset.SamplingParameter.coreCases)),
-            UIMenu(title: String(localized: "Advanced"), children: samplingActions(BodyFieldsPreset.SamplingParameter.advancedCases)),
+            UIMenu(title: String(localized: "Advanced"), options: [.displayInline], children: samplingActions(BodyFieldsPreset.SamplingParameter.advancedCases)),
         ])
 
         let providerMenu = UIMenu(title: String(localized: "Provider"), image: UIImage(systemName: "server.rack"), children: BodyFieldsPreset.ProviderOption.allCases.map { option in

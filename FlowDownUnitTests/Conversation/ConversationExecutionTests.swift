@@ -4,7 +4,7 @@ import Foundation
 import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationExecutionTests {
     @Test @MainActor
     func cancelBeforeFirstToken_throwsUserCancellation() async throws {

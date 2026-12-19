@@ -6,7 +6,7 @@ import Foundation
 @testable import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ImportExportRoundTripSuite {
     @MainActor
     private func resetEnvironment() async throws {

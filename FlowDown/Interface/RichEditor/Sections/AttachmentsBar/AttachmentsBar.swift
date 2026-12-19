@@ -21,6 +21,11 @@ class AttachmentsBar: EditorSectionView {
 
     var attachments: OrderedDictionary<ItemIdentifier, Item> = [:] { didSet { updateDataSource() } }
     var isDeletable = true { didSet { collectionView.reloadData() } }
+    var contextMenuConfigurationProvider: ((Item, IndexPath) -> UIContextMenuConfiguration?)?
+    var accessibilityCustomActionsProvider: ((Item) -> [UIAccessibilityCustomAction])? {
+        didSet { refreshVisibleAccessibilityActions() }
+    }
+    var previewForContextMenuProvider: ((UICollectionView, UIContextMenuConfiguration) -> UITargetedPreview?)?
     private var previewItemDataSource: Any?
 
     private lazy var dataSource = DataSource(collectionView: collectionView) { [weak self] cv, indexPath, id in
@@ -28,6 +33,7 @@ class AttachmentsBar: EditorSectionView {
         let cell = cv.dequeueReusableCell(withReuseIdentifier: Self.cellID, for: indexPath) as! AttachmentCell
         cell.isDeletable = isDeletable
         cell.configure(item: item)
+        cell.accessibilityCustomActions = isDeletable ? nil : accessibilityCustomActionsProvider?(item)
         return cell
     }
 
@@ -90,6 +96,24 @@ class AttachmentsBar: EditorSectionView {
     }
 
     func deleteAllItems() { attachments.removeAll() }
+
+    func indexPath(for itemID: ItemIdentifier) -> IndexPath? {
+        dataSource.indexPath(for: itemID)
+    }
+
+    private func refreshVisibleAccessibilityActions() {
+        for indexPath in collectionView.indexPathsForVisibleItems {
+            guard let cell = collectionView.cellForItem(at: indexPath) else { continue }
+            guard !isDeletable,
+                  let id = dataSource.itemIdentifier(for: indexPath),
+                  let item = attachments[id]
+            else {
+                cell.accessibilityCustomActions = nil
+                continue
+            }
+            cell.accessibilityCustomActions = accessibilityCustomActionsProvider?(item)
+        }
+    }
 }
 
 extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlowLayout {
@@ -100,6 +124,34 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
         collectionView.cellForItem(at: indexPath)?.puddingAnimate()
         guard let id = dataSource.itemIdentifier(for: indexPath), let item = attachments[id] else { return }
         presentPreview(for: item)
+    }
+
+    func collectionView(
+        _: UICollectionView,
+        contextMenuConfigurationForItemAt indexPath: IndexPath,
+        point _: CGPoint,
+    ) -> UIContextMenuConfiguration? {
+        guard !isDeletable,
+              let id = dataSource.itemIdentifier(for: indexPath),
+              let item = attachments[id]
+        else { return nil }
+        return contextMenuConfigurationProvider?(item, indexPath)
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration,
+    ) -> UITargetedPreview? {
+        guard !isDeletable else { return nil }
+        return previewForContextMenuProvider?(collectionView, configuration)
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration,
+    ) -> UITargetedPreview? {
+        guard !isDeletable else { return nil }
+        return previewForContextMenuProvider?(collectionView, configuration)
     }
 
     func presentPreview(for item: Item) {
@@ -207,6 +259,12 @@ private final class AttachmentCell: UICollectionViewCell {
     }
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        item = nil
+        accessibilityCustomActions = nil
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()

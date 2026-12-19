@@ -11,6 +11,8 @@ final class PreviousVersionsController: UIViewController {
 
     private let versions: [AssistantReplyVersion]
     private let theme: MarkdownTheme
+    private let attachmentsForVersion: ((String) -> [AttachmentsBar.Item])?
+    private var attachmentsByVersion: [String: [AttachmentsBar.Item]] = [:]
     private let onRestore: (String) -> Void
     private let scrollView = UIScrollView().with { $0.alwaysBounceVertical = true }
     private let cacheNoticeLabel = UILabel.chatLabel(
@@ -20,13 +22,29 @@ final class PreviousVersionsController: UIViewController {
     private var cards: [VersionCardView] = []
     private var lastLaidOutWidth: CGFloat = 0
 
-    init(versions: [AssistantReplyVersion], theme: MarkdownTheme, onRestore: @escaping (String) -> Void) {
+    init(
+        versions: [AssistantReplyVersion], theme: MarkdownTheme,
+        attachmentsForVersion: ((String) -> [AttachmentsBar.Item])? = nil,
+        onRestore: @escaping (String) -> Void,
+    ) {
         self.versions = versions
         self.theme = theme
+        self.attachmentsForVersion = attachmentsForVersion
         self.onRestore = onRestore
         super.init(nibName: nil, bundle: nil)
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    func updateAttachments(_ map: [String: [AttachmentsBar.Item]]) {
+        attachmentsByVersion.merge(map) { _, new in new }
+        guard isViewLoaded else { return }
+        for card in cards {
+            if let items = attachmentsByVersion[card.versionID] {
+                card.updateAttachments(items)
+            }
+        }
+        relayoutCards(force: true)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -36,8 +54,10 @@ final class PreviousVersionsController: UIViewController {
         setContentScrollView(scrollView)
         scrollView.addSubview(cacheNoticeLabel)
         for version in versions {
+            let items = attachmentsByVersion[version.id] ?? attachmentsForVersion?(version.id) ?? []
             let card = VersionCardView(
-                version: version, timestamp: Self.timestampFormatter.string(from: version.createdAt), theme: theme,
+                version: version, timestamp: Self.timestampFormatter.string(from: version.createdAt),
+                theme: theme, attachments: items,
                 onCopy: { [weak self] text in
                     guard let self else { return }
                     UIPasteboard.general.string = text
@@ -89,21 +109,33 @@ private final class VersionCardView: UIView {
     private static let padding: CGFloat = 16
     private static let sectionSpacing: CGFloat = 10
     private static let actionRowHeight: CGFloat = 36
+    private static let attachmentPreviewHeightLimit: CGFloat = 180
 
+    let versionID: String
+    private let hasText: Bool
     private let onLayoutInvalidated: () -> Void
     private let timestampLabel = UILabel.chatLabel(font: .preferredFont(forTextStyle: .footnote), color: .secondaryLabel)
     private var thoughtsToggleButton: UIButton?
     private var thoughtsLabel: UILabel?
     private var showsThoughts = false
     private let markdownView = ChatMarkdownView()
+    private let attachmentsView = MessageAttachmentsView().with {
+        $0.alignment = .leading
+        $0.previewHeightLimit = VersionCardView.attachmentPreviewHeightLimit
+        $0.isHidden = true
+    }
+    private var attachments: [AttachmentsBar.Item] = []
+    private var previewDataSource: Any?
     private let separatorView = UIView().with { $0.backgroundColor = .separator }
     private var copyButton: UIButton!
     private var restoreButton: UIButton!
 
     init(
-        version: AssistantReplyVersion, timestamp: String, theme: MarkdownTheme,
+        version: AssistantReplyVersion, timestamp: String, theme: MarkdownTheme, attachments: [AttachmentsBar.Item],
         onCopy: @escaping (String) -> Void, onRestore: @escaping (String) -> Void, onLayoutInvalidated: @escaping () -> Void,
     ) {
+        versionID = version.id
+        hasText = !version.document.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.onLayoutInvalidated = onLayoutInvalidated
         super.init(frame: .zero)
         backgroundColor = .secondarySystemGroupedBackground
@@ -124,23 +156,39 @@ private final class VersionCardView: UIView {
             [toggle, label].forEach(addSubview)
         }
 
-        markdownView.theme = theme
-        markdownView.isStreaming = false
-        let parsed = MarkdownParser().parse(version.document, isStreaming: false)
-        markdownView.setContentImmediately(MarkdownContent(repairing: parsed, theme: theme))
-        markdownView.linkHandler = { [weak self] link, _, _ in
-            guard let self else { return }
-            MarkdownLinkTapHandler.handle(link, from: self, dismissingOnOpen: parentViewController)
+        if hasText {
+            markdownView.theme = theme
+            markdownView.isStreaming = false
+            let parsed = MarkdownParser().parse(version.document, isStreaming: false)
+            markdownView.setContentImmediately(MarkdownContent(repairing: parsed, theme: theme))
+            markdownView.linkHandler = { [weak self] link, _, _ in
+                guard let self else { return }
+                MarkdownLinkTapHandler.handle(link, from: self, dismissingOnOpen: parentViewController)
+            }
+        } else {
+            markdownView.isHidden = true
+        }
+        attachmentsView.onPreview = { [weak self] item in
+            if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self) }
         }
         copyButton = makePlainButton(title: String(localized: "Copy"), textStyle: .subheadline, insets: .init(top: 6, leading: 0, bottom: 6, trailing: 12), color: .secondaryLabel) {
             onCopy(version.document)
         }
+        copyButton.isHidden = !hasText
         restoreButton = makePlainButton(title: String(localized: "Use This Version"), textStyle: .subheadline, insets: .init(top: 6, leading: 12, bottom: 6, trailing: 0)) {
             onRestore(version.id)
         }
-        [markdownView, separatorView, copyButton!, restoreButton!].forEach(addSubview)
+        [markdownView, attachmentsView, separatorView, copyButton!, restoreButton!].forEach(addSubview)
+        updateAttachments(attachments)
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    func updateAttachments(_ items: [AttachmentsBar.Item]) {
+        attachments = items
+        attachmentsView.isHidden = items.isEmpty
+        attachmentsView.show(items, animated: false)
+        setNeedsLayout()
+    }
 
     private func makePlainButton(
         title: String, textStyle: UIFont.TextStyle, insets: NSDirectionalEdgeInsets,
@@ -198,18 +246,38 @@ private final class VersionCardView: UIView {
             y += Self.sectionSpacing
         }
 
-        let markdownHeight = ceil(markdownView.boundingSize(for: contentWidth).height)
-        if apply { markdownView.frame = CGRect(x: Self.padding, y: y, width: contentWidth, height: markdownHeight) }
-        y += markdownHeight + 12
+        if hasText {
+            let markdownHeight = ceil(markdownView.boundingSize(for: contentWidth).height)
+            if apply { markdownView.frame = CGRect(x: Self.padding, y: y, width: contentWidth, height: markdownHeight) }
+            y += markdownHeight
+        } else if apply {
+            markdownView.frame = .zero
+        }
+        if !attachments.isEmpty {
+            let scale = window?.windowScene?.screen.scale ?? traitCollection.displayScale
+            if apply { attachmentsView.displayScale = scale }
+            let attHeight = ceil(MessageAttachmentsView.height(
+                for: attachments, width: contentWidth,
+                maximumPreviewHeight: Self.attachmentPreviewHeightLimit, displayScale: scale,
+            ))
+            if hasText, attHeight > 0 { y += Self.sectionSpacing }
+            if apply {
+                attachmentsView.frame = directionalFrame(CGRect(x: Self.padding, y: y, width: contentWidth, height: attHeight))
+            }
+            y += attHeight
+        } else if apply {
+            attachmentsView.frame = .zero
+        }
+        y += 12
         if apply {
             let hairline = 1.0 / (window?.windowScene?.screen.scale ?? traitCollection.displayScale)
             separatorView.frame = CGRect(x: Self.padding, y: y, width: contentWidth, height: hairline)
         }
         y += 9
         if apply {
-            let copyWidth = min(ceil(copyButton.sizeThatFits(CGSize(width: contentWidth / 2, height: Self.actionRowHeight)).width), contentWidth / 2)
+            let copyWidth = hasText ? min(ceil(copyButton.sizeThatFits(CGSize(width: contentWidth / 2, height: Self.actionRowHeight)).width), contentWidth / 2) : 0
             let restoreWidth = min(ceil(restoreButton.sizeThatFits(CGSize(width: contentWidth, height: Self.actionRowHeight)).width), contentWidth - copyWidth)
-            copyButton.frame = CGRect(x: Self.padding, y: y, width: copyWidth, height: Self.actionRowHeight)
+            copyButton.frame = hasText ? CGRect(x: Self.padding, y: y, width: copyWidth, height: Self.actionRowHeight) : .zero
             restoreButton.frame = CGRect(x: Self.padding + contentWidth - restoreWidth, y: y, width: restoreWidth, height: Self.actionRowHeight)
         }
         return y + Self.actionRowHeight + 10

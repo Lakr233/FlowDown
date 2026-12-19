@@ -95,7 +95,7 @@ public extension Message {
         }
     }
 
-    struct WebSearchStatus: JSONBlobColumnCodable, Hashable {
+    struct WebSearchStatus: JSONBlobColumnCodable, Hashable, Sendable {
         public var id: UUID = .init()
         public var queries: [String] = []
         public var currentQuery: Int = 0
@@ -107,7 +107,7 @@ public extension Message {
         public var proccessProgress: Double = 0
         public var searchResults: [SearchResult] = []
 
-        public struct SearchResult: Codable, Hashable {
+        public struct SearchResult: Codable, Hashable, Sendable {
             public var title: String
             public var url: URL
 
@@ -120,7 +120,7 @@ public extension Message {
         public init() {}
     }
 
-    struct ToolStatus: Identifiable, JSONBlobColumnCodable, Hashable {
+    struct ToolStatus: Identifiable, JSONBlobColumnCodable, Hashable, Sendable {
         public var id: UUID = .init()
         public var name: String = ""
         public var state: Int = 0

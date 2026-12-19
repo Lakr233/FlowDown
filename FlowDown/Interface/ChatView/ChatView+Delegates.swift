@@ -25,6 +25,11 @@ extension ChatView: RichEditorView.Delegate {
             assertionFailure()
             return
         }
+        let session = ConversationSessionManager.shared.session(for: conversationID)
+        if session.isReadOnlyMigrationFallback || isReadOnlyMigrationFallback {
+            completion(false)
+            return
+        }
         guard let modelID = modelIdentifier(), !modelID.isEmpty else {
             let hasNoModels = ModelManager.shared.localModels.value.isEmpty && ModelManager.shared.cloudModels.value.isEmpty
             if hasNoModels {
@@ -38,7 +43,6 @@ extension ChatView: RichEditorView.Delegate {
             completion(false)
             return
         }
-        let session = ConversationSessionManager.shared.session(for: conversationID)
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         completion(true)
         session.doInfere(modelID: modelID, inputObject: object) {}
@@ -98,6 +102,10 @@ extension ChatView: RichEditorView.Delegate {
     func onRichEditorRequestCurrentModelIdentifier() -> String? { modelIdentifier() }
     func onRichEditorCheckIfModelSupportsToolCall(_ modelIdentifier: String) -> Bool {
         ModelManager.shared.modelCapabilities(identifier: modelIdentifier).contains(.tool)
+    }
+
+    func onRichEditorIsReadOnly() -> Bool {
+        isReadOnlyMigrationFallback
     }
 
     func onRichEditorBuildModelSelectionMenu(completion: @escaping () -> Void) -> [UIMenuElement] {
@@ -161,6 +169,16 @@ extension ChatView: RichEditorView.Delegate {
         noteToolsChange(toolsEnabledBefore: before, selectionChanged: false)
     }
 
+    func toggleToolsFromMenu() {
+        guard !isReadOnlyMigrationFallback else { return }
+        let supportsTools = modelIdentifier().map(onRichEditorCheckIfModelSupportsToolCall) ?? false
+        guard supportsTools else { return }
+        applyToolsToggleChange { [weak self] next in
+            self?.editor.quickSettingBar.reloadToolsState(next)
+            self?.editor.publishNewEditorStatus()
+        }
+    }
+
     func applyToolSelectionChange(requestReload: (Bool) -> Void, change: () -> Bool) {
         let before = toolsToggleIsOn
         let turnedOn = change()
@@ -194,5 +212,39 @@ extension ChatView: RichEditorView.Delegate {
         Logger.model.infoFile("offloaded model to session: \(id)")
         Logger.model.debugFile("chat: \(ModelManager.shared.modelName(identifier: session.models.chat))")
         Logger.model.debugFile("task: \(ModelManager.shared.modelName(identifier: session.models.auxiliary))")
+    }
+}
+
+extension ChatView: UIDropInteractionDelegate {
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        guard !isReadOnlyMigrationFallback, !editor.toolApproval.isPresenting else { return false }
+        return editor.dropInteraction(interaction, canHandle: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        guard !isReadOnlyMigrationFallback, !editor.toolApproval.isPresenting else {
+            return UIDropProposal(operation: .forbidden)
+        }
+        return editor.dropInteraction(interaction, sessionDidUpdate: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnter session: UIDropSession) {
+        editor.dropInteraction(interaction, sessionDidEnter: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
+        editor.dropInteraction(interaction, sessionDidExit: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
+        editor.dropInteraction(interaction, sessionDidEnd: session)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+        guard !isReadOnlyMigrationFallback, !editor.toolApproval.isPresenting else {
+            editor.dropInteraction(interaction, sessionDidEnd: session)
+            return
+        }
+        editor.dropInteraction(interaction, performDrop: session)
     }
 }

@@ -9,6 +9,30 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
     private var selectedLevels: Set<LogLevel> = [.debug, .info, .error]
     private var selectedCategories: Set<String> = []
     private var allCategories: Set<String> = []
+    private var hasStoredLogs = false
+    private var hasPendingReload = false
+
+    lazy var pageMenuHost = MenuHost.makeLogViewerHost(
+        viewController: self,
+        onToggleLevel: { [weak self] level in self?.toggle(level, in: \.selectedLevels) },
+        onToggleCategory: { [weak self] category in
+            guard let self else { return }
+            if let category {
+                toggle(category, in: \.selectedCategories)
+            } else {
+                selectedCategories.removeAll()
+                reload()
+            }
+        },
+        onRefresh: { [weak self] in self?.reload() },
+        onShare: { [weak self] in self?.shareLog() },
+        onClear: { [weak self] in self?.clearLog() },
+    )
+
+    lazy var entryMenuHost = MenuHost.makeLogEntryHost(viewController: self) { [weak self] id in
+        guard let self, let line = displayLines.first(where: { $0.id == id }) else { return nil }
+        return (fullText: line.fullText, message: line.message)
+    }
 
     private var isSearching: Bool {
         searchController.isActive && !(searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -17,13 +41,14 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
     private var displayLines: [LogLine] { isSearching ? filteredLines : allLines }
 
     struct LogLine {
+        let id: String
         let timestamp: String
         let level: LogLevel
         let category: String
         let message: String
         let fullText: String
 
-        init(from line: String) {
+        init(index: Int, from line: String) {
             let parts = line.components(separatedBy: " ")
             let brackets = CharacterSet(charactersIn: "[]")
             if parts.count >= 4, parts[0].contains("T"), parts[1].hasPrefix("["), parts[1].hasSuffix("]"), parts[2].hasPrefix("["), parts[2].hasSuffix("]") {
@@ -37,6 +62,7 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
                 category = "System"
                 message = line
             }
+            id = "\(index):\(timestamp)"
             fullText = line
         }
     }
@@ -50,7 +76,15 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         definesPresentationContext = true
 
         // Plain item so it keeps its symbol and title in a vertical bar and overflow menu.
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: String(localized: "More Actions"), image: UIImage(systemName: "ellipsis"), menu: createMenu())
+        navigationItem.rightBarButtonItem = MenuHost.barButtonItem(
+            title: String(localized: "More Actions"),
+            symbol: "ellipsis",
+            priority: .low,
+            menu: pageMenuHost.barButtonMenu(
+                for: .page(.logViewer),
+                facts: { [weak self] in self?.logViewerFacts() ?? MenuFacts(hasLogs: false) },
+            ),
+        )
 
         tableView.dataSource = self
         tableView.delegate = self
@@ -63,40 +97,17 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         reload()
     }
 
-    private func createMenu() -> UIMenu {
-        let check = UIImage(systemName: "checkmark")
-        let levelMenu = UIMenu(title: String(localized: "Filter by Level"), image: UIImage(systemName: "slider.horizontal.3"), children: [LogLevel.debug, .info, .error].map { level in
-            UIAction(title: level.rawValue, image: selectedLevels.contains(level) ? check : nil) { [weak self] _ in
-                if let self { toggle(level, in: \.selectedLevels) }
-            }
-        })
-
-        var catActions: [UIAction] = []
-        if !allCategories.isEmpty {
-            catActions.append(menuAction("All Categories", icon: selectedCategories.isEmpty ? "checkmark" : nil) { [weak self] in
-                self?.selectedCategories.removeAll()
-                self?.reload()
-            })
-            catActions += allCategories.sorted().map { category in
-                UIAction(title: category, image: selectedCategories.contains(category) ? check : nil) { [weak self] _ in
-                    if let self { toggle(category, in: \.selectedCategories) }
-                }
-            }
-        }
-        let catMenu = UIMenu(
-            title: String(localized: "Filter by Category"), image: UIImage(systemName: "tag"),
-            children: catActions.isEmpty ? [menuAction("No categories") {}] : catActions,
+    func logViewerFacts() -> MenuFacts {
+        LogMenuExecutor.factsForLogViewer(
+            selectedLevels: selectedLevels,
+            selectedCategories: selectedCategories,
+            allCategories: allCategories,
+            hasLogs: hasStoredLogs,
         )
+    }
 
-        return UIMenu(children: [
-            levelMenu,
-            catMenu,
-            inlineMenu([menuAction("Refresh", icon: "arrow.clockwise") { [weak self] in self?.reload() }]),
-            inlineMenu([
-                menuAction("Share", icon: "square.and.arrow.up") { [weak self] in self?.shareLog() },
-                menuAction("Clear", icon: "trash", attributes: .destructive) { [weak self] in self?.clearLog() },
-            ]),
-        ])
+    func reloadLogs() {
+        reload()
     }
 
     private func toggle<T: Hashable>(_ value: T, in keyPath: ReferenceWritableKeyPath<LogViewerController, Set<T>>) {
@@ -105,11 +116,27 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
     }
 
     private func reload() {
-        let lines = LogStore.shared.readTail().split(separator: "\n", omittingEmptySubsequences: true).map { LogLine(from: String($0)) }
+        if entryMenuHost.isShowingContextMenu {
+            guard !hasPendingReload else { return }
+            hasPendingReload = true
+            entryMenuHost.afterContextMenuCloses { [weak self] in
+                guard let self else { return }
+                hasPendingReload = false
+                reload()
+            }
+            return
+        }
+
+        let rawLines = LogStore.shared.readTail().split(separator: "\n", omittingEmptySubsequences: true)
+        let lines = rawLines.enumerated().map { LogLine(index: $0.offset, from: String($0.element)) }
+        hasStoredLogs = !lines.isEmpty
         allCategories = Set(lines.map(\.category))
         allLines = lines.filter { selectedLevels.contains($0.level) && (selectedCategories.isEmpty || selectedCategories.contains($0.category)) }
+        if isSearching {
+            let query = searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            filteredLines = query.isEmpty ? [] : allLines.filter { $0.fullText.lowercased().contains(query) }
+        }
         tableView.reloadData()
-        navigationItem.rightBarButtonItem?.menu = createMenu()
         guard !displayLines.isEmpty else { return }
         Task { @MainActor [weak self] in
             guard let self, !displayLines.isEmpty else { return }
@@ -125,6 +152,20 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
     private func clearLog() {
         LogStore.shared.clear()
         reload()
+    }
+
+    private func subject(for logLine: LogLine) -> MenuSubject {
+        LogMenuExecutor.entrySubject(
+            id: logLine.id,
+            timestamp: logLine.timestamp,
+            category: logLine.category,
+            message: logLine.message,
+        )
+    }
+
+    private func indexPath(for itemID: MenuItemID) -> IndexPath? {
+        guard let row = displayLines.firstIndex(where: { $0.id == itemID.payload }) else { return nil }
+        return IndexPath(row: row, section: 0)
     }
 
     func updateSearchResults(for searchController: UISearchController) {
@@ -158,16 +199,37 @@ final class LogViewerController: UIViewController, UITableViewDataSource, UITabl
         }
         cell.backgroundColor = style.2
         cell.selectionStyle = .none
+        cell.accessibilityCustomActions = entryMenuHost.accessibilityCustomActions(for: subject(for: logLine), facts: MenuFacts())
         return cell
     }
 
     func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
+        guard displayLines.indices.contains(indexPath.row) else { return nil }
         let logLine = displayLines[indexPath.row]
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(children: [
-                menuAction("Copy", icon: "doc.on.doc") { UIPasteboard.general.string = logLine.fullText },
-                menuAction("Copy Message", icon: "text.quote") { UIPasteboard.general.string = logLine.message },
-            ])
+        return entryMenuHost.contextMenuConfiguration(
+            for: subject(for: logLine),
+            id: .logEntry(logLine.id),
+            facts: { MenuFacts() },
+        )
+    }
+
+    func tableView(_ tableView: UITableView, previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
         }
+    }
+
+    func tableView(_ tableView: UITableView, previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    func tableView(_: UITableView, willDisplayContextMenu configuration: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        entryMenuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    func tableView(_: UITableView, willEndContextMenuInteraction _: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        entryMenuHost.contextMenuWillEnd()
     }
 }

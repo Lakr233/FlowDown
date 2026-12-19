@@ -4,7 +4,7 @@ import ConfigurableKit
 import Foundation
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct PrivateCloudComputeTests {
     private typealias PCC = PrivateCloudComputePresentation
     private typealias LogLines = ModelTest.Locked<[(PrivateCloudComputeRequestLog.Level, String)]>

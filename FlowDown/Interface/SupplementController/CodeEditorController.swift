@@ -22,8 +22,28 @@ extension UIViewController {
 class CodeEditorController: UIViewController {
     let textView = RunestoneEditorView.new()
     private var collector: ((String) -> Void)?
-    lazy var doneBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(done))
-    lazy var cancelBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(dismissOrPop))
+    lazy var doneBarButtonItem: UIBarButtonItem = {
+        let item = UIBarButtonItem.duoItem(
+            title: String(localized: "Done"),
+            symbol: "checkmark",
+            priority: .high,
+        )
+        item.style = .done
+        item.target = self
+        item.action = #selector(done)
+        return item
+    }()
+
+    lazy var cancelBarButtonItem: UIBarButtonItem = {
+        let item = UIBarButtonItem.duoItem(
+            title: String(localized: "Cancel"),
+            symbol: "xmark",
+            priority: .high,
+        )
+        item.target = self
+        item.action = #selector(dismissOrPop)
+        return item
+    }()
 
     init(language: String? = nil, text: String) {
         super.init(nibName: nil, bundle: nil)
@@ -66,8 +86,16 @@ class JsonEditorController: CodeEditorController, TextViewDelegate {
 
     var secondaryMenuBuilder: ((JsonEditorController) -> UIMenu)? {
         didSet {
-            navigationItem.rightBarButtonItems = secondaryMenuBuilder.map {
-                [doneBarButtonItem, UIBarButtonItem(systemItem: .add, menu: $0(self))]
+            navigationItem.rightBarButtonItems = secondaryMenuBuilder.map { builder in
+                [
+                    doneBarButtonItem,
+                    MenuHost.barButtonItem(
+                        title: String(localized: "Add"),
+                        symbol: "plus",
+                        priority: .low,
+                        menu: builder(self),
+                    ),
+                ]
             } ?? [doneBarButtonItem]
         }
     }
@@ -200,7 +228,15 @@ class HTMLPreviewController: UIViewController {
         webView.loadHTMLString(content, baseURL: nil)
         webView.alpha = 0
         self.webView = webView
-        navigationItem.rightBarButtonItems = [UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(dismissOrPop))]
+        let doneItem = UIBarButtonItem.duoItem(
+            title: String(localized: "Done"),
+            symbol: "checkmark",
+            priority: .high,
+        )
+        doneItem.style = .done
+        doneItem.target = self
+        doneItem.action = #selector(dismissOrPop)
+        navigationItem.rightBarButtonItems = [doneItem]
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -281,8 +317,20 @@ class TextEditorContentController: UIViewController {
             make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
         }
         assert(navigationController != nil)
-        navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak self] _ in self?.done() })
-        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.dismissOrPop() })
+        let doneItem = UIBarButtonItem.duoItem(
+            title: String(localized: "Done"),
+            symbol: "checkmark",
+            priority: .high,
+            primaryAction: UIAction { [weak self] _ in self?.done() },
+        )
+        doneItem.style = .done
+        navigationItem.rightBarButtonItem = doneItem
+        navigationItem.leftBarButtonItem = UIBarButtonItem.duoItem(
+            title: String(localized: "Cancel"),
+            symbol: "xmark",
+            priority: .high,
+            primaryAction: UIAction { [weak self] _ in self?.dismissOrPop() },
+        )
     }
 
     override func viewWillAppear(_ animated: Bool) {

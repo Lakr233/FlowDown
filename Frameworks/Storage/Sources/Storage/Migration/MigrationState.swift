@@ -1,0 +1,331 @@
+import Foundation
+
+/// Kind of legacy item migrated from FlowDown 5.x `Objects.db` / CloudKit into a 6.0 data area.
+public enum MigrationItemKind: String, CaseIterable, Codable, Hashable, Sendable {
+    case model
+    case mcp
+    case template
+    case conversation
+
+    public var smallFileKind: SmallFileKind? {
+        switch self {
+        case .model: .model
+        case .mcp: .mcp
+        case .template: .template
+        case .conversation: nil
+        }
+    }
+
+    public init(_ smallFileKind: SmallFileKind) {
+        switch smallFileKind {
+        case .model: self = .model
+        case .mcp: self = .mcp
+        case .template: self = .template
+        }
+    }
+}
+
+/// Identifies a single migration item across Phase 1 (small files) and Phase 2 (conversations).
+public struct MigrationItemKey: Equatable, Hashable, Sendable {
+    public let kind: MigrationItemKind
+    public let id: String
+
+    public init(kind: MigrationItemKind, id: String) {
+        self.kind = kind
+        self.id = id
+    }
+
+    public var storageKey: String {
+        MigrationState.failureKey(kind: kind, id: id)
+    }
+}
+
+/// Persistent failure record for one item that failed conversion, write, or verification (table 2.1 item 6).
+/// Stored strictly in `Local/migration.json` (never inside a data area; never contains secrets).
+public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
+    public var kind: MigrationItemKind
+    public var id: String
+    public var title: String
+    public var attempts: Int
+    public var lastError: String
+    public var lastAttemptMs: Int64
+
+    public init(
+        kind: MigrationItemKind,
+        id: String,
+        title: String,
+        attempts: Int,
+        lastError: String,
+        lastAttemptMs: Int64,
+    ) {
+        self.kind = kind
+        self.id = id
+        self.title = title
+        self.attempts = attempts
+        self.lastError = lastError
+        self.lastAttemptMs = lastAttemptMs
+    }
+}
+
+/// Per-device checkpointed migration state persisted at `Application Support/FlowDown/Local/migration.json`
+/// (step 3, commit 7; mapping sections 1, 2.1, 5). Never placed inside a data area.
+public struct MigrationState: Codable, Equatable, Sendable {
+    public static let currentVersion = 1
+
+    public var version: Int
+    public var targetAreaIdentity: String?
+    public var smallFilesCompleted: Bool
+    public var conversationsCompleted: Bool
+    public var pendingLegacyCloudPull: Bool
+    public var legacyPullCompletedOnce: Bool
+    public var legacyPullChangeToken: Data?
+    /// `"<kind>:<lowerId>" -> source modifiedMs` for verified small files (and tombstones).
+    public var completedSmallFiles: [String: Int64]
+    /// `"<lowerId>" -> max source modifiedMs` across conversation + messages + attachments.
+    public var completedConversations: [String: Int64]
+    /// `"<kind>:<lowerId>" -> failure record` (auto-retried up to 3 launches; manual retry ignores cap).
+    public var failedItems: [String: MigrationFailureRecord]
+
+    public init(
+        version: Int = currentVersion,
+        targetAreaIdentity: String? = nil,
+        smallFilesCompleted: Bool = false,
+        conversationsCompleted: Bool = false,
+        pendingLegacyCloudPull: Bool = false,
+        legacyPullCompletedOnce: Bool = false,
+        legacyPullChangeToken: Data? = nil,
+        completedSmallFiles: [String: Int64] = [:],
+        completedConversations: [String: Int64] = [:],
+        failedItems: [String: MigrationFailureRecord] = [:],
+    ) {
+        self.version = version
+        self.targetAreaIdentity = targetAreaIdentity
+        self.smallFilesCompleted = smallFilesCompleted
+        self.conversationsCompleted = conversationsCompleted
+        self.pendingLegacyCloudPull = pendingLegacyCloudPull
+        self.legacyPullCompletedOnce = legacyPullCompletedOnce
+        self.legacyPullChangeToken = legacyPullChangeToken
+        self.completedSmallFiles = completedSmallFiles
+        self.completedConversations = completedConversations
+        self.failedItems = failedItems
+    }
+
+    public static func smallFileKey(kind: SmallFileKind, id: String) -> String {
+        "\(kind.rawValue):\(id.lowercased())"
+    }
+
+    public static func conversationKey(id: String) -> String {
+        id.lowercased()
+    }
+
+    public static func failureKey(kind: MigrationItemKind, id: String) -> String {
+        "\(kind.rawValue):\(id.lowercased())"
+    }
+
+    /// Lowercased ids of conversations currently listed in `failedItems`.
+    public var failedConversationIds: Set<String> {
+        Set(failedItems.values.filter { $0.kind == .conversation }.map { $0.id.lowercased() })
+    }
+
+    /// Whether any failed item still has automatic retry attempts remaining (`attempts < maxAutoRetryAttempts`; Ato 5824 M1).
+    public func hasRetriableFailures(
+        maxAutoRetryAttempts: Int = DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
+    ) -> Bool {
+        failedItems.values.contains { $0.attempts < maxAutoRetryAttempts }
+    }
+
+    /// Whether any failed small-file item (`model`, `mcp`, `template`) still has automatic retries remaining (Ato 5824 M1).
+    public func hasRetriableSmallFileFailures(
+        maxAutoRetryAttempts: Int = DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
+    ) -> Bool {
+        failedItems.values.contains { $0.kind != .conversation && $0.attempts < maxAutoRetryAttempts }
+    }
+
+    /// Returns whether this state's completion flags apply to `areaIdentity`.
+    public func matchesAreaIdentity(_ areaIdentity: String) -> Bool {
+        targetAreaIdentity == areaIdentity
+    }
+
+    /// Resets per-area progress when targeting a different data area root, preserving legacy CloudKit pull cursor state.
+    public mutating func prepareForAreaIdentity(_ areaIdentity: String) {
+        guard targetAreaIdentity != areaIdentity else { return }
+        targetAreaIdentity = areaIdentity
+        smallFilesCompleted = false
+        conversationsCompleted = false
+        completedSmallFiles = [:]
+        completedConversations = [:]
+        failedItems = [:]
+    }
+}
+
+/// Thread-safe atomic reader/writer for `Local/migration.json` (never inside a data area).
+/// Corrupt JSON files are moved aside as `migration.json.corrupt-<ms>-<rand>` and never overwritten.
+public enum MigrationStateStore {
+    public static let fileName = "migration.json"
+    private static let lock = NSLock()
+
+    /// `<local state>/migration.json` for `area`, resolved via `DataAreaRegistry` (always outside the data area).
+    public static func fileURL(for area: any DataArea) -> URL {
+        let folder = DataAreaRegistry.localFolder(for: area)
+            ?? FDConvStore.localStateFolder(forRoot: area.conversationsURL)
+        return folder.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public static func read(from url: URL) -> MigrationState {
+        lock.withLock {
+            readLocked(from: url)
+        }
+    }
+
+    public static func write(_ state: MigrationState, to url: URL) throws {
+        try lock.withLock {
+            try writeLocked(state, to: url)
+        }
+    }
+
+    /// Atomically reads, mutates, and persists `Local/migration.json` under lock so concurrent background
+    /// checkpoints and on-demand single-conversation migrations never clobber one another.
+    @discardableResult
+    public static func update(at url: URL, _ mutate: (inout MigrationState) -> Void) throws -> MigrationState {
+        try lock.withLock {
+            var state = readLocked(from: url)
+            mutate(&state)
+            try writeLocked(state, to: url)
+            return state
+        }
+    }
+
+    /// Merges a checkpoint snapshot from an orchestrator run into disk state without losing concurrent on-demand
+    /// completions recorded for the same `targetAreaIdentity`.
+    @discardableResult
+    public static func mergeCheckpoint(
+        _ snapshot: MigrationState,
+        touchedFailureKeys: Set<String>,
+        to url: URL,
+    ) throws -> MigrationState {
+        try lock.withLock {
+            var current = readLocked(from: url)
+            if current.targetAreaIdentity == nil || current.targetAreaIdentity == snapshot.targetAreaIdentity {
+                current.version = snapshot.version
+                current.targetAreaIdentity = snapshot.targetAreaIdentity
+                current.smallFilesCompleted = current.smallFilesCompleted || snapshot.smallFilesCompleted
+                current.conversationsCompleted = current.conversationsCompleted || snapshot.conversationsCompleted
+                current.pendingLegacyCloudPull = snapshot.pendingLegacyCloudPull
+                current.legacyPullCompletedOnce = current.legacyPullCompletedOnce || snapshot.legacyPullCompletedOnce
+                if let token = snapshot.legacyPullChangeToken {
+                    current.legacyPullChangeToken = token
+                }
+                for (key, ms) in snapshot.completedSmallFiles {
+                    current.completedSmallFiles[key] = max(current.completedSmallFiles[key] ?? .min, ms)
+                }
+                for (key, ms) in snapshot.completedConversations {
+                    current.completedConversations[key] = max(current.completedConversations[key] ?? .min, ms)
+                }
+                for key in touchedFailureKeys {
+                    if let record = snapshot.failedItems[key] {
+                        current.failedItems[key] = record
+                    } else {
+                        current.failedItems.removeValue(forKey: key)
+                    }
+                }
+                // Also clear any failure whose item is now marked completed.
+                for (key, record) in Array(current.failedItems) {
+                    switch record.kind {
+                    case .conversation:
+                        if current.completedConversations[record.id.lowercased()] != nil,
+                           snapshot.failedItems[key] == nil
+                        {
+                            current.failedItems.removeValue(forKey: key)
+                        }
+                    case .model, .mcp, .template:
+                        if let sfKind = record.kind.smallFileKind,
+                           current.completedSmallFiles[MigrationState.smallFileKey(kind: sfKind, id: record.id)] != nil,
+                           snapshot.failedItems[key] == nil
+                        {
+                            current.failedItems.removeValue(forKey: key)
+                        }
+                    }
+                }
+                try writeLocked(current, to: url)
+                return current
+            }
+            // Different area identity: write snapshot cleanly for the new target area.
+            try writeLocked(snapshot, to: url)
+            return snapshot
+        }
+    }
+
+    private static func readLocked(from url: URL) -> MigrationState {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: url.path) else { return MigrationState() }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            Logger.database.errorFile("[Migration] cannot read \(url.lastPathComponent): \(error)")
+            return MigrationState()
+        }
+        do {
+            return try JSONDecoder().decode(MigrationState.self, from: data)
+        } catch {
+            let aside = LocalStateFiles.asideURL(for: url)
+            do {
+                try manager.moveItem(at: url, to: aside)
+                Logger.database.errorFile(
+                    "[Migration] \(url.lastPathComponent) cannot be decoded, moved aside as \(aside.lastPathComponent)",
+                )
+            } catch {
+                Logger.database.errorFile(
+                    "[Migration] \(url.lastPathComponent) cannot be decoded nor moved aside: \(error)",
+                )
+            }
+            return MigrationState()
+        }
+    }
+
+    private static func writeLocked(_ state: MigrationState, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try LocalStateFiles.encoded(state).write(to: url, options: .atomic)
+    }
+}
+
+/// Batched atomic checkpoint writer flushing `Local/migration.json` every `itemThreshold` items (20)
+/// OR `flushInterval` seconds (2 s), plus on explicit phase boundaries, stop, and errors (table 5).
+final class MigrationCheckpointWriter {
+    let url: URL
+    let itemThreshold: Int
+    let flushInterval: TimeInterval
+    private var dirtyItems = 0
+    private var touchedFailureKeys: Set<String> = []
+    private var lastFlush: Date
+
+    init(url: URL, itemThreshold: Int = 20, flushInterval: TimeInterval = 2.0, now: Date = Date()) {
+        self.url = url
+        self.itemThreshold = max(1, itemThreshold)
+        self.flushInterval = max(0.05, flushInterval)
+        lastFlush = now
+    }
+
+    func markItemChanged(touchedFailureKey: String? = nil, state: MigrationState, now: Date = Date()) throws {
+        dirtyItems += 1
+        if let touchedFailureKey {
+            touchedFailureKeys.insert(touchedFailureKey)
+        }
+        if dirtyItems >= itemThreshold || now.timeIntervalSince(lastFlush) >= flushInterval {
+            try flushNow(state: state, now: now)
+        }
+    }
+
+    func recordFailureKey(_ key: String) {
+        touchedFailureKeys.insert(key)
+    }
+
+    @discardableResult
+    func flushNow(state: MigrationState, now: Date = Date()) throws -> MigrationState {
+        let merged = try MigrationStateStore.mergeCheckpoint(state, touchedFailureKeys: touchedFailureKeys, to: url)
+        dirtyItems = 0
+        touchedFailureKeys.removeAll()
+        lastFlush = now
+        return merged
+    }
+}

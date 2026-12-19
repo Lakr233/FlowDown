@@ -1513,6 +1513,153 @@ def check_english_code_text(root: Path, tracked_files: list[str]) -> list[str]:
     return violations
 
 
+MENUS_DIR = "FlowDown/Backend/Menus/"
+MENU_PREVIEW_HELPER = "FlowDown/Backend/Menus/MenuPreview.swift"
+
+MENU_UNIFICATION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "menus_through_host": re.compile(
+        r"\b(?:UIContextMenuConfiguration|UISwipeActionsConfiguration|UIContextualAction|UIDragItem)"
+        r"\s*(?:\.\s*init\s*)?\("
+        r"|\.\s*init\s*\(\s*identifier\s*:[^)\n]*\bpreviewProvider\s*:"
+    ),
+    "bar_menu_through_host": re.compile(
+        r"\bUIBarButtonItem\s*(?:\.\s*init\s*)?\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?\bmenu\s*:"
+        r"|\.menu\s*=(?!=)"
+        r"|^[ \t]*menu\s*=\s*UIMenu\b",
+        re.MULTILINE,
+    ),
+    "targeted_preview_in_helper": re.compile(r"\bUITargetedPreview\s*(?:\.\s*init\s*)?\("),
+    "no_deferred_menu_cached": re.compile(r"\bUIDeferredMenuElement\s*[({]"),
+    "no_destructive_full_swipe": re.compile(r"\bperformsFirstActionWithFullSwipe\s*=\s*true\b"),
+    "no_network_in_menu_builder": re.compile(r"\b(?:URLSession|fetchModelList|listModels)\b"),
+}
+
+MENU_UNIFICATION_ADVICE: dict[str, str] = {
+    "menus_through_host": "Build context menus, swipe actions, and drag items through FlowDown/Backend/Menus/MenuHost.swift.",
+    "bar_menu_through_host": "Attach bar and button menus through MenuHost / UIBarButtonItem+Duo.",
+    "targeted_preview_in_helper": "Build UITargetedPreview through FlowDown/Backend/Menus/MenuPreview.swift (checks view.window != nil).",
+    "no_deferred_menu_cached": "Use UIDeferredMenuElement.uncached { ... } instead of cached UIDeferredMenuElement.",
+    "no_destructive_full_swipe": "Disable performsFirstActionWithFullSwipe whenever a swipe configuration contains a destructive action.",
+    "no_network_in_menu_builder": "Never perform network requests inside FlowDown/Backend/Menus/ (preserves Mac Catalyst #221/#243 cache contract).",
+}
+
+# Final steady-state exact-count allowlists (Stage 5 complete; all temporary migration entries retired).
+# Both increases and stale counts fail lint; only permanent architectural hosts remain below.
+MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
+    "menus_through_host": {
+        # Permanent host for PR #505/#506 solid message context menu preview card.
+        "FlowDown/Interface/MessageListView/MessageListRowView.swift": (
+            1,
+            "permanent PR #505/#506 solid message preview card host",
+        ),
+    },
+    "bar_menu_through_host": {
+        # Permanent chrome forwarding wrapper: copies UIBarButtonItem.menu onto its floating UIButton.
+        "FlowDown/Interface/SupplementView/FadeBarNavigationController.swift": (
+            2,
+            "permanent floating chrome wrapper forwarding UIBarButtonItem.menu",
+        ),
+    },
+    "targeted_preview_in_helper": {
+        # Permanent exception preserving PR #505/#506 solid message preview card and landing animation.
+        "FlowDown/Interface/MessageListView/MessageListRowView.swift": (
+            3,
+            "permanent PR #505/#506 solid message context menu preview card",
+        ),
+    },
+    "no_deferred_menu_cached": {},
+    "no_destructive_full_swipe": {},
+    "no_network_in_menu_builder": {},
+}
+
+
+def _menu_guard_in_scope(rule_name: str, rel: str) -> bool:
+    if rule_name == "menus_through_host":
+        return not rel.startswith(MENUS_DIR)
+    if rule_name == "bar_menu_through_host":
+        return not rel.startswith(MENUS_DIR)
+    if rule_name == "targeted_preview_in_helper":
+        return rel != MENU_PREVIEW_HELPER
+    if rule_name == "no_network_in_menu_builder":
+        return rel.startswith(MENUS_DIR)
+    return True
+
+
+def check_menu_unification_guards(
+    root: Path,
+    tracked_files: list[str],
+    *,
+    allowlists: dict[str, dict[str, tuple[int, str]]] | None = None,
+) -> list[str]:
+    violations: list[str] = []
+    active_allowlists = MENU_GUARD_ALLOWLISTS if allowlists is None else allowlists
+
+    scoped_files: list[tuple[str, str]] = []
+    for rel in tracked_files:
+        if not rel.endswith(".swift"):
+            continue
+        if not (rel.startswith("FlowDown/") or rel.startswith("FlowDownTranslationProvider/")):
+            continue
+        if rel.startswith(("Frameworks/", "FlowDownUnitTests/")):
+            continue
+        path = root / rel
+        if not path.is_file() or path.is_symlink():
+            continue
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+        cleaned = "\n".join(line for _, line in strip_swift_strings_and_comments(raw))
+        scoped_files.append((rel, cleaned))
+
+    for rule_name, pattern in MENU_UNIFICATION_PATTERNS.items():
+        allowlist = active_allowlists.get(rule_name, {})
+        advice = MENU_UNIFICATION_ADVICE[rule_name]
+        seen_allowlisted: set[str] = set()
+
+        for rel, cleaned in scoped_files:
+            if not _menu_guard_in_scope(rule_name, rel):
+                continue
+
+            if rule_name == "no_destructive_full_swipe":
+                has_destructive_swipe = bool(
+                    re.search(r"\bUIContextualAction\b", cleaned)
+                    and re.search(r"\.destructive\b", cleaned)
+                )
+                matches = list(pattern.finditer(cleaned)) if has_destructive_swipe else []
+            else:
+                matches = list(pattern.finditer(cleaned))
+
+            count = len(matches)
+            first_line = line_number_for_offset(cleaned, matches[0].start()) if matches else 1
+
+            if rel in allowlist:
+                seen_allowlisted.add(rel)
+                expected, _reason = allowlist[rel]
+                if count > expected:
+                    violations.append(
+                        f"{rel}:{first_line}: [menu_unification_guards:{rule_name}] "
+                        f"found {count} match(es), exact allowlist expects {expected} "
+                        f"(new direct menu construction outside MenuHost). {advice}"
+                    )
+                elif count < expected:
+                    violations.append(
+                        f"{rel}:1: [menu_unification_guards:{rule_name}] "
+                        f"found {count} match(es), exact allowlist expects {expected} "
+                        f"(stale allowlist count -- lower or remove entry)."
+                    )
+            elif count > 0:
+                violations.append(
+                    f"{rel}:{first_line}: [menu_unification_guards:{rule_name}] "
+                    f"found {count} match(es). {advice}"
+                )
+
+        for rel in sorted(set(allowlist) - seen_allowlisted):
+            violations.append(
+                f"{rel}:1: [menu_unification_guards:{rule_name}] "
+                "stale allowlist entry -- file no longer exists in tracked files."
+            )
+
+    return violations
+
+
 CHECKS = [
     ("product_name_localization", check_product_name_localization),
     ("shell_script_hygiene", check_shell_script_hygiene),
@@ -1527,6 +1674,7 @@ CHECKS = [
     ("ci_and_xcode_cloud", check_ci_and_xcode_cloud),
     ("structural_hygiene", check_structural_hygiene),
     ("english_code_text", check_english_code_text),
+    ("menu_unification_guards", check_menu_unification_guards),
 ]
 
 

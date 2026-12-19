@@ -29,6 +29,10 @@ final class UserMessageView: MessageListRowView, TextLabelViewDelegate {
 
     var attachmentHeightLimit: CGFloat = 0 { didSet { if attachmentHeightLimit != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
+    var attachmentMenuContext: MessageAttachmentMenuContext? {
+        get { attachmentsView.menuContext }
+        set { attachmentsView.menuContext = newValue }
+    }
 
     override func setup() {
         textView.delegate = self
@@ -42,6 +46,7 @@ final class UserMessageView: MessageListRowView, TextLabelViewDelegate {
         super.prepareForReuse()
         shownID = nil
         attachments = []
+        attachmentsView.menuContext = nil
         attachmentsView.show([], animated: false)
     }
 

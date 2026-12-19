@@ -4,7 +4,7 @@ import Foundation
 import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationTitleFallbackTests {
     private static let fallbackTitleCases: [(input: String, expected: String?)] = {
         let a49 = String(repeating: "a", count: 49)

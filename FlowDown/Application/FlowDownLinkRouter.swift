@@ -56,20 +56,53 @@ enum FlowDownLinkRouter {
     }
 
     static func conversationExists(_ conversationID: Conversation.ID) -> Bool {
-        AppEnvironment.isBootstrapped && sdb.conversationWith(identifier: conversationID) != nil
+        AppEnvironment.isBootstrapped && ConversationManager.shared.conversationExists(conversationID)
     }
 
     static func open(_ target: ConversationLink.Target, referencingView: UIView?) {
         let conversationID = target.conversationID
+        // The 6.0 path in a data area (step 3, commit 3.5): a link that comes while the launch lists the conversation
+        // files waits for them, rather than not finding a conversation that has no row.
+        if AppEnvironment.isBootstrapped, ConversationManager.shared.isListingConversationFiles {
+            Logger.ui.infoFile("conversation link waits for the conversation files to be listed: \(conversationID)")
+            return ConversationManager.shared.whenConversationFilesListed { open(target, referencingView: referencingView) }
+        }
         guard conversationExists(conversationID) else {
             Logger.ui.infoFile("conversation link target is unavailable: \(conversationID)")
             Indicator.present(title: "Conversation Not Found", message: "It may have been deleted.", preset: .error, referencingView: referencingView)
             return
         }
+        if target.messageID != nil, let engine = ConversationSessionManager.shared.session(for: conversationID).engine, engine.isOpening {
+            // Its file opens off the main thread: the message is looked for once it is open.
+            Logger.ui.infoFile("message link waits for the conversation's file to open: \(conversationID)")
+            Task { @MainActor in
+                await engine.waitUntilOpen()
+                open(target, referencingView: referencingView)
+            }
+            return
+        }
         var focusedMessage: Message.ID?
         if let messageID = target.messageID {
             let session = ConversationSessionManager.shared.session(for: conversationID)
-            if session.messages.contains(where: { $0.objectId == messageID }) {
+            if let engine = session.engine, let openError = engine.openError {
+                if engine.isWaitingForDownload {
+                    Logger.ui.infoFile("message link target is still downloading: \(messageID) in \(conversationID)")
+                    Indicator.present(
+                        title: "Downloading Conversation",
+                        message: "This conversation is downloading from iCloud. Please try again shortly.",
+                        preset: .error,
+                        referencingView: referencingView,
+                    )
+                } else {
+                    Logger.ui.infoFile("message link target cannot be opened: \(messageID) in \(conversationID): \(openError)")
+                    Indicator.present(
+                        title: "Unable to Open Conversation",
+                        message: "This conversation's file cannot be opened: \(String(describing: openError))",
+                        preset: .error,
+                        referencingView: referencingView,
+                    )
+                }
+            } else if session.messages.contains(where: { $0.objectId == messageID }) {
                 focusedMessage = messageID
             } else {
                 Logger.ui.infoFile("message link target is unavailable: \(messageID) in \(conversationID)")

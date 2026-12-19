@@ -34,8 +34,15 @@ extension SettingController {
         override func setupContentViews() {
             super.setupContentViews()
             #if targetEnvironment(macCatalyst)
+                closeButton.isAccessibilityElement = true
+                closeButton.accessibilityLabel = String(localized: "Close")
+                closeButton.accessibilityTraits = .button
                 if #available(macCatalyst 26, *) {
-                    navigationItem.rightBarButtonItem = .init(customView: closeButton)
+                    let closeItem = UIBarButtonItem(customView: closeButton)
+                    closeItem.title = String(localized: "Close")
+                    closeItem.accessibilityLabel = String(localized: "Close")
+                    closeItem.keepsOutOfOverflow()
+                    navigationItem.rightBarButtonItem = closeItem
                 } else {
                     let closeView = UIView()
                     closeView.addSubview(closeButton)
@@ -49,12 +56,15 @@ extension SettingController {
             #else
                 // A system item keeps its symbol and title wherever the bar
                 // puts it, including a vertical bar on iPhone Duo.
-                navigationItem.rightBarButtonItem = .init(
+                let closeItem = UIBarButtonItem(
                     systemItem: .close,
                     primaryAction: .init { [weak self] _ in
                         self?.navigationController?.dismiss(animated: true)
                     },
                 )
+                closeItem.accessibilityLabel = String(localized: "Close")
+                closeItem.keepsOutOfOverflow()
+                navigationItem.rightBarButtonItem = closeItem
             #endif
 
             addRow(SettingHeaderView())

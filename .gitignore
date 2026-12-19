@@ -46,6 +46,7 @@
 .env
 .env.test
 .eslintcache
+.fd6-fixtures/
 .fseventsd
 .fusebox/
 .grunt

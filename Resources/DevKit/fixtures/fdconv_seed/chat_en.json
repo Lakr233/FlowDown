@@ -1,0 +1,815 @@
+{
+ "name": "chat_en",
+ "recorded_at": "2026-12-15",
+ "source": "api.deepseek.com chat/completions, stream=true (response bodies only, no request headers)",
+ "request": {
+  "model": "deepseek-chat",
+  "max_tokens": 600,
+  "messages": [
+   {
+    "role": "user",
+    "content": "In about 150 words, explain what a write-ahead log is in a database and why SQLite uses one. Use one short bulleted list."
+   }
+  ]
+ },
+ "finish_reason": "stop",
+ "usage": {
+  "prompt_tokens": 35,
+  "completion_tokens": 180,
+  "total_tokens": 215,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  },
+  "prompt_cache_hit_tokens": 0,
+  "prompt_cache_miss_tokens": 35
+ },
+ "sse_keepalive_comments": 0,
+ "samples": {
+  "first": {
+   "id": "29ca508e-19ab-4eaa-b5f8-5df987d1e814",
+   "object": "chat.completion.chunk",
+   "created": 1797323926,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "role": "assistant",
+      "content": ""
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "content": {
+   "id": "29ca508e-19ab-4eaa-b5f8-5df987d1e814",
+   "object": "chat.completion.chunk",
+   "created": 1797323926,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": "A"
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "finish_with_usage": {
+   "id": "29ca508e-19ab-4eaa-b5f8-5df987d1e814",
+   "object": "chat.completion.chunk",
+   "created": 1797323926,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": ""
+     },
+     "logprobs": null,
+     "finish_reason": "stop"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 35,
+    "completion_tokens": 180,
+    "total_tokens": 215,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 35
+   }
+  }
+ },
+ "deltas": [
+  [
+   "c",
+   "A"
+  ],
+  [
+   "c",
+   " write"
+  ],
+  [
+   "c",
+   "-a"
+  ],
+  [
+   "c",
+   "head"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   " ("
+  ],
+  [
+   "c",
+   "W"
+  ],
+  [
+   "c",
+   "AL"
+  ],
+  [
+   "c",
+   ")"
+  ],
+  [
+   "c",
+   " is"
+  ],
+  [
+   "c",
+   " a"
+  ],
+  [
+   "c",
+   " database"
+  ],
+  [
+   "c",
+   " mechanism"
+  ],
+  [
+   "c",
+   " that"
+  ],
+  [
+   "c",
+   " records"
+  ],
+  [
+   "c",
+   " changes"
+  ],
+  [
+   "c",
+   " to"
+  ],
+  [
+   "c",
+   " a"
+  ],
+  [
+   "c",
+   " separate"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   " file"
+  ],
+  [
+   "c",
+   " *"
+  ],
+  [
+   "c",
+   "before"
+  ],
+  [
+   "c",
+   "*"
+  ],
+  [
+   "c",
+   " applying"
+  ],
+  [
+   "c",
+   " them"
+  ],
+  [
+   "c",
+   " to"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " main"
+  ],
+  [
+   "c",
+   " database"
+  ],
+  [
+   "c",
+   " file"
+  ],
+  [
+   "c",
+   "."
+  ],
+  [
+   "c",
+   " This"
+  ],
+  [
+   "c",
+   " ensures"
+  ],
+  [
+   "c",
+   " durability"
+  ],
+  [
+   "c",
+   ":"
+  ],
+  [
+   "c",
+   " if"
+  ],
+  [
+   "c",
+   " a"
+  ],
+  [
+   "c",
+   " crash"
+  ],
+  [
+   "c",
+   " occurs"
+  ],
+  [
+   "c",
+   " mid"
+  ],
+  [
+   "c",
+   "-w"
+  ],
+  [
+   "c",
+   "rite"
+  ],
+  [
+   "c",
+   ","
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " database"
+  ],
+  [
+   "c",
+   " can"
+  ],
+  [
+   "c",
+   " replay"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   " to"
+  ],
+  [
+   "c",
+   " recover"
+  ],
+  [
+   "c",
+   " a"
+  ],
+  [
+   "c",
+   " consistent"
+  ],
+  [
+   "c",
+   " state"
+  ],
+  [
+   "c",
+   ","
+  ],
+  [
+   "c",
+   " and"
+  ],
+  [
+   "c",
+   " it"
+  ],
+  [
+   "c",
+   " improves"
+  ],
+  [
+   "c",
+   " con"
+  ],
+  [
+   "c",
+   "currency"
+  ],
+  [
+   "c",
+   " by"
+  ],
+  [
+   "c",
+   " letting"
+  ],
+  [
+   "c",
+   " readers"
+  ],
+  [
+   "c",
+   " access"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " database"
+  ],
+  [
+   "c",
+   " while"
+  ],
+  [
+   "c",
+   " a"
+  ],
+  [
+   "c",
+   " writer"
+  ],
+  [
+   "c",
+   " app"
+  ],
+  [
+   "c",
+   "ends"
+  ],
+  [
+   "c",
+   " to"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   ".\n\n"
+  ],
+  [
+   "c",
+   "SQL"
+  ],
+  [
+   "c",
+   "ite"
+  ],
+  [
+   "c",
+   " uses"
+  ],
+  [
+   "c",
+   " W"
+  ],
+  [
+   "c",
+   "AL"
+  ],
+  [
+   "c",
+   " mode"
+  ],
+  [
+   "c",
+   " ("
+  ],
+  [
+   "c",
+   "an"
+  ],
+  [
+   "c",
+   " alternative"
+  ],
+  [
+   "c",
+   " to"
+  ],
+  [
+   "c",
+   " its"
+  ],
+  [
+   "c",
+   " default"
+  ],
+  [
+   "c",
+   " roll"
+  ],
+  [
+   "c",
+   "back"
+  ],
+  [
+   "c",
+   " journal"
+  ],
+  [
+   "c",
+   ")"
+  ],
+  [
+   "c",
+   " because"
+  ],
+  [
+   "c",
+   " it"
+  ],
+  [
+   "c",
+   ":\n\n"
+  ],
+  [
+   "c",
+   "-"
+  ],
+  [
+   "c",
+   " Allows"
+  ],
+  [
+   "c",
+   " concurrent"
+  ],
+  [
+   "c",
+   " readers"
+  ],
+  [
+   "c",
+   " alongside"
+  ],
+  [
+   "c",
+   " a"
+  ],
+  [
+   "c",
+   " single"
+  ],
+  [
+   "c",
+   " writer"
+  ],
+  [
+   "c",
+   ","
+  ],
+  [
+   "c",
+   " improving"
+  ],
+  [
+   "c",
+   " throughput"
+  ],
+  [
+   "c",
+   "\n"
+  ],
+  [
+   "c",
+   "-"
+  ],
+  [
+   "c",
+   " Makes"
+  ],
+  [
+   "c",
+   " commits"
+  ],
+  [
+   "c",
+   " faster"
+  ],
+  [
+   "c",
+   ","
+  ],
+  [
+   "c",
+   " since"
+  ],
+  [
+   "c",
+   " only"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   " is"
+  ],
+  [
+   "c",
+   " appended"
+  ],
+  [
+   "c",
+   " rather"
+  ],
+  [
+   "c",
+   " than"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " main"
+  ],
+  [
+   "c",
+   " file"
+  ],
+  [
+   "c",
+   " rewritten"
+  ],
+  [
+   "c",
+   "\n"
+  ],
+  [
+   "c",
+   "-"
+  ],
+  [
+   "c",
+   " Red"
+  ],
+  [
+   "c",
+   "uces"
+  ],
+  [
+   "c",
+   " fs"
+  ],
+  [
+   "c",
+   "ync"
+  ],
+  [
+   "c",
+   " overhead"
+  ],
+  [
+   "c",
+   " and"
+  ],
+  [
+   "c",
+   " disk"
+  ],
+  [
+   "c",
+   " wear"
+  ],
+  [
+   "c",
+   "\n"
+  ],
+  [
+   "c",
+   "-"
+  ],
+  [
+   "c",
+   " En"
+  ],
+  [
+   "c",
+   "ables"
+  ],
+  [
+   "c",
+   " atomic"
+  ],
+  [
+   "c",
+   " commits"
+  ],
+  [
+   "c",
+   " and"
+  ],
+  [
+   "c",
+   " crash"
+  ],
+  [
+   "c",
+   " recovery"
+  ],
+  [
+   "c",
+   " via"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   " replay"
+  ],
+  [
+   "c",
+   "/"
+  ],
+  [
+   "c",
+   "check"
+  ],
+  [
+   "c",
+   "point"
+  ],
+  [
+   "c",
+   "ing"
+  ],
+  [
+   "c",
+   "\n\n"
+  ],
+  [
+   "c",
+   "The"
+  ],
+  [
+   "c",
+   " trade"
+  ],
+  [
+   "c",
+   "-off"
+  ],
+  [
+   "c",
+   " is"
+  ],
+  [
+   "c",
+   " extra"
+  ],
+  [
+   "c",
+   " `"
+  ],
+  [
+   "c",
+   "-"
+  ],
+  [
+   "c",
+   "wal"
+  ],
+  [
+   "c",
+   "`"
+  ],
+  [
+   "c",
+   " and"
+  ],
+  [
+   "c",
+   " `"
+  ],
+  [
+   "c",
+   "-"
+  ],
+  [
+   "c",
+   "sh"
+  ],
+  [
+   "c",
+   "m"
+  ],
+  [
+   "c",
+   "`"
+  ],
+  [
+   "c",
+   " files"
+  ],
+  [
+   "c",
+   " and"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " need"
+  ],
+  [
+   "c",
+   " to"
+  ],
+  [
+   "c",
+   " checkpoint"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " log"
+  ],
+  [
+   "c",
+   " back"
+  ],
+  [
+   "c",
+   " into"
+  ],
+  [
+   "c",
+   " the"
+  ],
+  [
+   "c",
+   " main"
+  ],
+  [
+   "c",
+   " database"
+  ],
+  [
+   "c",
+   "."
+  ]
+ ]
+}

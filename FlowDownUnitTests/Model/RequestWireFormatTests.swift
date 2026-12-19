@@ -222,7 +222,7 @@ enum WireTest {
     ] }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct RequestWireFormatTests {
     @Test @MainActor
     func `preserved thinking sends earlier reasoning as reasoning_content in chat completions`() async throws {

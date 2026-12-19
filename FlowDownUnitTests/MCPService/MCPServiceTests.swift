@@ -22,7 +22,7 @@ struct MCPServiceScopeTests {
     }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct MCPConnectionLifecycleTests {
     @Test(.timeLimit(.minutes(1)))
     func connectInitializeRejected_disconnectsTransport() async throws {
@@ -63,7 +63,7 @@ struct MCPConnectionLifecycleTests {
     }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct MCPServiceConnectionTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 
@@ -116,7 +116,7 @@ struct MCPServiceConnectionTests {
     }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct MCPServiceSessionRecoveryTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 

@@ -80,7 +80,8 @@ final class ModelExchangeCoordinator {
             do {
                 let encoder = PropertyListEncoder()
                 encoder.outputFormat = .xml
-                let sealed = try ModelExchangeCrypto.encrypt(encoder.encode(models), for: context.publicKey, session: payload.session)
+                let hydrated = models.map { ModelManager.shared.hydratedCloudModel($0) }
+                let sealed = try ModelExchangeCrypto.encrypt(encoder.encode(hydrated), for: context.publicKey, session: payload.session)
                 openCallback(scheme: context.callbackScheme, stage: "completed", session: payload.session, extraItems: [.init(name: "format", value: "plist"), .init(name: "payload", value: try sealed.encoded())])
             } catch {
                 presentationRoot?.presentNotice(title: "Share Failed", message: "Model encryption or delivery failed: \(error.localizedDescription)", accent: false)
