@@ -541,6 +541,7 @@ extension ChatView {
             $0.imageView?.contentMode = .scaleAspectFit
             $0.configuration = config
             $0.showsMenuAsPrimaryAction = true
+            $0.accessibilityLabel = String(localized: "Conversation Actions")
         }
         #if targetEnvironment(macCatalyst)
             let bg = UIView().with { $0.backgroundColor = .background }
@@ -552,6 +553,13 @@ extension ChatView {
         var onCreateNewChat: (() -> Void)?
         var onSuggestSelection: ((Conversation.ID) -> Void)?
         private var conv: Conversation.ID?
+        private(set) lazy var menuHost: MenuHost = MenuHost.makeConversationHost(
+            viewControllerProvider: { [weak self] in self?.parentViewController },
+            place: currentMenuPlace(),
+            anchorViewProvider: { [weak self] in self?.menuButton },
+            onCreateNewChat: { [weak self] in self?.onCreateNewChat?() },
+            onSelectConversation: { [weak self] id in self?.onSuggestSelection?(id) },
+        )
 
         init() {
             super.init(frame: .zero)
@@ -595,9 +603,24 @@ extension ChatView {
                 #endif
                 make.right.lessThanOrEqualTo(menuTarget.snp.left).offset(-8)
             }
-            menuButton.menu = UIMenu(children: [
-                UIDeferredMenuElement.uncached { [weak self] in $0(self?.buildMenu()?.children ?? []) },
-            ])
+            menuHost.attachButtonMenu(
+                to: menuButton,
+                subject: { [weak self] in
+                    guard let conv = self?.conv,
+                          let conversation = ConversationManager.shared.conversation(identifier: conv)
+                    else { return nil }
+                    return .conversation(MenuConversationRef.from(conversation: conversation))
+                },
+                facts: { [weak self] in
+                    guard let conv = self?.conv,
+                          let conversation = ConversationManager.shared.conversation(identifier: conv)
+                    else { return MenuFacts() }
+                    return MenuFacts.forConversation(conversation)
+                },
+                place: { [weak self] in
+                    self?.currentMenuPlace() ?? MenuPlace(screen: .chatTitleBar)
+                },
+            )
             ConversationManager.shared.conversations.ensureMainThread()
                 .sink { [weak self] _ in self?.use(identifier: self?.conv) }.store(in: &cancellables)
             #if !targetEnvironment(macCatalyst)
@@ -639,32 +662,21 @@ extension ChatView {
             doWithAnimation { self.textLabel.text = title }
         }
 
-        private func buildMenu() -> UIMenu? {
-            guard let conv, let convMenu = ConversationManager.shared.menu(forConversation: conv, view: menuButton) else { return nil }
+        func currentMenuPlace(
+            isMacCatalystOverride: Bool? = nil,
+            isSidebarCollapsedOverride: Bool? = nil,
+        ) -> MenuPlace {
             #if targetEnvironment(macCatalyst)
-                guard let mainController = parentViewController as? MainController, mainController.isSidebarCollapsed else { return convMenu }
-                return UIMenu(children: [
-                    convMenu,
-                    UIAction(title: String(localized: "Show Sidebar"), image: UIImage(systemName: "sidebar.left")) { _ in mainController.openSidebar() },
-                ])
+                let isCatalyst = isMacCatalystOverride ?? true
             #else
-                var newChatOptions: [UIMenuElement] = [
-                    UIAction(title: String(localized: "Start New Chat"), image: UIImage(systemName: "plus")) { [weak self] _ in self?.onCreateNewChat?() },
-                ]
-                let templates = ChatTemplateManager.shared.templates
-                if !templates.isEmpty {
-                    let actions = templates.values.map { template in
-                        UIAction(title: template.name, image: UIImage(data: template.avatar)) { [weak self] _ in
-                            self?.onSuggestSelection?(ChatTemplateManager.shared.createConversationFromTemplate(template))
-                        }
-                    }
-                    newChatOptions.append(UIMenu(title: String(localized: "Choose Template"), image: UIImage(systemName: "folder"), children: actions))
-                }
-                return UIMenu(children: [
-                    UIMenu(title: String(localized: "New Conversation"), options: [.displayInline], children: newChatOptions),
-                    convMenu,
-                ])
+                let isCatalyst = isMacCatalystOverride ?? false
             #endif
+            let isCollapsed = isSidebarCollapsedOverride ?? ((parentViewController as? MainController)?.isSidebarCollapsed ?? false)
+            return MenuPlace(
+                screen: .chatTitleBar,
+                isMacCatalyst: isCatalyst,
+                isSidebarCollapsed: isCollapsed,
+            )
         }
     }
 }

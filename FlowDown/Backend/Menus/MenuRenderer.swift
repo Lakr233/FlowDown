@@ -12,15 +12,18 @@ struct MenuRenderer {
     }
 
     var deferredFactory: DeferredFactory
+    var imageProvider: ((MenuPlanItem) -> UIImage?)?
     var perform: (MenuPlanItem) -> Void
     var resolvePending: (([MenuActionID]) async -> [MenuPlanNode])?
 
     init(
         deferredFactory: DeferredFactory? = nil,
+        imageProvider: ((MenuPlanItem) -> UIImage?)? = nil,
         perform: @escaping (MenuPlanItem) -> Void,
         resolvePending: (([MenuActionID]) async -> [MenuPlanNode])? = nil,
     ) {
         self.deferredFactory = deferredFactory ?? MenuRenderer.uncached
+        self.imageProvider = imageProvider
         self.perform = perform
         self.resolvePending = resolvePending
     }
@@ -208,7 +211,7 @@ struct MenuRenderer {
         }
     }
 
-    private func renderItem(_ item: MenuPlanItem) -> UIAction {
+    func renderItem(_ item: MenuPlanItem) -> UIAction {
         var attributes: UIMenuElement.Attributes = []
         if item.isDestructive {
             attributes.insert(.destructive)
@@ -216,7 +219,7 @@ struct MenuRenderer {
         if item.isDisabled {
             attributes.insert(.disabled)
         }
-        let image = item.symbol.isEmpty ? nil : UIImage(systemName: item.symbol)
+        let image = imageProvider?(item) ?? (item.symbol.isEmpty ? nil : UIImage(systemName: item.symbol))
         let perform = self.perform
         return UIAction(
             title: item.title,

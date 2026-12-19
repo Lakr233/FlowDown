@@ -24,6 +24,26 @@ enum MenuPreview {
         return UITargetedPreview(view: view, parameters: parameters)
     }
 
+    /// Locates the current table row for `configuration.identifier` and builds a safe targeted preview.
+    /// Returns `nil` when the row has disappeared or detached from its window.
+    static func targetedPreview(
+        for configuration: UIContextMenuConfiguration,
+        in tableView: UITableView,
+        cornerRadius: CGFloat = 14,
+        backgroundColor: UIColor = .secondarySystemBackground,
+        targetView: ((UITableViewCell) -> UIView)? = nil,
+        locate: (MenuItemID) -> IndexPath?,
+    ) -> UITargetedPreview? {
+        guard let itemID = MenuItemID(identifier: configuration.identifier),
+              let indexPath = locate(itemID),
+              let cell = tableView.cellForRow(at: indexPath)
+        else {
+            return nil
+        }
+        let target = targetView?(cell) ?? cell
+        return targetedPreview(for: target, cornerRadius: cornerRadius, backgroundColor: backgroundColor)
+    }
+
     static func dragParameters(
         for view: UIView,
         cornerRadius: CGFloat = 14,
