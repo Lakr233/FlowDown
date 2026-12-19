@@ -881,4 +881,81 @@ struct ConversationIndexTests {
             #expect(try index.searchFullText("cobalt").isEmpty)
         }
     }
+
+    // MARK: 8. Assistant Image-Only & Text+Image Indexing
+
+    @Test
+    func `indexing image-only and text-plus-image assistant replies counts rows without placeholder noise in preview or FTS`() throws {
+        try DataAreaSandbox.with("index-assistant-images") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let root = area.conversationsURL
+            let convId = F.newId()
+            let creationMs: Int64 = 1_767_700_000_000
+            let package = ConversationPackage.packageURL(root: root, conversationId: convId, creationMilliseconds: creationMs)
+            try FileManager.default.createDirectory(at: package.appendingPathComponent("attachments", isDirectory: true), withIntermediateDirectories: true)
+
+            let imageBlock = PIContentBlock.image(PIImageContent(
+                data: "", mimeType: "image/png",
+                fd: BlockFD(file: "deadbeef.png", preview: "deadbeef.png", name: "Generated Image", bytes: 128, id: UUID().uuidString),
+            ))
+            var jsonlData = try ConversationFileWriter.newFile(
+                header: PISessionHeader(id: convId, timestamp: ConversationTimestamp.string(milliseconds: creationMs)),
+            )
+            let entriesToWrite: [ConversationEntry] = [
+                ConvArea.user("u1", parent: nil, ms: creationMs + 1, text: "Paint a sunset"),
+                ConversationEntry(
+                    id: "a1", parentId: "u1", timestamp: ConversationTimestamp.string(milliseconds: creationMs + 2),
+                    body: .message(.assistant(PIAssistantMessage(
+                        content: [imageBlock], api: "openai-completions", provider: "openrouter", model: "gemini-image",
+                        stopReason: "stop", timestamp: creationMs + 2,
+                    ))),
+                ),
+                ConvArea.user("u2", parent: "a1", ms: creationMs + 3, text: "Add a lighthouse"),
+                ConversationEntry(
+                    id: "a2", parentId: "u2", timestamp: ConversationTimestamp.string(milliseconds: creationMs + 4),
+                    body: .message(.assistant(PIAssistantMessage(
+                        content: [.text(PITextContent(text: "Here is the crimson lighthouse illustration.")), imageBlock],
+                        api: "openai-completions", provider: "openrouter", model: "gemini-image",
+                        stopReason: "stop", timestamp: creationMs + 4,
+                    ))),
+                ),
+                ConvArea.user("u3", parent: "a2", ms: creationMs + 5, text: "One more without caption"),
+                ConversationEntry(
+                    id: "a3", parentId: "u3", timestamp: ConversationTimestamp.string(milliseconds: creationMs + 6),
+                    body: .message(.assistant(PIAssistantMessage(
+                        content: [imageBlock], api: "openai-completions", provider: "openrouter", model: "gemini-image",
+                        stopReason: "stop", timestamp: creationMs + 6,
+                    ))),
+                ),
+            ]
+            for entry in entriesToWrite {
+                jsonlData = try ConversationFileWriter.appending(entry, to: jsonlData)
+            }
+            try jsonlData.write(to: ConversationPackage.jsonlURL(package: package))
+
+            let relPath = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
+            let outcome = ConversationPackageIndexer.parse(
+                jsonlData: jsonlData, packageURL: package, relativePath: relPath,
+                jsonlSize: Int64(jsonlData.count), jsonlMtimeMs: creationMs + 6, deletedIds: [],
+            )
+            guard case let .parsed(entry, ftsMessages) = outcome else {
+                Issue.record("expected parsed outcome")
+                return
+            }
+            // All 6 rows (3 user + 2 image-only assistant + 1 text+image assistant) are counted.
+            #expect(entry.rowCount == 6 && entry.hasChatMessages)
+            // Preview stays on the last message that has real text ("One more without caption"), never "Received an image".
+            #expect(entry.lastMessagePreview == "One more without caption")
+            // FTS indexes only messages with real text (3 user + 1 text+image assistant = 4), zero placeholder noise.
+            #expect(ftsMessages.count == 4)
+            #expect(ftsMessages.allSatisfy { !$0.content.contains("Received an image") && !$0.content.contains("Empty message") })
+
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: area), rootIdentity: area.identity)
+            defer { index.close() }
+            try index.upsert(entry, messages: ftsMessages, replaceFTS: true)
+            #expect(try index.searchFullText("crimson").map(\.messageId) == ["a2"])
+            #expect(Set(try index.searchFullText("lighthouse").map(\.messageId)) == ["u2", "a2"])
+            #expect(try index.searchFullText("Received").isEmpty)
+        }
+    }
 }

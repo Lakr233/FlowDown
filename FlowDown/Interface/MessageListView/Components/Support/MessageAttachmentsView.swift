@@ -147,9 +147,11 @@ final class MessageImageGrid: UIView {
 }
 
 final class MessageAttachmentsView: UIView {
+    enum Alignment { case leading, trailing }
     typealias Item = MessageListView.Attachments.Item
     static let spacing: CGFloat = MessageListView.rowSpacing
 
+    var alignment: Alignment = .trailing { didSet { if alignment != oldValue { setNeedsLayout() } } }
     var onPreview: ((Item) -> Void)?
     var previewHeightLimit: CGFloat = 0 { didSet { if previewHeightLimit != oldValue { setNeedsLayout() } } }
     var displayScale: CGFloat = 0 { didSet { if displayScale != oldValue { setNeedsLayout() } } }
@@ -201,11 +203,16 @@ final class MessageAttachmentsView: UIView {
         grid.maximumSize = CGSize(width: bounds.width, height: previewHeightLimit)
         grid.displayScale = displayScale
         let size = MessageImageGrid.size(for: images, width: bounds.width, maximumHeight: previewHeightLimit, displayScale: displayScale)
-        grid.frame = directionalFrame(CGRect(x: bounds.width - size.width, y: 0, width: size.width, height: size.height))
-        guard !filesBar.isHidden else { return }
+        let gridX = alignment == .leading ? 0 : bounds.width - size.width
+        grid.frame = directionalFrame(CGRect(x: gridX, y: 0, width: size.width, height: size.height))
+        guard !filesBar.isHidden else {
+            filesBar.frame = .zero
+            return
+        }
         let y = size.height > 0 ? size.height + Self.spacing : 0
         let width = min(bounds.width, max(0, filesBar.idealSize().width - filesBar.itemSpacing))
-        filesBar.frame = directionalFrame(CGRect(x: bounds.width - width, y: y, width: width, height: AttachmentsBar.itemHeight))
+        let filesX = alignment == .leading ? 0 : bounds.width - width
+        filesBar.frame = directionalFrame(CGRect(x: filesX, y: y, width: width, height: AttachmentsBar.itemHeight))
     }
 
     /// The photo grid and each file chip as drawn, with their corner radii, in this view's coordinates.

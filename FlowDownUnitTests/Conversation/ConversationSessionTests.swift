@@ -232,7 +232,7 @@ struct ConversationSessionTests {
             @MainActor
             func lastAIRep(isExecuting: Bool) -> MessageListView.MessageRepresentation? {
                 for entry in list.entries(from: session.messages, isExecuting: isExecuting).reversed() {
-                    if case let .aiContent(_, rep) = entry { return rep }
+                    if case let .aiContent(_, rep, _) = entry { return rep }
                 }
                 return nil
             }

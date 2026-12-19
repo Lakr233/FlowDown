@@ -50,13 +50,28 @@ struct KWWKModelsTests {
         let seed = try await KWWKBridgeTests.seed()
         var all: [KWWKParity.Pair] = []
         var byTitle: [String: [KWWKParity.Pair]] = [:]
+        let refactoredHolderSeeds: Set<String> = ["Seed generated-image", "Seed legacy-tool-rows"]
         for snapshot in seed.snapshots {
             let title = snapshot.conversation.title
             let pairs = try await KWWKParity.pairs(
                 title, snapshot, model: KWWKBridgeTests.modelIdentifier(of: snapshot, models: seed.models), tools: KWWKBridgeTests.tools(for: snapshot),
                 configurations: KWWKBridgeTests.configurations, models: seed.models, responseFormat: .responses,
             )
-            KWWKParity.expectNoOtherDifferences("Responses \(title)", pairs)
+            if refactoredHolderSeeds.contains(title) {
+                for pair in pairs {
+                    let strippedToday = KWWKBridgeTests.strippingLegacyHolderPlaceholders(fromBody: pair.today.body, itemsKey: "input")
+                    let comparison = KWWKWireComparison.compareResponses(today: strippedToday, kwwk: pair.kwwk.body)
+                    for difference in comparison.differences {
+                        Issue.record("Responses \(title) \(pair.configuration): \(difference)")
+                    }
+                    for loss in pair.output.losses {
+                        Issue.record("Responses \(title) \(pair.configuration): bridge loss \(loss)")
+                    }
+                    #expect(!String(decoding: pair.kwwk.body, as: UTF8.self).contains("Received an image"), "Responses \(title): no placeholder text")
+                }
+            } else {
+                KWWKParity.expectNoOtherDifferences("Responses \(title)", pairs)
+            }
             byTitle[title] = pairs
             all += pairs
             FDConv.report("kwwk responses \(title): \(pairs.count) requests, allowed [\(KWWKParity.describe(KWWKParity.allowedTotals(pairs)))], \(pairs.map(\.comparison.differences.count).reduce(0, +)) other differences, \(pairs.map(\.output.losses.count).reduce(0, +)) losses")

@@ -24,41 +24,36 @@ enum KWWKRequestPasses {
         return preservesThinking ? sent : strippingThinking(sent)
     }
 
-    /// The images a model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) in a live transcript (a reply that
-    /// called tools, followed up in the same run), sent as the file the session writes sends them after the reply
-    /// (`KWWKGeneratedImages`): out of the reply, which says "Received an image" when it brought no text, and each image
-    /// kept in its holder's messages after the reply's results, as `KWWKProjectionBridge` sends the holder record. So the
-    /// request the next turn builds from the file starts with this one (and kwwk's "(generated image omitted)" never goes
-    /// out). Today's follow-up in the same turn leaves the holders out (they reach the model from the next turn on). The
-    /// context cut (`KWWKContextTrim.transform`, which kwwk runs before this hook) has put them in place already, so its
-    /// estimate counts them; a transcript whose replies hold no image goes through untouched.
+    /// Projects generated images (`AssistantBlock.image`, yellowplushq/kwwk#392) out of `.assistant` turns at request
+    /// time only, matching `KWWKProjectionBridge` byte for byte:
+    /// - strips `.image` blocks from `.assistant` turns without injecting placeholder text;
+    /// - omits the `.assistant` turn when stripping images leaves it completely empty (unless it carries an error);
+    /// - appends transient wire-only user image carrier messages after any following `.toolResult` messages when the
+    ///   target model has `.visual` (and nothing when it does not).
     static func replacingGeneratedImages(_ messages: [KWWKAI.Message], capabilities: Set<ModelCapabilities>) async -> [KWWKAI.Message] {
         guard messages.contains(where: { if case let .assistant(turn) = $0 { turn.content.contains(where: isImage) } else { false } }) else { return messages }
         var result: [KWWKAI.Message] = []
-        var holders: [KWWKAI.Message] = []
+        var carriers: [KWWKAI.Message] = []
         for message in messages {
             if case .toolResult = message {
                 result.append(message)
                 continue
             }
-            result += holders
-            holders = []
+            result += carriers
+            carriers = []
             guard case var .assistant(turn) = message, turn.content.contains(where: isImage) else {
                 result.append(message)
                 continue
             }
             let stored = KWWKGeneratedImages.images(of: turn.content).compactMap(KWWKGeneratedImages.stored)
             turn.content.removeAll(where: isImage)
-            let failed = turn.stopReason == .error || turn.stopReason == .aborted
-            if !stored.isEmpty, !failed, text(of: turn).isEmpty {
-                // Where the session writes it (`FDConvSession.writeReply`): before the calls.
-                let text = KWWKAI.AssistantBlock.text(KWWKAI.TextContent(text: KWWKGeneratedImages.replyText(count: stored.count)))
-                turn.content.insert(text, at: turn.content.firstIndex { if case .toolCall = $0 { true } else { false } } ?? turn.content.endIndex)
+            let hasError = (turn.stopReason == .error || turn.stopReason == .aborted) && turn.errorMessage?.nilIfEmpty != nil
+            if !turn.content.isEmpty || hasError {
+                result.append(.assistant(turn))
             }
-            result.append(.assistant(turn))
-            holders = await KWWKGeneratedImages.holderMessages(stored, capabilities: capabilities, timestamp: turn.timestamp)
+            carriers = await KWWKGeneratedImages.carrierMessages(stored, capabilities: capabilities, timestamp: turn.timestamp)
         }
-        return result + holders
+        return result + carriers
     }
 
     /// A turn that ended in error or abort goes out as the reply today's row holds (its text, which carries the error
@@ -135,11 +130,15 @@ enum KWWKRequestPasses {
     }
 
     /// Today sends reasoning back only to a model with `.preservedThinking`; kwwk sends every signed thinking block.
+    /// An assistant turn that held only thinking (for example, thinking + generated images with no text) is omitted once
+    /// thinking is stripped so no empty assistant message goes out on the wire.
     static func strippingThinking(_ messages: [KWWKAI.Message]) -> [KWWKAI.Message] {
-        messages.map { message in
+        messages.compactMap { message in
             guard case var .assistant(turn) = message else { return message }
+            let hadThinking = turn.content.contains { if case .thinking = $0 { true } else { false } }
+            guard hadThinking else { return message }
             turn.content.removeAll { if case .thinking = $0 { true } else { false } }
-            return .assistant(turn)
+            return turn.content.isEmpty ? nil : .assistant(turn)
         }
     }
 

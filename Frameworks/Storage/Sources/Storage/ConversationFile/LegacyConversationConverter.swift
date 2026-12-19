@@ -195,6 +195,38 @@ public enum LegacyConversationConverter {
     static let toolStateRunning = 0
     static let toolStateFailed = 2
 
+    /// Localized 5.x auto-generated placeholder texts written onto generated-image holder rows and image-only
+    /// assistant replies across all FlowDown localizations (plus `zh-Hant` defensively).
+    static let singleGeneratedImagePlaceholders: Set<String> = [
+        "Received an image",
+        "收到一张图片",
+        "收到一張圖片",
+        "画像を受信しました",
+        "이미지를 받았습니다",
+        "Ein Bild erhalten",
+        "Une image reçue",
+        "Se recibió una imagen",
+    ]
+
+    private static let pluralGeneratedImagePlaceholderPatterns: [NSRegularExpression] = [
+        #"^Received \d+ images\.$"#,
+        #"^收到 \d+ 张图像。$"#,
+        #"^收到 \d+ 張圖像。$"#,
+        #"^\d+ 枚の画像を受信しました。$"#,
+        #"^이미지 \d+개를 받았습니다\.$"#,
+        #"^\d+ Bilder empfangen\.$"#,
+        #"^\d+ images reçues\.$"#,
+        #"^Se recibieron \d+ imágenes\.$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    public static func isGeneratedImagePlaceholder(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if singleGeneratedImagePlaceholders.contains(trimmed) { return true }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return pluralGeneratedImagePlaceholderPatterns.contains { $0.firstMatch(in: trimmed, range: range) != nil }
+    }
+
     // MARK: Row Analysis
 
     struct ToolRequestValue {
@@ -397,6 +429,14 @@ public enum LegacyConversationConverter {
             var attachmentsByMessage: [String: [LegacyAttachmentRow]] = [:]
             for attachment in snapshot.attachments { attachmentsByMessage[attachment.messageId, default: []].append(attachment) }
 
+            func orderedActiveAttachments(for messageId: String) -> [LegacyAttachmentRow] {
+                (attachmentsByMessage[messageId] ?? []).filter { !$0.removed }.sorted { lhs, rhs in
+                    if lhs.creation != rhs.creation { return lhs.creation < rhs.creation }
+                    if lhs.rowId != rhs.rowId { return lhs.rowId < rhs.rowId }
+                    return lhs.objectId.utf8.lexicographicallyPrecedes(rhs.objectId.utf8)
+                }
+            }
+
             // Structure from every row (removed ones included); content only from rows that are not removed.
             var groups: [String: Group] = [:]
             for info in rows {
@@ -433,11 +473,102 @@ public enum LegacyConversationConverter {
                 if let earliest = value.earliest { syntheticGroupCallBefore[earliest.recordId] = group }
             }
 
+            // 6.0 assistant/tool native attachments migration pre-pass:
+            // Fold active 5.x `attachment_holder` user rows into their owning `toolResult` or `assistant` record
+            // (or convert orphan image holders into standalone `assistant` records) so no right-side user bubble remains.
+            var foldedHolderIds: Set<String> = []
+            var standaloneAssistantHolderIds: Set<String> = []
+            var mergedToolAttachments: [String: [LegacyAttachmentRow]] = [:]
+            var mergedAssistantAttachments: [String: [LegacyAttachmentRow]] = [:]
+            var hasMergedGeneratedImages: Set<String> = []
+            var mergedRev: [String: Int64] = [:]
+
+            func recordMergedRev(_ targetId: String, base: Int64, incoming: Int64) {
+                mergedRev[targetId] = max(mergedRev[targetId] ?? base, incoming)
+            }
+
+            func precedingNonFoldedRow(before index: Int) -> RowInfo? {
+                for j in stride(from: index - 1, through: 0, by: -1) {
+                    let candidate = rows[j]
+                    if foldedHolderIds.contains(candidate.recordId) { continue }
+                    return candidate
+                }
+                return nil
+            }
+
+            for (index, info) in rows.enumerated() where info.role == Role.user && !info.removed && info.isHolder {
+                let allAttachments = attachmentsByMessage[info.row.objectId] ?? []
+                let activeAttachments = orderedActiveAttachments(for: info.row.objectId)
+                let holderRev = allAttachments.reduce(info.modifiedMs) { max($0, ConversationTimestamp.milliseconds(of: $1.modified)) }
+
+                // 1. Grouped tool attachment holder: fold into closest preceding (or last) active toolHint with toolRequest in the same group.
+                if let group = info.group {
+                    let target = rows[..<index].reversed().first {
+                        $0.role == Role.toolHint && !$0.removed && $0.group == group && $0.toolRequest != nil
+                    } ?? rows.reversed().first {
+                        $0.role == Role.toolHint && !$0.removed && $0.group == group && $0.toolRequest != nil
+                    }
+                    if let target {
+                        mergedToolAttachments[target.recordId, default: []] += activeAttachments
+                        recordMergedRev(target.recordId, base: target.modifiedMs, incoming: holderRev)
+                        foldedHolderIds.insert(info.recordId)
+                        continue
+                    }
+                    // Group has no active toolResult (e.g. all tool rows deleted or legacySteps): fold into preceding active assistant or emit standalone assistant.
+                    if let prev = precedingNonFoldedRow(before: index),
+                       !prev.removed,
+                       (prev.role == Role.assistant || standaloneAssistantHolderIds.contains(prev.recordId))
+                    {
+                        mergedAssistantAttachments[prev.recordId, default: []] += activeAttachments
+                        recordMergedRev(prev.recordId, base: prev.modifiedMs, incoming: holderRev)
+                        foldedHolderIds.insert(info.recordId)
+                    } else if !activeAttachments.isEmpty {
+                        standaloneAssistantHolderIds.insert(info.recordId)
+                        mergedAssistantAttachments[info.recordId, default: []] += activeAttachments
+                        recordMergedRev(info.recordId, base: info.modifiedMs, incoming: holderRev)
+                    } else {
+                        foldedHolderIds.insert(info.recordId)
+                    }
+                    continue
+                }
+
+                // 2. Pre-#497 ungrouped tool attachment holder: immediately preceded (skipping earlier folded holders)
+                // by a non-removed toolHint/webSearch with toolRequest, and not matching generated-image placeholder text.
+                let previous = precedingNonFoldedRow(before: index)
+                if !LegacyConversationConverter.isGeneratedImagePlaceholder(info.row.document),
+                   let previous, !previous.removed,
+                   (previous.role == Role.toolHint || previous.role == Role.webSearch),
+                   previous.toolRequest != nil
+                {
+                    mergedToolAttachments[previous.recordId, default: []] += activeAttachments
+                    recordMergedRev(previous.recordId, base: previous.modifiedMs, incoming: holderRev)
+                    foldedHolderIds.insert(info.recordId)
+                    continue
+                }
+
+                // 3. Generated-image holder: merge into immediately preceding active assistant (or standalone assistant).
+                if let previous, !previous.removed,
+                   (previous.role == Role.assistant || standaloneAssistantHolderIds.contains(previous.recordId))
+                {
+                    mergedAssistantAttachments[previous.recordId, default: []] += activeAttachments
+                    hasMergedGeneratedImages.insert(previous.recordId)
+                    recordMergedRev(previous.recordId, base: previous.modifiedMs, incoming: holderRev)
+                    foldedHolderIds.insert(info.recordId)
+                } else if !activeAttachments.isEmpty {
+                    standaloneAssistantHolderIds.insert(info.recordId)
+                    mergedAssistantAttachments[info.recordId, default: []] += activeAttachments
+                    recordMergedRev(info.recordId, base: info.modifiedMs, incoming: holderRev)
+                } else {
+                    foldedHolderIds.insert(info.recordId)
+                }
+            }
+
             var replies: [(info: RowInfo, recordId: String)] = []
             for info in rows {
                 if let group = syntheticGroupCallBefore[info.recordId], let value = groups[group] {
                     try appendGroupCall(group: group, value, time: info.ms - 1)
                 }
+                if foldedHolderIds.contains(info.recordId) { continue }
                 let rev = info.modifiedMs
                 switch info.role {
                 case Role.system:
@@ -451,6 +582,17 @@ public enum LegacyConversationConverter {
                     let userRev = attachments.reduce(rev) { max($0, ConversationTimestamp.milliseconds(of: $1.modified)) }
                     if info.removed {
                         appendErased(info, rev: userRev, message: ["role": .string("user")])
+                        continue
+                    }
+                    if standaloneAssistantHolderIds.contains(info.recordId) {
+                        let extraAttachments = mergedAssistantAttachments[info.recordId] ?? orderedActiveAttachments(for: info.row.objectId)
+                        let blocks = extraAttachments.compactMap { attachmentBlock($0) }
+                        let assistantRev = max(userRev, mergedRev[info.recordId] ?? userRev)
+                        let message = PIAssistantMessage(
+                            content: blocks, api: "", provider: "", model: "",
+                            stopReason: "stop", errorMessage: nil, timestamp: info.ms, fd: nil,
+                        )
+                        try append(id: info.recordId, ms: info.ms, rev: assistantRev, body: .message(.assistant(message)))
                         continue
                     }
                     try appendUser(info, attachments: attachments.filter { !$0.removed }, rev: userRev)
@@ -486,7 +628,13 @@ public enum LegacyConversationConverter {
                     let owns = group?.owner === info
                     let calls = owns ? group!.calls : []
                     let groupRev = owns ? group!.toolRows.reduce(rev) { max($0, $1.modifiedMs) } : rev
-                    try appendAssistant(info, calls: calls, groupName: owns ? info.group : nil, rev: groupRev)
+                    let assistantRev = max(groupRev, mergedRev[info.recordId] ?? groupRev)
+                    try appendAssistant(
+                        info, calls: calls, groupName: owns ? info.group : nil,
+                        attachments: mergedAssistantAttachments[info.recordId] ?? [],
+                        clearImagePlaceholder: hasMergedGeneratedImages.contains(info.recordId),
+                        rev: assistantRev,
+                    )
                     replies.append((info, info.recordId))
                 case Role.hint, Role.userAttachmentHint:
                     if info.removed {
@@ -497,9 +645,17 @@ public enum LegacyConversationConverter {
                     if info.role == Role.userAttachmentHint { data["kind"] = .string("legacyAttachment") }
                     try append(id: info.recordId, ms: info.ms, rev: rev, body: .custom(customType: ConversationFileFormat.CustomType.hint, data: .object(data)))
                 case Role.toolHint:
-                    try appendToolRow(info, grouped: info.group != nil)
+                    try appendToolRow(
+                        info, grouped: info.group != nil,
+                        attachments: mergedToolAttachments[info.recordId] ?? [],
+                        rev: max(rev, mergedRev[info.recordId] ?? rev),
+                    )
                 case Role.webSearch:
-                    try appendToolRow(info, grouped: false)
+                    try appendToolRow(
+                        info, grouped: false,
+                        attachments: mergedToolAttachments[info.recordId] ?? [],
+                        rev: max(rev, mergedRev[info.recordId] ?? rev),
+                    )
                 default:
                     continue
                 }
@@ -688,17 +844,24 @@ public enum LegacyConversationConverter {
             return ordered.compactMap { call in call.toolRequest.map { toolCallBlock($0, extraFields: call.metadata?[Key.toolExtraFields]) } }
         }
 
-        mutating func appendAssistant(_ info: RowInfo, calls: [RowInfo], groupName: String?, rev: Int64) throws {
+        mutating func appendAssistant(
+            _ info: RowInfo, calls: [RowInfo], groupName: String?,
+            attachments: [LegacyAttachmentRow] = [], clearImagePlaceholder: Bool = false, rev: Int64,
+        ) throws {
             let row = info.row
             var content: [PIContentBlock] = []
             if !row.reasoningContent.isEmpty { content.append(.thinking(PIThinkingContent(thinking: row.reasoningContent))) }
             let placeholder = info.isPlaceholder
-            if !row.document.isEmpty, !placeholder { content.append(.text(PITextContent(text: row.document))) }
+            let dropGeneratedPlaceholder = clearImagePlaceholder && LegacyConversationConverter.isGeneratedImagePlaceholder(row.document)
+            if !row.document.isEmpty, !placeholder, !dropGeneratedPlaceholder { content.append(.text(PITextContent(text: row.document))) }
+            for attachment in attachments {
+                if let block = attachmentBlock(attachment) { content.append(block) }
+            }
             let blocks = callBlocks(calls)
             content += blocks
             let modelId = info.string(Key.modelId)
             let model = modelInfo(modelId)
-            let errorMessage = placeholder ? nil : errorDescription(in: row.document)
+            let errorMessage = (placeholder || dropGeneratedPlaceholder) ? nil : errorDescription(in: row.document)
             let timestamp = info.metadata?[Key.versionCreatedAt]?.doubleValue
                 .map { ConversationTimestamp.milliseconds(of: Date(timeIntervalSince1970: $0 / 1000.0)) } ?? info.ms
             var fd = MessageFD(modelId: modelId, thinkingMs: thinkingMilliseconds(row.thinkingDuration), toolCallGroup: groupName)
@@ -728,7 +891,10 @@ public enum LegacyConversationConverter {
         /// toolHint and webSearch rows: the toolResult (row id), and for rows outside a group the assistant record
         /// that carries the call (`<row>.call`, 1 ms earlier). A row without a `tool_request` has no call: it becomes a
         /// `flowdown.legacyStep` entry instead (Ato 5198), which is shown and never sent.
-        mutating func appendToolRow(_ info: RowInfo, grouped: Bool) throws {
+        mutating func appendToolRow(
+            _ info: RowInfo, grouped: Bool,
+            attachments: [LegacyAttachmentRow] = [], rev: Int64? = nil,
+        ) throws {
             let row = info.row
             let callId = info.recordId + ".call"
             if info.removed {
@@ -774,11 +940,15 @@ public enum LegacyConversationConverter {
                 try append(id: callId, ms: info.ms - 1, rev: info.modifiedMs, body: .message(.assistant(message)))
             }
             let toolName = row.toolStatus.name.isEmpty ? request.name : row.toolStatus.name
+            var content: [PIContentBlock] = [.text(PITextContent(text: output))]
+            for attachment in attachments {
+                if let block = attachmentBlock(attachment) { content.append(block) }
+            }
             let result = PIToolResultMessage(
-                toolCallId: request.id, toolName: toolName, content: [.text(PITextContent(text: output))],
+                toolCallId: request.id, toolName: toolName, content: content,
                 details: .object(["fd": .object(details)]), isError: state == toolStateFailed, timestamp: info.ms,
             )
-            try append(id: info.recordId, ms: info.ms, rev: info.modifiedMs, body: .message(.toolResult(result)))
+            try append(id: info.recordId, ms: info.ms, rev: rev ?? info.modifiedMs, body: .message(.toolResult(result)))
         }
 
         /// A toolHint or webSearch row without a `tool_request` (older tool rows, web searches recorded before the

@@ -223,22 +223,29 @@ private extension KWWKProjectionBridge {
                 var content: [KWWKAI.AssistantBlock] = reasoning.map { [KWWKProjectionBridge.thinkingBlock($0)] } ?? []
                 let text = KWWKProjectionBridge.text(of: message)
                 if !text.isEmpty { content.append(.text(KWWKAI.TextContent(text: text))) }
-                output.append(.assistant(stamped(content, from: message)))
+                if !content.isEmpty || message["errorMessage"]?.stringValue?.nilIfEmpty != nil {
+                    output.append(.assistant(stamped(content, from: message)))
+                }
+                output += await generatedImageCarriers(of: message)
                 return
             }
             let document = KWWKProjectionBridge.assistantDocument(of: message)
-            guard !document.isEmpty else { return }
+            let carriers = await generatedImageCarriers(of: message)
             if message.fd["placeholder"] != nil, replaysStoredCall(after: index) {
                 if let reasoning { output.append(.assistant(stamped([KWWKProjectionBridge.thinkingBlock(reasoning)], from: message))) }
+                output += carriers
                 return
             }
             var content: [KWWKAI.AssistantBlock] = reasoning.map { [KWWKProjectionBridge.thinkingBlock($0)] } ?? []
-            content.append(.text(KWWKAI.TextContent(text: document)))
-            output.append(.assistant(stamped(content, from: message)))
+            if !document.isEmpty { content.append(.text(KWWKAI.TextContent(text: document))) }
+            if !content.isEmpty {
+                output.append(.assistant(stamped(content, from: message)))
+            }
+            output += carriers
         }
 
         /// What the live turn sent: one assistant with every call, the results in call order, and the files the calls
-        /// returned inside the results.
+        /// returned inside the results, followed by any transient generated-image carriers from the assistant reply.
         func groupReplay(_ message: ConversationJSON, at index: Int, calls: [ConversationJSON], results: [String: (index: Int, message: ConversationJSON)], holders: [Int]) async {
             var toolCalls: [KWWKAI.ToolCall] = []
             var replies: [(id: String, index: Int, result: KWWKAI.ToolResultMessage)] = []
@@ -246,7 +253,7 @@ private extension KWWKProjectionBridge {
                 guard let request = KWWKProjectionBridge.request(of: call) else { continue }
                 toolCalls.append(toolCall(request, extraFields: call.fd["extraFields"]))
                 if let result = results[request.id] {
-                    replies.append((request.id, result.index, toolResult(result.message, callId: request.id, toolName: request.name)))
+                    replies.append((request.id, result.index, await toolResult(result.message, callId: request.id, toolName: request.name)))
                 }
             }
             for holder in holders where holder > index {
@@ -269,6 +276,7 @@ private extension KWWKProjectionBridge {
             content += toolCalls.map(KWWKAI.AssistantBlock.toolCall)
             output.append(.assistant(stamped(content, from: message)))
             output += replies.map { .toolResult($0.result) }
+            output += await generatedImageCarriers(of: message)
         }
 
         /// Calls stored without a group: each one alone, normalized against the current tools, then its result.
@@ -278,9 +286,10 @@ private extension KWWKProjectionBridge {
                 let request = await bridge.normalizeLegacyCall(stored)
                 output.append(.assistant(stamped([.toolCall(toolCall(request, extraFields: nil))], from: message)))
                 if let result = results[stored.id] {
-                    output.append(.toolResult(toolResult(result.message, callId: request.id, toolName: request.name)))
+                    output.append(.toolResult(await toolResult(result.message, callId: request.id, toolName: request.name)))
                 }
             }
+            output += await generatedImageCarriers(of: message)
         }
 
         /// The tool results that answer the assistant at `index`: those after it and before the next assistant, as the
@@ -345,14 +354,25 @@ private extension KWWKProjectionBridge {
             return call
         }
 
-        func toolResult(_ message: ConversationJSON, callId: String, toolName: String) -> KWWKAI.ToolResultMessage {
-            KWWKAI.ToolResultMessage(
-                toolCallId: callId, toolName: toolName, content: [.text(KWWKAI.TextContent(text: KWWKProjectionBridge.text(of: message)))],
+        func toolResult(_ message: ConversationJSON, callId: String, toolName: String) async -> KWWKAI.ToolResultMessage {
+            var content: [KWWKAI.ToolResultBlock] = [.text(KWWKAI.TextContent(text: KWWKProjectionBridge.text(of: message)))]
+            let attachments = KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData)
+            if !attachments.isEmpty {
+                let files = await KWWKProjectionBridge.toolResultFiles(attachments, capabilities: bridge.capabilities)
+                content = KWWKProjectionBridge.addingFiles(files, to: content)
+            }
+            return KWWKAI.ToolResultMessage(
+                toolCallId: callId, toolName: toolName, content: content,
                 isError: message["isError"]?.boolValue ?? false, timestamp: message.timestamp,
             )
         }
 
         // MARK: Attachments
+
+        func generatedImageCarriers(of message: ConversationJSON) async -> [KWWKAI.Message] {
+            let attachments = KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData)
+            return await KWWKGeneratedImages.carrierMessages(attachments: attachments, capabilities: bridge.capabilities, timestamp: message.timestamp)
+        }
 
         func renderedAttachments(of message: ConversationJSON) async -> [ChatRequestBody.Message] {
             let attachments = KWWKProjectionBridge.editorAttachments(of: message, data: bridge.attachmentData)
@@ -420,7 +440,8 @@ extension KWWKProjectionBridge {
     static func text(of message: ConversationJSON) -> String {
         switch message["content"] {
         case let .string(text): text
-        case let .array(blocks): blocks.filter { $0["type"]?.stringValue == "text" }.compactMap { $0["text"]?.stringValue }.joined()
+        case let .array(blocks):
+            blocks.filter { $0["type"]?.stringValue == "text" && $0["fd"]?["kind"] == nil }.compactMap { $0["text"]?.stringValue }.joined()
         default: ""
         }
     }
@@ -429,12 +450,26 @@ extension KWWKProjectionBridge {
         (message["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "thinking" }.compactMap { $0["thinking"]?.stringValue }.joined()
     }
 
+    static func hasAttachments(of message: ConversationJSON) -> Bool {
+        (message["content"]?.arrayValue ?? []).contains { block in
+            switch block["type"]?.stringValue {
+            case "image":
+                return (block["fd"] != nil && block["fd"] != .null) || !(block["data"]?.stringValue ?? "").isEmpty
+            case "text":
+                let kind = block["fd"]?["kind"]?.stringValue
+                return kind == "audio" || kind == "document"
+            default:
+                return false
+            }
+        }
+    }
+
     /// The row's document: the text blocks, or the placeholder text kept in `fd.placeholder`; a reply with only thinking
-    /// gets the in-memory "Empty message." of `refreshContentsFromDatabase`.
+    /// (and no attachments) gets the in-memory "Empty message." of `refreshContentsFromDatabase`.
     static func assistantDocument(of message: ConversationJSON) -> String {
         if let placeholder = message.fd["placeholder"]?.stringValue { return placeholder }
         let text = text(of: message)
-        if text.nilIfEmpty == nil, !thinking(of: message).isEmpty { return String(localized: "Empty message.") }
+        if text.nilIfEmpty == nil, !thinking(of: message).isEmpty, !hasAttachments(of: message) { return String(localized: "Empty message.") }
         return text
     }
 

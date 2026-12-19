@@ -449,6 +449,12 @@ final class ConversationSession: Identifiable {
 
     @inlinable func message(for id: Message.ID) -> Message? { messages.first { $0.objectId == id } }
     @inlinable func attachments(for messageID: Message.ID) -> [Attachment] { attachments[messageID] ?? [] }
+    func versionAttachments(
+        for messageID: Message.ID,
+        onLoaded: (@MainActor ([String: [AttachmentsBar.Item]]) -> Void)? = nil,
+    ) -> [String: [AttachmentsBar.Item]] {
+        engine?.versionAttachments(for: messageID, onLoaded: onLoaded) ?? [:]
+    }
     func stopThinking(for id: Message.ID) { thinkingDurationTimer.removeValue(forKey: id)?.invalidate() }
     func updateModels() { models.chat = .defaultModelForConversation }
 

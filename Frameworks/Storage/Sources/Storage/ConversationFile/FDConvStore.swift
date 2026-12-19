@@ -731,8 +731,7 @@ public final class FDConvStore {
         switch entry.body {
         case let .message(.assistant(reply)):
             let calls = reply.content.contains { if case .toolCall = $0 { true } else { false } }
-            return calls && FDConvDisplayRows.texts(reply.content).isEmpty && FDConvDisplayRows.thinkingText(reply.content).isEmpty
-                && reply.fd?.placeholder == nil
+            return calls && !FDConvDisplayRows.makesRow(reply)
         case .message(.toolResult):
             return true
         case let .message(.user(user)):
@@ -1039,6 +1038,7 @@ public final class FDConvStore {
             switch $0 {
             case let .text(text): !text.text.isEmpty
             case let .thinking(thinking): !thinking.thinking.isEmpty
+            case let .image(image): image.fd != nil || !image.data.isEmpty
             default: false
             }
         }
@@ -1157,13 +1157,22 @@ public final class FDConvStore {
         case let .array(blocks)?: blocks
         default: []
         }
+        let hasAttachments = raw.contains { block in
+            let type = block["type"]?.stringValue
+            if type == "image" { return true }
+            return type == "text" && (block["fd"]?["kind"]?.stringValue == "audio" || block["fd"]?["kind"]?.stringValue == "document")
+        }
         var blocks: [PIContentBlock] = []
         var placedText = false
         var placedThinking = false
         for block in raw {
             let type = block["type"]?.stringValue
             if let text, type == "text", block["fd"]?["kind"] == nil {
-                if !placedText { blocks.append(.text(PITextContent(text: text))) }
+                if !placedText {
+                    if !text.isEmpty || role != "assistant" || !hasAttachments {
+                        blocks.append(.text(PITextContent(text: text)))
+                    }
+                }
                 placedText = true
             } else if let thinking, type == "thinking" {
                 if !placedThinking, !thinking.isEmpty { blocks.append(.thinking(PIThinkingContent(thinking: thinking))) }
@@ -1173,9 +1182,13 @@ public final class FDConvStore {
             }
         }
         if let thinking, !placedThinking, !thinking.isEmpty { blocks.insert(.thinking(PIThinkingContent(thinking: thinking)), at: 0) }
-        if let text, !placedText {
-            let firstCall = blocks.firstIndex { if case let .unknown(block) = $0 { block["type"]?.stringValue == "toolCall" } else { false } }
-            blocks.insert(.text(PITextContent(text: text)), at: role == "assistant" ? (firstCall ?? blocks.count) : blocks.count)
+        if let text, !placedText, (!text.isEmpty || role != "assistant" || !hasAttachments) {
+            let firstNonText = blocks.firstIndex {
+                guard case let .unknown(block) = $0 else { return false }
+                let type = block["type"]?.stringValue
+                return type == "toolCall" || type == "image" || (type == "text" && (block["fd"]?["kind"]?.stringValue == "audio" || block["fd"]?["kind"]?.stringValue == "document"))
+            }
+            blocks.insert(.text(PITextContent(text: text)), at: role == "assistant" ? (firstNonText ?? blocks.count) : blocks.count)
         }
         let edit = Record(parentId: tree.activeLeafId, body: .contextEdit(targetId: entryId, replacement: ConversationContextReplacement(content: .blocks(blocks))))
         return try append(edit)

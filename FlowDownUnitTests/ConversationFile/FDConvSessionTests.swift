@@ -133,11 +133,14 @@ struct FDConvSessionTests {
                 guard case let .toolCall(call) = block else { return nil }
                 return call.id
             }
+            let files = reply.content.filter { if case .image = $0 { true } else { false } }.count
             let thinking = FDConvDisplayRows.thinkingText(reply.content)
             return "assistant \(reply.stopReason)" + (thinking.isEmpty ? "" : " thinking[\(thinking)]") + " \(FDConvDisplayRows.texts(reply.content))"
+                + (files > 0 ? " +\(files) image" : "")
                 + (calls.isEmpty ? "" : " calls \(calls.joined(separator: ","))")
         case let .message(.toolResult(result)):
-            return "toolResult \(result.toolCallId) \(FDConvDisplayRows.texts(result.content))"
+            let files = result.content.filter { if case .image = $0 { true } else { false } }.count
+            return "toolResult \(result.toolCallId) \(FDConvDisplayRows.texts(result.content))" + (files > 0 ? " +\(files) image" : "")
         case .message(.system):
             return "system"
         case let .custom(customType, data) where customType == ConversationFileFormat.CustomType.hint:
@@ -787,6 +790,39 @@ struct FDConvSessionTests {
             compared += 1
             rows += today.messages.count
             let title = snapshot.conversation.title
+            // Only these 3 seed conversations have legacy attachment_holder user rows, which 6.0 folds onto their
+            // owning assistant or toolHint rows (removing fake right-side bubbles and "Received an image" placeholders).
+            // All other 26 seed conversations stay 100% strictly identical to today's rows.
+            let holderSeeds: Set<String> = ["Seed parallel-tools", "Seed generated-image", "Seed legacy-tool-rows"]
+            if holderSeeds.contains(title) {
+                let holderIds = Set(today.messages.compactMap { row -> String? in
+                    guard row.role == .user, Self.metadata(row)["attachment_holder"] as? Bool == true else { return nil }
+                    return row.objectId
+                })
+                #expect(!holderIds.isEmpty, "\(title): expected legacy holder rows in seed")
+                #expect(built.messages.allSatisfy { Self.metadata($0)["attachment_holder"] as? Bool != true }, "\(title): no holder user rows left")
+                #expect(built.messages.allSatisfy { !LegacyConversationConverter.isGeneratedImagePlaceholder($0.document) }, "\(title): no placeholder text left")
+                let expectedNonHolder = today.messages.filter { !holderIds.contains($0.objectId) }
+                #expect(built.messages.count == expectedNonHolder.count, "\(title): \(built.messages.count) vs \(expectedNonHolder.count)")
+                for (new, old) in zip(built.messages, expectedNonHolder) {
+                    #expect(new.objectId.lowercased() == old.objectId.lowercased() && new.role == old.role, "\(title): \(new.role) vs \(old.role)")
+                    if old.role == .assistant, LegacyConversationConverter.isGeneratedImagePlaceholder(old.document) {
+                        #expect(new.document.isEmpty, "\(title): cleared generated-image placeholder")
+                    } else {
+                        #expect(new.document == old.document, "\(title): \(new.document) vs \(old.document)")
+                    }
+                }
+                let expectedFiles = today.attachments.values.flatMap { $0 }.map(Self.describe).sorted()
+                let builtFiles = built.attachments.values.flatMap { $0 }.map(Self.describe).sorted()
+                #expect(builtFiles == expectedFiles, "\(title): migrated attachments match byte for byte")
+                let attachedRoles = Set(built.attachments.keys.compactMap { id in built.messages.first { $0.objectId == id }?.role })
+                if title == "Seed generated-image" {
+                    #expect(attachedRoles == [.assistant], "\(title): generated images attach to assistant rows")
+                } else {
+                    #expect(attachedRoles == [.toolHint], "\(title): tool images attach to toolHint rows")
+                }
+                continue
+            }
             guard built.messages.count == today.messages.count else {
                 mismatches.append("\(title): \(built.messages.count) rows, today \(today.messages.count): \(built.messages.map(Self.describe)) vs \(today.messages.map(Self.describe))")
                 continue

@@ -110,8 +110,11 @@ struct LegacyConverterTests {
             "timestamp": .string("2025-12-15T08:04:27.123Z"), "cwd": .string(""),
         ]))
 
-        // One record per row, removed rows erased in place (sections 3 and 5).
-        for row in factory.messages {
+        // One record per non-holder row, removed rows erased in place (sections 3 and 5).
+        // The active grouped tool attachment holder (`ids["holder"]`) folds directly into its toolResult (`ids["search"]`).
+        let foldedHolderId = ids["holder"]!
+        #expect(FDConv.entry(data, id: foldedHolderId.lowercased()) == nil, "grouped tool holder folded into toolResult")
+        for row in factory.messages where row.objectId != foldedHolderId {
             let line = try Self.line(data, row.objectId)
             #expect(Self.isErased(line) == row.removed, "\(row.role) \(row.objectId)")
             #expect(line["timestamp"]?.stringValue == ConversationTimestamp.string(row.creation))
@@ -156,9 +159,10 @@ struct LegacyConverterTests {
         #expect(document["fd"]?["kind"]?.stringValue == "document" && document["fd"]?["storageSuffix"]?.stringValue == "notes-suffix")
         #expect(document["fd"]?["name"]?.stringValue == "notes.txt" && document["fd"]?["id"]?.stringValue == ids["document"]!)
         #expect(questionBlocks[3] == .object(["type": .string("text"), "text": .string("Describe these files.")]))
-        // Attachment bytes come back from the package files.
+        // Attachment bytes come back from the package files (the grouped tool holder's PNG sits on `ids["search"]`).
         for attachment in factory.attachments where !attachment.removed {
-            let owner = try Self.line(data, attachment.messageId)
+            let ownerId = attachment.messageId == foldedHolderId ? ids["search"]! : attachment.messageId
+            let owner = try Self.line(data, ownerId)
             let block = try #require(Self.blocks(owner).first { $0["fd"]?["id"]?.stringValue == attachment.objectId })
             let file = try #require(block["fd"]?["file"]?.stringValue)
             let expected = attachment.type == "text" ? Data(attachment.representedDocument.utf8) : attachment.imageRepresentation
@@ -232,13 +236,15 @@ struct LegacyConverterTests {
             "details": .object(["fd": .object(["displayText": .string("Fetched example.com"), "state": .int(1)])]),
             "isError": .bool(false), "timestamp": .int(Self.ms(Self.row(factory, ids["fetch"]!).creation)),
         ]))
-        let search = try #require(Self.line(data, ids["search"]!)["message"])
-        #expect(search["content"] == .array([.object(["type": .string("text"), "text": .string("Search failed: offline")])]), "grouped without model_output: toolStatus.message")
+        let searchLine = try Self.line(data, ids["search"]!)
+        let search = try #require(searchLine["message"])
+        let searchTextBlocks = Self.blocks(searchLine, type: "text")
+        #expect(searchTextBlocks == [.object(["type": .string("text"), "text": .string("Search failed: offline")])], "grouped without model_output: toolStatus.message")
         #expect(search["isError"] == .bool(true) && search["details"]?["fd"]?["state"] == .int(2))
-
-        let holder = try Self.line(data, ids["holder"]!)
-        #expect(holder["message"]?["fd"] == .object(["attachmentHolder": .bool(true), "toolCallGroup": .string("GROUP-1")]))
-        #expect(Self.blocks(holder, type: "image").first?["fd"]?["file"]?.stringValue == ConversationAttachmentFile.sha256Hex(LegacyFactory.png) + ".png")
+        // The grouped tool attachment holder folded directly into the preceding toolResult (`ids["search"]`).
+        #expect(Self.blocks(searchLine, type: "image").first?["fd"]?["file"]?.stringValue == ConversationAttachmentFile.sha256Hex(LegacyFactory.png) + ".png")
+        let expectedSearchRev = max(Self.ms(Self.row(factory, ids["search"]!).modified), Self.ms(Self.row(factory, foldedHolderId).modified))
+        #expect(searchLine["fd"]?["rev"]?.int64Value == expectedSearchRev, "composite rev includes folded holder")
 
         let answer = try #require(Self.line(data, ids["answer"]!)["message"])
         #expect(answer["model"]?.stringValue == "Qwen3-4B" && answer["provider"]?.stringValue == LegacyModelInfo.localProvider && answer["api"]?.stringValue == "")
@@ -320,7 +326,7 @@ struct LegacyConverterTests {
         let projection = tree.projection()
         Self.expectPaired(projection.messages)
         #expect(projection.droppedToolCallIds.isEmpty && projection.droppedToolResultIds.isEmpty)
-        let liveRows = factory.messages.filter { !$0.removed && !["hint", "userAttachmentHint"].contains($0.role) }
+        let liveRows = factory.messages.filter { !$0.removed && !["hint", "userAttachmentHint"].contains($0.role) && $0.objectId != foldedHolderId }
         let synthesized = 4 // web, oldTool, running `.call` records and the erased GROUP-2 reply that keeps its call
         #expect(projection.messages.count == liveRows.count + synthesized)
         #expect(projection.model?.modelId == "deepseek-chat")
@@ -1319,5 +1325,162 @@ struct LegacyConverterTests {
 
         let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup())
         #expect(try Self.attachmentIds(Self.line(converted.jsonl, question)["message"]) == today, "the file: today's order")
+    }
+
+    // MARK: 6.0 Assistant & Tool Image Holder Migration
+
+    @Test
+    func `migrating 5.x generated-image holders clears all 8 localized placeholders, preserves real captions, handles orphan holders, and keeps normal user photos`() throws {
+        // Every localized single and plural placeholder from Localizable.xcstrings (en, zh-Hans, zh-Hant, ja, ko, de, fr, es).
+        let placeholders = [
+            "Received an image",
+            "收到一张图片",
+            "收到一張圖片",
+            "画像を受信しました",
+            "이미지를 받았습니다",
+            "Ein Bild erhalten",
+            "Une image reçue",
+            "Se recibió una imagen",
+            "Received 2 images.",
+            "收到 2 张图像。",
+            "收到 2 張圖像。",
+            "2 枚の画像を受信しました。",
+            "이미지 2개를 받았습니다.",
+            "2 Bilder empfangen.",
+            "2 images reçues.",
+            "Se recibieron 2 imágenes.",
+        ]
+        for placeholder in placeholders {
+            #expect(LegacyConversationConverter.isGeneratedImagePlaceholder(placeholder), "should recognize: \(placeholder)")
+        }
+        #expect(!LegacyConversationConverter.isGeneratedImagePlaceholder("Here is your sunset illustration!"))
+        #expect(!LegacyConversationConverter.isGeneratedImagePlaceholder("这张图画了一只橘猫。"))
+
+        var f = LegacyFactory(title: "Localized Generated Images")
+        // 1. Normal user-uploaded photo (NOT an attachment_holder) MUST stay on the user message!
+        let userPhotoTurn = f.add("user", "Look at my photo.")
+        let userPhotoId = f.attach(to: userPhotoTurn, type: "image", name: "my-photo.jpg", image: LegacyFactory.jpeg, preview: LegacyFactory.previewJPEG)
+
+        // 2. Real caption + generated image holder -> caption preserved + image merged onto assistant!
+        let captionReply = f.add("assistant", "Here is your cat in watercolor.", metadata: ["model_id": "cloud-model"])
+        let captionHolder = f.add("user", "Received an image", metadata: ["attachment_holder": true])
+        let captionImgId = f.attach(to: captionHolder, type: "image", name: "Generated Image", image: LegacyFactory.png, preview: LegacyFactory.png)
+
+        // 3. Each localized placeholder + generated image holder(s) -> placeholder cleared + images merged onto assistant!
+        var placeholderReplies: [(replyId: String, holderIds: [String], imgIds: [String])] = []
+        for (idx, placeholder) in placeholders.enumerated() {
+            f.add("user", "Draw #\(idx)")
+            let replyId = f.add("assistant", placeholder, metadata: ["model_id": "cloud-model"])
+            let holderId = f.add("user", "Received an image", metadata: ["attachment_holder": true])
+            let imgId = f.attach(to: holderId, type: "image", name: "Generated Image", image: LegacyFactory.png, preview: LegacyFactory.png)
+            placeholderReplies.append((replyId, [holderId], [imgId]))
+        }
+
+        // 4. Orphan generated-image holder (preceding assistant was removed) -> standalone PIAssistantMessage (no user bubble, no placeholder text)!
+        f.add("user", "Draw an orphan.")
+        let deletedReply = f.add("assistant", "Received an image", metadata: ["model_id": "cloud-model"])
+        f.remove(deletedReply, at: f.base.addingTimeInterval(900))
+        let orphanHolder = f.add("user", "Received an image", metadata: ["attachment_holder": true])
+        let orphanImgId = f.attach(to: orphanHolder, type: "image", name: "Generated Image", image: LegacyFactory.png, preview: LegacyFactory.png)
+
+        let converted = try Self.convert(f)
+        // Determinism: converting again and converting reversed rows yield identical bytes.
+        let reversedSnapshot = LegacyConversationSnapshot(conversation: f.conversation, messages: f.messages.reversed(), attachments: f.attachments.reversed())
+        let reversed = try LegacyConversationConverter.convert(reversedSnapshot, models: FDConv.models)
+        #expect(converted.jsonl == reversed.jsonl && converted.attachments == reversed.attachments)
+        #expect(try ConversationMerge.normalize(converted.jsonl) == converted.jsonl)
+
+        let contents = ConversationFileContents.parse(converted.jsonl)
+        let tree = ConversationTree(contents: contents)
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree))
+
+        // Zero active user attachmentHolder records remain!
+        for line in contents.lines where !line.isErased {
+            let isUserHolder = line.json["message"]?["role"]?.stringValue == "user" && line.json["message"]?["fd"]?["attachmentHolder"]?.boolValue == true
+            #expect(!isUserHolder, "no user attachmentHolder should remain: \(line.id ?? "")")
+        }
+
+        // 1. Normal user photo untouched on user record.
+        let userLine = try Self.line(converted.jsonl, userPhotoTurn)
+        #expect(userLine["message"]?["role"]?.stringValue == "user")
+        #expect(Self.blocks(userLine, type: "image").compactMap { $0["fd"]?["id"]?.stringValue } == [userPhotoId])
+
+        // 2. Real caption preserved alongside merged image; holder row folded away.
+        #expect(FDConv.entry(converted.jsonl, id: captionHolder.lowercased()) == nil)
+        let captionLine = try Self.line(converted.jsonl, captionReply)
+        #expect(Self.blocks(captionLine, type: "text").compactMap { $0["text"]?.stringValue } == ["Here is your cat in watercolor."])
+        #expect(Self.blocks(captionLine, type: "image").compactMap { $0["fd"]?["id"]?.stringValue } == [captionImgId])
+
+        // 3. All 16 localized placeholders cleared on assistant, images merged, holders folded away.
+        for item in placeholderReplies {
+            for hId in item.holderIds { #expect(FDConv.entry(converted.jsonl, id: hId.lowercased()) == nil) }
+            let replyLine = try Self.line(converted.jsonl, item.replyId)
+            #expect(Self.blocks(replyLine, type: "text").isEmpty, "placeholder text must be cleared on \(item.replyId)")
+            #expect(Self.blocks(replyLine, type: "image").compactMap { $0["fd"]?["id"]?.stringValue } == item.imgIds)
+        }
+
+        // 4. Orphan holder becomes standalone PIAssistantMessage (no user role, no placeholder text).
+        let orphanLine = try Self.line(converted.jsonl, orphanHolder)
+        #expect(orphanLine["message"]?["role"]?.stringValue == "assistant")
+        #expect(Self.blocks(orphanLine, type: "text").isEmpty)
+        #expect(Self.blocks(orphanLine, type: "image").compactMap { $0["fd"]?["id"]?.stringValue } == [orphanImgId])
+
+        // Export for fdconv_pi_compat.ts validation.
+        try FDConv.export("migrated-generated-images", converted)
+    }
+
+    @Test
+    func `migrating 5.x grouped and pre-497 ungrouped tool attachment holders folds images into their owning toolResult`() throws {
+        var f = LegacyFactory(title: "Migrated Tool Holders")
+        f.add("user", "Run both grouped and pre-497 tools.")
+
+        // Grouped tool calls (two tools in GROUP-M, holder right after tool2).
+        f.add("assistant", "Running tools.", metadata: ["model_id": "cloud-model", "tool_call_group": "GROUP-M"])
+        let t1 = f.add("toolHint", metadata: [
+            "tool_request": FDConv.toolRequest(id: "call_g1", name: "list_files", args: "{}"),
+            "tool_call_group": "GROUP-M", "tool_call_index": 0, "model_output": "a.png",
+        ], toolStatus: .init(name: "list_files", state: 1, message: "ok"))
+        let t2 = f.add("toolHint", metadata: [
+            "tool_request": FDConv.toolRequest(id: "call_g2", name: "read_image", args: #"{"path":"a.png"}"#),
+            "tool_call_group": "GROUP-M", "tool_call_index": 1, "model_output": "Collected 1 attachments from tool read_image.",
+        ], toolStatus: .init(name: "read_image", state: 1, message: "Collected 1 attachments"))
+        let groupedHolder = f.add("user", "Collected 1 attachments from tool read_image.", metadata: [
+            "attachment_holder": true, "tool_call_group": "GROUP-M",
+        ])
+        let groupedImgId = f.attach(to: groupedHolder, type: "image", name: "Tool Provided Image", image: LegacyFactory.png, preview: LegacyFactory.png)
+
+        // Pre-#497 ungrouped tool call + ungrouped holder right after it.
+        let oldTool = f.add("toolHint", metadata: [
+            "tool_request": FDConv.toolRequest(id: "call_old", name: "flowdown_script", args: #"{"script":"readImage()"}"#),
+        ], toolStatus: .init(name: "Script", state: 1, message: "Collected 1 attachments from tool Script."))
+        let oldHolder = f.add("user", "Collected 1 attachments from tool Script.", metadata: ["attachment_holder": true])
+        let oldImgId = f.attach(to: oldHolder, type: "image", name: "Tool Provided Image", image: LegacyFactory.jpeg, preview: LegacyFactory.previewJPEG)
+
+        f.add("assistant", "Done.", metadata: ["model_id": "cloud-model"])
+
+        let converted = try Self.convert(f)
+        #expect(FDConv.entry(converted.jsonl, id: groupedHolder.lowercased()) == nil)
+        #expect(FDConv.entry(converted.jsonl, id: oldHolder.lowercased()) == nil)
+
+        // Grouped holder folded into closest preceding toolResult (`t2`), not `t1`.
+        let t1Line = try Self.line(converted.jsonl, t1)
+        let t2Line = try Self.line(converted.jsonl, t2)
+        #expect(Self.blocks(t1Line, type: "image").isEmpty)
+        #expect(Self.blocks(t2Line, type: "image").compactMap { $0["fd"]?["id"]?.stringValue } == [groupedImgId])
+
+        // Pre-#497 ungrouped holder folded into `oldTool`.
+        let oldLine = try Self.line(converted.jsonl, oldTool)
+        #expect(Self.blocks(oldLine, type: "image").compactMap { $0["fd"]?["id"]?.stringValue } == [oldImgId])
+
+        // Display rows attach images to the toolHint rows with zero user holder rows.
+        let tree = ConversationTree(data: converted.jsonl)
+        let display = FDConvDisplayRows.rows(of: tree, conversationId: f.conversationId, attachmentData: { converted.attachments[$0] })
+        #expect(display.messages.filter { $0.role == .user }.count == 1)
+        #expect(display.attachments[t2.lowercased()]?.map(\.objectId) == [groupedImgId])
+        #expect(display.attachments[oldTool.lowercased()]?.map(\.objectId) == [oldImgId])
+        #expect(FDConv.piLastLinePath(tree) == FDConv.livePath(tree))
+
+        // Export for fdconv_pi_compat.ts validation.
+        try FDConv.export("migrated-tool-images", converted)
     }
 }

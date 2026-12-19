@@ -546,21 +546,22 @@ struct FDConvReviewTests {
 
     // MARK: Item 10: Small Items
 
-    /// A local model (the ChatService bridge) that makes an image mid-reply: the image is kept as today keeps it, in a
-    /// holder row after the reply, live and in the file, and the reopened conversation shows the same rows. No notice.
+    /// A local model (the ChatService bridge) that makes an image mid-reply: the image is kept natively on the
+    /// assistant reply itself (never a user holder row), live and in the file, and the reopened conversation shows the
+    /// same rows and image. No notice.
     @Test @MainActor
-    func `an image made mid-reply by a local model is kept in a holder after the reply`() async throws {
+    func `an image made mid-reply by a local model is kept on the assistant reply`() async throws {
         let png = FDSeedScriptedServer.makePNG(width: 24, height: 16, seed: 2)
         let image = ChatClientKit.ImageContent(data: png, mimeType: "image/png")
         let service = ChatServiceSpy(streamHandler: { _ in AnyAsyncSequence(makeResponseStream([.image(image), .text("Here it is.")])) })
         try await P.withLocalModels(["unit-test-local-model"], service: service) {
             try await S.run(script: Script([])) { h in
                 try await P.send(h, "Draw a gradient.", model: "unit-test-local-model")
-                let rows = ["user Draw a gradient.", "assistant Here it is.", "user Received an image"]
+                let rows = ["user Draw a gradient.", "assistant Here it is."]
                 #expect(h.rows == rows, "\(h.rows)")
-                #expect(h.records == ["user Draw a gradient.", "assistant stop Here it is.", "user Received an image +1 image"], "\(h.records)")
-                let holder = try #require(h.session.messages.last)
-                #expect(h.session.attachments(for: holder.objectId).map(\.name) == ["Generated Image"])
+                #expect(h.records == ["user Draw a gradient.", "assistant stop Here it is. +1 image"], "\(h.records)")
+                let reply = try #require(h.session.messages.last)
+                #expect(reply.role == .assistant && h.session.attachments(for: reply.objectId).map(\.name) == ["Generated Image"])
                 await h.reopen()
                 #expect(h.rows == rows, "\(h.rows)")
                 #expect(h.session.attachments(for: try #require(h.session.messages.last).objectId).first?.imageRepresentation == (ImageAttachmentProcessor.sendablePayload(for: png)?.data ?? png))

@@ -143,10 +143,12 @@ struct FDConvCoverageTests {
             }
             #expect(answer.value == true)
             #expect(presented == nil, "\(String(describing: presented))")
-            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.records.count == 3 && h.session.currentTask == nil }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.records.count == 2 && h.session.currentTask == nil }
             #expect(h.script.bodies.count == 1)
-            #expect(h.records == ["user Draw a cat.", "assistant stop A cat.", "user Received an image +1 image"], "\(h.records)")
-            #expect(h.rows == ["user Draw a cat.", "assistant A cat.", "user Received an image"], "\(h.rows)")
+            #expect(h.records == ["user Draw a cat.", "assistant stop A cat. +1 image"], "\(h.records)")
+            #expect(h.rows == ["user Draw a cat.", "assistant A cat."], "\(h.rows)")
+            let reply = try #require(h.session.messages.last)
+            #expect(reply.role == .assistant && h.session.attachments(for: reply.objectId).map(\.name) == ["Generated Image"])
         }
     }
 

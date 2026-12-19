@@ -7,13 +7,13 @@ import KWWKAI
 import Testing
 import UIKit
 
-/// Images a model generates, on the 6.0 path as on today's (`doMainInferenceOnce`): each valid image a holder row after the
-/// reply ("Received an image", the image as an attachment named "Generated Image", "Generated Image #2", …), shown as it
-/// comes; a reply that brought images and no text says "Received an image" ("Received 2 images."). Written as the step-1
-/// converter writes today's rows (a user record with the image block and the text, `fd.attachmentHolder`, no group,
-/// after the reply's record), read back as the same rows, and sent as today sends the holder rows from the next request on.
-/// The comparison with today's path on the same server (rows, request bytes, the converter's records) is
-/// `FDConvAcceptanceTests`' "accept-images".
+/// Images a model generates and images a tool returns, on the 6.0 path:
+/// - Generated images are stored natively as `PIImageContent` blocks inside `PIAssistantMessage.content` (never a
+///   separate right-side user `"Received an image"` holder row and never `"Received N images."` placeholder text).
+/// - Tool-returned images are stored natively inside `PIToolResultMessage.content` and attached to the `toolHint` row.
+/// - Request projection strips `.image` from `.assistant`, omits empty assistant turns (including thinking-only+image
+///   when `!preservesThinking`), and appends transient wire-only `user([image_url])` carriers after the reply (or after
+///   its tool results) for `.visual` models only; non-`.visual` models receive zero image bytes and zero placeholder text.
 @Suite(.serialized, .globalAppState)
 struct FDConvGeneratedImageTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
@@ -25,7 +25,7 @@ struct FDConvGeneratedImageTests {
 
     static func png(_ seed: Int) -> Data { FDSeedScriptedServer.makePNG(width: 24, height: 16, seed: seed) }
 
-    /// The bytes today keeps for a generated image (`ImageAttachmentProcessor.sendablePayload`).
+    /// The bytes FlowDown keeps for a generated image (`ImageAttachmentProcessor.sendablePayload`).
     static func stored(_ seed: Int) -> Data { ImageAttachmentProcessor.sendablePayload(for: png(seed))?.data ?? png(seed) }
 
     /// OpenRouter's `delta.images` entry for an image.
@@ -37,25 +37,41 @@ struct FDConvGeneratedImageTests {
 
     static let notAnImage = image(Data("not an image".utf8))
 
-    static var holder: String { KWWKGeneratedImages.holderText }
-
-    /// The holder records of the active branch.
-    static func holders(_ tree: ConversationTree) -> [PIUserMessage] {
+    /// Any legacy user attachment-holder records on the active branch (must always be empty on 6.0).
+    static func userHolders(_ tree: ConversationTree) -> [PIUserMessage] {
         S.entries(tree) { _ in true }.compactMap { entry -> PIUserMessage? in
             guard case let .message(.user(user)) = entry.body, user.fd?.attachmentHolder == true else { return nil }
             return user
         }
     }
 
-    static func imageBlocks(_ user: PIUserMessage) -> [PIImageContent] {
-        guard case let .blocks(blocks) = user.content else { return [] }
-        return blocks.compactMap { if case let .image(image) = $0 { image } else { nil } }
+    /// Native `PIImageContent` blocks inside active assistant records.
+    static func assistantImageBlocks(_ tree: ConversationTree) -> [PIImageContent] {
+        S.replies(tree).flatMap { reply in
+            reply.content.compactMap { if case let .image(image) = $0 { image } else { nil } }
+        }
     }
 
-    /// The attachments of the holder rows shown: their names and bytes.
+    /// Native `PIImageContent` blocks inside active toolResult records.
+    static func toolResultImageBlocks(_ tree: ConversationTree) -> [PIImageContent] {
+        S.entries(tree) { _ in true }.flatMap { entry -> [PIImageContent] in
+            guard case let .message(.toolResult(result)) = entry.body else { return [] }
+            return result.content.compactMap { if case let .image(image) = $0 { image } else { nil } }
+        }
+    }
+
+    /// The attachments currently shown on assistant rows: their names and bytes.
     @MainActor
-    static func shownImages(_ h: S.Harness) -> [(name: String, bytes: Data)] {
-        h.session.messages.filter { $0.role == .user && $0.document == holder }.flatMap { row in
+    static func shownAssistantImages(_ h: S.Harness) -> [(name: String, bytes: Data)] {
+        h.session.messages.filter { $0.role == .assistant }.flatMap { row in
+            h.session.attachments(for: row.objectId).map { ($0.name, $0.imageRepresentation) }
+        }
+    }
+
+    /// The attachments currently shown on tool rows: their names and bytes.
+    @MainActor
+    static func shownToolImages(_ h: S.Harness) -> [(name: String, bytes: Data)] {
+        h.session.messages.filter { $0.role == .toolHint || $0.role == .webSearch }.flatMap { row in
             h.session.attachments(for: row.objectId).map { ($0.name, $0.imageRepresentation) }
         }
     }
@@ -81,41 +97,37 @@ struct FDConvGeneratedImageTests {
 
     // MARK: With Text
 
-    /// OpenRouter's `delta.images` with text (and a payload that is not an image, skipped as today skips it): the holder
-    /// row shows as the image comes, the draft keeps it while the reply streams, and its record is written after the
-    /// reply's, as the converter writes today's holder row: the image block (the bytes today keeps, in the package, the
-    /// preview the same file, the name, the size, the attachment's id and storage suffix) and the text. The rows read back
-    /// are the same, and the next request sends the image and "Received an image" after the reply, as today; it starts
-    /// with the request before.
+    /// OpenRouter's `delta.images` with text (and an invalid payload, skipped): the image attaches live onto the
+    /// assistant row itself (zero user holder row, zero `"Received an image"` text), the draft stores the image block
+    /// inside `draft.reply.content` (`holders == nil`), the written `PIAssistantMessage` contains the text + image
+    /// block, reopening restores the same row and attachment, and the next request carries the transient visual
+    /// `user([image_url])` carrier while continuing the previous request byte for byte.
     @Test @MainActor
-    func `an image with text: shown as it comes, written after the reply as converted, read back and sent as today`() async throws {
+    func `an image with text: attached live to the assistant row, stored in PIAssistantMessage, sent as transient visual carrier`() async throws {
         let first = [Script.chunk(["role": "assistant", "content": "Here is a cat."]), Script.chunk(["images": [Self.image(1), Self.notAnImage]])]
         let script = Script([.held(first, then: [Script.chunk([:], finish: "stop"), Script.done]), .stream(Script.text("You are welcome."))])
         try await S.run(script: script) { h in
             let finished = h.send("Draw a cat.")
-            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "user \(Self.holder)" }
-            // Live: the holder row after the reply's, its image named as today names it; nothing of it in the file yet.
-            #expect(h.rows == ["user Draw a cat.", "assistant Here is a cat.", "user \(Self.holder)"], "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.name } == ["Generated Image"] && Self.shownImages(h).map { $0.bytes } == [Self.stored(1)])
-            #expect(Self.holders(h.store.tree).isEmpty)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { !Self.shownAssistantImages(h).isEmpty }
+            // Live: attached directly to the assistant row; zero user holder rows; nothing written to jsonl yet.
+            #expect(h.rows == ["user Draw a cat.", "assistant Here is a cat."], "\(h.rows)")
+            #expect(Self.shownAssistantImages(h).map { $0.name } == ["Generated Image"] && Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(1)])
+            #expect(Self.userHolders(h.store.tree).isEmpty)
             let draft = try #require(h.store.readReplyDraft())
-            let holderRow = try #require(h.session.messages.last)
-            #expect(draft.holders?.map(\.id) == [holderRow.objectId], "\(String(describing: draft.holders))")
+            #expect(draft.holders == nil, "6.0 drafts never write user holder records")
+            let draftImages = draft.reply.content.compactMap { if case let .image(img) = $0 { img } else { nil } }
+            #expect(draftImages.count == 1 && draftImages.first?.fd?.name == "Generated Image")
+            let replyRow = try #require(h.session.messages.last)
             h.script.release()
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
             #expect(!FileManager.default.fileExists(atPath: h.store.replyDraftURL.path))
 
-            #expect(h.records == ["user Draw a cat.", "assistant stop Here is a cat.", "user \(Self.holder) +1 image"], "\(h.records)")
-            let written = try #require(Self.holders(h.store.tree).first)
-            #expect(written.fd == MessageFD(attachmentHolder: true))
-            guard case let .blocks(blocks) = written.content, blocks.count == 2, case let .image(block) = blocks[0], case let .text(text) = blocks[1] else {
-                Issue.record("unexpected holder \(written)")
-                return
-            }
-            #expect(text == PITextContent(text: Self.holder))
+            #expect(h.records == ["user Draw a cat.", "assistant stop Here is a cat. +1 image"], "\(h.records)")
+            #expect(Self.userHolders(h.store.tree).isEmpty)
+            let block = try #require(Self.assistantImageBlocks(h.store.tree).first)
             let stored = Self.stored(1)
             let file = ConversationAttachmentFile.fileName(for: stored, type: ConversationAttachmentFile.detectType(stored))
-            let attachment = try #require(h.session.attachments(for: holderRow.objectId).first)
+            let attachment = try #require(h.session.attachments(for: replyRow.objectId).first)
             #expect(block.data.isEmpty && block.mimeType == "image/png")
             #expect(block.fd == BlockFD(
                 file: file, preview: file, name: "Generated Image", bytes: Int64(stored.count), description: nil, id: attachment.id,
@@ -127,7 +139,7 @@ struct FDConvGeneratedImageTests {
             let rows = h.rows
             await h.reopen()
             #expect(h.rows == rows, "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.name } == ["Generated Image"] && Self.shownImages(h).map { $0.bytes } == [stored])
+            #expect(Self.shownAssistantImages(h).map { $0.name } == ["Generated Image"] && Self.shownAssistantImages(h).map { $0.bytes } == [stored])
 
             try await h.sendAndWait("Thanks.")
             let bodies = h.script.bodies
@@ -135,21 +147,31 @@ struct FDConvGeneratedImageTests {
             #expect(try WireJSON.continues(bodies[0], into: bodies[1]), "the next request starts with the one before")
             let head = KWWKBridgeTests.messages(bodies[0]).count
             #expect(Self.messages(bodies[1], after: head) == [
-                "assistant Here is a cat.", "user [image data:image/png;base64,]", "user \(Self.holder)", "user Thanks.",
+                "assistant Here is a cat.", "user [image data:image/png;base64,]", "user Thanks.",
             ], "\(Self.messages(bodies[1], after: head))")
             #expect(Self.imageURLs(bodies[1]) == [Self.dataURL(stored)])
-            #expect(!String(decoding: bodies[1], as: UTF8.self).contains("image omitted"))
+            let bodyText = String(decoding: bodies[1], as: UTF8.self)
+            #expect(!bodyText.contains("image omitted") && !bodyText.contains("Received an image"))
             #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
+
+            // Export native generated-image package + projection dump for fdconv_pi_compat.ts.
+            let exportRoot = FDConv.outputDirectory("assistant-images")
+            let target = exportRoot.appendingPathComponent("generated-with-text", isDirectory: true).appendingPathComponent(h.store.packageURL.lastPathComponent, isDirectory: true)
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: h.store.packageURL, to: target)
+            try FDConv.writeProjectionDump(ConversationTree(data: Data(contentsOf: h.store.jsonlURL)), packageURL: target)
         }
     }
 
     // MARK: Without Text, Several
 
-    /// Two images and no text, from a model flagged for image output (the model editor's Modalities) and from one that is
-    /// not: both are sent to and keep their images. The reply says "Received 2 images.", today's text; the holders are
-    /// named "Generated Image" and "Generated Image #2"; a model without `.visual` gets the holders' text only, as today.
+    /// Two images and no text: stored natively in one image-only `PIAssistantMessage` (empty document, zero
+    /// `"Received 2 images."` placeholder, zero user holder rows). A `.visual` model receives only the two transient
+    /// `user([image_url])` carriers (empty assistant omitted); a non-`.visual` model receives zero image bytes and
+    /// zero placeholder text.
     @Test(arguments: [(#"{"modalities":["image","text"]}"#, true), ("", true), ("", false)]) @MainActor
-    func `two images without text, from a model flagged for images or not`(bodyFields: String, visual: Bool) async throws {
+    func `two images without text: image-only assistant row, zero placeholder text, transient visual carriers only`(bodyFields: String, visual: Bool) async throws {
         let painted = [
             Script.chunk(["role": "assistant", "content": ""]), Script.chunk(["images": [Self.image(2)]]), Script.chunk(["images": [Self.image(3)]]),
             Script.chunk([:], finish: "stop"), Script.done,
@@ -157,34 +179,36 @@ struct FDConvGeneratedImageTests {
         let capabilities: Set<ModelCapabilities> = visual ? [.tool, .visual] : [.tool]
         try await S.run(capabilities: capabilities, bodyFields: bodyFields, script: Script([.stream(painted)])) { h in
             try await h.sendAndWait("Draw two.")
-            let expected = ["user Draw two.", "assistant Received 2 images.", "user \(Self.holder)", "user \(Self.holder)"]
+            let expected = ["user Draw two.", "assistant "]
             #expect(h.rows == expected, "\(h.rows)")
-            #expect(h.records == ["user Draw two.", "assistant stop Received 2 images.", "user \(Self.holder) +1 image", "user \(Self.holder) +1 image"], "\(h.records)")
-            #expect(Self.shownImages(h).map { $0.name } == ["Generated Image", "Generated Image #2"])
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(2), Self.stored(3)])
-            #expect(Self.holders(h.store.tree).flatMap(Self.imageBlocks).map(\.fd?.name) == ["Generated Image", "Generated Image #2"])
+            #expect(h.records == ["user Draw two.", "assistant stop  +2 image"], "\(h.records)")
+            #expect(Self.userHolders(h.store.tree).isEmpty)
+            #expect(Self.shownAssistantImages(h).map { $0.name } == ["Generated Image", "Generated Image #2"])
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(2), Self.stored(3)])
+            #expect(Self.assistantImageBlocks(h.store.tree).map(\.fd?.name) == ["Generated Image", "Generated Image #2"])
             await h.reopen()
             #expect(h.rows == expected, "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.name } == ["Generated Image", "Generated Image #2"])
+            #expect(Self.shownAssistantImages(h).map { $0.name } == ["Generated Image", "Generated Image #2"])
 
             try await h.sendAndWait("Nice.")
             let body = try #require(h.script.bodies.last)
             let head = KWWKBridgeTests.messages(try #require(h.script.bodies.first)).count
             let image = "user [image data:image/png;base64,]"
-            #expect(Self.messages(body, after: head) == ["assistant Received 2 images."] + (visual ? [image, "user \(Self.holder)", image] : ["user \(Self.holder)"])
-                + ["user \(Self.holder)", "user Nice."], "\(Self.messages(body, after: head))")
+            let expectedAfter = (visual ? [image, image] : []) + ["user Nice."]
+            #expect(Self.messages(body, after: head) == expectedAfter, "\(Self.messages(body, after: head))")
             #expect(Self.imageURLs(body) == (visual ? [Self.dataURL(Self.stored(2)), Self.dataURL(Self.stored(3))] : []))
+            let bodyText = String(decoding: body, as: UTF8.self)
+            #expect(!bodyText.contains("Received an image") && !bodyText.contains("Received 2 images"))
         }
     }
 
     // MARK: With A Tool Call
 
-    /// An image in a reply that calls a tool: the holder row comes after the reply's and before the tool's, as today; in
-    /// the file its record is between the reply's and the result's, where the converter puts today's holder row. The
-    /// follow-up sends the image after the result (today's leaves it out until the next turn, the one difference); the
-    /// next turn, after a reopen, starts with the follow-up's request byte for byte, and sends what today sends.
+    /// An image in a reply that also calls a tool: the image block sits inside the assistant record before its
+    /// `toolCall`, attached to that assistant row (never a user holder row). The follow-up sends the transient visual
+    /// carrier after the tool result; the next turn after reopen continues the follow-up byte for byte.
     @Test @MainActor
-    func `an image with a tool call: the holder before the tool's row, sent after the result, the next turn continues`() async throws {
+    func `an image with a tool call: attached to the assistant row, transient carrier after the tool result, next turn continues`() async throws {
         let lookup = PromptCacheTools.StubTool("lookup", strict: false) { _ in .init(text: "Cats are soft.") }
         let call: [String: Any] = ["index": 0, "id": "call_1", "type": "function", "function": ["name": "lookup", "arguments": #"{"query":"cats"}"#]]
         let painted = [
@@ -195,24 +219,26 @@ struct FDConvGeneratedImageTests {
         try await S.run(tools: [lookup], script: script) { h in
             try await h.sendAndWait("Draw a cat and look cats up.", tools: true)
             #expect(h.records == [
-                "user Draw a cat and look cats up.", "system", "assistant toolUse Drawing it, then looking it up. calls call_1", "user \(Self.holder) +1 image",
+                "user Draw a cat and look cats up.", "system", "assistant toolUse Drawing it, then looking it up. +1 image calls call_1",
                 "toolResult call_1 Cats are soft.", "assistant stop Cats are soft, says the lookup.",
             ], "\(h.records)")
+            #expect(Self.userHolders(h.store.tree).isEmpty)
             let rows = h.rows
             #expect(rows.filter { !$0.hasPrefix("toolHint") } == [
-                "user Draw a cat and look cats up.", "assistant Drawing it, then looking it up.", "user \(Self.holder)", "assistant Cats are soft, says the lookup.",
+                "user Draw a cat and look cats up.", "assistant Drawing it, then looking it up.", "assistant Cats are soft, says the lookup.",
             ], "\(rows)")
-            #expect(rows.firstIndex(of: "user \(Self.holder)")! < rows.firstIndex { $0.hasPrefix("toolHint") }!, "\(rows)")
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(4)])
 
             let bodies = h.script.bodies
             try #require(bodies.count == 2)
             let head = KWWKBridgeTests.messages(bodies[0]).count
             let image = "user [image data:image/png;base64,]"
-            #expect(Self.messages(bodies[1], after: head) == ["assistant Drawing it, then looking it up. calls call_1", "tool Cats are soft.", image, "user \(Self.holder)"],
+            #expect(Self.messages(bodies[1], after: head) == ["assistant Drawing it, then looking it up. calls call_1", "tool Cats are soft.", image],
                     "\(Self.messages(bodies[1], after: head))")
 
             await h.reopen()
             #expect(h.rows == rows, "\(h.rows)")
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(4)])
             try await h.sendAndWait("Thanks.", tools: true)
             let next = try #require(h.script.bodies.last)
             #expect(try WireJSON.continues(bodies[1], into: next), "the next turn starts with the follow-up's request")
@@ -223,13 +249,11 @@ struct FDConvGeneratedImageTests {
 
     // MARK: A Model That Does Not See Images (Ato 5706, Item 1)
 
-    /// Ato 5706, item 1: a model that does not see images (no `.visual`) and is not flagged for image output gets no image
-    /// in the follow-up after a reply that generated one and called a tool, as today's next turn sends the holder row to
-    /// such a model: nothing for the image (`ConversationAttachmentRenderer` leaves out an image without `.visual` that has
-    /// no text), then "Received an image". The image is still kept; the follow-up is the request the file sends (the next
-    /// turn, built from the file after a reopen, starts with it byte for byte), and the next turn sends no image either.
+    /// A model without `.visual`: the generated image is still saved natively on the assistant record and shown to the
+    /// user, while the follow-up and next turn send ZERO image bytes and ZERO placeholder text (still byte-continuing
+    /// across reopen).
     @Test @MainActor
-    func `an image with a tool call to a model without vision: the follow-up sends the holder's text and no image, the next turn continues`() async throws {
+    func `an image with a tool call to a model without vision: image saved natively, follow-up and next turn send zero image bytes and zero placeholder`() async throws {
         let lookup = PromptCacheTools.StubTool("lookup", strict: false) { _ in .init(text: "Cats are soft.") }
         let call: [String: Any] = ["index": 0, "id": "call_1", "type": "function", "function": ["name": "lookup", "arguments": #"{"query":"cats"}"#]]
         let painted = [
@@ -240,24 +264,19 @@ struct FDConvGeneratedImageTests {
         try await S.run(tools: [lookup], capabilities: [.tool], script: script) { h in
             try await h.sendAndWait("Draw a cat and look cats up.", tools: true)
             #expect(h.records == [
-                "user Draw a cat and look cats up.", "system", "assistant toolUse Drawing it, then looking it up. calls call_1", "user \(Self.holder) +1 image",
+                "user Draw a cat and look cats up.", "system", "assistant toolUse Drawing it, then looking it up. +1 image calls call_1",
                 "toolResult call_1 Cats are soft.", "assistant stop Cats are soft, says the lookup.",
             ], "\(h.records)")
-            let holderRow = try #require(h.session.messages.first { $0.role == .user && $0.document == Self.holder })
-            let kept = h.session.attachments(for: holderRow.objectId)
-            #expect(kept.map(\.imageRepresentation) == [Self.stored(12)], "the image is kept")
-            // Today's next turn sends nothing for this holder's image to the model.
-            let today = await ConversationAttachmentRenderer.messages(for: kept.compactMap(\.editorAttachment), modelCapabilities: [.tool])
-            #expect(today.isEmpty, "\(today)")
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(12)], "the image is kept")
 
             let bodies = h.script.bodies
             try #require(bodies.count == 2)
             let head = KWWKBridgeTests.messages(bodies[0]).count
-            #expect(Self.messages(bodies[1], after: head) == ["assistant Drawing it, then looking it up. calls call_1", "tool Cats are soft.", "user \(Self.holder)"],
+            #expect(Self.messages(bodies[1], after: head) == ["assistant Drawing it, then looking it up. calls call_1", "tool Cats are soft."],
                     "\(Self.messages(bodies[1], after: head))")
             #expect(Self.imageURLs(bodies[1]).isEmpty)
             let followUp = String(decoding: bodies[1], as: UTF8.self)
-            #expect(!followUp.contains("image_url") && !followUp.contains("image omitted"))
+            #expect(!followUp.contains("image_url") && !followUp.contains("image omitted") && !followUp.contains("Received an image"))
 
             let rows = h.rows
             await h.reopen()
@@ -272,11 +291,8 @@ struct FDConvGeneratedImageTests {
 
     // MARK: Counted When Trimming (Ato 5706, Item 2)
 
-    /// Ato 5706, item 2: near the context length, the follow-up after a reply that generated images and called a tool
-    /// sends the images' holders, and the context cut counts them as they are sent. A model that sees images: the four
-    /// images (512 each, as today counts an image of a user message) do not fit with the earlier turn, which is left out,
-    /// with the cut's note and today's hint for a cut against the request before; the next turn keeps the cut. A model that
-    /// does not: only the holders' texts go, they fit, and nothing is left out.
+    /// Near the context length, the follow-up after a reply that generated images and called a tool counts the
+    /// transient image carriers (512 tokens each) for `.visual` models only, and 0 tokens for non-`.visual` models.
     @Test(arguments: [true, false]) @MainActor
     func `near the context length, a follow-up's generated images are counted, for a model that sees them only`(visual: Bool) async throws {
         typealias P = FDConvPromptCacheTests
@@ -301,10 +317,11 @@ struct FDConvGeneratedImageTests {
 
             let followUp = String(decoding: bodies[2], as: UTF8.self)
             let image = "user [image data:image/png;base64,]"
-            let holders = Array(repeating: (visual ? [image] : []) + ["user \(Self.holder)"], count: 4).flatMap { $0 }
-            let tail = ["assistant Drawing four, then looking it up. calls call_1", "tool Cats are soft."] + holders
+            let carriers = visual ? Array(repeating: image, count: 4) : []
+            let tail = ["assistant Drawing four, then looking it up. calls call_1", "tool Cats are soft."] + carriers
             #expect(Array(Self.messages(bodies[2]).suffix(tail.count)) == tail, "\(Self.messages(bodies[2]))")
             #expect(Self.imageURLs(bodies[2]) == (visual ? [13, 14, 15, 16].map { Self.dataURL(Self.stored($0)) } : []))
+            #expect(!followUp.contains("Received an image"))
             if visual {
                 #expect(!earlier.contains { followUp.contains($0) }, "the earlier turn is left out")
                 #expect(P.note(bodies[2])?.contains("user: Topic A") == true, "\(String(describing: P.note(bodies[2])))")
@@ -321,14 +338,10 @@ struct FDConvGeneratedImageTests {
         }
     }
 
-    /// Ato 5706, item 2, on the cut itself (`KWWKContextTrim.transform`): a follow-up is estimated as it is sent, with its
-    /// holders, the image counted as today counts an image of a user message (512) for a model with `.visual` and the
-    /// holder's text for every model (the transcript as kwwk holds it counts neither). Where the follow-up fits without
-    /// the image and not with it, a model that sees images has the earlier turn left out and one that does not is sent as
-    /// it is; with nothing earlier to leave out it goes out whole, as today sends a follow-up after tool calls that does not
-    /// fit, and the turn does not fail.
+    /// `KWWKContextTrim.transform`: counts the transient image carrier (512 tokens) for `.visual` models, and adds 0
+    /// tokens (no placeholder text) for non-`.visual` models.
     @Test
-    func `the context cut estimates a follow-up with its holders, the image only for a model that sees it`() async throws {
+    func `the context cut estimates a follow-up with its transient carriers, 512 tokens for visual and 0 for non-visual`() async throws {
         let image = KWWKAI.ImageContent(data: Self.png(17).base64EncodedString(), mimeType: "image/png")
         let call = KWWKAI.ToolCall(id: "call_1", name: "lookup", arguments: .object(["query": .string("cats")]))
         func assistant(_ content: [KWWKAI.AssistantBlock], _ stopReason: KWWKAI.StopReason, _ timestamp: Int64) -> KWWKAI.Message {
@@ -358,20 +371,20 @@ struct FDConvGeneratedImageTests {
             let seeing = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: [.tool, .visual])
             let blind = await KWWKRequestPasses.replacingGeneratedImages(messages, capabilities: [.tool])
             let withImage = await estimate(seeing)
-            let withText = await estimate(blind)
-            let holdersLeftOut = await estimate(messages)
-            #expect(withImage - withText >= 512, "the holder's image, as today counts an image of a user message: \(withImage) vs \(withText)")
-            #expect(withText > holdersLeftOut, "the holder's text: \(withText) vs \(holdersLeftOut)")
+            let withoutImage = await estimate(blind)
+            let raw = await estimate(messages)
+            #expect(withImage - withoutImage >= 512, "transient image carrier counts 512 tokens: \(withImage) vs \(withoutImage)")
+            #expect(withoutImage == raw, "non-visual adds zero placeholder tokens: \(withoutImage) vs \(raw)")
             let limit = withImage - 1
 
-            // A model without `.visual`: the holder's text only, which fits.
+            // A model without `.visual`: no carrier, fits untouched.
             let plain = trim(limit, [.tool], history: history)
             let plainSent = await plain.transform(messages)
             #expect(plainSent == blind)
             let plainRequest = plain.takeRequest()
             #expect(!plainRequest.made && !plainRequest.overflow && plainRequest.cutId == nil)
 
-            // A model with `.visual`: the follow-up does not fit with the image.
+            // A model with `.visual`: does not fit with the image carrier.
             let visual = trim(limit, [.tool, .visual], history: history)
             let sent = await visual.transform(messages)
             let request = visual.takeRequest()
@@ -385,11 +398,7 @@ struct FDConvGeneratedImageTests {
         }
     }
 
-    /// The images fix's open point (step 3, commit 3.5): whether a request answers tool calls (`Request.followsToolCalls`,
-    /// which decides whether a Retry's request resends the turn for the prompt cache, `resetReason(since:resendingTurn:)`)
-    /// is read from the transcript before the holders of generated images go after the results. A follow-up after a
-    /// reply that generated an image and called a tool answers tool calls, as it does without the image, for a model that
-    /// sees images and one that does not; kwwk asking again keeps it; a turn's first request does not.
+    /// `Request.followsToolCalls` is read before transient carriers are appended after tool results.
     @Test
     func `a follow-up after a reply that generated an image still answers tool calls`() async throws {
         let image = KWWKAI.ImageContent(data: Self.png(18).base64EncodedString(), mimeType: "image/png")
@@ -411,16 +420,16 @@ struct FDConvGeneratedImageTests {
         }
 
         for capabilities: Set<ModelCapabilities> in [[.tool, .visual], [.tool]] {
-            let imageHolders = capabilities.contains(.visual) ? 2 : 1
-            for (messages, holders) in [(withImage, imageHolders), (withoutImage, 0)] {
+            let carrierCount = capabilities.contains(.visual) ? 1 : 0
+            for (messages, carriers) in [(withImage, carrierCount), (withoutImage, 0)] {
                 let follows = trim(capabilities)
                 let sent = await follows.transform(messages)
-                #expect(sent.count == messages.count + holders, "\(capabilities): \(sent.count)")
-                if holders > 0 {
-                    #expect(!KWWKContextTrim.followsToolCalls(sent), "the transcript as sent ends with the holder, after the result")
+                #expect(sent.count == messages.count + carriers, "\(capabilities): \(sent.count)")
+                if carriers > 0 {
+                    #expect(!KWWKContextTrim.followsToolCalls(sent), "sent transcript ends with transient visual carrier")
                 }
-                #expect(follows.takeRequest().followsToolCalls, "\(capabilities), \(holders) holders: a follow-up after tool calls")
-                #expect(follows.takeRequest().followsToolCalls, "kwwk asking again for the same request keeps it")
+                #expect(follows.takeRequest().followsToolCalls, "\(capabilities), \(carriers) carriers: follows tool calls")
+                #expect(follows.takeRequest().followsToolCalls, "kwwk asking again keeps it")
             }
             let first = trim(capabilities)
             _ = await first.transform([user])
@@ -428,10 +437,7 @@ struct FDConvGeneratedImageTests {
         }
     }
 
-    /// Session-level Retry test for the images fix's open point (step 3, commit 3.5): retrying after an image turn, when
-    /// the retried reply generates an image and calls a tool, must pick the same prompt-cache hint as the same Retry
-    /// without images (none). Before the fix, `followsToolCalls` ran after the holder was added, so the follow-up was
-    /// treated as resending the turn and reported a spurious "earlier messages changed" cache reset.
+    /// Session-level Retry test: retrying after an image turn picks the same prompt-cache hints as without images (none).
     @Test(arguments: [true, false]) @MainActor
     func `a retry after an image turn picks the same prompt cache hint as without images`(visual: Bool) async throws {
         let capabilities: Set<ModelCapabilities> = visual ? [.tool, .visual] : [.tool]
@@ -473,19 +479,17 @@ struct FDConvGeneratedImageTests {
         let withImages = try await runRetry(withImages: true)
         #expect(withoutImages.hints.isEmpty, "without images: no cache reset on a clean retry: \(withoutImages.hints)")
         #expect(withImages.hints == withoutImages.hints, "with images (\(visual)): same prompt cache hints as without images: \(withImages.hints)")
-        #expect(String(decoding: withImages.followUp, as: UTF8.self).contains(Self.holder), "the retried follow-up carried the generated-image holder")
+        #expect(!String(decoding: withImages.followUp, as: UTF8.self).contains("Received an image"))
         if visual {
-            #expect(!Self.imageURLs(withImages.followUp).isEmpty, "a vision model receives the holder image on the retried follow-up")
+            #expect(!Self.imageURLs(withImages.followUp).isEmpty, "a vision model receives the generated image on the retried follow-up")
         } else {
-            #expect(Self.imageURLs(withImages.followUp).isEmpty, "a non-vision model receives only the holder text on the retried follow-up")
+            #expect(Self.imageURLs(withImages.followUp).isEmpty, "a non-vision model receives zero image URLs on the retried follow-up")
         }
     }
 
     // MARK: Never Written, Never Lost
 
-    /// A partial image is never written: when kwwk asks again after the connection broke mid-reply (`streamRewind`; the
-    /// run allows the one more attempt FlowDown does not ask for), the image of the broken attempt leaves the screen with
-    /// its half; only the reply that came whole is written, with its own image.
+    /// A partial image of a rewound attempt (`streamRewind`) is dropped from the assistant row and never written.
     @Test @MainActor
     func `the image of an attempt kwwk asks again for is never written`() async throws {
         let restore = S.allowingOneRetry()
@@ -495,64 +499,60 @@ struct FDConvGeneratedImageTests {
         try await S.run(script: Script([.lost(broken), .stream(whole)])) { h in
             try await h.sendAndWait("Draw.")
             #expect(h.script.bodies.count == 2)
-            #expect(h.records == ["user Draw.", "assistant stop Hello.", "user \(Self.holder) +1 image"], "\(h.records)")
-            #expect(h.rows == ["user Draw.", "assistant Hello.", "user \(Self.holder)"], "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(6)])
-            let files = Self.holders(h.store.tree).flatMap(Self.imageBlocks).compactMap(\.fd?.file)
+            #expect(h.records == ["user Draw.", "assistant stop Hello. +1 image"], "\(h.records)")
+            #expect(h.rows == ["user Draw.", "assistant Hello."], "\(h.rows)")
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(6)])
+            let files = Self.assistantImageBlocks(h.store.tree).compactMap(\.fd?.file)
             #expect(files == [ConversationAttachmentFile.fileName(for: Self.stored(6), type: ConversationAttachmentFile.detectType(Self.stored(6)))])
             await h.reopen()
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(6)])
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(6)])
         }
     }
 
-    /// The connection breaks after an image came, and FlowDown does not ask again (one attempt, as today): the image is
-    /// kept in its holder after what arrived of the reply, then the error, as today keeps the holder row it saved as the
-    /// image came.
+    /// Connection drops after an image came: kept natively on the aborted assistant record, followed by the error.
     @Test @MainActor
-    func `a connection that breaks after an image keeps the image`() async throws {
+    func `a connection that breaks after an image keeps the image on the aborted assistant reply`() async throws {
         let broken = [Script.chunk(["role": "assistant", "content": "Hel", "images": [Self.image(5)]])]
         try await S.run(script: Script([.lost(broken), .stream(Script.text("Never sent."))])) { h in
             try await h.sendAndWait("Draw.")
             #expect(h.script.bodies.count == 1)
             let records = h.records
-            #expect(Array(records.prefix(3)) == ["user Draw.", "assistant aborted Hel", "user \(Self.holder) +1 image"], "\(records)")
-            #expect(records.count == 4 && records.last?.hasPrefix("assistant error ") == true, "\(records)")
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(5)])
+            #expect(Array(records.prefix(2)) == ["user Draw.", "assistant aborted Hel +1 image"], "\(records)")
+            #expect(records.count == 3 && records.last?.hasPrefix("assistant error ") == true, "\(records)")
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(5)])
             let rows = h.rows
             await h.reopen()
             #expect(h.rows == rows, "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(5)])
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(5)])
         }
     }
 
     // MARK: Stopped, Crashed
 
-    /// Stopped mid-reply after an image came: what arrived is kept, the text as the stopped record and the image in its
-    /// holder after it (an image alone: its holder only), then today's hint. Today keeps the holder row it saved as the
-    /// image came.
+    /// Stopped mid-reply after an image came: image stays inside the aborted assistant record (whether with text or
+    /// image-only), then the cancel hint. Zero user holder rows.
     @Test(arguments: [true, false]) @MainActor
-    func `stopped after an image: the image is kept after what arrived of the reply`(withText: Bool) async throws {
+    func `stopped after an image: the image is kept on the aborted assistant reply`(withText: Bool) async throws {
         let first = [Script.chunk(["role": "assistant", "content": withText ? "Here" : ""]), Script.chunk(["images": [Self.image(7)]])]
         try await S.run(script: Script([.held(first, then: [Script.chunk([:], finish: "stop"), Script.done])])) { h in
             let finished = h.send("Draw.")
-            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "user \(Self.holder)" }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { !Self.shownAssistantImages(h).isEmpty }
             h.session.cancelCurrentTask {}
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
             let cancelled = FDConvCoverageTests.cancelled
-            let reply = withText ? ["assistant aborted Here"] : []
-            #expect(h.records == ["user Draw."] + reply + ["user \(Self.holder) +1 image", "hint \(cancelled)"], "\(h.records)")
-            let rows = ["user Draw."] + (withText ? ["assistant Here"] : []) + ["user \(Self.holder)", "hint \(cancelled)"]
+            let expectedRecord = withText ? "assistant aborted Here +1 image" : "assistant aborted  +1 image"
+            #expect(h.records == ["user Draw.", expectedRecord, "hint \(cancelled)"], "\(h.records)")
+            let rows = ["user Draw.", withText ? "assistant Here" : "assistant ", "hint \(cancelled)"]
             #expect(h.rows == rows, "\(h.rows)")
             await h.reopen()
             #expect(h.rows == rows, "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(7)])
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(7)])
         }
     }
 
-    /// The app stops mid-reply after an image came (a crash; with `background`, after it went to the background): the
-    /// draft holds the image's holder, its file is in the package already, and the next open writes it after the
-    /// reply's stopped record (or where the reply would go, when only the image came), once. Today's database keeps the
-    /// holder row it saved as the image came, so the image survives a crash on both paths.
+    /// Crash recovery after an image came (with or without text, with or without backgrounding): the draft holds the
+    /// `.image` block inside `draft.reply.content` (`holders == nil`), and the next open writes one aborted assistant
+    /// record carrying the image, once.
     @Test(arguments: [(true, false), (true, true), (false, false), (false, true)]) @MainActor
     func `a crash after an image keeps it on the next open, once`(withText: Bool, background: Bool) async throws {
         let first = [Script.chunk(["role": "assistant", "content": withText ? "Here" : ""]), Script.chunk(["images": [Self.image(8)]])]
@@ -560,14 +560,12 @@ struct FDConvGeneratedImageTests {
         try await S.run(script: script) { h in
             try await h.sendAndWait("Hello.")
             let finished = h.send("Draw.")
-            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "user \(Self.holder)" }
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { !Self.shownAssistantImages(h).isEmpty }
             if background { S.goToBackgroundAndBack() }
-            // What the main thread handed to the conversation's queue reaches the disk first (step 3, commit 3.5).
             try await h.settle()
             let manager = FileManager.default
             let package = h.store.packageURL
             let crashed = manager.temporaryDirectory.appendingPathComponent("crashed-\(UUID().uuidString)", isDirectory: true)
-            // The draft is kept beside the folder of conversations (`Local/ReplyDrafts`), not in the package.
             let draftURL = h.store.replyDraftURL
             let crashedDraft = manager.temporaryDirectory.appendingPathComponent("crashed-draft-\(UUID().uuidString).json", isDirectory: false)
             try manager.copyItem(at: package, to: crashed)
@@ -580,19 +578,21 @@ struct FDConvGeneratedImageTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
 
             var draft = try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: crashedDraft))
-            #expect(draft.holders?.count == 1)
-            #expect((draft.interruptedId != nil) == (background && withText))
+            #expect(draft.holders == nil)
+            let draftImages = draft.reply.content.compactMap { if case let .image(img) = $0 { img } else { nil } }
+            #expect(draftImages.count == 1)
+            #expect((draft.interruptedId != nil) == background)
             draft.launchId = "a-process-that-crashed"
             try JSONEncoder().encode(draft).write(to: draftURL)
             try manager.removeItem(at: package)
             try manager.copyItem(at: crashed, to: package)
 
-            let reply = withText ? ["assistant aborted Here"] : []
-            let expected = ["user Hello.", "assistant stop Hi.", "user Draw."] + reply + ["user \(Self.holder) +1 image"]
+            let expectedReplyRecord = withText ? "assistant aborted Here +1 image" : "assistant aborted  +1 image"
+            let expected = ["user Hello.", "assistant stop Hi.", "user Draw.", expectedReplyRecord]
             await h.reopen()
             #expect(h.records == expected, "\(h.records)")
-            #expect(h.rows == ["user Hello.", "assistant Hi.", "user Draw."] + (withText ? ["assistant Here"] : []) + ["user \(Self.holder)"], "\(h.rows)")
-            #expect(Self.shownImages(h).map { $0.bytes } == [Self.stored(8)])
+            #expect(h.rows == ["user Hello.", "assistant Hi.", "user Draw.", withText ? "assistant Here" : "assistant "], "\(h.rows)")
+            #expect(Self.shownAssistantImages(h).map { $0.bytes } == [Self.stored(8)])
             #expect(!manager.fileExists(atPath: h.store.replyDraftURL.path))
             await h.reopen()
             #expect(h.records == expected, "\(h.records)")
@@ -600,14 +600,118 @@ struct FDConvGeneratedImageTests {
         }
     }
 
+    // MARK: Retry, Previous Versions, Restore, Delete, Delete w/ After
+
+    /// Regenerating (Retry) an image-only assistant reply moves the first image into previous versions (with
+    /// `versionAttachments` returning it), switching restores the first image cleanly, and deleting the reply or
+    /// `deleteCurrentAndAfter` leaves zero orphan image rows.
+    @Test @MainActor
+    func `retry, previous versions restore, delete and delete-after on image-only assistant replies leave zero orphan rows`() async throws {
+        let first = [Script.chunk(["role": "assistant", "content": ""]), Script.chunk(["images": [Self.image(21)]]), Script.chunk([:], finish: "stop"), Script.done]
+        let second = [Script.chunk(["role": "assistant", "content": "Version two caption."]), Script.chunk(["images": [Self.image(22)]]), Script.chunk([:], finish: "stop"), Script.done]
+        let third = [Script.chunk(["role": "assistant", "content": ""]), Script.chunk(["images": [Self.image(23)]]), Script.chunk([:], finish: "stop"), Script.done]
+        try await S.run(script: Script([.stream(first), .stream(second), .stream(third)])) { h in
+            try await h.sendAndWait("Draw something.")
+            let initialReply = try #require(h.session.messages.last { $0.role == .assistant })
+            #expect(initialReply.document.isEmpty && Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(21)])
+
+            // Retry the image-only reply -> second version becomes active, first version enters previousVersions.
+            try await FDConvPromptCacheTests.retry(h, initialReply)
+            try await h.settle()
+            let currentReply = try #require(h.session.messages.last { $0.role == .assistant })
+            #expect(currentReply.document == "Version two caption.")
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(22)])
+            let versions = h.session.previousVersions(of: currentReply)
+            #expect(versions.count == 1 && versions[0].document.isEmpty, "\(versions)")
+            let versionMap = h.session.versionAttachments(for: currentReply.objectId)
+            #expect(versionMap[versions[0].id]?.map(\.imageRepresentation) == [Self.stored(21)], "previous version exposes its image attachment")
+
+            // Restore the image-only previous version -> first image returns, second version enters previousVersions.
+            h.session.restorePreviousVersion(id: versions[0].id, for: currentReply.objectId)
+            try await h.settle()
+            let restored = try #require(h.session.messages.last { $0.role == .assistant })
+            #expect(restored.document.isEmpty && Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(21)])
+            let afterRestoreVersions = h.session.previousVersions(of: restored)
+            #expect(afterRestoreVersions.count == 1 && afterRestoreVersions[0].document == "Version two caption.")
+
+            // Add a second turn with an image-only reply, then delete that reply -> zero orphan rows remain.
+            try await h.sendAndWait("Draw another.")
+            let secondTurnReply = try #require(h.session.messages.last { $0.role == .assistant })
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(21), Self.stored(23)])
+            h.session.delete(messageIdentifier: secondTurnReply.objectId)
+            try await h.settle()
+            #expect(h.rows == ["user Draw something.", "assistant ", "user Draw another."], "\(h.rows)")
+            #expect(Self.shownAssistantImages(h).map(\.bytes) == [Self.stored(21)])
+
+            // Delete w/ After from the first user prompt -> conversation is completely empty, zero orphan image rows.
+            let firstUser = try #require(h.session.messages.first { $0.role == .user })
+            h.session.deleteCurrentAndAfter(messageIdentifier: firstUser.objectId)
+            try await h.settle()
+            #expect(h.session.messages.isEmpty && Self.shownAssistantImages(h).isEmpty && Self.userHolders(h.store.tree).isEmpty)
+        }
+    }
+
+    // MARK: Tool-Returned Images On 6.0
+
+    /// A tool returning an image in a live 6.0 session stores the image natively inside `PIToolResultMessage.content`,
+    /// attaches it to the `toolHint` row (never creating a user holder row), persists across reopen, sends the image to
+    /// `.visual` models on follow-up and subsequent turns, and omits image bytes for non-`.visual` models.
+    @Test(arguments: [true, false]) @MainActor
+    func `tool-returned image: stored natively in PIToolResultMessage, attached to toolHint, zero user holder row`(visual: Bool) async throws {
+        let snapshotTool = PromptCacheTools.snapshot
+        let call: [String: Any] = ["index": 0, "id": "call_snap", "type": "function", "function": ["name": "snapshot", "arguments": #"{"reason":"Capture image"}"#]]
+        let calling = [Script.chunk(["role": "assistant", "content": "Taking a snapshot."]), Script.chunk(["tool_calls": [call]]), Script.chunk([:], finish: "tool_calls"), Script.done]
+        let script = Script([.stream(calling), .stream(Script.text("Captured the snapshot.")), .stream(Script.text("Looks good."))])
+        let capabilities: Set<ModelCapabilities> = visual ? [.tool, .visual] : [.tool]
+        try await S.run(tools: [snapshotTool], capabilities: capabilities, script: script) { h in
+            try await h.sendAndWait("Take a snapshot.", tools: true)
+            #expect(Self.userHolders(h.store.tree).isEmpty, "zero user holder rows for tool images")
+            #expect(Self.toolResultImageBlocks(h.store.tree).count == 1)
+            #expect(h.records == [
+                "user Take a snapshot.", "system", "assistant toolUse Taking a snapshot. calls call_snap",
+                "toolResult call_snap Collected 1 attachments from tool snapshot. +1 image",
+                "assistant stop Captured the snapshot.",
+            ], "\(h.records)")
+            let toolRow = try #require(h.session.messages.first { $0.role == .toolHint })
+            #expect(h.session.attachments(for: toolRow.objectId).count == 1)
+            #expect(Self.shownToolImages(h).count == 1)
+            #expect(h.session.messages.filter { $0.role == .user }.count == 1, "only the real user prompt")
+
+            // Follow-up request carried the tool image for `.visual` models only.
+            let bodies = h.script.bodies
+            try #require(bodies.count == 2)
+            #expect(Self.imageURLs(bodies[1]).count == (visual ? 1 : 0))
+
+            // Reopen from disk -> tool image still attached to toolHint row, zero user holder rows.
+            let expectedBytes = try #require(Self.shownToolImages(h).first?.bytes)
+            await h.reopen()
+            #expect(Self.shownToolImages(h).map(\.bytes) == [expectedBytes])
+            #expect(h.session.messages.filter { $0.role == .user }.count == 1)
+
+            // Next turn after reopen continues and still carries the tool image for `.visual` only.
+            try await h.sendAndWait("Describe it.", tools: true)
+            let next = try #require(h.script.bodies.last)
+            #expect(Self.imageURLs(next).count == (visual ? 1 : 0))
+            #expect(try WireJSON.continues(bodies[1], into: next), "next turn continues follow-up byte for byte")
+
+            if visual {
+                // Export native tool-image package + projection dump for fdconv_pi_compat.ts.
+                let exportRoot = FDConv.outputDirectory("assistant-images")
+                let target = exportRoot.appendingPathComponent("tool-image", isDirectory: true).appendingPathComponent(h.store.packageURL.lastPathComponent, isDirectory: true)
+                try? FileManager.default.removeItem(at: target)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: h.store.packageURL, to: target)
+                try FDConv.writeProjectionDump(ConversationTree(data: Data(contentsOf: h.store.jsonlURL)), packageURL: target)
+            }
+        }
+    }
+
     // MARK: Gemini
 
-    /// Gemini's `inlineData` images as kwwk decodes them at the pin (`GoogleGeminiProvider`; FlowDown sends no model through
-    /// it yet, its cloud models are chat completions or Responses): a part with an image is an image block that keeps the
-    /// part's signature, a draft drawn while thinking (`thought: true`) is never one. Such a block is kept with the bytes
-    /// today keeps, and sent as its holder sends it.
+    /// Gemini's `inlineData` images as kwwk decodes them: thought drafts are ignored, real images are kept with their
+    /// signature, and request projection emits only the transient `user([image_url])` carrier (no `"Received an image"`).
     @Test
-    func `Gemini inline images: decoded by kwwk, drafts left out, kept and sent as a holder`() async throws {
+    func `Gemini inline images: decoded by kwwk, drafts left out, projected as transient visual carrier`() async throws {
         let png = Self.png(9)
         let chunk: [String: Any] = [
             "candidates": [[
@@ -631,12 +735,12 @@ struct FDConvGeneratedImageTests {
 
         let transcript: [KWWKAI.Message] = [.user(KWWKAI.UserMessage(text: "Draw.", timestamp: 1)), .assistant(message), .user(KWWKAI.UserMessage(text: "Thanks.", timestamp: 3))]
         let sent = await KWWKRequestPasses.replacingGeneratedImages(transcript, capabilities: [.visual])
-        guard sent.count == 5, case let .assistant(reply) = sent[1], case let .user(image) = sent[2], case let .user(text) = sent[3] else {
+        guard sent.count == 4, case let .assistant(reply) = sent[1], case let .user(carrier) = sent[2], case let .user(thanks) = sent[3] else {
             Issue.record("unexpected transcript \(sent)")
             return
         }
         #expect(reply.content == [.text(KWWKAI.TextContent(text: "Here it is."))])
-        #expect(image.content == [.image(KWWKAI.ImageContent(data: Self.stored(9).base64EncodedString(), mimeType: "image/png"))])
-        #expect(text.content == [.text(KWWKAI.TextContent(text: Self.holder))])
+        #expect(carrier.content == [.image(KWWKAI.ImageContent(data: Self.stored(9).base64EncodedString(), mimeType: "image/png"))])
+        #expect(thanks.content == [.text(KWWKAI.TextContent(text: "Thanks."))])
     }
 }

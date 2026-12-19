@@ -123,6 +123,8 @@ extension MessageListView.Entry {
     var isUser: Bool { if case .userContent = self { true } else { false } }
     var isHint: Bool { if case .hint = self { true } else { false } }
     var activity: MessageListView.ActivitySummary? { if case let .activity(s) = self { s } else { nil } }
-    var aiReply: MessageListView.MessageRepresentation? { if case let .aiContent(_, r) = self { r } else { nil } }
+    var aiReply: MessageListView.MessageRepresentation? { if case let .aiContent(_, r, _) = self { r } else { nil } }
+    var aiAttachments: MessageListView.Attachments? { if case let .aiContent(_, _, a) = self { a } else { nil } }
+    var toolAttachments: MessageListView.Attachments? { if case let .toolAttachments(_, a) = self { a } else { nil } }
     var errorDescription: String? { if case let .error(_, _, d) = self { d } else { nil } }
 }

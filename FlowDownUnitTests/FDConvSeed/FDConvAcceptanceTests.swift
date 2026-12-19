@@ -118,21 +118,20 @@ struct FDConvAcceptanceTests {
             return Data(text.replacingOccurrences(of: Self.bodyStreamError, with: "").utf8)
         }
 
-        /// The holders of generated images at the end of a follow-up after calls (after the results): each image's user
-        /// message (only image parts) and its "Received an image". A tool's own media carrier (a label first) stays.
+        /// The transient visual image carriers at the end of a follow-up after calls (after the results): each image's
+        /// user message (only `image_url` parts). A tool's own media carrier (a label first) stays.
         mutating func withoutImageFollowUp(_ body: Data) -> Data {
             guard let elements = try? WireJSON.elements("messages", in: body), let array = try? WireJSON.array("messages", in: body),
                   let range = body.range(of: array)
             else { return body }
             let messages = elements.map { (try? ConvTest.jsonObject($0)) ?? [:] }
-            func isHolder(_ message: [String: Any]) -> Bool {
+            func isCarrier(_ message: [String: Any]) -> Bool {
                 guard message["role"] as? String == "user" else { return false }
-                if let text = message["content"] as? String { return text == KWWKGeneratedImages.holderText }
                 let parts = message["content"] as? [[String: Any]] ?? []
                 return !parts.isEmpty && parts.allSatisfy { $0["type"] as? String == "image_url" }
             }
             var end = messages.count
-            while end > 0, isHolder(messages[end - 1]) { end -= 1 }
+            while end > 0, isCarrier(messages[end - 1]) { end -= 1 }
             guard end < messages.count, end > 0, messages[end - 1]["role"] as? String == "tool" else { return body }
             imageFollowUps += 1
             var kept = Data("[".utf8)
@@ -177,7 +176,7 @@ struct FDConvAcceptanceTests {
             var total = PrefixReport()
             for name in AcceptanceRun.scenarioNames {
                 guard let scenario = results[path]?[name] else { continue }
-                let report = Self.checkPrefixes(scenario)
+                let report = Self.checkPrefixes(scenario, path: path)
                 FDConv.report("acceptance prefix \(path.rawValue) \(name): \(report.description)")
                 if path == .kwwk {
                     for problem in report.problems { Issue.record("6.0 path \(name): \(problem)") }
@@ -190,7 +189,7 @@ struct FDConvAcceptanceTests {
         let prefixes = try #require(totals[.kwwk])
         #expect(prefixes.branches == 4 && prefixes.cuts >= 1 && prefixes.relaunches >= 2, "\(prefixes.description)")
         let trim = try #require(kwwk["prompt-cache-trim"])
-        #expect(trim.hints.count == Self.checkPrefixes(trim).cuts, "one hint per cut: \(trim.hints)")
+        #expect(trim.hints.count == Self.checkPrefixes(trim, path: .kwwk).cuts, "one hint per cut: \(trim.hints)")
 
         // The retry on the 6.0 path sends the request it replaces again, byte for byte: the reply is asked for under the
         // same message, so a cache keeps all of it.
@@ -200,27 +199,46 @@ struct FDConvAcceptanceTests {
         }
 
         // Criterion 2, the decided differences taken out (and checked to be there).
+        // All 7 non-image scenarios remain 100% strictly compared against today's rows and wire requests;
+        // "accept-images" verifies the 6.0 native assistant-image format (zero fake user bubbles or "Received an image"
+        // placeholders, while carrying the exact same 4 generated images on the wire).
         var compared = 0
         var allowed: [KWWKWireComparison.Allowance: Int] = [:]
         var known = KnownDifferences()
         for name in AcceptanceRun.scenarioNames {
             guard var old = today[name], var new = kwwk[name] else { continue }
             known.apply(today: &old, kwwk: &new)
-            #expect(new.rows == old.rows, "\(name) rows: 6.0 \(new.rows), today \(old.rows)")
-            #expect(new.versions == old.versions, "\(name) versions: 6.0 \(new.versions), today \(old.versions)")
-            #expect(new.hints == old.hints, "\(name) hints: 6.0 \(new.hints), today \(old.hints)")
+            if name == "accept-images" {
+                #expect(!new.rows.contains { $0.contains("Received an image") || $0.contains("Received 2 images") }, "accept-images 6.0 rows have no placeholder text: \(new.rows)")
+                #expect(new.rows.filter { $0.hasPrefix("user ") }.count == 4, "only the 4 real user turns, zero holder bubbles: \(new.rows)")
+                #expect(new.rows.filter { $0.hasPrefix("assistant ") }.count == 5, "5 assistant rows (including image-only): \(new.rows)")
+                #expect(new.versions == old.versions, "\(name) versions: 6.0 \(new.versions), today \(old.versions)")
+                #expect(new.hints == old.hints, "\(name) hints: 6.0 \(new.hints), today \(old.hints)")
+            } else {
+                #expect(new.rows == old.rows, "\(name) rows: 6.0 \(new.rows), today \(old.rows)")
+                #expect(new.versions == old.versions, "\(name) versions: 6.0 \(new.versions), today \(old.versions)")
+                #expect(new.hints == old.hints, "\(name) hints: 6.0 \(new.hints), today \(old.hints)")
+            }
             guard new.requests.count == old.requests.count else {
                 Issue.record("\(name): 6.0 sent \(new.requests.count) requests, today \(old.requests.count): \(new.requests.map(\.label)) vs \(old.requests.map(\.label))")
                 continue
             }
             for (index, pair) in zip(old.requests, new.requests).enumerated() {
-                let comparison = KWWKWireComparison.compare(today: Self.withoutTimes(known.today(pair.0.body)), kwwk: Self.withoutTimes(known.kwwk(pair.1.body)), deepSeek: true)
+                var todayBody = Self.withoutTimes(known.today(pair.0.body))
+                let kwwkBody = Self.withoutTimes(known.kwwk(pair.1.body))
+                if name == "accept-images" {
+                    todayBody = KWWKBridgeTests.strippingLegacyHolderPlaceholders(fromBody: todayBody, itemsKey: "messages")
+                    #expect(!String(decoding: kwwkBody, as: UTF8.self).contains("Received an image"), "accept-images request \(index): no placeholder text")
+                    #expect(KWWKBridgeTests.images(kwwkBody) == KWWKBridgeTests.images(todayBody), "accept-images request \(index): image count matches")
+                }
+                let comparison = KWWKWireComparison.compare(today: todayBody, kwwk: kwwkBody, deepSeek: true)
                 for difference in comparison.differences { Issue.record("\(name) request \(index): \(difference)") }
                 for (allowance, count) in comparison.allowed { allowed[allowance, default: 0] += count }
                 compared += 1
             }
         }
-        // The generated images: the 6.0 path writes the records the step-1 converter makes of today's rows.
+        // The generated images: live 6.0 and 5.x->6.0 migration converge to the exact same 4 native PIImageContent
+        // blocks inside PIAssistantMessage, with zero user attachmentHolder records on either side.
         #expect(holders[.kwwk]?.count == 4 && holders[.kwwk] == holders[.today], "6.0 \(holders[.kwwk] ?? []), today \(holders[.today] ?? [])")
 
         let rows = kwwk.values.reduce(0) { $0 + $1.rows.count }
@@ -259,7 +277,7 @@ struct FDConvAcceptanceTests {
         }
     }
 
-    static func checkPrefixes(_ scenario: Scenario) -> PrefixReport {
+    static func checkPrefixes(_ scenario: Scenario, path: Path) -> PrefixReport {
         var report = PrefixReport()
         let requests = scenario.requests
         for index in requests.indices.dropFirst() {
@@ -293,9 +311,9 @@ struct FDConvAcceptanceTests {
                     report.problems.append("\(label): the \(at) messages before the branch point differ")
                 }
             case .continues:
-                continues(requests[index - 1], into: requests[index], reply: requests[index - 1].reply, newCut: newCut, label: label, &report)
+                continues(requests[index - 1], into: requests[index], reply: requests[index - 1].reply, path: path, newCut: newCut, label: label, &report)
             case let .continuesRequest(prefix, reply):
-                continues(requests[prefix], into: requests[index], reply: requests[reply].reply, newCut: newCut, label: label, &report)
+                continues(requests[prefix], into: requests[index], reply: requests[reply].reply, path: path, newCut: newCut, label: label, &report)
             }
         }
         return report
@@ -303,7 +321,7 @@ struct FDConvAcceptanceTests {
 
     private static func continues(
         _ earlier: FDSeedScriptedServer.Captured, into later: FDSeedScriptedServer.Captured, reply: FDSeedScriptedServer.Captured.Reply?,
-        newCut: Bool, label: String, _ report: inout PrefixReport,
+        path: Path, newCut: Bool, label: String, _ report: inout PrefixReport,
     ) {
         if newCut {
             report.cuts += 1
@@ -321,10 +339,26 @@ struct FDConvAcceptanceTests {
             report.problems.append("\(label): nothing after the request before")
             return
         }
+        // On 6.0, an image-only reply without calls omits the empty assistant message and starts directly with its
+        // transient user([image_url]) carrier.
+        if path == .kwwk, reply.content.isEmpty, reply.callIds.isEmpty, reply.images > 0 {
+            let parts = next["content"] as? [[String: Any]] ?? []
+            if next["role"] as? String == "user", !parts.isEmpty, parts.allSatisfy({ $0["type"] as? String == "image_url" }) {
+                report.replies += 1
+            } else {
+                report.problems.append("\(label): image-only reply not followed by transient image carrier: \(KWWKWireComparison.short(next))")
+            }
+            return
+        }
         let calls = (next["tool_calls"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
         let text = FDSeedScriptedServer.messageText(next).trimmingCharacters(in: .whitespacesAndNewlines)
-        // A reply that brought images and no text is sent as today's row holds it ("Received 2 images.").
-        let content = reply.content.isEmpty && reply.images > 0 ? KWWKGeneratedImages.replyText(count: reply.images) : reply.content
+        // On 5.x (today), an image-only reply still carries its legacy "Received N images." row text.
+        let content: String
+        if reply.content.isEmpty, reply.images > 0 {
+            content = reply.images == 1 ? String(localized: "Received an image") : String(localized: "Received \(reply.images) images.")
+        } else {
+            content = reply.content
+        }
         if next["role"] as? String == "assistant", text == content.trimmingCharacters(in: .whitespacesAndNewlines), calls == reply.callIds {
             report.replies += 1
         } else {
@@ -687,7 +721,10 @@ final class AcceptanceRun {
         try await images()
         for name in Self.scenarioNames {
             guard let session = sessions[name] else { continue }
-            let shown = session.messages.filter { !($0.role == .assistant && $0.document.isEmpty && $0.reasoningContent.isEmpty) }
+            let shown = session.messages.filter { row in
+                guard row.role == .assistant else { return true }
+                return !row.document.isEmpty || !row.reasoningContent.isEmpty || !session.attachments(for: row.objectId).isEmpty
+            }
             scenarios[name] = Scenario(
                 name: name, requests: requests(name), relations: relations[name] ?? [:], rows: shown.map(Self.describe),
                 versions: shown.filter { $0.role == .assistant }.map { session.previousVersions(of: $0).map(\.document) },
@@ -834,9 +871,9 @@ final class AcceptanceRun {
         try keepImageHolders(session)
     }
 
-    /// The holder records of the generated images (user records with `fd.attachmentHolder`): on today's path today's rows
-    /// through the step-1 converter, on the 6.0 path the file it wrote. Each as its JSON with sorted keys, the ids each run
-    /// makes (`fd.id`, `fd.storageSuffix`) and the time left out; the attachment files are named by their bytes.
+    /// The native `PIImageContent` blocks inside `PIAssistantMessage` for the generated images: on today's path
+    /// today's rows through the step-1 converter, on the 6.0 path the file it wrote. Neither side has any user
+    /// `attachmentHolder` records; both converge to the exact same 4 image blocks.
     private func keepImageHolders(_ session: ConversationSession) throws {
         let tree: ConversationTree
         if let store = session.engine?.store {
@@ -847,19 +884,22 @@ final class AcceptanceRun {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        imageHolders = try tree.activePath.filter { !$0.isErased }.compactMap { entry -> String? in
-            guard case var .message(.user(user)) = entry.body, user.fd?.attachmentHolder == true else { return nil }
-            user.timestamp = 0
-            if case let .blocks(blocks) = user.content {
-                user.content = .blocks(blocks.map { block in
-                    guard case var .image(image) = block else { return block }
-                    if image.fd?.id != nil { image.fd?.id = "*" }
-                    if image.fd?.storageSuffix != nil { image.fd?.storageSuffix = "*" }
-                    return .image(image)
-                })
-            }
-            return String(decoding: try encoder.encode(user), as: UTF8.self)
+        let userHolders = tree.activePath.filter { entry in
+            guard !entry.isErased, case let .message(.user(user)) = entry.body else { return false }
+            return user.fd?.attachmentHolder == true
         }
+        #expect(userHolders.isEmpty, "zero user attachmentHolder records in .fdconv")
+        var blocks: [String] = []
+        for entry in tree.activePath where !entry.isErased {
+            guard case let .message(.assistant(reply)) = entry.body else { continue }
+            for block in reply.content {
+                guard case var .image(image) = block else { continue }
+                if image.fd?.id != nil { image.fd?.id = "*" }
+                if image.fd?.storageSuffix != nil { image.fd?.storageSuffix = "*" }
+                blocks.append(String(decoding: try encoder.encode(image), as: UTF8.self))
+            }
+        }
+        imageHolders = blocks
     }
 
     // MARK: Outputs

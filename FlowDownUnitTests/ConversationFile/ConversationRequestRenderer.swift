@@ -86,13 +86,16 @@ struct ConversationRequestRenderer {
                     continue
                 }
                 let document = Self.assistantDocument(of: message)
-                guard !document.isEmpty else { continue }
                 let reasoning = Self.thinking(of: message).nilIfEmpty
-                if message["fd"]?["placeholder"] != nil, Self.replaysStoredCall(items, after: index) {
-                    if let reasoning { output.append(.assistant(content: nil, reasoning: reasoning)) }
-                    continue
+                let media = await attachmentMessages(of: message)
+                if !document.isEmpty {
+                    if message["fd"]?["placeholder"] != nil, Self.replaysStoredCall(items, after: index) {
+                        if let reasoning { output.append(.assistant(content: nil, reasoning: reasoning)) }
+                    } else {
+                        output.append(.assistant(content: .text(document), reasoning: reasoning))
+                    }
                 }
-                output.append(.assistant(content: .text(document), reasoning: reasoning))
+                output.append(contentsOf: media)
             default:
                 continue
             }
@@ -105,12 +108,14 @@ struct ConversationRequestRenderer {
     private func groupReplay(_ message: ConversationJSON, calls: [ConversationJSON], group _: String, results: [String: ConversationJSON], holders: [ConversationJSON], sent: inout Set<String>) async -> [ChatRequestBody.Message] {
         var toolCalls: [ChatRequestBody.Message.ToolCall] = []
         var toolMessages: [ChatRequestBody.Message] = []
+        var resultMedia: [ChatRequestBody.Message] = []
         for call in calls {
             guard let request = Self.request(of: call) else { continue }
             toolCalls.append(.init(id: request.id, function: .init(name: request.name, arguments: request.args), extraFields: Self.extraFields(of: call)))
             if let result = results[request.id] {
                 sent.insert(request.id)
                 toolMessages.append(.tool(content: .text(Self.text(of: result)), toolCallID: request.id))
+                resultMedia.append(contentsOf: await attachmentMessages(of: result))
             }
         }
         let isPlaceholder = message["fd"]?["placeholder"] != nil
@@ -118,7 +123,9 @@ struct ConversationRequestRenderer {
         let content: ChatRequestBody.Message.MessageContent<String, [String]>? = isPlaceholder || document.nilIfEmpty == nil ? nil : .text(document)
         var replay: [ChatRequestBody.Message] = [.assistant(content: content, toolCalls: toolCalls, reasoning: Self.thinking(of: message).nilIfEmpty)]
         replay.append(contentsOf: toolMessages)
+        replay.append(contentsOf: resultMedia)
         for holder in holders { replay.append(contentsOf: await attachmentMessages(of: holder)) }
+        replay.append(contentsOf: await attachmentMessages(of: message))
         return replay
     }
 
@@ -131,6 +138,7 @@ struct ConversationRequestRenderer {
             if let result = results[stored.id] {
                 sent.insert(stored.id)
                 replay.append(.tool(content: .text(Self.text(of: result)), toolCallID: request.id))
+                replay.append(contentsOf: await attachmentMessages(of: result))
             }
         }
         return replay
@@ -178,7 +186,8 @@ struct ConversationRequestRenderer {
     static func text(of message: ConversationJSON) -> String {
         switch message["content"] {
         case let .string(text): return text
-        case let .array(blocks): return blocks.filter { $0["type"]?.stringValue == "text" }.compactMap { $0["text"]?.stringValue }.joined()
+        case let .array(blocks):
+            return blocks.filter { $0["type"]?.stringValue == "text" && $0["fd"]?["kind"] == nil }.compactMap { $0["text"]?.stringValue }.joined()
         default: return ""
         }
     }
@@ -187,12 +196,22 @@ struct ConversationRequestRenderer {
         (message["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "thinking" }.compactMap { $0["thinking"]?.stringValue }.joined()
     }
 
+    static func hasAttachments(of message: ConversationJSON) -> Bool {
+        (message["content"]?.arrayValue ?? []).contains { block in
+            switch (block["type"]?.stringValue, block["fd"]?["kind"]?.stringValue) {
+            case ("image", _): return block["fd"] != nil || !(block["data"]?.stringValue ?? "").isEmpty
+            case ("text", "audio"), ("text", "document"): return true
+            default: return false
+            }
+        }
+    }
+
     /// The row's document: the text blocks, or the placeholder text kept in `fd.placeholder`; a reasoning-only reply
-    /// gets the in-memory "Empty message." of `refreshContentsFromDatabase`.
+    /// gets the in-memory "Empty message." of `refreshContentsFromDatabase` (unless it carries attachments).
     static func assistantDocument(of message: ConversationJSON) -> String {
         if let placeholder = message["fd"]?["placeholder"]?.stringValue { return placeholder }
         let text = text(of: message)
-        if text.nilIfEmpty == nil, !thinking(of: message).isEmpty { return String(localized: "Empty message.") }
+        if text.nilIfEmpty == nil, !thinking(of: message).isEmpty, !hasAttachments(of: message) { return String(localized: "Empty message.") }
         return text
     }
 

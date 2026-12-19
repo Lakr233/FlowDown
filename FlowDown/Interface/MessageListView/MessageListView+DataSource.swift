@@ -6,7 +6,8 @@ extension MessageListView {
     enum Entry: Identifiable, Hashable {
         case userContent(Message.ID, MessageRepresentation, Attachments)
         case activity(ActivitySummary)
-        case aiContent(Message.ID, MessageRepresentation)
+        case toolAttachments(Message.ID, Attachments)
+        case aiContent(Message.ID, MessageRepresentation, Attachments)
         case error(Message.ID, MessageRepresentation, String)
         case hint(String, String)
         case activityReporting(String)
@@ -15,7 +16,8 @@ extension MessageListView {
             switch self {
             case let .userContent(_, message, _): "UserContent.\(message.id)"
             case let .activity(summary): summary.id
-            case let .aiContent(_, message): "AiContent.\(message.id)"
+            case let .toolAttachments(id, _): "ToolAttachments.\(id)"
+            case let .aiContent(_, message, _): "AiContent.\(message.id)"
             case let .error(_, message, _): "Error.\(message.id)"
             case let .hint(id, _): "Hint.\(id)"
             case .activityReporting: "ActivityReporting"
@@ -71,6 +73,10 @@ extension MessageListView {
 
         var summary: ActivitySummary?
         var newestCall: Message?
+        var pendingToolAttachments: [(Message.ID, [Attachments.Item])] = []
+        func attachmentItems(for messageID: Message.ID) -> [Attachments.Item] {
+            session.attachments(for: messageID).compactMap { UUID(uuidString: $0.id) != nil ? $0.editorAttachment : nil }
+        }
         func decodeReason(for message: Message) -> String? {
             toolReasons.reason(for: message) { session.decodeToolRequestFromToolMessage($0)?.args }
         }
@@ -85,18 +91,23 @@ extension MessageListView {
             summary?.thinkingDuration += thinkingDuration
         }
         func endSummary() {
-            guard var finished = summary else { return }
-            if !finished.isRunning { finished.settleSearches() }
-            entries.append(.activity(finished))
-            summary = nil
-            newestCall = nil
+            if var finished = summary {
+                if !finished.isRunning { finished.settleSearches() }
+                entries.append(.activity(finished))
+                summary = nil
+                newestCall = nil
+            }
+            for (id, items) in pendingToolAttachments {
+                entries.append(.toolAttachments(id, .init(items: items)))
+            }
+            pendingToolAttachments.removeAll()
         }
 
         for message in messages {
             switch message.role {
             case .user:
                 endSummary()
-                let items = session.attachments(for: message.objectId).compactMap { UUID(uuidString: $0.id) != nil ? $0.editorAttachment : nil }
+                let items = attachmentItems(for: message.objectId)
                 if !items.isEmpty || !message.document.isEmpty {
                     checkAddDateHint(message.creation)
                     entries.append(.userContent(message.objectId, .init(from: message), .init(items: items)))
@@ -105,22 +116,26 @@ extension MessageListView {
             case .assistant:
                 let reasoning = message.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
                 var content = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !reasoning.isEmpty, isEmptyReplyPlaceholder(content, of: message) { content = "" }
+                let items = attachmentItems(for: message.objectId)
+                if (!reasoning.isEmpty || !items.isEmpty), isEmptyReplyPlaceholder(content, of: message) { content = "" }
                 if !reasoning.isEmpty { fold(.thought(message.objectId, text: reasoning), of: message, thinkingDuration: message.thinkingDuration) }
-                if !content.isEmpty {
+                if !content.isEmpty || !items.isEmpty {
                     endSummary()
                     checkAddDateHint(message.creation)
                     var rep = MessageRepresentation(from: message)
+                    rep.content = content
                     rep.isStreaming = message.objectId == streamingMessageID
                     rep.previousVersionCount = session.previousVersions(of: message).count
-                    if let description = ReplyErrorDocument.description(in: content, isStreaming: rep.isStreaming) {
+                    if !content.isEmpty, items.isEmpty, let description = ReplyErrorDocument.description(in: content, isStreaming: rep.isStreaming) {
                         entries.append(.error(message.objectId, rep, description))
                     } else {
-                        entries.append(.aiContent(message.objectId, rep))
+                        entries.append(.aiContent(message.objectId, rep, .init(items: items)))
                     }
                 }
             case .webSearch:
                 fold(.webSearch(message.objectId, status: message.webSearchStatus, isInterrupted: false), of: message)
+                let items = attachmentItems(for: message.objectId)
+                if !items.isEmpty { pendingToolAttachments.append((message.objectId, items)) }
             case .hint:
                 endSummary()
                 checkAddDateHint(message.creation)
@@ -128,6 +143,8 @@ extension MessageListView {
             case .toolHint:
                 fold(.tool(message.objectId, status: message.toolStatus), of: message)
                 newestCall = message
+                let items = attachmentItems(for: message.objectId)
+                if !items.isEmpty { pendingToolAttachments.append((message.objectId, items)) }
                 if showsSteps {
                     if let reason = decodeReason(for: message) { summary?.reasons[message.objectId] = reason }
                 } else if message.toolStatus.state == ToolCallState.running,

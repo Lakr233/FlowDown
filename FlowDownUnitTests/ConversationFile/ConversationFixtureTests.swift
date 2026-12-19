@@ -112,17 +112,47 @@ struct ConversationFixtureTests {
         var byId: [String: ConversationLine] = [:]
         for line in contents.lines { if let id = line.id { byId[id] = line } }
         #expect(byId.count == contents.lines.count, "ids are unique", sourceLocation: sourceLocation)
+        let activeHolderIds = Set(snapshot.messages.compactMap { row -> String? in
+            guard !row.removed, row.role == "user",
+                  let data = row.metadata,
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  dict["attachment_holder"] as? Bool == true
+            else { return nil }
+            return row.objectId
+        })
         for row in snapshot.messages {
+            if activeHolderIds.contains(row.objectId) {
+                if let line = byId[row.objectId.lowercased()] {
+                    // Standalone orphan holder becomes an assistant record, never a user attachmentHolder.
+                    #expect(line.json["message"]?["role"]?.stringValue == "assistant", "\(snapshot.conversation.title): standalone holder \(row.objectId)", sourceLocation: sourceLocation)
+                }
+                continue
+            }
             guard let line = byId[row.objectId.lowercased()] else {
                 Issue.record("\(snapshot.conversation.title): no record for \(row.role) \(row.objectId)", sourceLocation: sourceLocation)
                 continue
             }
             #expect(line.isErased == row.removed, "\(snapshot.conversation.title): \(row.role) \(row.objectId)", sourceLocation: sourceLocation)
         }
+        for line in contents.lines where !line.isErased {
+            let isUserHolder = line.json["message"]?["role"]?.stringValue == "user"
+                && line.json["message"]?["fd"]?["attachmentHolder"]?.boolValue == true
+            #expect(!isUserHolder, "\(snapshot.conversation.title): active user holder remained: \(line.id ?? "")", sourceLocation: sourceLocation)
+        }
         let removedMessages = Set(snapshot.messages.filter(\.removed).map(\.objectId))
         for attachment in snapshot.attachments where !attachment.removed && !removedMessages.contains(attachment.messageId) {
-            guard ["image", "audio", "text"].contains(attachment.type), let owner = byId[attachment.messageId.lowercased()] else { continue }
-            let block = (owner.json["message"]?["content"]?.arrayValue ?? []).first { $0["fd"]?["id"]?.stringValue == attachment.objectId }
+            guard ["image", "audio", "text"].contains(attachment.type) else { continue }
+            let block: ConversationJSON?
+            if activeHolderIds.contains(attachment.messageId) {
+                block = contents.lines.filter { !$0.isErased }.compactMap { line -> ConversationJSON? in
+                    guard let role = line.json["message"]?["role"]?.stringValue, role == "assistant" || role == "toolResult" else { return nil }
+                    return (line.json["message"]?["content"]?.arrayValue ?? []).first { $0["fd"]?["id"]?.stringValue == attachment.objectId }
+                }.first
+            } else if let owner = byId[attachment.messageId.lowercased()] {
+                block = (owner.json["message"]?["content"]?.arrayValue ?? []).first { $0["fd"]?["id"]?.stringValue == attachment.objectId }
+            } else {
+                continue
+            }
             #expect(block != nil, "\(snapshot.conversation.title): attachment \(attachment.name)", sourceLocation: sourceLocation)
             let expected = attachment.type == "text" ? Data(attachment.representedDocument.utf8) : attachment.imageRepresentation
             if let file = block?["fd"]?["file"]?.stringValue {
@@ -190,6 +220,10 @@ struct ConversationFixtureTests {
         var keyOrderOnly = 0
         var skipped: [String] = []
         var mismatches: [String] = []
+        // Only these two seed conversations carry legacy ungrouped attachment holders whose fake text messages
+        // ("Received an image", "Collected 1 attachments from tool ...") are intentionally removed in 6.0; all other
+        // 27/29 seed conversations (including "Seed parallel-tools") remain 100% strictly byte-for-byte identical.
+        let refactoredHolderSeeds: Set<String> = ["Seed generated-image", "Seed legacy-tool-rows"]
         for id in try fixture.storage.legacyConversationIdentifiers() {
             guard let snapshot = try fixture.storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
             // `buildInitialRequestMessages` asserts on a user row without text that no tool group replays, and on an
@@ -201,8 +235,22 @@ struct ConversationFixtureTests {
             let result = try await ConversationRequestParityTests.compare("seed-\(compared)", snapshot)
             compared += 1
             keyOrderOnly += result.keyOrderOnly
-            for mismatch in result.mismatches {
-                mismatches.append("\(snapshot.conversation.title): \(mismatch)")
+            if refactoredHolderSeeds.contains(snapshot.conversation.title) {
+                let directory = FDConv.outputDirectory("parity").appendingPathComponent("seed-\(compared - 1)", isDirectory: true)
+                for configuration in ConversationRequestParityTests.Configuration.all {
+                    let appBytes = try Data(contentsOf: directory.appendingPathComponent("\(configuration).app.json"))
+                    let fileBytes = try Data(contentsOf: directory.appendingPathComponent("\(configuration).file.json"))
+                    let strippedApp = Self.strippingLegacyHolderPlaceholders(from: ConversationRequestParityTests.elements(appBytes, sortingSearchResultKeys: true))
+                    let fileElements = ConversationRequestParityTests.elements(fileBytes, sortingSearchResultKeys: true)
+                    if strippedApp != fileElements {
+                        mismatches.append("\(snapshot.conversation.title): \(configuration) differs beyond removed legacy holder placeholders\n  app:  \(strippedApp)\n  file: \(fileElements)")
+                    }
+                    #expect(!String(decoding: fileBytes, as: UTF8.self).contains("Received an image"), "\(snapshot.conversation.title) \(configuration): no placeholder text")
+                }
+            } else {
+                for mismatch in result.mismatches {
+                    mismatches.append("\(snapshot.conversation.title): \(mismatch)")
+                }
             }
         }
         for mismatch in mismatches { Issue.record(Comment(rawValue: mismatch)) }
@@ -215,6 +263,22 @@ struct ConversationFixtureTests {
         #expect(compared * configurations == 261, "29 conversations x 9 configurations")
         #expect(skipped == [], "skipped \(skipped)")
         FDConv.report("fdconv seed parity: \(compared) conversations x \(configurations) configurations = \(compared * configurations) requests compared byte for byte (expected 29 x 9 = 261), \(keyOrderOnly) identical once the app's unsorted search result keys are sorted, \(mismatches.count) mismatching, skipped \(skipped) (expected [])")
+    }
+
+    /// Removes only the legacy 5.x placeholder text messages ("Received an image" / "Received N images." /
+    /// "Collected 1 attachments from tool ...") from canonical JSON message strings so the two refactored holder seed
+    /// conversations verify exact parity of all real text, tool calls, tool results, and image bytes.
+    static func strippingLegacyHolderPlaceholders(from elements: [String]) -> [String] {
+        elements.filter { element in
+            guard let data = element.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let content = object["content"] as? String
+            else { return true }
+            let role = object["role"] as? String
+            if role == "assistant" || role == "user", LegacyConversationConverter.isGeneratedImagePlaceholder(content) { return false }
+            if role == "user", content.hasPrefix("Collected "), content.contains("attachments from tool ") { return false }
+            return true
+        }
     }
 
     /// Why today's request builder would hit an `assertionFailure` on these rows, if it would.

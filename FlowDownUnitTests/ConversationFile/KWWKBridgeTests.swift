@@ -110,13 +110,36 @@ struct KWWKBridgeTests {
         }
         var all: [KWWKParity.Pair] = []
         var byTitle: [String: [KWWKParity.Pair]] = [:]
+        // Only these two seed conversations carry legacy ungrouped attachment holders whose fake text messages
+        // ("Received an image", "Collected 1 attachments from tool ...") are intentionally removed in 6.0; all other
+        // 27/29 seed conversations (including "Seed parallel-tools") pass KWWKWireComparison untouched.
+        let refactoredHolderSeeds: Set<String> = ["Seed generated-image", "Seed legacy-tool-rows"]
         for snapshot in seed.snapshots {
             let title = snapshot.conversation.title
             let pairs = try await KWWKParity.pairs(
                 title, snapshot, model: Self.modelIdentifier(of: snapshot, models: seed.models), tools: Self.tools(for: snapshot),
                 configurations: Self.configurations, models: seed.models,
             )
-            KWWKParity.expectNoOtherDifferences(title, pairs)
+            if refactoredHolderSeeds.contains(title) {
+                for pair in pairs {
+                    let strippedToday = Self.strippingLegacyHolderPlaceholders(fromBody: pair.today.body, itemsKey: "messages")
+                    let deepSeek = Self.modelIdentifier(of: snapshot, models: seed.models).lowercased().contains("deepseek")
+                    let comparison = KWWKWireComparison.compare(
+                        today: strippedToday, kwwk: pair.kwwk.body, deepSeek: deepSeek,
+                        developerRole: pair.configuration.capabilities.contains(.developerRole),
+                    )
+                    for difference in comparison.differences {
+                        Issue.record("\(title) \(pair.configuration): \(difference)")
+                    }
+                    for loss in pair.output.losses {
+                        Issue.record("\(title) \(pair.configuration): bridge loss \(loss)")
+                    }
+                    #expect(Self.images(pair.kwwk.body) == Self.images(pair.today.body), "\(title) \(pair.configuration): image count matches")
+                    #expect(!String(decoding: pair.kwwk.body, as: UTF8.self).contains("Received an image"), "\(title): no placeholder text")
+                }
+            } else {
+                KWWKParity.expectNoOtherDifferences(title, pairs)
+            }
             byTitle[title] = pairs
             all += pairs
             FDConv.report("kwwk bridge \(title): \(pairs.count) requests, allowed [\(KWWKParity.describe(KWWKParity.allowedTotals(pairs)))], \(pairs.map(\.comparison.differences.count).reduce(0, +)) other differences, \(pairs.map(\.output.losses.count).reduce(0, +)) losses")
@@ -481,14 +504,35 @@ struct KWWKBridgeTests {
         }
     }
 
-    /// A reply with images the model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) in a live transcript (a
-    /// reply that also called a tool, followed up in the same run): `convertToLlm` takes the images out of the reply and
-    /// sends each in its holder's messages after the results (the image for a model that takes images, then "Received an
-    /// image"), as the file the session writes sends them, so the request is the written transcript's byte for byte and
-    /// kwwk's "(generated image omitted)" never goes out. A payload that is not an image is left out, as today skips it;
-    /// a reply with no text says "Received 2 images.", today's text; a failed reply gets no such text.
+    /// Strips only the intentionally removed 5.x placeholder text messages ("Received an image" / "Received N images." /
+    /// "Collected 1 attachments from tool ...") from `today`'s request body (`messages` or Responses `input`).
+    static func strippingLegacyHolderPlaceholders(fromBody data: Data, itemsKey: String) -> Data {
+        guard var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let items = root[itemsKey] as? [[String: Any]]
+        else { return data }
+        func singleText(of item: [String: Any]) -> String? {
+            if let text = item["content"] as? String { return text }
+            guard let parts = item["content"] as? [[String: Any]], parts.count == 1,
+                  let type = parts[0]["type"] as? String, ["text", "input_text", "output_text"].contains(type)
+            else { return nil }
+            return parts[0]["text"] as? String
+        }
+        root[itemsKey] = items.filter { item in
+            guard let text = singleText(of: item) else { return true }
+            let role = item["role"] as? String
+            if role == "assistant" || role == "user", LegacyConversationConverter.isGeneratedImagePlaceholder(text) { return false }
+            if role == "user", text.hasPrefix("Collected "), text.contains("attachments from tool ") { return false }
+            return true
+        }
+        return (try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])) ?? data
+    }
+
+    /// A reply with images the model generated (`AssistantBlock.image`, yellowplushq/kwwk#392) in a live transcript:
+    /// `convertToLlm` strips images from the assistant turn, injects zero placeholder text, omits an assistant turn
+    /// whose content becomes empty (including thinking-only+image when `!preservesThinking`), and appends transient
+    /// `user([image_url])` carriers after the reply (or after its tool results) for `.visual` models only.
     @Test @MainActor
-    func `generated images: out of the reply, in their holders after the results, as the written transcript sends them`() async throws {
+    func `generated images: out of the reply, transient visual carriers only, zero placeholder text`() async throws {
         let png = FDSeedScriptedServer.makePNG(width: 24, height: 16, seed: 3)
         let stored = try #require(ImageAttachmentProcessor.sendablePayload(for: png)?.data)
         let image = KWWKAI.ImageContent(data: png.base64EncodedString(), mimeType: "image/png")
@@ -506,30 +550,33 @@ struct KWWKBridgeTests {
                 .assistant(KWWKAI.AssistantMessage(content: content, api: model.api, provider: model.provider, model: model.id, stopReason: stopReason, timestamp: 2))
             }
             let result = resultMessage("call_1")
-            var holder: [KWWKAI.Message] = []
-            if capabilities.contains(.visual) {
-                holder.append(.user(KWWKAI.UserMessage(content: [.image(KWWKAI.ImageContent(data: stored.base64EncodedString(), mimeType: "image/png"))], timestamp: 2)))
-            }
-            holder.append(.user(KWWKAI.UserMessage(text: "Received an image", timestamp: 2)))
+            let preservesThinking = capabilities.contains(.preservedThinking)
+            let carrier: [KWWKAI.Message] = capabilities.contains(.visual)
+                ? [.user(KWWKAI.UserMessage(content: [.image(KWWKAI.ImageContent(data: stored.base64EncodedString(), mimeType: "image/png"))], timestamp: 2))]
+                : []
+            let signedThinking = KWWKAI.AssistantBlock.thinking(
+                KWWKAI.ThinkingContent(thinking: "Hm.", thinkingSignature: KWWKProjectionBridge.reasoningSignature),
+            )
             let painted: [KWWKAI.Message] = [
                 .user(KWWKAI.UserMessage(text: "Draw a cat, then look it up.", timestamp: 1)),
                 assistant([.text(KWWKAI.TextContent(text: "Here it is.")), .image(image), .image(broken), .image(image), .toolCall(call)], .toolUse),
                 result,
-                assistant([.thinking(KWWKAI.ThinkingContent(thinking: "Hm.")), .image(image), .image(image)], .stop),
+                assistant([signedThinking, .image(image), .image(image)], .stop),
                 .user(KWWKAI.UserMessage(text: "Thanks.", timestamp: 4)),
                 assistant([.text(KWWKAI.TextContent(text: "Half")), .image(image)], .aborted),
             ]
-            let written: [KWWKAI.Message] = [
+            var written: [KWWKAI.Message] = [
                 .user(KWWKAI.UserMessage(text: "Draw a cat, then look it up.", timestamp: 1)),
                 assistant([.text(KWWKAI.TextContent(text: "Here it is.")), .toolCall(call)], .toolUse),
                 result,
-            ] + holder + holder + [
-                assistant([.thinking(KWWKAI.ThinkingContent(thinking: "Hm.")), .text(KWWKAI.TextContent(text: "Received 2 images."))], .stop),
-            ] + holder + holder + [
+            ] + carrier + carrier
+            if preservesThinking {
+                written.append(assistant([signedThinking], .stop))
+            }
+            written += carrier + carrier + [
                 .user(KWWKAI.UserMessage(text: "Thanks.", timestamp: 4)),
                 assistant([.text(KWWKAI.TextContent(text: "Half"))], .aborted),
-            ] + holder
-            let preservesThinking = capabilities.contains(.preservedThinking)
+            ] + carrier
             let sent = await KWWKRequestPasses.convertToLlm(capabilities: capabilities)(painted)
             #expect(sent == KWWKRequestPasses.apply(written, preservesThinking: preservesThinking), "\(capabilities)")
             // kwwk alone would send a note in the images' place.
@@ -540,21 +587,36 @@ struct KWWKBridgeTests {
                 configuration, context: KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: KWWKRequestPasses.apply(written, preservesThinking: preservesThinking)), tools: nil,
             ).body
             #expect(body == expected)
-            #expect(!String(decoding: body, as: UTF8.self).contains("image omitted"))
+            let bodyText = String(decoding: body, as: UTF8.self)
+            #expect(!bodyText.contains("image omitted") && !bodyText.contains("Received an image") && !bodyText.contains("Received 2 images"))
             let messages = Self.messages(body)
-            #expect(messages.map { $0["role"] as? String ?? "" } == ["system", "user", "assistant", "tool"] + Array(repeating: "user", count: holder.count * 2) + ["assistant"]
-                + Array(repeating: "user", count: holder.count * 2) + ["user", "assistant"] + Array(repeating: "user", count: holder.count), "\(capabilities)")
+            // KWWKAI's openai-completions encoder omits an assistant message that has neither text nor tool_calls
+            // (even if it carries preserved thinking), so the thinking+image turn produces only its transient carriers on wire.
+            let expectedRoles = ["system", "user", "assistant", "tool"]
+                + Array(repeating: "user", count: carrier.count * 2)
+                + Array(repeating: "user", count: carrier.count * 2)
+                + ["user", "assistant"]
+                + Array(repeating: "user", count: carrier.count)
+            #expect(messages.map { $0["role"] as? String ?? "" } == expectedRoles, "\(capabilities)")
             #expect(try WireJSON.imageURLs(in: body).count == (capabilities.contains(.visual) ? 5 : 0))
         }
-        // A reply with only an image and a call says "Received an image" before the call, where the session writes it.
+        // A reply with only an image and a call keeps only the call (no "Received an image" text injected),
+        // followed by the tool result, then a transient carrier for `.visual` models only.
         let onlyImage = KWWKAI.AssistantMessage(content: [.image(image), .toolCall(call)], api: "x", provider: "x", model: "x", stopReason: .toolUse, timestamp: 2)
-        let replaced = await KWWKRequestPasses.replacingGeneratedImages([.assistant(onlyImage), resultMessage("call_1")], capabilities: [])
-        guard case let .assistant(reply)? = replaced.first else {
-            Issue.record("\(replaced)")
+        let blindReplaced = await KWWKRequestPasses.replacingGeneratedImages([.assistant(onlyImage), resultMessage("call_1")], capabilities: [])
+        guard case let .assistant(blindReply)? = blindReplaced.first else {
+            Issue.record("\(blindReplaced)")
             return
         }
-        #expect(reply.content == [.text(KWWKAI.TextContent(text: "Received an image")), .toolCall(call)])
-        #expect(replaced.count == 3 && replaced[1] == resultMessage("call_1"), "\(replaced)")
+        #expect(blindReply.content == [.toolCall(call)])
+        #expect(blindReplaced.count == 2 && blindReplaced[1] == resultMessage("call_1"), "\(blindReplaced)")
+        let visualReplaced = await KWWKRequestPasses.replacingGeneratedImages([.assistant(onlyImage), resultMessage("call_1")], capabilities: [.visual])
+        #expect(visualReplaced.count == 3 && visualReplaced[1] == resultMessage("call_1"), "\(visualReplaced)")
+        // An image-only reply without calls is omitted completely on non-visual, and becomes only the carrier on visual.
+        let imageOnly = KWWKAI.AssistantMessage(content: [.image(image)], api: "x", provider: "x", model: "x", stopReason: .stop, timestamp: 2)
+        #expect(await KWWKRequestPasses.replacingGeneratedImages([.assistant(imageOnly)], capabilities: []).isEmpty)
+        let visualOnly = await KWWKRequestPasses.replacingGeneratedImages([.assistant(imageOnly)], capabilities: [.visual])
+        #expect(visualOnly.count == 1 && visualOnly[0].role == .user)
         // A transcript without generated images goes through untouched.
         let plain: [KWWKAI.Message] = [.user(KWWKAI.UserMessage(text: "Hi.", timestamp: 1))]
         #expect(await KWWKRequestPasses.replacingGeneratedImages(plain, capabilities: [.visual]) == plain)

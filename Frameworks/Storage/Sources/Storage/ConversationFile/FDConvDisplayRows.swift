@@ -93,9 +93,14 @@ public enum FDConvDisplayRows {
                         index += 1
                     }
                     guard let row = assistantRow(reply, entry: entry, tree: tree, conversationId: conversationId, emptyMessage: emptyMessage) else { continue }
+                    let attachments = self.attachments(of: reply.content, rowId: entry.id, creation: creation, data: attachmentData)
+                    if !attachments.isEmpty { rows.attachments[entry.id] = attachments }
                     rows.messages.append(row)
                 case let .toolResult(result):
-                    rows.messages.append(toolRow(result, entry: entry, call: calls[result.toolCallId], conversationId: conversationId))
+                    let row = toolRow(result, entry: entry, call: calls[result.toolCallId], conversationId: conversationId)
+                    let attachments = self.attachments(of: result.content, rowId: entry.id, creation: creation, data: attachmentData)
+                    if !attachments.isEmpty { rows.attachments[entry.id] = attachments }
+                    rows.messages.append(row)
                 default:
                     continue
                 }
@@ -127,9 +132,36 @@ public enum FDConvDisplayRows {
         return hintRole(data)
     }
 
-    /// A reply makes a row when it has text, thinking or a placeholder; one that only called tools makes none.
+    /// Whether `blocks` carry any attachment block (image, audio, or document).
+    public static func hasAttachments(_ blocks: [PIContentBlock]) -> Bool {
+        blocks.contains { block in
+            switch block {
+            case let .image(image):
+                image.fd != nil || !image.data.isEmpty
+            case let .text(text):
+                text.fd?.kind == "audio" || text.fd?.kind == "document"
+            default:
+                false
+            }
+        }
+    }
+
+    static func attachmentCount(_ blocks: [PIContentBlock]) -> Int {
+        blocks.count { block in
+            switch block {
+            case let .image(image):
+                image.fd != nil || !image.data.isEmpty
+            case let .text(text):
+                text.fd?.kind == "audio" || text.fd?.kind == "document"
+            default:
+                false
+            }
+        }
+    }
+
+    /// A reply makes a row when it has text, thinking, attachments, or a placeholder; one that only called tools makes none.
     static func makesRow(_ reply: PIAssistantMessage) -> Bool {
-        !texts(reply.content).isEmpty || !thinkingText(reply.content).isEmpty || reply.fd?.placeholder != nil
+        !texts(reply.content).isEmpty || !thinkingText(reply.content).isEmpty || hasAttachments(reply.content) || reply.fd?.placeholder != nil
     }
 
     /// The search a tool's result shows (`details.fd.webSearch`): its row is a webSearch row, not a toolHint one.
@@ -215,11 +247,12 @@ public enum FDConvDisplayRows {
         guard makesRow(reply) else { return nil }
         let thinking = thinkingText(reply.content)
         let text = texts(reply.content)
+        let hasFiles = hasAttachments(reply.content)
         let placeholder = reply.fd?.placeholder
         let row = makeRow(id: entry.id, conversationId: conversationId, role: .assistant, creation: date(of: entry))
         if let placeholder {
             row.document = placeholder
-        } else if !thinking.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        } else if !thinking.isEmpty, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasFiles {
             row.document = emptyMessage
         } else {
             row.document = text
@@ -236,13 +269,16 @@ public enum FDConvDisplayRows {
         }
         let versions: [[String: Any]] = tree.versions(of: entry.id).reversed().compactMap { version in
             guard case let .message(.assistant(message)) = version.body else { return nil }
-            return [
+            var item: [String: Any] = [
                 "id": version.id,
                 "document": texts(message.content),
                 "reasoningContent": thinkingText(message.content),
                 "thinkingDuration": Double(message.fd?.thinkingMs ?? 0) / 1000,
                 "createdAt": Double(message.timestamp),
             ]
+            let imageCount = attachmentCount(message.content)
+            if imageCount > 0 { item["imageCount"] = imageCount }
+            return item
         }
         if !versions.isEmpty { metadata[Key.previousVersions] = versions }
         row.metadata = encode(metadata)
@@ -295,16 +331,24 @@ public enum FDConvDisplayRows {
         return row
     }
 
-    /// The attachment blocks of a user record, in block order.
+    /// The attachment blocks of a record (user, assistant, or toolResult), in block order.
     static func attachments(of blocks: [PIContentBlock], rowId: String, creation: Date, data: (String) -> Data?) -> [Attachment] {
         blocks.enumerated().compactMap { position, block -> Attachment? in
             let type: String
             let fd: BlockFD
             switch block {
             case let .image(image):
-                guard let blockFD = image.fd else { return nil }
-                type = "image"
-                fd = blockFD
+                if let blockFD = image.fd {
+                    type = "image"
+                    fd = blockFD
+                } else if let inline = Data(base64Encoded: image.data, options: .ignoreUnknownCharacters), !inline.isEmpty {
+                    return makeAttachment(
+                        id: stableUUID("\(rowId).\(position)").uuidString, messageId: rowId, type: "image", name: "",
+                        previewImageData: inline, imageRepresentation: inline, representedDocument: "", storageSuffix: "", creation: creation
+                    )
+                } else {
+                    return nil
+                }
             case let .text(text) where text.fd?.kind == "audio" || text.fd?.kind == "document":
                 guard let blockFD = text.fd else { return nil }
                 type = blockFD.kind == "audio" ? "audio" : "text"
@@ -363,10 +407,13 @@ public enum FDConvDisplayRows {
                 let entries = segment[...]
                 let edits = sharedEdits.merging(ConversationTree.latestEdits(segment)) { $1 }
                 if let reply = turnReply(entries, tree: tree, edits: edits, emptyMessage: emptyMessage) {
-                    return [
+                    var item: [String: Any] = [
                         "id": branch.leafId, "document": reply.row.document, "reasoningContent": reply.row.reasoningContent,
                         "thinkingDuration": reply.row.thinkingDuration, "createdAt": Double(reply.timestamp),
                     ]
+                    let imageCount = attachmentCount(reply.message.content)
+                    if imageCount > 0 { item["imageCount"] = imageCount }
+                    return item
                 }
                 // The branch's message: the user's message its turn starts with (edits carried to the branch and a system
                 // record can come before it). A branch whose turn starts otherwise (a reply deleted, a hint) has none: a
@@ -380,6 +427,51 @@ public enum FDConvDisplayRows {
         return result
     }
 
+    /// Attachments for every previous version of `messageId` (keyed by version id — branch leaf id from
+    /// `branchVersions`, or migrated `fd.versionOf` entry id).
+    public static func versionAttachments(
+        of tree: ConversationTree,
+        forMessage messageId: String,
+        leafId: String? = nil,
+        emptyMessage: String = "Empty message.",
+        attachmentData: (String) -> Data?
+    ) -> [String: [Attachment]] {
+        var result: [String: [Attachment]] = [:]
+        for version in tree.versions(of: messageId) {
+            guard case let .message(.assistant(message)) = version.body else { continue }
+            let list = attachments(of: message.content, rowId: version.id, creation: date(of: version), data: attachmentData)
+            if !list.isEmpty { result[version.id] = list }
+        }
+        let path = tree.path(to: leafId ?? tree.activeLeafId)
+        var forks: [(start: Int, branches: [ConversationTree.Branch])] = []
+        let roots = tree.rootBranches()
+        if roots.count >= 2, !path.isEmpty { forks.append((0, roots)) }
+        for (index, entry) in path.enumerated().dropLast() {
+            let branches = tree.branches(at: entry.id)
+            if branches.count >= 2 { forks.append((index + 1, branches)) }
+        }
+        let pathEdits = ConversationTree.latestEdits(path)
+        var sharedEdits: [String: ConversationEntry] = [:]
+        var sharedEnd = 0
+        for fork in forks {
+            sharedEdits.merge(ConversationTree.latestEdits(Array(path[sharedEnd ..< fork.start]))) { $1 }
+            sharedEnd = fork.start
+            let child = path[fork.start].id
+            guard fork.branches.contains(where: { $0.entryId == child }),
+                  let target = turnReply(path[fork.start...], tree: tree, edits: pathEdits, emptyMessage: emptyMessage),
+                  target.row.objectId == messageId
+            else { continue }
+            for branch in fork.branches where branch.entryId != child {
+                guard let segment = tree.segment(from: branch.entryId, to: branch.leafId) else { continue }
+                let edits = sharedEdits.merging(ConversationTree.latestEdits(segment)) { $1 }
+                guard let reply = turnReply(segment[...], tree: tree, edits: edits, emptyMessage: emptyMessage) else { continue }
+                let list = attachments(of: reply.message.content, rowId: reply.entry.id, creation: date(of: reply.entry), data: attachmentData)
+                if !list.isEmpty { result[branch.leafId] = list }
+            }
+        }
+        return result
+    }
+
     /// The last reply row `entries` (a branch from a fork down) show for the turn below the fork: up to the next message
     /// the user wrote, the first message of the branch left out of that when it is the user's message itself. Records
     /// that are not a message of the user or a reply (edits carried to the branch, a system record) do not start the turn
@@ -389,8 +481,8 @@ public enum FDConvDisplayRows {
     /// stopped reply deleted; the walk went past the deleted reply and the message, and the first turn's switcher went on
     /// the next turn's reply). Nil when the turn has no reply row left: it shows no switcher, as a turn with no reply.
     /// - Parameter edits: the latest context edits of the branch (`ConversationTree.latestEdits` of its path).
-    static func turnReply(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String) -> (row: Message, timestamp: Int64)? {
-        var found: (row: Message, timestamp: Int64)?
+    static func turnReply(_ entries: ArraySlice<ConversationEntry>, tree: ConversationTree, edits: [String: ConversationEntry], emptyMessage: String) -> (entry: ConversationEntry, message: PIAssistantMessage, row: Message, timestamp: Int64)? {
+        var found: (entry: ConversationEntry, message: PIAssistantMessage, row: Message, timestamp: Int64)?
         var started = false
         for entry in entries {
             guard ConversationTree.isInContext(entry), let shown = tree.shownMessage(of: entry.id, edits: edits) else {
@@ -408,7 +500,7 @@ public enum FDConvDisplayRows {
                 guard let reply = try? ConversationJSONCoding.decode(PIAssistantMessage.self, from: shown),
                       let row = assistantRow(reply, entry: entry, tree: tree, conversationId: "", emptyMessage: emptyMessage)
                 else { continue }
-                found = (row, reply.timestamp)
+                found = (entry, reply, row, reply.timestamp)
             default:
                 if beginsTurn(entry) { started = true }
             }

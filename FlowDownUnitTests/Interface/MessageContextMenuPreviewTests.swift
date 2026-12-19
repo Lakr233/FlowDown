@@ -214,4 +214,64 @@ struct MessageContextMenuPreviewTests {
             #expect(try inkedRows(image(of: preview), in: MessageContextMenuPreview.contentPadding ..< 60) > 10)
         }
     }
+
+    private static func makeSamplePhoto(pixels: CGSize = CGSize(width: 240, height: 160)) -> AttachmentsBar.Item {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let data = UIGraphicsImageRenderer(size: pixels, format: format).image { context in
+            UIColor.systemOrange.setFill()
+            context.fill(CGRect(origin: .zero, size: pixels))
+        }.pngData() ?? Data()
+        return .init(type: .image, name: "Generated Image", previewImage: data, imageRepresentation: data, textRepresentation: "", storageSuffix: UUID().uuidString)
+    }
+
+    @Test
+    func modelReplyImageOnlyLiftsOnlyTheImageGridPiece() async throws {
+        try await withRow(AiMessageView.self, {
+            let reply = $0.addAssistant("")
+            $0.addAttachments([Self.makeSamplePhoto()], to: reply)
+        }) { row, _, _ in
+            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
+            #expect(shape.padding == 0 && shape.pieces.count == 1)
+            let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
+            let piece = try #require(shape.pieces.first)
+            #expect(isClose(piece.rect, grid.convert(grid.bounds, to: row.contentView)))
+            #expect(isClose(shape.rect, piece.rect))
+            let preview = try #require(row.makeContextMenuPreview())
+            #expect(preview.size == shape.rect.size)
+        }
+    }
+
+    @Test
+    func modelReplyWithTextAndImageLiftsSeparateNonOverlappingPieces() async throws {
+        try await withRow(AiMessageView.self, {
+            let reply = $0.addAssistant("Here is a generated illustration.")
+            $0.addAttachments([Self.makeSamplePhoto()], to: reply)
+        }) { row, _, _ in
+            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
+            #expect(shape.padding == 0 && shape.pieces.count == 2)
+            let textPiece = shape.pieces[0].rect
+            let photoPiece = shape.pieces[1].rect
+            #expect(textPiece.maxY < photoPiece.minY, "text backing must not overlap photo grid: \(textPiece) vs \(photoPiece)")
+            #expect(isClose(shape.rect, textPiece.union(photoPiece)))
+            let preview = try #require(row.makeContextMenuPreview())
+            #expect(preview.size == shape.rect.size)
+        }
+    }
+
+    @Test
+    func toolAttachmentsRowLiftsOnlyTheImageGridPiece() async throws {
+        try await withRow(ToolAttachmentsView.self, {
+            let tool = $0.addTool("flowdown_script", state: 1, message: "Done")
+            $0.addAttachments([Self.makeSamplePhoto()], to: tool)
+        }) { row, _, _ in
+            let shape = row.contextMenuPreviewShape(showingAtMost: 1000)
+            #expect(shape.padding == 0 && shape.pieces.count == 1)
+            let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
+            #expect(isClose(shape.pieces[0].rect, grid.convert(grid.bounds, to: row.contentView)))
+            let preview = try #require(row.makeContextMenuPreview())
+            #expect(preview.size == shape.rect.size)
+        }
+    }
 }

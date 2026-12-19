@@ -92,7 +92,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
 
     weak var openTrace: TraceController?
     private(set) lazy var markdownSizingViewPool = MarkdownSizingViewPool()
-    private(set) lazy var markdownPackageCache = MarkdownPackageCache()
+    let markdownPackageCache = MarkdownPackageCache()
     let toolReasons = ToolReasonCache()
     private var inlineStepsUpstream = InlineStepsUpstream()
     private var pendingThoughtFlush: DispatchWorkItem?
@@ -102,8 +102,8 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         listView.delegate = self
         registerRows()
         listView.preparedRowHeight = { [weak self] entry, listWidth in
-            guard let self, case let .aiContent(_, message) = entry else { return nil }
-            return aiRowHeight(for: message, of: entry, inListWidth: listWidth, buildsRow: false)
+            guard let self, case let .aiContent(_, message, attachments) = entry else { return nil }
+            return aiRowHeight(for: message, attachments: attachments, of: entry, inListWidth: listWidth, buildsRow: false)
         }
         listView.preparationRange = .viewports(ahead: 3, behind: 1)
         listView.alwaysBounceVertical = true
@@ -174,7 +174,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     /// The row showing a message, or the nearest earlier one when the message is folded away or has no row of its own.
     static func entryIndex(showing messageID: Message.ID, entryIDs: [String], messageOrder: [Message.ID]) -> Int? {
         func index(of id: Message.ID) -> Int? {
-            let contentIDs: Set = ["UserContent.\(id)", "AiContent.\(id)", "Error.\(id)"]
+            let contentIDs: Set = ["UserContent.\(id)", "AiContent.\(id)", "Error.\(id)", "ToolAttachments.\(id)"]
             return entryIDs.firstIndex { contentIDs.contains($0) } ?? entryIDs.firstIndex(of: "Activity.\(id)")
         }
         if let direct = index(of: messageID) { return direct }
@@ -203,7 +203,9 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private func present(_ entries: [Entry], scrolling: Bool, isLoading: String?) {
         assert(!Thread.isMainThread)
         var entries = entries
-        for case let .aiContent(_, message) in entries { _ = markdownPackageCache.package(for: message, theme: theme) }
+        for case let .aiContent(_, message, _) in entries where !message.content.isEmpty {
+            _ = markdownPackageCache.package(for: message, theme: theme)
+        }
         let endsInRunningSummary = if case let .activity(summary)? = entries.last { summary.isRunning } else { false }
         if let isLoading, !endsInRunningSummary { entries.append(.activityReporting(isLoading)) }
         Task { @MainActor [weak self] in
