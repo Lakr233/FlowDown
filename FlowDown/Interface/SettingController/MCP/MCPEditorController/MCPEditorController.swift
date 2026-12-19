@@ -7,6 +7,13 @@ class MCPEditorController: SettingPageController {
     let serverId: ModelContextServer.ID
     var cancellables: Set<AnyCancellable> = []
     let moreActionsBarItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), style: .plain, target: nil, action: nil)
+    lazy var menuHost = MenuHost.makeMCPServerHost(
+        viewController: self,
+        screen: .mcpEditorBar,
+        barItemProvider: { [weak self] in self?.moreActionsBarItem },
+        onAuthChanged: { [weak self] in self?.refreshUI() },
+        onDidDelete: { [weak self] _ in self?.navigationController?.popViewController(animated: true) },
+    )
 
     init(clientId: ModelContextServer.ID) {
         serverId = clientId
@@ -39,19 +46,14 @@ class MCPEditorController: SettingPageController {
     }
 
     @objc func exportTapped() {
-        guard let server = MCPService.shared.server(with: serverId) else { return }
-        do {
-            let data = try MCPService.shared.exportServerData(server)
-            DisposableExporter(data: data, name: "Export-\(server.exportBaseName.sanitizedFileName)", pathExtension: "fdmcp", title: "Export MCP Server")
-                .run(anchor: moreActionsBarItem, presenter: self)
-        } catch { Logger.app.errorFile("failed to export MCP server: \(error)") }
+        MCPServerMenuExecutor.exportServer(serverID: serverId, from: self, barItem: moreActionsBarItem)
     }
 
     @objc func deleteTapped() {
-        presentDeleteConfirmation(title: "Delete Server", message: "Are you sure you want to delete this MCP server? This action cannot be undone.") { [weak self] in
-            guard let self else { return }
-            MCPService.shared.remove(serverId)
-            navigationController?.popViewController(animated: true)
+        guard let subject = MCPServerMenuExecutor.subject(for: serverId) else { return }
+        let plan = MenuPlanner.plan(subject: subject, place: menuHost.place, surface: .barButton, facts: MenuFacts())
+        if case let .item(deleteItem) = plan.sections.last?.last {
+            menuHost.execute(deleteItem, subject: subject)
         }
     }
 
@@ -158,24 +160,33 @@ class MCPEditorController: SettingPageController {
     }
 
     func testConfiguration() {
-        Indicator.progress(title: "Verifying Configuration", controller: self) { completion in
-            let result = await withCheckedContinuation { cont in MCPService.shared.testConnection(serverID: self.serverId) { cont.resume(returning: $0) } }
-            let tools = try result.get()
-            await completion { self.presentSettingAlert(title: "Configuration Verified", message: "Available tool(s): \(tools)", allowSimpleDispose: true) }
-        }
+        MCPServerMenuExecutor.verifyConfiguration(serverID: serverId, from: self)
     }
 
     func makeMoreActionsMenuElements() -> [UIMenuElement] {
-        guard let server = MCPService.shared.server(with: serverId) else { return [] }
+        guard let server = MCPService.shared.server(with: serverId),
+              let subject = MCPServerMenuExecutor.subject(for: serverId),
+              case let .mcpServer(ref) = subject
+        else { return [] }
+
+        let renderer = menuHost.makeRenderer(for: subject)
+        var primaryActions: [UIMenuElement] = []
+        if ref.requiresLogin {
+            primaryActions.append(renderer.renderItem(MenuLayout.item(ref.isLoggedIn ? .signOutMCPServer : .signInMCPServer)))
+        }
+        primaryActions.append(renderer.renderItem(MenuLayout.item(.verifyMCPServerConfig)))
+        primaryActions.append(renderer.renderItem(MenuLayout.item(.exportMCPServer)))
+
         var sections: [UIMenuElement] = [
-            inlineMenu([
-                menuAction("Verify Configuration", icon: "testtube.2") { [weak self] in self?.testConfiguration() },
-                menuAction("Export Server", icon: "square.and.arrow.up") { [weak self] in self?.exportTapped() },
-            ]),
+            inlineMenu(primaryActions),
             inlineMenu([menuAction("Nickname…", subtitle: server.name.isEmpty ? String(localized: "Not Configured") : server.name, icon: "tag") { [weak self] in self?.editNickname() }]),
         ]
         if let advanced = makeAdvancedMenu(for: server) { sections.append(advanced) }
-        sections.append(inlineMenu([menuAction("Delete Server", icon: "trash", attributes: [.destructive]) { [weak self] in self?.deleteTapped() }]))
+
+        let plan = MenuPlanner.plan(subject: subject, place: menuHost.place, surface: .barButton, facts: MenuFacts())
+        if case let .item(deleteItem) = plan.sections.last?.last {
+            sections.append(inlineMenu([renderer.renderItem(deleteItem)]))
+        }
         return sections
     }
 

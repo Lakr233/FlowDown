@@ -73,8 +73,7 @@ class ConfigurableInfoView: ConfigurableView {
 
     func use(menu: @escaping () -> [UIMenuElement]) {
         valueLabel.removeTarget(self, action: #selector(tapped), for: .touchUpInside)
-        valueLabel.showsMenuAsPrimaryAction = true
-        valueLabel.menu = .init(children: [UIDeferredMenuElement.uncached { completion in completion(menu()) }])
+        MenuHost.attachDeferredButtonMenu(to: valueLabel, showsMenuAsPrimaryAction: true, elements: menu)
     }
 }
 

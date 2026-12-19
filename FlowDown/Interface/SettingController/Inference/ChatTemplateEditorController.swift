@@ -4,8 +4,30 @@ import UIKit
 
 class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     let templateIdentifier: ChatTemplate.ID
-    private var template: ChatTemplate
+    var template: ChatTemplate
     var cancellables: Set<AnyCancellable> = []
+    weak var applicationPromptBehaviorRow: ConfigurableInfoView?
+    lazy var actionsBarItem: UIBarButtonItem = MenuHost.barButtonItem(
+        title: String(localized: "More Actions"),
+        symbol: "ellipsis",
+        priority: .standard,
+        menu: menuHost.barButtonMenu(
+            subject: { [weak self] in self.map { ChatTemplateMenuExecutor.subject(for: $0.template) } },
+            facts: { MenuFacts() },
+        ),
+    )
+    lazy var menuHost: MenuHost = MenuHost.makeChatTemplateHost(
+        viewController: self,
+        screen: .chatTemplateEditorBar,
+        barItemProvider: { [weak self] in self?.actionsBarItem },
+        templateProvider: { [weak self] _ in self?.template },
+        onDidDuplicate: { [weak self] newTemplate in
+            self?.navigationController?.pushViewController(ChatTemplateEditorController(templateIdentifier: newTemplate.id), animated: true)
+        },
+        onDidDelete: { [weak self] _ in
+            self?.navigationController?.popViewController(animated: true)
+        },
+    )
 
     init(templateIdentifier: ChatTemplate.ID) {
         self.templateIdentifier = templateIdentifier
@@ -42,12 +64,15 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let doneItem = UIBarButtonItem(image: UIImage(systemName: "checkmark"), style: .done, target: self, action: #selector(checkTapped))
-        doneItem.title = String(localized: "Done")
+        let doneItem = UIBarButtonItem.duoItem(title: String(localized: "Done"), symbol: "checkmark", priority: .high)
+        doneItem.style = .done
+        doneItem.target = self
+        doneItem.action = #selector(checkTapped)
         // Trailing, so the leading top of the bar stays free for a vertical bar.
-        let rewriteItem = UIBarButtonItem(image: UIImage(systemName: "sparkles"), style: .plain, target: self, action: #selector(sparklesTapped))
-        rewriteItem.title = String(localized: "Rewrite")
-        navigationItem.rightBarButtonItems = [doneItem, rewriteItem]
+        let rewriteItem = UIBarButtonItem.duoItem(title: String(localized: "Rewrite"), symbol: "sparkles", priority: .standard)
+        rewriteItem.target = self
+        rewriteItem.action = #selector(sparklesTapped)
+        navigationItem.rightBarButtonItems = [doneItem, actionsBarItem, rewriteItem]
         // Edits are saved only by Done; Back would leave without saving them.
         navigationItem.hidesBackButton = true
         observePopWhenRemoved(ChatTemplateManager.shared.$templates, contains: { [templateIdentifier] in $0[templateIdentifier] != nil }, storeIn: &cancellables)
@@ -87,8 +112,26 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     }
 
     @objc func deleteTapped() {
-        presentDeleteConfirmation(title: "Delete Template", message: "Are you sure you want to delete this template? This action cannot be undone.") { [weak self] in
-            if let self { ChatTemplateManager.shared.remove(for: templateIdentifier) }
+        let subject = ChatTemplateMenuExecutor.subject(for: template)
+        let plan = MenuPlanner.plan(subject: subject, place: menuHost.place, surface: .barButton, facts: MenuFacts())
+        if case let .item(deleteItem) = plan.sections.last?.last {
+            menuHost.execute(deleteItem, subject: subject)
+        }
+    }
+
+    func buildApplicationPromptBehaviorActions(updating view: ConfigurableInfoView?) -> [UIAction] {
+        let behaviorTitle: (Bool) -> String = { $0 ? String(localized: "Inherit") : String(localized: "Ignore") }
+        let currentInherit = template.inheritApplicationPrompt
+        return [(true, "arrow.down.circle"), (false, "xmark.circle")].map { inherit, icon in
+            UIAction(
+                title: behaviorTitle(inherit),
+                image: UIImage(systemName: icon),
+                state: currentInherit == inherit ? .on : .off,
+            ) { [weak self, weak view] _ in
+                guard let self else { return }
+                template = template.with { $0.inheritApplicationPrompt = inherit }
+                view?.configure(value: behaviorTitle(inherit))
+            }
         }
     }
 
@@ -124,33 +167,24 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
 
         addHeader("Configuration")
         let behaviorTitle: (Bool) -> String = { $0 ? String(localized: "Inherit") : String(localized: "Ignore") }
-        addInfoRow(
+        applicationPromptBehaviorRow = addInfoRow(
             icon: "gear", title: "Application Prompt Behavior",
             description: "Regarding whether the prompt from the application should be inherited or ignored when creating a new conversation from this template.",
             value: behaviorTitle(template.inheritApplicationPrompt),
             menu: { [weak self] view in
-                [(true, "arrow.down.circle"), (false, "xmark.circle")].map { inherit, icon in
-                    UIAction(title: behaviorTitle(inherit), image: UIImage(systemName: icon)) { [weak self] _ in
-                        guard let self else { return }
-                        template = template.with { $0.inheritApplicationPrompt = inherit }
-                        view.configure(value: behaviorTitle(inherit))
-                    }
-                }
+                self?.buildApplicationPromptBehaviorActions(updating: view) ?? []
             },
         )
 
         addHeader("Management")
         addActionRow(icon: "doc.on.doc", title: "Create Copy", description: "Create a duplicate of this template for further editing.") { [weak self] _ in
             guard let self else { return }
-            var newTemplate = template
-            newTemplate.id = UUID()
-            newTemplate.name = template.name + " " + String(localized: "Copy")
-            ChatTemplateManager.shared.addTemplate(newTemplate)
+            let newTemplate = ChatTemplateMenuExecutor.duplicateTemplate(template)
             navigationController?.pushViewController(ChatTemplateEditorController(templateIdentifier: newTemplate.id), animated: true)
         }
         addActionRow(icon: "square.and.arrow.up", title: "Export Template", description: "Export this chat template as a .fdtemplate file for sharing or backup.") { [weak self] controller in
-            guard let self, let data = try? ChatTemplateManager.shared.exportTemplateData(template) else { return }
-            DisposableExporter(data: data, name: "Export-\(template.name.sanitizedFileName)", pathExtension: "fdtemplate", title: "Export Template").run(anchor: controller.view)
+            guard let self else { return }
+            ChatTemplateMenuExecutor.exportTemplate(template, from: controller)
         }
         addActionRow(icon: "trash", title: "Delete Template", description: "Delete this template permanently.", destructive: true) { [weak self] _ in self?.deleteTapped() }
 

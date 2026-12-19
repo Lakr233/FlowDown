@@ -38,6 +38,8 @@ extension SettingController.SettingContent {
 
         /// Non-scrolling self-sized table so MCP server rows get native swipe-to-delete inside the stack page.
         let mcpTableView = MCPServerListView(frame: .zero, style: .plain)
+        lazy var menuHost = MenuHost.makeMCPServerHost(viewController: self, screen: .mcpToolsRow)
+        private var pendingServerIDs: [ModelContextServer.ID]?
         lazy var mcpDataSource: MCPDataSource = {
             let ds = MCPDataSource(tableView: mcpTableView) { [weak self] tableView, indexPath, item in
                 switch item {
@@ -45,10 +47,19 @@ extension SettingController.SettingContent {
                     let cell = tableView.dequeueReusableCell(withIdentifier: NSStringFromClass(MCPServerCell.self), for: indexPath)
                     cell.contentView.isUserInteractionEnabled = false
                     (cell as? MCPServerCell)?.configure(with: clientId)
+                    if let self, let subject = MCPServerMenuExecutor.subject(for: clientId, allowSyntheticFallback: true) {
+                        cell.accessibilityCustomActions = self.menuHost.accessibilityCustomActions(for: subject, facts: MenuFacts())
+                    } else {
+                        cell.accessibilityCustomActions = nil
+                    }
                     return cell
                 case .addServer:
                     let cell = tableView.dequeueReusableCell(withIdentifier: NSStringFromClass(AddMCPServerCell.self), for: indexPath)
-                    if let cell = cell as? AddMCPServerCell, let self { cell.button.menu = UIMenu(children: createAddClientMenuItems()) }
+                    if let cell = cell as? AddMCPServerCell, let self {
+                        MenuHost.attachDeferredButtonMenu(to: cell.button, showsMenuAsPrimaryAction: true) { [weak self] in
+                            self?.createAddClientMenuItems() ?? []
+                        }
+                    }
                     return cell
                 }
             }
@@ -65,8 +76,14 @@ extension SettingController.SettingContent {
 
         override func viewDidLoad() {
             super.viewDidLoad()
-            let addItem = UIBarButtonItem(title: nil, image: UIImage(systemName: "plus"), primaryAction: nil, menu: UIMenu(children: createAddClientMenuItems()))
-            addItem.accessibilityLabel = String(localized: "Add MCP Server")
+            let addItem = MenuHost.barButtonItem(
+                title: String(localized: "Add MCP Server"),
+                symbol: "plus",
+                accessibilityLabel: String(localized: "Add MCP Server"),
+                priority: .high,
+            ) { [weak self] in
+                self?.createAddClientMenuItems() ?? []
+            }
             navigationItem.rightBarButtonItem = addItem
             MCPService.shared.servers.combineLatest(MCPService.shared.enabledServerIDs).ensureMainThread()
                 .sink { [weak self] servers, _ in self?.applyMCPServers(servers.map(\.id)) }
@@ -118,6 +135,23 @@ extension SettingController.SettingContent {
         }
 
         func applyMCPServers(_ serverIDs: [ModelContextServer.ID]) {
+            if menuHost.isShowingContextMenu {
+                let validIDs = Set(serverIDs)
+                menuHost.dismissContextMenu(in: mcpTableView) { itemID in
+                    validIDs.contains(itemID.payload)
+                }
+                let shouldSchedule = pendingServerIDs == nil
+                pendingServerIDs = serverIDs
+                if shouldSchedule {
+                    menuHost.afterContextMenuCloses { [weak self] in
+                        guard let self, let ids = pendingServerIDs else { return }
+                        pendingServerIDs = nil
+                        applyMCPServers(ids)
+                    }
+                }
+                return
+            }
+
             let current = Set(mcpDataSource.snapshot().itemIdentifiers)
             var snapshot = MCPSnapshot()
             snapshot.appendSections([.main])
@@ -126,15 +160,6 @@ extension SettingController.SettingContent {
             let animated = mcpTableView.window != nil
             mcpDataSource.apply(snapshot, animatingDifferences: animated)
             if animated { UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) { self.view.layoutIfNeeded() } }
-        }
-
-        func confirmDeleteServer(_ clientId: ModelContextServer.ID) {
-            guard let server = MCPService.shared.server(with: clientId) else { return }
-            let name = server.displayName
-            presentDeleteConfirmation(
-                title: "Delete “\(name)”?",
-                message: "This server's settings and sign-in will be deleted. This action cannot be undone.",
-            ) { MCPService.shared.remove(clientId) }
         }
 
         func createAddClientMenuItems() -> [UIMenuElement] {
@@ -148,12 +173,8 @@ extension SettingController.SettingContent {
             ]
         }
 
-        func exportServer(_ serverId: ModelContextServer.ID) {
-            guard let server = MCPService.shared.server(with: serverId) else { return }
-            do {
-                let data = try MCPService.shared.exportServerData(server)
-                DisposableExporter(data: data, name: "Export-\(server.exportBaseName.sanitizedFileName)", pathExtension: "fdmcp", title: "Export MCP Server").run(anchor: view)
-            } catch { Logger.app.errorFile("failed to export MCP server: \(error)") }
+        fileprivate func indexPath(for itemID: MenuItemID) -> IndexPath? {
+            mcpDataSource.indexPath(for: .server(itemID.payload))
         }
 
         final class MCPServerListView: UITableView {
@@ -187,6 +208,7 @@ extension SettingController.SettingContent {
             override func prepareForReuse() {
                 super.prepareForReuse()
                 clientId = nil
+                accessibilityCustomActions = nil
             }
 
             func configure(with clientId: ModelContextServer.ID) {
@@ -268,36 +290,43 @@ extension SettingController.SettingContent.ToolsController: UITableViewDelegate,
     }
 
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath) else { return nil }
-        let delete = UIContextualAction(style: .destructive, title: String(localized: "Delete")) { [weak self] _, _, completion in
-            completion(false)
-            self?.confirmDeleteServer(clientId)
-        }
-        delete.image = UIImage(systemName: "trash")
-        let config = UISwipeActionsConfiguration(actions: [delete])
-        config.performsFirstActionWithFullSwipe = false
-        return config
+        guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath),
+              let subject = MCPServerMenuExecutor.subject(for: clientId, allowSyntheticFallback: true)
+        else { return nil }
+        return menuHost.trailingSwipeActions(for: subject, facts: MenuFacts())
     }
 
     func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt _: IndexPath) -> UISwipeActionsConfiguration? { nil }
 
     func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
         guard case let .server(clientId) = mcpDataSource.itemIdentifier(for: indexPath),
-              MCPService.shared.server(with: clientId) != nil else { return nil }
-        let isEnabled = MCPService.shared.isEnabled(for: clientId)
-        var primary: [UIMenuElement] = []
-        if MCPService.shared.authorizationState(for: clientId).needsSignIn {
-            primary.append(menuAction("Sign In", icon: "person.badge.key") { [weak self] in if let self { MCPSignInFlow.signIn(serverID: clientId, from: self) } })
+              let subject = MCPServerMenuExecutor.subject(for: clientId)
+        else { return nil }
+        return menuHost.contextMenuConfiguration(
+            for: subject,
+            id: .mcpServer(clientId),
+            facts: { MenuFacts() },
+        )
+    }
+
+    func tableView(_ tableView: UITableView, previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
         }
-        primary.append(menuAction(isEnabled ? "Disable" : "Enable", icon: isEnabled ? "pause.circle" : "play.circle") {
-            MCPService.shared.setEnabled(!MCPService.shared.isEnabled(for: clientId), for: clientId)
-        })
-        let menu = UIMenu(children: [
-            inlineMenu(primary),
-            inlineMenu([menuAction("Export Server", icon: "square.and.arrow.up") { [weak self] in self?.exportServer(clientId) }]),
-            inlineMenu([menuAction("Delete", icon: "trash", attributes: .destructive) { [weak self] in self?.confirmDeleteServer(clientId) }]),
-        ])
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
+    }
+
+    func tableView(_ tableView: UITableView, previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    func tableView(_: UITableView, willDisplayContextMenu configuration: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        menuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    func tableView(_: UITableView, willEndContextMenuInteraction _: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        menuHost.contextMenuWillEnd()
     }
 
     func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -310,25 +339,39 @@ extension SettingController.SettingContent.ToolsController: UITableViewDelegate,
 
     func tableView(_: UITableView, itemsForBeginning _: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
         guard case let .server(serverId) = mcpDataSource.itemIdentifier(for: indexPath),
-              let server = MCPService.shared.server(with: serverId) else { return [] }
-        return [makeFileDragItem(typeIdentifier: mcpUTTypeIdentifier, suggestedName: "\(server.exportBaseName.sanitizedFileName).fdmcp", localObject: serverId) {
-            try MCPService.shared.exportServerData(server)
-        }]
+              let server = MCPService.shared.server(with: serverId)
+        else { return [] }
+        let dragItem = MenuHost.fileDragItem(
+            typeIdentifier: mcpUTTypeIdentifier,
+            suggestedName: "\(server.exportBaseName.sanitizedFileName).fdmcp",
+            localObject: serverId,
+            encode: { try MCPService.shared.exportServerData(server) },
+        )
+        return dragItem.map { [$0] } ?? []
     }
 
     func tableView(_: UITableView, dropSessionDidUpdate session: UIDropSession, withDestinationIndexPath _: IndexPath?) -> UITableViewDropProposal {
-        guard session.localDragSession == nil, session.hasItemsConforming(toTypeIdentifiers: [mcpUTTypeIdentifier]) else {
-            return UITableViewDropProposal(operation: .cancel)
+        guard session.localDragSession == nil else {
+            return MenuHost.tableDropProposal(from: MenuDragDrop.propose(payload: .unsupported, destination: .mcpServerList))
         }
-        return UITableViewDropProposal(operation: .copy, intent: .insertAtDestinationIndexPath)
+        let payload: MenuDragPayload = session.hasItemsConforming(toTypeIdentifiers: [mcpUTTypeIdentifier])
+            ? .mcpServerFile
+            : .unsupported
+        let proposal = MenuDragDrop.propose(payload: payload, destination: .mcpServerList)
+        if proposal.operation == .copy {
+            return UITableViewDropProposal(operation: .copy, intent: .insertAtDestinationIndexPath)
+        }
+        return MenuHost.tableDropProposal(from: proposal)
     }
 
     func tableView(_: UITableView, performDropWith coordinator: UITableViewDropCoordinator) {
         guard coordinator.session.localDragSession == nil else { return }
-        for item in coordinator.items {
-            loadDroppedData(from: item.dragItem.itemProvider, typeIdentifier: mcpUTTypeIdentifier, label: "MCP server") {
-                _ = try MCPService.shared.importServer(from: $0)
-            }
-        }
+        let providers = coordinator.items.map(\.dragItem.itemProvider)
+        MenuHost.enqueueDroppedData(
+            providers: providers,
+            typeIdentifiers: [mcpUTTypeIdentifier, UTType.fileURL.identifier],
+            label: "MCP server",
+            onData: { _ = try MCPService.shared.importServer(from: $0) },
+        )
     }
 }

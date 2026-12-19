@@ -323,6 +323,173 @@ extension MenuHost {
         }
     }
 
+    /// Builds a `UIDragItem` carrying pre-encoded export data for FlowDown document packages
+    /// (`.fdmodel`, `.fdtemplate`, `.fdmcp`, `.fder`). Returns `nil` when encoding fails.
+    static func fileDragItem(
+        typeIdentifier: String,
+        suggestedName: String,
+        localObject: Any,
+        encode: () throws -> Data,
+    ) -> UIDragItem? {
+        let data: Data
+        do {
+            data = try encode()
+        } catch {
+            Logger.app.errorFile("failed to encode item for drag: \(error)")
+            return nil
+        }
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: typeIdentifier, visibility: .all) { completion in
+            completion(data, nil)
+            return nil
+        }
+        provider.suggestedName = suggestedName
+        let item = UIDragItem(itemProvider: provider)
+        item.localObject = localObject
+        return item
+    }
+
+    /// Loads dropped package data serially through `sharedDropImportQueue`.
+    static func enqueueDroppedData(
+        providers: [NSItemProvider],
+        typeIdentifiers: [String],
+        label: String,
+        onData: @escaping @MainActor (Data) throws -> Void,
+        onComplete: (@MainActor (_ imported: Int, _ errors: [Error]) -> Void)? = nil,
+    ) {
+        guard !providers.isEmpty else { return }
+        sharedDropImportQueue.enqueue {
+            var imported = 0
+            var errors: [Error] = []
+            for provider in providers {
+                guard let data = await loadData(from: provider, matching: typeIdentifiers) else { continue }
+                do {
+                    try onData(data)
+                    imported += 1
+                } catch {
+                    Logger.app.errorFile("failed to import dropped \(label): \(error)")
+                    errors.append(error)
+                }
+            }
+            onComplete?(imported, errors)
+        }
+    }
+
+    /// Copies dropped files (or raw package data) into a temporary directory, passes the copied URLs
+    /// to `handler` serially through `sharedDropImportQueue`, and cleans up temporary copies afterwards.
+    static func enqueueDroppedFiles(
+        providers: [NSItemProvider],
+        typeIdentifiers: [String],
+        fallbackExtension: String,
+        handler: @escaping @MainActor ([URL]) async -> Void,
+    ) {
+        guard !providers.isEmpty else { return }
+        sharedDropImportQueue.enqueue {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("FlowDownDrop-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            } catch {
+                Logger.app.errorFile("failed to create temporary drop directory: \(error)")
+                return
+            }
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            var copiedURLs: [URL] = []
+            for (index, provider) in providers.enumerated() {
+                if let url = await copyDroppedFile(
+                    from: provider,
+                    matching: typeIdentifiers,
+                    into: tempDir,
+                    index: index,
+                    fallbackExtension: fallbackExtension,
+                ) {
+                    copiedURLs.append(url)
+                }
+            }
+            guard !copiedURLs.isEmpty else { return }
+            await handler(copiedURLs)
+        }
+    }
+
+    private static func loadData(from provider: NSItemProvider, matching typeIdentifiers: [String]) async -> Data? {
+        for typeID in typeIdentifiers where provider.hasItemConformingToTypeIdentifier(typeID) {
+            if typeID == UTType.fileURL.identifier {
+                let fileData: Data? = await withCheckedContinuation { continuation in
+                    _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { url, _ in
+                        let data = url.flatMap { try? Data(contentsOf: $0) }
+                        continuation.resume(returning: data)
+                    }
+                }
+                if let fileData, !fileData.isEmpty {
+                    return fileData
+                }
+            } else {
+                let rawData: Data? = await withCheckedContinuation { continuation in
+                    _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+                        continuation.resume(returning: data)
+                    }
+                }
+                if let rawData, !rawData.isEmpty {
+                    return rawData
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func copyDroppedFile(
+        from provider: NSItemProvider,
+        matching typeIdentifiers: [String],
+        into directory: URL,
+        index: Int,
+        fallbackExtension: String,
+    ) async -> URL? {
+        for typeID in typeIdentifiers where provider.hasItemConformingToTypeIdentifier(typeID) {
+            let preferredExt = UTType(typeID)?.preferredFilenameExtension ?? fallbackExtension
+            let suggestedName = provider.suggestedName
+            let copied: URL? = await withCheckedContinuation { continuation in
+                _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { sourceURL, _ in
+                    guard let sourceURL else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let originalName = sourceURL.lastPathComponent
+                    let ext = sourceURL.pathExtension.isEmpty ? preferredExt : sourceURL.pathExtension
+                    let baseName = originalName.isEmpty ? "DroppedItem-\(index)" : URL(fileURLWithPath: originalName).deletingPathExtension().lastPathComponent
+                    let sanitizedBase = baseName.sanitizedFileName.isEmpty ? "DroppedItem-\(index)" : baseName.sanitizedFileName
+                    let dest = directory.appendingPathComponent("\(index)-\(sanitizedBase)").appendingPathExtension(ext)
+                    do {
+                        try FileManager.default.copyItem(at: sourceURL, to: dest)
+                        continuation.resume(returning: dest)
+                    } catch {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            if let copied {
+                return copied
+            }
+            if typeID != UTType.fileURL.identifier {
+                let rawData: Data? = await withCheckedContinuation { continuation in
+                    _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+                        continuation.resume(returning: data)
+                    }
+                }
+                if let rawData, !rawData.isEmpty {
+                    let base = suggestedName?.sanitizedFileName.nilIfEmpty ?? "DroppedItem-\(index)"
+                    let existingExt = URL(fileURLWithPath: base).pathExtension
+                    let fileName = existingExt.isEmpty ? "\(index)-\(base).\(preferredExt)" : "\(index)-\(base)"
+                    let dest = directory.appendingPathComponent(fileName)
+                    if (try? rawData.write(to: dest, options: [.atomic])) != nil {
+                        return dest
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     private static func loadString(from provider: NSItemProvider) async -> String? {
         if provider.canLoadObject(ofClass: NSString.self) {
             return await withCheckedContinuation { continuation in

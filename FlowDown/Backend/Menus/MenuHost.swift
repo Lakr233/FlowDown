@@ -187,13 +187,21 @@ final class MenuHost {
         for subject: MenuSubject,
         facts: @escaping @MainActor () -> MenuFacts,
     ) -> UIMenu {
+        barButtonMenu(subject: { subject }, facts: facts)
+    }
+
+    /// Builds an `.uncached` deferred bar button menu whose subject is evaluated live on every open.
+    func barButtonMenu(
+        subject subjectProvider: @escaping @MainActor () -> MenuSubject?,
+        facts: @escaping @MainActor () -> MenuFacts,
+    ) -> UIMenu {
         let element = deferredFactory { [weak self] completion in
-            guard let self else {
+            guard let self, let resolvedSubject = subjectProvider() else {
                 completion([])
                 return
             }
             let plan = MenuPlanner.plan(
-                subject: subject,
+                subject: resolvedSubject,
                 place: place,
                 surface: .barButton,
                 facts: facts(),
@@ -202,7 +210,7 @@ final class MenuHost {
                 completion([])
                 return
             }
-            let rendered = makeRenderer(for: subject).menu(for: plan, inlineHeader: true)
+            let rendered = makeRenderer(for: resolvedSubject).menu(for: plan, inlineHeader: true)
             completion(rendered.children)
         }
         return UIMenu(title: "", children: [element])
@@ -248,12 +256,70 @@ final class MenuHost {
         showsMenuAsPrimaryAction: Bool = true,
         elements: @escaping @MainActor () -> [UIMenuElement],
     ) {
-        button.showsMenuAsPrimaryAction = showsMenuAsPrimaryAction
-        button.menu = UIMenu(children: [
+        DeferredButtonMenuHost.attachUncached(
+            to: button,
+            showsMenuAsPrimaryAction: showsMenuAsPrimaryAction,
+            elements: elements,
+        )
+    }
+
+    /// Creates a Duo-ready bar button item backed by an `.uncached` deferred menu evaluated on every open.
+    static func barButtonItem(
+        title: String,
+        symbol: String? = nil,
+        accessibilityLabel: String? = nil,
+        priority: DuoBarPriority = .standard,
+        menuTitle: String = "",
+        elements: @escaping @MainActor () -> [UIMenuElement],
+    ) -> UIBarButtonItem {
+        let menu = UIMenu(title: menuTitle, children: [
             UIDeferredMenuElement.uncached { completion in
                 completion(elements())
             },
         ])
+        return UIBarButtonItem.duoItem(
+            title: title,
+            symbol: symbol,
+            accessibilityLabel: accessibilityLabel,
+            priority: priority,
+            menu: menu,
+        )
+    }
+
+    /// Creates a Duo-ready bar button item carrying a pre-built deferred `UIMenu` (for example from `barButtonMenu`).
+    static func barButtonItem(
+        title: String,
+        symbol: String? = nil,
+        accessibilityLabel: String? = nil,
+        priority: DuoBarPriority = .standard,
+        menu: UIMenu,
+    ) -> UIBarButtonItem {
+        UIBarButtonItem.duoItem(
+            title: title,
+            symbol: symbol,
+            accessibilityLabel: accessibilityLabel,
+            priority: priority,
+            menu: menu,
+        )
+    }
+
+    /// Attaches a deferred menu once onto an existing `UIBarButtonItem` (for example editor action buttons).
+    static func attachMenu(_ menu: UIMenu, to item: UIBarButtonItem) {
+        item.menu = menu
+    }
+
+    /// Builds a `UIContextMenuConfiguration` carrying a non-nil `MenuItemID` for lightweight custom menus.
+    static func makeContextMenuConfiguration(
+        identifier: MenuItemID,
+        previewProvider: UIContextMenuContentPreviewProvider? = nil,
+        buildMenu: @escaping @MainActor () -> UIMenu?,
+    ) -> UIContextMenuConfiguration {
+        UIContextMenuConfiguration(
+            identifier: identifier.nsStringIdentifier,
+            previewProvider: previewProvider,
+        ) { _ in
+            buildMenu()
+        }
     }
 
     /// Refreshes an already-open `.keepsMenuPresented` button menu in place without reassigning `button.menu`.

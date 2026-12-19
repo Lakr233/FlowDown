@@ -115,8 +115,8 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case openEvaluationSession
     case exportEvaluationSession
     case deleteEvaluationSession
-    case flagEvaluationCase
-    case unflagEvaluationCase
+    case markEvaluationCaseSuccess
+    case markEvaluationCaseFailure
     case rerunEvaluationCase
     case deleteEvaluationCase
 
@@ -648,17 +648,17 @@ enum MenuCatalogue {
                     isDestructive: true,
                 ),
             )
-        case .flagEvaluationCase:
+        case .markEvaluationCaseSuccess:
             MenuActionDefinition(
-                id: .flagEvaluationCase,
-                title: String(localized: "Flag"),
-                symbol: "flag",
+                id: .markEvaluationCaseSuccess,
+                title: String(localized: "Mark as Success"),
+                symbol: "checkmark.circle",
             )
-        case .unflagEvaluationCase:
+        case .markEvaluationCaseFailure:
             MenuActionDefinition(
-                id: .unflagEvaluationCase,
-                title: String(localized: "Unflag"),
-                symbol: "flag.slash",
+                id: .markEvaluationCaseFailure,
+                title: String(localized: "Mark as Failure"),
+                symbol: "xmark.circle",
             )
         case .rerunEvaluationCase:
             MenuActionDefinition(
