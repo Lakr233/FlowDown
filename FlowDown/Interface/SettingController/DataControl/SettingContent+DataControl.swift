@@ -19,6 +19,9 @@ extension SettingController.SettingContent {
         weak var upgradeIssuesSeparator: UIView?
         weak var syncFooterView: ConfigurableSectionFooterView?
         weak var importDatabaseRow: UIView?
+        weak var recoverDatabaseRow: UIView?
+
+        @MainActor static var databaseRecoveryProvider: () -> DatabaseRecovery = { .main }
 
         private var cancellables: Set<AnyCancellable> = []
 
@@ -78,8 +81,8 @@ extension SettingController.SettingContent {
             addRow(exportRow)
             addFooter("Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).")
 
-            if !DatabaseRecovery.main.candidates().isEmpty {
-                addRow(ConfigurableObject(
+            if !usesDataArea, !Self.databaseRecoveryProvider().candidates().isEmpty {
+                recoverDatabaseRow = addRow(ConfigurableObject(
                     icon: "clock.arrow.circlepath", title: "Try Recovering Database",
                     explain: "Recover a database that FlowDown set aside because it couldn't open it.",
                     ephemeralAnnotation: .page { DatabaseRecoveryController() },

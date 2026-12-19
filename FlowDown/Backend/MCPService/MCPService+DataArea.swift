@@ -263,9 +263,13 @@ extension MCPService {
     }
 
     /// Whether MCP CRUD routes through `MCP/*.fdmcp` + iCloud Keychain instead of `sdb`.
+    /// On 6.0, `.unavailable` or read-only `sdb` also routes here so mutations never fall back to writable `sdb` (Ato 5846 H1).
     var usesDataAreaForMCP: Bool {
         dataAreaForMCP != nil
-            || (ConversationSessionManager.usesConversationFile() && FDConvSession.rootState() == .opening)
+            || (ConversationSessionManager.usesConversationFile()
+                && (FDConvSession.rootState() == .opening
+                    || FDConvSession.rootState() == .unavailable
+                    || sdb.isReadOnly))
     }
 
     /// Keychain secrets store used by `MCPService` (injectable for fake-Keychain testing).
@@ -440,6 +444,10 @@ extension MCPService {
         server.repairEmptyObjectIdIfNeeded()
         let area = dataAreaForMCP
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.network.errorFile("[SmallFiles] refusing MCP server write for \(server.objectId): data area is unavailable")
+            return
+        }
         mcpDataArea.syncAreaIfNeeded(area)
 
         let now = Date.now
@@ -577,6 +585,10 @@ extension MCPService {
 
         let area = dataAreaForMCP
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.network.errorFile("[SmallFiles] refusing MCP server edit for \(identifier): data area is unavailable")
+            return
+        }
         mcpDataArea.syncAreaIfNeeded(area)
         let lookup = mcpDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted else { return }
@@ -650,6 +662,10 @@ extension MCPService {
     func removeServerInDataArea(_ identifier: ModelContextServer.ID) {
         let area = dataAreaForMCP
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.network.errorFile("[SmallFiles] refusing MCP server delete for \(identifier): data area is unavailable")
+            return
+        }
         mcpDataArea.syncAreaIfNeeded(area)
         mcpDataArea.recordOptimisticDelete(id: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         updateFromDatabase()

@@ -1,4 +1,5 @@
 import CloudKit
+import Combine
 import CryptoKit
 @preconcurrency @testable import FlowDown
 import Foundation
@@ -471,8 +472,8 @@ struct DataAreaCloudKitRemovalTests {
 
                 // SyncEngine.isSyncEnabled MUST remain `true` (not clobbered by simulator / CloudKit checks).
                 #expect(SyncEngine.isSyncEnabled == true)
-                #expect(container.syncEngine.mode == .mock)
-                #expect(container.syncEngine.isAutomaticallySyncing == false)
+                #expect(await container.syncEngine.mode == .mock)
+                #expect(await container.syncEngine.isAutomaticallySyncing == false)
                 #expect(await container.syncEngine.isEngineInitialized == false)
                 #expect(readOnlyStorage.syncEngine == nil)
                 #expect(readOnlyStorage.uploadQueueEnqueueHandler == nil)
@@ -624,7 +625,7 @@ struct DataAreaCloudKitRemovalTests {
                 isRunningTests: true,
             )
             #expect(SyncEngine.isSyncEnabled == false)
-            #expect(container.syncEngine.mode == .mock)
+            #expect(await container.syncEngine.mode == .mock)
             #expect(storage.uploadQueueEnqueueHandler != nil)
 
             // Writable 5.x CRUD enqueues UploadQueue rows.

@@ -107,6 +107,19 @@ class ConversationManager: NSObject {
         } else if isOpeningDataArea {
             // The launch is opening the data area (step 3, commit 3.5): its rules, without the main thread waiting.
             object = makeConversationInDataArea(root: nil, block)
+        } else if isDataAreaUnavailableOrReadOnlyDB {
+            // Step 3, commit 8.1 (Ato 5846 H1): NEVER fall back to writable `sdb.conversationMake` (which would
+            // silently fail on read-only DB and hit `preconditionFailure()`). Return a non-persisted placeholder.
+            let now = ConversationTimestamp.milliseconds(of: Date())
+            let creation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
+            let placeholder = Conversation.inMemory(id: FDConvStore.newId(), creation: creation)
+            placeholder.update(\.title, to: String(localized: "Conversation"))
+            if placeholder.modelId?.isEmpty ?? true {
+                placeholder.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation)
+            }
+            block?(placeholder)
+            Logger.database.errorFile("[KWWK] data area unavailable or legacy DB read-only; returning non-persisted placeholder conversation \(placeholder.id)")
+            return placeholder
         } else {
             let tempObject = sdb.conversationMake {
                 $0.update(\.title, to: String(localized: "Conversation"))
@@ -165,6 +178,10 @@ class ConversationManager: NSObject {
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
         if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
         if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, block: block) }
+        if isDataAreaUnavailableOrReadOnlyDB {
+            Logger.database.errorFile("[KWWK] data area unavailable or legacy DB read-only; refusing conversation edit for \(identifier)")
+            return
+        }
         guard var conv = conversation(identifier: identifier) else { return }
         block(&conv)
         sdb.conversationUpdate(object: conv)
@@ -176,6 +193,10 @@ class ConversationManager: NSObject {
         case let .copied(copy): return copy
         case .failed: return nil
         case .noFile: break
+        }
+        if isDataAreaUnavailableOrReadOnlyDB {
+            Logger.database.errorFile("[KWWK] data area unavailable or legacy DB read-only; refusing conversation duplicate for \(identifier)")
+            return nil
         }
         let ans = sdb.conversationDuplicate(identifier: identifier) { $0.update(\.title, to: String(localized: "\($0.title) Copy")) }
         scanAll()

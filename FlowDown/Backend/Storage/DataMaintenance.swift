@@ -394,10 +394,17 @@ enum DataMaintenance {
     }
 
     @MainActor
-    static func recoverDatabase(from candidate: DatabaseRecovery.Candidate) async {
+    static func recoverDatabase(
+        from candidate: DatabaseRecovery.Candidate,
+        recovery: DatabaseRecovery = .main,
+        storage: Storage? = nil,
+    ) async {
+        let activeStorage = storage ?? sdb
+        // Legacy `Objects.db` is strictly read-only on 6.0; never schedule a recovery swap or exit (Ato 5846 M1).
+        guard !ConversationSessionManager.usesConversationFile(), !activeStorage.isReadOnly else { return }
         try? await syncEngine.stopSyncIfNeeded()
         SyncEngine.resetCachedState()
-        DatabaseRecovery.main.schedule(candidate)
+        recovery.schedule(candidate)
         terminateOrInvokeHook()
     }
 
@@ -609,10 +616,11 @@ enum DataMaintenance {
         }
     }
 
-    private static func isBenignLegacyCloudKitDeleteError(_ error: Error) -> Bool {
+    static func isBenignLegacyCloudKitDeleteError(_ error: Error) -> Bool {
         guard let ckError = error as? CKError else { return false }
         switch ckError.code {
-        case .zoneNotFound, .unknownItem, .notAuthenticated, .userDeletedZone:
+        case .zoneNotFound, .unknownItem, .notAuthenticated, .userDeletedZone,
+             .badContainer, .accountTemporarilyUnavailable:
             return true
         case .partialFailure:
             if let partial = ckError.partialErrorsByItemID, !partial.isEmpty {

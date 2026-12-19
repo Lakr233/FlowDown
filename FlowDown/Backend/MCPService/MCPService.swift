@@ -191,8 +191,14 @@ class MCPService {
     @MainActor
     @discardableResult
     func importServer(from data: Data) throws -> ModelContextServer {
-        if usesDataAreaForMCP, let area = dataAreaForMCP, case let .readOnly(version) = area.access {
-            throw DataAreaError.readOnly(path: area.mcpURL.path, formatVersion: version)
+        if usesDataAreaForMCP {
+            if let area = dataAreaForMCP {
+                if case let .readOnly(version) = area.access {
+                    throw DataAreaError.readOnly(path: area.mcpURL.path, formatVersion: version)
+                }
+            } else if FDConvSession.rootState() != .opening {
+                throw CocoaError(.fileWriteNoPermission)
+            }
         }
         let server = try ModelContextServer.decodeCompatible(from: data)
         try Self.requireEndpoint(of: server, domain: "MCPImport")
@@ -541,6 +547,10 @@ class MCPService {
             server.update(\.creation, to: now)
             server.markModified(now)
             guard dataAreaForMCP?.access.isReadOnly != true else { return server }
+            if dataAreaForMCP == nil, FDConvSession.rootState() != .opening {
+                Logger.network.errorFile("[SmallFiles] refusing MCP server create: data area is unavailable")
+                return server
+            }
             setEnabled(server.isEnabled, for: server.id)
             saveServerInDataArea(server)
             return server

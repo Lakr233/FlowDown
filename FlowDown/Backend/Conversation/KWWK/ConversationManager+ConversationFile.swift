@@ -62,6 +62,10 @@ extension ConversationManager {
         }
         // Step 2's folder (no data area: tests): the original's store, waited for as before (an engine still opening has
         // none yet: the file is opened here, after its opening on the conversation's queue).
+        guard !sdb.isReadOnly else {
+            Logger.app.errorFile("[KWWK] duplicate: legacy database is read-only without a registered data area; refusing copy of \(identifier)")
+            return .failed
+        }
         let store: FDConvStore
         if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine, !engine.isOpening {
             guard engine.openError == nil else { return .failed }
@@ -153,6 +157,10 @@ extension ConversationManager {
         // A conversation of a data area (step 3): its deletion marker, no row marked.
         if let root, DataAreaRegistry.area(containing: root) != nil {
             return deleteConversationInDataArea(identifier: identifier, session: session, package: package, root: root)
+        }
+        if isDataAreaUnavailableOrReadOnlyDB {
+            Logger.app.errorFile("[KWWK] data area unavailable or legacy DB read-only; refusing conversation delete for \(identifier)")
+            return
         }
         let list = root.map(FDConvSession.pendingDeletionsURL(root:))
         var listed: FDConvStore.PendingDeletion?

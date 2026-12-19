@@ -885,6 +885,13 @@ extension ConversationManager {
         ConversationSessionManager.usesConversationFile() && FDConvSession.rootState() == .opening
     }
 
+    /// True on the 6.0 path when no writable data area is ready and legacy `sdb` must never be written (data area
+    /// failed to open as `.unavailable`, or legacy `sdb` is strictly read-only; step 3, commit 8.1, Ato 5846 H1).
+    var isDataAreaUnavailableOrReadOnlyDB: Bool {
+        ConversationSessionManager.usesConversationFile()
+            && (FDConvSession.rootState() == .unavailable || sdb.isReadOnly)
+    }
+
     /// Opens the data area at launch (`FDConvDataArea.prepare`). Tests replace this to run the launch path against a
     /// sandbox data area whose opening is delayed (for example, `format.json` not downloaded yet).
     static var prepareDataAreaAtLaunch: @Sendable () throws -> Void {

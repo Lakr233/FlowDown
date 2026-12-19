@@ -169,8 +169,14 @@ extension ModelManager {
     }
 
     func importCloudModel(at url: URL) throws -> CloudModel {
-        if usesDataAreaForCloudModels, let area = dataAreaForCloudModels, case let .readOnly(version) = area.access {
-            throw DataAreaError.readOnly(path: area.modelsURL.path, formatVersion: version)
+        if usesDataAreaForCloudModels {
+            if let area = dataAreaForCloudModels {
+                if case let .readOnly(version) = area.access {
+                    throw DataAreaError.readOnly(path: area.modelsURL.path, formatVersion: version)
+                }
+            } else if FDConvSession.rootState() != .opening {
+                throw CocoaError(.fileWriteNoPermission)
+            }
         }
         let model = try PropertyListDecoder().decode(CloudModel.self, from: Data(contentsOf: url))
         let now = dateProvider()

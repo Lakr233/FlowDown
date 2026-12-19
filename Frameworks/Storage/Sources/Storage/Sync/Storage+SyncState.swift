@@ -48,7 +48,7 @@ package extension Storage {
     }
 
     func findSyncMetadata(zoneName: String, ownerName: String, recordName: String) throws -> SyncMetadata? {
-        guard hasBackingDatabase else { return nil }
+        guard hasBackingDatabase, try db.isTableExists(SyncMetadata.tableName) else { return nil }
         return try db.getObject(
             fromTable: SyncMetadata.tableName,
             where: SyncMetadata.Properties.recordName == recordName
@@ -63,7 +63,7 @@ package extension Storage {
     }
 
     func syncDeferredDeletionList(tables: [String]) throws -> [SyncDeferredDeletion] {
-        guard hasBackingDatabase, !tables.isEmpty else { return [] }
+        guard hasBackingDatabase, !tables.isEmpty, try db.isTableExists(SyncDeferredDeletion.tableName) else { return [] }
         return try db.getObjects(
             fromTable: SyncDeferredDeletion.tableName,
             where: SyncDeferredDeletion.Properties.tableName.in(tables),

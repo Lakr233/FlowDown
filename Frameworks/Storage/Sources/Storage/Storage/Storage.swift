@@ -343,7 +343,7 @@ public class Storage {
 
     // Export strips content from removed Message/Attachment rows while keeping tombstones for iCloud sync.
     private func copyTableForExport<T: Syncable>(_: T.Type, to target: Handle) throws {
-        guard hasBackingDatabase else { return }
+        guard hasBackingDatabase, try db.isTableExists(T.tableName) else { return }
         let objects: [T] = try db.getObjects(fromTable: T.tableName)
         objects.filter(\.removed).forEach { $0.clearContentForExport() }
         try target.insert(objects, intoTable: T.tableName)

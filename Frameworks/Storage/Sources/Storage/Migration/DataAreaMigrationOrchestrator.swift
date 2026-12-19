@@ -137,7 +137,7 @@ public struct LegacyConversationSummary: Hashable, Sendable {
 public extension Storage {
     /// Lists every conversation summary (active and removed) strictly read-only for Phase 2 newest-to-oldest ordering.
     func legacyAllConversationSummaries() throws -> [LegacyConversationSummary] {
-        guard hasBackingDatabase else { return [] }
+        guard hasBackingDatabase, try db.isTableExists(Conversation.tableName) else { return [] }
         let c = Conversation.Properties.self
         let select = StatementSelect()
             .select(c.objectId, c.title, c.creation, c.modified, c.removed)
@@ -160,28 +160,28 @@ public extension Storage {
 
     /// Lists every `CloudModel` row (active and removed, including dirty empty `objectId` rows) strictly read-only.
     func legacyAllCloudModels() throws -> [LegacyCloudModelRow] {
-        guard hasBackingDatabase else { return [] }
+        guard hasBackingDatabase, try db.isTableExists(CloudModel.tableName) else { return [] }
         let objects: [CloudModel] = try db.getObjects(fromTable: CloudModel.tableName)
         return objects.map(LegacyCloudModelRow.init)
     }
 
     /// Lists every `ModelContextServer` row (active and removed) strictly read-only.
     func legacyAllMCPServers() throws -> [LegacyMCPServerRow] {
-        guard hasBackingDatabase else { return [] }
+        guard hasBackingDatabase, try db.isTableExists(ModelContextServer.tableName) else { return [] }
         let objects: [ModelContextServer] = try db.getObjects(fromTable: ModelContextServer.tableName)
         return objects.map(LegacyMCPServerRow.init)
     }
 
     /// Lists every `ChatTemplateRecord` row (active and removed) strictly read-only.
     func legacyAllChatTemplates() throws -> [LegacyChatTemplateRow] {
-        guard hasBackingDatabase else { return [] }
+        guard hasBackingDatabase, try db.isTableExists(ChatTemplateRecord.tableName) else { return [] }
         let objects: [ChatTemplateRecord] = try db.getObjects(fromTable: ChatTemplateRecord.tableName)
         return objects.map(LegacyChatTemplateRow.init)
     }
 
     /// Read-only reverse lookup: parent lowercased `conversationId`s for a set of lowercased `Message.objectId`s.
     func legacyConversationLowerIds(forMessageLowerIds lowerIds: Set<String>) -> Set<String> {
-        guard hasBackingDatabase, !lowerIds.isEmpty else { return [] }
+        guard hasBackingDatabase, !lowerIds.isEmpty, (try? db.isTableExists(Message.tableName)) == true else { return [] }
         let m = Message.Properties.self
         let select = StatementSelect().select(m.objectId, m.conversationId).from(Message.tableName)
         guard let rows = try? db.getRows(from: select) else { return [] }
@@ -196,7 +196,7 @@ public extension Storage {
 
     /// Read-only reverse lookup: parent lowercased `messageId`s for a set of lowercased `Attachment.objectId`s.
     func legacyMessageLowerIds(forAttachmentLowerIds lowerIds: Set<String>) -> Set<String> {
-        guard hasBackingDatabase, !lowerIds.isEmpty else { return [] }
+        guard hasBackingDatabase, !lowerIds.isEmpty, (try? db.isTableExists(Attachment.tableName)) == true else { return [] }
         let a = Attachment.Properties.self
         let select = StatementSelect().select(a.objectId, a.messageId).from(Attachment.tableName)
         guard let rows = try? db.getRows(from: select) else { return [] }

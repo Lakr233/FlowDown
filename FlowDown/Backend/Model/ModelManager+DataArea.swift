@@ -250,9 +250,13 @@ extension ModelManager {
     }
 
     /// Whether cloud model CRUD routes through `Models/*.fdmodel` + iCloud Keychain instead of `sdb`.
+    /// On 6.0, `.unavailable` or read-only `sdb` also routes here so mutations never fall back to writable `sdb` (Ato 5846 H1).
     var usesDataAreaForCloudModels: Bool {
         dataAreaForCloudModels != nil
-            || (ConversationSessionManager.usesConversationFile() && FDConvSession.rootState() == .opening)
+            || (ConversationSessionManager.usesConversationFile()
+                && (FDConvSession.rootState() == .opening
+                    || FDConvSession.rootState() == .unavailable
+                    || sdb.isReadOnly))
     }
 
     /// Keychain secrets store used by `ModelManager` (injectable for fake-Keychain testing).
@@ -425,6 +429,10 @@ extension ModelManager {
         model.repairEmptyObjectIdIfNeeded()
         let area = dataAreaForCloudModels
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing cloud model write for \(model.objectId): data area is unavailable")
+            return
+        }
         cloudDataArea.syncAreaIfNeeded(area)
 
         let now = dateProvider()
@@ -548,6 +556,10 @@ extension ModelManager {
     ) {
         let area = dataAreaForCloudModels
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing cloud model edit for \(identifier): data area is unavailable")
+            return
+        }
         cloudDataArea.syncAreaIfNeeded(area)
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted else { return }
@@ -601,6 +613,10 @@ extension ModelManager {
     func removeCloudModelInDataArea(identifier: CloudModelIdentifier) {
         let area = dataAreaForCloudModels
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing cloud model delete for \(identifier): data area is unavailable")
+            return
+        }
         cloudDataArea.syncAreaIfNeeded(area)
         cloudDataArea.recordOptimisticDelete(id: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         cloudModels.send(scanCloudModels())

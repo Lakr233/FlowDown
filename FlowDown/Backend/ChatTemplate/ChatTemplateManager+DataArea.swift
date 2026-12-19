@@ -178,9 +178,13 @@ extension ChatTemplateManager {
     }
 
     /// Whether template CRUD routes through `Templates/*.fdtemplate` instead of `sdb`.
+    /// On 6.0, `.unavailable` or read-only `sdb` also routes here so mutations never fall back to writable `sdb` (Ato 5846 H1).
     var usesDataAreaForTemplates: Bool {
         dataAreaForTemplates != nil
-            || (ConversationSessionManager.usesConversationFile() && FDConvSession.rootState() == .opening)
+            || (ConversationSessionManager.usesConversationFile()
+                && (FDConvSession.rootState() == .opening
+                    || FDConvSession.rootState() == .unavailable
+                    || sdb.isReadOnly))
     }
 
     /// Count of corrupt `.fdtemplate` files with no valid conflict version.
@@ -256,7 +260,12 @@ extension ChatTemplateManager {
     }
 
     func addTemplateInDataArea(_ template: ChatTemplate) {
-        guard dataAreaForTemplates?.access.isReadOnly != true else { return }
+        let area = dataAreaForTemplates
+        guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing chat template add for \(template.id): data area is unavailable")
+            return
+        }
         let existing = mergedTemplateFilesInDataArea()
         let nextSort = (existing.compactMap(\.sortIndex).max() ?? -1) + 1
         let now = Date.now
@@ -276,7 +285,12 @@ extension ChatTemplateManager {
     }
 
     func updateTemplateInDataArea(_ template: ChatTemplate) {
-        guard dataAreaForTemplates?.access.isReadOnly != true else { return }
+        let area = dataAreaForTemplates
+        guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing chat template update for \(template.id): data area is unavailable")
+            return
+        }
         let existingAll = mergedTemplateFilesInDataArea()
         let key = template.id.uuidString.lowercased()
         guard let existing = existingAll.first(where: { $0.id.uuidString.lowercased() == key }) else {
@@ -304,6 +318,10 @@ extension ChatTemplateManager {
     func removeTemplateInDataArea(for itemIdentifier: ChatTemplate.ID) {
         let area = dataAreaForTemplates
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing chat template delete for \(itemIdentifier): data area is unavailable")
+            return
+        }
         templateDataArea.syncAreaIfNeeded(area)
         templateDataArea.recordOptimisticDelete(id: itemIdentifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         reloadFromStorage()
@@ -353,6 +371,10 @@ extension ChatTemplateManager {
         guard !orderedIDs.isEmpty else { return }
         let area = dataAreaForTemplates
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing chat template reorder: data area is unavailable")
+            return
+        }
         templateDataArea.syncAreaIfNeeded(area)
         let areaRootPath = area?.rootURL.standardizedFileURL.path
 
@@ -402,6 +424,10 @@ extension ChatTemplateManager {
         guard !files.isEmpty else { return }
         let area = dataAreaForTemplates
         guard area?.access.isReadOnly != true else { return }
+        if area == nil, FDConvSession.rootState() != .opening {
+            Logger.model.errorFile("[SmallFiles] refusing chat template write: data area is unavailable")
+            return
+        }
         templateDataArea.syncAreaIfNeeded(area)
         let tokens = templateDataArea.recordOptimisticWrites(files, areaRootPath: area?.rootURL.standardizedFileURL.path)
         reloadFromStorage()

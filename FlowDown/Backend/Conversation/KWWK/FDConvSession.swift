@@ -335,7 +335,7 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// What opening the package on the conversation's queue came to (`open(for:)`).
-    private enum Opening {
+    enum Opening {
         case opened(FDConvStore, attachments: [String: Data])
         case notDownloaded(FDConvStore, Error, root: URL)
         case placeholderDownloaded(FDConvStore, Error, package: URL, root: URL)
@@ -386,12 +386,27 @@ final class FDConvSession: @unchecked Sendable {
     /// The open itself, on the conversation's queue: the folder (waiting there for the data area), the package (made or
     /// converted when there is none), and the reply draft a crash left (`recoverReplyDraft`); then the bytes of the
     /// attachments its rows show, so they show at once.
-    private static func openOnQueue(
+    static func openOnQueue(
         conversationId id: Conversation.ID, creation: Date, packageRelativePath: String?,
         storage: Storage, localModels: [String: String], allowsCreatingPackage: Bool = true,
     ) -> Opening {
         let root: URL
         do { root = try packageRoot() } catch {
+            // Step 3, commit 8.1 (Ato 5846 H1): NEVER fall back to writable `sdb` (`.todaysPath`) when `storage` is
+            // read-only or when the data area is `.unavailable`.
+            if storage.isReadOnly || rootState() == .unavailable {
+                if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
+                    Logger.app.errorFile("[KWWK] no folder for conversation files on read-only/unavailable path; opening legacy \(id) read-only: \(error)")
+                    return .readOnlyMigrationFallback
+                }
+                let fallbackRoot = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("flowdown-unavailable-area", isDirectory: true)
+                let fallbackPackage = packageRelativePath.map { fallbackRoot.appendingPathComponent($0, isDirectory: true) }
+                    ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: fallbackRoot)
+                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: fallbackPackage, root: fallbackRoot)
+                Logger.app.errorFile("[KWWK] no folder for conversation files on read-only/unavailable path; refusing writable fallback for \(id): \(error)")
+                return .unavailable(unavailable, error)
+            }
             Logger.app.errorFile("[KWWK] no folder for conversation files, \(id) stays on today's path: \(error)")
             return .todaysPath
         }
@@ -489,6 +504,17 @@ final class FDConvSession: @unchecked Sendable {
                     return .notDownloaded(unavailable, error, root: root)
                 }
                 Logger.app.errorFile("[KWWK] the conversation file of \(id) cannot be opened; it is not read from the database: \(error)")
+                return .unavailable(unavailable, error)
+            }
+            // Step 3, commit 8.1 (Ato 5846 H1): NEVER fall back to writable `sdb` (`.todaysPath`) when `storage` is
+            // read-only or when `root` belongs to a registered 6.0 data area.
+            if storage.isReadOnly || DataAreaRegistry.area(containing: root) != nil {
+                if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
+                    Logger.app.errorFile("[KWWK] cannot make conversation file for legacy \(id) in data area or read-only DB; opening read-only fallback: \(error)")
+                    return .readOnlyMigrationFallback
+                }
+                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                Logger.app.errorFile("[KWWK] cannot make conversation file for \(id) in data area or read-only DB; refusing writable fallback: \(error)")
                 return .unavailable(unavailable, error)
             }
             // Nothing was converted: `FDConvStore.open` removed what it had made, so the next open starts again from the rows.
