@@ -25,3 +25,10 @@
 - Product name is `浮望` (no spaces around it) in `zh-Hans`/`zh-Hant` and `FlowDown` elsewhere (incl. App Store copy); never change it without owner approval, and ask if ambiguous.
 - Add keys via `Resources/DevKit/scripts/update_missing_i18n.py` (`NEW_STRINGS`) instead of hand-editing `.xcstrings`.
 - Overload trap: APIs accepting both `String` and `String.LocalizationValue` pick `String` for literals, turning interpolated text into the lookup key and shipping English—wrap in `String(localized:)`.
+
+## Menus
+
+- Route all context menus, bar/button menus, swipe actions, drag-and-drop proposals, Mac menu bar commands, and VoiceOver custom actions through `FlowDown/Backend/Menus/` (`MenuSubject`, `MenuCatalogue`, `MenuPlanner`, `MenuRenderer`, `MenuHost`, `MenuDragDrop`, `MenuCommands`).
+- Hard invariants: max submenu depth ≤ 1; destructive actions always sit alone in the final section and confirm before executing (exempting only empty-conversation deletion and custom icon removal); destructive swipe configurations must set `performsFirstActionWithFullSwipe = false`; always use `UIDeferredMenuElement.uncached`; never issue network requests during menu construction (Mac Catalyst `#221`/`#243`).
+- Build list/card targeted previews through `MenuPreview` (verifies `view.window != nil`); keep PR `#505`/`#506` solid message preview cards in `MessageContextMenuPreview.swift` / `MessageListRowView.swift`. Present alerts/sheets via `presentOnTop(_:animated:completion:)`, and construct navigation bar buttons via `UIBarButtonItem.duoItem(...)` (`UIBarButtonItem+Duo.swift`, guarding iOS 27.1 `visibilityPriority` with `#if FLOWDOWN_HAS_RESERVED_REGIONS && !targetEnvironment(macCatalyst)`).
+- Every migration PR must shrink or remove the exact-count allowlist entries in `Resources/DevKit/scripts/check_repo_invariants.py` (`menu_unification_guards`) and pass `make lint`.
