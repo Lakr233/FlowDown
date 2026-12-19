@@ -59,7 +59,7 @@ enum MenuPlanner {
             // Keep destructive actions in the final section to preserve the universal MenuPlan invariant;
             // MenuRenderer places the destructive action on the outer trailing edge and disables full swipe.
             var sections: [[MenuPlanNode]] = []
-            if !readOnly {
+            if !readOnly, !ref.isEmpty {
                 sections.append([.item(MenuLayout.item(.duplicateConversation))])
             }
             sections.append([.item(deleteItem)])
@@ -150,10 +150,10 @@ enum MenuPlanner {
         facts: MenuFacts,
     ) -> MenuPlan {
         guard !refs.isEmpty else { return MenuPlan(sections: []) }
-        let hasWritable = refs.contains { !$0.isFailedMigrationReadOnly && !facts.isFailedMigrationReadOnly }
-        let allFavorited = facts.isAllFavorited || refs.allSatisfy(\.isFavorite)
+        let writable = refs.filter { !$0.isFailedMigrationReadOnly && !facts.isFailedMigrationReadOnly }
+        let allFavorited = facts.isAllFavorited || (!writable.isEmpty && writable.allSatisfy(\.isFavorite))
         var group1: [MenuPlanNode] = []
-        if hasWritable {
+        if !writable.isEmpty {
             group1.append(.item(MenuLayout.item(allFavorited ? .unfavoriteConversation : .favoriteConversation)))
         }
         if refs.contains(where: { !$0.isEmpty }) {
@@ -184,6 +184,7 @@ enum MenuPlanner {
         _ ref: MenuMessageRef,
         facts: MenuFacts,
     ) -> MenuPlan {
+        guard ref.role != .hint else { return MenuPlan(sections: []) }
         let readOnly = ref.isFailedMigrationReadOnly || facts.isFailedMigrationReadOnly
         let isImageOnlyAssistant = ref.role == .assistant && !ref.hasText && ref.hasAttachments
 

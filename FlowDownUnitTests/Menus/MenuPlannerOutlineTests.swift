@@ -4,10 +4,12 @@ import Testing
 
 @Suite(.serialized)
 struct MenuPlannerOutlineTests {
-    private let convID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
-    private let msgID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+    private let convID = "11111111-1111-1111-1111-111111111111"
+    private let pendingConvID = "fdconv-pending:2026-12/2026-12-19/08-00-00-abcd.fdconv"
+    private let legacyUpperConvID = "AA11BB22-CC33-DD44-EE55-FF6677889900"
+    private let msgID = "pi-msg-01"
     private let templateID = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
-    private let mcpID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
+    private let mcpID = "mcp-server-github"
     private let evalID = UUID(uuidString: "55555555-5555-5555-5555-555555555555")!
 
     // MARK: - Conversations
@@ -25,6 +27,45 @@ struct MenuPlannerOutlineTests {
             plan.outline
                 == "«New Chat» [Favorite|Rename|Pick New Icon] [Delete Conversation!]",
         )
+
+        // Empty conversation trailing swipe matches context menu: Delete only (no Duplicate, no confirm).
+        let trailing = MenuPlanner.plan(
+            subject: .conversation(conv),
+            place: MenuPlace(screen: .sidebarRow),
+            surface: .trailingSwipe,
+            facts: MenuFacts(),
+        )
+        #expect(trailing.outline == "[Delete Conversation!]")
+    }
+
+    @Test
+    func pendingPlaceholderAndMixedCaseConversationIDsPlanCleanly() {
+        let pendingConv = MenuConversationRef(
+            id: pendingConvID,
+            title: "Cloud Pending Chat",
+            creationDateText: "Dec 19",
+            isEmpty: false,
+        )
+        #expect(pendingConv.id == pendingConvID)
+        let pendingPlan = MenuPlanner.plan(
+            subject: .conversation(pendingConv),
+            place: MenuPlace(screen: .sidebarRow),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(
+            pendingPlan.outline
+                == "«Cloud Pending Chat» [Favorite|Rename|Pick New Icon|Generate New Title] [Save Image >|Export Document >|Compress to New Chat|Generate Chat Template|Duplicate] [Delete Conversation!⚠]",
+        )
+
+        let legacyConv = MenuConversationRef(
+            id: legacyUpperConvID,
+            title: "Legacy Uppercase ID",
+            creationDateText: "Dec 18",
+            isEmpty: false,
+        )
+        #expect(legacyConv.id == legacyUpperConvID)
+        #expect(legacyConv.id != legacyUpperConvID.lowercased())
     }
 
     @Test
@@ -134,7 +175,7 @@ struct MenuPlannerOutlineTests {
     func multiSelectConversationsPlanConfirmsWithCount() {
         let refs = [
             MenuConversationRef(id: convID, title: "A", isFavorite: false, isEmpty: false),
-            MenuConversationRef(id: UUID(), title: "B", isFavorite: false, isEmpty: false),
+            MenuConversationRef(id: pendingConvID, title: "B", isFavorite: false, isEmpty: false),
         ]
         let plan = MenuPlanner.plan(
             subject: .conversations(refs),
@@ -148,6 +189,32 @@ struct MenuPlannerOutlineTests {
         } else {
             Issue.record("Expected Delete Conversations item in last section")
         }
+
+        // Mixed selection (1 favorited writable + 1 unfavorited read-only) computes favorite state
+        // solely from writable items, showing Unfavorite rather than Favorite.
+        let mixedFavoritedWritable = [
+            MenuConversationRef(id: convID, title: "Fav Writable", isFavorite: true, isEmpty: false),
+            MenuConversationRef(id: legacyUpperConvID, title: "Unfav ReadOnly", isFavorite: false, isEmpty: false, isFailedMigrationReadOnly: true),
+        ]
+        let mixedPlan = MenuPlanner.plan(
+            subject: .conversations(mixedFavoritedWritable),
+            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
+            surface: .barButton,
+            facts: MenuFacts(),
+        )
+        #expect(mixedPlan.outline == "[Unfavorite|Export Markdown] [Delete Conversations!⚠]")
+
+        // All read-only selection hides Favorite/Unfavorite completely while retaining Export and Delete.
+        let allReadOnly = [
+            MenuConversationRef(id: legacyUpperConvID, title: "ReadOnly", isFavorite: false, isEmpty: false, isFailedMigrationReadOnly: true),
+        ]
+        let readOnlyPlan = MenuPlanner.plan(
+            subject: .conversations(allReadOnly),
+            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
+            surface: .barButton,
+            facts: MenuFacts(),
+        )
+        #expect(readOnlyPlan.outline == "[Export Markdown] [Delete Conversations!⚠]")
     }
 
     // MARK: - Messages & Attachments
@@ -270,6 +337,43 @@ struct MenuPlannerOutlineTests {
             .retryMessage, .redoEditMessage, .rewriteMessage, .editMessage, .deleteMessage, .deleteMessageAndAfter,
         ]
         #expect(Set(readOnlyActions).isDisjoint(with: forbiddenWriteActions))
+
+        // Hint messages produce an empty plan (both writable and read-only).
+        let hintMessage = MenuMessageRef(
+            id: "hint-short-id",
+            conversationID: pendingConvID,
+            role: .hint,
+            hasText: true,
+        )
+        let hintPlan = MenuPlanner.plan(
+            subject: .message(hintMessage),
+            place: MenuPlace(screen: .messageRow),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(hintPlan.isEmpty)
+
+        // Error messages remain gated by their capability flags.
+        let errorMessage = MenuMessageRef(
+            id: "err-short-id",
+            conversationID: convID,
+            role: .error,
+            hasText: true,
+            canRetry: false,
+            canRedoEdit: false,
+            canRewrite: false,
+            canEdit: false,
+            canShare: true,
+            canCopyAsImage: true,
+            followingMessageCount: 0,
+        )
+        let errorPlan = MenuPlanner.plan(
+            subject: .message(errorMessage),
+            place: MenuPlace(screen: .messageRow),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(errorPlan.outline == "[Copy|View Raw|Copy as Image|Share] [Delete!⚠]")
     }
 
     @Test

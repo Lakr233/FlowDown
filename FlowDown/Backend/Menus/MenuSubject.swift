@@ -9,7 +9,7 @@ enum MenuMessageRole: String, CaseIterable, Hashable, Sendable {
 }
 
 struct MenuConversationRef: Hashable, Sendable {
-    var id: UUID
+    var id: String
     var title: String
     var creationDateText: String
     var isFavorite: Bool
@@ -19,7 +19,7 @@ struct MenuConversationRef: Hashable, Sendable {
     var isFailedMigrationReadOnly: Bool
 
     init(
-        id: UUID,
+        id: String,
         title: String,
         creationDateText: String = "",
         isFavorite: Bool = false,
@@ -40,8 +40,8 @@ struct MenuConversationRef: Hashable, Sendable {
 }
 
 struct MenuMessageRef: Hashable, Sendable {
-    var id: UUID
-    var conversationID: UUID
+    var id: String
+    var conversationID: String
     var role: MenuMessageRole
     var hasText: Bool
     var hasAttachments: Bool
@@ -56,8 +56,8 @@ struct MenuMessageRef: Hashable, Sendable {
     var followingMessageCount: Int
 
     init(
-        id: UUID,
-        conversationID: UUID,
+        id: String,
+        conversationID: String,
         role: MenuMessageRole,
         hasText: Bool = true,
         hasAttachments: Bool = false,
@@ -95,16 +95,16 @@ struct MenuAttachmentRef: Hashable, Sendable {
     }
 
     var id: String
-    var messageID: UUID
-    var conversationID: UUID
+    var messageID: String
+    var conversationID: String
     var kind: Kind
     var fileName: String
     var isFailedMigrationReadOnly: Bool
 
     init(
         id: String,
-        messageID: UUID,
-        conversationID: UUID,
+        messageID: String,
+        conversationID: String,
         kind: Kind,
         fileName: String,
         isFailedMigrationReadOnly: Bool = false,
@@ -141,14 +141,14 @@ struct MenuModelRef: Hashable, Sendable {
 }
 
 struct MenuMCPServerRef: Hashable, Sendable {
-    var id: UUID
+    var id: String
     var displayName: String
     var isEnabled: Bool
     var requiresLogin: Bool
     var isLoggedIn: Bool
 
     init(
-        id: UUID,
+        id: String,
         displayName: String,
         isEnabled: Bool = true,
         requiresLogin: Bool = false,
@@ -238,7 +238,7 @@ enum MenuSubject: Hashable, Sendable {
     case conversations([MenuConversationRef])
     case message(MenuMessageRef)
     case messageAttachment(MenuAttachmentRef)
-    case toolAttachments(messageID: UUID, conversationID: UUID, imageCount: Int)
+    case toolAttachments(messageID: String, conversationID: String, imageCount: Int)
     case model(MenuModelRef)
     case mcpServer(MenuMCPServerRef)
     case chatTemplate(MenuChatTemplateRef)
@@ -249,59 +249,81 @@ enum MenuSubject: Hashable, Sendable {
 }
 
 /// Stable context-menu item identifier so migrated context menus never pass `identifier: nil`.
+/// Preserves raw string IDs verbatim (including colons such as `fdconv-pending:<path>` and exact casing).
 struct MenuItemID: Hashable, Sendable {
     let rawValue: String
 
     init(rawValue: String) {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.rawValue = trimmed.isEmpty ? "item:unknown" : trimmed
+        let isBlank = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.rawValue = isBlank ? "item:unknown" : rawValue
     }
 
     init?(identifier: (any NSCopying)?) {
+        let value: String
         if let nsString = identifier as? NSString {
-            let value = (nsString as String).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { return nil }
-            rawValue = value
+            value = nsString as String
         } else if let string = identifier as? String {
-            let value = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { return nil }
-            rawValue = value
+            value = string
         } else {
             return nil
         }
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        rawValue = value
     }
 
     var nsStringIdentifier: NSString {
         rawValue as NSString
     }
 
-    static func conversation(_ id: UUID) -> MenuItemID {
-        MenuItemID(rawValue: "conversation:\(id.uuidString)")
+    /// Leading namespace before the first colon (for example `"conversation"` or `"message"`).
+    var kind: String {
+        guard let separator = rawValue.firstIndex(of: ":") else {
+            return rawValue
+        }
+        return String(rawValue[..<separator])
     }
 
-    static func conversations(_ ids: [UUID]) -> MenuItemID {
-        let joined = ids.map(\.uuidString).sorted().joined(separator: ",")
+    /// Verbatim payload after the first colon, preserving embedded colons, slashes, and casing.
+    var payload: String {
+        guard let separator = rawValue.firstIndex(of: ":") else {
+            return ""
+        }
+        return String(rawValue[rawValue.index(after: separator)...])
+    }
+
+    static func conversation(_ id: String) -> MenuItemID {
+        MenuItemID(rawValue: "conversation:\(id)")
+    }
+
+    static func conversations(_ ids: [String]) -> MenuItemID {
+        let escaped = ids.sorted().map {
+            $0.replacingOccurrences(of: "%", with: "%25")
+                .replacingOccurrences(of: ",", with: "%2C")
+        }
+        let joined = escaped.joined(separator: ",")
         return MenuItemID(rawValue: "conversations:\(joined.isEmpty ? "empty" : joined)")
     }
 
-    static func message(_ id: UUID) -> MenuItemID {
-        MenuItemID(rawValue: "message:\(id.uuidString)")
+    static func message(_ id: String) -> MenuItemID {
+        MenuItemID(rawValue: "message:\(id)")
     }
 
     static func attachment(_ id: String) -> MenuItemID {
         MenuItemID(rawValue: "attachment:\(id)")
     }
 
-    static func toolAttachments(messageID: UUID) -> MenuItemID {
-        MenuItemID(rawValue: "toolAttachments:\(messageID.uuidString)")
+    static func toolAttachments(messageID: String) -> MenuItemID {
+        MenuItemID(rawValue: "toolAttachments:\(messageID)")
     }
 
     static func model(_ id: String) -> MenuItemID {
         MenuItemID(rawValue: "model:\(id)")
     }
 
-    static func mcpServer(_ id: UUID) -> MenuItemID {
-        MenuItemID(rawValue: "mcpServer:\(id.uuidString)")
+    static func mcpServer(_ id: String) -> MenuItemID {
+        MenuItemID(rawValue: "mcpServer:\(id)")
     }
 
     static func chatTemplate(_ id: UUID) -> MenuItemID {

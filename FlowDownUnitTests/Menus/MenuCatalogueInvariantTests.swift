@@ -50,18 +50,26 @@ struct MenuCatalogueInvariantTests {
 
     @Test
     func zeroMiddleDotJoinersInAllActionCopyAndChineseLocalization() {
-        let forbiddenJoiner = " \u{00B7} "
+        let forbiddenDots: [Character] = ["\u{00B7}", "\u{2022}"]
+        func hasForbiddenDot(_ text: String) -> Bool {
+            text.contains { forbiddenDots.contains($0) }
+        }
+
         for def in MenuCatalogue.all {
-            #expect(!def.title.contains(forbiddenJoiner), "Middle-dot joiner in title of \(def.id.rawValue)")
+            #expect(!hasForbiddenDot(def.title), "Forbidden middle dot or bullet in title of \(def.id.rawValue)")
             if let shortTitle = def.shortTitle {
-                #expect(!shortTitle.contains(forbiddenJoiner), "Middle-dot joiner in shortTitle of \(def.id.rawValue)")
+                #expect(!hasForbiddenDot(shortTitle), "Forbidden middle dot or bullet in shortTitle of \(def.id.rawValue)")
             }
             if let confirmation = def.confirmation {
-                #expect(!confirmation.title.contains(forbiddenJoiner))
-                #expect(!confirmation.message.contains(forbiddenJoiner))
-                #expect(!confirmation.confirmTitle.contains(forbiddenJoiner))
-                #expect(!confirmation.cancelTitle.contains(forbiddenJoiner))
+                #expect(!hasForbiddenDot(confirmation.title))
+                #expect(!hasForbiddenDot(confirmation.message))
+                #expect(!hasForbiddenDot(confirmation.confirmTitle))
+                #expect(!hasForbiddenDot(confirmation.cancelTitle))
             }
+        }
+
+        for choice in MenuFacts.defaultCapturePresets + MenuFacts.defaultRewriteChoices {
+            #expect(!hasForbiddenDot(choice.title), "Forbidden middle dot or bullet in choice \(choice.id)")
         }
 
         if let zhPath = Bundle.main.path(forResource: "zh-Hans", ofType: "lproj"),
@@ -86,30 +94,33 @@ struct MenuCatalogueInvariantTests {
             for key in sampleKeys {
                 let localized = zhBundle.localizedString(forKey: key, value: nil, table: nil)
                 #expect(!localized.isEmpty)
-                #expect(!localized.contains(forbiddenJoiner), "Middle-dot joiner in zh-Hans for \(key)")
+                #expect(!hasForbiddenDot(localized), "Forbidden middle dot or bullet in zh-Hans for \(key)")
             }
         }
     }
 
     @Test
     func structuralInvariantsHoldAcrossSubjectPlaceSurfaceMatrix() {
-        let convID = UUID()
-        let msgID = UUID()
-        let mcpID = UUID()
+        let convID = "fdconv-pending:2026-12/2026-12-19/08-00-00-abcd.fdconv"
+        let legacyConvID = "Conv-Legacy-UPPER-544"
+        let msgID = "pi-msg-42"
+        let mcpID = "mcp-github-prod"
         let templateID = UUID()
         let evalID = UUID()
 
         let subjects: [MenuSubject] = [
             .conversation(MenuConversationRef(id: convID, title: "Empty", creationDateText: "Today", isEmpty: true)),
             .conversation(MenuConversationRef(id: convID, title: "Active", creationDateText: "Today", isFavorite: true, hasCustomIcon: true, isEmpty: false, isRunning: true)),
-            .conversation(MenuConversationRef(id: convID, title: "ReadOnly", creationDateText: "Today", isEmpty: false, isFailedMigrationReadOnly: true)),
+            .conversation(MenuConversationRef(id: legacyConvID, title: "ReadOnly", creationDateText: "Today", isEmpty: false, isFailedMigrationReadOnly: true)),
             .conversations([
                 MenuConversationRef(id: convID, title: "One", isEmpty: false),
-                MenuConversationRef(id: UUID(), title: "Two", isEmpty: false),
+                MenuConversationRef(id: legacyConvID, title: "Two", isEmpty: false),
             ]),
             .message(MenuMessageRef(id: msgID, conversationID: convID, role: .user, hasText: true, canRetry: true, canRedoEdit: true, followingMessageCount: 2)),
             .message(MenuMessageRef(id: msgID, conversationID: convID, role: .assistant, hasText: false, hasAttachments: true, imageCount: 1, canRetry: true, followingMessageCount: 1)),
             .message(MenuMessageRef(id: msgID, conversationID: convID, role: .assistant, hasText: true, isFailedMigrationReadOnly: true)),
+            .message(MenuMessageRef(id: "hint-1", conversationID: convID, role: .hint, hasText: true)),
+            .message(MenuMessageRef(id: "err-1", conversationID: convID, role: .error, hasText: true, canRetry: false, canRedoEdit: false, canRewrite: false, canEdit: false)),
             .messageAttachment(MenuAttachmentRef(id: "img-1", messageID: msgID, conversationID: convID, kind: .image, fileName: "photo.png")),
             .messageAttachment(MenuAttachmentRef(id: "doc-1", messageID: msgID, conversationID: convID, kind: .file, fileName: "notes.pdf", isFailedMigrationReadOnly: true)),
             .toolAttachments(messageID: msgID, conversationID: convID, imageCount: 3),

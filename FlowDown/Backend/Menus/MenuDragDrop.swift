@@ -1,8 +1,8 @@
 import Foundation
 
 enum MenuDragPayload: Hashable, Sendable {
-    case conversations([UUID])
-    case messageImage(messageID: UUID, attachmentID: String)
+    case conversations([String])
+    case messageImage(messageID: String, attachmentID: String)
     case externalText
     case externalImages(count: Int)
     case externalFiles(count: Int)

@@ -31,10 +31,10 @@ struct MenuRenderer {
     ///   title. Context menus keep `false` so the header appears once on the outer menu.
     func menu(for plan: MenuPlan, inlineHeader: Bool = false) -> UIMenu {
         var inlineSections: [UIMenuElement] = []
-        for (index, section) in plan.sections.enumerated() {
+        for section in plan.sections {
             let elements = renderNodes(section)
             guard !elements.isEmpty else { continue }
-            let sectionTitle = (inlineHeader && index == 0 ? plan.header : nil) ?? ""
+            let sectionTitle = (inlineHeader && inlineSections.isEmpty ? plan.header : nil) ?? ""
             inlineSections.append(UIMenu(title: sectionTitle, options: [.displayInline], children: elements))
         }
         return UIMenu(title: inlineHeader ? "" : (plan.header ?? ""), children: inlineSections)

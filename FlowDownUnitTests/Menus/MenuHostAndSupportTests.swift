@@ -32,7 +32,7 @@ struct MenuHostAndSupportTests {
         #expect(!menu.children.isEmpty)
 
         // Destructive trailing swipe disables full swipe and puts Delete on outer trailing edge.
-        let conv = MenuConversationRef(id: UUID(), title: "Notes", isEmpty: false)
+        let conv = MenuConversationRef(id: "conv-notes-1", title: "Notes", isEmpty: false)
         let trailingPlan = MenuPlanner.plan(
             subject: .conversation(conv),
             place: MenuPlace(screen: .sidebarRow),
@@ -102,6 +102,20 @@ struct MenuHostAndSupportTests {
         #expect(buttonRendered.title == "")
         #expect((buttonRendered.children.first as? UIMenu)?.title == "Conversation")
 
+        // Inline header survives when a leading section renders zero elements (e.g. pending section with no resolver).
+        let rendererWithoutResolver = MenuRenderer(perform: { _ in }, resolvePending: nil)
+        let leadingEmptyPlan = MenuPlan(
+            header: "Leading Empty Header",
+            sections: [
+                [.pending(.filterLogCategory, title: "Filter by Category")],
+                [.item(enabledItem)],
+            ],
+        )
+        let leadingEmptyRendered = rendererWithoutResolver.menu(for: leadingEmptyPlan, inlineHeader: true)
+        #expect(leadingEmptyRendered.title == "")
+        #expect(leadingEmptyRendered.children.count == 1)
+        #expect((leadingEmptyRendered.children.first as? UIMenu)?.title == "Leading Empty Header")
+
         let a11yPlan = MenuPlan(sections: [[.item(enabledItem), .item(disabledItem), .submenu(pickerSubmenu)]])
         let a11yActions = renderer.accessibilityActions(for: a11yPlan)
         #expect(a11yActions.map(\.name) == [
@@ -128,10 +142,31 @@ struct MenuHostAndSupportTests {
         host.afterContextMenuCloses { events.append("immediate") }
         #expect(events == ["immediate"])
 
-        let id = MenuItemID.conversation(UUID())
-        #expect(MenuItemID(identifier: id.nsStringIdentifier) == id)
+        let pendingRawID = "fdconv-pending:2026-12/2026-12-19/08-00-00-abcd.fdconv"
+        let id = MenuItemID.conversation(pendingRawID)
+        let roundTripped = MenuItemID(identifier: id.nsStringIdentifier)
+        #expect(roundTripped == id)
+        #expect(roundTripped?.kind == "conversation")
+        #expect(roundTripped?.payload == pendingRawID)
         #expect(MenuItemID(identifier: nil) == nil)
         #expect(MenuItemID(identifier: "   " as NSString) == nil)
+
+        // Exact casing and non-UUID message / MCP IDs round-trip verbatim without UUID normalization.
+        let upperConvID = MenuItemID.conversation("Legacy-Conv-UPPER")
+        let lowerConvID = MenuItemID.conversation("legacy-conv-upper")
+        #expect(upperConvID != lowerConvID)
+        #expect(MenuItemID(identifier: upperConvID.nsStringIdentifier)?.payload == "Legacy-Conv-UPPER")
+
+        let shortMsgID = MenuItemID.message("pi-m1")
+        #expect(MenuItemID(identifier: shortMsgID.nsStringIdentifier)?.kind == "message")
+        #expect(MenuItemID(identifier: shortMsgID.nsStringIdentifier)?.payload == "pi-m1")
+
+        let mcpItemID = MenuItemID.mcpServer("mcp:server/Prod-1")
+        #expect(MenuItemID(identifier: mcpItemID.nsStringIdentifier)?.kind == "mcpServer")
+        #expect(MenuItemID(identifier: mcpItemID.nsStringIdentifier)?.payload == "mcp:server/Prod-1")
+
+        // Multi-select conversation IDs escape commas so distinct sets never collide.
+        #expect(MenuItemID.conversations(["a,b", "c"]) != MenuItemID.conversations(["a", "b,c"]))
 
         host.contextMenuWillDisplay(identifier: id)
         #expect(host.isShowingContextMenu == true)
@@ -147,9 +182,26 @@ struct MenuHostAndSupportTests {
         #expect(host.openContextMenuID == nil)
         #expect(events == ["immediate", "first", "second", "third"])
 
-        let subject = MenuSubject.conversation(MenuConversationRef(id: UUID(), title: "Hello"))
-        let config = host.contextMenuConfiguration(for: subject, id: id, facts: { MenuFacts() })
-        #expect(MenuItemID(identifier: config.identifier) == id)
+        // Valid subject returns non-nil configuration and evaluates facts() exactly once.
+        let subject = MenuSubject.conversation(MenuConversationRef(id: pendingRawID, title: "Hello"))
+        var factsEvaluationCount = 0
+        let config = host.contextMenuConfiguration(for: subject, id: id, facts: {
+            factsEvaluationCount += 1
+            return MenuFacts()
+        })
+        #expect(config != nil)
+        #expect(factsEvaluationCount == 1)
+        #expect(MenuItemID(identifier: config?.identifier) == id)
+
+        // Empty plans (such as .hint messages) return nil so UIKit never performs a menuless empty lift.
+        let hintSubject = MenuSubject.message(MenuMessageRef(id: "hint-1", conversationID: pendingRawID, role: .hint))
+        var hintFactsCount = 0
+        let hintConfig = host.contextMenuConfiguration(for: hintSubject, id: MenuItemID.message("hint-1"), facts: {
+            hintFactsCount += 1
+            return MenuFacts()
+        })
+        #expect(hintConfig == nil)
+        #expect(hintFactsCount == 1)
     }
 
     @Test
@@ -181,8 +233,8 @@ struct MenuHostAndSupportTests {
 
     @Test
     func dragDropProposalMatrixAndSerialImportQueue() async {
-        let convID = UUID()
-        let msgID = UUID()
+        let convID = "fdconv-pending:2026-12/2026-12-19/08-00-00-abcd.fdconv"
+        let msgID = "pi-msg-01"
 
         #expect(
             MenuDragDrop.propose(payload: .conversations([convID]), destination: .sidebarFavoriteSection)
@@ -269,16 +321,18 @@ struct MenuHostAndSupportTests {
         let day2Evening = calendar.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 21))!
         let day3 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 8))!
 
+        let pendingID = "fdconv-pending:2026-12/2026-12-19/08-00-00-abcd.fdconv"
+        let legacyUpperID = "LEGACY-CONV-UPPER"
         let entries = [
-            MenuCommands.SidebarConversationEntry(id: "old-regular", isFavorite: false, creation: day1),
+            MenuCommands.SidebarConversationEntry(id: legacyUpperID, isFavorite: false, creation: day1),
             MenuCommands.SidebarConversationEntry(id: "fav-older", isFavorite: true, creation: day1),
             MenuCommands.SidebarConversationEntry(id: "day2-a", isFavorite: false, creation: day2Morning),
-            MenuCommands.SidebarConversationEntry(id: "day3-new", isFavorite: false, creation: day3),
+            MenuCommands.SidebarConversationEntry(id: pendingID, isFavorite: false, creation: day3),
             MenuCommands.SidebarConversationEntry(id: "fav-newer", isFavorite: true, creation: day3),
             MenuCommands.SidebarConversationEntry(id: "day2-b", isFavorite: false, creation: day2Evening),
         ]
         let ordered = MenuCommands.sidebarOrderedIdentifiers(entries, calendar: calendar)
-        #expect(ordered == ["fav-older", "fav-newer", "day3-new", "day2-a", "day2-b", "old-regular"])
+        #expect(ordered == ["fav-older", "fav-newer", pendingID, "day2-a", "day2-b", legacyUpperID])
 
         // Bare key yields during text editing; Command-modified shortcut stays active unless modal is presented.
         let bareSpace = MenuShortcut(input: " ", modifiers: [])

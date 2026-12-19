@@ -152,19 +152,19 @@ final class MenuHost {
         facts: @escaping @MainActor () -> MenuFacts,
         previewProvider: UIContextMenuContentPreviewProvider? = nil,
         preferredElementOrder: UIContextMenuConfiguration.ElementOrder = .automatic,
-    ) -> UIContextMenuConfiguration {
+    ) -> UIContextMenuConfiguration? {
+        let plan = MenuPlanner.plan(
+            subject: subject,
+            place: place,
+            surface: .contextMenu,
+            facts: facts(),
+        )
+        guard !plan.isEmpty else { return nil }
         let configuration = UIContextMenuConfiguration(
             identifier: id.nsStringIdentifier,
             previewProvider: previewProvider,
         ) { [weak self] _ in
             guard let self else { return nil }
-            let plan = MenuPlanner.plan(
-                subject: subject,
-                place: place,
-                surface: .contextMenu,
-                facts: facts(),
-            )
-            guard !plan.isEmpty else { return nil }
             return makeRenderer(for: subject).menu(for: plan)
         }
         if preferredElementOrder != .automatic {
