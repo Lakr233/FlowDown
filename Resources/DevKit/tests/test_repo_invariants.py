@@ -439,6 +439,190 @@ jobs:
         self.assertEqual(len(violations), 1, violations)
         self.assertIn(bad, violations[0])
 
+    def test_menu_unification_guards_exact_allowlist_and_violations(self) -> None:
+        legacy = "FlowDown/Interface/LegacyController.swift"
+        migrated = "FlowDown/Interface/MigratedController.swift"
+        bad_new = "FlowDown/Interface/NewDirectMenu.swift"
+        menus_host = "FlowDown/Backend/Menus/MenuHost.swift"
+
+        write_file(
+            self.root,
+            legacy,
+            """
+            let cfg = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in nil }
+            let bar = UIBarButtonItem(title: "More", image: nil, menu: UIMenu())
+            """,
+        )
+        write_file(
+            self.root,
+            migrated,
+            "let ok = true\n",
+        )
+        write_file(
+            self.root,
+            bad_new,
+            """
+            let swipe = UISwipeActionsConfiguration(actions: [])
+            let action = UIContextualAction(style: .normal, title: "X") { _, _, done in done(true) }
+            let drag = UIDragItem(itemProvider: NSItemProvider())
+            let implicit = { () -> UIContextMenuConfiguration? in .init(identifier: nil, previewProvider: nil) { _ in nil } }
+            button.menu = UIMenu()
+            menu = UIMenu(children: [])
+            let preview = UITargetedPreview(view: UIView())
+            """,
+        )
+        write_file(
+            self.root,
+            menus_host,
+            """
+            let cfg = UIContextMenuConfiguration(identifier: "id" as NSString, previewProvider: nil) { _ in nil }
+            let item = UIBarButtonItem(title: "More", image: nil, menu: UIMenu())
+            """,
+        )
+
+        allowlists = {
+            "menus_through_host": {
+                legacy: (1, "exact match"),
+                migrated: (1, "stale lower count"),
+                "FlowDown/Interface/DeletedController.swift": (1, "stale missing file"),
+            },
+            "bar_menu_through_host": {
+                legacy: (1, "exact match"),
+            },
+            "targeted_preview_in_helper": {},
+            "no_deferred_menu_cached": {},
+            "no_destructive_full_swipe": {},
+            "no_network_in_menu_builder": {},
+        }
+
+        violations = cri.check_menu_unification_guards(
+            self.root,
+            [legacy, migrated, bad_new, menus_host],
+            allowlists=allowlists,
+        )
+        # Exact matches on legacy and Menus/MenuHost.swift pass.
+        self.assertFalse(any(v.startswith(f"{legacy}:") for v in violations), violations)
+        self.assertFalse(any(v.startswith(f"{menus_host}:") for v in violations), violations)
+        # Stale lower count and missing file fail.
+        self.assertTrue(any(migrated in v and "stale allowlist count" in v for v in violations), violations)
+        self.assertTrue(
+            any("DeletedController.swift" in v and "file no longer exists" in v for v in violations),
+            violations,
+        )
+        # New violations on menus_through_host, bar_menu_through_host, and targeted_preview_in_helper fail.
+        self.assertTrue(any(bad_new in v and "menus_through_host" in v for v in violations), violations)
+        self.assertTrue(any(bad_new in v and "bar_menu_through_host" in v for v in violations), violations)
+        self.assertTrue(any(bad_new in v and "targeted_preview_in_helper" in v for v in violations), violations)
+
+        # Increase over exact allowlist also fails.
+        write_file(
+            self.root,
+            legacy,
+            """
+            let cfg1 = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in nil }
+            let cfg2 = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in nil }
+            let bar = UIBarButtonItem(title: "More", image: nil, menu: UIMenu())
+            """,
+        )
+        over_violations = cri.check_menu_unification_guards(
+            self.root,
+            [legacy],
+            allowlists={
+                "menus_through_host": {legacy: (1, "exact match")},
+                "bar_menu_through_host": {legacy: (1, "exact match")},
+            },
+        )
+        self.assertEqual(len(over_violations), 1, over_violations)
+        self.assertIn("found 2 match(es), exact allowlist expects 1", over_violations[0])
+
+    def test_menu_unification_guards_deferred_swipe_and_network_rules(self) -> None:
+        good_deferred = "FlowDown/Backend/Menus/GoodDeferred.swift"
+        bad_deferred = "FlowDown/Interface/BadDeferred.swift"
+        good_swipe = "FlowDown/Backend/Menus/GoodSwipe.swift"
+        bad_swipe = "FlowDown/Interface/BadSwipe.swift"
+        bad_net = "FlowDown/Backend/Menus/BadNetwork.swift"
+        preview_helper = "FlowDown/Backend/Menus/MenuPreview.swift"
+
+        write_file(
+            self.root,
+            good_deferred,
+            """
+            // URLSession and UIDeferredMenuElement( in comments or strings must not trigger.
+            let note = "URLSession fetchModelList UIDeferredMenuElement("
+            let elem = UIDeferredMenuElement.uncached { completion in completion([]) }
+            """,
+        )
+        write_file(
+            self.root,
+            bad_deferred,
+            """
+            let a = UIDeferredMenuElement { completion in completion([]) }
+            let b = UIDeferredMenuElement({ completion in completion([]) })
+            """,
+        )
+        write_file(
+            self.root,
+            good_swipe,
+            """
+            let del = UIContextualAction(style: .destructive, title: "Delete") { _, _, done in done(true) }
+            let cfg = UISwipeActionsConfiguration(actions: [del])
+            cfg.performsFirstActionWithFullSwipe = false
+            """,
+        )
+        write_file(
+            self.root,
+            bad_swipe,
+            """
+            let del = UIContextualAction(style: .destructive, title: "Delete") { _, _, done in done(true) }
+            let cfg = UISwipeActionsConfiguration(actions: [del])
+            cfg.performsFirstActionWithFullSwipe = true
+            """,
+        )
+        write_file(
+            self.root,
+            bad_net,
+            """
+            let session = URLSession.shared
+            let _ = fetchModelList()
+            let _ = listModels()
+            """,
+        )
+        write_file(
+            self.root,
+            preview_helper,
+            """
+            let preview = UITargetedPreview(view: UIView())
+            """,
+        )
+
+        violations = cri.check_menu_unification_guards(
+            self.root,
+            [good_deferred, bad_deferred, good_swipe, bad_swipe, bad_net, preview_helper],
+            allowlists={
+                "menus_through_host": {bad_swipe: (2, "focus test on full swipe")},
+                "bar_menu_through_host": {},
+                "targeted_preview_in_helper": {},
+                "no_deferred_menu_cached": {},
+                "no_destructive_full_swipe": {},
+                "no_network_in_menu_builder": {},
+            },
+        )
+        self.assertFalse(any(v.startswith(f"{good_deferred}:") for v in violations), violations)
+        self.assertFalse(any(v.startswith(f"{good_swipe}:") for v in violations), violations)
+        self.assertFalse(any(v.startswith(f"{preview_helper}:") for v in violations), violations)
+        self.assertTrue(
+            any(bad_deferred in v and "no_deferred_menu_cached" in v and "found 2 match(es)" in v for v in violations),
+            violations,
+        )
+        self.assertTrue(
+            any(bad_swipe in v and "no_destructive_full_swipe" in v for v in violations),
+            violations,
+        )
+        self.assertTrue(
+            any(bad_net in v and "no_network_in_menu_builder" in v and "found 3 match(es)" in v for v in violations),
+            violations,
+        )
+
     def test_current_repository_passes_all_invariants(self) -> None:
         violations = cri.run_all_checks(cri.default_repo_root())
         self.assertEqual(violations, [])
