@@ -70,18 +70,8 @@ extension SettingController.SettingContent {
 
             addHeader("Network")
             lanUsage.configure(value: String(localized: "Check"))
-            lanUsage.setTapBlock { view in
-                let host = ProcessInfo.processInfo.hostName
-                if host.isEmpty || host.lowercased() == "localhost" {
-                    view.configure(value: String(localized: "Unable to Determine"), isDestructive: true)
-                    view.setTapBlock { view in
-                        view.valueLabel.menu = UIMenu(children: [menuAction("Open Setting") { UIApplication.shared.openSettings() }])
-                        view.valueLabel.showsMenuAsPrimaryAction = true
-                    }
-                } else {
-                    view.configure(value: String(localized: "Authorized"))
-                    view.setTapBlock { _ in Indicator.present(title: "Authorized", referencingView: view) }
-                }
+            lanUsage.setTapBlock { [weak self] view in
+                self?.handleLANPermissionCheck(on: view)
             }
             addRow(lanUsage)
 
@@ -144,6 +134,20 @@ extension SettingController.SettingContent {
             apply(mapCL(locationManager.authorizationStatus), to: locationUsage) {
                 locationManager.requestWhenInUseAuthorization()
                 refresh()
+            }
+        }
+
+        func handleLANPermissionCheck(
+            on view: ConfigurableInfoView,
+            hostName: String = ProcessInfo.processInfo.hostName,
+            openSettings: @escaping @MainActor () -> Void = { UIApplication.shared.openSettings() },
+        ) {
+            if hostName.isEmpty || hostName.lowercased() == "localhost" {
+                view.configure(value: String(localized: "Unable to Determine"), isDestructive: true)
+                view.setTapBlock { _ in openSettings() }
+            } else {
+                view.configure(value: String(localized: "Authorized"))
+                view.setTapBlock { _ in Indicator.present(title: "Authorized", referencingView: view) }
             }
         }
 

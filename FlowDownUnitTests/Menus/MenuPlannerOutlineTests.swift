@@ -555,13 +555,29 @@ struct MenuPlannerOutlineTests {
         )
         #expect(evalSessionPlan.outline == "«Nightly Run» [Open|Export Evaluation] [Delete Evaluation!⚠]")
 
-        let evalCasePlan = MenuPlanner.plan(
-            subject: .evaluationCase(MenuEvaluationCaseRef(id: "case-1", sessionID: evalID, title: "Math Prompt", isFlagged: true, canRerun: true)),
+        let evalCasePassPlan = MenuPlanner.plan(
+            subject: .evaluationCase(MenuEvaluationCaseRef(id: "case-1", sessionID: evalID, title: "Math Prompt", outcome: .pass, canRerun: true)),
             place: MenuPlace(screen: .evaluationCaseCard),
             surface: .contextMenu,
             facts: MenuFacts(),
         )
-        #expect(evalCasePlan.outline == "«Math Prompt» [Unflag] [Re-run] [Delete Case!⚠]")
+        #expect(evalCasePassPlan.outline == "«Math Prompt» [Mark as Failure] [Re-run] [Delete Case!⚠]")
+
+        let evalCaseFailPlan = MenuPlanner.plan(
+            subject: .evaluationCase(MenuEvaluationCaseRef(id: "case-2", sessionID: evalID, title: "Logic Prompt", outcome: .fail, canRerun: true)),
+            place: MenuPlace(screen: .evaluationCaseCard),
+            surface: .contextMenu,
+            facts: MenuFacts(),
+        )
+        #expect(evalCaseFailPlan.outline == "«Logic Prompt» [Mark as Success] [Re-run] [Delete Case!⚠]")
+
+        let evalCasePendingPlan = MenuPlanner.plan(
+            subject: .evaluationCase(MenuEvaluationCaseRef(id: "case-3", sessionID: evalID, title: "Open Prompt", outcome: .pending, canRerun: true)),
+            place: MenuPlace(screen: .evaluationCaseDetailBar),
+            surface: .barButton,
+            facts: MenuFacts(),
+        )
+        #expect(evalCasePendingPlan.outline == "[Mark as Success|Mark as Failure] [Re-run] [Delete Case!⚠]")
 
         let logEntryPlan = MenuPlanner.plan(
             subject: .logEntry(MenuLogEntryRef(id: "log-1", timestampText: "2026-12-19T09:15:00Z", hasBody: true)),

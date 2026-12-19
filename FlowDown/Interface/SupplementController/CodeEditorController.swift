@@ -66,8 +66,16 @@ class JsonEditorController: CodeEditorController, TextViewDelegate {
 
     var secondaryMenuBuilder: ((JsonEditorController) -> UIMenu)? {
         didSet {
-            navigationItem.rightBarButtonItems = secondaryMenuBuilder.map {
-                [doneBarButtonItem, UIBarButtonItem(systemItem: .add, menu: $0(self))]
+            navigationItem.rightBarButtonItems = secondaryMenuBuilder.map { builder in
+                [
+                    doneBarButtonItem,
+                    MenuHost.barButtonItem(
+                        title: String(localized: "Add"),
+                        symbol: "plus",
+                        priority: .standard,
+                        menu: builder(self),
+                    ),
+                ]
             } ?? [doneBarButtonItem]
         }
     }

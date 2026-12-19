@@ -345,11 +345,22 @@ enum MenuPlanner {
         place: MenuPlace,
         surface: MenuSurface,
     ) -> MenuPlan {
+        let deleteConfirmation = MenuConfirmation(
+            title: String(localized: "Delete Model"),
+            message: ref.displayName.isEmpty
+                ? String(localized: "Are you sure you want to delete this model? This action cannot be undone.")
+                : String(localized: "Are you sure you want to delete \"\(ref.displayName)\"? This action cannot be undone."),
+            confirmTitle: String(localized: "Delete"),
+            cancelTitle: String(localized: "Cancel"),
+            isDestructive: true,
+        )
+        let deleteItem = MenuLayout.item(.deleteModel, confirmationOverride: deleteConfirmation)
+
         if surface == .leadingSwipe {
             return MenuPlan(sections: [])
         }
         if surface == .trailingSwipe {
-            return MenuPlan(sections: [[.item(MenuLayout.item(.deleteModel))]])
+            return MenuPlan(sections: [[.item(deleteItem)]])
         }
 
         let header = place.screen == .modelListRow ? ref.displayName : nil
@@ -366,7 +377,7 @@ enum MenuPlanner {
         if !ref.isLocal, ref.canDuplicate {
             group3.append(.item(MenuLayout.item(.duplicateModel)))
         }
-        let group4: [MenuPlanNode] = [.item(MenuLayout.item(.deleteModel))]
+        let group4: [MenuPlanNode] = [.item(deleteItem)]
         return MenuPlan(header: header, sections: [group1, group2, group3, group4])
     }
 
@@ -377,11 +388,22 @@ enum MenuPlanner {
         place: MenuPlace,
         surface: MenuSurface,
     ) -> MenuPlan {
+        let deleteConfirmation = MenuConfirmation(
+            title: String(localized: "Delete Template"),
+            message: ref.name.isEmpty
+                ? String(localized: "Are you sure you want to delete this template? This action cannot be undone.")
+                : String(localized: "Are you sure you want to delete \"\(ref.name)\"? This action cannot be undone."),
+            confirmTitle: String(localized: "Delete"),
+            cancelTitle: String(localized: "Cancel"),
+            isDestructive: true,
+        )
+        let deleteItem = MenuLayout.item(.deleteChatTemplate, confirmationOverride: deleteConfirmation)
+
         if surface == .leadingSwipe {
             return MenuPlan(sections: [])
         }
         if surface == .trailingSwipe {
-            return MenuPlan(sections: [[.item(MenuLayout.item(.deleteChatTemplate))]])
+            return MenuPlan(sections: [[.item(deleteItem)]])
         }
 
         let header = place.screen == .chatTemplateListRow ? ref.name : nil
@@ -392,7 +414,7 @@ enum MenuPlanner {
         }
         group2.append(.item(MenuLayout.item(.duplicateChatTemplate)))
         group2.append(.item(MenuLayout.item(.exportChatTemplate)))
-        let group3: [MenuPlanNode] = [.item(MenuLayout.item(.deleteChatTemplate))]
+        let group3: [MenuPlanNode] = [.item(deleteItem)]
         return MenuPlan(header: header, sections: [group1, group2, group3])
     }
 
@@ -403,11 +425,22 @@ enum MenuPlanner {
         place: MenuPlace,
         surface: MenuSurface,
     ) -> MenuPlan {
+        let deleteConfirmation = MenuConfirmation(
+            title: String(localized: "Delete Server"),
+            message: ref.displayName.isEmpty
+                ? String(localized: "Are you sure you want to delete this MCP server? This action cannot be undone.")
+                : String(localized: "Are you sure you want to delete \"\(ref.displayName)\"? This action cannot be undone."),
+            confirmTitle: String(localized: "Delete"),
+            cancelTitle: String(localized: "Cancel"),
+            isDestructive: true,
+        )
+        let deleteItem = MenuLayout.item(.deleteMCPServer, confirmationOverride: deleteConfirmation)
+
         if surface == .leadingSwipe {
             return MenuPlan(sections: [])
         }
         if surface == .trailingSwipe {
-            return MenuPlan(sections: [[.item(MenuLayout.item(.deleteMCPServer))]])
+            return MenuPlan(sections: [[.item(deleteItem)]])
         }
 
         let header = place.screen == .mcpToolsRow ? ref.displayName : nil
@@ -418,7 +451,7 @@ enum MenuPlanner {
         group1.append(.item(MenuLayout.item(ref.isEnabled ? .disableMCPServer : .enableMCPServer)))
         group1.append(.item(MenuLayout.item(.verifyMCPServerConfig)))
         let group2: [MenuPlanNode] = [.item(MenuLayout.item(.exportMCPServer))]
-        let group3: [MenuPlanNode] = [.item(MenuLayout.item(.deleteMCPServer))]
+        let group3: [MenuPlanNode] = [.item(deleteItem)]
         return MenuPlan(header: header, sections: [group1, group2, group3])
     }
 
@@ -429,11 +462,22 @@ enum MenuPlanner {
         place: MenuPlace,
         surface: MenuSurface,
     ) -> MenuPlan {
+        let deleteConfirmation = MenuConfirmation(
+            title: String(localized: "Delete Evaluation"),
+            message: ref.title.isEmpty
+                ? String(localized: "Are you sure you want to delete this evaluation? This action cannot be undone.")
+                : String(localized: "Are you sure you want to delete \"\(ref.title)\"? This action cannot be undone."),
+            confirmTitle: String(localized: "Delete"),
+            cancelTitle: String(localized: "Cancel"),
+            isDestructive: true,
+        )
+        let deleteItem = MenuLayout.item(.deleteEvaluationSession, confirmationOverride: deleteConfirmation)
+
         if surface == .leadingSwipe {
             return MenuPlan(sections: [])
         }
         if surface == .trailingSwipe {
-            return MenuPlan(sections: [[.item(MenuLayout.item(.deleteEvaluationSession))]])
+            return MenuPlan(sections: [[.item(deleteItem)]])
         }
 
         let header = place.screen == .evaluationHistoryRow ? ref.title : nil
@@ -442,7 +486,7 @@ enum MenuPlanner {
             group1.append(.item(MenuLayout.item(.openEvaluationSession)))
         }
         group1.append(.item(MenuLayout.item(.exportEvaluationSession)))
-        let group2: [MenuPlanNode] = [.item(MenuLayout.item(.deleteEvaluationSession))]
+        let group2: [MenuPlanNode] = [.item(deleteItem)]
         return MenuPlan(header: header, sections: [group1, group2])
     }
 
@@ -450,13 +494,32 @@ enum MenuPlanner {
         _ ref: MenuEvaluationCaseRef,
         place: MenuPlace,
     ) -> MenuPlan {
+        let deleteConfirmation = MenuConfirmation(
+            title: String(localized: "Delete Case"),
+            message: ref.title.isEmpty
+                ? String(localized: "Are you sure you want to delete this case? This action cannot be undone.")
+                : String(localized: "Are you sure you want to delete \"\(ref.title)\"? This action cannot be undone."),
+            confirmTitle: String(localized: "Delete"),
+            cancelTitle: String(localized: "Cancel"),
+            isDestructive: true,
+        )
         let header = place.screen == .evaluationCaseCard ? ref.title : nil
-        let group1: [MenuPlanNode] = [.item(MenuLayout.item(ref.isFlagged ? .unflagEvaluationCase : .flagEvaluationCase))]
+        let group1: [MenuPlanNode] = switch ref.outcome {
+        case .pass:
+            [.item(MenuLayout.item(.markEvaluationCaseFailure))]
+        case .fail:
+            [.item(MenuLayout.item(.markEvaluationCaseSuccess))]
+        case .pending:
+            [
+                .item(MenuLayout.item(.markEvaluationCaseSuccess)),
+                .item(MenuLayout.item(.markEvaluationCaseFailure)),
+            ]
+        }
         var group2: [MenuPlanNode] = []
         if ref.canRerun {
             group2.append(.item(MenuLayout.item(.rerunEvaluationCase)))
         }
-        let group3: [MenuPlanNode] = [.item(MenuLayout.item(.deleteEvaluationCase))]
+        let group3: [MenuPlanNode] = [.item(MenuLayout.item(.deleteEvaluationCase, confirmationOverride: deleteConfirmation))]
         return MenuPlan(header: header, sections: [group1, group2, group3])
     }
 

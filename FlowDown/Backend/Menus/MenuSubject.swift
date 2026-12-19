@@ -183,23 +183,29 @@ struct MenuEvaluationSessionRef: Hashable, Sendable {
 }
 
 struct MenuEvaluationCaseRef: Hashable, Sendable {
+    enum OutcomeState: String, CaseIterable, Hashable, Sendable {
+        case pass
+        case fail
+        case pending
+    }
+
     var id: String
     var sessionID: UUID
     var title: String
-    var isFlagged: Bool
+    var outcome: OutcomeState
     var canRerun: Bool
 
     init(
         id: String,
         sessionID: UUID,
         title: String,
-        isFlagged: Bool = false,
+        outcome: OutcomeState = .pending,
         canRerun: Bool = true,
     ) {
         self.id = id
         self.sessionID = sessionID
         self.title = title
-        self.isFlagged = isFlagged
+        self.outcome = outcome
         self.canRerun = canRerun
     }
 }

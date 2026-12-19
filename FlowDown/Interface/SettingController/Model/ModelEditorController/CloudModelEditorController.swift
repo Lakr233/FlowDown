@@ -12,6 +12,13 @@ class CloudModelEditorController: SettingPageController {
     weak var responseFormatInfoView: ConfigurableInfoView?
     let serverModelListLoader = ServerModelListLoader()
     let actionsBarItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), style: .plain, target: nil, action: nil)
+    lazy var menuHost = MenuHost.makeModelHost(
+        viewController: self,
+        screen: .modelEditorBar,
+        barItemProvider: { [weak self] in self?.actionsBarItem },
+        onDuplicateCloud: { [weak self] _ in self?.duplicateCurrentModel() },
+        onDidDelete: { [weak self] _, _ in self?.navigationController?.popViewController(animated: true) },
+    )
 
     init(identifier: CloudModel.ID, presentAuthorizationOnAppear: Bool = false) {
         self.identifier = identifier
@@ -23,7 +30,10 @@ class CloudModelEditorController: SettingPageController {
         super.viewDidLoad()
         navigationItem.rightBarButtonItems = makeEditorNavBarItems(
             doneSelector: #selector(checkTapped), actionsItem: actionsBarItem,
-            menu: deferredMenu { [weak self] in self?.makeActionMenuElements() ?? [] },
+            menu: menuHost.barButtonMenu(
+                subject: { [identifier] in ModelMenuExecutor.subject(forCloudModelID: identifier) },
+                facts: { MenuFacts() },
+            ),
         )
         observePopWhenRemoved(ModelManager.shared.cloudModels, contains: { [identifier] in $0.contains { $0.id == identifier } }, storeIn: &cancellables)
         ModelManager.shared.secretStateChangedPublisher
@@ -103,7 +113,7 @@ class CloudModelEditorController: SettingPageController {
                 view.configure(value: output.isEmpty ? notConfigured : output)
             }
         })
-        addContextLengthRow(current: model?.context) { [weak self] item in self?.editModel { $0.update(\.context, to: item) } }
+        addContextLengthRow(current: { [identifier] in ModelManager.shared.cloudModel(identifier: identifier)?.context }) { [weak self] item in self?.editModel { $0.update(\.context, to: item) } }
         addFooter("We cannot determine the context length supported by the model. Please choose the correct configuration here. Configuring a context length smaller than the capacity can save costs. A context that is too long may be truncated during inference.")
 
         addHeader("Networking (Advanced)")
@@ -209,16 +219,6 @@ class CloudModelEditorController: SettingPageController {
         }
     }
 
-    func makeActionMenuElements() -> [UIMenuElement] {
-        SettingController.SettingContent.ModelController.makeActionMenuElements(for: identifier, controller: self, actionType: .cloud(
-            verify: { [weak self] in if let self { ModelActions.verifyCloud(identifier: identifier, from: self) } },
-            evaluate: { [weak self] in EvaluationController.begin(controller: self, model: self?.identifier) },
-            export: { [weak self] in if let self { ModelActions.exportCloud(identifier: identifier, from: self, barItem: actionsBarItem) } },
-            duplicate: { [weak self] in self?.duplicateCurrentModel() },
-            delete: { [weak self] in self?.deleteModel() },
-        ))
-    }
-
     @MainActor
     func duplicateCurrentModel() {
         guard let nav = navigationController, let newModel = ModelActions.duplicateCloud(identifier: identifier) else { return }
@@ -227,10 +227,10 @@ class CloudModelEditorController: SettingPageController {
 
     @MainActor
     @objc func deleteModel() {
-        presentDeleteConfirmation(title: "Delete Model", message: "Are you sure you want to delete this model? This action cannot be undone.") { [weak self] in
-            guard let self else { return }
-            ModelManager.shared.removeCloudModel(identifier: identifier)
-            navigationController?.popViewController(animated: true)
+        guard let subject = ModelMenuExecutor.subject(forCloudModelID: identifier) else { return }
+        let plan = MenuPlanner.plan(subject: subject, place: menuHost.place, surface: .barButton, facts: MenuFacts())
+        if case let .item(deleteItem) = plan.sections.last?.last {
+            menuHost.execute(deleteItem, subject: subject)
         }
     }
 
@@ -289,8 +289,8 @@ class CloudModelEditorController: SettingPageController {
 
     func buildModelIdentifierMenu(for modelId: CloudModel.ID, view: ConfigurableInfoView) -> [UIMenuElement] {
         guard let model = ModelManager.shared.cloudModel(identifier: modelId) else { return [] }
-        var elements = editAndCopyActions(copyText: model.model_identifier) {
-            guard let model = ModelManager.shared.cloudModel(identifier: modelId) else { return }
+        var elements = editAndCopyActions(copyText: model.model_identifier) { [weak view] in
+            guard let view, let model = ModelManager.shared.cloudModel(identifier: modelId) else { return }
             view.parentViewController?.presentInputAlert(
                 title: "Edit Model Identifier", message: "The name of the model to be used.",
                 placeholder: "Model Identifier", text: model.model_identifier,
@@ -300,32 +300,77 @@ class CloudModelEditorController: SettingPageController {
             }
         }
         // Built synchronously from cache: async deferred completions crash Catalyst once the menu closes (#221, #243).
-        let serverChildren: [UIMenuElement] = switch serverModelListLoader.load(.init(model: model)) {
-        case .loading: [menuAction("Loading...", attributes: .disabled) {}]
-        case let .loaded(list) where list.isEmpty: [menuAction("(None)", attributes: .disabled) {}]
-        case let .loaded(list):
-            buildModelSelectionMenu(from: list) { [weak view] selection in
-                ModelManager.shared.editCloudModel(identifier: modelId) { $0.update(\.model_identifier, to: selection) }
-                view?.configure(value: selection)
-            }
-        }
-        elements.append(UIMenu(title: String(localized: "Select from Server"), image: UIImage(systemName: "icloud.and.arrow.down"), children: serverChildren))
+        let state = serverModelListLoader.load(.init(model: model))
+        elements.append(buildServerSelectionElement(state: state, selectedModelID: model.model_identifier) { [weak view] selection in
+            ModelManager.shared.editCloudModel(identifier: modelId) { $0.update(\.model_identifier, to: selection) }
+            view?.configure(value: selection)
+        })
         return elements
     }
 
-    func buildModelSelectionMenu(from list: [String], selectionHandler: @escaping (String) -> Void) -> [UIMenuElement] {
-        var sections: [String: [(String, String)]] = [:]
-        for item in list {
-            let scope = item.contains("/") ? (item.components(separatedBy: "/").first ?? "") : ""
-            sections[scope, default: []].append((scope.isEmpty ? item : item.replacingOccurrences(of: scope + "/", with: ""), item))
+    func buildServerSelectionElement(
+        state: ServerModelListLoader.State,
+        selectedModelID: String = "",
+        selectionHandler: @escaping (String) -> Void,
+    ) -> UIMenuElement {
+        let serverTitle = String(localized: "Select from Server")
+        let serverImage = UIImage(systemName: "icloud.and.arrow.down")
+        switch state {
+        case .loading:
+            return UIMenu(title: serverTitle, image: serverImage, children: [menuAction("Loading...", attributes: .disabled) {}])
+        case let .loaded(list) where list.isEmpty:
+            return UIMenu(title: serverTitle, image: serverImage, children: [menuAction("(None)", attributes: .disabled) {}])
+        case let .loaded(list):
+            let grouped = groupedServerModels(from: list)
+            // Enforce max submenu depth <= 1:
+            // <= 12 models OR <= 1 scope -> 1-level "Select from Server" submenu with inline scope sections;
+            // > 12 models AND multiple scopes -> top-level inline "Select from Server" section with 1-level scope submenus.
+            if list.count <= 12 || grouped.count <= 1 {
+                let inlineSections = grouped.map { group in
+                    UIMenu(
+                        title: group.scope.isEmpty ? String(localized: "Ungrouped") : group.scope,
+                        image: UIImage(systemName: "folder"),
+                        options: [.displayInline],
+                        children: group.items.map { item in
+                            UIAction(
+                                title: item.displayName,
+                                state: item.fullID == selectedModelID ? .on : .off,
+                            ) { _ in selectionHandler(item.fullID) }
+                        },
+                    )
+                }
+                return UIMenu(title: serverTitle, image: serverImage, children: inlineSections)
+            }
+            let scopeSubmenus = grouped.map { group in
+                UIMenu(
+                    title: group.scope.isEmpty ? String(localized: "Ungrouped") : group.scope,
+                    image: UIImage(systemName: "folder"),
+                    children: group.items.map { item in
+                        UIAction(
+                            title: item.displayName,
+                            state: item.fullID == selectedModelID ? .on : .off,
+                        ) { _ in selectionHandler(item.fullID) }
+                    },
+                )
+            }
+            return UIMenu(title: serverTitle, image: serverImage, options: [.displayInline], children: scopeSubmenus)
         }
-        let options: UIMenu.Options = list.count < 10 ? [.displayInline] : []
+    }
+
+    private func groupedServerModels(from list: [String]) -> [(scope: String, items: [(displayName: String, fullID: String)])] {
+        var sections: [String: [(displayName: String, fullID: String)]] = [:]
+        for item in list {
+            if let slash = item.firstIndex(of: "/") {
+                let scope = String(item[..<slash])
+                let remainder = String(item[item.index(after: slash)...])
+                sections[scope, default: []].append((remainder.isEmpty ? item : remainder, item))
+            } else {
+                sections["", default: []].append((item, item))
+            }
+        }
         return sections.keys.sorted().compactMap { key in
             guard let items = sections[key], !items.isEmpty else { return nil }
-            return UIMenu(
-                title: key.isEmpty ? String(localized: "Ungrouped") : key, image: UIImage(systemName: "folder"), options: options,
-                children: items.map { item in UIAction(title: item.0) { _ in selectionHandler(item.1) } },
-            )
+            return (scope: key, items: items)
         }
     }
 

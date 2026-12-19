@@ -1547,97 +1547,17 @@ MENU_UNIFICATION_ADVICE: dict[str, str] = {
 # Shrink or remove entries in each migration PR; both increases and stale counts fail lint.
 MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
     "menus_through_host": {
-        "FlowDown/Interface/Evaluation/EvaluationHistoryController/EvaluationHistoryController.swift": (
-            2,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/Evaluation/EvaluationStatusController/EvaluationStatusController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
         # Permanent host for PR #505/#506 solid message context menu preview card.
         "FlowDown/Interface/MessageListView/MessageListRowView.swift": (
             1,
             "permanent PR #505/#506 solid message preview card host",
         ),
-        "FlowDown/Interface/SettingController/Inference/ChatTemplateListController.swift": (
-            3,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Model/ModelController/ModelController.swift": (
-            4,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/SettingUIHelpers.swift": (
-            2,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Support/LogViewerController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Tools/SettingContent+Tools.swift": (
-            3,
-            "Stage 4 migration to MenuHost",
-        ),
     },
     "bar_menu_through_host": {
-        "FlowDown/Extension/ConfigurableView.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/Evaluation/EvaluationAssistantController/EvaluationAssistantController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/Evaluation/EvaluationCaseDetailController/EvaluationCaseDetailController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/Evaluation/EvaluationStatusController/EvaluationStatusController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Inference/ChatTemplateListController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Model/ModelController/ModelController.swift": (
-            2,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Model/ModelDownloadController/HubModelDownloadController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Permission/SettingContent+Permission.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/SettingUIHelpers.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Support/LogViewerController.swift": (
-            2,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SettingController/Tools/SettingContent+Tools.swift": (
-            2,
-            "Stage 4 migration to MenuHost",
-        ),
-        "FlowDown/Interface/SupplementController/CodeEditorController.swift": (
-            1,
-            "Stage 4 migration to MenuHost",
-        ),
         # Permanent chrome forwarding wrapper: copies UIBarButtonItem.menu onto its floating UIButton.
         "FlowDown/Interface/SupplementView/FadeBarNavigationController.swift": (
             2,
             "permanent floating chrome wrapper forwarding UIBarButtonItem.menu",
-        ),
-        "FlowDownTranslationProvider/TranslationProviderView.swift": (
-            2,
-            "Stage 4 migration to MenuHost",
         ),
     },
     "targeted_preview_in_helper": {

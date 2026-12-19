@@ -8,6 +8,19 @@ final class EvaluationCaseDetailController: StackScrollController {
     private let caseItem: EvaluationManifest.Suite.Case
     private let session: EvaluationSession
 
+    lazy var caseMenuHost = MenuHost.makeEvaluationCaseHost(
+        viewController: self,
+        screen: .evaluationCaseDetailBar,
+        session: session,
+        caseProvider: { [weak self] id in
+            guard let self, caseItem.id.uuidString == id else { return nil }
+            return caseItem
+        },
+        onMutated: { [weak self] _ in
+            self?.navigationController?.popViewController(animated: true)
+        },
+    )
+
     init(caseItem: EvaluationManifest.Suite.Case, session: EvaluationSession) {
         self.caseItem = caseItem
         self.session = session
@@ -20,12 +33,19 @@ final class EvaluationCaseDetailController: StackScrollController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let menu = EvaluationMenuFactory.makeMenu(session: session, caseItem: caseItem) { [weak self] in
-            self?.navigationController?.popViewController(animated: true)
-        }
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: String(localized: "Actions"), image: UIImage(systemName: "ellipsis"), menu: menu).with {
-            $0.accessibilityLabel = String(localized: "Actions")
-        }
+        navigationItem.rightBarButtonItem = MenuHost.barButtonItem(
+            title: String(localized: "Actions"),
+            symbol: "ellipsis",
+            accessibilityLabel: String(localized: "Actions"),
+            priority: .standard,
+            menu: caseMenuHost.barButtonMenu(
+                subject: { [weak self] in
+                    guard let self else { return nil }
+                    return EvaluationMenuExecutor.caseSubject(for: caseItem, in: session)
+                },
+                facts: { MenuFacts() },
+            ),
+        )
     }
 
     override func setupContentViews() {
@@ -73,7 +93,7 @@ final class EvaluationCaseDetailController: StackScrollController {
 
     private func judge(_ outcome: EvaluationManifest.Suite.Case.Result.Outcome) {
         guard caseItem.results.last != nil else { return }
-        EvaluationMenuFactory.updateOutcome(session: session, caseItem: caseItem, outcome: outcome)
+        EvaluationMenuExecutor.updateCaseOutcome(session: session, caseItem: caseItem, outcome: outcome)
         navigationController?.popViewController(animated: true)
     }
 
@@ -176,48 +196,5 @@ final class EvaluationCaseDetailController: StackScrollController {
             $0.spacing = 8
         }
         return makeCard(wrapping: stack, insets: UIEdgeInsets(top: 12, left: 16, bottom: 16, right: 16))
-    }
-}
-
-@MainActor
-enum EvaluationMenuFactory {
-    static func makeMenu(session: EvaluationSession, caseItem: EvaluationManifest.Suite.Case, onUpdate: @escaping () -> Void = {}) -> UIMenu {
-        func action(_ title: String, _ symbol: String, attributes: UIMenuElement.Attributes = [], body: @escaping () -> Void) -> UIAction {
-            UIAction(title: title, image: UIImage(systemName: symbol), attributes: attributes) { _ in
-                body()
-                onUpdate()
-            }
-        }
-        let markSuccess = action(String(localized: "Mark as Success"), "checkmark.circle") { updateOutcome(session: session, caseItem: caseItem, outcome: .pass) }
-        let markFailure = action(String(localized: "Mark as Failure"), "xmark.circle") { updateOutcome(session: session, caseItem: caseItem, outcome: .fail) }
-        let reRun = action(String(localized: "Re-run"), "arrow.clockwise") {
-            updateOutcome(session: session, caseItem: caseItem, outcome: .notDetermined, resume: true)
-        }
-        let delete = action(String(localized: "Delete"), "trash", attributes: .destructive) {
-            for suite in session.manifests.flatMap(\.suites) {
-                if let index = suite.cases.firstIndex(where: { $0.id == caseItem.id }) {
-                    suite.cases.remove(at: index)
-                    saveAndNotify(session: session)
-                    return
-                }
-            }
-        }
-        let markActions: [UIAction] = switch caseItem.results.last?.outcome ?? .notDetermined {
-        case .pass: [markFailure]
-        case .fail: [markSuccess]
-        case .notDetermined, .processing, .awaitingJudging: [markSuccess, markFailure]
-        }
-        return UIMenu(title: "", children: markActions + [reRun, delete])
-    }
-
-    static func updateOutcome(session: EvaluationSession, caseItem: EvaluationManifest.Suite.Case, outcome: EvaluationManifest.Suite.Case.Result.Outcome, resume: Bool = false) {
-        if let last = caseItem.results.last { last.outcome = outcome } else { caseItem.results.append(.init(outcome: outcome)) }
-        if resume { session.resume() }
-        saveAndNotify(session: session)
-    }
-
-    private static func saveAndNotify(session: EvaluationSession) {
-        _ = try? EvaluationSessionManager.shared.save(session)
-        NotificationCenter.default.post(name: .evaluationSessionDidUpdate, object: session)
     }
 }

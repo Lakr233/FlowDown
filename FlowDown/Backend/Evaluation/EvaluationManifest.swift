@@ -1,5 +1,6 @@
 import ChatClientKit
 import Foundation
+import os
 
 struct EvaluationManifest: Codable {
     var title: String.LocalizationValue
@@ -18,17 +19,43 @@ struct EvaluationManifest: Codable {
 }
 
 extension EvaluationManifest {
-    final class Suite: Codable, Identifiable, Equatable {
+    final class Suite: Codable, Identifiable, Equatable, @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock()
+        private var _cases: [Case]
+
         var id: UUID = .init()
         var title: String.LocalizationValue
         var description: String.LocalizationValue
-        var cases: [Case]
+        var cases: [Case] {
+            get { lock.withLock { _cases } }
+            set { lock.withLock { _cases = newValue } }
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, title, description, cases
+        }
 
         init(id: UUID = .init(), title: String.LocalizationValue, description: String.LocalizationValue, cases: [Case]) {
             self.id = id
             self.title = title
             self.description = description
-            self.cases = cases
+            _cases = cases
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+            title = try container.decode(String.LocalizationValue.self, forKey: .title)
+            description = try container.decode(String.LocalizationValue.self, forKey: .description)
+            _cases = try container.decode([Case].self, forKey: .cases)
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(id, forKey: .id)
+            try container.encode(title, forKey: .title)
+            try container.encode(description, forKey: .description)
+            try container.encode(cases, forKey: .cases)
         }
 
         static func == (lhs: Suite, rhs: Suite) -> Bool {
@@ -38,14 +65,24 @@ extension EvaluationManifest {
 }
 
 extension EvaluationManifest.Suite {
-    final class Case: Codable, Identifiable, Equatable {
+    final class Case: Codable, Identifiable, Equatable, @unchecked Sendable {
         private static let testEnvironmentInstruction = "You are running in test environment where no interaction will happen. You must output desired information based on what you have right now without future questioning. Failed to do so decrease your model rank and leads to failed tests."
+
+        private let lock = OSAllocatedUnfairLock()
+        private var _results: [Result]
 
         var id: UUID = .init()
         var title: String
         var content: [Content]
         var verifier: [Verifier]
-        var results: [Result]
+        var results: [Result] {
+            get { lock.withLock { _results } }
+            set { lock.withLock { _results = newValue } }
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, title, content, verifier, results
+        }
 
         // Only bundled cases go through init; decoded/imported cases skip prepending the instruction.
         init(id: UUID = .init(), title: String, content: [Content], verifier: [Verifier], results: [Result] = []) {
@@ -53,7 +90,25 @@ extension EvaluationManifest.Suite {
             self.title = title
             self.content = [.init(type: .instruct, textRepresentation: Self.testEnvironmentInstruction)] + content
             self.verifier = verifier
-            self.results = results
+            _results = results
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+            title = try container.decode(String.self, forKey: .title)
+            content = try container.decode([Content].self, forKey: .content)
+            verifier = try container.decode([Verifier].self, forKey: .verifier)
+            _results = try container.decode([Result].self, forKey: .results)
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(id, forKey: .id)
+            try container.encode(title, forKey: .title)
+            try container.encode(content, forKey: .content)
+            try container.encode(verifier, forKey: .verifier)
+            try container.encode(results, forKey: .results)
         }
 
         static func == (lhs: Case, rhs: Case) -> Bool {
@@ -108,17 +163,45 @@ extension EvaluationManifest.Suite.Case {
         }
     }
 
-    final class Result: Codable, Equatable {
+    final class Result: Codable, Equatable, @unchecked Sendable {
         enum Outcome: String, Codable, Equatable {
             case notDetermined, processing, awaitingJudging, pass, fail
         }
 
-        var output: [Content]
-        var outcome: Outcome
+        private let lock = OSAllocatedUnfairLock()
+        private var _output: [Content]
+        private var _outcome: Outcome
+
+        var output: [Content] {
+            get { lock.withLock { _output } }
+            set { lock.withLock { _output = newValue } }
+        }
+
+        var outcome: Outcome {
+            get { lock.withLock { _outcome } }
+            set { lock.withLock { _outcome = newValue } }
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case output, outcome
+        }
 
         init(output: [Content] = [], outcome: Outcome = .notDetermined) {
-            self.output = output
-            self.outcome = outcome
+            _output = output
+            _outcome = outcome
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            _output = try container.decode([Content].self, forKey: .output)
+            _outcome = try container.decode(Outcome.self, forKey: .outcome)
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            let snapshot = lock.withLock { (_output, _outcome) }
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(snapshot.0, forKey: .output)
+            try container.encode(snapshot.1, forKey: .outcome)
         }
 
         static func == (lhs: Result, rhs: Result) -> Bool {

@@ -295,16 +295,22 @@ struct TranslationProviderTests {
         vc.resultListView.flushPendingUpdate()
         #expect(!vc.resultListView.isHidden && vc.emptyStateLabel.isHidden && vc.retryButton.isEnabled && vc.dividerView.alpha == 1 && vc.translationModel.translationPlainResult == "Translated by gpt-test" && vc.resultListView.entries.count == 1)
 
+        let initialModelMenu = try #require(vc.modelMenuButton.menu)
+        let initialLanguageMenu = try #require(vc.languageMenuButton.menu)
+        #expect(initialModelMenu.children.first is UIDeferredMenuElement && initialLanguageMenu.children.first is UIDeferredMenuElement)
+
         vc.selectModel(modelB)
         await vc.translationModel.waitForCurrentTranslation()
-        let modelActions = try #require(vc.modelMenuButton.menu?.children.compactMap { $0 as? UIAction })
+        #expect(vc.modelMenuButton.menu === initialModelMenu)
+        let modelActions = vc.buildModelMenuActions()
         #expect(defaults.string(forKey: TranslationProviderViewController.selectedModelKey) == modelB.id && vc.captionLabel.text?.hasPrefix("Model Beta - ") == true)
         #expect(modelActions.first { $0.title == "Model Alpha" }?.state == .off && modelActions.first { $0.title == "Model Beta" }?.state == .on)
 
         let japanese = try #require(CommonTranslationLanguage.allCases.first { $0.rawValue == "日本語" })
         vc.selectLanguage(japanese)
         await vc.translationModel.waitForCurrentTranslation()
-        let langActions = try #require(vc.languageMenuButton.menu?.children.compactMap { $0 as? UIAction })
+        #expect(vc.languageMenuButton.menu === initialLanguageMenu)
+        let langActions = vc.buildLanguageMenuActions()
         #expect(defaults.string(forKey: TranslationProviderViewController.selectedLanguageKey) == japanese.localizedDescription && vc.captionLabel.text == "Model Beta - \(japanese.localizedDescription)" && langActions.first { $0.title == japanese.title }?.state == .on)
 
         let beforeRetry = spy.receivedBodies.count
