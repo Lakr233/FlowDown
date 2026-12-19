@@ -65,7 +65,7 @@ extension SettingController.SettingContent {
         lazy var filterBarItem = MenuHost.barButtonItem(
             title: String(localized: "Filter Options"),
             symbol: "line.3.horizontal.decrease",
-            priority: .standard,
+            priority: .low,
             menuTitle: String(localized: "Filter Options"),
         ) { [weak self] in
             self?.createFilterMenuItems() ?? []

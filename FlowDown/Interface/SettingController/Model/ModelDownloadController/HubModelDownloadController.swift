@@ -30,7 +30,7 @@ class HubModelDownloadController: UIViewController {
     lazy var filterBarItem = MenuHost.barButtonItem(
         title: String(localized: "Filter Options"),
         symbol: "line.3.horizontal.decrease",
-        priority: .standard,
+        priority: .low,
     ) { [weak self] in
         self?.createFilterMenuItems() ?? []
     }
@@ -75,7 +75,15 @@ class HubModelDownloadController: UIViewController {
     }
 
     private func updateRightBarButtons() {
-        navigationItem.rightBarButtonItems = activityIndicator.isAnimating ? [filterBarItem, UIBarButtonItem(customView: activityIndicator)] : [filterBarItem]
+        if activityIndicator.isAnimating {
+            let spinnerItem = UIBarButtonItem(customView: activityIndicator)
+            spinnerItem.title = String(localized: "Refresh")
+            spinnerItem.accessibilityLabel = String(localized: "Refresh")
+            spinnerItem.applyDuoPriority(.low)
+            navigationItem.rightBarButtonItems = [filterBarItem, spinnerItem]
+        } else {
+            navigationItem.rightBarButtonItems = [filterBarItem]
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {

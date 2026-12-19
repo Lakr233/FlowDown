@@ -1,7 +1,6 @@
 import AlertController
 import ChatClientKit
 import CloudKit
-import Combine
 import ConfigurableKit
 import MarkdownView
 import MLX
@@ -11,7 +10,7 @@ import UIKit
 
 @objc(AppDelegate)
 class AppDelegate: UIResponder, UIApplicationDelegate {
-    private var templateMenuCancellable: AnyCancellable?
+    private var menuCommandsRebuildObserver: MenuCommandsRebuildObserver?
     private var isPresentingExitConfirmation = false
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -40,9 +39,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         AlertControllerConfiguration.separatorColor = SeparatorView.color
         DefaultMessageSanitizerConfiguration.placeholderText = String(localized: "Continue if not finished")
 
-        templateMenuCancellable = ChatTemplateManager.shared.$templates.sink { _ in
-            Task { @MainActor in UIMenuSystem.main.setNeedsRebuild() }
-        }
+        menuCommandsRebuildObserver = MenuCommandsRebuildObserver()
         // The 6.0 path (switch on): the data area opened (step 2's files moved first, before any package is touched), then
         // the files of conversations deleted before the app could remove them, then the conversation files listed for the
         // conversation list (step 3), all off the main thread. Legacy CloudKit SyncEngine, 30-day purge, and database

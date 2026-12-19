@@ -57,7 +57,7 @@ class ChatTemplateListController: UIViewController {
         navigationItem.rightBarButtonItem = MenuHost.barButtonItem(
             title: String(localized: "Add"),
             symbol: "plus",
-            priority: .high,
+            priority: .standard,
         ) { [weak self] in
             self?.createAddTemplateMenuItems() ?? []
         }

@@ -336,10 +336,15 @@ extension MessageListView {
 
     private func presentModal(_ controller: UIViewController, closeButton: Bool = false, fixedSize: Bool = false) {
         if closeButton {
-            let close = UIBarButtonItem(image: UIImage(systemName: "xmark"), primaryAction: UIAction { [weak controller] _ in
-                controller?.navigationController?.dismiss(animated: true)
-            })
-            close.accessibilityLabel = String(localized: "Close")
+            let close = UIBarButtonItem.duoItem(
+                title: String(localized: "Close"),
+                symbol: "xmark",
+                accessibilityLabel: String(localized: "Close"),
+                priority: .high,
+                primaryAction: UIAction { [weak controller] _ in
+                    controller?.navigationController?.dismiss(animated: true)
+                },
+            )
             controller.navigationItem.leftBarButtonItem = close
         }
         #if targetEnvironment(macCatalyst)

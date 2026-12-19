@@ -114,6 +114,7 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
         clearButton.with {
             $0.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)), for: .normal)
             $0.tintColor = .tertiaryLabel
+            $0.accessibilityLabel = String(localized: "Clear")
             $0.addTarget(self, action: #selector(clearButtonTapped), for: .touchUpInside)
         }
         searchField.with {
@@ -291,16 +292,19 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
         callback(conversationId)
     }
 
-    private func scheduleRefreshAfterMenuMutation() {
+    func scheduleRefreshAfterMenuMutation() {
         guard !hasPendingMenuRefresh else { return }
         hasPendingMenuRefresh = true
         menuHost.afterContextMenuCloses { [weak self] in
             guard let self else { return }
             hasPendingMenuRefresh = false
             let trimmed = trimmedQueryText
-            searchResults = trimmed.isEmpty
-                ? recentConversationsProvider()
-                : searchConversationsProvider(trimmed)
+            if trimmed.isEmpty {
+                searchResults = recentConversationsProvider()
+            } else {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(performSearch(query:)), object: nil)
+                performSearch(query: trimmed)
+            }
         }
     }
 

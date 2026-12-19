@@ -31,7 +31,7 @@ class EvaluationAssistantController: StackScrollController, UIDocumentPickerDele
             title: String(localized: "More"),
             symbol: "ellipsis",
             accessibilityLabel: String(localized: "More"),
-            priority: .standard,
+            priority: .low,
         ) { [weak self] in
             [
                 UIMenu(options: [.displayInline], children: [
@@ -48,7 +48,7 @@ class EvaluationAssistantController: StackScrollController, UIDocumentPickerDele
             ]
         }
         navigationItem.rightBarButtonItems = [
-            EvaluationUI.barButton(symbol: "play.fill", title: String(localized: "Start"), style: .done, target: self, action: #selector(startTapped)),
+            EvaluationUI.barButton(symbol: "play.fill", title: String(localized: "Start"), style: .done, priority: .high, target: self, action: #selector(startTapped)),
             moreBarItem,
         ]
     }

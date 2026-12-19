@@ -10,7 +10,7 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     lazy var actionsBarItem: UIBarButtonItem = MenuHost.barButtonItem(
         title: String(localized: "More Actions"),
         symbol: "ellipsis",
-        priority: .standard,
+        priority: .low,
         menu: menuHost.barButtonMenu(
             subject: { [weak self] in self.map { ChatTemplateMenuExecutor.subject(for: $0.template) } },
             facts: { MenuFacts() },

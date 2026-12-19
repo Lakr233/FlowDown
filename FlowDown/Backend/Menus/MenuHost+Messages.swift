@@ -48,6 +48,36 @@ enum MessageMenuExecutor {
         return session.isReadOnlyMigrationFallback || MenuConversationRef.isFailedMigrationReadOnlyCheck(session.id)
     }
 
+    /// Returns the latest retryable message identifier in `session`, returning nil when the session is
+    /// read-only, currently executing, missing a chat model, or contains no retryable user turn.
+    static func latestRetryableMessageID(in session: ConversationSession?) -> Message.ID? {
+        guard let session,
+              !isSessionReadOnly(session),
+              session.currentTask == nil,
+              !ConversationSessionManager.shared.isSessionExecuting(session.id),
+              let modelID = session.models.chat,
+              !modelID.isEmpty
+        else { return nil }
+        for message in session.messages.reversed() {
+            guard message.role == .user || message.role == .assistant,
+                  !session.isAttachmentHolder(message)
+            else { continue }
+            if session.nearestUserMessage(beforeOrEqual: message.objectId) != nil {
+                return message.objectId
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func retryLatestMessage(in session: ConversationSession?) -> Bool {
+        guard let session, let targetID = latestRetryableMessageID(in: session) else {
+            return false
+        }
+        session.retry(byClearAfter: targetID)
+        return true
+    }
+
     static func entryMessageID(_ entry: MessageListView.Entry) -> Message.ID? {
         switch entry {
         case let .userContent(id, _, _), let .aiContent(id, _, _), let .error(id, _, _):

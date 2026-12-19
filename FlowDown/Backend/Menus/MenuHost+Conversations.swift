@@ -40,8 +40,10 @@ extension MenuConversationRef {
             !manager.message(within: conv.id).contains { $0.role == .user || $0.role == .assistant }
         }
 
-        let isRunning = (openedSession ?? cachedSession)?.currentTask != nil
+        let isRunning = ((openedSession ?? cachedSession)?.currentTask != nil)
+            || ConversationSessionManager.shared.isSessionExecuting(conv.id)
         let isFailedReadOnly = Self.isFailedMigrationReadOnlyCheck(conv.id)
+            || ((openedSession ?? cachedSession)?.isReadOnlyMigrationFallback == true)
 
         return MenuConversationRef(
             id: conv.id,
@@ -79,6 +81,7 @@ extension MenuFacts {
         let chatModel: ModelManager.ModelIdentifier? = openedSession.map(\.models.chat) ?? .defaultModelForConversation
         let supportsTools = ChatTemplateManager.modelSupportsToolCalls(chatModel)
         let isFailedReadOnly = MenuConversationRef.isFailedMigrationReadOnlyCheck(conv.id)
+            || ((openedSession ?? cachedSession)?.isReadOnlyMigrationFallback == true)
 
         let templates = ChatTemplateManager.shared.templates.values.map { template in
             MenuChoice(
@@ -124,6 +127,7 @@ extension MenuFacts {
 struct ConversationMenuExecutor {
     var viewControllerProvider: @MainActor () -> UIViewController?
     var anchorViewProvider: @MainActor () -> UIView?
+    var activeConversationIDProvider: (@MainActor () -> Conversation.ID?)?
     var onCreateNewChat: (@MainActor () -> Void)?
     var onSelectConversation: (@MainActor (Conversation.ID) -> Void)?
     var onExitMultiSelect: (@MainActor () -> Void)?
@@ -195,7 +199,7 @@ struct ConversationMenuExecutor {
             }
 
         case .favoriteConversation, .unfavoriteConversation:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id) else { return }
+            guard !ref.isFailedMigrationReadOnly, !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id) else { return }
             let target = item.action == .favoriteConversation
             ConversationManager.shared.editConversation(identifier: ref.id) {
                 $0.update(\.isFavorite, to: target)
@@ -203,7 +207,8 @@ struct ConversationMenuExecutor {
             onDidMutateConversations?()
 
         case .renameConversation:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
+            guard !ref.isFailedMigrationReadOnly,
+                  !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
                   let controller = resolvedController(),
                   let conv = ConversationManager.shared.conversation(identifier: ref.id)
             else { return }
@@ -225,7 +230,8 @@ struct ConversationMenuExecutor {
             controller.presentOnTop(alert, animated: true)
 
         case .pickConversationIcon:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
+            guard !ref.isFailedMigrationReadOnly,
+                  !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
                   let controller = resolvedController()
             else { return }
             let anchor = anchorViewProvider() ?? controller.view!
@@ -240,7 +246,8 @@ struct ConversationMenuExecutor {
             controller.presentOnTop(picker, animated: true)
 
         case .generateConversationTitle:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
+            guard !ref.isFailedMigrationReadOnly,
+                  !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
                   let controller = resolvedController()
             else { return }
             let presenter = controller.topPresentableController ?? controller
@@ -319,7 +326,8 @@ struct ConversationMenuExecutor {
             }
 
         case .compressConversation:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
+            guard !ref.isFailedMigrationReadOnly,
+                  !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
                   let controller = resolvedController()
             else { return }
             let presenter = controller.topPresentableController ?? controller
@@ -354,7 +362,8 @@ struct ConversationMenuExecutor {
             }
 
         case .generateChatTemplate:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
+            guard !ref.isFailedMigrationReadOnly,
+                  !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id),
                   let controller = resolvedController(),
                   let conv = ConversationManager.shared.conversation(identifier: ref.id)
             else { return }
@@ -392,7 +401,7 @@ struct ConversationMenuExecutor {
             }
 
         case .duplicateConversation:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id) else { return }
+            guard !ref.isFailedMigrationReadOnly, !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id) else { return }
             if let copyID = ConversationManager.shared.duplicateConversation(identifier: ref.id) {
                 if let onSelectConversation {
                     onSelectConversation(copyID)
@@ -403,7 +412,7 @@ struct ConversationMenuExecutor {
             }
 
         case .removeConversationIcon:
-            guard !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id) else { return }
+            guard !ref.isFailedMigrationReadOnly, !MenuConversationRef.isFailedMigrationReadOnlyCheck(ref.id) else { return }
             ConversationManager.shared.editConversation(identifier: ref.id) {
                 $0.update(\.icon, to: .init())
             }
@@ -424,7 +433,9 @@ struct ConversationMenuExecutor {
         switch item.action {
         case .favoriteConversation, .unfavoriteConversation:
             let target = item.action == .favoriteConversation
-            let writableIDs = refs.map(\.id).filter { !MenuConversationRef.isFailedMigrationReadOnlyCheck($0) }
+            let writableIDs = refs
+                .filter { !$0.isFailedMigrationReadOnly && !MenuConversationRef.isFailedMigrationReadOnlyCheck($0.id) }
+                .map(\.id)
             for id in writableIDs {
                 ConversationManager.shared.editConversation(identifier: id) {
                     $0.update(\.isFavorite, to: target)
@@ -517,7 +528,7 @@ struct ConversationMenuExecutor {
         guard !ids.isEmpty else { return }
         let deleteSet = Set(ids)
         let orderedBefore = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values)
-        let activeID = ChatSelection.shared.latestSelection.identifier
+        let activeID = activeConversationIDProvider?() ?? ChatSelection.shared.latestSelection.identifier
         let wasActiveDeleted = activeID.map { deleteSet.contains($0) } ?? false
 
         let nextCandidate: Conversation.ID? = {
@@ -621,6 +632,7 @@ extension MenuHost {
         viewControllerProvider: (@MainActor () -> UIViewController?)? = nil,
         place: MenuPlace,
         anchorViewProvider: @escaping @MainActor () -> UIView? = { nil },
+        activeConversationIDProvider: (@MainActor () -> Conversation.ID?)? = nil,
         onCreateNewChat: (@MainActor () -> Void)? = nil,
         onSelectConversation: (@MainActor (Conversation.ID) -> Void)? = nil,
         onExitMultiSelect: (@MainActor () -> Void)? = nil,
@@ -631,6 +643,7 @@ extension MenuHost {
                 viewController ?? viewControllerProvider?()
             },
             anchorViewProvider: anchorViewProvider,
+            activeConversationIDProvider: activeConversationIDProvider,
             onCreateNewChat: onCreateNewChat,
             onSelectConversation: onSelectConversation,
             onExitMultiSelect: onExitMultiSelect,

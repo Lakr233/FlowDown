@@ -35,15 +35,15 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
         },
     )
 
-    private lazy var shareBarItem = EvaluationUI.barButton(symbol: "square.and.arrow.up", title: String(localized: "Share"), target: self, action: #selector(shareTapped))
+    private lazy var shareBarItem = EvaluationUI.barButton(symbol: "square.and.arrow.up", title: String(localized: "Share"), priority: .standard, target: self, action: #selector(shareTapped))
     // The system Back cannot ask before leaving a running evaluation, so this stands in for it.
-    private lazy var backBarItem = EvaluationUI.barButton(symbol: "chevron.left", title: String(localized: "Back"), target: self, action: #selector(backTapped))
+    private lazy var backBarItem = EvaluationUI.barButton(symbol: "chevron.left", title: String(localized: "Back"), priority: .high, target: self, action: #selector(backTapped))
 
     lazy var filterBarItem = MenuHost.barButtonItem(
         title: String(localized: "Filter Options"),
         symbol: "line.3.horizontal.decrease",
         accessibilityLabel: String(localized: "Filter Options"),
-        priority: .standard,
+        priority: .low,
         menuTitle: String(localized: "Filter Options"),
     ) { [weak self] in
         let options: [EvaluationManifest.Suite.Case.Result.Outcome?] = [nil] + EvaluationManifest.Suite.Case.Result.Outcome.displayOrder

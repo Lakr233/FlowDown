@@ -1,4 +1,5 @@
 import Foundation
+import ObjectiveC
 import UIKit
 
 enum DuoBarPriority: String, CaseIterable, Hashable, Sendable {
@@ -7,7 +8,31 @@ enum DuoBarPriority: String, CaseIterable, Hashable, Sendable {
     case low
 }
 
+private nonisolated(unsafe) var duoPriorityAssociationKey: UInt8 = 0
+
 extension UIBarButtonItem {
+    @MainActor
+    var duoPriority: DuoBarPriority {
+        if let raw = objc_getAssociatedObject(self, &duoPriorityAssociationKey) as? String,
+           let stored = DuoBarPriority(rawValue: raw)
+        {
+            return stored
+        }
+        #if FLOWDOWN_HAS_RESERVED_REGIONS && !targetEnvironment(macCatalyst)
+            if #available(iOS 27.1, *) {
+                switch visibilityPriority {
+                case .high:
+                    return .high
+                case .low:
+                    return .low
+                default:
+                    return .standard
+                }
+            }
+        #endif
+        return .standard
+    }
+
     @MainActor
     @discardableResult
     func keepsOutOfOverflow() -> Self {
@@ -23,6 +48,7 @@ extension UIBarButtonItem {
     @MainActor
     @discardableResult
     func applyDuoPriority(_ priority: DuoBarPriority) -> Self {
+        objc_setAssociatedObject(self, &duoPriorityAssociationKey, priority.rawValue, .OBJC_ASSOCIATION_COPY_NONATOMIC)
         #if FLOWDOWN_HAS_RESERVED_REGIONS && !targetEnvironment(macCatalyst)
             if #available(iOS 27.1, *) {
                 switch priority {

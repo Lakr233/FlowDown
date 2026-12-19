@@ -1543,8 +1543,8 @@ MENU_UNIFICATION_ADVICE: dict[str, str] = {
     "no_network_in_menu_builder": "Never perform network requests inside FlowDown/Backend/Menus/ (preserves Mac Catalyst #221/#243 cache contract).",
 }
 
-# Exact-count allowlists established at Stage 1 baseline (6a2cefc4).
-# Shrink or remove entries in each migration PR; both increases and stale counts fail lint.
+# Final steady-state exact-count allowlists (Stage 5 complete; all temporary migration entries retired).
+# Both increases and stale counts fail lint; only permanent architectural hosts remain below.
 MENU_GUARD_ALLOWLISTS: dict[str, dict[str, tuple[int, str]]] = {
     "menus_through_host": {
         # Permanent host for PR #505/#506 solid message context menu preview card.
