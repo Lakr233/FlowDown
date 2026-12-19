@@ -137,7 +137,7 @@ public struct LegacyConversationSummary: Hashable, Sendable {
 public extension Storage {
     /// Lists every conversation summary (active and removed) strictly read-only for Phase 2 newest-to-oldest ordering.
     func legacyAllConversationSummaries() throws -> [LegacyConversationSummary] {
-        guard hasBackingDatabase, try db.isTableExists(Conversation.tableName) else { return [] }
+        guard hasBackingDatabase else { return [] }
         let c = Conversation.Properties.self
         let select = StatementSelect()
             .select(c.objectId, c.title, c.creation, c.modified, c.removed)
@@ -160,21 +160,23 @@ public extension Storage {
 
     /// Lists every `CloudModel` row (active and removed, including dirty empty `objectId` rows) strictly read-only.
     func legacyAllCloudModels() throws -> [LegacyCloudModelRow] {
-        guard hasBackingDatabase, try db.isTableExists(CloudModel.tableName) else { return [] }
+        guard hasBackingDatabase else { return [] }
         let objects: [CloudModel] = try db.getObjects(fromTable: CloudModel.tableName)
         return objects.map(LegacyCloudModelRow.init)
     }
 
     /// Lists every `ModelContextServer` row (active and removed) strictly read-only.
     func legacyAllMCPServers() throws -> [LegacyMCPServerRow] {
-        guard hasBackingDatabase, try db.isTableExists(ModelContextServer.tableName) else { return [] }
+        guard hasBackingDatabase else { return [] }
         let objects: [ModelContextServer] = try db.getObjects(fromTable: ModelContextServer.tableName)
         return objects.map(LegacyMCPServerRow.init)
     }
 
     /// Lists every `ChatTemplateRecord` row (active and removed) strictly read-only.
+    /// `ChatTemplate` was added in DBVersion V5, so older read-only 5.x (V2–V4) databases may lack this table.
     func legacyAllChatTemplates() throws -> [LegacyChatTemplateRow] {
-        guard hasBackingDatabase, try db.isTableExists(ChatTemplateRecord.tableName) else { return [] }
+        guard hasBackingDatabase else { return [] }
+        if isReadOnly, try !db.isTableExists(ChatTemplateRecord.tableName) { return [] }
         let objects: [ChatTemplateRecord] = try db.getObjects(fromTable: ChatTemplateRecord.tableName)
         return objects.map(LegacyChatTemplateRow.init)
     }

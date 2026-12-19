@@ -191,7 +191,7 @@ public extension Storage {
     /// The ids of the conversations that are not deleted; throws when the database cannot be read (unlike
     /// `conversationListAllIdentifiers`, whose empty set cannot be told from a failed read).
     func conversationActiveIdentifiers() throws -> Set<Conversation.ID> {
-        guard hasBackingDatabase, try db.isTableExists(Conversation.tableName) else { return [] }
+        guard hasBackingDatabase else { return [] }
         let ids = try db.getColumn(on: Conversation.Properties.objectId, fromTable: Conversation.tableName, where: Conversation.Properties.removed == false)
         return Set(ids.map(\.stringValue))
     }
@@ -199,7 +199,7 @@ public extension Storage {
     /// The ids of the conversation rows, those not deleted and those marked deleted (`removed`), read at once; throws
     /// when the database cannot be read. A conversation in neither has no row.
     func conversationIdentifiersByRemoval() throws -> (active: Set<Conversation.ID>, removed: Set<Conversation.ID>) {
-        guard hasBackingDatabase, try db.isTableExists(Conversation.tableName) else { return ([], []) }
+        guard hasBackingDatabase else { return ([], []) }
         let select = StatementSelect().select(Conversation.Properties.objectId, Conversation.Properties.removed).from(Conversation.tableName)
         var active: Set<Conversation.ID> = []
         var removed: Set<Conversation.ID> = []
@@ -345,7 +345,8 @@ public extension Storage {
     }
 
     func getSummary(forConversation conversationId: String) throws -> ConversationSummary? {
-        guard hasBackingDatabase, try db.isTableExists(ConversationSummary.tableName) else { return nil }
+        guard hasBackingDatabase else { return nil }
+        if isReadOnly, try !db.isTableExists(ConversationSummary.tableName) { return nil }
         return try db.getObject(
             fromTable: ConversationSummary.tableName,
             where: ConversationSummary.Properties.conversationId == conversationId && ConversationSummary.Properties.removed == false,
@@ -353,7 +354,8 @@ public extension Storage {
     }
 
     func getRecentSummaries(limit: Int = 15) throws -> [ConversationSummary] {
-        guard hasBackingDatabase, try db.isTableExists(ConversationSummary.tableName) else { return [] }
+        guard hasBackingDatabase else { return [] }
+        if isReadOnly, try !db.isTableExists(ConversationSummary.tableName) { return [] }
         return try db.getObjects(
             fromTable: ConversationSummary.tableName,
             where: ConversationSummary.Properties.removed == false,

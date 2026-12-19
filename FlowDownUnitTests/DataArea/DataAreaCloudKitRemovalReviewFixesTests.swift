@@ -604,6 +604,18 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             expectThrows("getRecentSummaries") { _ = try corruptStorage.getRecentSummaries() }
             expectThrows("conversationActiveIdentifiers") { _ = try corruptStorage.conversationActiveIdentifiers() }
             expectThrows("conversationIdentifiersByRemoval") { _ = try corruptStorage.conversationIdentifiersByRemoval() }
+
+            // Part C: Dropping a core V1/V2 table (`Attachment` / `Message`) on a read-only database MUST still throw
+            // rather than silently returning an empty list and causing partial migration loss.
+            let missingCoreDir = try StorageUnitTestSupport.makeTempDir("C81M2MissingCore")
+            defer { try? FileManager.default.removeItem(at: missingCoreDir) }
+            try FileManager.default.copyItem(at: v4SeedDir.appendingPathComponent("database.db"), to: missingCoreDir.appendingPathComponent("database.db"))
+            try SQLiteProbe.execute(["DROP TABLE Attachment"], in: missingCoreDir)
+            let missingAttachmentStorage = try Storage.makeForTesting(name: "MissingAttRO", databaseDir: missingCoreDir, readOnly: true)
+            defer { missingAttachmentStorage.closeForTesting() }
+            expectThrows("legacyConversationSnapshot missing Attachment") {
+                _ = try missingAttachmentStorage.legacyConversationSnapshot(identifier: convId)
+            }
         }
     }
 }

@@ -341,9 +341,18 @@ public class Storage {
         }
     }
 
+    /// Tables introduced after DBVersion V4 (`ChatTemplate` in V5, `ConversationSummary` in V6,
+    /// `SyncDeferredDeletion` in V7) that may legitimately be absent when opening an older 5.x database read-only.
+    private static let optionalPostV4LegacyTableNames: Set<String> = [
+        ChatTemplateRecord.tableName,
+        ConversationSummary.tableName,
+        SyncDeferredDeletion.tableName,
+    ]
+
     // Export strips content from removed Message/Attachment rows while keeping tombstones for iCloud sync.
     private func copyTableForExport<T: Syncable>(_: T.Type, to target: Handle) throws {
-        guard hasBackingDatabase, try db.isTableExists(T.tableName) else { return }
+        guard hasBackingDatabase else { return }
+        if isReadOnly, Self.optionalPostV4LegacyTableNames.contains(T.tableName), try !db.isTableExists(T.tableName) { return }
         let objects: [T] = try db.getObjects(fromTable: T.tableName)
         objects.filter(\.removed).forEach { $0.clearContentForExport() }
         try target.insert(objects, intoTable: T.tableName)
