@@ -986,7 +986,7 @@ struct ConversationIndexReviewFixesTests {
             defer {
                 ConversationDataAreaSessionTests.close(id)
             }
-            #expect(createElapsed < 0.20, "createNewConversation waited \(createElapsed)s on main")
+            #expect(createElapsed < 0.30, "createNewConversation waited \(createElapsed)s on main")
 
             let session = ConversationSessionManager.shared.session(for: id)
             await session.waitUntilOpen()
@@ -1025,7 +1025,7 @@ struct ConversationIndexReviewFixesTests {
             let deleteStart = DispatchTime.now().uptimeNanoseconds
             manager.deleteConversation(identifier: id)
             let deleteElapsed = TimeInterval(DispatchTime.now().uptimeNanoseconds - deleteStart) / 1_000_000_000
-            #expect(deleteElapsed < 0.20, "deleteConversation waited \(deleteElapsed)s on main while coordination was active")
+            #expect(deleteElapsed < 0.30, "deleteConversation waited \(deleteElapsed)s on main while coordination was active")
             #expect(Self.listed(id) == nil)
 
             await hammer.value

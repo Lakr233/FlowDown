@@ -125,6 +125,11 @@ struct DataAreaMigrationReviewFixesTests {
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
+            let localModelsDir = sandbox.folder.appendingPathComponent("LocalModels", isDirectory: true)
+            DataMaintenance.secretStore = secretStore
+            DataMaintenance.localModelDirProvider = { localModelsDir }
+            DataMaintenance.appGroupCloudModelsURL = { nil }
+            DataMaintenance.evaluationDeleteHandler = {}
             SyncEngine.setSyncEnabled(syncEnabled)
 
             DataAreaMigrationCoordinator.shared.configurationProvider = {
