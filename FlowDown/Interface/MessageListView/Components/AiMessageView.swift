@@ -1,4 +1,5 @@
 import ListViewKit
+import Litext
 import MarkdownView
 import Storage
 import UIKit
@@ -179,45 +180,66 @@ final class AiMessageView: MessageListRowView {
         return markdownView.boundingSize(for: width).height
     }
 
-    // A reply has no bubble: lift the text as wide as the lines shown actually run, on a padded backing,
-    // and any attached images below it each in their own rounded outline.
-    override func contextMenuPreviewShape(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Shape {
-        let attachmentPieces = attachmentsView.isHidden ? [] : attachmentsView.contentPieces.map {
-            MessageContextMenuPreview.Piece(rect: attachmentsView.convert($0.rect, to: contentView), cornerRadius: $0.cornerRadius)
+    // A reply has no bubble: its card covers the lines shown and any attached images below them, padded on every side.
+    override func contextMenuPreviewContent(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Content {
+        let attachmentFrames = attachmentsView.isHidden ? [] : attachmentsView.contentFrames.map {
+            attachmentsView.convert($0, to: contentView)
         }
         guard hasText, !markdownView.isHidden else {
-            let rect = attachmentPieces.reduce(CGRect.null) { $0.union($1.rect) }
-            guard !rect.isNull else { return super.contextMenuPreviewShape(showingAtMost: height) }
-            let cornerRadius = attachmentPieces.first?.cornerRadius ?? MessageContextMenuPreview.cornerRadius
-            return .init(rect: rect, cornerRadius: cornerRadius, padding: 0, pieces: attachmentPieces)
+            let rect = attachmentFrames.reduce(CGRect.null) { $0.union($1) }
+            guard !rect.isNull else { return super.contextMenuPreviewContent(showingAtMost: height) }
+            return .init(
+                rect: rect, padding: MessageContextMenuPreview.contentPadding,
+                blocks: attachmentFrames.map { $0.minY ... $0.maxY },
+            )
         }
         let frame = markdownView.frame
         let label = markdownView.textLabelView
+        let others = markdownView.subviews.filter { $0 !== label && !$0.isHidden && $0.alpha > 0.01 }
+        // Code blocks and tables; the thin bars beside quotes are not blocks.
+        let blockViews = others.filter { $0.frame.width > Self.quoteBarWidthLimit }
         var used = CGRect.null
+        var lines: [ClosedRange<CGFloat>] = []
         for line in label.layoutLines {
             let rect = label.convert(label.viewRect(fromLayoutRect: line.rect), to: markdownView)
             if rect.minY >= height { break }
             used = used.union(rect)
+            // The line a code block or table sits on spans the whole block; the block's own lines stand in for it.
+            guard !blockViews.contains(where: { $0.frame.minY < rect.maxY && rect.minY < $0.frame.maxY }) else { continue }
+            lines.append(rect.minY ... rect.maxY)
         }
-        for view in markdownView.subviews where view !== label && !view.isHidden && view.alpha > 0.01 && view.frame.minY < height {
+        for view in others where view.frame.minY < height {
             used = used.union(view.frame)
+        }
+        for view in blockViews where view.frame.minY < height {
+            view.walkDescendants {
+                if let text = $0 as? TextLabelView, !text.isHidden { lines += text.lineSpans(in: markdownView) }
+                return false
+            }
         }
         let minX = used.isNull ? 0 : max(0, used.minX.rounded(.down))
         let maxX = used.isNull ? frame.width : min(frame.width, used.maxX.rounded(.up))
         let textRect = maxX > minX ? CGRect(x: frame.minX + minX, y: frame.minY, width: maxX - minX, height: frame.height) : frame
-        guard !attachmentPieces.isEmpty else {
-            return .init(rect: textRect, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: MessageContextMenuPreview.contentPadding)
+        let shift = { (span: ClosedRange<CGFloat>) in (span.lowerBound + frame.minY) ... (span.upperBound + frame.minY) }
+        let rect = ([textRect] + attachmentFrames).reduce(CGRect.null) { $0.union($1) }
+        let blocks = blockViews.map { shift($0.frame.minY ... $0.frame.maxY) } + attachmentFrames.map { $0.minY ... $0.maxY }
+        return .init(
+            rect: rect, padding: MessageContextMenuPreview.contentPadding,
+            textFrame: attachmentFrames.isEmpty ? nil : textRect,
+            lines: lines.map(shift), blocks: blocks,
+        )
+    }
+
+    private static let quoteBarWidthLimit: CGFloat = 8
+
+    // Only the reply and its attachments; the previous-versions link under them stays out of the card.
+    override func drawContextMenuPreviewContent(in context: CGContext) {
+        for view in [markdownView, attachmentsView] as [UIView] where !view.isHidden && !view.frame.isEmpty {
+            context.saveGState()
+            context.translateBy(x: view.frame.minX, y: view.frame.minY)
+            view.layer.render(in: context)
+            context.restoreGState()
         }
-        let padX = MessageContextMenuPreview.contentPadding
-        let padY = min(MessageContextMenuPreview.contentPadding, MessageListView.rowSpacing / 2 - 1)
-        var paddedTextRect = textRect.insetBy(dx: -padX, dy: -padY)
-        if paddedTextRect.maxY > attachmentsView.frame.minY - 2 {
-            paddedTextRect.size.height = max(0, attachmentsView.frame.minY - 2 - paddedTextRect.minY)
-        }
-        let textPiece = MessageContextMenuPreview.Piece(rect: paddedTextRect, cornerRadius: MessageContextMenuPreview.cornerRadius)
-        let pieces = [textPiece] + attachmentPieces
-        let union = pieces.reduce(CGRect.null) { $0.union($1.rect) }
-        return .init(rect: union, cornerRadius: MessageContextMenuPreview.cornerRadius, padding: 0, pieces: pieces)
     }
 
     private func finishStream() {
@@ -309,14 +331,22 @@ final class ToolAttachmentsView: MessageListRowView {
         attachmentsView.frame = contentView.directionalFrame(CGRect(x: 0, y: 0, width: contentView.bounds.width, height: height))
     }
 
-    override func contextMenuPreviewShape(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Shape {
-        let pieces = attachmentsView.contentPieces.map {
-            MessageContextMenuPreview.Piece(rect: attachmentsView.convert($0.rect, to: contentView), cornerRadius: $0.cornerRadius)
-        }
-        let rect = pieces.reduce(CGRect.null) { $0.union($1.rect) }
-        guard !rect.isNull else { return super.contextMenuPreviewShape(showingAtMost: height) }
-        let cornerRadius = pieces.first?.cornerRadius ?? MessageContextMenuPreview.cornerRadius
-        return .init(rect: rect, cornerRadius: cornerRadius, padding: 0, pieces: pieces)
+    override func contextMenuPreviewContent(showingAtMost height: CGFloat) -> MessageContextMenuPreview.Content {
+        let frames = attachmentsView.contentFrames.map { attachmentsView.convert($0, to: contentView) }
+        let rect = frames.reduce(CGRect.null) { $0.union($1) }
+        guard !rect.isNull else { return super.contextMenuPreviewContent(showingAtMost: height) }
+        return .init(
+            rect: rect, padding: MessageContextMenuPreview.contentPadding,
+            blocks: frames.map { $0.minY ... $0.maxY },
+        )
+    }
+
+    override func drawContextMenuPreviewContent(in context: CGContext) {
+        guard !attachmentsView.isHidden, !attachmentsView.frame.isEmpty else { return }
+        context.saveGState()
+        context.translateBy(x: attachmentsView.frame.minX, y: attachmentsView.frame.minY)
+        attachmentsView.layer.render(in: context)
+        context.restoreGState()
     }
 
     static func height(
