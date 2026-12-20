@@ -33,24 +33,40 @@ struct ChatServiceBridgeProvider: APIProvider {
         _ modelID: ModelManager.ModelIdentifier, _ messages: [ChatRequestBody.Message], _ tools: [ChatRequestBody.Tool]?,
     ) async throws -> AsyncThrowingStream<ChatResponseChunk, Error>
 
+    private typealias StartedInference = (
+        stream: AsyncThrowingStream<ChatResponseChunk, Error>,
+        cancelAndDrain: @Sendable () async -> Void,
+        waitUntilSettled: @Sendable () async -> Void,
+    )
+
+    private typealias StartInference = @Sendable (
+        _ modelID: ModelManager.ModelIdentifier, _ messages: [ChatRequestBody.Message], _ tools: [ChatRequestBody.Tool]?,
+    ) async throws -> StartedInference
+
     let api = Self.apiName
     let scope: Scope
     /// The request's tool definitions as FlowDown sends them; a kwwk tool of the same name is sent as its definition.
     let definitions: [ChatRequestBody.Tool]?
-    let infer: Infer
+    private let startInference: StartInference
 
     init(scope: Scope, definitions: [ChatRequestBody.Tool]? = nil, infer: @escaping Infer) {
         self.scope = scope
         self.definitions = definitions
-        self.infer = infer
+        startInference = { modelID, messages, tools in
+            let stream = try await infer(modelID, messages, tools)
+            return (stream, {}, {})
+        }
     }
 
-    /// Requests go through `manager.streamingInfer` without the UI throttle (the kwwk path renders from the events).
+    /// Requests go through `manager.makeStreamingInference` without the UI throttle (the kwwk path renders from the events).
     init(scope: Scope, manager: ModelManager = .shared, definitions: [ChatRequestBody.Tool]? = nil) {
         let manager = UncheckedManager(manager: manager)
-        self.init(scope: scope, definitions: definitions, infer: { modelID, messages, tools in
-            try await manager.manager.streamingInfer(with: modelID, input: messages, tools: tools, throttleForUI: false)
-        })
+        self.scope = scope
+        self.definitions = definitions
+        startInference = { modelID, messages, tools in
+            let handle = try await manager.manager.makeStreamingInference(with: modelID, input: messages, tools: tools, throttleForUI: false)
+            return (handle.stream, { await handle.cancelAndDrain() }, { await handle.waitUntilSettled() })
+        }
     }
 
     /// The kwwk model for a model the bridge runs: its identifier as `id`, the scope as `provider`, the bridge's api.
@@ -90,14 +106,23 @@ struct ChatServiceBridgeProvider: APIProvider {
             out.end(settled.message)
         }
         guard !isCancelled() else { return settle(mapper.abort()) }
+        var cancelAndDrain: (@Sendable () async -> Void)?
         do {
-            let chunks = try await infer(model.id, messages, tools)
-            for try await chunk in chunks {
+            let started = try await startInference(model.id, messages, tools)
+            cancelAndDrain = started.cancelAndDrain
+            for try await chunk in started.stream {
                 guard !isCancelled() else { break }
                 mapper.map(chunk).forEach(out.push)
             }
-            settle(isCancelled() ? mapper.abort() : mapper.finish())
+            if isCancelled() {
+                await started.cancelAndDrain()
+                settle(mapper.abort())
+            } else {
+                await started.waitUntilSettled()
+                settle(mapper.finish())
+            }
         } catch {
+            await cancelAndDrain?()
             let cancelled = isCancelled() || error is CancellationError || error is InferenceUserCancellationError
             settle(cancelled ? mapper.abort() : mapper.fail(failure(for: error)))
         }

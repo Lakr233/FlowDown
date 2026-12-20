@@ -33,6 +33,10 @@ actor LocalInferenceQueue {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in waiters.append((permit, cont)) }
         } onCancel: { Task { await self.cancelWaiter(permit) } }
+        if Task.isCancelled {
+            release(permit)
+            throw CancellationError()
+        }
         return permit
     }
 
@@ -285,6 +289,31 @@ extension ModelManager {
         return response
     }
 
+    struct StreamingInferenceHandle: Sendable {
+        let stream: AsyncThrowingStream<ChatResponseChunk, Error>
+        private let producer: Task<Void, Never>
+        private let awaitsDrain: Bool
+
+        init(stream: AsyncThrowingStream<ChatResponseChunk, Error>, producer: Task<Void, Never>, awaitsDrain: Bool) {
+            self.stream = stream
+            self.producer = producer
+            self.awaitsDrain = awaitsDrain
+        }
+
+        func cancelAndDrain() async {
+            producer.cancel()
+            if awaitsDrain {
+                await producer.value
+            }
+        }
+
+        func waitUntilSettled() async {
+            if awaitsDrain {
+                await producer.value
+            }
+        }
+    }
+
     func streamingInfer(
         with modelID: ModelIdentifier,
         maxCompletionTokens: Int? = nil,
@@ -294,64 +323,106 @@ extension ModelManager {
         failsOnCollectedErrors: Bool = false,
         throttleForUI: Bool = true,
     ) async throws -> AsyncThrowingStream<ChatResponseChunk, Error> {
+        try await makeStreamingInference(
+            with: modelID,
+            maxCompletionTokens: maxCompletionTokens,
+            input: input,
+            tools: tools,
+            toolChoice: toolChoice,
+            failsOnCollectedErrors: failsOnCollectedErrors,
+            throttleForUI: throttleForUI,
+        ).stream
+    }
+
+    func makeStreamingInference(
+        with modelID: ModelIdentifier,
+        maxCompletionTokens: Int? = nil,
+        input: [ChatRequestBody.Message],
+        tools: [ChatRequestBody.Tool]? = nil,
+        toolChoice: ChatRequestBody.ToolChoice? = nil,
+        failsOnCollectedErrors: Bool = false,
+        throttleForUI: Bool = true,
+    ) async throws -> StreamingInferenceHandle {
         let (client, body) = try makeRequest(modelID: modelID, maxCompletionTokens: maxCompletionTokens, input: input, tools: tools, toolChoice: toolChoice)
         let onDeviceQueue = runsOnDevice(modelID) ? localInferenceQueue : nil
-        return AsyncThrowingStream(ChatResponseChunk.self, bufferingPolicy: .unbounded) { cont in
-            let emitters: (reasoning: BalancedEmitter, text: BalancedEmitter)? = throttleForUI
-                ? (BalancedEmitter(duration: 1.0, frequency: 30) { cont.yield(.reasoning($0)) }, BalancedEmitter(duration: 0.5, frequency: 20) { cont.yield(.text($0)) })
-                : nil
+        let (stream, cont) = AsyncThrowingStream.makeStream(of: ChatResponseChunk.self, bufferingPolicy: .unbounded)
+        let emitters: (reasoning: BalancedEmitter, text: BalancedEmitter)? = throttleForUI
+            ? (BalancedEmitter(duration: 1.0, frequency: 30) { cont.yield(.reasoning($0)) }, BalancedEmitter(duration: 0.5, frequency: 20) { cont.yield(.text($0)) })
+            : nil
 
-            func drainEmitters() async {
-                guard let emitters else { return }
-                await emitters.reasoning.wait()
-                await emitters.text.wait()
-            }
+        func drainEmitters() async {
+            guard let emitters else { return }
+            await emitters.reasoning.wait()
+            await emitters.text.wait()
+        }
 
-            func produce() async {
-                var emittedTextCount = 0
-                do {
-                    for try await chunk in try await client.streamingChat(body: body) {
-                        switch chunk {
-                        case let .reasoning(s) where s.isEmpty, let .text(s) where s.isEmpty: break
-                        case let .reasoning(s):
-                            if let emitters {
-                                await emitters.text.wait()
-                                await emitters.reasoning.add(s)
-                            } else { cont.yield(.reasoning(s)) }
-                        case let .text(s):
-                            if let emitters {
-                                await emitters.reasoning.wait()
-                                let rate: (Double, Int)? = emittedTextCount >= 5000 ? (1.0, 3) : emittedTextCount >= 2000 ? (1.0, 9) : emittedTextCount >= 1000 ? (0.5, 15) : nil
-                                if let rate { await emitters.text.update(duration: rate.0, frequency: rate.1) }
-                                await emitters.text.add(s)
-                            } else { cont.yield(.text(s)) }
-                            emittedTextCount += s.count
-                        default:
-                            await drainEmitters()
-                            cont.yield(chunk)
-                        }
+        func cancelEmitters() async {
+            guard let emitters else { return }
+            await emitters.reasoning.cancel()
+            await emitters.text.cancel()
+        }
+
+        func produce() async {
+            var emittedTextCount = 0
+            do {
+                let upstream = try await client.streamingChat(body: body)
+                for try await chunk in upstream {
+                    if Task.isCancelled { continue }
+                    switch chunk {
+                    case let .reasoning(s) where s.isEmpty, let .text(s) where s.isEmpty: break
+                    case let .reasoning(s):
+                        if let emitters {
+                            await emitters.text.wait()
+                            if Task.isCancelled { continue }
+                            await emitters.reasoning.add(s)
+                        } else { cont.yield(.reasoning(s)) }
+                    case let .text(s):
+                        if let emitters {
+                            await emitters.reasoning.wait()
+                            if Task.isCancelled { continue }
+                            let rate: (Double, Int)? = emittedTextCount >= 5000 ? (1.0, 3) : emittedTextCount >= 2000 ? (1.0, 9) : emittedTextCount >= 1000 ? (0.5, 15) : nil
+                            if let rate { await emitters.text.update(duration: rate.0, frequency: rate.1) }
+                            await emitters.text.add(s)
+                        } else { cont.yield(.text(s)) }
+                        emittedTextCount += s.count
+                    default:
+                        await drainEmitters()
+                        if Task.isCancelled { continue }
+                        cont.yield(chunk)
                     }
-                    await drainEmitters()
-                    if emittedTextCount == 0 { Logger.model.debugFile("model \(modelID) generated no text output in streaming inference") }
-                    if emittedTextCount == 0 || failsOnCollectedErrors, let error = client.collectedErrors { cont.finish(throwing: NSError.localized(error)) } else { cont.finish() }
-                } catch { cont.finish(throwing: error) }
+                }
+                if Task.isCancelled {
+                    await cancelEmitters()
+                    cont.finish()
+                    return
+                }
+                await drainEmitters()
+                if emittedTextCount == 0 { Logger.model.debugFile("model \(modelID) generated no text output in streaming inference") }
+                if emittedTextCount == 0 || failsOnCollectedErrors, let error = client.collectedErrors { cont.finish(throwing: NSError.localized(error)) } else { cont.finish() }
+            } catch {
+                await cancelEmitters()
+                cont.finish(throwing: error)
             }
+        }
 
-            let producer = Task.detached {
-                if let onDeviceQueue {
-                    do { try await onDeviceQueue.run { await produce() } } catch { cont.finish(throwing: error) }
-                } else { await produce() }
-            }
-            cont.onTermination = { _ in
-                producer.cancel()
-                if let emitters {
-                    Task.detached {
-                        await emitters.reasoning.cancel()
-                        await emitters.text.cancel()
-                    }
+        let producer = Task.detached {
+            if let onDeviceQueue {
+                do { try await onDeviceQueue.run { await produce() } } catch {
+                    await cancelEmitters()
+                    cont.finish(throwing: error)
+                }
+            } else { await produce() }
+        }
+        cont.onTermination = { _ in
+            producer.cancel()
+            if let emitters {
+                Task.detached {
+                    await emitters.reasoning.cancel()
+                    await emitters.text.cancel()
                 }
             }
         }
+        return StreamingInferenceHandle(stream: stream, producer: producer, awaitsDrain: onDeviceQueue != nil)
     }
 
     func runsOnDevice(_ modelID: ModelIdentifier) -> Bool {
