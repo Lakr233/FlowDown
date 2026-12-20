@@ -1,6 +1,7 @@
 import ChatClientKit
 @testable import FlowDown
 import Foundation
+import KWWKAI
 import Testing
 
 struct LocalInferenceQueueTests {
@@ -227,6 +228,277 @@ struct ModelManagerOnDeviceQueueTests {
             let localResponse = try await request.value
             #expect(localResponse.text == "Local")
             #expect(await manager.localInferenceQueue.isBusy == false)
+        }
+    }
+
+    /// Models an upstream MLX stream whose consumer cancellation must wait for the in-flight Metal
+    /// generation task to finish draining before the stream ends.
+    private struct DrainingMockSequence: AsyncSequence, Sendable {
+        typealias Element = ChatResponseChunk
+
+        let firstChunk: String
+        let onCancelled: @Sendable () async -> Void
+        let drainGate: ModelTest.AsyncGate
+        let onDrained: @Sendable () async -> Void
+
+        struct AsyncIterator: AsyncIteratorProtocol {
+            let firstChunk: String
+            let onCancelled: @Sendable () async -> Void
+            let drainGate: ModelTest.AsyncGate
+            let onDrained: @Sendable () async -> Void
+            var yieldedFirst = false
+            var finished = false
+
+            mutating func next() async throws -> ChatResponseChunk? {
+                guard !finished else { return nil }
+                if !yieldedFirst {
+                    yieldedFirst = true
+                    if !Task.isCancelled {
+                        return .text(firstChunk)
+                    }
+                }
+                let cancelledGate = ModelTest.AsyncGate()
+                await withTaskCancellationHandler {
+                    await cancelledGate.wait()
+                } onCancel: {
+                    Task { await cancelledGate.open() }
+                }
+                await onCancelled()
+                await drainGate.wait()
+                await onDrained()
+                finished = true
+                return nil
+            }
+        }
+
+        func makeAsyncIterator() -> AsyncIterator {
+            AsyncIterator(firstChunk: firstChunk, onCancelled: onCancelled, drainGate: drainGate, onDrained: onDrained)
+        }
+    }
+
+    @Test
+    func `cancelling streamingInfer holds LocalInferenceQueue until upstream finishes draining before offload or next request`() async throws {
+        try await ModelTest.withIsolatedManager(isolatedQueue: true, onDevice: true) { manager, _ in
+            let events = ModelTest.Locked([String]())
+            manager.localInferenceQueue = LocalInferenceQueue(offload: { events.append("offload") })
+
+            let upstreamCancelled = ModelTest.AsyncGate()
+            let drainGate = ModelTest.AsyncGate()
+            let firstReceived = ModelTest.AsyncGate()
+
+            let firstService = ChatServiceSpy(streamHandler: { _ in
+                AnyAsyncSequence(DrainingMockSequence(
+                    firstChunk: "Partial",
+                    onCancelled: {
+                        events.append("first-cancelled")
+                        await upstreamCancelled.open()
+                    },
+                    drainGate: drainGate,
+                    onDrained: { events.append("first-drained") },
+                ))
+            })
+            let secondService = ChatServiceSpy(streamHandler: { _ in
+                events.append("second-started")
+                return AnyAsyncSequence(makeResponseStream([.text("Second")]))
+            })
+            manager.chatServiceFactory = { id, _ in id == "first" ? firstService : secondService }
+
+            let firstStream = try await manager.streamingInfer(with: "first", input: ModelTest.ping, throttleForUI: false)
+            let firstConsumer = Task {
+                for try await _ in firstStream {
+                    await firstReceived.open()
+                }
+            }
+            await firstReceived.wait()
+            #expect(await manager.localInferenceQueue.isBusy)
+
+            await manager.localInferenceQueue.requestOffload()
+            let secondTask = Task {
+                try await ModelTest.collectText(from: try await manager.streamingInfer(with: "second", input: ModelTest.ping, throttleForUI: false))
+            }
+            #expect(await ModelTest.eventually { await manager.localInferenceQueue.waitingCount == 1 })
+
+            firstConsumer.cancel()
+            await upstreamCancelled.wait()
+
+            // While the cancelled MLX stream is still draining, LocalInferenceQueue MUST stay held:
+            // neither GPU offload nor the queued second inference may begin.
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(await manager.localInferenceQueue.isBusy)
+            #expect(events.value == ["first-cancelled"])
+
+            await drainGate.open()
+            let secondText = try await ModelTest.withTimeout(.seconds(10)) { try await secondTask.value }
+            #expect(secondText == "Second")
+            #expect(events.value == ["first-cancelled", "first-drained", "offload", "second-started"])
+            #expect(await ModelTest.eventually { await manager.localInferenceQueue.isBusy == false })
+        }
+    }
+
+    @Test
+    func `cancelling ChatServiceBridgeProvider waits for on-device drain before settling aborted`() async throws {
+        try await ModelTest.withIsolatedManager(isolatedQueue: true, onDevice: true) { manager, _ in
+            let events = ModelTest.Locked([String]())
+            let upstreamCancelled = ModelTest.AsyncGate()
+            let drainGate = ModelTest.AsyncGate()
+            let bridgeSettled = ModelTest.Locked(false)
+
+            manager.chatServiceFactory = { _, _ in
+                ChatServiceSpy(streamHandler: { _ in
+                    AnyAsyncSequence(DrainingMockSequence(
+                        firstChunk: "Partial",
+                        onCancelled: {
+                            events.append("upstream-cancelled")
+                            await upstreamCancelled.open()
+                        },
+                        drainGate: drainGate,
+                        onDrained: { events.append("upstream-drained") },
+                    ))
+                })
+            }
+
+            let provider = ChatServiceBridgeProvider(scope: .mlx, manager: manager)
+            let model = ChatServiceBridgeProvider.model(identifier: "local-mlx", scope: .mlx, capabilities: [], contextWindow: 8192)
+            let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Ping"))])
+            let handle = CancellationHandle()
+            let stream = provider.stream(model: model, context: context, options: StreamOptions(cancellation: handle))
+
+            let consumer = Task {
+                for await event in stream {
+                    if event.type == "text_delta" {
+                        handle.cancel(reason: "user")
+                    }
+                }
+                let result = await stream.result()
+                events.append("bridge-settled")
+                bridgeSettled.withLock { $0 = true }
+                return result
+            }
+
+            await upstreamCancelled.wait()
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(bridgeSettled.value == false)
+            #expect(await manager.localInferenceQueue.isBusy)
+
+            await drainGate.open()
+            let message = try await ModelTest.withTimeout(.seconds(10)) { await consumer.value }
+            #expect(message.stopReason == .aborted)
+            #expect(await manager.localInferenceQueue.isBusy == false)
+            #expect(events.value == ["upstream-cancelled", "upstream-drained", "bridge-settled"])
+        }
+    }
+
+    @Test
+    func `cancelling non-streaming infer holds LocalInferenceQueue until upstream finishes cleanup`() async throws {
+        try await ModelTest.withIsolatedManager(isolatedQueue: true, onDevice: true) { manager, _ in
+            let events = ModelTest.Locked([String]())
+            manager.localInferenceQueue = LocalInferenceQueue(offload: { events.append("offload") })
+            let started = ModelTest.AsyncGate()
+            let cancelled = ModelTest.AsyncGate()
+            let drainGate = ModelTest.AsyncGate()
+
+            manager.chatServiceFactory = { _, _ in
+                ChatServiceSpy(chatHandler: { _ in
+                    await started.open()
+                    let waitCancel = ModelTest.AsyncGate()
+                    await withTaskCancellationHandler {
+                        await waitCancel.wait()
+                    } onCancel: {
+                        Task { await waitCancel.open() }
+                    }
+                    events.append("infer-cancelled")
+                    await cancelled.open()
+                    await drainGate.wait()
+                    events.append("infer-drained")
+                    throw CancellationError()
+                })
+            }
+
+            let request = Task {
+                try await manager.infer(with: "on-device-model", input: ModelTest.ping)
+            }
+            await started.wait()
+            await manager.localInferenceQueue.requestOffload()
+            request.cancel()
+            await cancelled.wait()
+
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(await manager.localInferenceQueue.isBusy)
+            #expect(events.value == ["infer-cancelled"])
+
+            await drainGate.open()
+            await #expect(throws: CancellationError.self) { _ = try await request.value }
+            #expect(await ModelTest.eventually { events.value == ["infer-cancelled", "infer-drained", "offload"] })
+            #expect(await ModelTest.eventually { await manager.localInferenceQueue.isBusy == false })
+        }
+    }
+
+    @Test
+    func `rapid 20x cancel-then-retry loop completes with zero overlap and zero hang`() async throws {
+        try await ModelTest.withIsolatedManager(isolatedQueue: true, onDevice: true) { manager, _ in
+            let stats = ModelTest.Locked((active: 0, maxActive: 0, completed: 0))
+            manager.chatServiceFactory = { _, _ in
+                ChatServiceSpy(streamHandler: { _ in
+                    stats.withLock {
+                        $0.active += 1
+                        $0.maxActive = max($0.maxActive, $0.active)
+                    }
+                    let drainGate = ModelTest.AsyncGate()
+                    return AnyAsyncSequence(DrainingMockSequence(
+                        firstChunk: "Chunk",
+                        onCancelled: {
+                            Task {
+                                try? await Task.sleep(for: .milliseconds(3))
+                                await drainGate.open()
+                            }
+                        },
+                        drainGate: drainGate,
+                        onDrained: {
+                            stats.withLock {
+                                $0.active -= 1
+                                $0.completed += 1
+                            }
+                        },
+                    ))
+                })
+            }
+
+            let provider = ChatServiceBridgeProvider(scope: .mlx, manager: manager)
+            let model = ChatServiceBridgeProvider.model(identifier: "local-mlx", scope: .mlx, capabilities: [], contextWindow: 8192)
+            let context = KWWKAI.Context(systemPrompt: "You are FlowDown.", messages: [.user(KWWKAI.UserMessage(text: "Ping"))])
+
+            try await ModelTest.withTimeout(.seconds(20)) {
+                for cycle in 0 ..< 20 {
+                    if cycle % 2 == 0 {
+                        let gotChunk = ModelTest.AsyncGate()
+                        let stream = try await manager.streamingInfer(with: "local-mlx", input: ModelTest.ping, throttleForUI: false)
+                        let consumer = Task {
+                            for try await _ in stream {
+                                await gotChunk.open()
+                            }
+                        }
+                        await gotChunk.wait()
+                        consumer.cancel()
+                        try await consumer.value
+                    } else {
+                        let handle = CancellationHandle()
+                        let stream = provider.stream(model: model, context: context, options: StreamOptions(cancellation: handle))
+                        for await event in stream {
+                            if event.type == "text_delta" {
+                                handle.cancel(reason: "user")
+                            }
+                        }
+                        let result = await stream.result()
+                        #expect(result.stopReason == .aborted)
+                        #expect(await manager.localInferenceQueue.isBusy == false)
+                    }
+                }
+            }
+
+            #expect(await ModelTest.eventually { stats.value.completed == 20 })
+            #expect(stats.value.active == 0)
+            #expect(stats.value.maxActive == 1)
+            #expect(await ModelTest.eventually { await manager.localInferenceQueue.isBusy == false })
         }
     }
 }
