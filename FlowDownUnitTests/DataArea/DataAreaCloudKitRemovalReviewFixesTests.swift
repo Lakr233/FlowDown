@@ -418,6 +418,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             let vc6 = SettingController.SettingContent.DataControlController()
             vc6.loadViewIfNeeded()
             #expect(vc6.importDatabaseRow == nil)
+            #expect(vc6.exportDatabaseRow == nil)
             #expect(vc6.recoverDatabaseRow == nil)
 
             await DataMaintenance.recoverDatabase(from: candidate, recovery: recovery)
@@ -436,6 +437,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             let vc5 = SettingController.SettingContent.DataControlController()
             vc5.loadViewIfNeeded()
             #expect(vc5.importDatabaseRow != nil)
+            #expect(vc5.exportDatabaseRow != nil)
             #expect(vc5.recoverDatabaseRow != nil)
 
             await DataMaintenance.recoverDatabase(from: candidate, recovery: recovery)

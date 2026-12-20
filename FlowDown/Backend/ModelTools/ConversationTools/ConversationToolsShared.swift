@@ -61,8 +61,44 @@ enum ConversationToolsShared {
     /// Reads only the describing columns and lets the database count the messages, so it stays quick with many conversations.
     /// Counts only what scripts see: failed replies and assistant turns with nothing to show are left out.
     static func loadDigests() -> [ConversationDigest] {
+        guard ConversationSessionManager.usesConversationFile() else {
+            let activity = ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)
+            return sortedByActivity(sdb.conversationOutlines().map { ConversationDigest(outline: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
+        }
+        let manager = ConversationManager.shared
         let activity = ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)
-        return sortedByActivity(sdb.conversationOutlines().map { ConversationDigest(outline: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
+        let activityByLower = Dictionary(uniqueKeysWithValues: activity.map { ($0.key.lowercased(), $0.value) })
+
+        var outlines: [ConversationOutline] = []
+        var seenLower: Set<String> = []
+        for entry in manager.files.allDescribedEntries() {
+            let lower = entry.id.lowercased()
+            seenLower.insert(lower)
+            let title = entry.info.title
+                ?? (entry.isDownloaded ? String(localized: "Conversation") : ConversationFileList.placeholderDateTitle(for: entry.creation))
+            outlines.append(ConversationOutline(
+                id: entry.id,
+                title: title,
+                creation: entry.creation,
+                isFavorite: entry.info.isFavorite ?? false,
+            ))
+        }
+        for row in manager.legacyConversationRowsForOverlay() {
+            let lower = row.id.lowercased()
+            guard seenLower.insert(lower).inserted, manager.files.known(row.id) != .deleted else { continue }
+            outlines.append(ConversationOutline(
+                id: row.id,
+                title: row.title,
+                creation: row.creation,
+                isFavorite: row.isFavorite,
+            ))
+        }
+
+        return sortedByActivity(
+            outlines
+                .map { ConversationDigest(outline: $0, activity: activity[$0.id] ?? activityByLower[$0.id.lowercased()]) }
+                .filter { $0.messageCount > 0 },
+        )
     }
 
     static func sortedByActivity(_ digests: [ConversationDigest]) -> [ConversationDigest] {
@@ -74,6 +110,9 @@ enum ConversationToolsShared {
     }
 
     static func summary(for conversationID: Conversation.ID, maxLength: Int = 400) -> String? {
+        if ConversationSessionManager.usesConversationFile() {
+            return nil
+        }
         guard let text = (try? sdb.getSummary(forConversation: conversationID))?.summary.nilIfEmpty else { return nil }
         let collapsed = text.collapsedWhitespace
         return collapsed.count > maxLength ? String(collapsed.prefix(maxLength)) + "…" : collapsed

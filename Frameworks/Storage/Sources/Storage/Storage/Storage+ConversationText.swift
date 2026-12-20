@@ -60,12 +60,24 @@ public struct HiddenReplyFilter: Sendable, Equatable {
     }
 
     /// Trimmed from both ends of a document before it is compared, the same way in Swift and in SQL.
-    static let blankCharacters = " \t\r\n"
+    public static let blankCharacters = " \t\r\n"
 
     /// Whether an assistant document has no text of its own: blank, or only a placeholder.
     public func isEmptyReply(_ document: String) -> Bool {
         let trimmed = document.trimmingCharacters(in: CharacterSet(charactersIn: Self.blankCharacters))
         return trimmed.isEmpty || placeholders.contains(trimmed)
+    }
+
+    /// Whether an assistant message is hidden under this filter (Swift mirror of `hiddenRows(showingReasoning:)`).
+    public func hidesAssistantReply(document: String, reasoningContent: String, hasAttachments: Bool, showingReasoning: Bool) -> Bool {
+        if !failurePrefix.isEmpty, document.hasPrefix(failurePrefix) {
+            return true
+        }
+        guard isEmptyReply(document) else { return false }
+        if showingReasoning, !reasoningContent.trimmingCharacters(in: CharacterSet(charactersIn: Self.blankCharacters)).isEmpty {
+            return false
+        }
+        return !hasAttachments
     }
 
     /// Assistant rows to leave out. A reply with no text stays when it has attachments, or reasoning that will be shown.

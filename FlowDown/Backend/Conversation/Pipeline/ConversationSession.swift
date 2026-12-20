@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import Storage
 
 final class ConversationSessionManager {
@@ -7,6 +8,7 @@ final class ConversationSessionManager {
     static let shared = ConversationSessionManager()
 
     private var sessions: [Conversation.ID: Session] = [:]
+    private let cachedConversationFileIDsLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
     private var pendingRefresh: Set<Conversation.ID> = []
     private let logger = Logger(subsystem: "wiki.qaq.flowdown", category: "ConversationSessionManager")
     let executingSessionsPublisher = CurrentValueSubject<Set<Conversation.ID>, Never>([])
@@ -42,15 +44,21 @@ final class ConversationSessionManager {
         #endif
         let newSession = Session(id: conversationID, usesConversationFile: Self.usesConversationFile())
         sessions[conversationID] = newSession
+        if newSession.engine != nil {
+            cachedConversationFileIDsLock.withLock { _ = $0.insert(conversationID.lowercased()) }
+        }
         return newSession
     }
 
     func cachedSession(for conversationID: Conversation.ID) -> Session? { sessions[conversationID] }
+    /// Thread-safe snapshot of lowercased conversation IDs that currently have an open 6.0 file session in memory.
+    func cachedConversationFileIDsSnapshot() -> Set<String> { cachedConversationFileIDsLock.withLock { $0 } }
     func isSessionExecuting(_ sessionID: Conversation.ID) -> Bool { executingSessionsPublisher.value.contains(sessionID) }
     var hasExecutingSessions: Bool { !executingSessionsPublisher.value.isEmpty }
 
     func invalidateSession(for conversationID: Conversation.ID) {
         sessions.removeValue(forKey: conversationID)
+        cachedConversationFileIDsLock.withLock { _ = $0.remove(conversationID.lowercased()) }
         pendingRefresh.remove(conversationID)
         markSessionCompleted(conversationID)
     }
@@ -61,6 +69,7 @@ final class ConversationSessionManager {
     func closeAndInvalidateAllSessions() {
         let cached = Array(sessions.values)
         sessions.removeAll()
+        cachedConversationFileIDsLock.withLock { $0.removeAll() }
         pendingRefresh.removeAll()
         for session in cached {
             session.engine?.close()

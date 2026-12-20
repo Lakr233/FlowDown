@@ -47,10 +47,23 @@ class ConversationManager: NSObject {
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
     func clearRichEditorObject() { temporaryEditorObjects.removeAll() }
     func message(within conv: Conversation.ID) -> [Message] {
+        if ConversationSessionManager.usesConversationFile() {
+            if let rows = ConversationArchive.dataAreaRows(for: conv) {
+                return rows.messages
+            }
+            if activeDataAreaForConversations() != nil {
+                guard let dbId = legacyDatabaseConversationId(for: conv) else { return [] }
+                return sdb.listMessages(within: dbId)
+            }
+        }
+        return legacyMessages(within: conv)
+    }
+
+    /// Reads messages directly from legacy `sdb` (5.x path, or read-only overlay fallback for unmigrated/failed legacy conversations).
+    func legacyMessages(within conv: Conversation.ID) -> [Message] {
         let exact = sdb.listMessages(within: conv)
         if !exact.isEmpty || !ConversationSessionManager.usesConversationFile() { return exact }
-        let lower = conv.lowercased()
-        if let dbId = sdb.conversationList().first(where: { $0.id.lowercased() == lower })?.id, dbId != conv {
+        if let dbId = legacyDatabaseConversationId(for: conv), dbId != conv {
             return sdb.listMessages(within: dbId)
         }
         return exact
@@ -86,10 +99,21 @@ class ConversationManager: NSObject {
 
     func initialConversation() -> Conversation {
         if let firstItem = conversations.value.values.first {
-            let isEmpty: Bool = if let indexed = files.entry(for: firstItem.id), let hasChat = indexed.hasChatMessages {
-                indexed.isDownloaded && !hasChat && indexed.rowCount == 0
+            let isEmpty: Bool
+            if Thread.isMainThread,
+               let cached = ConversationSessionManager.shared.cachedSession(for: firstItem.id),
+               let engine = cached.engine,
+               !engine.isOpening,
+               engine.openError == nil,
+               !engine.isWaitingForDownload
+            {
+                isEmpty = cached.messages.isEmpty
+            } else if let indexed = files.entry(for: firstItem.id) {
+                isEmpty = indexed.isDownloaded && indexed.hasChatMessages == false && indexed.rowCount == 0
+            } else if ConversationSessionManager.usesConversationFile(), activeDataAreaForConversations() != nil {
+                isEmpty = legacyDatabaseConversationId(for: firstItem.id).map { sdb.listMessages(within: $0).isEmpty } ?? false
             } else {
-                message(within: firstItem.id).isEmpty
+                isEmpty = legacyMessages(within: firstItem.id).isEmpty
             }
             if isEmpty {
                 Logger.database.debugFile("using first empty conversation id: \(firstItem.id)")
@@ -238,15 +262,149 @@ class ConversationManager: NSObject {
         Self.buildRecentResults(
             conversations: Array(conversations.value.values),
             previewProvider: { id in
-                let indexed = self.files.lastMessagePreview(for: id)
-                if indexed.found { return indexed.preview }
-                return Self.latestNonSystemMessagePreview(in: self.message(within: id))
+                self.recentMessagePreview(for: id)
             },
         )
     }
 
+    private func recentMessagePreview(for id: Conversation.ID) -> String? {
+        if Thread.isMainThread,
+           let cached = ConversationSessionManager.shared.cachedSession(for: id),
+           let engine = cached.engine,
+           !engine.isOpening,
+           engine.openError == nil,
+           !engine.isWaitingForDownload
+        {
+            return Self.latestNonSystemMessagePreview(in: cached.messages)
+        }
+        if !Thread.isMainThread,
+           ConversationSessionManager.usesConversationFile(),
+           files.known(id) == .described,
+           files.entry(for: id)?.isDownloaded != false
+        {
+            let lower = id.lowercased()
+            let needsFreshFileRead = ConversationSessionManager.shared.cachedConversationFileIDsSnapshot().contains(lower)
+                || files.entry(for: id)?.isIndexed == false
+            if needsFreshFileRead, let rows = ConversationArchive.dataAreaRows(for: id) {
+                return Self.latestNonSystemMessagePreview(in: rows.messages)
+            }
+        }
+        let indexed = files.lastMessagePreview(for: id)
+        if indexed.found { return indexed.preview }
+        if ConversationSessionManager.usesConversationFile(), activeDataAreaForConversations() != nil {
+            guard let dbId = legacyDatabaseConversationId(for: id) else { return nil }
+            return Self.latestNonSystemMessagePreview(in: sdb.listMessages(within: dbId))
+        }
+        return Self.latestNonSystemMessagePreview(in: legacyMessages(within: id))
+    }
+
     func searchConversations(query: String) -> [ConversationSearchResult] {
-        Self.buildSearchResults(query: query, conversations: Array(conversations.value.values)) { self.message(within: $0) }
+        guard ConversationSessionManager.usesConversationFile() else {
+            return Self.buildSearchResults(query: query, conversations: Array(conversations.value.values)) { self.legacyMessages(within: $0) }
+        }
+        return searchConversationsOnDataAreaPath(query: query)
+    }
+
+    private func searchConversationsOnDataAreaPath(query: String) -> [ConversationSearchResult] {
+        guard let trimmedQuery = query.nilIfEmpty else { return [] }
+        let snapshot = snapshotActiveConversations(renderEmojiIcon: Thread.isMainThread)
+        let sorted = Self.sortedConversationsByRecency(snapshot)
+
+        var latestIndexMatchByConversation: [String: ConversationIndex.FullTextMessageMatch] = [:]
+        if let index = files.activeIndex, let matches = try? index.searchMessages(matching: trimmedQuery) {
+            for match in matches {
+                let key = match.conversationId.lowercased()
+                if latestIndexMatchByConversation[key] == nil {
+                    latestIndexMatchByConversation[key] = match
+                }
+            }
+        }
+        let openFileIDs = ConversationSessionManager.shared.cachedConversationFileIDsSnapshot()
+        let hasActiveDataArea = activeDataAreaForConversations() != nil
+
+        var titleResults: [ConversationSearchResult] = []
+        var messageResults: [ConversationSearchResult] = []
+        for conversation in sorted {
+            let id = conversation.id
+            let lower = id.lowercased()
+            if conversation.title.range(of: trimmedQuery, options: [.caseInsensitive]) != nil {
+                titleResults.append(ConversationSearchResult(
+                    conversation: conversation,
+                    matchType: .title,
+                    matchedText: conversation.title,
+                    messagePreview: recentMessagePreview(for: id),
+                ))
+                continue
+            }
+
+            if let matchedText = matchingMessageTextOnDataAreaPath(
+                conversationId: id,
+                lowerId: lower,
+                query: trimmedQuery,
+                openFileIDs: openFileIDs,
+                latestIndexMatchByConversation: latestIndexMatchByConversation,
+                hasActiveDataArea: hasActiveDataArea,
+            ) {
+                messageResults.append(ConversationSearchResult(
+                    conversation: conversation,
+                    matchType: .message,
+                    matchedText: trimmedQuery,
+                    messagePreview: Self.extractPreview(from: matchedText, around: trimmedQuery),
+                ))
+            }
+        }
+        return titleResults + messageResults
+    }
+
+    private func matchingMessageTextOnDataAreaPath(
+        conversationId id: Conversation.ID,
+        lowerId lower: String,
+        query trimmedQuery: String,
+        openFileIDs: Set<String>,
+        latestIndexMatchByConversation: [String: ConversationIndex.FullTextMessageMatch],
+        hasActiveDataArea: Bool,
+    ) -> String? {
+        if Thread.isMainThread,
+           let cached = ConversationSessionManager.shared.cachedSession(for: id),
+           let engine = cached.engine,
+           !engine.isOpening,
+           engine.openError == nil,
+           !engine.isWaitingForDownload
+        {
+            return Self.latestMatchingMessageText(in: cached.messages, query: trimmedQuery)
+        }
+
+        switch files.known(id) {
+        case .deleted:
+            return nil
+        case .described:
+            let entry = files.entry(for: id)
+            guard entry?.isDownloaded != false else { return nil }
+            let needsFreshFileRead = openFileIDs.contains(lower) || files.activeIndex == nil || entry?.isIndexed == false
+            if needsFreshFileRead, !Thread.isMainThread, let rows = ConversationArchive.dataAreaRows(for: id) {
+                return Self.latestMatchingMessageText(in: rows.messages, query: trimmedQuery)
+            }
+            return latestIndexMatchByConversation[lower]?.content
+        case .unknown:
+            if hasActiveDataArea {
+                guard let dbId = legacyDatabaseConversationId(for: id) else { return nil }
+                return Self.latestMatchingMessageText(in: sdb.listMessages(within: dbId), query: trimmedQuery)
+            }
+            if !Thread.isMainThread, let rows = ConversationArchive.dataAreaRows(for: id) {
+                return Self.latestMatchingMessageText(in: rows.messages, query: trimmedQuery)
+            }
+            return Self.latestMatchingMessageText(in: legacyMessages(within: id), query: trimmedQuery)
+        }
+    }
+
+    private static func latestMatchingMessageText(in messages: [Message], query trimmedQuery: String) -> String? {
+        if let docMatch = messages.last(where: { $0.role != .system && $0.document.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
+            return docMatch.document
+        }
+        if let reasoningMatch = messages.last(where: { $0.role == .assistant && $0.reasoningContent.range(of: trimmedQuery, options: [.caseInsensitive]) != nil }) {
+            return reasoningMatch.reasoningContent
+        }
+        return nil
     }
 
     static func buildRecentResults(conversations: [Conversation], messagesProvider: (Conversation.ID) -> [Message]) -> [ConversationSearchResult] {

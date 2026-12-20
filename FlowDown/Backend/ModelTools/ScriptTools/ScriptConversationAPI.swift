@@ -37,6 +37,7 @@ final class ScriptConversationAPI: @unchecked Sendable {
     let timeZone: TimeZone
     private let digests: @Sendable () -> [ConversationDigest]
     private let searchMessages: @Sendable (Conversation.ID) -> [MessageTextRecord]
+    private let usesDefaultSearchMessages: Bool
     private let lock = NSLock()
     private var answered = false
 
@@ -45,14 +46,15 @@ final class ScriptConversationAPI: @unchecked Sendable {
         currentID: Conversation.ID?,
         timeZone: TimeZone = .current,
         digests: @escaping @Sendable () -> [ConversationDigest] = { ConversationToolsShared.loadDigests() },
-        searchMessages: @escaping @Sendable (Conversation.ID) -> [MessageTextRecord] = {
-            ConversationArchive.chatMessageTexts(in: $0, includesReasoning: false, hidesEmptyAndFailedReplies: true)
-        },
+        searchMessages: (@Sendable (Conversation.ID) -> [MessageTextRecord])? = nil,
     ) {
         self.currentID = currentID
         self.timeZone = timeZone
         self.digests = digests
-        self.searchMessages = searchMessages
+        usesDefaultSearchMessages = (searchMessages == nil)
+        self.searchMessages = searchMessages ?? {
+            ConversationArchive.chatMessageTexts(in: $0, includesReasoning: false, hidesEmptyAndFailedReplies: true)
+        }
     }
 
     /// Whether a call returned a conversation (a non-empty list, a search with matches, or a read), so the output should remind the model to link what it cites.
@@ -112,10 +114,36 @@ final class ScriptConversationAPI: @unchecked Sendable {
     /// and then returns what it found so far with `stoppedEarly`.
     func search(_ arguments: [Any], deadline: Date = .now.addingTimeInterval(ConversationSearch.timeBudget), isCancelled: () -> Bool = { false }) throws -> [String: Any] {
         let request = try Self.parseSearch(arguments)
+        let candidateIndexMatches: Set<String>?
+        let indexedFileIds: Set<String>
+        let openFileIds: Set<String>
+        if usesDefaultSearchMessages,
+           ConversationSessionManager.usesConversationFile(),
+           let index = ConversationManager.shared.files.activeIndex
+        {
+            candidateIndexMatches = try? index.searchConversationIds(matchingAllTerms: request.terms)
+            indexedFileIds = ConversationManager.shared.files.indexedConversationIds()
+            openFileIds = ConversationSessionManager.shared.cachedConversationFileIDsSnapshot()
+        } else {
+            candidateIndexMatches = nil
+            indexedFileIds = []
+            openFileIds = []
+        }
+
         let outcome = ConversationSearch.search(
             digests(), terms: request.terms, currentID: currentID,
             includeCurrent: request.includeCurrent, limit: request.limit, deadline: deadline, isCancelled: isCancelled,
-            messages: searchMessages,
+            messages: { id in
+                let lower = id.lowercased()
+                if let candidateIndexMatches,
+                   indexedFileIds.contains(lower),
+                   !openFileIds.contains(lower),
+                   !candidateIndexMatches.contains(lower)
+                {
+                    return []
+                }
+                return self.searchMessages(id)
+            },
         )
         return Self.searchResult(outcome, request: request, timeZone: timeZone)
     }
@@ -124,9 +152,12 @@ final class ScriptConversationAPI: @unchecked Sendable {
     func read(_ arguments: [Any], shouldStop: () -> Bool = { false }) throws -> [String: Any] {
         let request = try Self.parseRead(arguments)
         guard let conversation = ConversationManager.shared.lookupConversation(identifier: request.conversationID) else { throw Self.notFoundError }
-        let messages = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: request.includeReasoning, hidesEmptyAndFailedReplies: true)
+        let (messages, attachments) = ConversationArchive.chatMessageTextsAndAttachmentNames(
+            in: conversation.id,
+            includesReasoning: request.includeReasoning,
+            hidesEmptyAndFailedReplies: true,
+        )
         if shouldStop() { throw Self.stoppedError }
-        let attachments = sdb.attachmentNames(forMessages: messages.map(\.id))
         let digest = ConversationDigest(conversation: conversation, messages: messages)
         return try Self.readResult(digest: digest, messages: messages, attachmentNames: attachments, request: request, timeZone: timeZone, shouldStop: shouldStop).value
     }
