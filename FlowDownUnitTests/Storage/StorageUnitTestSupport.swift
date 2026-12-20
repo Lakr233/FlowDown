@@ -1,6 +1,5 @@
 import CloudKit
 import Foundation
-import MarkdownParser
 import SQLite3
 @testable import Storage
 import class Storage.Attachment
@@ -22,12 +21,6 @@ enum StorageUnitTestSupport {
         return (defaults, suite)
     }
 
-    static func withStorage(_ body: (Storage) throws -> Void) throws {
-        let dir = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        try body(Storage.makeForTesting(databaseDir: dir))
-    }
-
     typealias BlobPair = (message: String, attachment: String, blobs: [Data])
     static let blobSize = 128 * 1024
 
@@ -44,41 +37,11 @@ enum StorageUnitTestSupport {
             try data.write(to: url)
         }
     }
-
-    static func importDatabase(from archive: URL, into target: Storage) async throws {
-        try await withCheckedContinuation { cont in target.importDatabase(from: archive) { cont.resume(returning: $0) } }.get()
-    }
-
-    static func addBlobMessage(to convID: String, title: String, document: String? = nil, rich: Bool = false, in storage: Storage) -> (BlobPair, Attachment) {
-        let blobs = randomBlobs()
-        let doc = document ?? "\(title) document"
-        let msg = storage.makeMessage(with: convID) {
-            $0.update(\.role, to: .user)
-            $0.update(\.document, to: doc)
-            guard rich else { return }
-            var search = Message.WebSearchStatus()
-            search.queries = ["query"]
-            $0.update(\.reasoningContent, to: "\(title) reasoning")
-            $0.assign(\.documentNodes, to: MarkdownParser().parse("**\(title)** nodes").document)
-            $0.assign(\.webSearchStatus, to: search)
-            $0.assign(\.toolStatus, to: Message.ToolStatus(name: "tool", state: 1, message: "tool result"))
-            $0.assign(\.metadata, to: Data("metadata".utf8))
-        }
-        let att = storage.attachmentMake(with: msg.id) {
-            $0.update(\.type, to: "image")
-            $0.update(\.name, to: rich ? title : doc)
-            $0.update(\.data, to: blobs[0])
-            $0.update(\.previewImageData, to: blobs[1])
-            $0.update(\.imageRepresentation, to: blobs[2])
-            if rich { $0.update(\.representedDocument, to: "\(title) text") }
-        }
-        return ((msg.id, att.id, blobs), att)
-    }
 }
 
 enum SQLiteProbe {
     struct Failure: Error, CustomStringConvertible { let description: String }
-    static let jsonColumns: Set<String> = ["documentNodes", "webSearchStatus", "toolStatus"]
+    static let jsonColumns: Set<String> = ["webSearchStatus", "toolStatus"]
     static func text(_ value: Int) -> Data { Data(String(value).utf8) }
 
     static func copyDatabaseFiles(from src: URL, to dst: URL) throws {
@@ -86,22 +49,26 @@ enum SQLiteProbe {
             try FileManager.default.copyItem(at: src.appendingPathComponent(name), to: dst.appendingPathComponent(name))
         }
     }
+
     static func copyDatabase(of dir: URL) throws -> URL {
         let dst = try StorageUnitTestSupport.makeTempDir("SQLiteCopy")
         try copyDatabaseFiles(from: dir, to: dst)
         return dst
     }
+
     static func withCopy<T>(of dir: URL, _ body: (URL) throws -> T) throws -> T {
         let copy = try copyDatabase(of: dir)
         defer { try? FileManager.default.removeItem(at: copy) }
         return try body(copy)
     }
+
     static func databaseFiles(in dir: URL) throws -> [String: Data] {
         try Dictionary(uniqueKeysWithValues: ["database.db", "database.db-wal"].compactMap { name -> (String, Data)? in
             let file = dir.appendingPathComponent(name)
             return FileManager.default.fileExists(atPath: file.path) ? (name, try Data(contentsOf: file)) : nil
         })
     }
+
     static func withHandle<T>(in dir: URL, readOnly: Bool = false, _ body: (OpaquePointer) throws -> T) throws -> T {
         var handle: OpaquePointer?
         let path = dir.appendingPathComponent("database.db").path
@@ -113,6 +80,7 @@ enum SQLiteProbe {
         sqlite3_busy_timeout(handle, 5000)
         return try body(handle)
     }
+
     static func execute(_ statements: [String], in dir: URL) throws {
         try withHandle(in: dir) { handle in
             for sql in statements {
@@ -125,6 +93,7 @@ enum SQLiteProbe {
             }
         }
     }
+
     private static func query<Cell>(_ sql: String, in dir: URL, readOnly: Bool = false, decode: (OpaquePointer, Int32) -> Cell) throws -> ([String], [[Cell]]) {
         try withHandle(in: dir, readOnly: readOnly) { handle in
             var stmt: OpaquePointer?
@@ -140,17 +109,21 @@ enum SQLiteProbe {
             }
         }
     }
+
     private static func queryData(_ sql: String, in dir: URL) throws -> ([String], [[Data]]) {
         try query(sql, in: dir) { stmt, col in sqlite3_column_blob(stmt, col).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(stmt, col))) } ?? Data() }
     }
+
     static func int(_ sql: String, in dir: URL, readOnly: Bool = true) throws -> Int {
         try #require(query(sql, in: dir, readOnly: readOnly) { Int(sqlite3_column_int64($0, $1)) }.1.first?.first)
     }
+
     static func count(_ table: String, where condition: String = "1", in dir: URL) throws -> Int { try int("SELECT COUNT(*) FROM \(table) WHERE \(condition)", in: dir) }
     static func textRows(_ sql: String, in dir: URL) throws -> [[String]] { try query(sql, in: dir) { stmt, col in sqlite3_column_text(stmt, col).map { String(cString: $0) } ?? "NULL" }.1 }
     static func dataRows(_ sql: String, in dir: URL) throws -> [[Data]] { try queryData(sql, in: dir).1 }
     static func userVersion(ofCopyOf dir: URL) throws -> Int { try withCopy(of: dir) { try int("PRAGMA user_version", in: $0, readOnly: false) } }
     static func setUserVersion(_ version: Int, in dir: URL) throws { try execute(["PRAGMA user_version = \(version)"], in: dir) }
+
     static func schema(ofCopyOf dir: URL) throws -> Set<String> {
         try withCopy(of: dir) { copy in
             var lines: Set<String> = []
@@ -163,6 +136,7 @@ enum SQLiteProbe {
             return lines
         }
     }
+
     static func differences(_ sql: String, between first: URL, and second: URL) throws -> [String] {
         let ((c1, r1), (c2, r2)) = try (queryData(sql, in: first), queryData(sql, in: second))
         guard c1 == c2 else { return ["columns \(c1) and \(c2)"] }
@@ -195,7 +169,7 @@ enum LegacyCloudKitTestRecord {
         return record
     }
 
-    static func serverRecord(for object: any Syncable, tableName: String, modifiedDeltaMs: Int64 = 0) throws -> CKRecord {
+    static func serverRecord(for object: any LegacySyncPayloadObject, tableName: String, modifiedDeltaMs: Int64 = 0) throws -> CKRecord {
         serverRecord(
             recordName: recordName(objectId: object.objectId, tableName: tableName),
             payload: try object.encodePayload(),

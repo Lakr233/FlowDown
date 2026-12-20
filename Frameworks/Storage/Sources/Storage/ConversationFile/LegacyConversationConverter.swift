@@ -152,9 +152,58 @@ public struct ConvertedConversation: Sendable {
     }
 }
 
+// MARK: - Domain Model Adapters & Snapshot Errors
+
+public extension LegacyConversationRow {
+    init(_ conversation: Conversation) {
+        self.init(
+            objectId: conversation.objectId, title: conversation.title, creation: conversation.creation, icon: conversation.icon,
+            isFavorite: conversation.isFavorite, shouldAutoRename: conversation.shouldAutoRename, removed: conversation.removed,
+            modified: conversation.modified,
+        )
+    }
+}
+
+public extension LegacyMessageRow {
+    init(_ message: Message) {
+        self.init(
+            objectId: message.objectId, creation: message.creation, modified: message.modified, role: message.role.rawValue,
+            thinkingDuration: message.thinkingDuration, reasoningContent: message.reasoningContent, isThinkingFold: message.isThinkingFold,
+            document: message.document, webSearchStatus: message.webSearchStatus, toolStatus: message.toolStatus, removed: message.removed,
+            metadata: message.metadata,
+        )
+    }
+}
+
+public extension LegacyAttachmentRow {
+    /// `rowId`: the row's SQLite rowid, which `Attachment` does not carry (it orders attachments with the same time).
+    init(_ attachment: Attachment, rowId: Int64) {
+        self.init(
+            objectId: attachment.objectId, messageId: attachment.messageId, type: attachment.type, name: attachment.name,
+            storageSuffix: attachment.storageSuffix, previewImageData: attachment.previewImageData,
+            imageRepresentation: attachment.imageRepresentation, representedDocument: attachment.representedDocument,
+            removed: attachment.removed, creation: attachment.creation, modified: attachment.modified, rowId: rowId,
+        )
+    }
+}
+
+/// A legacy row the snapshot cannot read completely. The snapshot throws instead of leaving the row (or the field) out:
+/// a conversation converted from partial rows would still be a valid file, and the missing messages would be lost.
+public enum LegacySnapshotError: Error, Equatable, CustomStringConvertible {
+    case unreadableDate(table: String, objectId: String, column: String)
+    case undecodableColumn(table: String, objectId: String, column: String)
+
+    public var description: String {
+        switch self {
+        case let .unreadableDate(table, objectId, column): "\(table) \(objectId): \(column) is not a date"
+        case let .undecodableColumn(table, objectId, column): "\(table) \(objectId): \(column) does not decode"
+        }
+    }
+}
+
 // MARK: - Converter
 
-/// Converts one legacy conversation (WCDB rows) into `.fdconv` package bytes, as mapping v2 sections 2–5 and 7-2 say.
+/// Converts one legacy conversation (5.x SQLite rows) into `.fdconv` package bytes, as mapping v2 sections 2–5 and 7-2 say.
 /// The output depends only on the rows: the same rows give the same bytes on every device.
 public enum LegacyConversationConverter {
     public typealias ModelLookup = (String) -> LegacyModelInfo?

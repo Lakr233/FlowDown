@@ -1,13 +1,12 @@
 import Foundation
-import WCDBSwift
 
-public enum ModelCapabilities: String, Codable, CaseIterable, Equatable, Sendable, ColumnCodable {
+public enum ModelCapabilities: String, Codable, CaseIterable, Equatable, Sendable {
     case visual, auditory, tool, developerRole
     /// Thinking models whose prior reasoning must be sent back as `reasoning_content`.
     case preservedThinking
 }
 
-public enum ModelContextLength: Int, Codable, CaseIterable, Equatable, Sendable, ColumnCodable {
+public enum ModelContextLength: Int, Codable, CaseIterable, Equatable, Sendable {
     case short_4k = 4000
     case short_8k = 8000
     case medium_16k = 16000
@@ -17,13 +16,9 @@ public enum ModelContextLength: Int, Codable, CaseIterable, Equatable, Sendable,
     case long_200k = 200_000
     case huge_1m = 1_000_000
     case infinity = 2_147_483_647
-
-    public init?(with value: WCDBSwift.Value) { self.init(rawValue: value.intValue) }
-    public func archivedValue() -> WCDBSwift.Value { .init(rawValue) }
-    public static var columnType: ColumnType { .integer64 }
 }
 
-public enum ModelTemperaturePreference: String, CaseIterable, Equatable, Codable, Sendable, ColumnCodable {
+public enum ModelTemperaturePreference: String, CaseIterable, Equatable, Codable, Sendable {
     case inherit
     case custom
 
@@ -35,9 +30,5 @@ public enum ModelTemperaturePreference: String, CaseIterable, Equatable, Codable
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
         try container.encode(rawValue)
-    }
-
-    public init?(with value: WCDBSwift.Value) {
-        self = Self(rawValue: value.stringValue) ?? .inherit
     }
 }

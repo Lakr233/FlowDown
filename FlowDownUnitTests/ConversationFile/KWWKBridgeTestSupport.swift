@@ -426,12 +426,14 @@ enum KWWKParity {
         var pairs: [Pair] = []
         let tempDir = try StorageUnitTestSupport.makeTempDir("KWWKParity-\(name)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let tempStorage = try Storage.makeForTesting(databaseDir: tempDir)
-        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "KWWK \(name)") }
-        ConversationRequestParityTests.insert(source, into: conversation.id, storage: tempStorage)
-        let snapshot = try #require(try tempStorage.legacyConversationSnapshot(identifier: conversation.id))
-        let file = try LegacyConversationConverter.convert(snapshot, models: try models ?? tempStorage.legacyModelLookup())
-        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        let seeder = try SQLiteTestSeeder(databaseDir: tempDir)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "KWWK \(name)") }
+        try ConversationRequestParityTests.insert(source, into: conversation.id, seeder: seeder)
+        try seeder.checkpointAndClose()
+        let reader = seeder.makeReader()
+        let snapshot = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
+        let file = try LegacyConversationConverter.convert(snapshot, models: try models ?? reader.legacyModelLookup())
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
         defer { _ = AppEnvironment.swapForTesting(previousEnv) }
         let session = ConversationSession.makeInMemoryForTesting(id: conversation.id)
         session.refreshContentsFromDatabase(sanitizeInterrupted: true)

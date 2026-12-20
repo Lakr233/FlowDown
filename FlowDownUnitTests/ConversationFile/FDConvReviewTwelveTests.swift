@@ -403,22 +403,4 @@ struct FDConvReviewTwelveTests {
             #expect(R10.shown(store) == ["u1", "h1"], "\(R10.shown(store))")
         }
     }
-
-    // MARK: L-2: The Files Of Deleted Conversations, By The End Of Their Name
-
-    /// Ato's L-2: every conversation was matched against every package. The packages are now sorted once by the id their
-    /// name ends with (`-<id8>.fdconv`, in their order), and a conversation looks up its own; a name with no such end is
-    /// left out, as before.
-    @Test
-    func `the packages are looked up by the end of their name`() {
-        let root = URL(fileURLWithPath: "/root", isDirectory: true)
-        let first = root.appendingPathComponent("2026-12/2026-12-01/08-00-00-5664b5c4.fdconv")
-        let second = root.appendingPathComponent("2026-12/2026-12-16/20-53-59-5664b5c4.fdconv")
-        let other = root.appendingPathComponent("2026-12/2026-12-16/21-00-00-abcdef12.fdconv")
-        let unnamed = root.appendingPathComponent("2026-12/2026-12-16/notes.fdconv")
-        let ending = root.appendingPathComponent("2026-12/2026-12-16/20-53-59-5664b5c4.fdconv.zip")
-        let byShortId = Storage.packagesByShortId([first, second, other, unnamed, ending])
-        #expect(byShortId == ["5664b5c4": [first, second], "abcdef12": [other]], "\(byShortId)")
-        #expect(byShortId[ConversationPackage.shortId("5664B5C4-0000-4000-8000-000000000000")] == [first, second])
-    }
 }

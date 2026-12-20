@@ -93,8 +93,21 @@ enum DataMaintenance {
     @MainActor
     static func cleanUp() {
         cleanCaches()
-        removeContents(of: FileManager.default.temporaryDirectory)
+        removeTemporaryContents(in: FileManager.default.temporaryDirectory)
         ConversationManager.shared.removeAllEditorObjects()
+    }
+
+    /// Clears `directory` while preserving symlinks, explicitly `kept` URLs, and any active
+    /// `LegacySQLiteReader` private WAL/journal snapshot folders so Clean Up during an active
+    /// background migration never deletes an in-use snapshot copy.
+    static func removeTemporaryContents(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        keeping kept: [URL] = [],
+    ) {
+        let protectedSnapshots = LegacySQLiteReader.activeSnapshotDirectoryNames.map {
+            directory.appendingPathComponent($0, isDirectory: true)
+        }
+        removeContents(of: directory, keeping: kept + protectedSnapshots)
     }
 
     static func cleanCaches() {

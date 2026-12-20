@@ -1,7 +1,6 @@
 import Foundation
-import WCDBSwift
 
-public final class ChatTemplateRecord: Identifiable, Codable, Equatable, Hashable, TableNamed, TableCodable, Updatable {
+public final class ChatTemplateRecord: Identifiable, Codable, Equatable, Hashable, TableNamed, Updatable {
     public typealias ID = String
     public static let tableName: String = "ChatTemplate"
     public var id: String { objectId }
@@ -17,24 +16,7 @@ public final class ChatTemplateRecord: Identifiable, Codable, Equatable, Hashabl
     public package(set) var modified: Date = .now
     public package(set) var removed: Bool = false
 
-    public enum CodingKeys: String, CodingTableKey {
-        public typealias Root = ChatTemplateRecord
-        public static let objectRelationalMapping = TableBinding(CodingKeys.self) {
-            BindColumnConstraint(objectId, isNotNull: true, isUnique: true)
-            BindColumnConstraint(deviceId, isNotNull: true)
-            BindColumnConstraint(creation, isNotNull: true)
-            BindColumnConstraint(modified, isNotNull: true)
-            BindColumnConstraint(removed, isNotNull: false, defaultTo: false)
-            BindColumnConstraint(name, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(avatar, isNotNull: true, defaultTo: Data())
-            BindColumnConstraint(prompt, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(inheritApplicationPrompt, isNotNull: true, defaultTo: true)
-            BindColumnConstraint(sortIndex, isNotNull: true, defaultTo: 0)
-            BindIndex(creation, namedWith: "_creationIndex")
-            BindIndex(modified, namedWith: "_modifiedIndex")
-            BindIndex(sortIndex, namedWith: "_sortIndex")
-        }
-
+    public enum CodingKeys: String, CodingKey {
         case objectId, deviceId, name, avatar, prompt, inheritApplicationPrompt, sortIndex, creation, modified, removed
     }
 

@@ -91,14 +91,14 @@ struct SmallFilesManagersTests {
             legacyMCP.objectId = "legacy-mcp-id"
             let legacyTemplateId = UUID()
             do {
-                let seeder = try Storage.makeForTesting(name: "SmallFilesOverlay", databaseDir: legacyDir)
-                defer { seeder.closeForTesting() }
-                try seeder.cloudModelPut(legacyModel)
-                seeder.modelContextServerPut(object: legacyMCP)
-                seeder.templateSave(record: ChatTemplateRecord(
+                let seeder = try SQLiteTestSeeder(databaseDir: legacyDir)
+                try seeder.insert(legacyModel)
+                try seeder.insert(legacyMCP)
+                try seeder.insert(ChatTemplateRecord(
                     deviceId: "legacy-dev", objectId: legacyTemplateId.uuidString, name: "Legacy Template",
                     avatar: Data([1, 2]), prompt: "Legacy prompt", inheritApplicationPrompt: true, sortIndex: 0,
                 ))
+                try seeder.checkpointAndClose()
             }
             let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
             let previousOverlay = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))

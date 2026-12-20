@@ -1,7 +1,7 @@
 import Combine
 @testable import FlowDown
 import Foundation
-import Storage
+@testable import Storage
 import Testing
 
 @Suite(.serialized)
@@ -74,5 +74,54 @@ struct DataMaintenanceTests {
         defer { sub.cancel() }
         manager.removeAllEditorObjects()
         #expect(manager.getRichEditorObject(identifier: id) == nil && manager.temporaryEditorObjects.isEmpty && notified)
+    }
+
+    @Test
+    func removeTemporaryContents_preservesActiveLegacySQLiteSnapshotAndDeletesOtherTempFiles() throws {
+        let workDir = try StorageUnitTestSupport.makeTempDir("DataMaintenanceWALWork")
+        let walDir = try StorageUnitTestSupport.makeTempDir("DataMaintenanceWALTarget")
+        let fakeTempDir = try StorageUnitTestSupport.makeTempDir("DataMaintenanceFakeTmp")
+        defer {
+            try? FileManager.default.removeItem(at: workDir)
+            try? FileManager.default.removeItem(at: walDir)
+            try? FileManager.default.removeItem(at: fakeTempDir)
+        }
+
+        // Create an uncheckpointed WAL database so LegacySQLiteReader activates a private snapshot folder.
+        let seeder = try SQLiteTestSeeder(databaseDir: workDir)
+        try seeder.exec("PRAGMA journal_mode = WAL")
+        try seeder.exec("PRAGMA wal_autocheckpoint = 0")
+        let conv = try seeder.conversationMake { $0.update(\.title, to: "WAL Protected Chat") }
+        try SQLiteProbe.copyDatabaseFiles(from: workDir, to: walDir)
+        seeder.close()
+
+        let reader = LegacySQLiteReader(databaseDir: walDir)
+        defer { reader.close() }
+        #expect(reader.conversationList().map(\.id) == [conv.id])
+        #expect(reader.usedSnapshotCopy)
+        let activeSnapshot = try #require(reader.activeSnapshotDirectoryURL)
+        let snapshotName = activeSnapshot.lastPathComponent
+        #expect(LegacySQLiteReader.isProtectedTemporaryDirectory(snapshotName))
+
+        // Populate a sandbox temp directory with both the active snapshot folder name and disposable temp files.
+        try StorageUnitTestSupport.writeFiles([
+            "\(snapshotName)/database.db": Data("live-snapshot".utf8),
+            "stale-export.zip": Data("disposable".utf8),
+            "FlowDownLegacySnapshot-stale-old/database.db": Data("stale".utf8),
+        ], in: fakeTempDir)
+
+        // Clean Up must skip the active snapshot folder while removing all disposable temp files and stale snapshots.
+        DataMaintenance.removeTemporaryContents(in: fakeTempDir)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: fakeTempDir.path)
+        #expect(remaining == [snapshotName])
+        #expect(FileManager.default.fileExists(atPath: activeSnapshot.appendingPathComponent("database.db").path))
+        // Reader continues serving WAL rows cleanly after Clean Up runs.
+        #expect(reader.conversationWith(identifier: conv.id)?.title == "WAL Protected Chat")
+
+        // Once the reader closes, the snapshot name is no longer protected and Clean Up clears it.
+        reader.close()
+        #expect(!LegacySQLiteReader.isProtectedTemporaryDirectory(snapshotName))
+        DataMaintenance.removeTemporaryContents(in: fakeTempDir)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fakeTempDir.path).isEmpty)
     }
 }

@@ -6,7 +6,6 @@ import os
 @testable import Storage
 import Testing
 import UIKit
-import WCDBSwift
 
 /// Step 3, commit 7.1 regression tests addressing every High, Medium, and Low finding from Ato's review
 /// (`notes/fd-600/step3/review-c7-ato-5824.md`, Section 6):
@@ -89,15 +88,15 @@ struct DataAreaMigrationReviewFixesTests {
         }
 
         @discardableResult
-        func seedAndInstallLegacyDB(in sandbox: Sandbox, _ seed: (Storage) throws -> Void) throws -> URL {
+        func seedAndInstallLegacyDB(in sandbox: Sandbox, _ seed: (SQLiteTestSeeder) throws -> Void) throws -> URL {
             let dir = legacyDBDir ?? sandbox.folder.appendingPathComponent("LegacyDB-\(UUID().uuidString)", isDirectory: true)
             legacyDBDir = dir
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             legacyReader?.close()
             do {
-                let seeder = try Storage.makeForTesting(name: "LegacyReviewSeed", databaseDir: dir)
-                defer { seeder.closeForTesting() }
+                let seeder = try SQLiteTestSeeder(databaseDir: dir)
                 try seed(seeder)
+                try seeder.checkpointAndClose()
             }
             let reader = LegacySQLiteReader(databaseDir: dir)
             legacyReader = reader
@@ -221,36 +220,41 @@ struct DataAreaMigrationReviewFixesTests {
 
         let upperConvId = "ABCDEF01-1234-4567-89AB-CDEF01234567"
         let lowerConvId = upperConvId.lowercased()
-        let storage = try Storage.makeForTesting(name: "H1Snap", databaseDir: dbDir)
-        defer { storage.closeForTesting() }
+        do {
+            let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
 
-        let conv = Conversation(deviceId: "dev")
-        conv.update(\.objectId, to: upperConvId)
-        conv.update(\.title, to: "Uppercase Legacy Chat")
-        conv.update(\.creation, to: Self.baseDate)
-        conv.markModified(Self.baseDate)
-        try storage.db.insert(conv, intoTable: Conversation.tableName)
+            let conv = Conversation(deviceId: "dev")
+            conv.update(\.objectId, to: upperConvId)
+            conv.update(\.title, to: "Uppercase Legacy Chat")
+            conv.update(\.creation, to: Self.baseDate)
+            conv.markModified(Self.baseDate)
+            try seeder.insert(conv)
 
-        let msg = Message(deviceId: "dev")
-        msg.update(\.objectId, to: "FEDCBA98-1234-4567-89AB-CDEF01234567")
-        msg.update(\.conversationId, to: upperConvId)
-        msg.update(\.role, to: .user)
-        msg.update(\.document, to: "Legacy history preserved under lowercase query")
-        msg.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
-        msg.markModified(Self.baseDate.addingTimeInterval(5))
-        try storage.db.insert(msg, intoTable: Message.tableName)
+            let msg = Message(deviceId: "dev")
+            msg.update(\.objectId, to: "FEDCBA98-1234-4567-89AB-CDEF01234567")
+            msg.update(\.conversationId, to: upperConvId)
+            msg.update(\.role, to: .user)
+            msg.update(\.document, to: "Legacy history preserved under lowercase query")
+            msg.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
+            msg.markModified(Self.baseDate.addingTimeInterval(5))
+            try seeder.insert(msg)
 
-        let att = Attachment(deviceId: "dev")
-        att.update(\.objectId, to: "11223344-1234-4567-89AB-CDEF01234567")
-        att.update(\.messageId, to: msg.objectId)
-        att.update(\.type, to: "text")
-        att.update(\.name, to: "note.txt")
-        att.update(\.representedDocument, to: "Attached legacy note")
-        att.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
-        att.markModified(Self.baseDate.addingTimeInterval(5))
-        try storage.db.insert(att, intoTable: Attachment.tableName)
+            let att = Attachment(deviceId: "dev")
+            att.update(\.objectId, to: "11223344-1234-4567-89AB-CDEF01234567")
+            att.update(\.messageId, to: msg.objectId)
+            att.update(\.type, to: "text")
+            att.update(\.name, to: "note.txt")
+            att.update(\.representedDocument, to: "Attached legacy note")
+            att.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
+            att.markModified(Self.baseDate.addingTimeInterval(5))
+            try seeder.insert(att)
+            try seeder.checkpointAndClose()
+        }
 
-        let snapByLower = try #require(try storage.legacyConversationSnapshot(identifier: lowerConvId))
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
+
+        let snapByLower = try #require(try reader.legacyConversationSnapshot(identifier: lowerConvId))
         #expect(snapByLower.conversation.objectId == upperConvId)
         #expect(snapByLower.messages.count == 1)
         #expect(snapByLower.messages.first?.document == "Legacy history preserved under lowercase query")
@@ -267,7 +271,7 @@ struct DataAreaMigrationReviewFixesTests {
 
                 var failedUpperId = ""
                 let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    let failedUpper = legacy.conversationMake {
+                    let failedUpper = try legacy.conversationMake {
                         $0.update(\.title, to: "Failed Uppercase Chat")
                     }
                     failedUpperId = failedUpper.id
@@ -275,7 +279,7 @@ struct DataAreaMigrationReviewFixesTests {
                     m1.update(\.conversationId, to: failedUpper.id)
                     m1.update(\.role, to: .user)
                     m1.update(\.document, to: "User line in failed uppercase chat")
-                    legacy.messagePut(object: m1)
+                    try legacy.insert(m1)
                 }
                 #expect(failedUpperId != failedUpperId.lowercased())
 
@@ -340,9 +344,6 @@ struct DataAreaMigrationReviewFixesTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "H2Legacy", databaseDir: dbDir)
-        defer { storage.closeForTesting() }
-
         let modelId = "12121212-1212-4212-8212-121212121212"
         let mcpId = "34343434-3434-4434-8434-343434343434"
         let olderDate = Self.baseDate
@@ -361,7 +362,6 @@ struct DataAreaMigrationReviewFixesTests {
             name: "Old 5.x Name",
         )
         oldModel.markModified(olderDate)
-        try storage.db.insert(oldModel, intoTable: CloudModel.tableName)
 
         let oldMCP = ModelContextServer(
             name: "Old 5.x MCP",
@@ -371,7 +371,15 @@ struct DataAreaMigrationReviewFixesTests {
         oldMCP.update(\.objectId, to: mcpId)
         oldMCP.update(\.creation, to: olderDate)
         oldMCP.markModified(olderDate)
-        try storage.db.insert(oldMCP, intoTable: ModelContextServer.tableName)
+
+        do {
+            let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+            try seeder.insert(oldModel)
+            try seeder.insert(oldMCP)
+            try seeder.checkpointAndClose()
+        }
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         let sandbox = try Sandbox("h2-newer-keychain-preserved")
         defer { sandbox.finish() }
@@ -445,7 +453,7 @@ struct DataAreaMigrationReviewFixesTests {
         let puller = CapturingPuller { _, _, _ in .completed(capturedPull) }
 
         let orchestrator = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: area,
             migrationStateURL: MigrationStateStore.fileURL(for: area),
             secretStore: secretStore,
@@ -484,9 +492,6 @@ struct DataAreaMigrationReviewFixesTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "H3Pull", databaseDir: dbDir)
-        defer { storage.closeForTesting() }
-
         let convId = "77777777-7777-4777-8777-777777777777"
         let msgDeletedId = "77777771-7777-4777-8777-777777777777"
         let msgNewestId = "77777772-7777-4777-8777-777777777777"
@@ -496,30 +501,37 @@ struct DataAreaMigrationReviewFixesTests {
         let t1500 = Date(timeIntervalSince1970: 1_765_001_500)
         let t2000 = Date(timeIntervalSince1970: 1_765_002_000)
 
-        let conv = Conversation(deviceId: "dev")
-        conv.update(\.objectId, to: convId)
-        conv.update(\.title, to: "Offline Then Pull Chat")
-        conv.update(\.creation, to: t1200)
-        conv.markModified(t2000)
-        try storage.db.insert(conv, intoTable: Conversation.tableName)
+        do {
+            let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
 
-        let mDel = Message(deviceId: "dev")
-        mDel.update(\.objectId, to: msgDeletedId)
-        mDel.update(\.conversationId, to: convId)
-        mDel.update(\.role, to: .user)
-        mDel.update(\.document, to: "Message deleted on Device B")
-        mDel.update(\.creation, to: t1500)
-        mDel.markModified(t1500)
-        try storage.db.insert(mDel, intoTable: Message.tableName)
+            let conv = Conversation(deviceId: "dev")
+            conv.update(\.objectId, to: convId)
+            conv.update(\.title, to: "Offline Then Pull Chat")
+            conv.update(\.creation, to: t1200)
+            conv.markModified(t2000)
+            try seeder.insert(conv)
 
-        let mNew = Message(deviceId: "dev")
-        mNew.update(\.objectId, to: msgNewestId)
-        mNew.update(\.conversationId, to: convId)
-        mNew.update(\.role, to: .assistant)
-        mNew.update(\.document, to: "Newest local message at t2000")
-        mNew.update(\.creation, to: t2000)
-        mNew.markModified(t2000)
-        try storage.db.insert(mNew, intoTable: Message.tableName)
+            let mDel = Message(deviceId: "dev")
+            mDel.update(\.objectId, to: msgDeletedId)
+            mDel.update(\.conversationId, to: convId)
+            mDel.update(\.role, to: .user)
+            mDel.update(\.document, to: "Message deleted on Device B")
+            mDel.update(\.creation, to: t1500)
+            mDel.markModified(t1500)
+            try seeder.insert(mDel)
+
+            let mNew = Message(deviceId: "dev")
+            mNew.update(\.objectId, to: msgNewestId)
+            mNew.update(\.conversationId, to: convId)
+            mNew.update(\.role, to: .assistant)
+            mNew.update(\.document, to: "Newest local message at t2000")
+            mNew.update(\.creation, to: t2000)
+            mNew.markModified(t2000)
+            try seeder.insert(mNew)
+            try seeder.checkpointAndClose()
+        }
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         let sandbox = try Sandbox("h3-pull-older-and-force")
         defer { sandbox.finish() }
@@ -554,7 +566,7 @@ struct DataAreaMigrationReviewFixesTests {
         }
 
         let orchestrator = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: area,
             migrationStateURL: MigrationStateStore.fileURL(for: area),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -608,7 +620,7 @@ struct DataAreaMigrationReviewFixesTests {
                 var sourceConvId = ""
                 var failedConvId = ""
                 let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    let sourceConv = legacy.conversationMake {
+                    let sourceConv = try legacy.conversationMake {
                         $0.update(\.title, to: "Source Unmigrated Chat")
                         $0.update(\.shouldAutoRename, to: false)
                     }
@@ -617,14 +629,14 @@ struct DataAreaMigrationReviewFixesTests {
                     m1.update(\.conversationId, to: sourceConv.id)
                     m1.update(\.role, to: .user)
                     m1.update(\.document, to: "Original user turn before duplicate")
-                    legacy.messagePut(object: m1)
+                    try legacy.insert(m1)
                     let m2 = Message(deviceId: Storage.deviceId)
                     m2.update(\.conversationId, to: sourceConv.id)
                     m2.update(\.role, to: .assistant)
                     m2.update(\.document, to: "Original assistant turn before duplicate")
-                    legacy.messagePut(object: m2)
+                    try legacy.insert(m2)
 
-                    failedConvId = legacy.conversationMake {
+                    failedConvId = try legacy.conversationMake {
                         $0.update(\.title, to: "Failed Chat Cannot Duplicate")
                     }.id
                 }
@@ -701,8 +713,8 @@ struct DataAreaMigrationReviewFixesTests {
                     name: "Flaky Model",
                 )
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    flakyConvId = legacy.conversationMake { $0.update(\.title, to: "Original Stable Title") }.id
-                    try legacy.cloudModelPut(flakyModel)
+                    flakyConvId = try legacy.conversationMake { $0.update(\.title, to: "Original Stable Title") }.id
+                    try legacy.insert(flakyModel)
                 }
 
                 struct FlakyError: Error {}
@@ -768,7 +780,7 @@ struct DataAreaMigrationReviewFixesTests {
                 // M4(1): Failed on-demand migration during edit reverts optimistic sidebar change!
                 var editFailConvId = ""
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    editFailConvId = legacy.conversationMake { $0.update(\.title, to: "Keep Real Title") }.id
+                    editFailConvId = try legacy.conversationMake { $0.update(\.title, to: "Keep Real Title") }.id
                 }
                 let editFailLower = editFailConvId.lowercased()
                 DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
@@ -824,13 +836,13 @@ struct DataAreaMigrationReviewFixesTests {
 
                 var legacyConvId = ""
                 let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    let legacyConv = legacy.conversationMake { $0.update(\.title, to: "Read-Only Area Legacy Chat") }
+                    let legacyConv = try legacy.conversationMake { $0.update(\.title, to: "Read-Only Area Legacy Chat") }
                     legacyConvId = legacyConv.id
                     let msg = Message(deviceId: Storage.deviceId)
                     msg.update(\.conversationId, to: legacyConv.id)
                     msg.update(\.role, to: .user)
                     msg.update(\.document, to: "Visible read-only in newer-format area")
-                    legacy.messagePut(object: msg)
+                    try legacy.insert(msg)
                 }
 
                 let legacySnapshotBefore = Sandbox.snapshot(of: legacyDir)
@@ -844,6 +856,11 @@ struct DataAreaMigrationReviewFixesTests {
 
                 let lowerId = legacyConvId.lowercased()
                 let chatView = ChatView()
+                defer {
+                    chatView.prepareForReuse()
+                    NSObject.cancelPreviousPerformRequests(withTarget: chatView)
+                    chatView.cancellables.removeAll()
+                }
                 chatView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
                 chatView.use(conversation: lowerId)
 

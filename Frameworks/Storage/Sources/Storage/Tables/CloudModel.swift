@@ -1,7 +1,6 @@
 import Foundation
-import WCDBSwift
 
-public final class CloudModel: Identifiable, Codable, Equatable, Hashable, TableNamed, TableCodable, Updatable {
+public final class CloudModel: Identifiable, Codable, Equatable, Hashable, TableNamed, Updatable {
     public static let tableName: String = "CloudModel"
     public var id: String { objectId }
 
@@ -31,30 +30,7 @@ public final class CloudModel: Identifiable, Codable, Equatable, Hashable, Table
     public package(set) var comment: String = ""
     public package(set) var name: String = ""
 
-    public enum CodingKeys: String, CodingTableKey {
-        public typealias Root = CloudModel
-        public static let objectRelationalMapping = TableBinding(CodingKeys.self) {
-            BindColumnConstraint(objectId, isNotNull: true, isUnique: true)
-            BindColumnConstraint(deviceId, isNotNull: true)
-            BindColumnConstraint(creation, isNotNull: true)
-            BindColumnConstraint(modified, isNotNull: true)
-            BindColumnConstraint(removed, isNotNull: false, defaultTo: false)
-            BindColumnConstraint(model_identifier, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(model_list_endpoint, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(endpoint, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(token, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(headers, isNotNull: true, defaultTo: [String: String]())
-            BindColumnConstraint(bodyFields, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(capabilities, isNotNull: true, defaultTo: Set<ModelCapabilities>())
-            BindColumnConstraint(context, isNotNull: true, defaultTo: ModelContextLength.short_8k)
-            BindColumnConstraint(comment, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(name, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(temperature_preference, isNotNull: false, defaultTo: ModelTemperaturePreference.inherit)
-            BindColumnConstraint(response_format, isNotNull: true, defaultTo: CloudModel.ResponseFormat.default)
-            BindIndex(creation, namedWith: "_creationIndex")
-            BindIndex(modified, namedWith: "_modifiedIndex")
-        }
-
+    public enum CodingKeys: String, CodingKey {
         case objectId, deviceId, model_identifier, model_list_endpoint, creation, endpoint, token
         case headers, bodyFields, capabilities, context, response_format, comment, name
         case temperature_preference, removed, modified
@@ -164,14 +140,10 @@ public final class CloudModel: Identifiable, Codable, Equatable, Hashable, Table
 }
 
 public extension CloudModel {
-    enum ResponseFormat: String, CaseIterable, Codable, Sendable, ColumnCodable {
+    enum ResponseFormat: String, CaseIterable, Codable, Sendable {
         case chatCompletions
         case responses
 
         public static let `default`: CloudModel.ResponseFormat = .chatCompletions
-
-        public init?(with value: WCDBSwift.Value) {
-            self = Self(rawValue: value.stringValue) ?? .default
-        }
     }
 }

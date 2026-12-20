@@ -73,7 +73,7 @@ final class FDSeedPipeline {
     let now = FDSeedClock.now
     let workDirectory: URL
     let sharedFolder: URL
-    let seedStorage: Storage
+    let seedSeeder: SQLiteTestSeeder
     let editorStorage: TemporaryStorage
     let recordings = FDSeedEnvironment.recordings()
     private(set) var models: Models!
@@ -95,7 +95,7 @@ final class FDSeedPipeline {
         let seedDBDir = workDirectory.appendingPathComponent("SeedDB", isDirectory: true)
         try FileManager.default.createDirectory(at: sharedFolder, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: seedDBDir, withIntermediateDirectories: true)
-        seedStorage = try Storage.makeForTesting(name: "FDSeedPipeline", databaseDir: seedDBDir)
+        seedSeeder = try SQLiteTestSeeder(databaseDir: seedDBDir)
         try FDSeedMedia.photoJPEG(seed: 11, width: 640, height: 480, label: "photo.jpg").write(to: sharedFolder.appendingPathComponent("photo.jpg"))
         try FDSeedMedia.alphaPNG(seed: 12, side: 256, label: "alpha.png").write(to: sharedFolder.appendingPathComponent("alpha.png"))
         editorStorage = TemporaryStorage(id: "fdseed-\(UUID().uuidString)")
@@ -144,13 +144,13 @@ final class FDSeedPipeline {
         for id in createdByRun { ConversationManager.shared.deleteConversation(identifier: id) }
         for model in registered { ModelManager.shared.removeCloudModel(identifier: model.id) }
         editorStorage.removeAll()
-        seedStorage.closeForTesting()
+        seedSeeder.close()
     }
 
     // MARK: Order
 
     func run() async throws {
-        let writer = FDSeedLegacyWriter(storage: seedStorage, modelID: models.chat)
+        let writer = FDSeedLegacyWriter(seeder: seedSeeder, modelID: models.chat)
         // Rows removed before the last launch go in first, then the launch clean-up empties them, as
         // 5.x clearDeletedRecords did. Everything the pipeline removes later keeps its content.
         try await timed("storage: removed before launch") {
@@ -158,7 +158,7 @@ final class FDSeedPipeline {
             self.addStorage(removed.active)
             self.addStorage(removed.removed)
             let cutoff = self.now.addingTimeInterval(-Storage.DeleteAfterDuration)
-            try self.seedStorage.runTransaction { _ = try self.seedStorage.clearRemovedContent(modifiedAfter: cutoff, handle: $0) }
+            try self.seedSeeder.clearRemovedContent(modifiedAfter: cutoff)
         }
 
         let chatZH = try await timed("chat-zh") { try await self.chatZH() }
@@ -619,6 +619,8 @@ final class FDSeedPipeline {
         let toolImageName = String(localized: "Tool Provided Image")
         let receivedImageText = String(localized: "Received an image")
         let factory = FDSeedRowFactory()
+        var usedMessageIds: Set<String> = []
+        var usedAttachmentIds: Set<String> = []
 
         for entry in entries where entry.writer != "storage" {
             try await DataAreaQueue.conversation(entry.id).perform {}
@@ -642,7 +644,8 @@ final class FDSeedPipeline {
 
             func cloneMessage(_ row: Message) -> Message {
                 let copy = Message(deviceId: Storage.deviceId)
-                copy.objectId = row.objectId
+                let messageId = usedMessageIds.insert(row.objectId).inserted ? row.objectId : UUID().uuidString
+                copy.objectId = messageId
                 copy.conversationId = entry.id
                 copy.creation = row.creation
                 copy.modified = row.modified
@@ -660,7 +663,8 @@ final class FDSeedPipeline {
 
             func cloneAttachment(_ att: Attachment, messageId: String) -> Attachment {
                 let copy = Attachment(deviceId: Storage.deviceId)
-                copy.objectId = att.objectId
+                let attachmentId = usedAttachmentIds.insert(att.objectId).inserted ? att.objectId : UUID().uuidString
+                copy.objectId = attachmentId
                 copy.messageId = messageId
                 copy.type = att.type
                 copy.name = att.name
@@ -737,19 +741,20 @@ final class FDSeedPipeline {
                 messagesToInsert.sort { $0.creation < $1.creation }
             }
 
-            try FDSeedRowFactory.insert(into: seedStorage, conversations: [convCopy], messages: messagesToInsert, attachments: attachmentsToInsert)
+            try FDSeedRowFactory.insert(into: seedSeeder, conversations: [convCopy], messages: messagesToInsert, attachments: attachmentsToInsert)
         }
     }
 
     func export() async throws -> ExportResult {
         try await materializePipelineConversations()
+        try seedSeeder.checkpointAndClose()
         let ids = entries.map(\.id)
         let staging = workDirectory.appendingPathComponent("export", isDirectory: true)
         var file = staging.appendingPathComponent("database.db")
         for attempt in 1 ... 3 {
             try await Task.sleep(for: .milliseconds(200))
             try? FileManager.default.removeItem(at: staging)
-            file = try FDSeedDatabaseFiles.copySingleFile(from: seedStorage.databaseDir, to: staging)
+            file = try FDSeedDatabaseFiles.copySingleFile(from: seedSeeder.databaseDir, to: staging)
             let db = try FDSQLite(path: file.path)
             let marks = Array(repeating: "?", count: ids.count).joined(separator: ",")
             let present = try db.scalar("SELECT COUNT(*) FROM Conversation WHERE objectId IN (\(marks))", ids).int
@@ -834,7 +839,7 @@ final class FDSeedPipeline {
             "missing_coverage": missing,
             "notes": [
                 "Only rows created by this run are kept. CloudModel, ModelContextServer, UploadQueue, ChatTemplate, SyncMetadata and SyncDeferredDeletion rows are dropped; message model_id values name the models listed above.",
-                "writer: pipeline rows came from ConversationSession and the scripted server; app-api rows from an app entry point without a model call; storage rows were written with Storage.putSyncable, each citing the commit whose code wrote that shape.",
+                "writer: pipeline rows came from ConversationSession and the scripted server; app-api rows from an app entry point without a model call; storage rows were written with SQLiteTestSeeder, each citing the commit whose code wrote that shape.",
             ],
         ]
         try FDSeedDatabaseFiles.writeJSON(manifest, to: out.appendingPathComponent("manifest.json"))

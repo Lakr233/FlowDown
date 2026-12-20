@@ -122,9 +122,9 @@ public struct ConversationIndexMessageText: Equatable, Hashable, Sendable {
 
 /// System SQLite3-backed disposable cache for conversation metadata and full-text message search (`index.sqlite`).
 ///
-/// Uses the project's system `SQLite3` library (same as `DatabaseRecovery`), never sharing a file with WCDB:
-/// lightweight WAL-mode SQLite with native FTS5 (`unicode61`), explicit `PRAGMA user_version`, and automatic
-/// delete-and-rebuild on version mismatch, root-id mismatch, missing schema, or corruption.
+/// Uses the project's system `SQLite3` library with lightweight WAL-mode SQLite and native FTS5 (`unicode61`),
+/// explicit `PRAGMA user_version`, and automatic delete-and-rebuild on version mismatch, root-id mismatch,
+/// missing schema, or corruption.
 public final class ConversationIndex: @unchecked Sendable {
     public static let currentSchemaVersion = 3
     public static let fileName = "index.sqlite"

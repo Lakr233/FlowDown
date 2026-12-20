@@ -8,21 +8,17 @@ import os
 import class Storage.Attachment
 import Testing
 import UIKit
-import WCDBSwift
 
 /// Step 3, commit 8 (Disable CloudKit Runtime, Stop 30-Day Purge & DB Shrink, Read-Only Legacy `Objects.db`, plus
 /// Ato 5827 `LocalSecretFailures` stale-entry cleanup):
-/// 1. Read-only `Storage` leaves `Objects.db` byte-for-byte identical (zero WAL/SHM creation on non-WAL DB, zero
-///    mutations on uncheckpointed WAL DB, ignores scheduled `DatabaseRecovery`, `PRAGMA query_only = ON` blocks writes,
-///    `clearDeletedRecords` / `shrinkIfWorthwhile` / `pendingUploadEnqueue` / `listFilesOfDeletedConversations` no-op).
+/// 1. Read-only `LegacySQLiteReader` leaves `Objects.db` byte-for-byte identical (zero WAL/SHM creation on non-WAL DB,
+///    zero mutations on uncheckpointed WAL DB, never touches scheduled recovery folders, `PRAGMA query_only = ON`).
 /// 2. Fresh 6.0 install without `Objects.db` never creates `Documents/Objects.db` on disk while all read APIs and
 ///    migration succeed cleanly with empty results.
-/// 3. 6.0 launch disables CloudKit `SyncEngine` startup, remote push fetch, 30-day purge, and `DatabaseShrinkScheduler`
-///    without clobbering `SyncEngine.isSyncEnabled`, keeps `LegacyCloudKitPuller` read-only pull working, and ensures
-///    6.0 `DataMaintenance.deleteICloudData` NEVER deletes the legacy 5.x CloudKit zone (while 5.x switch-off still does).
-/// 4. Strict `KWWKPathSwitch` switch-off isolation preserves 5.x read-write `Storage`, `SyncEngine`, 30-day purge,
-///    DB shrink, and `DatabaseShrinkScheduler`.
-/// 5. Stale `LocalSecretFailures` entries are cleared when a strictly newer 6.0 `.fdmodel` / `.fdmcp` already exists
+/// 3. 6.0 launch disables CloudKit remote push fetch without clobbering `SyncSettings.isSyncEnabled`, keeps
+///    `LegacyCloudKitPuller` read-only pull working, and ensures 6.0 `DataMaintenance.deleteICloudData` NEVER deletes
+///    the legacy 5.x CloudKit zone.
+/// 4. Stale `LocalSecretFailures` entries are cleared when a strictly newer 6.0 `.fdmodel` / `.fdmcp` already exists
 ///    (Ato 5827 non-blocking Commit 7.1 cleanup).
 /// Every data-area test ends with `DataAreaSandbox.finish`.
 @Suite(.serialized, .globalAppState)
@@ -65,20 +61,24 @@ struct DataAreaCloudKitRemovalTests {
 
     /// Populates a legacy 5.x database with all 4 entity types plus messages, attachments, and a 40-day-old
     /// soft-deleted conversation with large blobs (so 5.x `clearDeletedRecords` and `shrinkIfWorthwhile` would mutate).
-    private static func seedLegacyDatabase(at dir: URL) throws -> SeededLegacyIDs {
-        let storage = try Storage.makeForTesting(name: "SeedLegacy", databaseDir: dir)
-        defer { storage.closeForTesting() }
+    private static func seedLegacyDatabase(at dir: URL, walMode: Bool = false) throws -> SeededLegacyIDs {
+        let seeder = try SQLiteTestSeeder(databaseDir: dir)
+        defer { seeder.close() }
+        if walMode {
+            try seeder.exec("PRAGMA journal_mode = WAL")
+            try seeder.exec("PRAGMA wal_autocheckpoint = 0")
+        }
 
-        let activeConv = storage.conversationMake {
+        let activeConv = try seeder.conversationMake {
             $0.update(\.title, to: "Legacy Active Chat")
             $0.update(\.isFavorite, to: true)
             $0.update(\.shouldAutoRename, to: false)
         }
-        let activeMsg = storage.makeMessage(with: activeConv.id) {
+        let activeMsg = try seeder.makeMessage(with: activeConv.id) {
             $0.update(\.role, to: .user)
             $0.update(\.document, to: "Hello from 5.x")
         }
-        let activeAtt = storage.attachmentMake(with: activeMsg.id) {
+        let activeAtt = try seeder.attachmentMake(with: activeMsg.id) {
             $0.update(\.type, to: "image")
             $0.update(\.name, to: "photo.png")
             $0.update(\.storageSuffix, to: "png")
@@ -88,18 +88,12 @@ struct DataAreaCloudKitRemovalTests {
         }
 
         // Seed a soft-deleted conversation + large blobs and backdate it 40 days (> 30-day purge threshold).
-        let oldRemovedConv = storage.conversationMake {
+        let oldRemovedConv = try seeder.conversationMake {
             $0.update(\.title, to: "Old Deleted Chat")
         }
-        _ = StorageUnitTestSupport.addBlobMessage(to: oldRemovedConv.id, title: "Old Blob", rich: true, in: storage)
-        storage.conversationRemove(conversationWith: oldRemovedConv.id)
+        _ = try seeder.addBlobMessage(to: oldRemovedConv.id, title: "Old Blob", rich: true)
         let fortyDaysAgo = Date.now.addingTimeInterval(-60 * 60 * 24 * 40)
-        try storage.db.update(
-            table: Conversation.tableName,
-            on: [Conversation.Properties.modified],
-            with: [fortyDaysAgo],
-            where: Conversation.Properties.objectId == oldRemovedConv.id,
-        )
+        try seeder.conversationRemove(conversationWith: oldRemovedConv.id, modified: fortyDaysAgo)
 
         let model = CloudModel(
             deviceId: Storage.deviceId,
@@ -109,9 +103,9 @@ struct DataAreaCloudKitRemovalTests {
             headers: ["X-Legacy": "1"],
             name: "Legacy Model",
         )
-        try storage.cloudModelPut(model)
+        try seeder.insert(model)
 
-        let mcp = storage.modelContextServerMake {
+        let mcp = try seeder.modelContextServerMake {
             $0.update(\.name, to: "Legacy MCP")
             $0.update(\.endpoint, to: "https://mcp.example.invalid")
             $0.update(\.header, to: "Authorization: Bearer legacy-mcp-token")
@@ -125,7 +119,7 @@ struct DataAreaCloudKitRemovalTests {
             inheritApplicationPrompt: true,
             sortIndex: 0,
         )
-        storage.templateSave(record: template)
+        try seeder.insert(template)
 
         return SeededLegacyIDs(
             activeConversationId: activeConv.id,
@@ -186,18 +180,15 @@ struct DataAreaCloudKitRemovalTests {
     // MARK: 1. Read-Only Legacy Objects.db Leaves Disk Byte-for-Byte Identical
 
     @Test
-    func `read-only Storage leaves Objects.db byte-for-byte identical with zero WAL or SHM creation and enforces query_only`() async throws {
+    func `read-only LegacySQLiteReader leaves Objects.db byte-for-byte identical with zero WAL or SHM creation`() async throws {
         let seedDir = try StorageUnitTestSupport.makeTempDir("ReadOnlySeed")
         let readOnlyDir = try StorageUnitTestSupport.makeTempDir("ReadOnlyTarget")
-        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("ReadOnlyShrink")
         defer {
             try? FileManager.default.removeItem(at: seedDir)
             try? FileManager.default.removeItem(at: readOnlyDir)
-            defaults.removePersistentDomain(forName: suite)
         }
 
         let ids = try Self.seedLegacyDatabase(at: seedDir)
-        // Checkpoint and switch to DELETE journal mode so the clean snapshot has only `database.db`.
         try SQLiteProbe.execute(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], in: seedDir)
         let sourceFile = seedDir.appendingPathComponent("database.db")
         let targetFile = readOnlyDir.appendingPathComponent("database.db")
@@ -207,22 +198,18 @@ struct DataAreaCloudKitRemovalTests {
         let beforeHash = try Self.sha256(of: targetFile)
         #expect(beforeFiles == ["database.db"])
 
-        let storage = try Storage.makeForTesting(name: "ReadOnlyCheck", databaseDir: readOnlyDir, readOnly: true)
-        #expect(storage.isReadOnly)
-
-        // Verify PRAGMA query_only is ON.
-        let queryOnlyValue = try storage.db.getValue(from: StatementPragma().pragma(.queryOnly))?.int64Value
-        #expect(queryOnlyValue == 1)
+        let reader = LegacySQLiteReader(databaseDir: readOnlyDir)
+        #expect(reader.isReadOnly)
 
         // Read all 4 entity lists + messages + attachments + legacy migration readers.
-        let convs = storage.conversationList()
-        let models = storage.cloudModelList()
-        let mcps = storage.modelContextServerList()
-        let templates = storage.templateList()
-        let messages = storage.listMessages(within: ids.activeConversationId)
-        let attachments = storage.attachment(for: ids.activeMessageId)
-        let snapshot = try storage.legacyConversationSnapshot(identifier: ids.activeConversationId)
-        let allSummaries = try storage.legacyAllConversationSummaries()
+        let convs = reader.conversationList()
+        let models = reader.cloudModelList()
+        let mcps = reader.modelContextServerList()
+        let templates = reader.templateList()
+        let messages = reader.listMessages(within: ids.activeConversationId)
+        let attachments = reader.attachment(for: ids.activeMessageId)
+        let snapshot = try reader.legacyConversationSnapshot(identifier: ids.activeConversationId)
+        let allSummaries = try reader.legacyAllConversationSummaries()
 
         #expect(convs.map(\.id) == [ids.activeConversationId])
         #expect(models.map(\.objectId) == [ids.cloudModelId])
@@ -233,43 +220,13 @@ struct DataAreaCloudKitRemovalTests {
         #expect(snapshot?.messages.count == 1)
         #expect(snapshot?.attachments.count == 1)
         #expect(allSummaries.count == 2)
+        #expect(!reader.usedSnapshotCopy)
 
-        // 30-day purge, shrink, upload enqueue, and deleted-conversation file listing must all be safe no-ops.
-        await storage.clearDeletedRecords().value
-        var aggressivePolicy = Storage.ShrinkPolicy()
-        aggressivePolicy.minimumReclaimableBytes = 0
-        aggressivePolicy.minimumReclaimableFraction = 0
-        let shrinkResult = storage.shrinkIfWorthwhile(policy: aggressivePolicy, defaults: defaults)
-        #expect(shrinkResult == .skipped(.readOnly))
-        #expect(defaults.object(forKey: Storage.nextShrinkDateKey) == nil)
-
-        let listedCount = try storage.listFilesOfDeletedConversations([
-            Storage.DeletedConversation(id: ids.activeConversationId, creation: Self.baseDate),
-        ])
-        #expect(listedCount == 0)
-
-        // Direct SQL write attempts must fail cleanly under SQLITE_OPEN_READONLY + PRAGMA query_only = ON.
-        var writeFailed = false
-        do {
-            try storage.putSyncable([StorageUnitTestSupport.makeCloudModel(id: "forbidden-write")])
-        } catch {
-            writeFailed = true
-        }
-        #expect(writeFailed)
-
-        var rawDeleteFailed = false
-        do {
-            try storage.db.delete(fromTable: Conversation.tableName)
-        } catch {
-            rawDeleteFailed = true
-        }
-        #expect(rawDeleteFailed)
-
-        // Old removed conversation row is still untouched because clearDeletedRecords was a no-op.
-        let summariesAfter = try storage.legacyAllConversationSummaries()
+        // Old removed conversation row stays untouched.
+        let summariesAfter = try reader.legacyAllConversationSummaries()
         #expect(summariesAfter.contains { $0.objectId == ids.oldRemovedConversationId && $0.removed })
 
-        storage.closeForTesting()
+        reader.close()
 
         let afterFiles = try FileManager.default.contentsOfDirectory(atPath: readOnlyDir.path).sorted()
         let afterHash = try Self.sha256(of: targetFile)
@@ -278,29 +235,23 @@ struct DataAreaCloudKitRemovalTests {
     }
 
     @Test
-    func `read-only Storage reads uncheckpointed WAL Objects.db without mutating bytes and skips scheduled recovery`() async throws {
+    func `read-only LegacySQLiteReader reads uncheckpointed WAL Objects.db without mutating bytes or touching recovery folders`() async throws {
         let seedDir = try StorageUnitTestSupport.makeTempDir("ReadOnlyWALSeed")
         let docsDir = try StorageUnitTestSupport.makeTempDir("ReadOnlyWALDocs")
-        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("ReadOnlyRecovery")
         defer {
             try? FileManager.default.removeItem(at: seedDir)
             try? FileManager.default.removeItem(at: docsDir)
-            defaults.removePersistentDomain(forName: suite)
         }
 
-        let ids = try Self.seedLegacyDatabase(at: seedDir)
+        let ids = try Self.seedLegacyDatabase(at: seedDir, walMode: true)
         let targetDir = docsDir.appendingPathComponent("Objects.db", isDirectory: true)
         try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
         try SQLiteProbe.copyDatabaseFiles(from: seedDir, to: targetDir)
 
-        // Schedule a legacy recovery swap to confirm read-only mode NEVER moves or replaces `Objects.db`.
+        // Leave a legacy recovery folder alongside Objects.db to verify 6.0 never swaps or touches it.
         let recoveryDir = docsDir.appendingPathComponent("Objects+Recovery+1700000000.db", isDirectory: true)
         try FileManager.default.createDirectory(at: recoveryDir, withIntermediateDirectories: true)
         try Data("not-to-be-swapped".utf8).write(to: recoveryDir.appendingPathComponent("database.db"))
-        let recovery = DatabaseRecovery(documentsDirectory: docsDir, baseName: "Objects", defaults: defaults)
-        let candidate = try #require(recovery.candidates().first)
-        recovery.schedule(candidate)
-        #expect(recovery.scheduledName == "Objects+Recovery+1700000000.db")
 
         let dbFile = targetDir.appendingPathComponent("database.db")
         let walFile = targetDir.appendingPathComponent("database.db-wal")
@@ -311,23 +262,14 @@ struct DataAreaCloudKitRemovalTests {
             nil
         }
 
-        let storage = try Storage.makeForTesting(
-            name: "ReadOnlyWAL",
-            documentsDirectory: docsDir,
-            baseName: "Objects",
-            defaults: defaults,
-            readOnly: true,
-        )
-        #expect(storage.isReadOnly)
-        #expect(storage.conversationList().map(\.id) == [ids.activeConversationId])
-        #expect(storage.cloudModelList().map(\.objectId) == [ids.cloudModelId])
-        #expect(storage.modelContextServerList().map(\.objectId) == [ids.mcpServerId])
-        #expect(storage.templateList().map(\.objectId) == [ids.templateId])
+        let reader = LegacySQLiteReader(documentsDirectory: docsDir, baseName: "Objects")
+        #expect(reader.isReadOnly)
+        #expect(reader.conversationList().map(\.id) == [ids.activeConversationId])
+        #expect(reader.cloudModelList().map(\.objectId) == [ids.cloudModelId])
+        #expect(reader.modelContextServerList().map(\.objectId) == [ids.mcpServerId])
+        #expect(reader.templateList().map(\.objectId) == [ids.templateId])
         #expect(FileManager.default.fileExists(atPath: recoveryDir.path))
-
-        await storage.clearDeletedRecords().value
-        #expect(storage.shrinkIfWorthwhile(defaults: defaults) == .skipped(.readOnly))
-        storage.closeForTesting()
+        reader.close()
 
         let afterDBHash = try Self.sha256(of: dbFile)
         #expect(afterDBHash == beforeDBHash)
@@ -335,6 +277,8 @@ struct DataAreaCloudKitRemovalTests {
             let afterWALHash = try Self.sha256(of: walFile)
             #expect(afterWALHash == beforeWALHash)
         }
+        let targetContents = try FileManager.default.contentsOfDirectory(atPath: targetDir.path)
+        #expect(!targetContents.contains("database.db-shm"))
         let docsContents = try FileManager.default.contentsOfDirectory(atPath: docsDir.path)
         #expect(!docsContents.contains { $0.contains("+Replaced+") })
     }
@@ -342,71 +286,50 @@ struct DataAreaCloudKitRemovalTests {
     // MARK: 2. Fresh 6.0 Install Never Creates Documents/Objects.db
 
     @Test
-    func `fresh 6.0 install with read-only Storage never creates Objects.db on disk`() async throws {
+    func `fresh 6.0 install with read-only LegacySQLiteReader never creates Objects.db on disk`() async throws {
         try await Sandbox.withAsync("fresh-60-no-objects-db") { sandbox in
             let docsDir = try StorageUnitTestSupport.makeTempDir("Fresh60Docs")
             defer { try? FileManager.default.removeItem(at: docsDir) }
 
             let setup = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
-            let storage = try Storage.makeForTesting(
-                name: "Fresh60",
-                documentsDirectory: docsDir,
-                baseName: "Objects",
-                readOnly: true,
-            )
-            defer { storage.closeForTesting() }
+            let reader = LegacySQLiteReader(documentsDirectory: docsDir, baseName: "Objects")
+            defer { reader.close() }
 
-            #expect(storage.isReadOnly)
+            #expect(reader.isReadOnly)
+            #expect(!reader.hasBackingDatabase)
             let objectsDir = docsDir.appendingPathComponent("Objects.db", isDirectory: true)
             #expect(!FileManager.default.fileExists(atPath: objectsDir.path))
 
             // Every read query must cleanly return empty / nil without creating files on disk.
-            #expect(storage.conversationList().isEmpty)
-            #expect(storage.cloudModelList().isEmpty)
-            #expect(storage.modelContextServerList().isEmpty)
-            #expect(storage.templateList().isEmpty)
-            #expect(storage.listMessages(within: "missing").isEmpty)
-            #expect(storage.attachment(for: "missing").isEmpty)
-            #expect(storage.conversationWith(identifier: "missing") == nil)
-            #expect(storage.cloudModel(with: "missing") == nil)
-            #expect(storage.modelContextServerWith("missing") == nil)
-            #expect(storage.template(with: "missing") == nil)
-            #expect(storage.conversationOutlines().isEmpty)
-            #expect(storage.listMessageTexts(within: "missing", roles: [.user, .assistant]).isEmpty)
-            #expect(storage.messageActivity(roles: [.user]).isEmpty)
-            #expect(storage.attachmentNames(forMessages: ["missing"]).isEmpty)
-            #expect(storage.conversationListAllIdentifiers().isEmpty)
-            #expect(try storage.conversationActiveIdentifiers().isEmpty)
-            let byRemoval = try storage.conversationIdentifiersByRemoval()
+            #expect(reader.conversationList().isEmpty)
+            #expect(reader.cloudModelList().isEmpty)
+            #expect(reader.modelContextServerList().isEmpty)
+            #expect(reader.templateList().isEmpty)
+            #expect(reader.listMessages(within: "missing").isEmpty)
+            #expect(reader.attachment(for: "missing").isEmpty)
+            #expect(reader.conversationWith(identifier: "missing") == nil)
+            #expect(reader.cloudModel(with: "missing") == nil)
+            #expect(reader.modelContextServerWith("missing") == nil)
+            #expect(reader.template(with: "missing") == nil)
+            #expect(reader.listMessageTexts(within: "missing", roles: [.user, .assistant], includesReasoning: true, hiding: nil).isEmpty)
+            #expect(reader.messageActivity(roles: [.user], hiding: nil).isEmpty)
+            #expect(reader.attachmentNames(forMessages: ["missing"]).isEmpty)
+            #expect(try reader.conversationActiveIdentifiers().isEmpty)
+            let byRemoval = try reader.conversationIdentifiersByRemoval()
             #expect(byRemoval.active.isEmpty && byRemoval.removed.isEmpty)
-            #expect(try storage.legacyAllConversationSummaries().isEmpty)
-            #expect(try storage.legacyAllCloudModels().isEmpty)
-            #expect(try storage.legacyAllMCPServers().isEmpty)
-            #expect(try storage.legacyAllChatTemplates().isEmpty)
-            #expect(try storage.legacyConversationIdentifiers().isEmpty)
-            #expect(try storage.legacyConversationSnapshot(identifier: "missing") == nil)
-            let lookup = try storage.legacyModelLookup(localModels: ["mlx-local": "Local Qwen"])
+            #expect(try reader.legacyAllConversationSummaries().isEmpty)
+            #expect(try reader.legacyAllCloudModels().isEmpty)
+            #expect(try reader.legacyAllMCPServers().isEmpty)
+            #expect(try reader.legacyAllChatTemplates().isEmpty)
+            #expect(try reader.legacyConversationIdentifiers().isEmpty)
+            #expect(try reader.legacyConversationSnapshot(identifier: "missing") == nil)
+            let lookup = try reader.legacyModelLookup(localModels: ["mlx-local": "Local Qwen"])
             #expect(lookup("mlx-local")?.model == "Local Qwen")
-            #expect(try storage.getSummary(forConversation: "missing") == nil)
-            #expect(try storage.getRecentSummaries().isEmpty)
-            #expect(try storage.databaseUsage() == Storage.DatabaseUsage(pageSize: 0, pageCount: 0, freePageCount: 0))
 
-            // Maintenance & write guards work cleanly.
-            await storage.clearDeletedRecords().value
-            #expect(storage.shrinkIfWorthwhile() == .skipped(.readOnly))
-
-            var writeBlocked = false
-            do {
-                try storage.db.create(table: CloudModel.tableName, of: CloudModel.self)
-            } catch {
-                writeBlocked = true
-            }
-            #expect(writeBlocked)
-
-            // Migration orchestrator runs cleanly against fresh empty read-only storage.
+            // Migration orchestrator runs cleanly against fresh empty read-only reader.
             let secretStore = SecretStore(backend: FakeKeychainBackend())
             let orchestrator = DataAreaMigrationOrchestrator(
-                storage: storage,
+                legacyReader: reader,
                 area: setup.area,
                 secretStore: secretStore,
             )
@@ -445,14 +368,14 @@ struct DataAreaCloudKitRemovalTests {
                 try FileManager.default.copyItem(at: seedDir.appendingPathComponent("database.db"), to: targetFile)
                 let beforeHash = try Self.sha256(of: targetFile)
 
-                let readOnlyStorage = try Storage.makeForTesting(name: "Launch60RO", databaseDir: roDir, readOnly: true)
-                defer { readOnlyStorage.closeForTesting() }
+                let readOnlyReader = LegacySQLiteReader(databaseDir: roDir)
+                defer { readOnlyReader.close() }
 
                 // Enable file-based iCloud sync BEFORE constructing the 6.0 live container.
                 SyncSettings.setSyncEnabled(true)
 
                 let container = AppEnvironment.Container.makeLiveForDataArea(
-                    legacyDatabase: readOnlyStorage,
+                    legacyDatabase: readOnlyReader,
                     isRunningTests: false,
                 )
 
@@ -517,7 +440,7 @@ struct DataAreaCloudKitRemovalTests {
 
                 let puller = StaticPuller(result: .completed(decodedDelta))
                 let orchestrator = DataAreaMigrationOrchestrator(
-                    storage: readOnlyStorage,
+                    legacyReader: readOnlyReader,
                     area: setupResult.area,
                     secretStore: secretStore,
                     cloudPuller: puller,
@@ -572,8 +495,8 @@ struct DataAreaCloudKitRemovalTests {
             let mcpId = UUID().uuidString
 
             do {
-                let seed = try Storage.makeForTesting(name: "SeedStale", databaseDir: seedDir)
-                defer { seed.closeForTesting() }
+                let seeder = try SQLiteTestSeeder(databaseDir: seedDir)
+                defer { seeder.close() }
 
                 let legacyModel = CloudModel(
                     deviceId: "legacy-dev",
@@ -585,7 +508,7 @@ struct DataAreaCloudKitRemovalTests {
                     name: "Old Model",
                 )
                 legacyModel.markModified(olderDate)
-                try seed.cloudModelPut(legacyModel)
+                try seeder.insert(legacyModel)
 
                 let legacyMCP = ModelContextServer(
                     name: "Old MCP",
@@ -595,7 +518,7 @@ struct DataAreaCloudKitRemovalTests {
                 legacyMCP.update(\.objectId, to: mcpId)
                 legacyMCP.update(\.creation, to: olderDate)
                 legacyMCP.markModified(olderDate)
-                seed.modelContextServerPut(object: legacyMCP)
+                try seeder.insert(legacyMCP)
             }
 
             try SQLiteProbe.execute(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], in: seedDir)
@@ -604,8 +527,8 @@ struct DataAreaCloudKitRemovalTests {
                 to: roDir.appendingPathComponent("database.db"),
             )
 
-            let readOnlyStorage = try Storage.makeForTesting(name: "StaleSecretRO", databaseDir: roDir, readOnly: true)
-            defer { readOnlyStorage.closeForTesting() }
+            let readOnlyReader = LegacySQLiteReader(databaseDir: roDir)
+            defer { readOnlyReader.close() }
 
             let setup = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true))
             let backend = FakeKeychainBackend()
@@ -653,7 +576,7 @@ struct DataAreaCloudKitRemovalTests {
             #expect(LocalSecretFailures.all(in: failureFile).count == 2)
 
             let orchestrator = DataAreaMigrationOrchestrator(
-                storage: readOnlyStorage,
+                legacyReader: readOnlyReader,
                 area: setup.area,
                 secretStore: secretStore,
             )

@@ -560,17 +560,20 @@ struct ConversationIndexTests {
         }
         try DataAreaSandbox.with("index-large-3000") { sandbox in
             let fixture = try #require(try ConversationFixtureTests.open("large"))
-            defer { try? FileManager.default.removeItem(at: fixture.directory) }
+            defer {
+                fixture.reader.close()
+                try? FileManager.default.removeItem(at: fixture.directory)
+            }
             let area = try ConvArea.area(sandbox)
             let root = area.conversationsURL
 
             let convertStart = ContinuousClock.now
-            let lookup = try fixture.storage.legacyModelLookup()
-            let ids = try fixture.storage.legacyConversationIdentifiers()
+            let lookup = try fixture.reader.legacyModelLookup()
+            let ids = try fixture.reader.legacyConversationIdentifiers()
             var expectedPackages = 0
             var expectedMarkers = 0
             for id in ids {
-                guard let snapshot = try fixture.storage.legacyConversationSnapshot(identifier: id) else { continue }
+                guard let snapshot = try fixture.reader.legacyConversationSnapshot(identifier: id) else { continue }
                 let converted = try LegacyConversationConverter.convert(snapshot, models: lookup)
                 try converted.write(toRoot: root)
                 if converted.isDeleted { expectedMarkers += 1 } else { expectedPackages += 1 }

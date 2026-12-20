@@ -4,7 +4,6 @@ import SQLite3
 @testable import Storage
 import class Storage.Attachment
 import Testing
-import WCDBSwift
 
 struct LegacySQLiteReaderTests {
     private static let baseDate = Date(timeIntervalSince1970: 1_765_000_000.25)
@@ -66,8 +65,8 @@ struct LegacySQLiteReaderTests {
         tpl2Id: String,
         tplRemovedId: String,
     ) {
-        let storage = try Storage.makeForTesting(databaseDir: dir)
-        defer { storage.db.close() }
+        let seeder = try SQLiteTestSeeder(databaseDir: dir)
+        defer { seeder.close() }
 
         let model1Id = "11111111-1111-4111-8111-111111111111"
         let model2Id = "22222222-2222-4222-8222-222222222222"
@@ -107,7 +106,7 @@ struct LegacySQLiteReaderTests {
             response_format: .responses,
         )
         model1.update(\.modified, to: baseDate.addingTimeInterval(15))
-        try storage.db.insert(model1, intoTable: CloudModel.tableName)
+        try seeder.insert(model1)
 
         let model2 = CloudModel(
             deviceId: "dev-a",
@@ -125,7 +124,7 @@ struct LegacySQLiteReaderTests {
             response_format: .chatCompletions,
         )
         model2.update(\.modified, to: baseDate.addingTimeInterval(25))
-        try storage.db.insert(model2, intoTable: CloudModel.tableName)
+        try seeder.insert(model2)
 
         let modelRemoved = CloudModel(
             deviceId: "dev-a",
@@ -138,7 +137,7 @@ struct LegacySQLiteReaderTests {
         )
         modelRemoved.update(\.removed, to: true)
         modelRemoved.update(\.modified, to: baseDate.addingTimeInterval(35))
-        try storage.db.insert(modelRemoved, intoTable: CloudModel.tableName)
+        try seeder.insert(modelRemoved)
 
         let mcp1 = ModelContextServer(
             name: "Docs MCP",
@@ -159,7 +158,7 @@ struct LegacySQLiteReaderTests {
         mcp1.update(\.deviceId, to: "dev-a")
         mcp1.update(\.creation, to: baseDate.addingTimeInterval(40))
         mcp1.update(\.modified, to: baseDate.addingTimeInterval(45))
-        try storage.db.insert(mcp1, intoTable: ModelContextServer.tableName)
+        try seeder.insert(mcp1)
 
         let mcpRemoved = ModelContextServer(name: "Old MCP", endpoint: "https://old-mcp.example.com")
         mcpRemoved.update(\.objectId, to: mcpRemovedId)
@@ -167,7 +166,7 @@ struct LegacySQLiteReaderTests {
         mcpRemoved.update(\.creation, to: baseDate.addingTimeInterval(50))
         mcpRemoved.update(\.modified, to: baseDate.addingTimeInterval(55))
         mcpRemoved.update(\.removed, to: true)
-        try storage.db.insert(mcpRemoved, intoTable: ModelContextServer.tableName)
+        try seeder.insert(mcpRemoved)
 
         let tpl1 = ChatTemplateRecord(
             deviceId: "dev-a",
@@ -180,7 +179,7 @@ struct LegacySQLiteReaderTests {
             creation: baseDate.addingTimeInterval(60),
         )
         tpl1.markModified(baseDate.addingTimeInterval(65))
-        try storage.db.insert(tpl1, intoTable: ChatTemplateRecord.tableName)
+        try seeder.insert(tpl1)
 
         let tpl2 = ChatTemplateRecord(
             deviceId: "dev-a",
@@ -193,7 +192,7 @@ struct LegacySQLiteReaderTests {
             creation: baseDate.addingTimeInterval(70),
         )
         tpl2.markModified(baseDate.addingTimeInterval(75))
-        try storage.db.insert(tpl2, intoTable: ChatTemplateRecord.tableName)
+        try seeder.insert(tpl2)
 
         let tplRemoved = ChatTemplateRecord(
             deviceId: "dev-a",
@@ -205,7 +204,7 @@ struct LegacySQLiteReaderTests {
         )
         tplRemoved.update(\.removed, to: true)
         tplRemoved.markModified(baseDate.addingTimeInterval(85))
-        try storage.db.insert(tplRemoved, intoTable: ChatTemplateRecord.tableName)
+        try seeder.insert(tplRemoved)
 
         let convActive = Conversation(deviceId: "dev-a")
         convActive.update(\.objectId, to: convActiveId)
@@ -216,7 +215,7 @@ struct LegacySQLiteReaderTests {
         convActive.update(\.isFavorite, to: true)
         convActive.update(\.shouldAutoRename, to: false)
         convActive.update(\.modelId, to: model1Id)
-        try storage.db.insert(convActive, intoTable: Conversation.tableName)
+        try seeder.insert(convActive)
 
         let convRemoved = Conversation(deviceId: "dev-a")
         convRemoved.update(\.objectId, to: convRemovedId)
@@ -224,14 +223,14 @@ struct LegacySQLiteReaderTests {
         convRemoved.update(\.creation, to: baseDate.addingTimeInterval(90))
         convRemoved.update(\.modified, to: baseDate.addingTimeInterval(95))
         convRemoved.update(\.removed, to: true)
-        try storage.db.insert(convRemoved, intoTable: Conversation.tableName)
+        try seeder.insert(convRemoved)
 
         let convUpper = Conversation(deviceId: "dev-a")
         convUpper.update(\.objectId, to: convUpperId)
         convUpper.update(\.title, to: "Uppercase UUID Thread")
         convUpper.update(\.creation, to: baseDate.addingTimeInterval(120))
         convUpper.update(\.modified, to: baseDate.addingTimeInterval(130))
-        try storage.db.insert(convUpper, intoTable: Conversation.tableName)
+        try seeder.insert(convUpper)
 
         let msgUser = Message(deviceId: "dev-a")
         msgUser.update(\.objectId, to: msgUserId)
@@ -240,7 +239,7 @@ struct LegacySQLiteReaderTests {
         msgUser.update(\.modified, to: baseDate.addingTimeInterval(102))
         msgUser.update(\.role, to: .user)
         msgUser.update(\.document, to: "Hello\0with-embedded-nul and emoji")
-        try storage.db.insert(msgUser, intoTable: Message.tableName)
+        try seeder.insert(msgUser)
 
         var searchStatus = Message.WebSearchStatus()
         searchStatus.id = UUID(uuidString: "99999999-9999-4999-8999-999999999999")!
@@ -262,7 +261,7 @@ struct LegacySQLiteReaderTests {
         msgWeb.update(\.modified, to: baseDate.addingTimeInterval(106))
         msgWeb.update(\.role, to: .webSearch)
         msgWeb.update(\.webSearchStatus, to: searchStatus)
-        try storage.db.insert(msgWeb, intoTable: Message.tableName)
+        try seeder.insert(msgWeb)
 
         var toolStatus = Message.ToolStatus(name: "fetch_doc", state: 1, message: "OK")
         toolStatus.id = UUID(uuidString: "88888888-8888-4888-8888-888888888881")!
@@ -276,7 +275,7 @@ struct LegacySQLiteReaderTests {
         msgTool.update(\.toolStatus, to: toolStatus)
         msgTool.update(\.document, to: "Tool done")
         msgTool.update(\.metadata, to: toolMeta)
-        try storage.db.insert(msgTool, intoTable: Message.tableName)
+        try seeder.insert(msgTool)
 
         let assistantMeta = Data("{\"model_id\":\"\(model1Id)\",\"previous_versions\":[{\"id\":\"pv-1\",\"document\":\"Draft 1\",\"reasoningContent\":\"Think 1\",\"thinkingDuration\":1.5,\"version_created_at\":1765000109}]}".utf8)
         let msgAssistant = Message(deviceId: "dev-a")
@@ -290,7 +289,7 @@ struct LegacySQLiteReaderTests {
         msgAssistant.update(\.isThinkingFold, to: true)
         msgAssistant.update(\.document, to: "Final answer")
         msgAssistant.update(\.metadata, to: assistantMeta)
-        try storage.db.insert(msgAssistant, intoTable: Message.tableName)
+        try seeder.insert(msgAssistant)
 
         let msgRemoved = Message(deviceId: "dev-a")
         msgRemoved.update(\.objectId, to: msgRemovedId)
@@ -300,7 +299,7 @@ struct LegacySQLiteReaderTests {
         msgRemoved.update(\.role, to: .user)
         msgRemoved.update(\.document, to: "Deleted message")
         msgRemoved.update(\.removed, to: true)
-        try storage.db.insert(msgRemoved, intoTable: Message.tableName)
+        try seeder.insert(msgRemoved)
 
         // Two attachments with identical creation time so SQLite rowid tie-breaking is exercised.
         let att1 = Attachment(deviceId: "dev-a")
@@ -314,7 +313,7 @@ struct LegacySQLiteReaderTests {
         att1.update(\.imageRepresentation, to: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]))
         att1.update(\.creation, to: baseDate.addingTimeInterval(101))
         att1.update(\.modified, to: baseDate.addingTimeInterval(101))
-        try storage.db.insert(att1, intoTable: Attachment.tableName)
+        try seeder.insert(att1)
 
         let att2 = Attachment(deviceId: "dev-a")
         att2.update(\.objectId, to: att2Id)
@@ -325,7 +324,7 @@ struct LegacySQLiteReaderTests {
         att2.update(\.representedDocument, to: "Attachment text payload")
         att2.update(\.creation, to: baseDate.addingTimeInterval(101))
         att2.update(\.modified, to: baseDate.addingTimeInterval(101))
-        try storage.db.insert(att2, intoTable: Attachment.tableName)
+        try seeder.insert(att2)
 
         let upperMsg = Message(deviceId: "dev-a")
         upperMsg.update(\.objectId, to: "E1111111-1111-4111-8111-111111111111")
@@ -334,7 +333,7 @@ struct LegacySQLiteReaderTests {
         upperMsg.update(\.modified, to: baseDate.addingTimeInterval(121))
         upperMsg.update(\.role, to: .user)
         upperMsg.update(\.document, to: "Case insensitive lookup")
-        try storage.db.insert(upperMsg, intoTable: Message.tableName)
+        try seeder.insert(upperMsg)
 
         return (
             convActiveId, convRemovedId, convUpperId,
@@ -384,10 +383,10 @@ struct LegacySQLiteReaderTests {
         }
     }
 
-    // MARK: 2. Full V8 Parity Against WCDB + Immutable Zero-Mutation Guarantee
+    // MARK: 2. Full V8 Read-Only Queries + Immutable Zero-Mutation Guarantee
 
     @Test
-    func `V8 database matches WCDB across all migration queries, overlays, and converted bytes without mutating disk`() throws {
+    func `V8 database reads all migration queries, overlays, and converted bytes without mutating disk`() throws {
         try StorageTestSupport.withTemporaryDirectory { root in
             let seedDir = root.appendingPathComponent("SeedV8", isDirectory: true)
             let cleanDir = root.appendingPathComponent("Clean V8 #?% Dir", isDirectory: true)
@@ -406,8 +405,6 @@ struct LegacySQLiteReaderTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cleanDir.path)
             defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cleanDir.path) }
 
-            let wcdb = try Storage.makeForTesting(name: "WCDBV8", databaseDir: seedDir, readOnly: true)
-            defer { wcdb.db.close() }
             let reader = LegacySQLiteReader(databaseDir: cleanDir)
             defer { reader.close() }
 
@@ -416,75 +413,91 @@ struct LegacySQLiteReaderTests {
             #expect(!reader.usedSnapshotCopy)
 
             // 1. Small-file migration queries
-            #expect(try reader.legacyAllCloudModels() == wcdb.legacyAllCloudModels())
-            #expect(try reader.legacyAllMCPServers() == wcdb.legacyAllMCPServers())
-            #expect(try reader.legacyAllChatTemplates() == wcdb.legacyAllChatTemplates())
+            let allModels = try reader.legacyAllCloudModels()
+            #expect(allModels.count == 3)
+            let m1 = try #require(allModels.first(where: { $0.objectId == ids.model1Id }))
+            #expect(m1.model_identifier == "gpt-4.1" && m1.response_format == .responses && m1.context == .long_200k)
+            #expect(m1.headers == ["X-Custom": "alpha", "X-Title": "FlowDown"] && m1.capabilities == [.visual, .tool, .preservedThinking])
+            #expect(m1.bodyFields == "{\"temperature\":0.3}" && m1.name == "Alpha Responses" && !m1.removed)
+            #expect(allModels.first(where: { $0.objectId == ids.modelRemovedId })?.removed == true)
+
+            let allMCPs = try reader.legacyAllMCPServers()
+            #expect(allMCPs.count == 2)
+            let mcp1 = try #require(allMCPs.first(where: { $0.objectId == ids.mcp1Id }))
+            #expect(mcp1.name == "Docs MCP" && mcp1.header == "Authorization: Bearer mcp-alpha" && mcp1.timeout == 45)
+            #expect(mcp1.toolsEnabled.value == ["search": true, "fetch": false] && mcp1.capabilities.array == ["tools", "resources"])
+
+            let allTemplates = try reader.legacyAllChatTemplates()
+            #expect(allTemplates.count == 3)
+            #expect(allTemplates.first(where: { $0.objectId == ids.tpl1Id })?.avatar == Data([0x89, 0x50, 0x4E, 0x47]))
 
             // 2. Conversation summaries & identifiers
-            #expect(try reader.legacyAllConversationSummaries() == wcdb.legacyAllConversationSummaries())
-            #expect(try reader.legacyConversationIdentifiers() == wcdb.legacyConversationIdentifiers())
+            let summaries = try reader.legacyAllConversationSummaries()
+            #expect(summaries.count == 3)
+            #expect(Set(try reader.legacyConversationIdentifiers()) == Set([ids.convActiveId, ids.convRemovedId, ids.convUpperId]))
 
             // 3. Model lookup (including local models & case-insensitive resolution)
-            let wcdbLookup = try wcdb.legacyModelLookup(localModels: ["local-1": "Qwen-0.8B"])
             let sqliteLookup = try reader.legacyModelLookup(localModels: ["local-1": "Qwen-0.8B"])
-            for probe in [ids.model1Id, ids.model1Id.uppercased(), ids.model2Id, ids.modelRemovedId, "local-1", "unknown"] {
-                #expect(sqliteLookup(probe) == wcdbLookup(probe), "modelLookup mismatch for \(probe)")
-            }
+            #expect(sqliteLookup(ids.model1Id) == LegacyModelInfo(model: "gpt-4.1", provider: "api.example.com", api: "openai-responses"))
+            #expect(sqliteLookup(ids.model1Id.uppercased()) == LegacyModelInfo(model: "gpt-4.1", provider: "api.example.com", api: "openai-responses"))
+            #expect(sqliteLookup(ids.model2Id) == LegacyModelInfo(model: "claude-sonnet", provider: "chat.example.org", api: "openai-completions"))
+            #expect(sqliteLookup("local-1") == LegacyModelInfo(model: "Qwen-0.8B", provider: LegacyModelInfo.localProvider, api: ""))
+            #expect(sqliteLookup("unknown") == nil)
 
-            // 4. Snapshots + converted .fdconv byte-for-byte parity (including lowercase lookup of uppercase UUID!)
-            for convId in [ids.convActiveId, ids.convRemovedId, ids.convUpperId, ids.convUpperId.lowercased(), "does-not-exist"] {
-                let wcdbSnap = try wcdb.legacyConversationSnapshot(identifier: convId)
-                let sqliteSnap = try reader.legacyConversationSnapshot(identifier: convId)
-                #expect((wcdbSnap == nil) == (sqliteSnap == nil))
-                if let w = wcdbSnap, let s = sqliteSnap {
-                    #expect(s.conversation == w.conversation)
-                    #expect(s.messages == w.messages)
-                    #expect(s.attachments == w.attachments)
-                    let wConv = try LegacyConversationConverter.convert(w, models: wcdbLookup)
-                    let sConv = try LegacyConversationConverter.convert(s, models: sqliteLookup)
-                    #expect(sConv.isDeleted == wConv.isDeleted)
-                    #expect(sConv.relativePath == wConv.relativePath)
-                    #expect(sConv.jsonl == wConv.jsonl)
-                    #expect(sConv.attachments == wConv.attachments)
-                }
-            }
+            // 4. Snapshots + deterministic .fdconv conversion (including lowercase lookup of uppercase UUID & embedded NUL)
+            let activeSnap = try #require(try reader.legacyConversationSnapshot(identifier: ids.convActiveId))
+            #expect(activeSnap.conversation.title == "Rich V8 Thread" && activeSnap.conversation.isFavorite && !activeSnap.conversation.shouldAutoRename)
+            #expect(activeSnap.messages.count == 5)
+            let userMsgRow = try #require(activeSnap.messages.first(where: { $0.objectId == ids.msgUserId }))
+            #expect(userMsgRow.document == "Hello\0with-embedded-nul and emoji")
+            let webMsgRow = try #require(activeSnap.messages.first(where: { $0.objectId == ids.msgWebSearchId }))
+            #expect(webMsgRow.webSearchStatus.queries == ["sqlite immutable uri", "wal snapshot"] && webMsgRow.webSearchStatus.searchResults.count == 2)
+            #expect(activeSnap.attachments.map(\.objectId) == [ids.att1Id, ids.att2Id])
+            #expect(activeSnap.attachments[0].rowId < activeSnap.attachments[1].rowId)
+            let activeConv1 = try LegacyConversationConverter.convert(activeSnap, models: sqliteLookup)
+            let activeConv2 = try LegacyConversationConverter.convert(activeSnap, models: sqliteLookup)
+            #expect(!activeConv1.isDeleted && activeConv1.jsonl == activeConv2.jsonl && activeConv1.attachments == activeConv2.attachments)
+
+            let removedSnap = try #require(try reader.legacyConversationSnapshot(identifier: ids.convRemovedId))
+            let removedConv = try LegacyConversationConverter.convert(removedSnap, models: sqliteLookup)
+            #expect(removedConv.isDeleted)
+
+            let upperExact = try #require(try reader.legacyConversationSnapshot(identifier: ids.convUpperId))
+            let upperLower = try #require(try reader.legacyConversationSnapshot(identifier: ids.convUpperId.lowercased()))
+            #expect(upperExact.conversation == upperLower.conversation && upperExact.messages == upperLower.messages && upperExact.attachments == upperLower.attachments)
+            #expect(try reader.legacyConversationSnapshot(identifier: "does-not-exist") == nil)
 
             // 5. Reverse CloudKit deletion lookups
-            #expect(reader.legacyConversationLowerIds(forMessageLowerIds: [ids.msgUserId.lowercased(), ids.msgRemovedId.lowercased()])
-                == wcdb.legacyConversationLowerIds(forMessageLowerIds: [ids.msgUserId.lowercased(), ids.msgRemovedId.lowercased()]))
-            #expect(reader.legacyMessageLowerIds(forAttachmentLowerIds: [ids.att1Id.lowercased(), ids.att2Id.lowercased()])
-                == wcdb.legacyMessageLowerIds(forAttachmentLowerIds: [ids.att1Id.lowercased(), ids.att2Id.lowercased()]))
+            #expect(reader.legacyConversationLowerIds(forMessageLowerIds: [ids.msgUserId.lowercased(), ids.msgRemovedId.lowercased()]) == [ids.convActiveId.lowercased()])
+            #expect(reader.legacyMessageLowerIds(forAttachmentLowerIds: [ids.att1Id.lowercased(), ids.att2Id.lowercased()]) == [ids.msgUserId.lowercased()])
 
             // 6. Overlay & fallback helpers (exact order and fields)
-            #expect(reader.conversationList() == wcdb.conversationList())
-            #expect(reader.conversationWith(identifier: ids.convActiveId) == wcdb.conversationWith(identifier: ids.convActiveId))
+            #expect(reader.conversationList().map(\.objectId) == [ids.convUpperId, ids.convActiveId])
+            #expect(reader.conversationWith(identifier: ids.convActiveId)?.title == "Rich V8 Thread")
             #expect(reader.conversationWith(identifier: ids.convRemovedId) == nil)
-            #expect(try reader.conversationActiveIdentifiers() == wcdb.conversationActiveIdentifiers())
+            #expect(try reader.conversationActiveIdentifiers() == Set([ids.convActiveId, ids.convUpperId]))
             let rSplit = try reader.conversationIdentifiersByRemoval()
-            let wSplit = try wcdb.conversationIdentifiersByRemoval()
-            #expect(rSplit.active == wSplit.active && rSplit.removed == wSplit.removed)
+            #expect(rSplit.active == Set([ids.convActiveId, ids.convUpperId]) && rSplit.removed == Set([ids.convRemovedId]))
 
-            #expect(reader.listMessages(within: ids.convActiveId) == wcdb.listMessages(within: ids.convActiveId))
+            #expect(reader.listMessages(within: ids.convActiveId).map(\.objectId) == [ids.msgUserId, ids.msgWebSearchId, ids.msgToolId, ids.msgAssistantId])
             let rAtts = reader.attachment(for: ids.msgUserId)
-            let wAtts = wcdb.attachment(for: ids.msgUserId)
-            #expect(rAtts.map(\.objectId) == wAtts.map(\.objectId))
-            #expect(rAtts.map(\.imageRepresentation) == wAtts.map(\.imageRepresentation))
-            #expect(rAtts.map(\.previewImageData) == wAtts.map(\.previewImageData))
-            #expect(rAtts.map(\.representedDocument) == wAtts.map(\.representedDocument))
+            #expect(rAtts.map(\.objectId) == [ids.att1Id, ids.att2Id])
+            #expect(rAtts[0].imageRepresentation == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]))
+            #expect(rAtts[0].previewImageData == Data([0x01, 0x02, 0x03]))
+            #expect(rAtts[1].representedDocument == "Attachment text payload")
             #expect(rAtts.allSatisfy { $0.data.isEmpty })
 
-            #expect(reader.cloudModelList() == wcdb.cloudModelList())
-            #expect(reader.cloudModel(with: ids.model1Id) == wcdb.cloudModel(with: ids.model1Id))
+            #expect(Set(reader.cloudModelList().map(\.objectId)) == Set([ids.model1Id, ids.model2Id]))
+            #expect(reader.cloudModel(with: ids.model1Id)?.name == "Alpha Responses")
             #expect(reader.cloudModel(with: ids.modelRemovedId) == nil)
 
-            #expect(reader.modelContextServerList().map(\.objectId) == wcdb.modelContextServerList().map(\.objectId))
+            #expect(reader.modelContextServerList().map(\.objectId) == [ids.mcp1Id])
             let rMCP = try #require(reader.modelContextServerWith(ids.mcp1Id))
-            let wMCP = try #require(wcdb.modelContextServerWith(ids.mcp1Id))
-            #expect(rMCP.name == wMCP.name && rMCP.header == wMCP.header && rMCP.lastConnected == wMCP.lastConnected && rMCP.connectionStatus == wMCP.connectionStatus && rMCP.capabilities == wMCP.capabilities && rMCP.toolsEnabled == wMCP.toolsEnabled)
+            #expect(rMCP.name == "Docs MCP" && rMCP.header == "Authorization: Bearer mcp-alpha" && rMCP.lastConnected == Self.baseDate.addingTimeInterval(42) && rMCP.connectionStatus == .connected && rMCP.capabilities == .init(["tools", "resources"]) && rMCP.toolsEnabled == .init(value: ["search": true, "fetch": false]))
             #expect(reader.modelContextServerWith(ids.mcpRemovedId) == nil)
 
-            #expect(reader.templateList() == wcdb.templateList())
-            #expect(reader.template(with: ids.tpl1Id) == wcdb.template(with: ids.tpl1Id))
+            #expect(reader.templateList().map(\.objectId) == [ids.tpl2Id, ids.tpl1Id])
+            #expect(reader.template(with: ids.tpl1Id)?.name == "Second By Sort")
             #expect(reader.template(with: ids.tplRemovedId) == nil)
 
             // 7. Zero mutation & zero sidecars in original folder
@@ -504,13 +517,12 @@ struct LegacySQLiteReaderTests {
             let dbURL = v1Dir.appendingPathComponent("database.db")
 
             do {
-                let db = Database(at: dbURL.path)
-                defer { db.close() }
-                try MigrationV0ToV1().migrate(db: db)
+                let seeder = try SQLiteTestSeeder(databaseDir: v1Dir, version: .v1)
+                defer { seeder.close() }
 
-                let model = CloudModelV1(
+                try seeder.insertV1CloudModel(
                     id: "v1-model-id",
-                    model_identifier: "gpt-4-turbo",
+                    modelIdentifier: "gpt-4-turbo",
                     creation: Self.baseDate,
                     endpoint: "https://v1.example.com/v1/chat/completions",
                     token: "v1-tok",
@@ -518,69 +530,28 @@ struct LegacySQLiteReaderTests {
                     capabilities: [.visual],
                     comment: "V1 model",
                 )
-                try db.insert(model, intoTable: CloudModelV1.tableName)
-
-                let mcp = ModelContextServerV1()
-                mcp.id = "v1-mcp-id"
-                mcp.name = "V1 MCP"
-                mcp.endpoint = "https://v1-mcp.example.com"
-                mcp.header = "Bearer v1-mcp"
-                mcp.toolsEnabled = .init(value: ["ping": true])
-                mcp.capabilities = .init(["tools"])
-                try db.insert(mcp, intoTable: ModelContextServerV1.tableName)
-
-                let conv = ConversationV1()
-                conv.id = 42
-                conv.title = "Ancient V1 Chat"
-                conv.creation = Self.baseDate.addingTimeInterval(100)
-                conv.isFavorite = true
-                conv.shouldAutoRename = false
-                try db.insert(conv, intoTable: ConversationV1.tableName)
-
-                let msg1 = MessageV1()
-                msg1.id = 101
-                msg1.conversationId = 42
-                msg1.creation = Self.baseDate.addingTimeInterval(105)
-                msg1.role = .user
-                msg1.document = "V1 question"
-                try db.insert(msg1, intoTable: MessageV1.tableName)
-
-                let msg2 = MessageV1()
-                msg2.id = 102
-                msg2.conversationId = 42
-                msg2.creation = Self.baseDate.addingTimeInterval(110)
-                msg2.role = .assistant
-                msg2.document = "V1 answer"
-                try db.insert(msg2, intoTable: MessageV1.tableName)
-
+                try seeder.insertV1MCPServer(
+                    id: "v1-mcp-id",
+                    name: "V1 MCP",
+                    endpoint: "https://v1-mcp.example.com",
+                    header: "Bearer v1-mcp",
+                    toolsEnabled: ["ping": true],
+                    capabilities: ["tools"],
+                )
+                try seeder.insertV1Conversation(
+                    id: 42,
+                    title: "Ancient V1 Chat",
+                    creation: Self.baseDate.addingTimeInterval(100),
+                    isFavorite: true,
+                    shouldAutoRename: false,
+                )
+                try seeder.insertV1Message(id: 101, conversationId: 42, creation: Self.baseDate.addingTimeInterval(105), role: .user, document: "V1 question")
+                try seeder.insertV1Message(id: 102, conversationId: 42, creation: Self.baseDate.addingTimeInterval(110), role: .assistant, document: "V1 answer")
                 // Orphan message belonging to non-existent conversation 999 must not leak into conv 42.
-                let orphanMsg = MessageV1()
-                orphanMsg.id = 103
-                orphanMsg.conversationId = 999
-                orphanMsg.creation = Self.baseDate.addingTimeInterval(112)
-                orphanMsg.role = .user
-                orphanMsg.document = "Orphan"
-                try db.insert(orphanMsg, intoTable: MessageV1.tableName)
-
-                let att1 = AttachmentV1()
-                att1.id = 7
-                att1.messageId = 101
-                att1.type = "text"
-                att1.name = "first.txt"
-                att1.storageSuffix = "txt"
-                att1.representedDocument = "First V1 doc"
-                try db.insert(att1, intoTable: AttachmentV1.tableName)
-
-                let att2 = AttachmentV1()
-                att2.id = 9
-                att2.messageId = 101
-                att2.type = "image"
-                att2.name = "second.png"
-                att2.storageSuffix = "png"
-                att2.imageRepresentation = Data([0x89, 0x50, 0x4E, 0x47])
-                try db.insert(att2, intoTable: AttachmentV1.tableName)
-
-                try db.insert(MemoryV1(content: "V1 memory ignored"), intoTable: MemoryV1.tableName)
+                try seeder.insertV1Message(id: 103, conversationId: 999, creation: Self.baseDate.addingTimeInterval(112), role: .user, document: "Orphan")
+                try seeder.insertV1Attachment(id: 7, messageId: 101, type: "text", name: "first.txt", storageSuffix: "txt", representedDocument: "First V1 doc")
+                try seeder.insertV1Attachment(id: 9, messageId: 101, type: "image", name: "second.png", storageSuffix: "png", imageRepresentation: Data([0x89, 0x50, 0x4E, 0x47]))
+                try seeder.insertV1Memory(content: "V1 memory ignored")
             }
 
             try Self.execSQLite(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], at: dbURL)
@@ -1165,11 +1136,11 @@ struct LegacySQLiteReaderTests {
         }
     }
 
-    // MARK: 8. Message Texts, Activity, Attachment Names & SyncSettings Decoupling (PR 3)
+    // MARK: 8. Message Texts, Activity, Attachment Names & SyncSettings Decoupling
 
     @Test
-    func `listMessageTexts, messageActivity, and attachmentNames match WCDB Storage with HiddenReplyFilter`() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LegacySQLiteTextParity-\(UUID().uuidString)", isDirectory: true)
+    func `listMessageTexts, messageActivity, and attachmentNames honor HiddenReplyFilter`() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LegacySQLiteTextFilter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -1180,71 +1151,76 @@ struct LegacySQLiteReaderTests {
 
         let convId: String
         let msgUserId: String
+        let msgReasoningOnlyId: String
+        let msgFailedId: String
         let msgImageOnlyId: String
+        let msgFinalId: String
         do {
-            let storage = try Storage.makeForTesting(databaseDir: root)
-            defer { storage.db.close() }
+            let seeder = try SQLiteTestSeeder(databaseDir: root)
+            defer { seeder.close() }
 
-            let conv = storage.conversationMake { $0.update(\.title, to: "Parity Text Chat") }
+            let conv = try seeder.conversationMake { $0.update(\.title, to: "Filter Text Chat") }
             convId = conv.id
 
-            let user = storage.makeMessage(with: conv.id) {
+            let user = try seeder.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .user)
                 $0.update(\.document, to: "Question with files")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1))
             }
             msgUserId = user.objectId
-            _ = storage.attachmentMake(with: user.objectId) {
+            _ = try seeder.attachmentMake(with: user.objectId) {
                 $0.update(\.type, to: "document")
                 $0.update(\.name, to: "notes.txt")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1.1))
             }
-            _ = storage.attachmentMake(with: user.objectId) {
+            _ = try seeder.attachmentMake(with: user.objectId) {
                 $0.update(\.type, to: "image")
                 $0.update(\.name, to: "   ")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1.2))
             }
-            let removedAtt = storage.attachmentMake(with: user.objectId) {
+            _ = try seeder.attachmentMake(with: user.objectId) {
                 $0.update(\.type, to: "document")
                 $0.update(\.name, to: "deleted.txt")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1.3))
+                $0.update(\.removed, to: true)
             }
-            try storage.db.update(
-                table: Attachment.tableName,
-                on: [Attachment.Properties.removed],
-                with: [true],
-                where: Attachment.Properties.objectId == removedAtt.objectId,
-            )
 
-            _ = storage.makeMessage(with: conv.id) {
+            let reasoningOnly = try seeder.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .assistant)
                 $0.update(\.document, to: "Thinking finished without output any content.")
                 $0.update(\.reasoningContent, to: "Deep thought process")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(2))
             }
-            _ = storage.makeMessage(with: conv.id) {
+            msgReasoningOnlyId = reasoningOnly.objectId
+
+            let failed = try seeder.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .assistant)
                 $0.update(\.document, to: "[FlowDown Error] HTTP 503")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(3))
             }
-            let imageOnly = storage.makeMessage(with: conv.id) {
+            msgFailedId = failed.objectId
+
+            let imageOnly = try seeder.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .assistant)
                 $0.update(\.document, to: "   ")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(4))
             }
             msgImageOnlyId = imageOnly.objectId
-            _ = storage.attachmentMake(with: imageOnly.objectId) {
+            _ = try seeder.attachmentMake(with: imageOnly.objectId) {
                 $0.update(\.type, to: "image")
                 $0.update(\.name, to: "chart.png")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(4.1))
             }
-            _ = storage.makeMessage(with: conv.id) {
+
+            let finalMsg = try seeder.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .assistant)
                 $0.update(\.document, to: "Final answer")
                 $0.update(\.reasoningContent, to: "Summary thought")
                 $0.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
             }
-            _ = storage.makeMessage(with: conv.id) {
+            msgFinalId = finalMsg.objectId
+
+            _ = try seeder.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .system)
                 $0.update(\.document, to: "System prompt")
                 $0.update(\.creation, to: Self.baseDate)
@@ -1252,34 +1228,72 @@ struct LegacySQLiteReaderTests {
         }
         try Self.execSQLite(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], at: root.appendingPathComponent("database.db"))
 
-        let wcdb = try Storage.makeForTesting(databaseDir: root, readOnly: true)
-        defer { wcdb.closeForTesting() }
-
-        let wcdbOpensBefore = Storage.wcdbOpenCount
         let reader = LegacySQLiteReader(databaseDir: root)
         defer { reader.close() }
 
         let roles: Set<Message.Role> = [.user, .assistant]
-        for includesReasoning in [false, true] {
-            for hiding: HiddenReplyFilter? in [nil, filter] {
-                let expected = wcdb.listMessageTexts(within: convId, roles: roles, includesReasoning: includesReasoning, hiding: hiding)
-                let actual = reader.listMessageTexts(within: convId, roles: roles, includesReasoning: includesReasoning, hiding: hiding)
-                #expect(actual == expected, "listMessageTexts parity (reasoning=\(includesReasoning), filtered=\(hiding != nil))")
-            }
-        }
-        for hiding: HiddenReplyFilter? in [nil, filter] {
-            let expected = wcdb.messageActivity(roles: roles, hiding: hiding)
-            let actual = reader.messageActivity(roles: roles, hiding: hiding)
-            #expect(actual == expected, "messageActivity parity (filtered=\(hiding != nil))")
-        }
-        let expectedNames = wcdb.attachmentNames(forMessages: [msgUserId, msgImageOnlyId])
+
+        // Unfiltered returns all 5 user/assistant messages; reasoning populated only when includesReasoning == true.
+        let unfilteredWithReasoning = reader.listMessageTexts(within: convId, roles: roles, includesReasoning: true, hiding: nil)
+        #expect(unfilteredWithReasoning.map(\.id) == [msgUserId, msgReasoningOnlyId, msgFailedId, msgImageOnlyId, msgFinalId])
+        #expect(unfilteredWithReasoning[1].reasoningContent == "Deep thought process")
+        let unfilteredNoReasoning = reader.listMessageTexts(within: convId, roles: roles, includesReasoning: false, hiding: nil)
+        #expect(unfilteredNoReasoning.map(\.id) == [msgUserId, msgReasoningOnlyId, msgFailedId, msgImageOnlyId, msgFinalId])
+        #expect(unfilteredNoReasoning.allSatisfy { $0.reasoningContent.isEmpty })
+
+        // Filtered WITH reasoning hides failed reply, keeps placeholder+reasoning (with blanked document), keeps image-only reply.
+        let filteredWithReasoning = reader.listMessageTexts(within: convId, roles: roles, includesReasoning: true, hiding: filter)
+        #expect(filteredWithReasoning.map(\.id) == [msgUserId, msgReasoningOnlyId, msgImageOnlyId, msgFinalId])
+        #expect(filteredWithReasoning[1].document.isEmpty && filteredWithReasoning[1].reasoningContent == "Deep thought process")
+        #expect(filteredWithReasoning[2].document.isEmpty)
+
+        // Filtered WITHOUT reasoning hides both failed and placeholder-only replies, keeping user, image-only, and final.
+        let filteredNoReasoning = reader.listMessageTexts(within: convId, roles: roles, includesReasoning: false, hiding: filter)
+        #expect(filteredNoReasoning.map(\.id) == [msgUserId, msgImageOnlyId, msgFinalId])
+
+        let unfilteredActivity = reader.messageActivity(roles: roles, hiding: nil)
+        #expect(unfilteredActivity[convId]?.messageCount == 5)
+        #expect(unfilteredActivity[convId]?.latestMessage == Self.baseDate.addingTimeInterval(5))
+        let filteredActivity = reader.messageActivity(roles: roles, hiding: filter)
+        #expect(filteredActivity[convId]?.messageCount == 3)
+        #expect(filteredActivity[convId]?.latestMessage == Self.baseDate.addingTimeInterval(5))
+
         let actualNames = reader.attachmentNames(forMessages: [msgUserId, msgImageOnlyId])
-        #expect(actualNames == expectedNames)
         #expect(actualNames[msgUserId] == ["notes.txt", "image"])
         #expect(actualNames[msgImageOnlyId] == ["chart.png"])
+    }
 
-        // Zero additional WCDB opens occurred while querying via LegacySQLiteReader.
-        #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
+    @Test
+    func `activeSnapshotDirectoryNames protects live WAL snapshot folder until reader closes`() throws {
+        try StorageTestSupport.withTemporaryDirectory { root in
+            let walDir = root.appendingPathComponent("ProtectedWAL", isDirectory: true)
+            let seeder = try SQLiteTestSeeder(databaseDir: walDir)
+            try seeder.exec("PRAGMA journal_mode = WAL")
+            try seeder.exec("PRAGMA wal_autocheckpoint = 0")
+            let conv = try seeder.conversationMake { $0.update(\.title, to: "Live WAL Protection") }
+            // Keep uncheckpointed WAL on disk by copying before closing (or leaving WAL uncheckpointed).
+            let walCopyDir = root.appendingPathComponent("ProtectedWALCopy", isDirectory: true)
+            try FileManager.default.createDirectory(at: walCopyDir, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: seeder.databaseLocation, to: walCopyDir.appendingPathComponent("database.db"))
+            let walSrc = URL(fileURLWithPath: seeder.databaseLocation.path + "-wal")
+            if FileManager.default.fileExists(atPath: walSrc.path) {
+                try FileManager.default.copyItem(at: walSrc, to: walCopyDir.appendingPathComponent("database.db-wal"))
+            }
+            seeder.close()
+
+            let reader = LegacySQLiteReader(databaseDir: walCopyDir)
+            #expect(reader.conversationList().map(\.id) == [conv.id])
+            #expect(reader.usedSnapshotCopy)
+            let snapDir = try #require(reader.activeSnapshotDirectoryURL)
+            let snapName = snapDir.lastPathComponent
+            #expect(LegacySQLiteReader.activeSnapshotDirectoryNames.contains(snapName))
+            #expect(LegacySQLiteReader.isProtectedTemporaryDirectory(snapName))
+            #expect(!LegacySQLiteReader.isProtectedTemporaryDirectory("unrelated-temp-dir"))
+
+            reader.close()
+            #expect(!LegacySQLiteReader.activeSnapshotDirectoryNames.contains(snapName))
+            #expect(!LegacySQLiteReader.isProtectedTemporaryDirectory(snapName))
+        }
     }
 
     @Test

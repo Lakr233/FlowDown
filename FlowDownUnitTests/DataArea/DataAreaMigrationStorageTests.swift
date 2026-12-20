@@ -5,7 +5,6 @@ import os
 import Security
 @testable import Storage
 import Testing
-import WCDBSwift
 
 /// Step 3, commit 7 (Storage-layer migration orchestrator & read-only CloudKit pull tests):
 /// 1. Two devices migrating the same legacy `Objects.db` produce byte-identical data areas, zero diff on cross-merge,
@@ -30,9 +29,9 @@ struct DataAreaMigrationStorageTests {
     private static let baseDate = Date(timeIntervalSince1970: 1_765_000_000)
 
     /// Deterministic SHA-256 hex digest of a SQLite database file and its WAL (if present).
-    private static func sqliteFileDigests(for storage: Storage) -> [String: String] {
+    private static func sqliteFileDigests(for reader: LegacySQLiteReader) -> [String: String] {
         var result: [String: String] = [:]
-        let mainURL = storage.databaseLocation
+        let mainURL = reader.databaseLocation
         let walURL = URL(fileURLWithPath: mainURL.path + "-wal")
         for url in [mainURL, walURL] {
             if let data = try? Data(contentsOf: url) {
@@ -60,9 +59,9 @@ struct DataAreaMigrationStorageTests {
         let attachmentBytes: Data
     }
 
-    /// Populates a standalone legacy `Storage` with deterministic IDs, timestamps, models, MCP servers,
+    /// Populates a standalone legacy `Objects.db` with deterministic IDs, timestamps, models, MCP servers,
     /// chat templates, conversations, messages, attachments, and soft-deleted rows.
-    private static func seedLegacyStorage(_ storage: Storage) throws -> SeededLegacyIDs {
+    private static func seedLegacyStorage(_ seeder: SQLiteTestSeeder) throws -> SeededLegacyIDs {
         let modelWithSecretId = "11111111-1111-4111-8111-111111111111"
         let modelKeylessId = "22222222-2222-4222-8222-222222222222"
         let deletedModelId = "33333333-3333-4333-8333-333333333333"
@@ -92,7 +91,7 @@ struct DataAreaMigrationStorageTests {
             response_format: .chatCompletions,
         )
         modelWithSecret.update(\.modified, to: baseDate.addingTimeInterval(20))
-        try storage.db.insert(modelWithSecret, intoTable: CloudModel.tableName)
+        try seeder.insert(modelWithSecret)
 
         let modelKeyless = CloudModel(
             deviceId: "legacy-device",
@@ -110,7 +109,7 @@ struct DataAreaMigrationStorageTests {
             response_format: .chatCompletions,
         )
         modelKeyless.update(\.modified, to: baseDate.addingTimeInterval(35))
-        try storage.db.insert(modelKeyless, intoTable: CloudModel.tableName)
+        try seeder.insert(modelKeyless)
 
         let deletedModel = CloudModel(
             deviceId: "legacy-device",
@@ -123,7 +122,7 @@ struct DataAreaMigrationStorageTests {
         )
         deletedModel.update(\.modified, to: baseDate.addingTimeInterval(45))
         deletedModel.update(\.removed, to: true)
-        try storage.db.insert(deletedModel, intoTable: CloudModel.tableName)
+        try seeder.insert(deletedModel)
 
         let mcp = ModelContextServer(
             name: "Docs MCP",
@@ -141,14 +140,14 @@ struct DataAreaMigrationStorageTests {
         mcp.update(\.objectId, to: mcpWithHeaderId)
         mcp.update(\.creation, to: baseDate.addingTimeInterval(50))
         mcp.update(\.modified, to: baseDate.addingTimeInterval(55))
-        try storage.db.insert(mcp, intoTable: ModelContextServer.tableName)
+        try seeder.insert(mcp)
 
         let deletedMCP = ModelContextServer(name: "Old MCP", endpoint: "https://old.example.com/sse")
         deletedMCP.update(\.objectId, to: deletedMCPId)
         deletedMCP.update(\.creation, to: baseDate.addingTimeInterval(60))
         deletedMCP.update(\.modified, to: baseDate.addingTimeInterval(65))
         deletedMCP.update(\.removed, to: true)
-        try storage.db.insert(deletedMCP, intoTable: ModelContextServer.tableName)
+        try seeder.insert(deletedMCP)
 
         let tpl = ChatTemplateRecord(
             deviceId: "legacy-device",
@@ -161,7 +160,7 @@ struct DataAreaMigrationStorageTests {
             creation: baseDate.addingTimeInterval(70),
         )
         tpl.markModified(baseDate.addingTimeInterval(75))
-        try storage.db.insert(tpl, intoTable: ChatTemplateRecord.tableName)
+        try seeder.insert(tpl)
 
         let deletedTpl = ChatTemplateRecord(
             deviceId: "legacy-device",
@@ -173,7 +172,7 @@ struct DataAreaMigrationStorageTests {
         )
         deletedTpl.update(\.removed, to: true)
         deletedTpl.markModified(baseDate.addingTimeInterval(85))
-        try storage.db.insert(deletedTpl, intoTable: ChatTemplateRecord.tableName)
+        try seeder.insert(deletedTpl)
 
         let attachmentBytes = Data("hello-attachment-binary-payload-v1".utf8)
         let middleUserMsgId = "b1111111-1111-4111-8111-111111111111"
@@ -186,7 +185,7 @@ struct DataAreaMigrationStorageTests {
         oldest.update(\.creation, to: baseDate.addingTimeInterval(100))
         oldest.update(\.modified, to: baseDate.addingTimeInterval(110))
         oldest.update(\.shouldAutoRename, to: false)
-        try storage.db.insert(oldest, intoTable: Conversation.tableName)
+        try seeder.insert(oldest)
 
         let oldestMsg = Message(deviceId: "legacy-device")
         oldestMsg.update(\.objectId, to: "c1111111-1111-4111-8111-111111111111")
@@ -195,7 +194,7 @@ struct DataAreaMigrationStorageTests {
         oldestMsg.update(\.document, to: "First legacy question")
         oldestMsg.update(\.creation, to: baseDate.addingTimeInterval(105))
         oldestMsg.update(\.modified, to: baseDate.addingTimeInterval(105))
-        try storage.db.insert(oldestMsg, intoTable: Message.tableName)
+        try seeder.insert(oldestMsg)
 
         let middle = Conversation(deviceId: "legacy-device")
         middle.update(\.objectId, to: middleConvId)
@@ -204,7 +203,7 @@ struct DataAreaMigrationStorageTests {
         middle.update(\.creation, to: baseDate.addingTimeInterval(200))
         middle.update(\.modified, to: baseDate.addingTimeInterval(250))
         middle.update(\.shouldAutoRename, to: false)
-        try storage.db.insert(middle, intoTable: Conversation.tableName)
+        try seeder.insert(middle)
 
         let mUser = Message(deviceId: "legacy-device")
         mUser.update(\.objectId, to: middleUserMsgId)
@@ -213,7 +212,7 @@ struct DataAreaMigrationStorageTests {
         mUser.update(\.document, to: "Inspect attached notes")
         mUser.update(\.creation, to: baseDate.addingTimeInterval(210))
         mUser.update(\.modified, to: baseDate.addingTimeInterval(210))
-        try storage.db.insert(mUser, intoTable: Message.tableName)
+        try seeder.insert(mUser)
 
         let att = Attachment(deviceId: "legacy-device")
         att.update(\.objectId, to: "b3333333-3333-4333-8333-333333333333")
@@ -225,7 +224,7 @@ struct DataAreaMigrationStorageTests {
         att.update(\.representedDocument, to: "")
         att.update(\.creation, to: baseDate.addingTimeInterval(210))
         att.update(\.modified, to: baseDate.addingTimeInterval(210))
-        try storage.db.insert(att, intoTable: Attachment.tableName)
+        try seeder.insert(att)
 
         let mAssistant = Message(deviceId: "legacy-device")
         mAssistant.update(\.objectId, to: middleAssistantMsgId)
@@ -235,7 +234,7 @@ struct DataAreaMigrationStorageTests {
         mAssistant.update(\.document, to: "The attachment contains the expected payload.")
         mAssistant.update(\.creation, to: baseDate.addingTimeInterval(220))
         mAssistant.update(\.modified, to: baseDate.addingTimeInterval(220))
-        try storage.db.insert(mAssistant, intoTable: Message.tableName)
+        try seeder.insert(mAssistant)
 
         let newest = Conversation(deviceId: "legacy-device")
         newest.update(\.objectId, to: newestConvId)
@@ -243,7 +242,7 @@ struct DataAreaMigrationStorageTests {
         newest.update(\.creation, to: baseDate.addingTimeInterval(300))
         newest.update(\.modified, to: baseDate.addingTimeInterval(320))
         newest.update(\.shouldAutoRename, to: false)
-        try storage.db.insert(newest, intoTable: Conversation.tableName)
+        try seeder.insert(newest)
 
         let newestMsg = Message(deviceId: "legacy-device")
         newestMsg.update(\.objectId, to: "a1111111-1111-4111-8111-111111111111")
@@ -252,7 +251,7 @@ struct DataAreaMigrationStorageTests {
         newestMsg.update(\.document, to: "Newest prompt")
         newestMsg.update(\.creation, to: baseDate.addingTimeInterval(310))
         newestMsg.update(\.modified, to: baseDate.addingTimeInterval(310))
-        try storage.db.insert(newestMsg, intoTable: Message.tableName)
+        try seeder.insert(newestMsg)
 
         let deletedConv = Conversation(deviceId: "legacy-device")
         deletedConv.update(\.objectId, to: deletedConvId)
@@ -260,7 +259,7 @@ struct DataAreaMigrationStorageTests {
         deletedConv.update(\.creation, to: baseDate.addingTimeInterval(150))
         deletedConv.update(\.modified, to: baseDate.addingTimeInterval(180))
         deletedConv.update(\.removed, to: true)
-        try storage.db.insert(deletedConv, intoTable: Conversation.tableName)
+        try seeder.insert(deletedConv)
 
         return SeededLegacyIDs(
             modelWithSecretId: modelWithSecretId,
@@ -308,9 +307,9 @@ struct DataAreaMigrationStorageTests {
             try? FileManager.default.removeItem(at: dbDirB)
         }
 
-        let seeded = try Storage.makeForTesting(name: "LegacySeed", databaseDir: dbDirA)
+        let seeded = try SQLiteTestSeeder(databaseDir: dbDirA)
         let ids = try Self.seedLegacyStorage(seeded)
-        seeded.closeForTesting()
+        try seeded.checkpointAndClose()
         try FileManager.default.copyItem(at: dbDirA, to: dbDirB)
 
         let sentinelKey = "FlowDownSyncEngineState"
@@ -325,24 +324,15 @@ struct DataAreaMigrationStorageTests {
             }
         }
 
-        let storageA = try Storage.makeForTesting(name: "DeviceA", databaseDir: dbDirA)
-        let storageB = try Storage.makeForTesting(name: "DeviceB", databaseDir: dbDirB)
+        let readerA = LegacySQLiteReader(databaseDir: dbDirA)
+        let readerB = LegacySQLiteReader(databaseDir: dbDirB)
         defer {
-            storageA.closeForTesting()
-            storageB.closeForTesting()
+            readerA.close()
+            readerB.close()
         }
 
-        let digestsBeforeA = Self.sqliteFileDigests(for: storageA)
-        let digestsBeforeB = Self.sqliteFileDigests(for: storageB)
-        let mutatingSQL = DataAreaNotes<String>()
-        storageA.traceStatements { _, sql in
-            let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE")
-                || upper.hasPrefix("REPLACE") || upper.hasPrefix("DROP") || upper.hasPrefix("ALTER")
-            {
-                mutatingSQL.add(sql)
-            }
-        }
+        let digestsBeforeA = Self.sqliteFileDigests(for: readerA)
+        let digestsBeforeB = Self.sqliteFileDigests(for: readerB)
 
         let sandboxA = try Sandbox("mig-device-a")
         let sandboxB = try Sandbox("mig-device-b")
@@ -362,14 +352,14 @@ struct DataAreaMigrationStorageTests {
         config.skipLegacyCloudPull = true
 
         let orchestratorA = DataAreaMigrationOrchestrator(
-            storage: storageA,
+            legacyReader: readerA,
             area: areaA,
             migrationStateURL: MigrationStateStore.fileURL(for: areaA),
             secretStore: SecretStore(backend: keychainA),
             onConversationMigrated: { id, _ in migratedOrder.add(id.lowercased()) },
         )
         let orchestratorB = DataAreaMigrationOrchestrator(
-            storage: storageB,
+            legacyReader: readerB,
             area: areaB,
             migrationStateURL: MigrationStateStore.fileURL(for: areaB),
             secretStore: SecretStore(backend: keychainB),
@@ -430,10 +420,10 @@ struct DataAreaMigrationStorageTests {
         // `Local/migration.json` exists strictly under `Local/`, never inside the data area.
         #expect(F.exists(MigrationStateStore.fileURL(for: areaA)))
 
-        // `Objects.db` SHA-256 unchanged, zero mutating SQL, `FlowDownSyncEngineState` untouched!
-        #expect(Self.sqliteFileDigests(for: storageA) == digestsBeforeA)
-        #expect(Self.sqliteFileDigests(for: storageB) == digestsBeforeB)
-        #expect(mutatingSQL.all.isEmpty)
+        // `Objects.db` SHA-256 unchanged, zero sidecars, `FlowDownSyncEngineState` untouched!
+        #expect(Self.sqliteFileDigests(for: readerA) == digestsBeforeA)
+        #expect(Self.sqliteFileDigests(for: readerB) == digestsBeforeB)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dbDirA.path).sorted() == ["database.db"])
         #expect(UserDefaults.standard.data(forKey: sentinelKey) == sentinelBytes)
     }
 
@@ -484,10 +474,12 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "CKMerge", databaseDir: dbDir)
-        let ids = try Self.seedLegacyStorage(storage)
-        defer { storage.closeForTesting() }
-        let digestsBefore = Self.sqliteFileDigests(for: storage)
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        let ids = try Self.seedLegacyStorage(seeder)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
+        let digestsBefore = Self.sqliteFileDigests(for: reader)
 
         let remoteConvId = "f1111111-1111-4111-8111-111111111111"
         let remoteModelId = "f2222222-2222-4222-8222-222222222222"
@@ -596,7 +588,7 @@ struct DataAreaMigrationStorageTests {
 
         // Device A runs online right away.
         let orchestratorA = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaA,
             migrationStateURL: MigrationStateStore.fileURL(for: areaA),
             secretStore: SecretStore(backend: keychainA),
@@ -610,7 +602,7 @@ struct DataAreaMigrationStorageTests {
 
         // Device B runs offline on Launch 1.
         let orchestratorB1 = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaB,
             migrationStateURL: MigrationStateStore.fileURL(for: areaB),
             secretStore: SecretStore(backend: keychainB),
@@ -631,7 +623,7 @@ struct DataAreaMigrationStorageTests {
         // Device B comes online on Launch 2 and automatically retries the deferred pull.
         isDeviceBOnline.withLock { $0 = true }
         let orchestratorB2 = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaB,
             migrationStateURL: MigrationStateStore.fileURL(for: areaB),
             secretStore: SecretStore(backend: keychainB),
@@ -682,7 +674,7 @@ struct DataAreaMigrationStorageTests {
         #expect(Set(snapshotA.keys) == Set(snapshotB.keys))
 
         // 5. `Objects.db` was NEVER modified even when pulling CloudKit deltas!
-        #expect(Self.sqliteFileDigests(for: storage) == digestsBefore)
+        #expect(Self.sqliteFileDigests(for: reader) == digestsBefore)
     }
 
     // MARK: 3. Mid-Migration Crash / Fault Injection Equivalence (Ato 5817 #4)
@@ -693,9 +685,11 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "CrashTest", databaseDir: dbDir)
-        _ = try Self.seedLegacyStorage(storage)
-        defer { storage.closeForTesting() }
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        _ = try Self.seedLegacyStorage(seeder)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         var config = DataAreaMigrationOrchestrator.Configuration()
         config.skipLegacyCloudPull = true
@@ -706,7 +700,7 @@ struct DataAreaMigrationStorageTests {
         let baselineArea = try baselineSandbox.setup(baselineSandbox.environment(iCloud: false, syncEnabled: false)).area
         let totalSeenItems = OSAllocatedUnfairLock(initialState: 0)
         let baselineOrchestrator = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: baselineArea,
             migrationStateURL: MigrationStateStore.fileURL(for: baselineArea),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -729,7 +723,7 @@ struct DataAreaMigrationStorageTests {
 
             struct SimulatedCrash: Error {}
             let crashedOrchestrator = DataAreaMigrationOrchestrator(
-                storage: storage,
+                legacyReader: reader,
                 area: area,
                 migrationStateURL: MigrationStateStore.fileURL(for: area),
                 secretStore: SecretStore(backend: keychain),
@@ -750,7 +744,7 @@ struct DataAreaMigrationStorageTests {
 
             // Restart cleanly on the exact same data area and checkpoint file.
             let resumeOrchestrator = DataAreaMigrationOrchestrator(
-                storage: storage,
+                legacyReader: reader,
                 area: area,
                 migrationStateURL: MigrationStateStore.fileURL(for: area),
                 secretStore: SecretStore(backend: keychain),
@@ -774,9 +768,11 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "RootChangeTest", databaseDir: dbDir)
-        _ = try Self.seedLegacyStorage(storage)
-        defer { storage.closeForTesting() }
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        _ = try Self.seedLegacyStorage(seeder)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         let sandbox = try Sandbox("mig-root-change")
         defer { sandbox.finish() }
@@ -789,7 +785,7 @@ struct DataAreaMigrationStorageTests {
         config.skipLegacyCloudPull = true
 
         let orchestratorA = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaA,
             migrationStateURL: MigrationStateStore.fileURL(for: areaA),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -809,7 +805,7 @@ struct DataAreaMigrationStorageTests {
 
         // Restart cleanly on areaB -> completes byte-identically to uninterrupted migration.
         let orchestratorB = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaB,
             migrationStateURL: MigrationStateStore.fileURL(for: areaB),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -825,7 +821,7 @@ struct DataAreaMigrationStorageTests {
         defer { referenceSandbox.finish() }
         let referenceArea = try referenceSandbox.setup(referenceSandbox.environment(iCloud: false, syncEnabled: false)).area
         let refResult = try await DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: referenceArea,
             migrationStateURL: MigrationStateStore.fileURL(for: referenceArea),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -842,9 +838,11 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "TombstoneTest", databaseDir: dbDir)
-        let ids = try Self.seedLegacyStorage(storage)
-        defer { storage.closeForTesting() }
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        let ids = try Self.seedLegacyStorage(seeder)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         let sandbox = try Sandbox("mig-tombstones")
         defer { sandbox.finish() }
@@ -877,7 +875,7 @@ struct DataAreaMigrationStorageTests {
         config.skipLegacyCloudPull = true
 
         let orchestrator = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: area,
             migrationStateURL: MigrationStateStore.fileURL(for: area),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -926,47 +924,52 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "KeychainTest", databaseDir: dbDir)
-        defer { storage.closeForTesting() }
-
         let keylessId = "10101010-1010-4010-8010-101010101010"
         let secretModelId = "20202020-2020-4020-8020-202020202020"
 
-        let keyless = CloudModel(
-            deviceId: "dev",
-            objectId: keylessId,
-            model_identifier: "ollama-llama",
-            creation: Self.baseDate.addingTimeInterval(10),
-            endpoint: "http://localhost:11434/v1/chat/completions",
-            token: "",
-            name: "Ollama Local",
-        )
-        try storage.cloudModelPut(keyless)
+        do {
+            let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+            defer { seeder.close() }
 
-        let keyed = CloudModel(
-            deviceId: "dev",
-            objectId: secretModelId,
-            model_identifier: "gpt-4o",
-            creation: Self.baseDate.addingTimeInterval(20),
-            endpoint: "https://api.example.com/v1/chat/completions",
-            token: "demo-secret-retry-value",
-            name: "Keyed Cloud",
-        )
-        try storage.cloudModelPut(keyed)
+            let keyless = CloudModel(
+                deviceId: "dev",
+                objectId: keylessId,
+                model_identifier: "ollama-llama",
+                creation: Self.baseDate.addingTimeInterval(10),
+                endpoint: "http://localhost:11434/v1/chat/completions",
+                token: "",
+                name: "Ollama Local",
+            )
+            try seeder.insert(keyless)
 
-        // Insert a legacy model with a dirty empty objectId directly.
-        let dirtyModel = CloudModel(
-            deviceId: "dev",
-            objectId: "",
-            model_identifier: "dirty-model-id",
-            creation: Self.baseDate.addingTimeInterval(30),
-            endpoint: "https://dirty.example.com/v1/chat/completions",
-            token: "",
-            name: "Dirty Empty ID Model",
-        )
-        try storage.db.insert(dirtyModel, intoTable: CloudModel.tableName)
+            let keyed = CloudModel(
+                deviceId: "dev",
+                objectId: secretModelId,
+                model_identifier: "gpt-4o",
+                creation: Self.baseDate.addingTimeInterval(20),
+                endpoint: "https://api.example.com/v1/chat/completions",
+                token: "demo-secret-retry-value",
+                name: "Keyed Cloud",
+            )
+            try seeder.insert(keyed)
 
-        let digestsBefore = Self.sqliteFileDigests(for: storage)
+            // Insert a legacy model with a dirty empty objectId directly.
+            let dirtyModel = CloudModel(
+                deviceId: "dev",
+                objectId: "",
+                model_identifier: "dirty-model-id",
+                creation: Self.baseDate.addingTimeInterval(30),
+                endpoint: "https://dirty.example.com/v1/chat/completions",
+                token: "",
+                name: "Dirty Empty ID Model",
+            )
+            try seeder.insert(dirtyModel)
+            try seeder.checkpointAndClose()
+        }
+
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
+        let digestsBefore = Self.sqliteFileDigests(for: reader)
 
         let sandboxA = try Sandbox("mig-keychain-a")
         let sandboxB = try Sandbox("mig-keychain-b")
@@ -985,7 +988,7 @@ struct DataAreaMigrationStorageTests {
 
         // Launch 1 with Keychain locked: `.fdmodel` still writes with `hasSecret = true`, failure logged in `Local/secret-failures.json`.
         let orchA1 = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaA,
             migrationStateURL: MigrationStateStore.fileURL(for: areaA),
             secretStore: SecretStore(backend: backendA),
@@ -1013,7 +1016,7 @@ struct DataAreaMigrationStorageTests {
         // Launch 2 with Keychain unlocked: automatically recovers and clears `Local/secret-failures.json`.
         backendA.forcedWriteError = nil
         let orchA2 = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaA,
             migrationStateURL: MigrationStateStore.fileURL(for: areaA),
             secretStore: SecretStore(backend: backendA),
@@ -1025,7 +1028,7 @@ struct DataAreaMigrationStorageTests {
 
         // Second device migrates the same DB -> deterministic repaired UUID produces identical `.fdmodel` filename & bytes!
         let orchB = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: areaB,
             migrationStateURL: MigrationStateStore.fileURL(for: areaB),
             secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -1034,7 +1037,7 @@ struct DataAreaMigrationStorageTests {
         #expect(Sandbox.snapshot(of: areaA.rootURL) == Sandbox.snapshot(of: areaB.rootURL))
 
         // `Objects.db` was never mutated even to repair the empty `objectId`.
-        #expect(Self.sqliteFileDigests(for: storage) == digestsBefore)
+        #expect(Self.sqliteFileDigests(for: reader) == digestsBefore)
     }
 
     // MARK: 7. Failed Item Retry Cap (1 -> 2 -> 3, Skipped on Launch 4) & Manual Recovery
@@ -1045,9 +1048,11 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "RetryCapTest", databaseDir: dbDir)
-        let ids = try Self.seedLegacyStorage(storage)
-        defer { storage.closeForTesting() }
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        let ids = try Self.seedLegacyStorage(seeder)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         let sandbox = try Sandbox("mig-retry-cap")
         defer { sandbox.finish() }
@@ -1063,7 +1068,7 @@ struct DataAreaMigrationStorageTests {
 
         func makeOrchestrator() -> DataAreaMigrationOrchestrator {
             DataAreaMigrationOrchestrator(
-                storage: storage,
+                legacyReader: reader,
                 area: area,
                 migrationStateURL: stateURL,
                 secretStore: SecretStore(backend: FakeKeychainBackend()),
@@ -1121,9 +1126,11 @@ struct DataAreaMigrationStorageTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
 
-        let storage = try Storage.makeForTesting(name: "CorruptJSONTest", databaseDir: dbDir)
-        _ = try Self.seedLegacyStorage(storage)
-        defer { storage.closeForTesting() }
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        _ = try Self.seedLegacyStorage(seeder)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: dbDir)
+        defer { reader.close() }
 
         let sandbox = try Sandbox("mig-corrupt-json")
         defer { sandbox.finish() }
@@ -1137,7 +1144,7 @@ struct DataAreaMigrationStorageTests {
         var config = DataAreaMigrationOrchestrator.Configuration()
         config.skipLegacyCloudPull = true
         let orchestrator = DataAreaMigrationOrchestrator(
-            storage: storage,
+            legacyReader: reader,
             area: area,
             migrationStateURL: stateURL,
             secretStore: SecretStore(backend: FakeKeychainBackend()),

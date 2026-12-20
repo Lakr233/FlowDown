@@ -4,7 +4,6 @@ import Combine
 import Foundation
 import KWWKAgent
 import KWWKAI
-import MarkdownParser
 @testable import Storage
 import Testing
 import UIKit
@@ -329,15 +328,20 @@ struct FDConvReviewEightTests {
         #expect(existing.packages.isEmpty && existing.parents.isEmpty, "a folder that was there is not made")
     }
 
-    /// `isSnapshot` compares the copy's document nodes with the row's, not only how many there are.
+    /// `isSnapshot` detects changes to row fields such as document content and metadata.
     @Test
-    func `a copy whose document nodes changed is not a snapshot of the row`() {
+    func `a copy whose document or metadata changed is not a snapshot of the row`() {
         let row = FDConvDisplayRows.makeRow(id: "row", conversationId: "conversation", role: .assistant, creation: Date(timeIntervalSince1970: 0))
-        row.documentNodes = [.codeBlock(fenceInfo: nil, content: "one")]
+        row.document = "one"
+        row.metadata = Data(#"{"k":"a"}"#.utf8)
         let copy = FDConvDisplayRows.snapshot(of: row)
         #expect(FDConvDisplayRows.isSnapshot(copy, of: row))
-        row.documentNodes = [.codeBlock(fenceInfo: nil, content: "two")]
-        #expect(row.documentNodes.count == copy.documentNodes.count)
+        row.document = "two"
+        #expect(row.document.count == copy.document.count)
+        #expect(!FDConvDisplayRows.isSnapshot(copy, of: row))
+        row.document = "one"
+        #expect(FDConvDisplayRows.isSnapshot(copy, of: row))
+        row.metadata = Data(#"{"k":"b"}"#.utf8)
         #expect(!FDConvDisplayRows.isSnapshot(copy, of: row))
     }
 
