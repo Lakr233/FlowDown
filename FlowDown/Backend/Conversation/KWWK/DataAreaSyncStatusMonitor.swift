@@ -134,7 +134,7 @@ final class DataAreaSyncStatusMonitor {
     let unreadableSummary = CurrentValueSubject<DataAreaUnreadableSummary, Never>(.empty)
 
     /// Injectable probes for deterministic unit testing without live iCloud or CloudKit entitlements.
-    var syncEnabledProvider: @Sendable () -> Bool = { SyncEngine.isSyncEnabled }
+    var syncEnabledProvider: @Sendable () -> Bool = { SyncSettings.isSyncEnabled }
     var activeAreaProvider: @Sendable () -> (any DataArea)? = {
         SmallFilesCoordinator.shared.activeArea ?? FDConvDataArea.activeArea
     }
@@ -273,7 +273,7 @@ final class DataAreaSyncStatusMonitor {
         autoSwitchTask = nil
         isSwitching = false
         refreshGeneration += 1
-        syncEnabledProvider = { SyncEngine.isSyncEnabled }
+        syncEnabledProvider = { SyncSettings.isSyncEnabled }
         activeAreaProvider = { SmallFilesCoordinator.shared.activeArea ?? FDConvDataArea.activeArea }
         environmentProvider = { syncEnabled in FDConvDataArea.currentEnvironment(syncEnabled: syncEnabled) }
         accountStatusProbe = nil

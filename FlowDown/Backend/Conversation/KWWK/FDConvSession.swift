@@ -349,16 +349,16 @@ final class FDConvSession: @unchecked Sendable {
         init(_ opening: Opening) { self.opening = opening }
     }
 
-    /// The database, handed to the conversation's queue, where a first open converts the conversation's rows (read only).
-    private final class StorageBox: @unchecked Sendable {
-        let storage: Storage
-        init(_ storage: Storage) { self.storage = storage }
+    /// The legacy database reader handed to the conversation's queue, where a first open converts the conversation's rows (read only).
+    private final class LegacyReaderBox: @unchecked Sendable {
+        let reader: any LegacyDatabaseReading
+        init(_ reader: any LegacyDatabaseReading) { self.reader = reader }
     }
 
     private func startOpening(creation: Date, packageRelativePath: String?) {
         let id = conversationId
         let models = Self.localModelNames()
-        let storage = StorageBox(sdb)
+        let reader = LegacyReaderBox(legacyDB)
         let started = Date()
         let allowsCreatingPackage = !Self.hasDuplicateState(id)
         let closedState = closedState
@@ -371,7 +371,7 @@ final class FDConvSession: @unchecked Sendable {
             }
             let box = OpeningBox(Self.openOnQueue(
                 conversationId: id, creation: creation, packageRelativePath: packageRelativePath,
-                storage: storage.storage, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
+                storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
             ))
             guard !closedState.withLock({ $0 }) else { return }
             DispatchQueue.main.async { [weak self] in
@@ -387,7 +387,7 @@ final class FDConvSession: @unchecked Sendable {
     /// attachments its rows show, so they show at once.
     static func openOnQueue(
         conversationId id: Conversation.ID, creation: Date, packageRelativePath: String?,
-        storage: Storage, localModels: [String: String], allowsCreatingPackage: Bool = true,
+        storage: any LegacyDatabaseReading, localModels: [String: String], allowsCreatingPackage: Bool = true,
     ) -> Opening {
         let root: URL
         do { root = try packageRoot() } catch {
@@ -445,7 +445,7 @@ final class FDConvSession: @unchecked Sendable {
                 let outcome = try DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
                     id: id,
                     area: area,
-                    storage: storage,
+                    legacyReader: storage,
                     localModels: localModels,
                 )
                 switch outcome {
@@ -752,7 +752,7 @@ final class FDConvSession: @unchecked Sendable {
         let fileList = ConversationManager.shared.files
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
-            root: try FDConvSession.packageRoot(), storage: sdb, localModels: FDConvSession.localModelNames(),
+            root: try FDConvSession.packageRoot(), storage: legacyDB, localModels: FDConvSession.localModelNames(),
             createIfMissing: !hasDuplicateState(conversationId),
         ) { error in
             let clearPending = {
@@ -1520,7 +1520,9 @@ final class FDConvSession: @unchecked Sendable {
     /// The conversations of a data area (step 3) go by their deletion markers instead (`ConversationDeletion.cleanUp`):
     /// the rows decide nothing there, except for an entry step 2 listed before its row was marked.
     @discardableResult
-    static func removeDeletedPackages(storage: Storage = sdb) -> [URL] {
+    static func removeDeletedPackages(storage: (any LegacyDatabaseReading)? = nil) -> [URL] {
+        let resolvedStorage: any LegacyDatabaseReading = storage
+            ?? (ConversationSessionManager.usesConversationFile() ? legacyDB : sdb)
         let manager = FileManager.default
         let root: URL
         do { root = try packageRoot() } catch {
@@ -1528,7 +1530,7 @@ final class FDConvSession: @unchecked Sendable {
             return []
         }
         if DataAreaRegistry.area(containing: root) != nil {
-            return ConversationDeletion.cleanUp(root: root, rows: { try storage.conversationIdentifiersByRemoval() }).removed
+            return ConversationDeletion.cleanUp(root: root, rows: { try resolvedStorage.conversationIdentifiersByRemoval() }).removed
         }
         let packages = FDConvStore.packages(root: root)
         let list = pendingDeletionsURL(root: root)
@@ -1536,7 +1538,7 @@ final class FDConvSession: @unchecked Sendable {
         let active: Set<String>
         let markedRemoved: Set<String>
         do {
-            let rows = try storage.conversationIdentifiersByRemoval()
+            let rows = try resolvedStorage.conversationIdentifiersByRemoval()
             active = Set(rows.active.map { $0.lowercased() })
             markedRemoved = Set(rows.removed.map { $0.lowercased() })
         } catch {

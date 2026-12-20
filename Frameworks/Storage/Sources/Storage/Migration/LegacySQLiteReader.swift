@@ -11,9 +11,13 @@ import SQLite3
 /// migration, temporary pre-migration overlays, failed-item read-only fallbacks, and erase-all-data ID collection
 /// can run identically against either reader without ever mutating `Objects.db`.
 public protocol LegacyDatabaseReading: AnyObject {
+    var isReadOnly: Bool { get }
     var hasBackingDatabase: Bool { get }
+    var hasLegacyDatabase: Bool { get }
     var databaseDir: URL { get }
     var databaseLocation: URL { get }
+
+    func close()
 
     // MARK: Core Migration Queries
 
@@ -34,7 +38,18 @@ public protocol LegacyDatabaseReading: AnyObject {
     func conversationActiveIdentifiers() throws -> Set<Conversation.ID>
     func conversationIdentifiersByRemoval() throws -> (active: Set<Conversation.ID>, removed: Set<Conversation.ID>)
     func listMessages(within conv: Conversation.ID) -> [Message]
+    func listMessageTexts(
+        within conversationID: Conversation.ID,
+        roles: Set<Message.Role>,
+        includesReasoning: Bool,
+        hiding filter: HiddenReplyFilter?,
+    ) -> [MessageTextRecord]
+    func messageActivity(
+        roles: Set<Message.Role>,
+        hiding filter: HiddenReplyFilter?,
+    ) -> [Conversation.ID: ConversationMessageActivity]
     func attachment(for messageID: String) -> [Attachment]
+    func attachmentNames(forMessages messageIDs: [Message.ID]) -> [Message.ID: [String]]
     func cloudModelList() -> [CloudModel]
     func cloudModel(with identifier: CloudModel.ID) -> CloudModel?
     func modelContextServerList() -> [ModelContextServer]
@@ -44,6 +59,9 @@ public protocol LegacyDatabaseReading: AnyObject {
 }
 
 public extension LegacyDatabaseReading {
+    var isReadOnly: Bool { true }
+    var hasLegacyDatabase: Bool { hasBackingDatabase }
+
     func legacyModelLookup() throws -> LegacyConversationConverter.ModelLookup {
         try legacyModelLookup(localModels: [:])
     }
@@ -198,6 +216,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         var v1Cache = V1Cache()
     }
 
+    public var isReadOnly: Bool { true }
     public let hasBackingDatabase: Bool
     public let databaseDir: URL
     public let databaseLocation: URL
@@ -452,14 +471,27 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
 
             do {
                 let handle = try openReadOnlyFile(at: copiedDB)
+                do {
+                    try probeSnapshotReadable(handle)
+                } catch {
+                    sqlite3_close_v2(handle)
+                    throw error
+                }
                 return (handle, snapshotDir)
             } catch {
-                // If an uncheckpointed WAL without `-shm` requires read-write recovery on the isolated copy,
+                // If an uncheckpointed WAL without `-shm` requires read-write recovery on the isolated copy
+                // (for example when `database.db` / `-wal` were copied with 0o444 read-only permissions),
                 // run one recovery pass on the private temp copy and reopen strictly read-only.
                 if hasNonEmptyWAL {
                     try makeWritableForSnapshotRecovery(in: snapshotDir)
                     try recoverSnapshotReadWriteOnce(at: copiedDB)
                     let handle = try openReadOnlyFile(at: copiedDB)
+                    do {
+                        try probeSnapshotReadable(handle)
+                    } catch {
+                        sqlite3_close_v2(handle)
+                        throw error
+                    }
                     return (handle, snapshotDir)
                 }
                 throw error
@@ -522,6 +554,17 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
             throw error
         }
         return db
+    }
+
+    /// Forces SQLite to read disk pages and attach any `-wal` index so read-time WAL recovery errors surface inside
+    /// `openViaPrivateSnapshot` (where the read-write recovery fallback on the isolated private copy can handle them).
+    private static func probeSnapshotReadable(_ db: OpaquePointer) throws {
+        let stmt = try prepare(db, "SELECT 1 FROM sqlite_master LIMIT 1")
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        guard rc == SQLITE_ROW || rc == SQLITE_DONE else {
+            throw queryError(db, code: rc)
+        }
     }
 
     private static func verifyQuickCheck(_ db: OpaquePointer) throws {

@@ -309,6 +309,51 @@ public extension LegacySQLiteReader {
         }) ?? []
     }
 
+    func listMessageTexts(
+        within conversationID: Conversation.ID,
+        roles: Set<Message.Role>,
+        includesReasoning: Bool = true,
+        hiding filter: HiddenReplyFilter? = nil,
+    ) -> [MessageTextRecord] {
+        guard hasBackingDatabase, !conversationID.isEmpty, !roles.isEmpty else { return [] }
+        return (try? withConnection { db, schema, state in
+            guard schema.hasTable(Message.tableName) else { return [MessageTextRecord]() }
+            if schema.isV1Table(Message.tableName) {
+                return try Self.readV1MessageTexts(
+                    conversationID: conversationID,
+                    roles: roles,
+                    includesReasoning: includesReasoning,
+                    hiding: filter,
+                    db: db,
+                    schema: schema,
+                    state: &state,
+                )
+            }
+            return try Self.readV2MessageTexts(
+                conversationID: conversationID,
+                roles: roles,
+                includesReasoning: includesReasoning,
+                hiding: filter,
+                db: db,
+                schema: schema,
+            )
+        }) ?? []
+    }
+
+    func messageActivity(
+        roles: Set<Message.Role>,
+        hiding filter: HiddenReplyFilter? = nil,
+    ) -> [Conversation.ID: ConversationMessageActivity] {
+        guard hasBackingDatabase, !roles.isEmpty else { return [:] }
+        return (try? withConnection { db, schema, _ in
+            guard schema.hasTable(Message.tableName) else { return [Conversation.ID: ConversationMessageActivity]() }
+            if schema.isV1Table(Message.tableName) {
+                return try Self.readV1MessageActivity(roles: roles, hiding: filter, db: db, schema: schema)
+            }
+            return try Self.readV2MessageActivity(roles: roles, hiding: filter, db: db, schema: schema)
+        }) ?? [:]
+    }
+
     func attachment(for messageID: String) -> [Attachment] {
         (try? withConnection { db, schema, _ in
             guard schema.hasTable(Attachment.tableName) else { return [Attachment]() }
@@ -317,6 +362,17 @@ public extension LegacySQLiteReader {
             }
             return try Self.readV2ActiveAttachments(forMessageId: messageID, db: db, schema: schema)
         }) ?? []
+    }
+
+    func attachmentNames(forMessages messageIDs: [Message.ID]) -> [Message.ID: [String]] {
+        guard hasBackingDatabase, !messageIDs.isEmpty else { return [:] }
+        return (try? withConnection { db, schema, _ in
+            guard schema.hasTable(Attachment.tableName) else { return [Message.ID: [String]]() }
+            if schema.isV1Table(Attachment.tableName) {
+                return try Self.readV1AttachmentNames(forMessages: messageIDs, db: db, schema: schema)
+            }
+            return try Self.readV2AttachmentNames(forMessages: messageIDs, db: db, schema: schema)
+        }) ?? [:]
     }
 
     func cloudModelList() -> [CloudModel] {
@@ -1512,6 +1568,350 @@ extension LegacySQLiteReader {
             results.append(att)
         }
         return results
+    }
+
+    // MARK: Message Text, Activity & Attachment Name Helpers
+
+    private static func readV2MessageTexts(
+        conversationID: Conversation.ID,
+        roles: Set<Message.Role>,
+        includesReasoning: Bool,
+        hiding filter: HiddenReplyFilter?,
+        db: OpaquePointer,
+        schema: SchemaInfo,
+    ) throws -> [MessageTextRecord] {
+        try requireColumns(["objectId", "conversationId", "role", "creation"], in: Message.tableName, schema: schema)
+        let sortedRoles = roles.map(\.rawValue).sorted()
+        let rolePlaceholders = Array(repeating: "?", count: sortedRoles.count).joined(separator: ", ")
+        let docCol = schema.hasColumn("document", in: Message.tableName) ? "m.\"document\"" : "''"
+        let reasoningCol = (includesReasoning && schema.hasColumn("reasoningContent", in: Message.tableName))
+            ? "m.\"reasoningContent\""
+            : "''"
+        let msgRemovedClause = schema.hasColumn("removed", in: Message.tableName)
+            ? "AND (m.\"removed\" = 0 OR m.\"removed\" IS NULL)"
+            : ""
+        let hasAttExpr: String
+        if filter != nil, schema.hasTable(Attachment.tableName), schema.hasColumn("messageId", in: Attachment.tableName) {
+            let attRemovedClause = schema.hasColumn("removed", in: Attachment.tableName)
+                ? "AND (a.\"removed\" = 0 OR a.\"removed\" IS NULL)"
+                : ""
+            hasAttExpr = "EXISTS(SELECT 1 FROM \"Attachment\" a WHERE a.\"messageId\" = m.\"objectId\" \(attRemovedClause))"
+        } else {
+            hasAttExpr = "0"
+        }
+
+        let stmt = try prepare(
+            db,
+            """
+            SELECT m."objectId", m."role", m."creation", \(docCol), \(reasoningCol), \(hasAttExpr)
+            FROM "Message" m
+            WHERE m."conversationId" = ? \(msgRemovedClause) AND m."role" IN (\(rolePlaceholders))
+            ORDER BY m."creation" ASC
+            """,
+        )
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, index: 1, value: conversationID)
+        for (idx, rawRole) in sortedRoles.enumerated() {
+            try bindText(stmt, index: Int32(idx + 2), value: rawRole)
+        }
+
+        var results: [MessageTextRecord] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
+            guard let role = Message.Role(rawValue: columnString(stmt, 1)),
+                  roles.contains(role),
+                  let creation = optionalDate(stmt, 2)
+            else { continue }
+            var document = columnString(stmt, 3)
+            let reasoning = includesReasoning ? columnString(stmt, 4) : ""
+            let hasAttachments = columnBool(stmt, 5, default: false)
+            if role == .assistant, let filter {
+                if filter.hidesAssistantReply(
+                    document: document,
+                    reasoningContent: reasoning,
+                    hasAttachments: hasAttachments,
+                    showingReasoning: includesReasoning,
+                ) {
+                    continue
+                }
+                if filter.isEmptyReply(document) {
+                    document = ""
+                }
+            }
+            results.append(MessageTextRecord(
+                id: columnString(stmt, 0),
+                conversationId: conversationID,
+                role: role,
+                creation: creation,
+                document: document,
+                reasoningContent: reasoning,
+            ))
+        }
+        return results
+    }
+
+    private static func readV1MessageTexts(
+        conversationID: Conversation.ID,
+        roles: Set<Message.Role>,
+        includesReasoning: Bool,
+        hiding filter: HiddenReplyFilter?,
+        db: OpaquePointer,
+        schema: SchemaInfo,
+        state: inout ConnectionState,
+    ) throws -> [MessageTextRecord] {
+        guard let rowId = try resolveV1ConversationRowId(identifier: conversationID, db: db, state: &state) else { return [] }
+        let convObjectId = v1ConversationObjectId(rowId)
+        let messages = try readV1ActiveMessages(conversationRowId: rowId, conversationObjectId: convObjectId, db: db, schema: schema)
+        var results: [MessageTextRecord] = []
+        for message in messages where roles.contains(message.role) {
+            var document = message.document
+            let reasoning = includesReasoning ? message.reasoningContent : ""
+            if message.role == .assistant, let filter {
+                let hasAttachments: Bool
+                if filter.isEmptyReply(document), schema.hasTable(Attachment.tableName) {
+                    hasAttachments = !(try readV1ActiveAttachments(forMessageObjectId: message.objectId, db: db, schema: schema)).isEmpty
+                } else {
+                    hasAttachments = false
+                }
+                if filter.hidesAssistantReply(
+                    document: document,
+                    reasoningContent: reasoning,
+                    hasAttachments: hasAttachments,
+                    showingReasoning: includesReasoning,
+                ) {
+                    continue
+                }
+                if filter.isEmptyReply(document) {
+                    document = ""
+                }
+            }
+            results.append(MessageTextRecord(
+                id: message.objectId,
+                conversationId: conversationID,
+                role: message.role,
+                creation: message.creation,
+                document: document,
+                reasoningContent: reasoning,
+            ))
+        }
+        return results
+    }
+
+    private static func readV2MessageActivity(
+        roles: Set<Message.Role>,
+        hiding filter: HiddenReplyFilter?,
+        db: OpaquePointer,
+        schema: SchemaInfo,
+    ) throws -> [Conversation.ID: ConversationMessageActivity] {
+        try requireColumns(["objectId", "conversationId", "role", "creation"], in: Message.tableName, schema: schema)
+        let sortedRoles = roles.map(\.rawValue).sorted()
+        let rolePlaceholders = Array(repeating: "?", count: sortedRoles.count).joined(separator: ", ")
+        let msgRemovedClause = schema.hasColumn("removed", in: Message.tableName)
+            ? "AND (m.\"removed\" = 0 OR m.\"removed\" IS NULL)"
+            : ""
+
+        if filter == nil {
+            let stmt = try prepare(
+                db,
+                """
+                SELECT m."conversationId", COUNT(m."objectId"), MAX(m."creation")
+                FROM "Message" m
+                WHERE m."role" IN (\(rolePlaceholders)) \(msgRemovedClause)
+                GROUP BY m."conversationId"
+                """,
+            )
+            defer { sqlite3_finalize(stmt) }
+            for (idx, rawRole) in sortedRoles.enumerated() {
+                try bindText(stmt, index: Int32(idx + 1), value: rawRole)
+            }
+            var result: [Conversation.ID: ConversationMessageActivity] = [:]
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
+                let count = Int(columnInt64(stmt, 1))
+                guard count > 0, let latest = optionalDate(stmt, 2) else { continue }
+                result[columnString(stmt, 0)] = ConversationMessageActivity(messageCount: count, latestMessage: latest)
+            }
+            return result
+        }
+
+        let docCol = schema.hasColumn("document", in: Message.tableName) ? "m.\"document\"" : "''"
+        let hasAttExpr: String
+        if schema.hasTable(Attachment.tableName), schema.hasColumn("messageId", in: Attachment.tableName) {
+            let attRemovedClause = schema.hasColumn("removed", in: Attachment.tableName)
+                ? "AND (a.\"removed\" = 0 OR a.\"removed\" IS NULL)"
+                : ""
+            hasAttExpr = "EXISTS(SELECT 1 FROM \"Attachment\" a WHERE a.\"messageId\" = m.\"objectId\" \(attRemovedClause))"
+        } else {
+            hasAttExpr = "0"
+        }
+        let stmt = try prepare(
+            db,
+            """
+            SELECT m."conversationId", m."role", m."creation", \(docCol), \(hasAttExpr)
+            FROM "Message" m
+            WHERE m."role" IN (\(rolePlaceholders)) \(msgRemovedClause)
+            """,
+        )
+        defer { sqlite3_finalize(stmt) }
+        for (idx, rawRole) in sortedRoles.enumerated() {
+            try bindText(stmt, index: Int32(idx + 1), value: rawRole)
+        }
+        var result: [Conversation.ID: ConversationMessageActivity] = [:]
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
+            guard let role = Message.Role(rawValue: columnString(stmt, 1)),
+                  roles.contains(role),
+                  let creation = optionalDate(stmt, 2)
+            else { continue }
+            if role == .assistant, let filter {
+                let document = columnString(stmt, 3)
+                let hasAttachments = columnBool(stmt, 4, default: false)
+                if filter.hidesAssistantReply(
+                    document: document,
+                    reasoningContent: "",
+                    hasAttachments: hasAttachments,
+                    showingReasoning: false,
+                ) {
+                    continue
+                }
+            }
+            let convId = columnString(stmt, 0)
+            if var existing = result[convId] {
+                existing.messageCount += 1
+                if creation > existing.latestMessage { existing.latestMessage = creation }
+                result[convId] = existing
+            } else {
+                result[convId] = ConversationMessageActivity(messageCount: 1, latestMessage: creation)
+            }
+        }
+        return result
+    }
+
+    private static func readV1MessageActivity(
+        roles: Set<Message.Role>,
+        hiding filter: HiddenReplyFilter?,
+        db: OpaquePointer,
+        schema: SchemaInfo,
+    ) throws -> [Conversation.ID: ConversationMessageActivity] {
+        try requireColumns(["id", "conversationId", "role", "creation"], in: Message.tableName, schema: schema)
+        let docCol = schema.hasColumn("document", in: Message.tableName) ? "m.\"document\"" : "''"
+        let hasAttExpr = (filter != nil && schema.hasTable(Attachment.tableName) && schema.hasColumn("messageId", in: Attachment.tableName))
+            ? "EXISTS(SELECT 1 FROM \"Attachment\" a WHERE a.\"messageId\" = m.\"id\")"
+            : "0"
+        let stmt = try prepare(
+            db,
+            """
+            SELECT m."conversationId", m."role", m."creation", \(docCol), \(hasAttExpr)
+            FROM "Message" m
+            """,
+        )
+        defer { sqlite3_finalize(stmt) }
+        var result: [Conversation.ID: ConversationMessageActivity] = [:]
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
+            guard let role = Message.Role(rawValue: columnString(stmt, 1)),
+                  roles.contains(role),
+                  let creation = optionalDate(stmt, 2)
+            else { continue }
+            if role == .assistant, let filter {
+                let document = columnString(stmt, 3)
+                let hasAttachments = columnBool(stmt, 4, default: false)
+                if filter.hidesAssistantReply(
+                    document: document,
+                    reasoningContent: "",
+                    hasAttachments: hasAttachments,
+                    showingReasoning: false,
+                ) {
+                    continue
+                }
+            }
+            let convId = v1ConversationObjectId(columnInt64(stmt, 0))
+            if var existing = result[convId] {
+                existing.messageCount += 1
+                if creation > existing.latestMessage { existing.latestMessage = creation }
+                result[convId] = existing
+            } else {
+                result[convId] = ConversationMessageActivity(messageCount: 1, latestMessage: creation)
+            }
+        }
+        return result
+    }
+
+    private static func readV2AttachmentNames(
+        forMessages messageIDs: [Message.ID],
+        db: OpaquePointer,
+        schema: SchemaInfo,
+    ) throws -> [Message.ID: [String]] {
+        try requireColumns(["messageId"], in: Attachment.tableName, schema: schema)
+        let nameCol = schema.hasColumn("name", in: Attachment.tableName) ? "\"name\"" : "''"
+        let typeCol = schema.hasColumn("type", in: Attachment.tableName) ? "\"type\"" : "''"
+        let removedClause = schema.hasColumn("removed", in: Attachment.tableName)
+            ? "AND (\"removed\" = 0 OR \"removed\" IS NULL)"
+            : ""
+        let orderClause = schema.hasColumn("creation", in: Attachment.tableName)
+            ? "ORDER BY \"creation\" ASC, rowid ASC"
+            : "ORDER BY rowid ASC"
+
+        var uniqueIds: [Message.ID] = []
+        var seen: Set<Message.ID> = []
+        for id in messageIDs where seen.insert(id).inserted {
+            uniqueIds.append(id)
+        }
+        var result: [Message.ID: [String]] = [:]
+        for start in stride(from: 0, to: uniqueIds.count, by: 500) {
+            let chunk = Array(uniqueIds[start ..< min(start + 500, uniqueIds.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let stmt = try prepare(
+                db,
+                """
+                SELECT "messageId", \(nameCol), \(typeCol)
+                FROM "Attachment"
+                WHERE "messageId" IN (\(placeholders)) \(removedClause)
+                \(orderClause)
+                """,
+            )
+            defer { sqlite3_finalize(stmt) }
+            for (idx, id) in chunk.enumerated() {
+                try bindText(stmt, index: Int32(idx + 1), value: id)
+            }
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw queryError(db, code: rc) }
+                let msgId = columnString(stmt, 0)
+                let name = columnString(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let type = columnString(stmt, 2).trimmingCharacters(in: .whitespacesAndNewlines)
+                result[msgId, default: []].append(name.isEmpty ? type : name)
+            }
+        }
+        return result
+    }
+
+    private static func readV1AttachmentNames(
+        forMessages messageIDs: [Message.ID],
+        db: OpaquePointer,
+        schema: SchemaInfo,
+    ) throws -> [Message.ID: [String]] {
+        var result: [Message.ID: [String]] = [:]
+        var seen: Set<Message.ID> = []
+        for messageID in messageIDs where seen.insert(messageID).inserted {
+            let list = try readV1ActiveAttachments(forMessageObjectId: messageID, db: db, schema: schema)
+            guard !list.isEmpty else { continue }
+            result[messageID] = list.map { att in
+                let name = att.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let type = att.type.trimmingCharacters(in: .whitespacesAndNewlines)
+                return name.isEmpty ? type : name
+            }
+        }
+        return result
     }
 
     // MARK: Batched Reverse Lookup Helper

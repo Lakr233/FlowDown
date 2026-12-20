@@ -256,7 +256,7 @@ extension ModelManager {
             || (ConversationSessionManager.usesConversationFile()
                 && (FDConvSession.rootState() == .opening
                     || FDConvSession.rootState() == .unavailable
-                    || sdb.isReadOnly))
+                    || legacyDB.isReadOnly))
     }
 
     /// Keychain secrets store used by `ModelManager` (injectable for fake-Keychain testing).
@@ -384,7 +384,7 @@ extension ModelManager {
         var mergedByLowerId: [String: CloudModel] = [:]
         // Pre-6.0 DB overlay (retired once Phase 1 small-file migration completes for `area`; Ato 5817 item 2).
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) {
-            for row in sdb.cloudModelList() {
+            for row in legacyDB.cloudModelList() {
                 let key = row.objectId.lowercased()
                 guard !key.isEmpty, !snapshot.deletedIds.contains(key) else { continue }
                 mergedByLowerId[key] = row
@@ -419,7 +419,7 @@ extension ModelManager {
             return file.makeCloudModel(secret: liveSecret)
         }
         guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) else { return nil }
-        return sdb.cloudModel(with: identifier)
+        return legacyDB.cloudModel(with: identifier)
     }
 
     func saveCloudModelInDataArea(
@@ -579,7 +579,7 @@ extension ModelManager {
             existing = file.makeCloudModel(secret: liveSecret)
         } else {
             guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
-                  let row = sdb.cloudModel(with: identifier)
+                  let row = legacyDB.cloudModel(with: identifier)
             else { return }
             liveSecret = nil
             existing = row

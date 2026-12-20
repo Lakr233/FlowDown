@@ -184,7 +184,7 @@ extension ChatTemplateManager {
             || (ConversationSessionManager.usesConversationFile()
                 && (FDConvSession.rootState() == .opening
                     || FDConvSession.rootState() == .unavailable
-                    || sdb.isReadOnly))
+                    || legacyDB.isReadOnly))
     }
 
     /// Count of corrupt `.fdtemplate` files with no valid conflict version.
@@ -213,7 +213,7 @@ extension ChatTemplateManager {
         var mergedByLowerId: [String: ChatTemplateFile] = [:]
         // Pre-6.0 DB overlay (retired once Phase 1 small-file migration completes for `area`; Ato 5817 item 2).
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) {
-            for record in sdb.templateList() {
+            for record in legacyDB.templateList() {
                 let key = record.objectId.lowercased()
                 guard !snapshot.deletedIds.contains(key), let uuid = UUID(uuidString: record.objectId) else { continue }
                 mergedByLowerId[key] = ChatTemplateFile(

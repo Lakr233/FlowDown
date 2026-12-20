@@ -970,7 +970,7 @@ extension ConversationManager {
     /// failed to open as `.unavailable`, or legacy `sdb` is strictly read-only; step 3, commit 8.1, Ato 5846 H1).
     var isDataAreaUnavailableOrReadOnlyDB: Bool {
         ConversationSessionManager.usesConversationFile()
-            && (FDConvSession.rootState() == .unavailable || sdb.isReadOnly)
+            && (FDConvSession.rootState() == .unavailable || legacyDB.isReadOnly)
     }
 
     /// Opens the data area at launch (`FDConvDataArea.prepare`). Tests replace this to run the launch path against a
@@ -1044,53 +1044,60 @@ extension ConversationManager {
     /// When migration is active, normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
     /// never flashes or loses selection as conversations move from read-only `Objects.db` to `.fdconv` packages.
     func legacyConversationRowsForOverlay() -> [Conversation] {
-        guard ConversationSessionManager.usesConversationFile(), let area = activeDataAreaForConversations() else {
+        guard ConversationSessionManager.usesConversationFile() else {
             return sdb.conversationList()
+        }
+        guard let area = activeDataAreaForConversations() else {
+            return legacyDB.conversationList()
         }
         let normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) {
-            return sdb.conversationList().map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+            return legacyDB.conversationList().map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
         }
         let failedIds = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
         guard !failedIds.isEmpty else { return [] }
-        return sdb.conversationList()
+        return legacyDB.conversationList()
             .filter { failedIds.contains($0.id.lowercased()) }
             .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
     }
 
-    /// Read-only fallback lookup of one legacy `sdb` conversation row (respecting Phase 2 overlay retirement).
+    /// Read-only fallback lookup of one legacy conversation row (respecting Phase 2 overlay retirement).
     func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
+        let usesFile = ConversationSessionManager.usesConversationFile()
         var normalizeId = false
-        if ConversationSessionManager.usesConversationFile(), let area = activeDataAreaForConversations() {
+        if usesFile, let area = activeDataAreaForConversations() {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
             normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         }
-        if let exact = sdb.conversationWith(identifier: identifier) {
+        let reader: any LegacyDatabaseReading = usesFile ? legacyDB : sdb
+        if let exact = reader.conversationWith(identifier: identifier) {
             return normalizedLegacyOverlayRow(exact, normalizeId: normalizeId)
         }
         let lower = identifier.lowercased()
-        if let matched = sdb.conversationList().first(where: { $0.id.lowercased() == lower }) {
+        if let matched = reader.conversationList().first(where: { $0.id.lowercased() == lower }) {
             return normalizedLegacyOverlayRow(matched, normalizeId: normalizeId)
         }
         return nil
     }
 
-    /// Resolves the exact conversation ID stored in legacy `sdb` when `identifier` is allowed to read legacy rows
+    /// Resolves the exact conversation ID stored in the legacy database when `identifier` is allowed to read legacy rows
     /// (5.x switch OFF, non-data-area folder, or an active/failed Phase 2 overlay row). Preserves original DB casing
     /// even when the overlay row's ID was normalized to lowercase.
     func legacyDatabaseConversationId(for identifier: Conversation.ID) -> Conversation.ID? {
-        if ConversationSessionManager.usesConversationFile(), let area = activeDataAreaForConversations() {
+        let usesFile = ConversationSessionManager.usesConversationFile()
+        if usesFile, let area = activeDataAreaForConversations() {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
         }
-        if let exact = sdb.conversationWith(identifier: identifier) {
+        let reader: any LegacyDatabaseReading = usesFile ? legacyDB : sdb
+        if let exact = reader.conversationWith(identifier: identifier) {
             return exact.id
         }
         let lower = identifier.lowercased()
-        return sdb.conversationList().first(where: { $0.id.lowercased() == lower })?.id
+        return reader.conversationList().first(where: { $0.id.lowercased() == lower })?.id
     }
 
     /// Thread-safe snapshot of all active conversations (6.0 indexed/created data-area files merged with any allowed
@@ -1586,7 +1593,7 @@ extension ConversationManager {
     ) {
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
-            root: try root ?? FDConvSession.packageRoot(), storage: sdb, localModels: localModels,
+            root: try root ?? FDConvSession.packageRoot(), storage: legacyDB, localModels: localModels,
             createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
         ) { error in
             guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
@@ -1636,7 +1643,7 @@ extension ConversationManager {
                             let outcome = try DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
                                 id: conversationId,
                                 area: area,
-                                storage: sdb,
+                                legacyReader: legacyDB,
                                 localModels: localModels,
                             )
                             if outcome == .deleted || outcome == .readOnly {
@@ -1725,7 +1732,7 @@ extension ConversationManager {
                 _ = try? DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
                     id: sourceId,
                     area: area,
-                    storage: sdb,
+                    legacyReader: legacyDB,
                     localModels: localModels,
                 )
             }

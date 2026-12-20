@@ -53,18 +53,20 @@ class ConversationManager: NSObject {
             }
             if activeDataAreaForConversations() != nil {
                 guard let dbId = legacyDatabaseConversationId(for: conv) else { return [] }
-                return sdb.listMessages(within: dbId)
+                return legacyDB.listMessages(within: dbId)
             }
         }
         return legacyMessages(within: conv)
     }
 
-    /// Reads messages directly from legacy `sdb` (5.x path, or read-only overlay fallback for unmigrated/failed legacy conversations).
+    /// Reads messages directly from the legacy database (5.x path, or read-only overlay fallback for unmigrated/failed legacy conversations).
     func legacyMessages(within conv: Conversation.ID) -> [Message] {
-        let exact = sdb.listMessages(within: conv)
-        if !exact.isEmpty || !ConversationSessionManager.usesConversationFile() { return exact }
+        let usesFile = ConversationSessionManager.usesConversationFile()
+        let reader: any LegacyDatabaseReading = usesFile ? legacyDB : sdb
+        let exact = reader.listMessages(within: conv)
+        if !exact.isEmpty || !usesFile { return exact }
         if let dbId = legacyDatabaseConversationId(for: conv), dbId != conv {
-            return sdb.listMessages(within: dbId)
+            return reader.listMessages(within: dbId)
         }
         return exact
     }
@@ -111,7 +113,7 @@ class ConversationManager: NSObject {
             } else if let indexed = files.entry(for: firstItem.id) {
                 isEmpty = indexed.isDownloaded && indexed.hasChatMessages == false && indexed.rowCount == 0
             } else if ConversationSessionManager.usesConversationFile(), activeDataAreaForConversations() != nil {
-                isEmpty = legacyDatabaseConversationId(for: firstItem.id).map { sdb.listMessages(within: $0).isEmpty } ?? false
+                isEmpty = legacyDatabaseConversationId(for: firstItem.id).map { legacyDB.listMessages(within: $0).isEmpty } ?? false
             } else {
                 isEmpty = legacyMessages(within: firstItem.id).isEmpty
             }
@@ -293,7 +295,7 @@ class ConversationManager: NSObject {
         if indexed.found { return indexed.preview }
         if ConversationSessionManager.usesConversationFile(), activeDataAreaForConversations() != nil {
             guard let dbId = legacyDatabaseConversationId(for: id) else { return nil }
-            return Self.latestNonSystemMessagePreview(in: sdb.listMessages(within: dbId))
+            return Self.latestNonSystemMessagePreview(in: legacyDB.listMessages(within: dbId))
         }
         return Self.latestNonSystemMessagePreview(in: legacyMessages(within: id))
     }
@@ -388,7 +390,7 @@ class ConversationManager: NSObject {
         case .unknown:
             if hasActiveDataArea {
                 guard let dbId = legacyDatabaseConversationId(for: id) else { return nil }
-                return Self.latestMatchingMessageText(in: sdb.listMessages(within: dbId), query: trimmedQuery)
+                return Self.latestMatchingMessageText(in: legacyDB.listMessages(within: dbId), query: trimmedQuery)
             }
             if !Thread.isMainThread, let rows = ConversationArchive.dataAreaRows(for: id) {
                 return Self.latestMatchingMessageText(in: rows.messages, query: trimmedQuery)

@@ -61,7 +61,7 @@ class ChatSelection {
             }
         } else {
             let initialID = ConversationManager.shared.conversations.value.keys.first
-                ?? sdb.conversationList().first?.id
+                ?? (ConversationSessionManager.usesConversationFile() ? legacyDB.conversationList() : sdb.conversationList()).first?.id
                 ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
             subject.send(.conversation(id: initialID))
         }

@@ -139,10 +139,10 @@ enum DataMaintenance {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaMigrationCoordinator.shared.stopAndWait()
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
-            let sdbConversationIds = sdb.conversationList().map(\.id)
-            let sdbCloudModelIds = sdb.cloudModelList().map(\.objectId)
-            let sdbMCPServerIds = sdb.modelContextServerList().map(\.objectId)
-            let sdbTemplateIds = sdb.templateList().map(\.objectId)
+            let sdbConversationIds = legacyDB.conversationList().map(\.id)
+            let sdbCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
+            let sdbMCPServerIds = legacyDB.modelContextServerList().map(\.objectId)
+            let sdbTemplateIds = legacyDB.templateList().map(\.objectId)
             var activeArea = resolveActiveDataArea()
             if activeArea == nil {
                 activeArea = try await DataAreaQueue.shared.perform {
@@ -267,7 +267,7 @@ enum DataMaintenance {
             }
             let priorEnvironment: DataAreaEnvironment? = if wasUsingICloud {
                 try? await DataAreaQueue.shared.perform {
-                    FDConvDataArea.currentEnvironment(syncEnabled: SyncEngine.isSyncEnabled)
+                    FDConvDataArea.currentEnvironment(syncEnabled: SyncSettings.isSyncEnabled)
                 }
             } else {
                 nil
@@ -306,7 +306,7 @@ enum DataMaintenance {
             if wasUsingICloud, !willReset {
                 // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
                 // operational without immediately recreating `<container>/FlowDown/`.
-                SyncEngine.setSyncEnabled(false)
+                SyncSettings.setSyncEnabled(false)
                 if let next = try? await DataAreaQueue.shared.perform({
                     let directories = try FDConvDataArea.directoriesProvider()
                     let environment = FDConvDataArea.currentEnvironment(syncEnabled: false)
@@ -343,7 +343,6 @@ enum DataMaintenance {
         await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
             FDConvDataArea.clearActiveArea()
-            try? await syncEngine.stopSyncIfNeeded()
             SyncEngine.resetCachedState()
             // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
@@ -361,6 +360,7 @@ enum DataMaintenance {
                 removeContents(of: appGroupModelsURL)
             }
             if let targets {
+                legacyDB.close()
                 resetSettings(defaults: targets.defaults, domain: targets.domain)
                 removeAppFiles(
                     documents: targets.documents,
@@ -370,9 +370,11 @@ enum DataMaintenance {
                 )
                 targets.sdbReset()
             } else {
+                let legacyDatabaseDir = legacyDB.databaseDir
+                legacyDB.close()
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
-                removeAppFiles(keeping: [sdb.databaseDir])
-                sdb.reset()
+                removeAppFiles(keeping: [legacyDatabaseDir])
+                try? FileManager.default.removeItem(at: legacyDatabaseDir)
             }
         }
         terminateOrInvokeHook()
@@ -384,9 +386,10 @@ enum DataMaintenance {
         recovery: DatabaseRecovery = .main,
         storage: Storage? = nil,
     ) async {
-        let activeStorage = storage ?? sdb
         // Legacy `Objects.db` is strictly read-only on 6.0; never schedule a recovery swap or exit (Ato 5846 M1).
-        guard !ConversationSessionManager.usesConversationFile(), !activeStorage.isReadOnly else { return }
+        guard !ConversationSessionManager.usesConversationFile() else { return }
+        let activeStorage = storage ?? sdb
+        guard !activeStorage.isReadOnly else { return }
         try? await syncEngine.stopSyncIfNeeded()
         SyncEngine.resetCachedState()
         recovery.schedule(candidate)
@@ -569,7 +572,7 @@ enum DataMaintenance {
         do {
             let recovered = try await DataAreaQueue.shared.perform {
                 let directories = try FDConvDataArea.directoriesProvider()
-                let environment = priorEnvironment ?? FDConvDataArea.currentEnvironment(syncEnabled: SyncEngine.isSyncEnabled)
+                let environment = priorEnvironment ?? FDConvDataArea.currentEnvironment(syncEnabled: SyncSettings.isSyncEnabled)
                 return try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
             await DataAreaSwitchCoordinator.shared.activateArea(recovered.area, preferredSelection: preferredSelection)

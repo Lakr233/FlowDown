@@ -241,7 +241,7 @@ public final class FDConvStore {
         creation: Date,
         root: URL,
         packageOverride: URL? = nil,
-        storage: Storage? = nil,
+        storage: (any LegacyDatabaseReading)? = nil,
         localModels: [String: String] = [:],
         createIfMissing: Bool = true,
         now: @escaping () -> Date = { Date() }
@@ -258,7 +258,7 @@ public final class FDConvStore {
 
     static func openOnQueue(
         id: String, conversationId: String, creation: Date, root: URL, packageOverride: URL? = nil,
-        storage: Storage?, localModels: [String: String], createIfMissing: Bool = true,
+        storage: (any LegacyDatabaseReading)?, localModels: [String: String], createIfMissing: Bool = true,
         applyPendingEdits: Bool = true, now: @escaping () -> Date,
     ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)

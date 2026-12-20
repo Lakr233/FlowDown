@@ -231,7 +231,7 @@ public struct LegacyDeletedRecordKey: Hashable, Codable, Sendable {
     }
 
     public init?(recordName: String) {
-        guard let (objectId, tableName) = UploadQueue.parseCKRecordID(recordName) else { return nil }
+        guard let (objectId, tableName) = SyncSettings.parseCKRecordID(recordName) else { return nil }
         self.tableName = tableName
         self.objectId = objectId
     }
@@ -323,8 +323,8 @@ public enum LegacyCloudKitRecordDecoder {
     ) -> LegacyPullDelta {
         var delta = LegacyPullDelta(nextChangeToken: nextChangeToken)
         for record in records {
-            guard let (_, tableName) = UploadQueue.parseCKRecordID(record.recordID.recordName) else { continue }
-            guard !SyncEngine.retiredTables.contains(tableName) else { continue }
+            guard let (_, tableName) = SyncSettings.parseCKRecordID(record.recordID.recordName) else { continue }
+            guard !SyncSettings.retiredTables.contains(tableName) else { continue }
             guard let payload = record.payloadData else {
                 Logger.syncEngine.errorFile("[MigrationPull] missing payload for \(record.recordID.recordName)")
                 continue
@@ -390,7 +390,7 @@ public enum LegacyCloudKitRecordDecoder {
             }
         }
         for name in deletedRecordNames {
-            if let key = LegacyDeletedRecordKey(recordName: name), !SyncEngine.retiredTables.contains(key.tableName) {
+            if let key = LegacyDeletedRecordKey(recordName: name), !SyncSettings.retiredTables.contains(key.tableName) {
                 delta.deletedRecordKeys.append(key)
             }
         }
@@ -405,8 +405,8 @@ public enum LegacyCloudKitRecordDecoder {
 /// - Uses `CKFetchRecordZoneChangesOperation` on the `FlowDownSync` custom zone with the incremental token stored in
 ///   `Local/migration.json` (nil on first pull to pull all existing records without reading or modifying
 ///   `FlowDownSyncEngineState`).
-/// - NEVER uploads records, NEVER creates/modifies/deletes zones, NEVER touches `UploadQueue`, and NEVER writes to
-///   `Documents/Objects.db`.
+/// - NEVER uploads records, NEVER creates/modifies/deletes zones, NEVER writes to legacy upload queues, and NEVER
+///   writes to `Documents/Objects.db`.
 /// - Enforces a hard timeout (default 60 s). On timeout, offline, or unauthenticated state, returns `.deferred` so
 ///   migration continues immediately with local `Objects.db` and retries on future launches.
 public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Sendable {
@@ -418,8 +418,8 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
 
     public init(
         containerIdentifier: String,
-        syncEnabledProvider: @escaping @Sendable () -> Bool = { SyncEngine.isSyncEnabled },
-        cloudSyncSupportedProvider: @escaping @Sendable () -> Bool = { SyncEngine.isCloudSyncSupported },
+        syncEnabledProvider: @escaping @Sendable () -> Bool = { SyncSettings.isSyncEnabled },
+        cloudSyncSupportedProvider: @escaping @Sendable () -> Bool = { SyncSettings.isCloudSyncSupported },
     ) {
         self.containerIdentifier = containerIdentifier
         self.syncEnabledProvider = syncEnabledProvider
