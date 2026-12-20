@@ -13,6 +13,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private var menuCommandsRebuildObserver: MenuCommandsRebuildObserver?
     private var isPresentingExitConfirmation = false
 
+    static func shouldAwaitFirstUpgradeConfirmation(
+        isRunningTests: Bool,
+        applicationState: UIApplication.State,
+    ) -> Bool {
+        !isRunningTests && applicationState != .background
+    }
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
 
@@ -47,8 +54,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         if ConversationSessionManager.usesConversationFile() {
             // The main thread never waits for the files of the data area (step 3, commit 3.5): a wait left on it asserts in
             // DEBUG (not in tests, which wait on purpose to check what was written) and is timed.
-            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { DataAreaQueue.forbidsMainThreadWaits = true }
-            DataAreaMigrationCoordinator.shared.startAtLaunch()
+            let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            if !isRunningTests { DataAreaQueue.forbidsMainThreadWaits = true }
+            #if DEBUG
+                let isMigrationPreview = MigrationFlowPreviewScenario.current != nil
+            #else
+                let isMigrationPreview = false
+            #endif
+            if !isMigrationPreview {
+                DataAreaMigrationCoordinator.shared.startAtLaunch(
+                    awaitUserConfirmationOnFirstUpgrade: Self.shouldAwaitFirstUpgradeConfirmation(
+                        isRunningTests: isRunningTests,
+                        applicationState: application.applicationState,
+                    ),
+                )
+            }
             DataAreaSyncStatusMonitor.shared.start()
         } else {
             application.registerForRemoteNotifications()

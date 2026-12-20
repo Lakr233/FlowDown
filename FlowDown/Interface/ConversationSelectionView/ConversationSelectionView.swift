@@ -92,6 +92,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
             .store(in: &cancellables)
 
+        migrationProgressBanner.onTap = { [weak self] in
+            guard let presenter = self?.parentViewController else { return }
+            MigrationFlow.present(from: presenter, entry: .progress)
+        }
         applyMigrationProgress(DataAreaMigrationCoordinator.shared.progress.value)
         DataAreaMigrationCoordinator.shared.progress
             .ensureMainThread()
@@ -672,6 +676,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     final class MigrationProgressBannerView: UIView {
+        var onTap: (() -> Void)?
         let label = UILabel().with {
             $0.font = .preferredFont(forTextStyle: .footnote)
             $0.textColor = .secondaryLabel
@@ -686,6 +691,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
+            isUserInteractionEnabled = true
+            isAccessibilityElement = true
+            accessibilityTraits = .button
             let stack = UIStackView(arrangedSubviews: [label, progressView]).with {
                 $0.axis = .vertical
                 $0.spacing = 6
@@ -694,18 +702,26 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             stack.snp.makeConstraints { make in
                 make.edges.equalToSuperview().inset(UIEdgeInsets(top: 8, left: 20, bottom: 8, right: 20))
             }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            addGestureRecognizer(tap)
         }
 
         @available(*, unavailable)
         required init?(coder _: NSCoder) { fatalError() }
 
+        @objc func handleTap() {
+            onTap?()
+        }
+
         func apply(_ progress: MigrationProgress) {
             let shownCompleted = min(progress.completed, progress.total)
-            label.text = String(
+            let text = String(
                 format: String(localized: "Updating conversations (%1$d/%2$d)"),
                 shownCompleted,
                 progress.total,
             )
+            label.text = text
+            accessibilityLabel = text
             progressView.progress = Float(progress.fractionCompleted)
         }
     }

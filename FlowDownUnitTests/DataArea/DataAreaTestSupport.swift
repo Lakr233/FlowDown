@@ -160,6 +160,7 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
         var items: [EntryKey: StoredItem] = [:]
         var syncEntitlementError: OSStatus?
         var forcedWriteError: OSStatus?
+        var forcedDeleteError: OSStatus?
         var readCount = 0
         var writeCount = 0
         var deleteCount = 0
@@ -175,6 +176,11 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
     var forcedWriteError: OSStatus? {
         get { state.withLock { $0.forcedWriteError } }
         set { state.withLock { $0.forcedWriteError = newValue } }
+    }
+
+    var forcedDeleteError: OSStatus? {
+        get { state.withLock { $0.forcedDeleteError } }
+        set { state.withLock { $0.forcedDeleteError = newValue } }
     }
 
     var readCount: Int { state.withLock { $0.readCount } }
@@ -235,6 +241,9 @@ final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
             s.deleteCount += 1
             if synchronizable, let err = s.syncEntitlementError {
                 return .failure(.syncEntitlementUnavailable(err))
+            }
+            if let err = s.forcedDeleteError {
+                return .failure(.osStatus(err))
             }
             s.items = s.items.filter { !($0.key.service == service && $0.key.synchronizable == synchronizable) }
             return .success(())

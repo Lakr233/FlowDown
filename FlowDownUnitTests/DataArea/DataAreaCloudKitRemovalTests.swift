@@ -18,8 +18,8 @@ import WCDBSwift
 /// 2. Fresh 6.0 install without `Objects.db` never creates `Documents/Objects.db` on disk while all read APIs and
 ///    migration succeed cleanly with empty results.
 /// 3. 6.0 launch disables CloudKit `SyncEngine` startup, remote push fetch, 30-day purge, and `DatabaseShrinkScheduler`
-///    without clobbering `SyncEngine.isSyncEnabled`, while keeping `LegacyCloudKitPuller` and
-///    `DataMaintenance.deleteICloudData` legacy zone deletion working.
+///    without clobbering `SyncEngine.isSyncEnabled`, keeps `LegacyCloudKitPuller` read-only pull working, and ensures
+///    6.0 `DataMaintenance.deleteICloudData` NEVER deletes the legacy 5.x CloudKit zone (while 5.x switch-off still does).
 /// 4. Strict `KWWKPathSwitch` switch-off isolation preserves 5.x read-write `Storage`, `SyncEngine`, 30-day purge,
 ///    DB shrink, and `DatabaseShrinkScheduler`.
 /// 5. Stale `LocalSecretFailures` entries are cleared when a strictly newer 6.0 `.fdmodel` / `.fdmcp` already exists
@@ -565,8 +565,8 @@ struct DataAreaCloudKitRemovalTests {
                 #expect(migrationResult.smallFilesMigrated == 3)
                 #expect(secretStore.readModelSecret(for: ids.cloudModelId)?.token == "legacy-model-token")
 
-                // DataMaintenance.deleteICloudData wipes file data area + Keychain AND runs legacy CloudKit zone delete
-                // without initializing CKSyncEngine or mutating Objects.db.
+                // DataMaintenance.deleteICloudData wipes 6.0 file data area + Keychain and NEVER deletes the legacy
+                // 5.x CloudKit zone (`FlowDownSync`) so devices still running 5.x stay 100% untouched.
                 let legacyZoneDeleted = OSAllocatedUnfairLock<Bool>(initialState: false)
                 DataMaintenance.secretStore = secretStore
                 DataMaintenance.iCloudAreaRootProvider = { setupResult.area.rootURL }
@@ -577,7 +577,7 @@ struct DataAreaCloudKitRemovalTests {
                 if let activeAfterDelete = FDConvDataArea.activeArea {
                     sandbox.track(activeAfterDelete)
                 }
-                #expect(legacyZoneDeleted.withLock { $0 } == true)
+                #expect(legacyZoneDeleted.withLock { $0 } == false, "6.0 deleteICloudData must NEVER delete legacy 5.x CloudKit zone")
                 #expect(!F.exists(setupResult.area.rootURL))
                 #expect(secretStore.readModelSecret(for: ids.cloudModelId) == nil)
                 #expect(await container.syncEngine.isEngineInitialized == false)
@@ -661,6 +661,14 @@ struct DataAreaCloudKitRemovalTests {
                 DatabaseShrinkScheduler.install()
                 #expect(DatabaseShrinkScheduler.isInstalled == true)
             }
+
+            // 5.x switch OFF `DataMaintenance.deleteICloudData` still invokes legacy CloudKit zone deletion.
+            let legacy5xZoneDeleteCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+            DataMaintenance.legacyCloudKitDeleteHandler = { _ in
+                legacy5xZoneDeleteCalls.withLock { $0 += 1 }
+            }
+            try await DataMaintenance.deleteICloudData(timeout: .seconds(5))
+            #expect(legacy5xZoneDeleteCalls.withLock { $0 } == 1)
 
             await harness.restore()
         } catch {

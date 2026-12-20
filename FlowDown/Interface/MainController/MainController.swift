@@ -1,5 +1,6 @@
 import AlertController
 import Combine
+import os
 import Storage
 import UIKit
 
@@ -38,7 +39,24 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     let chatView = ChatView()
     let sidebar = Sidebar()
 
+    private struct LaunchMigrationRetryState {
+        var pendingIntroGate = false
+        var retryTask: Task<Void, Never>?
+    }
+
     var hasScheduledWelcome = false
+    var hasScheduledLaunchExperience = false
+    var hasPresentedLaunchMigration = false
+    var pendingLaunchMigrationEntry: MigrationFlow.Entry?
+    var launchMigrationPresentationDelay: TimeInterval = 0.15
+    var launchMigrationRetryInterval: TimeInterval = 0.3
+    var launchMigrationDetachedTimeout: TimeInterval = 5.0
+    var launchMigrationPresenter: (UIViewController, MigrationFlow.Entry) -> Bool = { presenter, entry in
+        MigrationFlow.present(from: presenter, entry: entry) != nil
+    }
+    private var launchExperienceCancellable: AnyCancellable?
+    private let launchMigrationRetryState = OSAllocatedUnfairLock(initialState: LaunchMigrationRetryState())
+    private var pendingLaunchMigrationDetachedSince: Date?
     var appliedSidebarFoldSplit: SidebarFoldSplit?
     var bootAlertMessageQueue: [String] = []
     var cancellables = Set<AnyCancellable>()
@@ -109,7 +127,20 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
         sidebarDragger.onSuggestExpand = { [weak self] in self?.suggestSidebar(collapsed: false) ?? false }
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        let (shouldReleaseIntroGate, retryTask) = launchMigrationRetryState.withLock { state -> (Bool, Task<Void, Never>?) in
+            let release = state.pendingIntroGate
+            let task = state.retryTask
+            state.pendingIntroGate = false
+            state.retryTask = nil
+            return (release, task)
+        }
+        retryTask?.cancel()
+        if shouldReleaseIntroGate, DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation {
+            DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
+        }
+    }
 
     private func suggestSidebar(collapsed: Bool) -> Bool {
         guard isSidebarCollapsed != collapsed else { return false }
@@ -158,7 +189,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        scheduleWelcomeIfNeeded()
+        scheduleLaunchExperienceIfNeeded()
+        attemptPresentPendingLaunchMigrationIfPossible()
     }
 
     override func updateViewConstraints() {
@@ -601,6 +633,136 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             try? await Task.sleep(nanoseconds: 500_000_000)
             if self.chatView.conversationIdentifier == conversation.id { self.sendMessageToCurrentConversation(text) }
         }
+    }
+
+    static func shouldSuppressWelcome(for decision: MigrationLaunchDecision) -> Bool {
+        decision != .notNeeded
+    }
+
+    func scheduleLaunchExperienceIfNeeded() {
+        #if DEBUG
+            if let preview = MigrationFlowPreviewScenario.current {
+                guard !hasScheduledLaunchExperience else { return }
+                hasScheduledLaunchExperience = true
+                hasScheduledWelcome = true
+                if preview == .backgroundBanner {
+                    let snapshot = preview.snapshot
+                    DataAreaMigrationCoordinator.shared.uiSnapshot.send(snapshot)
+                    DataAreaMigrationCoordinator.shared.progress.send(snapshot.progress)
+                    isSidebarCollapsed = false
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self, presentedViewController == nil else { return }
+                    MigrationFlow.presentPreview(from: self, scenario: preview)
+                }
+                return
+            }
+        #endif
+
+        guard ConversationSessionManager.usesConversationFile() else {
+            scheduleWelcomeIfNeeded()
+            return
+        }
+        guard !hasScheduledLaunchExperience else { return }
+        hasScheduledLaunchExperience = true
+
+        launchExperienceCancellable = DataAreaMigrationCoordinator.shared.launchDecision
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] decision in
+                self?.handleLaunchMigrationDecision(decision)
+            }
+    }
+
+    func handleLaunchMigrationDecision(_ decision: MigrationLaunchDecision) {
+        switch decision {
+        case .pending:
+            return
+        case .notNeeded:
+            launchExperienceCancellable = nil
+            clearPendingLaunchMigration()
+            scheduleWelcomeIfNeeded()
+        case .intro, .resumeProgress:
+            launchExperienceCancellable = nil
+            // Mutually exclusive with `WelcomeFlow`: suppress onboarding for this launch while `MigrationFlow` runs.
+            hasScheduledWelcome = true
+            guard !hasPresentedLaunchMigration else { return }
+            let entry: MigrationFlow.Entry = decision == .intro ? .intro : .progress
+            pendingLaunchMigrationEntry = entry
+            pendingLaunchMigrationDetachedSince = nil
+            launchMigrationRetryState.withLock { $0.pendingIntroGate = (entry == .intro) }
+            schedulePendingLaunchMigrationAttempt(delay: launchMigrationPresentationDelay)
+        }
+    }
+
+    func attemptPresentPendingLaunchMigrationIfPossible() {
+        guard !hasPresentedLaunchMigration, let entry = pendingLaunchMigrationEntry else { return }
+
+        if MigrationFlow.isPresenting {
+            hasPresentedLaunchMigration = true
+            clearPendingLaunchMigration()
+            return
+        }
+
+        let isAttachedToWindow = viewIfLoaded?.window != nil && !isBeingDismissed
+        if !isAttachedToWindow {
+            let now = Date()
+            let detachedSince = pendingLaunchMigrationDetachedSince ?? now
+            pendingLaunchMigrationDetachedSince = detachedSince
+            if now.timeIntervalSince(detachedSince) >= launchMigrationDetachedTimeout {
+                clearPendingLaunchMigration()
+                if entry == .intro, DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation {
+                    DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
+                }
+                return
+            }
+            schedulePendingLaunchMigrationAttempt(delay: launchMigrationRetryInterval)
+            return
+        }
+
+        pendingLaunchMigrationDetachedSince = nil
+
+        guard presentedViewController == nil else {
+            schedulePendingLaunchMigrationAttempt(delay: launchMigrationRetryInterval)
+            return
+        }
+
+        if launchMigrationPresenter(self, entry) {
+            hasPresentedLaunchMigration = true
+            clearPendingLaunchMigration()
+        } else {
+            schedulePendingLaunchMigrationAttempt(delay: launchMigrationRetryInterval)
+        }
+    }
+
+    private func schedulePendingLaunchMigrationAttempt(delay: TimeInterval) {
+        let clampedDelay = max(0, delay)
+        let nextTask = Task { @MainActor [weak self] in
+            if clampedDelay > 0 {
+                let ns = UInt64((clampedDelay * 1_000_000_000).rounded())
+                try? await Task.sleep(nanoseconds: ns)
+            }
+            guard !Task.isCancelled else { return }
+            self?.attemptPresentPendingLaunchMigrationIfPossible()
+        }
+        let previousTask = launchMigrationRetryState.withLock { state -> Task<Void, Never>? in
+            let old = state.retryTask
+            state.retryTask = nextTask
+            return old
+        }
+        previousTask?.cancel()
+    }
+
+    private func clearPendingLaunchMigration() {
+        pendingLaunchMigrationEntry = nil
+        pendingLaunchMigrationDetachedSince = nil
+        let previousTask = launchMigrationRetryState.withLock { state -> Task<Void, Never>? in
+            state.pendingIntroGate = false
+            let old = state.retryTask
+            state.retryTask = nil
+            return old
+        }
+        previousTask?.cancel()
     }
 
     func scheduleWelcomeIfNeeded() {

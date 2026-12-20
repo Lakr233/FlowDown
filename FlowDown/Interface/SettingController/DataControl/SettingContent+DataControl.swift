@@ -295,20 +295,7 @@ extension SettingController.SettingContent {
         }
 
         private func performPreviousICloudReimport(from controller: UIViewController) {
-            Indicator.progress(title: "Importing...", controller: controller) { completion in
-                let outcome = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
-                await completion {
-                    if outcome.deferred {
-                        controller.presentSettingAlert(
-                            title: "Could Not Connect to iCloud",
-                            message: "Check your internet connection and iCloud settings, then try again.",
-                            allowSimpleDispose: true,
-                        )
-                    } else {
-                        Indicator.present(title: "Import Finished", preset: .done, referencingView: controller.view)
-                    }
-                }
-            }
+            MigrationFlow.present(from: controller, entry: .reimport)
         }
 
         private func performDatabaseImport(from url: URL, controller: UIViewController) {

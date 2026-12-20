@@ -318,7 +318,15 @@ final class ConversationFileList: @unchecked Sendable {
                 Self.apply(effective, to: conversation, preserveExistingTitleWhenUnset: false)
                 result.append(conversation)
             }
-            return result.sorted { $0.creation != $1.creation ? $0.creation > $1.creation : $0.id < $1.id }
+            // Compare creation timestamps at millisecond precision (matching `.fdconv` and `index.sqlite`) with a
+            // case-insensitive ID tie-breaker so moving rows from read-only `Objects.db` to `.fdconv` never flips
+            // same-millisecond neighbors.
+            return result.sorted { lhs, rhs in
+                let lhsMs = ConversationTimestamp.milliseconds(of: lhs.creation)
+                let rhsMs = ConversationTimestamp.milliseconds(of: rhs.creation)
+                if lhsMs != rhsMs { return lhsMs > rhsMs }
+                return lhs.id.lowercased() < rhs.id.lowercased()
+            }
         }
     }
 

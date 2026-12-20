@@ -629,7 +629,7 @@ struct DataAreaSettingsMaintenanceTests {
     // MARK: 5. DataMaintenance.deleteICloudData() (6.0)
 
     @Test @MainActor
-    func `deleteICloudData in 6.0 wipes iCloud area, wipes FlowDown Keychain, invokes legacy CloudKit hook, and leaves LocalData and OAuth untouched`() async throws {
+    func `deleteICloudData in 6.0 wipes iCloud area and FlowDown Keychain with zero legacy CloudKit deletion, and leaves LocalData and OAuth untouched`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("maintenance-delete-icloud") { sandbox in
             let harness = AppTestHarness()
@@ -657,8 +657,6 @@ struct DataAreaSettingsMaintenanceTests {
             DataMaintenance.iCloudAreaRootProvider = { icloudArea.rootURL }
             DataMaintenance.legacyCloudKitDeleteHandler = { _ in
                 legacyHookCalls.withLock { $0 += 1 }
-                // Simulate already-missing legacy CloudKit zone: must be treated as clean, not an error!
-                throw CKError(.zoneNotFound)
             }
 
             do {
@@ -669,7 +667,12 @@ struct DataAreaSettingsMaintenanceTests {
                 #expect(backend.allEntries(forService: SecretStore.modelSecretService).isEmpty)
                 #expect(backend.allEntries(forService: SecretStore.mcpHeaderService).isEmpty)
                 #expect(backend.storedItem(service: MCPOAuthKeychainStore.shared.service, account: "s1", synchronizable: false)?.data == Data("oauth-safe".utf8))
-                #expect(legacyHookCalls.withLock { $0 } == 1, "legacy CloudKit zone deletion hook invoked")
+                #expect(legacyHookCalls.withLock { $0 } == 0, "6.0 deleteICloudData must perform ZERO legacy CloudKit zone deletions")
+
+                // 5.x switch OFF still deletes the legacy CloudKit zone as before.
+                ConversationSessionManager.usesConversationFile = { false }
+                try await DataMaintenance.deleteICloudData()
+                #expect(legacyHookCalls.withLock { $0 } == 1, "5.x switch-OFF deleteICloudData must still invoke legacy CloudKit zone deletion")
             } catch {
                 await harness.restore()
                 throw error
