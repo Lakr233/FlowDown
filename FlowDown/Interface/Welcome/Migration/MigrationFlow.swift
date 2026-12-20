@@ -36,6 +36,7 @@ final class MigrationFlow {
     @discardableResult
     static func present(from presenter: UIViewController, entry: Entry) -> MigrationFlow? {
         guard activeFlow?.container?.presentingViewController == nil else { return activeFlow }
+        guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return nil }
         if entry == .reimport {
             DataAreaMigrationCoordinator.shared.prepareForReimport()
         }

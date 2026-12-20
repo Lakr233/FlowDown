@@ -8,6 +8,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
 
     private let flow: MigrationFlow
     private let isReimport: Bool
+    private var latestIsReimportMode = false
     private var cancellables: Set<AnyCancellable> = []
     private var currentViewState: MigrationProgressViewState
 
@@ -152,6 +153,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     }
 
     func apply(snapshot: MigrationFlowSnapshot, animated: Bool = false) {
+        latestIsReimportMode = snapshot.isReimportMode
         let nextState = MigrationProgressViewState.make(from: snapshot)
         currentViewState = nextState
 
@@ -215,7 +217,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         case .retryFailedItems:
             flow.performRetryFailedItems()
         case .tryAgain:
-            flow.performTryAgain(isReimport: isReimport)
+            flow.performTryAgain(isReimport: isReimport || latestIsReimportMode)
         }
     }
 

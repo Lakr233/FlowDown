@@ -792,6 +792,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             let gen = state.withLock { s -> Int in
                 s.isStarted = true
                 s.generation += 1
+                s.isReimportMode = false
                 return s.generation
             }
 

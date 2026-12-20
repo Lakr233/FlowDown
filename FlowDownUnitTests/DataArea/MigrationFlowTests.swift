@@ -471,6 +471,173 @@ struct MigrationFlowTests {
         #expect(stoppedPhase2.actionBar.secondaryAction == .dismissLater)
     }
 
+    @Test
+    func `offline re-import maps to Update Paused with Try Again and Skipped Offline while regular offline upgrade finishes All Set`() {
+        // Offline Settings re-import (completed with deferred cloud pull and 0 failures) -> Paused + Try Again + Later
+        let offlineReimport = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullDeferred: true,
+            legacyCloudPullCompleted: false,
+            updatedConversationCount: 0,
+            isReimportMode: true,
+        ))
+        #expect(offlineReimport.title == String(localized: "Update Paused"))
+        #expect(offlineReimport.subtitle == String(localized: "Check your internet connection and iCloud settings, then try again."))
+        #expect(offlineReimport.indicator == .hidden)
+        #expect(offlineReimport.steps.map(\.kind) == [.smallFiles, .legacyCloud, .conversations])
+        #expect(offlineReimport.steps[1].status == .skippedOffline)
+        #expect(offlineReimport.actionBar.primaryTitle == String(localized: "Try Again"))
+        #expect(offlineReimport.actionBar.isPrimaryEnabled)
+        #expect(offlineReimport.actionBar.primaryAction == .tryAgain)
+        #expect(offlineReimport.actionBar.secondaryTitle == String(localized: "Later"))
+        #expect(offlineReimport.actionBar.secondaryAction == .dismissLater)
+
+        // Regular launch upgrade completed offline (isReimportMode == false) still finishes as All Set with Skipped Offline
+        let offlineUpgrade = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 3, total: 3, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullDeferred: true,
+            legacyCloudPullCompleted: false,
+            updatedConversationCount: 3,
+            isReimportMode: false,
+        ))
+        #expect(offlineUpgrade.title == String(localized: "All Set"))
+        #expect(offlineUpgrade.steps[1].status == .skippedOffline)
+        #expect(offlineUpgrade.actionBar.primaryTitle == String(localized: "Get Started"))
+        #expect(offlineUpgrade.actionBar.secondaryTitle == nil)
+    }
+
+    @Test @MainActor
+    func `background launch skips confirmation gate, obstructed MainController retries presentation, and retryFailedItems clears isReimportMode`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+
+        // 1. AppDelegate launch gate policy: background launches and test runs never block on confirmation gate.
+        #expect(!AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .background))
+        #expect(!AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: true, applicationState: .active))
+        #expect(AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .active))
+        #expect(AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .inactive))
+
+        try await Sandbox.withAsync("mig-flow-gate-safety") { sandbox in
+            let harness = CoordinatorHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configure(sandbox, secretStore: secretStore, hasLegacyDB: true)
+
+                let c1 = sdb.conversationMake { $0.update(\.title, to: "Background Safe Chat") }
+                let msg = Message(deviceId: Storage.deviceId)
+                msg.update(\.conversationId, to: c1.id)
+                msg.update(\.role, to: .user)
+                msg.update(\.document, to: "Hello background")
+                sdb.messagePut(object: msg)
+
+                // Background launch passes awaitUserConfirmationOnFirstUpgrade == false -> finishes without pausing!
+                let bgAwait = AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .background)
+                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: bgAwait)
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                let area = try #require(FDConvDataArea.activeArea)
+                sandbox.track(area)
+
+                #expect(!DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation)
+                #expect(DataAreaMigrationCoordinator.shared.currentState?.smallFilesCompleted == true)
+                #expect(DataAreaMigrationCoordinator.shared.currentState?.conversationsCompleted == true)
+
+                // 2. retryFailedItems() clears stale isReimportMode left over from an earlier Settings re-import.
+                DataAreaMigrationCoordinator.shared.prepareForReimport()
+                try await ConvTest.waitUntil(timeout: .seconds(2)) {
+                    DataAreaMigrationCoordinator.shared.uiSnapshot.value.isReimportMode
+                }
+                _ = try await DataAreaMigrationCoordinator.shared.retryFailedItems()
+                try await ConvTest.waitUntil(timeout: .seconds(2)) {
+                    !DataAreaMigrationCoordinator.shared.uiSnapshot.value.isReimportMode
+                }
+
+                // 3. Obstructed MainController retains pendingLaunchMigrationEntry and retries once obstruction clears.
+                let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+                let controller = MainController()
+                controller.hasScheduledLaunchExperience = true
+                controller.hasScheduledWelcome = true
+                controller.launchMigrationPresentationDelay = 0.02
+                controller.launchMigrationRetryInterval = 0.03
+                var presentedEntries: [MigrationFlow.Entry] = []
+                controller.launchMigrationPresenter = { _, entry in
+                    presentedEntries.append(entry)
+                    return true
+                }
+                window.rootViewController = controller
+                window.makeKeyAndVisible()
+                controller.view.layoutIfNeeded()
+                defer {
+                    controller.chatView.cancellables.removeAll()
+                    window.isHidden = true
+                    window.rootViewController = nil
+                }
+
+                let blocker = UIViewController()
+                blocker.modalPresentationStyle = .pageSheet
+                controller.present(blocker, animated: false)
+                try await ConvTest.waitUntil(timeout: .seconds(2)) { controller.presentedViewController != nil }
+
+                controller.handleLaunchMigrationDecision(.intro)
+                try await Task.sleep(nanoseconds: 80_000_000)
+                #expect(!controller.hasPresentedLaunchMigration)
+                #expect(controller.pendingLaunchMigrationEntry == .intro)
+                #expect(presentedEntries.isEmpty)
+
+                // Dismiss obstructing modal -> MainController retries and presents without hanging!
+                await withCheckedContinuation { continuation in
+                    blocker.dismiss(animated: false) { continuation.resume() }
+                }
+                try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                    controller.hasPresentedLaunchMigration && presentedEntries == [.intro]
+                }
+                #expect(controller.pendingLaunchMigrationEntry == nil)
+
+                // 4. Detached (unpresentable) MainController releases first-upgrade confirmation gate after timeout.
+                try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) {
+                    $0.smallFilesCompleted = false
+                    $0.conversationsCompleted = false
+                    $0.completedSmallFiles = [:]
+                    $0.completedConversations = [:]
+                    $0.failedItems = [:]
+                    $0.pendingLegacyCloudPull = false
+                    $0.legacyPullCompletedOnce = false
+                }
+                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation
+                }
+                let detached = MainController()
+                defer { detached.chatView.cancellables.removeAll() }
+                detached.hasScheduledLaunchExperience = true
+                detached.hasScheduledWelcome = true
+                detached.launchMigrationPresentationDelay = 0.02
+                detached.launchMigrationRetryInterval = 0.02
+                detached.launchMigrationDetachedTimeout = 0.08
+                detached.handleLaunchMigrationDecision(.intro)
+                #expect(detached.pendingLaunchMigrationEntry == .intro)
+
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    !DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation
+                        && detached.pendingLaunchMigrationEntry == nil
+                }
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+            } catch {
+                DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
     // MARK: 4. UI Components & Sidebar Banner Tap Smoke Tests
 
     @Test @MainActor
@@ -541,7 +708,7 @@ struct MigrationFlowTests {
     // MARK: 5. 8-Language Compiled Localization Audit (Zero Middle Dots, Zero Jargon, Brand Name Rules)
 
     @Test
-    func `all 29 MigrationFlow strings pass 8-language audit with zero middle dots, zero jargon, and strict brand names`() throws {
+    func `all 30 MigrationFlow strings pass 8-language audit with zero middle dots, zero jargon, and strict brand names`() throws {
         let bundle = Bundle(for: MainController.self)
         let languages = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"]
         let keys = [
@@ -564,6 +731,7 @@ struct MigrationFlowTests {
             "Your original data is untouched. 1 item could not be updated and remains readable.",
             "Your original data is untouched. %lld items could not be updated and remain readable.",
             "The update paused before finishing. You can try again now.",
+            "Check your internet connection and iCloud settings, then try again.",
             "Models, Templates, and Tools",
             "Previous iCloud History",
             "Conversations",

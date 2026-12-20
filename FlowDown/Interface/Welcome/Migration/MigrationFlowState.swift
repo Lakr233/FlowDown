@@ -101,19 +101,25 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 indicator = .indeterminate
             }
         case .completed:
-            title = String(localized: "All Set")
-            if totalFailed == 1 {
-                subtitle = String(localized: "Your original data is untouched. 1 item could not be updated and remains readable.")
-            } else if totalFailed > 1 {
-                subtitle = String(localized: "Your original data is untouched. \(totalFailed) items could not be updated and remain readable.")
-            } else if snapshot.updatedConversationCount == 1 {
-                subtitle = String(localized: "Updated 1 conversation. All your data is ready.")
-            } else if snapshot.updatedConversationCount > 1 {
-                subtitle = String(localized: "Updated \(snapshot.updatedConversationCount) conversations. All your data is ready.")
+            if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
+                title = String(localized: "Update Paused")
+                subtitle = String(localized: "Check your internet connection and iCloud settings, then try again.")
+                indicator = .hidden
             } else {
-                subtitle = String(localized: "All your data is ready.")
+                title = String(localized: "All Set")
+                if totalFailed == 1 {
+                    subtitle = String(localized: "Your original data is untouched. 1 item could not be updated and remains readable.")
+                } else if totalFailed > 1 {
+                    subtitle = String(localized: "Your original data is untouched. \(totalFailed) items could not be updated and remain readable.")
+                } else if snapshot.updatedConversationCount == 1 {
+                    subtitle = String(localized: "Updated 1 conversation. All your data is ready.")
+                } else if snapshot.updatedConversationCount > 1 {
+                    subtitle = String(localized: "Updated \(snapshot.updatedConversationCount) conversations. All your data is ready.")
+                } else {
+                    subtitle = String(localized: "All your data is ready.")
+                }
+                indicator = .determinate(fraction: 1.0, countText: nil)
             }
-            indicator = .determinate(fraction: 1.0, countText: nil)
         case .stopped:
             title = String(localized: "Update Paused")
             subtitle = String(localized: "The update paused before finishing. You can try again now.")
@@ -186,7 +192,15 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 secondaryAction: .continueInBackground,
             )
         case .completed:
-            if totalFailed > 0 {
+            if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
+                actionBar = MigrationActionBarState(
+                    primaryTitle: String(localized: "Try Again"),
+                    isPrimaryEnabled: true,
+                    primaryAction: .tryAgain,
+                    secondaryTitle: String(localized: "Later"),
+                    secondaryAction: .dismissLater,
+                )
+            } else if totalFailed > 0 {
                 actionBar = MigrationActionBarState(
                     primaryTitle: String(localized: "Retry Unupdated Items"),
                     isPrimaryEnabled: true,

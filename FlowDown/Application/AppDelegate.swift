@@ -13,6 +13,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private var menuCommandsRebuildObserver: MenuCommandsRebuildObserver?
     private var isPresentingExitConfirmation = false
 
+    static func shouldAwaitFirstUpgradeConfirmation(
+        isRunningTests: Bool,
+        applicationState: UIApplication.State,
+    ) -> Bool {
+        !isRunningTests && applicationState != .background
+    }
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
 
@@ -55,7 +62,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 let isMigrationPreview = false
             #endif
             if !isMigrationPreview {
-                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: !isRunningTests)
+                DataAreaMigrationCoordinator.shared.startAtLaunch(
+                    awaitUserConfirmationOnFirstUpgrade: Self.shouldAwaitFirstUpgradeConfirmation(
+                        isRunningTests: isRunningTests,
+                        applicationState: application.applicationState,
+                    ),
+                )
             }
             DataAreaSyncStatusMonitor.shared.start()
         } else {
