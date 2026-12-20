@@ -29,7 +29,11 @@ struct SearchConversationsIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<[String]> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
         await ConversationManager.shared.conversationFilesListed()
-        let results = ConversationSearchHelper.searchSummaries(keyword: keyword.nilIfEmpty, maxResults: resultLimit)
+        let keyword = keyword.nilIfEmpty
+        let limit = resultLimit
+        let results = await Task.detached(priority: .userInitiated) {
+            ConversationSearchHelper.searchSummaries(keyword: keyword, maxResults: limit)
+        }.value
         if results.isEmpty {
             let fallback = String(localized: "No conversations found.")
             return .result(value: [fallback], dialog: .verbatim(fallback))
@@ -53,9 +57,13 @@ struct FindConversationsIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<[ShortcutsEntities.ConversationEntity]> & ProvidesDialog {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
         await ConversationManager.shared.conversationFilesListed()
-        let entities = await MainActor.run {
-            ConversationSearchHelper.matchingConversations(keyword: keyword.nilIfEmpty, maxResults: resultLimit).map { ShortcutsEntities.ConversationEntity(conversation: $0) }
-        }
+        let keyword = keyword.nilIfEmpty
+        let limit = resultLimit
+        let entities = await Task.detached(priority: .userInitiated) {
+            ConversationSearchHelper.matchingConversations(keyword: keyword, maxResults: limit).map {
+                ShortcutsEntities.ConversationEntity(conversation: $0)
+            }
+        }.value
         if entities.isEmpty { return .result(value: [], dialog: .verbatim(String(localized: "No conversations found."))) }
         return .result(value: entities, dialog: ConversationSearchHelper.countDialog(entities.count))
     }
@@ -107,9 +115,8 @@ struct ContinueConversationIntent: AppIntent {
         let (session, effectiveModel, resolvedModelID, capabilities) = try await MainActor.run { () throws -> (ConversationSession, ShortcutsEntities.ModelEntity?, ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
             guard let record = ConversationManager.shared.conversation(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
             let session = ConversationSessionManager.shared.session(for: record.id)
-            let effectiveModel: ShortcutsEntities.ModelEntity? = model ?? record.modelId?.nilIfEmpty.flatMap { storedID -> ShortcutsEntities.ModelEntity? in
-                guard ShortcutsModelCatalog.isModelAvailable(storedID) else { return nil }
-                return ShortcutsEntities.ModelEntity(id: storedID, displayName: ModelManager.shared.modelName(identifier: storedID), source: .cloud)
+            let effectiveModel: ShortcutsEntities.ModelEntity? = model ?? record.modelId?.nilIfEmpty.flatMap { storedID in
+                ShortcutsModelCatalog.availableModels(source: .all).first { $0.id == storedID }
             }
             let resolvedID = try dependencies.resolveModelIdentifier(effectiveModel)
             return (session, effectiveModel, resolvedID, dependencies.modelCapabilities(resolvedID))
@@ -347,7 +354,10 @@ struct GetLatestConversationDetailsIntent: AppIntent {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
         await ConversationManager.shared.conversationFilesListed()
         let latest = try await MainActor.run { () -> Conversation in
-            guard let found = ConversationManager.shared.files.merging(rows: sdb.conversationList()).first else {
+            let candidate = ConversationSessionManager.usesConversationFile()
+                ? ConversationManager.shared.conversations.value.values.first
+                : sdb.conversationList().first
+            guard let found = candidate else {
                 throw ShortcutUtilitiesError.conversationNotFound
             }
             return found
@@ -382,13 +392,19 @@ private enum ConversationSearchHelper {
         guard AppEnvironment.isBootstrapped else { return [] }
         let limit = min(max(maxResults, 1), maximumResultLimit)
         let keyword = keyword?.nilIfEmpty
+        let usesFiles = ConversationSessionManager.usesConversationFile()
+        let conversations = ConversationManager.shared.snapshotActiveConversations(renderEmojiIcon: false)
+        let prefilter = makeIndexPrefilter(keyword: keyword, usesFiles: usesFiles)
 
         var matched: [Conversation] = []
-        for conversation in sdb.conversationList() {
-            if let keyword,
-               !conversation.title.localizedCaseInsensitiveContains(keyword),
-               !chatMessages(in: conversation).contains(where: { $0.matches(keyword: keyword) })
-            { continue }
+        for conversation in conversations {
+            if let keyword {
+                if !conversation.title.localizedCaseInsensitiveContains(keyword) {
+                    guard prefilter.shouldInspectMessages(for: conversation.id),
+                          chatMessages(in: conversation).contains(where: { $0.matches(keyword: keyword) })
+                    else { continue }
+                }
+            }
             matched.append(conversation)
             if matched.count >= limit { break }
         }
@@ -398,6 +414,11 @@ private enum ConversationSearchHelper {
     static func searchSummaries(keyword: String?, maxResults: Int) -> [String] {
         guard AppEnvironment.isBootstrapped else { return [] }
         let limit = min(max(maxResults, 1), maximumResultLimit)
+        let keyword = keyword?.nilIfEmpty
+        let usesFiles = ConversationSessionManager.usesConversationFile()
+        let conversations = ConversationManager.shared.snapshotActiveConversations(renderEmojiIcon: false)
+        let prefilter = makeIndexPrefilter(keyword: keyword, usesFiles: usesFiles)
+
         let headerFormatter = DateFormatter()
         headerFormatter.dateStyle = .medium
         headerFormatter.timeStyle = .short
@@ -406,14 +427,18 @@ private enum ConversationSearchHelper {
         messageFormatter.timeStyle = .short
 
         var results: [String] = []
-        for conversation in sdb.conversationList() {
+        for conversation in conversations {
+            let titleMatched = keyword.map { conversation.title.localizedCaseInsensitiveContains($0) } ?? false
+            if !titleMatched, !prefilter.shouldInspectMessages(for: conversation.id) {
+                continue
+            }
             let messages = chatMessages(in: conversation)
             let filteredMessages: [Message]
-            if let keyword, !keyword.isEmpty {
+            if let keyword {
                 let matched = messages.filter { $0.matches(keyword: keyword) }
                 if !matched.isEmpty {
                     filteredMessages = matched
-                } else if conversation.title.localizedCaseInsensitiveContains(keyword) {
+                } else if titleMatched {
                     filteredMessages = messages
                 } else {
                     continue
@@ -438,6 +463,53 @@ private enum ConversationSearchHelper {
             if results.count >= limit { break }
         }
         return results
+    }
+
+    private struct IndexPrefilter {
+        let usesFiles: Bool
+        let keyword: String?
+        let candidateIds: Set<String>?
+        let indexedFileIds: Set<String>
+        let openFileIds: Set<String>
+
+        func shouldInspectMessages(for conversationId: Conversation.ID) -> Bool {
+            guard usesFiles else { return true }
+            let files = ConversationManager.shared.files
+            switch files.known(conversationId) {
+            case .deleted:
+                return false
+            case .described:
+                let entry = files.entry(for: conversationId)
+                guard entry?.isDownloaded != false else { return false }
+                let lower = conversationId.lowercased()
+                guard indexedFileIds.contains(lower), !openFileIds.contains(lower) else { return true }
+                if keyword != nil {
+                    return candidateIds?.contains(lower) ?? true
+                }
+                return (entry?.chatMessageCount ?? 0) > 0
+            case .unknown:
+                return true
+            }
+        }
+    }
+
+    private static func makeIndexPrefilter(keyword: String?, usesFiles: Bool) -> IndexPrefilter {
+        guard usesFiles else {
+            return IndexPrefilter(usesFiles: false, keyword: keyword, candidateIds: nil, indexedFileIds: [], openFileIds: [])
+        }
+        let files = ConversationManager.shared.files
+        let candidateIds: Set<String>? = if let keyword, let index = files.activeIndex {
+            try? index.searchConversationIds(matchingAllTerms: [keyword])
+        } else {
+            nil
+        }
+        return IndexPrefilter(
+            usesFiles: true,
+            keyword: keyword,
+            candidateIds: candidateIds,
+            indexedFileIds: files.indexedConversationIds(),
+            openFileIds: ConversationSessionManager.shared.cachedConversationFileIDsSnapshot(),
+        )
     }
 
     private static func chatMessages(in conversation: Conversation) -> [Message] { ConversationArchive.chatMessages(in: conversation.id) }

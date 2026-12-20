@@ -22,21 +22,253 @@ enum ConversationArchive {
     static let hiddenReplies = HiddenReplyFilter(failurePrefix: ReplyErrorDocument.prefix, placeholders: MessageListView.emptyReplyPlaceholders)
 
     static func chatMessages(in conversationID: Conversation.ID) -> [Message] {
-        sdb.listMessages(within: conversationID).filter { chatRoles.contains($0.role) }
+        if ConversationSessionManager.usesConversationFile() {
+            if let rows = dataAreaRows(for: conversationID) {
+                return rows.messages.filter { chatRoles.contains($0.role) }
+            }
+            guard let dbId = ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) else { return [] }
+            return sdb.listMessages(within: dbId).filter { chatRoles.contains($0.role) }
+        }
+        return sdb.listMessages(within: conversationID).filter { chatRoles.contains($0.role) }
     }
 
     /// With `hidesEmptyAndFailedReplies` the `hiddenReplies` are left out and placeholder replies read as empty, so only what a person sees remains.
     /// Off by default, which keeps every chat message.
     static func chatMessageTexts(in conversationID: Conversation.ID, includesReasoning: Bool = true, hidesEmptyAndFailedReplies: Bool = false) -> [MessageTextRecord] {
-        sdb.listMessageTexts(
+        if ConversationSessionManager.usesConversationFile() {
+            if let rows = dataAreaRows(for: conversationID) {
+                return messageTextRecords(
+                    from: rows,
+                    conversationID: conversationID,
+                    includesReasoning: includesReasoning,
+                    hidesEmptyAndFailedReplies: hidesEmptyAndFailedReplies,
+                )
+            }
+            guard let dbId = ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) else { return [] }
+            return sdb.listMessageTexts(
+                within: dbId, roles: chatRoles, includesReasoning: includesReasoning,
+                hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
+            )
+        }
+        return sdb.listMessageTexts(
             within: conversationID, roles: chatRoles, includesReasoning: includesReasoning,
             hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
         )
     }
 
+    /// Reads chat message texts and their attachment file names together in one pass (avoids double-reading `.fdconv`).
+    static func chatMessageTextsAndAttachmentNames(
+        in conversationID: Conversation.ID,
+        includesReasoning: Bool = true,
+        hidesEmptyAndFailedReplies: Bool = false,
+    ) -> (messages: [MessageTextRecord], attachmentNames: [Message.ID: [String]]) {
+        if ConversationSessionManager.usesConversationFile() {
+            if let rows = dataAreaRows(for: conversationID) {
+                let messages = messageTextRecords(
+                    from: rows,
+                    conversationID: conversationID,
+                    includesReasoning: includesReasoning,
+                    hidesEmptyAndFailedReplies: hidesEmptyAndFailedReplies,
+                )
+                let names = extractAttachmentNames(from: rows, forMessages: messages.map(\.id))
+                return (messages, names)
+            }
+            guard let dbId = ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) else {
+                return ([], [:])
+            }
+            let messages = sdb.listMessageTexts(
+                within: dbId, roles: chatRoles, includesReasoning: includesReasoning,
+                hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
+            )
+            return (messages, sdb.attachmentNames(forMessages: messages.map(\.id)))
+        }
+        let messages = sdb.listMessageTexts(
+            within: conversationID, roles: chatRoles, includesReasoning: includesReasoning,
+            hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
+        )
+        return (messages, sdb.attachmentNames(forMessages: messages.map(\.id)))
+    }
+
+    /// Attachment display names (falling back to attachment type when unnamed) for `messageIDs` in `conversationID`.
+    static func attachmentNames(in conversationID: Conversation.ID, forMessages messageIDs: [Message.ID]) -> [Message.ID: [String]] {
+        guard !messageIDs.isEmpty else { return [:] }
+        if ConversationSessionManager.usesConversationFile() {
+            if let rows = dataAreaRows(for: conversationID) {
+                return extractAttachmentNames(from: rows, forMessages: messageIDs)
+            }
+            guard ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) != nil else { return [:] }
+            return sdb.attachmentNames(forMessages: messageIDs)
+        }
+        return sdb.attachmentNames(forMessages: messageIDs)
+    }
+
     /// Chat message count and latest message time per conversation; `hidesEmptyAndFailedReplies` counts what `chatMessageTexts` returns without reasoning.
     static func chatMessageActivity(hidesEmptyAndFailedReplies: Bool = false) -> [Conversation.ID: ConversationMessageActivity] {
-        sdb.messageActivity(roles: chatRoles, hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil)
+        guard ConversationSessionManager.usesConversationFile() else {
+            return sdb.messageActivity(roles: chatRoles, hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil)
+        }
+        let manager = ConversationManager.shared
+        let described = manager.files.allDescribedEntries()
+        let openFileIDs = ConversationSessionManager.shared.cachedConversationFileIDsSnapshot()
+        var result: [Conversation.ID: ConversationMessageActivity] = [:]
+        var coveredLowerIds: Set<String> = []
+
+        for entry in described {
+            let lower = entry.id.lowercased()
+            coveredLowerIds.insert(lower)
+            guard entry.isDownloaded else { continue }
+            let needsFreshRead = openFileIDs.contains(lower) || !entry.isIndexed
+            if needsFreshRead {
+                let texts = chatMessageTexts(in: entry.id, includesReasoning: false, hidesEmptyAndFailedReplies: hidesEmptyAndFailedReplies)
+                if let latest = texts.map(\.creation).max(), !texts.isEmpty {
+                    result[entry.id] = ConversationMessageActivity(messageCount: texts.count, latestMessage: latest)
+                }
+            } else {
+                let count = hidesEmptyAndFailedReplies ? entry.visibleChatMessageCount : entry.chatMessageCount
+                let latest = hidesEmptyAndFailedReplies ? entry.latestVisibleChatMessage : entry.latestChatMessage
+                if count > 0, let latest {
+                    result[entry.id] = ConversationMessageActivity(messageCount: count, latestMessage: latest)
+                }
+            }
+        }
+
+        let overlayRows = manager.legacyConversationRowsForOverlay().filter {
+            let lower = $0.id.lowercased()
+            return !coveredLowerIds.contains(lower) && manager.files.known($0.id) != .deleted
+        }
+        if !overlayRows.isEmpty {
+            let legacyActivity = sdb.messageActivity(roles: chatRoles, hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil)
+            let legacyByLower = Dictionary(uniqueKeysWithValues: legacyActivity.map { ($0.key.lowercased(), $0.value) })
+            for row in overlayRows {
+                if let activity = legacyActivity[row.id] ?? legacyByLower[row.id.lowercased()] {
+                    result[row.id] = activity
+                }
+            }
+        }
+        return result
+    }
+
+    /// Reads display rows and attachment metadata for a 6.0 `.fdconv` conversation without loading attachment binary files.
+    /// Returns `nil` when 6.0 path is off or `conversationID` has no `.fdconv` representation (allowing legacy overlay fallback).
+    static func dataAreaRows(for conversationID: Conversation.ID) -> FDConvDisplayRows.Rows? {
+        guard ConversationSessionManager.usesConversationFile() else { return nil }
+        let manager = ConversationManager.shared
+        let known = manager.files.known(conversationID)
+        if known == .deleted { return FDConvDisplayRows.Rows() }
+
+        if Thread.isMainThread,
+           let cached = ConversationSessionManager.shared.cachedSession(for: conversationID),
+           let engine = cached.engine,
+           !engine.isOpening,
+           engine.openError == nil,
+           !engine.isWaitingForDownload
+        {
+            var attachmentsByMessage: [String: [Attachment]] = [:]
+            for message in cached.messages {
+                let list = cached.attachments(for: message.objectId)
+                if !list.isEmpty { attachmentsByMessage[message.objectId] = list }
+            }
+            return FDConvDisplayRows.Rows(messages: cached.messages, attachments: attachmentsByMessage)
+        }
+
+        let entry = manager.files.entry(for: conversationID)
+        if let entry, !entry.isDownloaded {
+            return FDConvDisplayRows.Rows()
+        }
+
+        let root: URL? = manager.dataAreaConversationsRoot()
+            ?? (Thread.isMainThread ? FDConvSession.packageRootWithoutWaiting() : try? FDConvSession.packageRoot())
+        guard let root else {
+            return known == .described ? FDConvDisplayRows.Rows() : nil
+        }
+
+        let resolvedPackageURL: URL?
+        if let relPath = entry?.packagePath ?? manager.files.packagePath(for: conversationID), !relPath.isEmpty {
+            resolvedPackageURL = root.appendingPathComponent(relPath, isDirectory: true)
+        } else if let conv = manager.lookupConversation(identifier: conversationID) {
+            resolvedPackageURL = FDConvStore.packageURL(conversationId: conv.id, creation: conv.creation, root: root)
+        } else {
+            resolvedPackageURL = nil
+        }
+
+        guard let packageURL = resolvedPackageURL else {
+            return known == .described ? FDConvDisplayRows.Rows() : nil
+        }
+
+        if Thread.isMainThread, DataAreaQueue.forbidsMainThreadWaits {
+            return known == .described ? FDConvDisplayRows.Rows() : nil
+        }
+
+        let readOutcome: FDConvDisplayRows.Rows? = try? DataAreaQueue.conversation(conversationID).run("read conversation \(conversationID)") {
+            switch FDConvStore.packageStatus(of: packageURL) {
+            case .downloaded:
+                let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)
+                let data = try DataAreaFiles.read(jsonlURL)
+                let contents = ConversationFileContents.parse(data)
+                let tree = ConversationTree(contents: contents)
+                let resolvedId = entry?.id ?? contents.header?.id ?? conversationID
+                return FDConvDisplayRows.rows(
+                    of: tree,
+                    conversationId: resolvedId,
+                    emptyMessage: String(localized: "Empty message."),
+                    attachmentData: { _ in nil },
+                )
+            case .notDownloaded:
+                return FDConvDisplayRows.Rows()
+            case .missing:
+                return known == .described ? FDConvDisplayRows.Rows() : nil
+            }
+        }
+        return readOutcome ?? (known == .described ? FDConvDisplayRows.Rows() : nil)
+    }
+
+    private static func messageTextRecords(
+        from rows: FDConvDisplayRows.Rows,
+        conversationID: Conversation.ID,
+        includesReasoning: Bool,
+        hidesEmptyAndFailedReplies: Bool,
+    ) -> [MessageTextRecord] {
+        let filter = hidesEmptyAndFailedReplies ? hiddenReplies : nil
+        return rows.messages.compactMap { message -> MessageTextRecord? in
+            guard chatRoles.contains(message.role) else { return nil }
+            let hasAttachments = !(rows.attachments[message.objectId]?.isEmpty ?? true)
+            if message.role == .assistant, let filter {
+                if filter.hidesAssistantReply(
+                    document: message.document,
+                    reasoningContent: message.reasoningContent,
+                    hasAttachments: hasAttachments,
+                    showingReasoning: includesReasoning,
+                ) {
+                    return nil
+                }
+            }
+            var document = message.document
+            if message.role == .assistant, let filter, filter.isEmptyReply(document) {
+                document = ""
+            }
+            return MessageTextRecord(
+                id: message.objectId,
+                conversationId: conversationID,
+                role: message.role,
+                creation: message.creation,
+                document: document,
+                reasoningContent: includesReasoning ? message.reasoningContent : "",
+            )
+        }
+    }
+
+    private static func extractAttachmentNames(from rows: FDConvDisplayRows.Rows, forMessages messageIDs: [Message.ID]) -> [Message.ID: [String]] {
+        let wanted = Set(messageIDs)
+        var result: [Message.ID: [String]] = [:]
+        for (messageId, attachments) in rows.attachments where wanted.contains(messageId) {
+            let names = attachments.map { attachment -> String in
+                let name = attachment.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let type = attachment.type.trimmingCharacters(in: .whitespacesAndNewlines)
+                return name.isEmpty ? type : name
+            }
+            if !names.isEmpty { result[messageId] = names }
+        }
+        return result
     }
 
     struct TranscriptOptions {

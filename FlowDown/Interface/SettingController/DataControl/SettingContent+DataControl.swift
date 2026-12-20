@@ -19,6 +19,7 @@ extension SettingController.SettingContent {
         weak var upgradeIssuesSeparator: UIView?
         weak var syncFooterView: ConfigurableSectionFooterView?
         weak var importDatabaseRow: UIView?
+        weak var exportDatabaseRow: UIView?
         weak var recoverDatabaseRow: UIView?
 
         @MainActor static var databaseRecoveryProvider: () -> DatabaseRecovery = { .main }
@@ -47,8 +48,8 @@ extension SettingController.SettingContent {
                 setupLegacySyncSection()
             }
 
-            addHeader("Database")
             if !usesDataArea {
+                addHeader("Database")
                 importDatabaseRow = addRow(ConfigurableObject(
                     icon: "square.and.arrow.down", title: "Import Database", explain: "Replace all local data with a previous database export.",
                     ephemeralAnnotation: .action { [weak self] controller in
@@ -65,28 +66,28 @@ extension SettingController.SettingContent {
                         )
                     },
                 ).createView())
-            }
 
-            var exportAnchor: UIView?
-            let exportRow = ConfigurableObject(
-                icon: "square.and.arrow.up", title: "Export Database", explain: "Export the database file.",
-                ephemeralAnnotation: .action { controller in
-                    Indicator.progress(title: "Exporting...", controller: controller) { completion in
-                        let url = try sdb.exportZipFile().get()
-                        await completion { DisposableExporter(deletableItem: url, title: "Export Database").run(anchor: exportAnchor ?? controller.view) }
-                    }
-                },
-            ).createView()
-            exportAnchor = exportRow
-            addRow(exportRow)
-            addFooter("Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).")
+                var exportAnchor: UIView?
+                let exportRow = ConfigurableObject(
+                    icon: "square.and.arrow.up", title: "Export Database", explain: "Export the database file.",
+                    ephemeralAnnotation: .action { controller in
+                        Indicator.progress(title: "Exporting...", controller: controller) { completion in
+                            let url = try sdb.exportZipFile().get()
+                            await completion { DisposableExporter(deletableItem: url, title: "Export Database").run(anchor: exportAnchor ?? controller.view) }
+                        }
+                    },
+                ).createView()
+                exportAnchor = exportRow
+                exportDatabaseRow = addRow(exportRow)
+                addFooter("Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).")
 
-            if !usesDataArea, !Self.databaseRecoveryProvider().candidates().isEmpty {
-                recoverDatabaseRow = addRow(ConfigurableObject(
-                    icon: "clock.arrow.circlepath", title: "Try Recovering Database",
-                    explain: "Recover a database that FlowDown set aside because it couldn't open it.",
-                    ephemeralAnnotation: .page { DatabaseRecoveryController() },
-                ).createView())
+                if !Self.databaseRecoveryProvider().candidates().isEmpty {
+                    recoverDatabaseRow = addRow(ConfigurableObject(
+                        icon: "clock.arrow.circlepath", title: "Try Recovering Database",
+                        explain: "Recover a database that FlowDown set aside because it couldn't open it.",
+                        ephemeralAnnotation: .page { DatabaseRecoveryController() },
+                    ).createView())
+                }
             }
             addRow(ConfigurableObject(
                 icon: "wrench.and.screwdriver", title: "Maintenance", explain: "Clean the cache, delete data, or reset the app.",

@@ -31,6 +31,14 @@ public struct ConversationIndexEntry: Equatable, Hashable, Sendable {
     public var rowCount: Int
     /// Whether the conversation has at least one visible user or assistant message row.
     public var hasChatMessages: Bool
+    /// Total count of user and assistant display rows on the active branch.
+    public var chatMessageCount: Int
+    /// Count of user and non-empty/non-failed assistant display rows (matching `HiddenReplyFilter` without reasoning).
+    public var visibleChatMessageCount: Int
+    /// Latest timestamp in milliseconds among all user/assistant display rows, if any.
+    public var latestChatMessageMs: Int64?
+    /// Latest timestamp in milliseconds among visible (non-empty/non-failed) user/assistant display rows, if any.
+    public var latestVisibleChatMessageMs: Int64?
     /// Size in bytes of `conversation.jsonl` when downloaded (`-1` when not downloaded).
     public var jsonlSize: Int64
     /// Modification date in milliseconds of `conversation.jsonl` when downloaded (`-1` when not downloaded).
@@ -52,6 +60,10 @@ public struct ConversationIndexEntry: Equatable, Hashable, Sendable {
         lastMessagePreview: String? = nil,
         rowCount: Int = 0,
         hasChatMessages: Bool = false,
+        chatMessageCount: Int = 0,
+        visibleChatMessageCount: Int = 0,
+        latestChatMessageMs: Int64? = nil,
+        latestVisibleChatMessageMs: Int64? = nil,
         jsonlSize: Int64 = -1,
         jsonlMtimeMs: Int64 = -1,
         isDownloaded: Bool = false,
@@ -70,6 +82,10 @@ public struct ConversationIndexEntry: Equatable, Hashable, Sendable {
         self.lastMessagePreview = lastMessagePreview
         self.rowCount = rowCount
         self.hasChatMessages = hasChatMessages
+        self.chatMessageCount = chatMessageCount
+        self.visibleChatMessageCount = visibleChatMessageCount
+        self.latestChatMessageMs = latestChatMessageMs
+        self.latestVisibleChatMessageMs = latestVisibleChatMessageMs
         self.jsonlSize = jsonlSize
         self.jsonlMtimeMs = jsonlMtimeMs
         self.isDownloaded = isDownloaded
@@ -78,6 +94,8 @@ public struct ConversationIndexEntry: Equatable, Hashable, Sendable {
     public var isPlaceholderId: Bool { id.hasPrefix(ConversationIndex.placeholderIdPrefix) }
     public var creationDate: Date { Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000) }
     public var lastActivityDate: Date { Date(timeIntervalSince1970: TimeInterval(lastActivityMs) / 1000) }
+    public var latestChatMessageDate: Date? { latestChatMessageMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
+    public var latestVisibleChatMessageDate: Date? { latestVisibleChatMessageMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
 
     public var info: ConversationInfo {
         ConversationInfo(title: title, icon: icon, isFavorite: isFavorite, autoRename: autoRename)
@@ -108,7 +126,7 @@ public struct ConversationIndexMessageText: Equatable, Hashable, Sendable {
 /// lightweight WAL-mode SQLite with native FTS5 (`unicode61`), explicit `PRAGMA user_version`, and automatic
 /// delete-and-rebuild on version mismatch, root-id mismatch, missing schema, or corruption.
 public final class ConversationIndex: @unchecked Sendable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
     public static let fileName = "index.sqlite"
     public static let placeholderIdPrefix = "fdconv-pending:"
 
@@ -128,6 +146,14 @@ public final class ConversationIndex: @unchecked Sendable {
         public var conversationId: String
         public var messageId: String
         public var snippet: String
+    }
+
+    public struct FullTextMessageMatch: Equatable, Sendable {
+        public var conversationId: String
+        public var messageId: String
+        public var role: String
+        public var createdMs: Int64
+        public var content: String
     }
 
     public struct IndexError: Error, LocalizedError, Equatable {
@@ -285,16 +311,18 @@ public final class ConversationIndex: @unchecked Sendable {
         }
     }
 
+    private static let selectEntryColumnsSQL = """
+        SELECT id, original_id, package_path, created_ms, title, icon_kind, icon_value, icon_data,
+               is_favorite, auto_rename, last_activity_ms, last_message_preview, row_count,
+               has_chat_messages, jsonl_size, jsonl_mtime_ms, is_downloaded,
+               chat_message_count, visible_chat_message_count, latest_chat_ms, latest_visible_chat_ms
+        FROM conversations
+        """
+
     public func allEntries() throws -> [ConversationIndexEntry] {
         try lock.withLock {
             let db = try requireHandleLocked()
-            let sql = """
-                SELECT id, original_id, package_path, created_ms, title, icon_kind, icon_value, icon_data,
-                       is_favorite, auto_rename, last_activity_ms, last_message_preview, row_count,
-                       has_chat_messages, jsonl_size, jsonl_mtime_ms, is_downloaded
-                FROM conversations
-                ORDER BY created_ms DESC, id ASC
-                """
+            let sql = "\(Self.selectEntryColumnsSQL) ORDER BY created_ms DESC, id ASC"
             let stmt = try prepareLocked(db, sql)
             defer { sqlite3_finalize(stmt) }
             var entries: [ConversationIndexEntry] = []
@@ -312,14 +340,7 @@ public final class ConversationIndex: @unchecked Sendable {
         let lower = id.lowercased()
         return try lock.withLock {
             let db = try requireHandleLocked()
-            let sql = """
-                SELECT id, original_id, package_path, created_ms, title, icon_kind, icon_value, icon_data,
-                       is_favorite, auto_rename, last_activity_ms, last_message_preview, row_count,
-                       has_chat_messages, jsonl_size, jsonl_mtime_ms, is_downloaded
-                FROM conversations
-                WHERE id = ?
-                LIMIT 1
-                """
+            let sql = "\(Self.selectEntryColumnsSQL) WHERE id = ? LIMIT 1"
             let stmt = try prepareLocked(db, sql)
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, lower)
@@ -333,14 +354,7 @@ public final class ConversationIndex: @unchecked Sendable {
     public func entry(packagePath: String) throws -> ConversationIndexEntry? {
         try lock.withLock {
             let db = try requireHandleLocked()
-            let sql = """
-                SELECT id, original_id, package_path, created_ms, title, icon_kind, icon_value, icon_data,
-                       is_favorite, auto_rename, last_activity_ms, last_message_preview, row_count,
-                       has_chat_messages, jsonl_size, jsonl_mtime_ms, is_downloaded
-                FROM conversations
-                WHERE package_path = ?
-                LIMIT 1
-                """
+            let sql = "\(Self.selectEntryColumnsSQL) WHERE package_path = ? LIMIT 1"
             let stmt = try prepareLocked(db, sql)
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, 1, packagePath)
@@ -380,6 +394,168 @@ public final class ConversationIndex: @unchecked Sendable {
             }
             return matches
         }
+    }
+
+    /// Searches indexed message texts case-insensitively for `query`, returning newest matches first.
+    /// Combines safe FTS5 prefix lookup (for Unicode case/diacritic folding) with a `LIKE` substring pass
+    /// (for CJK, punctuation, and mid-word substrings), then verifies exact case-insensitive containment in Swift.
+    public func searchMessages(matching query: String) throws -> [FullTextMessageMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return try lock.withLock {
+            let db = try requireHandleLocked()
+            var seen: Set<String> = []
+            var results: [(createdMs: Int64, rowid: Int64, match: FullTextMessageMatch)] = []
+
+            func collect(from stmt: OpaquePointer) throws {
+                while true {
+                    let rc = sqlite3_step(stmt)
+                    if rc == SQLITE_DONE { break }
+                    guard rc == SQLITE_ROW else { throw lastErrorLocked(db, code: rc) }
+                    let convId = columnText(stmt, 0) ?? ""
+                    let msgId = columnText(stmt, 1) ?? ""
+                    let key = "\(convId)\0\(msgId)"
+                    guard seen.insert(key).inserted else { continue }
+                    let content = columnText(stmt, 4) ?? ""
+                    guard content.range(of: trimmed, options: [.caseInsensitive]) != nil else { continue }
+                    let createdMs = sqlite3_column_int64(stmt, 3)
+                    let rowid = sqlite3_column_int64(stmt, 5)
+                    results.append((
+                        createdMs: createdMs,
+                        rowid: rowid,
+                        match: FullTextMessageMatch(
+                            conversationId: convId,
+                            messageId: msgId,
+                            role: columnText(stmt, 2) ?? "",
+                            createdMs: createdMs,
+                            content: content,
+                        ),
+                    ))
+                }
+            }
+
+            if let ftsQuery = Self.makeSafeFTS5PrefixQuery(from: [trimmed]) {
+                let ftsSQL = """
+                    SELECT conversation_id, message_id, role, created_ms, content, rowid
+                    FROM message_fts
+                    WHERE message_fts MATCH ?
+                    ORDER BY created_ms DESC, rowid DESC
+                    """
+                if let stmt = try? prepareLocked(db, ftsSQL) {
+                    defer { sqlite3_finalize(stmt) }
+                    bindText(stmt, 1, ftsQuery)
+                    try? collect(from: stmt)
+                }
+            }
+
+            let likeSQL = """
+                SELECT conversation_id, message_id, role, created_ms, content, rowid
+                FROM message_fts
+                WHERE content LIKE ? ESCAPE '\\'
+                ORDER BY created_ms DESC, rowid DESC
+                """
+            let likeStmt = try prepareLocked(db, likeSQL)
+            defer { sqlite3_finalize(likeStmt) }
+            bindText(likeStmt, 1, Self.likePattern(for: trimmed))
+            try collect(from: likeStmt)
+
+            results.sort { lhs, rhs in
+                if lhs.createdMs != rhs.createdMs { return lhs.createdMs > rhs.createdMs }
+                return lhs.rowid > rhs.rowid
+            }
+            return results.map(\.match)
+        }
+    }
+
+    /// Returns lowercased conversation IDs having at least one indexed message matching all `terms`.
+    /// Acts as a fast candidate pre-filter for multi-term search (e.g. `ScriptConversationAPI` and Shortcuts).
+    public func searchConversationIds(matchingAllTerms terms: [String]) throws -> Set<String> {
+        let cleaned = terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return [] }
+        return try lock.withLock {
+            let db = try requireHandleLocked()
+            var ids: Set<String> = []
+
+            if let ftsQuery = Self.makeSafeFTS5PrefixQuery(from: cleaned) {
+                let ftsSQL = "SELECT DISTINCT conversation_id FROM message_fts WHERE message_fts MATCH ?"
+                if let stmt = try? prepareLocked(db, ftsSQL) {
+                    defer { sqlite3_finalize(stmt) }
+                    bindText(stmt, 1, ftsQuery)
+                    while true {
+                        let rc = sqlite3_step(stmt)
+                        if rc == SQLITE_DONE { break }
+                        guard rc == SQLITE_ROW else { break }
+                        if let id = columnText(stmt, 0) { ids.insert(id.lowercased()) }
+                    }
+                }
+            }
+
+            var clauses: [String] = []
+            var bindings: [String] = []
+            for term in cleaned {
+                let halfwidth = term.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? term
+                if halfwidth != term {
+                    clauses.append("(content LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')")
+                    bindings.append(Self.likePattern(for: term))
+                    bindings.append(Self.likePattern(for: halfwidth))
+                } else {
+                    clauses.append("content LIKE ? ESCAPE '\\'")
+                    bindings.append(Self.likePattern(for: term))
+                }
+            }
+            let likeSQL = "SELECT DISTINCT conversation_id FROM message_fts WHERE \(clauses.joined(separator: " AND "))"
+            let likeStmt = try prepareLocked(db, likeSQL)
+            defer { sqlite3_finalize(likeStmt) }
+            for (idx, pattern) in bindings.enumerated() {
+                bindText(likeStmt, Int32(idx + 1), pattern)
+            }
+            while true {
+                let rc = sqlite3_step(likeStmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw lastErrorLocked(db, code: rc) }
+                if let id = columnText(likeStmt, 0) { ids.insert(id.lowercased()) }
+            }
+            return ids
+        }
+    }
+
+    private static func makeSafeFTS5PrefixQuery(from terms: [String]) -> String? {
+        var tokens: [String] = []
+        var seen: Set<String> = []
+        for term in terms {
+            let halfwidth = term.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? term
+            var current = ""
+            for ch in halfwidth {
+                if ch.isLetter || ch.isNumber {
+                    current.append(ch)
+                } else if !current.isEmpty {
+                    let lower = current.lowercased()
+                    if seen.insert(lower).inserted { tokens.append(current) }
+                    current.removeAll(keepingCapacity: true)
+                }
+            }
+            if !current.isEmpty {
+                let lower = current.lowercased()
+                if seen.insert(lower).inserted { tokens.append(current) }
+            }
+        }
+        guard !tokens.isEmpty else { return nil }
+        return tokens.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }.joined(separator: " ")
+    }
+
+    private static func likePattern(for substring: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(substring.count + 4)
+        for ch in substring {
+            switch ch {
+            case "\\", "%", "_":
+                escaped.append("\\")
+                escaped.append(ch)
+            default:
+                escaped.append(ch)
+            }
+        }
+        return "%\(escaped)%"
     }
 
     public func fullTextRowCount(conversationId: String) throws -> Int {
@@ -447,8 +623,9 @@ public final class ConversationIndex: @unchecked Sendable {
                     INSERT INTO conversations (
                         id, original_id, package_path, created_ms, title, icon_kind, icon_value, icon_data,
                         is_favorite, auto_rename, last_activity_ms, last_message_preview, row_count,
-                        has_chat_messages, jsonl_size, jsonl_mtime_ms, is_downloaded
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        has_chat_messages, jsonl_size, jsonl_mtime_ms, is_downloaded,
+                        chat_message_count, visible_chat_message_count, latest_chat_ms, latest_visible_chat_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         original_id = excluded.original_id,
                         package_path = excluded.package_path,
@@ -465,7 +642,11 @@ public final class ConversationIndex: @unchecked Sendable {
                         has_chat_messages = excluded.has_chat_messages,
                         jsonl_size = excluded.jsonl_size,
                         jsonl_mtime_ms = excluded.jsonl_mtime_ms,
-                        is_downloaded = excluded.is_downloaded
+                        is_downloaded = excluded.is_downloaded,
+                        chat_message_count = excluded.chat_message_count,
+                        visible_chat_message_count = excluded.visible_chat_message_count,
+                        latest_chat_ms = excluded.latest_chat_ms,
+                        latest_visible_chat_ms = excluded.latest_visible_chat_ms
                     """
                 let upsertStmt = try prepareLocked(db, upsertSQL)
                 defer { sqlite3_finalize(upsertStmt) }
@@ -501,6 +682,10 @@ public final class ConversationIndex: @unchecked Sendable {
                     sqlite3_bind_int64(upsertStmt, 15, e.jsonlSize)
                     sqlite3_bind_int64(upsertStmt, 16, e.jsonlMtimeMs)
                     sqlite3_bind_int(upsertStmt, 17, e.isDownloaded ? 1 : 0)
+                    sqlite3_bind_int64(upsertStmt, 18, Int64(e.chatMessageCount))
+                    sqlite3_bind_int64(upsertStmt, 19, Int64(e.visibleChatMessageCount))
+                    bindOptionalInt64(upsertStmt, 20, e.latestChatMessageMs)
+                    bindOptionalInt64(upsertStmt, 21, e.latestVisibleChatMessageMs)
                     try stepDoneLocked(db, upsertStmt)
 
                     if item.replaceFTS {
@@ -606,7 +791,11 @@ public final class ConversationIndex: @unchecked Sendable {
                     has_chat_messages INTEGER NOT NULL DEFAULT 0,
                     jsonl_size INTEGER NOT NULL DEFAULT -1,
                     jsonl_mtime_ms INTEGER NOT NULL DEFAULT -1,
-                    is_downloaded INTEGER NOT NULL DEFAULT 0
+                    is_downloaded INTEGER NOT NULL DEFAULT 0,
+                    chat_message_count INTEGER NOT NULL DEFAULT 0,
+                    visible_chat_message_count INTEGER NOT NULL DEFAULT 0,
+                    latest_chat_ms INTEGER,
+                    latest_visible_chat_ms INTEGER
                 );
                 CREATE INDEX idx_conversations_created ON conversations (created_ms DESC, id ASC);
                 CREATE INDEX idx_conversations_package_path ON conversations (package_path);
@@ -837,6 +1026,10 @@ public final class ConversationIndex: @unchecked Sendable {
         if let value { bindText(stmt, index, value) } else { sqlite3_bind_null(stmt, index) }
     }
 
+    private func bindOptionalInt64(_ stmt: OpaquePointer, _ index: Int32, _ value: Int64?) {
+        if let value { sqlite3_bind_int64(stmt, index, value) } else { sqlite3_bind_null(stmt, index) }
+    }
+
     private func bindOptionalBlob(_ stmt: OpaquePointer, _ index: Int32, _ value: Data?) {
         guard let value, !value.isEmpty else {
             sqlite3_bind_null(stmt, index)
@@ -859,6 +1052,11 @@ public final class ConversationIndex: @unchecked Sendable {
         return Data(bytes: ptr, count: count)
     }
 
+    private func columnInt64(_ stmt: OpaquePointer, _ index: Int32) -> Int64? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
+        return sqlite3_column_int64(stmt, index)
+    }
+
     private func readEntry(_ stmt: OpaquePointer) -> ConversationIndexEntry {
         let id = columnText(stmt, 0) ?? ""
         let originalId = columnText(stmt, 1) ?? id
@@ -877,6 +1075,10 @@ public final class ConversationIndex: @unchecked Sendable {
         let jsonlSize = sqlite3_column_int64(stmt, 14)
         let jsonlMtimeMs = sqlite3_column_int64(stmt, 15)
         let isDownloaded = sqlite3_column_int(stmt, 16) != 0
+        let chatMessageCount = Int(sqlite3_column_int64(stmt, 17))
+        let visibleChatMessageCount = Int(sqlite3_column_int64(stmt, 18))
+        let latestChatMessageMs = columnInt64(stmt, 19)
+        let latestVisibleChatMessageMs = columnInt64(stmt, 20)
         return ConversationIndexEntry(
             id: id,
             originalId: originalId,
@@ -891,6 +1093,10 @@ public final class ConversationIndex: @unchecked Sendable {
             lastMessagePreview: lastMessagePreview,
             rowCount: rowCount,
             hasChatMessages: hasChatMessages,
+            chatMessageCount: chatMessageCount,
+            visibleChatMessageCount: visibleChatMessageCount,
+            latestChatMessageMs: latestChatMessageMs,
+            latestVisibleChatMessageMs: latestVisibleChatMessageMs,
             jsonlSize: jsonlSize,
             jsonlMtimeMs: jsonlMtimeMs,
             isDownloaded: isDownloaded,
@@ -927,6 +1133,15 @@ public enum ConversationPackageIndexer {
     }
 
     public static let previewMaxLength = 140
+
+    /// Localized empty-reply placeholder texts across all available app localizations, mirroring `MessageListView.emptyReplyPlaceholders`.
+    public static let emptyReplyPlaceholders: Set<String> = {
+        let keys = ["Empty message.", "Thinking finished without output any content."]
+        let bundles = [Bundle.main] + Bundle.main.localizations.compactMap {
+            Bundle.main.path(forResource: $0, ofType: "lproj").flatMap(Bundle.init(path:))
+        }
+        return Set(keys + bundles.flatMap { bundle in keys.map { bundle.localizedString(forKey: $0, value: $0, table: nil) } })
+    }()
 
     public static func parse(
         packageURL: URL,
@@ -1020,9 +1235,14 @@ public enum ConversationPackageIndexer {
         let displayItems = tree.displayItems()
         var rowCount = 0
         var hasChatMessages = false
+        var chatMessageCount = 0
+        var visibleChatMessageCount = 0
+        var latestChatMessageMs: Int64?
+        var latestVisibleChatMessageMs: Int64?
         var lastActivityMs = createdMs
         var preview: String?
         var messages: [ConversationIndexMessageText] = []
+        let blankCharacterSet = CharacterSet(charactersIn: HiddenReplyFilter.blankCharacters)
 
         for line in contents.lines where !line.isErased {
             if let ms = line.timestampMilliseconds, ms > lastActivityMs { lastActivityMs = ms }
@@ -1036,23 +1256,44 @@ public enum ConversationPackageIndexer {
             }
             guard role == .user || role == .assistant, let message = item.message else { continue }
             hasChatMessages = true
+            let msgMs = ConversationTimestamp.milliseconds(of: item.entry.timestamp) ?? createdMs
+            chatMessageCount += 1
+            if latestChatMessageMs == nil || msgMs > latestChatMessageMs! {
+                latestChatMessageMs = msgMs
+            }
             let visibleText: String
             let ftsText: String
+            let isVisibleChatMessage: Bool
             switch message {
             case let .user(user):
                 visibleText = FDConvDisplayRows.texts(user.content.blocks)
                 ftsText = visibleText
+                isVisibleChatMessage = true
             case let .assistant(reply):
                 let body = FDConvDisplayRows.texts(reply.content)
                 let thinking = FDConvDisplayRows.thinkingText(reply.content)
+                let hasFiles = FDConvDisplayRows.hasAttachments(reply.content)
                 visibleText = reply.fd?.placeholder ?? body
                 if !body.isEmpty, !thinking.isEmpty {
                     ftsText = body + "\n" + thinking
                 } else {
                     ftsText = !body.isEmpty ? body : thinking
                 }
+                let trimmedBody = body.trimmingCharacters(in: blankCharacterSet)
+                let isFailed = visibleText.hasPrefix(LegacyConversationConverter.LegacyText.errorPrefix)
+                    || body.hasPrefix(LegacyConversationConverter.LegacyText.errorPrefix)
+                let isEmptyDoc = reply.fd?.placeholder != nil
+                    || trimmedBody.isEmpty
+                    || Self.emptyReplyPlaceholders.contains(trimmedBody)
+                isVisibleChatMessage = !isFailed && (!isEmptyDoc || hasFiles)
             default:
                 continue
+            }
+            if isVisibleChatMessage {
+                visibleChatMessageCount += 1
+                if latestVisibleChatMessageMs == nil || msgMs > latestVisibleChatMessageMs! {
+                    latestVisibleChatMessageMs = msgMs
+                }
             }
             if let collapsed = collapsedSingleLinePreview(from: visibleText) {
                 preview = collapsed
@@ -1063,7 +1304,7 @@ public enum ConversationPackageIndexer {
                     conversationId: id,
                     messageId: item.entry.id,
                     role: role == .user ? "user" : "assistant",
-                    createdMs: ConversationTimestamp.milliseconds(of: item.entry.timestamp) ?? createdMs,
+                    createdMs: msgMs,
                     content: trimmedFTS,
                 ))
             }
@@ -1083,6 +1324,10 @@ public enum ConversationPackageIndexer {
             lastMessagePreview: preview,
             rowCount: rowCount,
             hasChatMessages: hasChatMessages,
+            chatMessageCount: chatMessageCount,
+            visibleChatMessageCount: visibleChatMessageCount,
+            latestChatMessageMs: latestChatMessageMs,
+            latestVisibleChatMessageMs: latestVisibleChatMessageMs,
             jsonlSize: jsonlSize,
             jsonlMtimeMs: jsonlMtimeMs,
             isDownloaded: true,

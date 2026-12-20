@@ -724,10 +724,10 @@ struct ConversationIndexTests {
             #expect(try Self.sqliteScalarInt(at: indexURL, sql: "PRAGMA user_version") == 1)
             #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'message_fts_map'") == 0)
 
-            // Opening with current ConversationIndex wipes and rebuilds cleanly to v2 without touching the data area.
+            // Opening with current ConversationIndex wipes and rebuilds cleanly to current schema version without touching the data area.
             let dataAreaBefore = DataAreaSandbox.snapshot(of: area.rootURL)
             let index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
-            #expect(index.schemaVersion == 2)
+            #expect(index.schemaVersion == ConversationIndex.currentSchemaVersion)
             #expect(index.needsFullRebuild)
             #expect(index.rebuildCount == 1)
 
@@ -741,7 +741,7 @@ struct ConversationIndexTests {
             reconciler.stopAndWait()
             index.close()
 
-            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "PRAGMA user_version") == 2)
+            #expect(try Self.sqliteScalarInt(at: indexURL, sql: "PRAGMA user_version") == ConversationIndex.currentSchemaVersion)
             #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'message_fts_map'") == 1)
             #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_message_fts_map_conversation'") == 1)
             #expect(try Self.sqliteScalarInt(at: indexURL, sql: "SELECT count(*) FROM message_fts") == 2)
@@ -956,6 +956,87 @@ struct ConversationIndexTests {
             #expect(try index.searchFullText("crimson").map(\.messageId) == ["a2"])
             #expect(Set(try index.searchFullText("lighthouse").map(\.messageId)) == ["u2", "a2"])
             #expect(try index.searchFullText("Received").isEmpty)
+        }
+    }
+
+    @Test
+    func `schema v3 tracks chat/visible activity counts and hybrid search handles CJK, substrings, and FTS/LIKE punctuation`() throws {
+        try DataAreaSandbox.with("index-v3-hybrid-search") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let root = area.conversationsURL
+            let indexURL = ConversationIndex.defaultFileURL(for: area)
+            let baseMs: Int64 = 1_766_300_000_000
+
+            let convA = F.newId()
+            let convB = F.newId()
+
+            try Self.writeConversation(
+                id: convA,
+                title: "Engineering Notes",
+                messages: [
+                    ("a-u1", "user", "Compare C++20 modules and 100%_exact spotlight matching"),
+                    ("a-a1", "assistant", "我们定的价格是 42 元，支持 \"quoted\" AND NOT operators"),
+                ],
+                creationMs: baseMs,
+                root: root,
+            )
+            try Self.writeConversation(
+                id: convB,
+                title: "Second Thread",
+                messages: [
+                    ("b-u1", "user", "Spotlight search check"),
+                    ("b-a1", "assistant", "Thinking finished without output any content."),
+                ],
+                creationMs: baseMs + 10_000,
+                root: root,
+            )
+
+            let index = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
+            let reconciler = ConversationIndexReconciler(area: area, index: index)
+            _ = reconciler.reconcileNow(progressive: false)
+            reconciler.stopAndWait()
+
+            // Verify schema v3 chat/visible message counts and timestamps persisted and reload cleanly.
+            let entries = try index.allEntries()
+            let byId = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+            let entryA = try #require(byId[convA])
+            let entryB = try #require(byId[convB])
+            #expect(entryA.chatMessageCount == 2)
+            #expect(entryA.visibleChatMessageCount == 2)
+            #expect(entryA.latestChatMessageMs == baseMs + 2)
+            #expect(entryA.latestVisibleChatMessageMs == baseMs + 2)
+
+            // convB has 2 chat messages, where b-a1 is the empty-reply placeholder (hidden from visible count).
+            #expect(entryB.chatMessageCount == 2)
+            #expect(entryB.visibleChatMessageCount == 1)
+            #expect(entryB.latestChatMessageMs == baseMs + 10_002)
+            #expect(entryB.latestVisibleChatMessageMs == baseMs + 10_001)
+
+            // Hybrid searchMessages handles CJK substrings, mid-word substrings, FTS operators, and SQL LIKE wildcards.
+            #expect(try index.searchMessages(matching: "价格").map(\.conversationId) == [convA])
+            #expect(try index.searchMessages(matching: "C++20").map(\.conversationId) == [convA])
+            #expect(try index.searchMessages(matching: "100%_exact").map(\.conversationId) == [convA])
+            #expect(try index.searchMessages(matching: "\"quoted\" AND NOT").map(\.conversationId) == [convA])
+            let lightMatches = try index.searchMessages(matching: "light")
+            #expect(lightMatches.map(\.conversationId) == [convB, convA])
+
+            // Multi-term AND within a single message (matching ConversationSearch.matches semantics) + fullwidth-to-halfwidth.
+            #expect(try index.searchConversationIds(matchingAllTerms: ["C++20", "spotlight"]) == [convA])
+            #expect(try index.searchConversationIds(matchingAllTerms: ["Ｃ++２０", "light"]) == [convA])
+            #expect(try index.searchConversationIds(matchingAllTerms: ["价格", "\"quoted\""]) == [convA])
+            #expect(try index.searchConversationIds(matchingAllTerms: ["light"]) == [convA, convB])
+            #expect(try index.searchConversationIds(matchingAllTerms: ["C++20", "价格"]).isEmpty, "terms split across separate messages do not match a single message")
+            #expect(try index.searchConversationIds(matchingAllTerms: ["100%_missing"]).isEmpty)
+
+            index.close()
+
+            // Reopen from SQLite and confirm v3 columns round-trip intact.
+            let reopened = try ConversationIndex(fileURL: indexURL, rootIdentity: area.identity)
+            defer { reopened.close() }
+            let reloadedB = try #require(try reopened.allEntries().first { $0.id == convB })
+            #expect(reloadedB.chatMessageCount == 2)
+            #expect(reloadedB.visibleChatMessageCount == 1)
+            #expect(reloadedB.latestVisibleChatMessageMs == baseMs + 10_001)
         }
     }
 }

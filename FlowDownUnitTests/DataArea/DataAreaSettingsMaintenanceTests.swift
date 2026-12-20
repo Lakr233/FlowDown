@@ -421,16 +421,20 @@ struct DataAreaSettingsMaintenanceTests {
             _ = await monitor.refreshNow()
 
             #expect(vc6.importDatabaseRow == nil, "Import Database row must be hidden when 6.0 switch is on")
+            #expect(vc6.exportDatabaseRow == nil, "Export Database row must be hidden when 6.0 switch is on")
             #expect(vc6.syncToggleRow != nil)
             #expect(vc6.syncStatusRow != nil)
             #expect(vc6.syncFooterView != nil)
             #expect(vc6.unreadableWarningContainer?.isHidden == true, "warning hidden when unreadable count is 0")
 
-            // Verify Advanced Data Protection footer text is present.
+            // Verify Advanced Data Protection footer text is present and legacy Database section is hidden.
             let labels6 = Self.allLabels(in: vc6.view).compactMap(\.text)
             let adpText = String(localized: "To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.")
             #expect(labels6.contains { $0.contains(adpText) })
             #expect(!labels6.contains { $0 == String(localized: "Import Database") })
+            #expect(!labels6.contains { $0 == String(localized: "Export Database") })
+            #expect(!labels6.contains { $0 == String(localized: "Database") })
+            #expect(labels6.contains { $0 == String(localized: "Maintenance") })
 
             // Verify live status updates propagate to `syncStatusRow`.
             for status: DataAreaSyncStatus in [
@@ -474,6 +478,7 @@ struct DataAreaSettingsMaintenanceTests {
             vc5.loadViewIfNeeded()
 
             #expect(vc5.importDatabaseRow != nil, "Import Database row remains visible when 6.0 switch is off")
+            #expect(vc5.exportDatabaseRow != nil, "Export Database row remains visible when 6.0 switch is off")
             #expect(vc5.syncStatusRow == nil)
             #expect(vc5.unreadableWarningRow == nil)
             #expect(vc5.syncFooterView == nil)

@@ -131,6 +131,16 @@ final class ConversationFileList: @unchecked Sendable {
         var rowCount: Int = 0
         /// Whether the conversation has at least one visible user or assistant message row (nil when not yet indexed).
         var hasChatMessages: Bool?
+        /// Total user/assistant display row count from the index.
+        var chatMessageCount: Int = 0
+        /// Visible (non-empty/non-failed) user/assistant row count from the index.
+        var visibleChatMessageCount: Int = 0
+        /// Latest timestamp among all user/assistant rows from the index.
+        var latestChatMessage: Date?
+        /// Latest timestamp among visible user/assistant rows from the index.
+        var latestVisibleChatMessage: Date?
+        /// True when this entry has been parsed and indexed into `index.sqlite` (false for optimistic local creations).
+        var isIndexed: Bool = false
         /// The conversation as the list shows it when the database has no row for it (kept stable across refreshes).
         var conversation: Conversation?
 
@@ -145,6 +155,11 @@ final class ConversationFileList: @unchecked Sendable {
             lastMessagePreview: String? = nil,
             rowCount: Int = 0,
             hasChatMessages: Bool? = nil,
+            chatMessageCount: Int = 0,
+            visibleChatMessageCount: Int = 0,
+            latestChatMessage: Date? = nil,
+            latestVisibleChatMessage: Date? = nil,
+            isIndexed: Bool = false,
             conversation: Conversation? = nil,
         ) {
             self.id = id
@@ -157,6 +172,11 @@ final class ConversationFileList: @unchecked Sendable {
             self.lastMessagePreview = lastMessagePreview
             self.rowCount = rowCount
             self.hasChatMessages = hasChatMessages
+            self.chatMessageCount = chatMessageCount
+            self.visibleChatMessageCount = visibleChatMessageCount
+            self.latestChatMessage = latestChatMessage
+            self.latestVisibleChatMessage = latestVisibleChatMessage
+            self.isIndexed = isIndexed
             self.conversation = conversation
         }
 
@@ -171,6 +191,11 @@ final class ConversationFileList: @unchecked Sendable {
             lastMessagePreview = entry.lastMessagePreview
             rowCount = entry.rowCount
             hasChatMessages = entry.hasChatMessages
+            chatMessageCount = entry.chatMessageCount
+            visibleChatMessageCount = entry.visibleChatMessageCount
+            latestChatMessage = entry.latestChatMessageDate
+            latestVisibleChatMessage = entry.latestVisibleChatMessageDate
+            isIndexed = entry.isDownloaded && entry.jsonlSize >= 0
             conversation = existingConversation
         }
     }
@@ -570,6 +595,54 @@ final class ConversationFileList: @unchecked Sendable {
             let key = id.lowercased()
             guard !isDeletedLocked(key) else { return nil }
             return entries[key]
+        }
+    }
+
+    /// Thread-safe snapshot of all active (non-deleted) described entries with pending offline edits applied.
+    /// Zero disk I/O and never touches `ConversationIndex.lock` or UIKit.
+    func allDescribedEntries() -> [Described] {
+        guard ConversationSessionManager.usesConversationFile() else { return [] }
+        return lock.withLock {
+            guard inUse else { return [] }
+            return entries.values.compactMap { described in
+                guard !isDeletedLocked(described.id.lowercased()) else { return nil }
+                return Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false)
+            }
+        }
+    }
+
+    /// Lowercased IDs of active conversations that are downloaded and have been indexed in `index.sqlite`.
+    func indexedConversationIds() -> Set<String> {
+        guard ConversationSessionManager.usesConversationFile() else { return [] }
+        return lock.withLock {
+            guard inUse else { return [] }
+            var ids: Set<String> = []
+            for (key, described) in entries where !isDeletedLocked(key) && described.isIndexed {
+                ids.insert(key)
+            }
+            return ids
+        }
+    }
+
+    /// Thread-safe fresh `Conversation` snapshots of all active data-area conversations (safe off-main; never mutates
+    /// shared `Described.conversation` instances and never invokes UIKit off the main thread).
+    func allConversationSnapshots(renderEmojiIcon: Bool = true) -> [Conversation] {
+        guard ConversationSessionManager.usesConversationFile() else { return [] }
+        let snapshots: [(described: Described, pending: PendingConversationEdit?)] = lock.withLock {
+            guard inUse else { return [] }
+            return entries.values.compactMap { described in
+                let key = described.id.lowercased()
+                guard !isDeletedLocked(key) else { return nil }
+                let pending = Self.matchingPendingEdit(pendingEdits, id: key, packagePath: described.packagePath)
+                return (described, pending)
+            }
+        }
+        let allowEmojiDraw = renderEmojiIcon && Thread.isMainThread
+        return snapshots.map { snapshot in
+            let effective = Self.applyingPendingEdit(snapshot.pending, to: snapshot.described, renderEmojiIcon: allowEmojiDraw)
+            let conversation = Conversation.inMemory(id: snapshot.described.id, creation: snapshot.described.creation)
+            Self.apply(effective, to: conversation, preserveExistingTitleWhenUnset: false)
+            return conversation
         }
     }
 
@@ -1004,6 +1077,47 @@ extension ConversationManager {
         return nil
     }
 
+    /// Resolves the exact conversation ID stored in legacy `sdb` when `identifier` is allowed to read legacy rows
+    /// (5.x switch OFF, non-data-area folder, or an active/failed Phase 2 overlay row). Preserves original DB casing
+    /// even when the overlay row's ID was normalized to lowercase.
+    func legacyDatabaseConversationId(for identifier: Conversation.ID) -> Conversation.ID? {
+        if ConversationSessionManager.usesConversationFile(), let area = activeDataAreaForConversations() {
+            let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
+                || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
+            guard allowsOverlay else { return nil }
+        }
+        if let exact = sdb.conversationWith(identifier: identifier) {
+            return exact.id
+        }
+        let lower = identifier.lowercased()
+        return sdb.conversationList().first(where: { $0.id.lowercased() == lower })?.id
+    }
+
+    /// Thread-safe snapshot of all active conversations (6.0 indexed/created data-area files merged with any allowed
+    /// legacy overlay rows, excluding deleted markers, sorted newest first; falls back to `sdb.conversationList()` on 5.x).
+    func snapshotActiveConversations(renderEmojiIcon: Bool = true) -> [Conversation] {
+        guard ConversationSessionManager.usesConversationFile() else {
+            return sdb.conversationList()
+        }
+        let fileSnapshots = files.allConversationSnapshots(renderEmojiIcon: renderEmojiIcon)
+        let overlayRows = legacyConversationRowsForOverlay()
+        if fileSnapshots.isEmpty, files.known("") == .unknown {
+            // Merge via `files` filtering in case `files` is in use with only deletion markers.
+            let filteredOverlay = overlayRows.filter { files.known($0.id) != .deleted }
+            return filteredOverlay.sorted { $0.creation != $1.creation ? $0.creation > $1.creation : $0.id < $1.id }
+        }
+        var byKey: [String: Conversation] = [:]
+        for conv in fileSnapshots {
+            byKey[conv.id.lowercased()] = conv
+        }
+        for row in overlayRows {
+            let key = row.id.lowercased()
+            guard byKey[key] == nil, files.known(row.id) != .deleted else { continue }
+            byKey[key] = row
+        }
+        return byKey.values.sorted { $0.creation != $1.creation ? $0.creation > $1.creation : $0.id < $1.id }
+    }
+
     /// Attaches `area` to `ConversationManager` for a launch whose Phase 1 small-file migration has already completed
     /// (step 3, commit 7; Ato question 4 item 1), awaiting initial index adoption without blocking the main thread.
     static func attachDataAreaForLaunch(area: any DataArea, token: Int) async {
@@ -1384,6 +1498,10 @@ extension ConversationManager {
                         lastMessagePreview: entry.lastMessagePreview,
                         rowCount: entry.rowCount,
                         hasChatMessages: entry.hasChatMessages ?? false,
+                        chatMessageCount: entry.chatMessageCount,
+                        visibleChatMessageCount: entry.visibleChatMessageCount,
+                        latestChatMessageMs: entry.latestChatMessage.map { ConversationTimestamp.milliseconds(of: $0) },
+                        latestVisibleChatMessageMs: entry.latestVisibleChatMessage.map { ConversationTimestamp.milliseconds(of: $0) },
                         isDownloaded: entry.isDownloaded,
                     ))
                 }

@@ -136,6 +136,7 @@ final class MTFlowDownScriptTool: ConfigurableModelTool, @unchecked Sendable {
 
     func execute(_ arguments: ModelToolArguments, context: ModelToolContext) async throws -> ModelToolOutput {
         let request = try Self.parse(arguments)
+        await ConversationManager.shared.conversationFilesListed()
         let conversations = ScriptConversationAPI(currentID: ConversationToolsShared.currentConversationID(context))
         let files = ScriptFileAPI(root: sharedFolder)
         let outcome = await Self.run(request, globals: [ScriptConversationAPI.globalName: Self.flowDownFunctions(conversations, files: files)])
