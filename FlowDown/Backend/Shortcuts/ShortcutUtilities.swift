@@ -107,6 +107,50 @@ enum ShortcutUtilities {
         return reply
     }
 
+    /// Reads the full transcript of `conversation`, awaiting its `.fdconv` file on the 6.0 data-area path (step 3,
+    /// commit 4; Ato 5757 L3) and falling back to the database on 5.x or pre-6.0 conversations.
+    static func conversationTranscriptAsync(for conversation: Conversation) async throws -> String {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        if let messages = try await dataAreaMessagesIfNeeded(for: conversation.id) {
+            let chatMessages = messages.filter { ConversationArchive.chatRoles.contains($0.role) }
+            guard !chatMessages.isEmpty else { throw ShortcutUtilitiesError.conversationHasNoMessages }
+            return ConversationArchive.transcript(title: conversation.title, messages: chatMessages)
+        }
+        return try conversationTranscript(for: conversation)
+    }
+
+    /// Reads the latest assistant reply of `conversation`, awaiting its `.fdconv` file on the 6.0 data-area path
+    /// (step 3, commit 4; Ato 5757 L3) and falling back to the database on 5.x or pre-6.0 conversations.
+    static func latestReplyAsync(for conversation: Conversation) async throws -> String {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        if let messages = try await dataAreaMessagesIfNeeded(for: conversation.id) {
+            guard let reply = ConversationArchive.latestReply(in: messages) else {
+                throw ShortcutUtilitiesError.conversationHasNoReplies
+            }
+            return reply
+        }
+        return try latestReply(for: conversation)
+    }
+
+    private static func dataAreaMessagesIfNeeded(for conversationID: Conversation.ID) async throws -> [Message]? {
+        guard ConversationSessionManager.usesConversationFile() else { return nil }
+        let session: ConversationSession? = await MainActor.run {
+            let knownInDataArea = ConversationManager.shared.files.known(conversationID) == .described
+            let hasEngine = ConversationSessionManager.shared.cachedSession(for: conversationID)?.engine != nil
+            guard knownInDataArea || hasEngine else { return nil }
+            return ConversationSessionManager.shared.session(for: conversationID)
+        }
+        guard let session else { return nil }
+        await session.waitUntilOpen()
+        return try await MainActor.run { () throws -> [Message]? in
+            guard let engine = session.engine else { return nil }
+            if let openFailure = engine.openFailureError(domain: "ShortcutUtilities") {
+                throw openFailure
+            }
+            return session.messages
+        }
+    }
+
     static func newConversationURL(initialMessage: String?) throws -> URL {
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
         let payload = (initialMessage?.isEmpty == false ? initialMessage : nil) ?? " "

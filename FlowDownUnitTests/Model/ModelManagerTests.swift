@@ -6,7 +6,7 @@ import Foundation
 import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ModelManagerTests {
     @Test
     func `local model metadata, download temp dir, scan cleanup, size calibration, and manifest edits`() async throws {

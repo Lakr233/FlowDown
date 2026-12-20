@@ -11,16 +11,27 @@ class ChatTemplateListController: UIViewController {
     enum Section { case main }
 
     private var cancellables = Set<AnyCancellable>()
+    private var pendingReload: (items: [ChatTemplate.ID], animated: Bool)?
     let tableView = UITableView(frame: .zero, style: .plain)
+    lazy var menuHost = MenuHost.makeChatTemplateHost(viewController: self, screen: .chatTemplateListRow)
 
     init() { super.init(nibName: nil, bundle: nil) }
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
-    lazy var dataSource = UITableViewDiffableDataSource<Section, ChatTemplate.ID>(tableView: tableView) { tableView, _, itemID in
+    lazy var dataSource = UITableViewDiffableDataSource<Section, ChatTemplate.ID>(tableView: tableView) { [weak self] tableView, _, itemID in
         let cell = tableView.dequeueReusableCell(withIdentifier: "Cell") as! Cell
         cell.load(itemID)
+        if let self, let subject = ChatTemplateMenuExecutor.subject(for: itemID) {
+            cell.accessibilityCustomActions = self.menuHost.accessibilityCustomActions(
+                for: subject,
+                facts: MenuFacts(),
+                excludingPrimary: .editChatTemplate,
+            )
+        } else {
+            cell.accessibilityCustomActions = nil
+        }
         return cell
     }
 
@@ -43,10 +54,13 @@ class ChatTemplateListController: UIViewController {
         dataSource.defaultRowAnimation = .fade
         tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
 
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: String(localized: "Add"), image: UIImage(systemName: "plus"),
-            menu: UIMenu(children: createAddTemplateMenuItems()),
-        )
+        navigationItem.rightBarButtonItem = MenuHost.barButtonItem(
+            title: String(localized: "Add"),
+            symbol: "plus",
+            priority: .standard,
+        ) { [weak self] in
+            self?.createAddTemplateMenuItems() ?? []
+        }
 
         ChatTemplateManager.shared.$templates.dropFirst().ensureMainThread()
             .sink { [weak self] templates in self?.reload(items: Array(templates.keys), animated: true) }
@@ -55,13 +69,31 @@ class ChatTemplateListController: UIViewController {
     }
 
     func reload(items: [ChatTemplate.ID], animated: Bool) {
+        if menuHost.isShowingContextMenu {
+            let validIDs = Set(items.map(\.uuidString))
+            menuHost.dismissContextMenu(in: tableView) { itemID in
+                validIDs.contains(itemID.payload)
+            }
+            let shouldSchedule = pendingReload == nil
+            pendingReload = (items, animated)
+            if shouldSchedule {
+                menuHost.afterContextMenuCloses { [weak self] in
+                    guard let self, let pending = pendingReload else { return }
+                    pendingReload = nil
+                    reload(items: pending.items, animated: pending.animated)
+                }
+            }
+            return
+        }
+
         var snapshot = NSDiffableDataSourceSnapshot<Section, ChatTemplate.ID>()
         snapshot.appendSections([.main])
         snapshot.appendItems(items)
         dataSource.apply(snapshot, animatingDifferences: animated)
-        Task { @MainActor [self] in
+        Task { @MainActor [weak self] in
+            guard let self, !menuHost.isShowingContextMenu else { return }
             var snapshot = dataSource.snapshot()
-            snapshot.reconfigureItems(tableView.indexPathsForVisibleRows?.compactMap { dataSource.itemIdentifier(for: $0) } ?? [])
+            snapshot.reconfigureItems(tableView.indexPathsForVisibleRows?.compactMap { self.dataSource.itemIdentifier(for: $0) } ?? [])
             dataSource.apply(snapshot, animatingDifferences: animated)
         }
     }
@@ -77,16 +109,21 @@ class ChatTemplateListController: UIViewController {
                         self?.navigationController?.pushViewController(ChatTemplateEditorController(templateIdentifier: template.id), animated: true)
                     }
                 },
-                inlineMenu("Import", [
-                    menuAction("Import from File", icon: "doc") { [weak self] in self?.presentDocumentPicker() },
-                ]),
+            ]),
+            inlineMenu("Import", [
+                menuAction("Import from File", icon: "doc") { [weak self] in self?.presentDocumentPicker() },
             ]),
         ]
     }
 
     func presentDocumentPicker() { presentFilePicker(types: [fdTemplateUTType], delegate: self) }
 
-    class Cell: UITableViewCell, UIContextMenuInteractionDelegate {
+    fileprivate func indexPath(for itemID: MenuItemID) -> IndexPath? {
+        guard let uuid = UUID(uuidString: itemID.payload) else { return nil }
+        return dataSource.indexPath(for: uuid)
+    }
+
+    class Cell: UITableViewCell {
         var identifier: ChatTemplate.ID?
         lazy var view = ConfigurablePageView { [weak self] in self?.identifier.map(ChatTemplateEditorController.init(templateIdentifier:)) }
 
@@ -106,12 +143,13 @@ class ChatTemplateListController: UIViewController {
             view.snp.makeConstraints { $0.edges.equalToSuperview().inset(20) }
             view.descriptionLabel.numberOfLines = 1
             view.descriptionLabel.lineBreakMode = .byTruncatingTail
-            contentView.addInteraction(UIContextMenuInteraction(delegate: self))
+            view.isUserInteractionEnabled = false
         }
 
         override func prepareForReuse() {
             super.prepareForReuse()
             identifier = nil
+            accessibilityCustomActions = nil
         }
 
         func load(_ itemID: ChatTemplate.ID) {
@@ -124,31 +162,58 @@ class ChatTemplateListController: UIViewController {
             view.configure(title: "\(template.name)")
             view.configure(description: "\(template.prompt)")
         }
-
-        func contextMenuInteraction(_: UIContextMenuInteraction, configurationForMenuAtLocation _: CGPoint) -> UIContextMenuConfiguration? {
-            guard let identifier else { return nil }
-            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-                inlineMenu([menuAction("Delete", icon: "trash", attributes: .destructive) { ChatTemplateManager.shared.remove(for: identifier) }])
-            }
-        }
     }
 }
 
 extension ChatTemplateListController: UITableViewDelegate, UIDocumentPickerDelegate, UITableViewDragDelegate, UITableViewDropDelegate {
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard let itemID = dataSource.itemIdentifier(for: indexPath),
+              ChatTemplateManager.shared.template(for: itemID) != nil
+        else { return }
+        navigationController?.pushViewController(ChatTemplateEditorController(templateIdentifier: itemID), animated: true)
+    }
+
+    func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt _: IndexPath) -> UISwipeActionsConfiguration? {
+        nil
+    }
+
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let itemID = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        let delete = UIContextualAction(style: .destructive, title: String(localized: "Delete")) { _, _, completion in
-            guard let template = ChatTemplateManager.shared.template(for: itemID) else {
-                assertionFailure()
-                completion(false)
-                return
-            }
-            assert(template.id == itemID)
-            ChatTemplateManager.shared.remove(for: template.id)
-            completion(true)
+        guard let itemID = dataSource.itemIdentifier(for: indexPath),
+              let subject = ChatTemplateMenuExecutor.subject(for: itemID)
+        else { return nil }
+        return menuHost.trailingSwipeActions(for: subject, facts: MenuFacts())
+    }
+
+    func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
+        guard let itemID = dataSource.itemIdentifier(for: indexPath),
+              let subject = ChatTemplateMenuExecutor.subject(for: itemID)
+        else { return nil }
+        return menuHost.contextMenuConfiguration(
+            for: subject,
+            id: .chatTemplate(itemID),
+            facts: { MenuFacts() },
+        )
+    }
+
+    func tableView(_ tableView: UITableView, previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
         }
-        delete.image = UIImage(systemName: "trash")
-        return UISwipeActionsConfiguration(actions: [delete])
+    }
+
+    func tableView(_ tableView: UITableView, previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    func tableView(_: UITableView, willDisplayContextMenu configuration: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        menuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    func tableView(_: UITableView, willEndContextMenuInteraction _: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        menuHost.contextMenuWillEnd()
     }
 
     func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -161,10 +226,15 @@ extension ChatTemplateListController: UITableViewDelegate, UIDocumentPickerDeleg
 
     func tableView(_: UITableView, itemsForBeginning _: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
         guard let itemID = dataSource.itemIdentifier(for: indexPath),
-              let template = ChatTemplateManager.shared.template(for: itemID) else { return [] }
-        return [makeFileDragItem(typeIdentifier: fdTemplateTypeIdentifier, suggestedName: "\(template.name).fdtemplate", localObject: itemID) {
-            try ChatTemplateManager.shared.exportTemplateData(template)
-        }]
+              let template = ChatTemplateManager.shared.template(for: itemID)
+        else { return [] }
+        let dragItem = MenuHost.fileDragItem(
+            typeIdentifier: fdTemplateTypeIdentifier,
+            suggestedName: "\(template.name).fdtemplate",
+            localObject: itemID,
+            encode: { try ChatTemplateManager.shared.exportTemplateData(template) },
+        )
+        return dragItem.map { [$0] } ?? []
     }
 
     func tableView(_: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
@@ -180,23 +250,42 @@ extension ChatTemplateListController: UITableViewDelegate, UIDocumentPickerDeleg
     }
 
     func tableView(_: UITableView, dropSessionDidUpdate session: UIDropSession, withDestinationIndexPath _: IndexPath?) -> UITableViewDropProposal {
-        if session.localDragSession != nil { return UITableViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath) }
-        if session.hasItemsConforming(toTypeIdentifiers: [fdTemplateTypeIdentifier]) { return UITableViewDropProposal(operation: .copy, intent: .insertAtDestinationIndexPath) }
-        return UITableViewDropProposal(operation: .cancel)
+        let isLocal = session.localDragSession != nil
+        let payload: MenuDragPayload = if isLocal, let templateID = session.localDragSession?.items.first?.localObject as? ChatTemplate.ID {
+            .templateReorder(templateID)
+        } else if !isLocal, session.hasItemsConforming(toTypeIdentifiers: [fdTemplateTypeIdentifier]) {
+            .templateFile
+        } else {
+            .unsupported
+        }
+        let proposal = MenuDragDrop.propose(payload: payload, destination: .chatTemplateList(isLocalReorder: isLocal))
+        switch proposal.operation {
+        case .move:
+            return UITableViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath)
+        case .copy:
+            return UITableViewDropProposal(operation: .copy, intent: .insertAtDestinationIndexPath)
+        default:
+            return MenuHost.tableDropProposal(from: proposal)
+        }
     }
 
     func tableView(_ tableView: UITableView, performDropWith coordinator: UITableViewDropCoordinator) {
         guard let destination = coordinator.destinationIndexPath else { return }
+        var externalProviders: [NSItemProvider] = []
         for item in coordinator.items {
             if let source = item.sourceIndexPath {
                 tableView.performBatchUpdates { self.tableView(tableView, moveRowAt: source, to: destination) }
                 coordinator.drop(item.dragItem, toRowAt: destination)
             } else if item.dragItem.itemProvider.hasItemConformingToTypeIdentifier(fdTemplateTypeIdentifier) {
-                loadDroppedData(from: item.dragItem.itemProvider, typeIdentifier: fdTemplateTypeIdentifier, label: "template") {
-                    _ = try ChatTemplateManager.shared.importTemplate(from: $0)
-                }
+                externalProviders.append(item.dragItem.itemProvider)
                 coordinator.drop(item.dragItem, toRowAt: destination)
             }
         }
+        MenuHost.enqueueDroppedData(
+            providers: externalProviders,
+            typeIdentifiers: [fdTemplateTypeIdentifier, UTType.fileURL.identifier],
+            label: "template",
+            onData: { _ = try ChatTemplateManager.shared.importTemplate(from: $0) },
+        )
     }
 }

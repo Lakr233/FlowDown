@@ -68,12 +68,26 @@ enum EvaluationUI {
     }
 
     @MainActor
-    static func barButton(symbol: String, title: String, style: UIBarButtonItem.Style = .plain, tintColor: UIColor? = nil, target: AnyObject?, action: Selector) -> UIBarButtonItem {
-        UIBarButtonItem(image: UIImage(systemName: symbol), style: style, target: target, action: action).with {
-            $0.title = title
-            $0.accessibilityLabel = title
-            if let tintColor { $0.tintColor = tintColor }
-        }
+    static func barButton(
+        symbol: String,
+        title: String,
+        style: UIBarButtonItem.Style = .plain,
+        tintColor: UIColor? = nil,
+        priority: DuoBarPriority = .standard,
+        target: AnyObject?,
+        action: Selector,
+    ) -> UIBarButtonItem {
+        let item = UIBarButtonItem.duoItem(
+            title: title,
+            symbol: symbol,
+            accessibilityLabel: title,
+            priority: priority,
+        )
+        item.style = style
+        item.target = target
+        item.action = action
+        if let tintColor { item.tintColor = tintColor }
+        return item
     }
 
     @MainActor

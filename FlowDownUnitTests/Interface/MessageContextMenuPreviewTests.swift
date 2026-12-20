@@ -439,6 +439,82 @@ struct MessageContextMenuPreviewTests {
             #expect(try inkedRows(card.image, in: MessageContextMenuPreview.contentPadding ..< 60) > 10)
         }
     }
+
+    private static func makeSamplePhoto(pixels: CGSize = CGSize(width: 240, height: 160)) -> AttachmentsBar.Item {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let data = UIGraphicsImageRenderer(size: pixels, format: format).image { context in
+            UIColor.systemOrange.setFill()
+            context.fill(CGRect(origin: .zero, size: pixels))
+        }.pngData() ?? Data()
+        return .init(type: .image, name: "Generated Image", previewImage: data, imageRepresentation: data, textRepresentation: "", storageSuffix: UUID().uuidString)
+    }
+
+    @Test
+    func modelReplyImageOnlyLiftsOnAPaddedCardCoveringTheImageGrid() async throws {
+        try await withRow(AiMessageView.self, {
+            let reply = $0.addAssistant("")
+            $0.addAttachments([Self.makeSamplePhoto()], to: reply)
+        }) { row, _, _ in
+            let content = row.contextMenuPreviewContent(showingAtMost: 1000)
+            let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
+            let gridRect = grid.convert(grid.bounds, to: row.contentView)
+            #expect(content.padding == MessageContextMenuPreview.contentPadding && content.bubble == nil)
+            #expect(isClose(content.rect, gridRect))
+            #expect(content.blocks == [gridRect.minY ... gridRect.maxY])
+            let preview = try #require(row.makeContextMenuPreview())
+            try expectSolid(preview)
+            #expect(preview.size == content.rect.insetBy(dx: -content.padding, dy: -content.padding).size)
+            let card = try card(of: preview)
+            #expect(!card.showsEllipsis)
+            #expect(try inkedRows(card.image, in: content.padding ..< (content.padding + gridRect.height)) > 10)
+        }
+    }
+
+    @Test
+    func modelReplyWithTextAndImageLiftsOnOnePaddedCardCoveringBoth() async throws {
+        try await withRow(AiMessageView.self, {
+            let reply = $0.addAssistant("Here is a generated illustration.")
+            $0.addAttachments([Self.makeSamplePhoto()], to: reply)
+        }) { row, _, _ in
+            let content = row.contextMenuPreviewContent(showingAtMost: 1000)
+            let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
+            let gridRect = grid.convert(grid.bounds, to: row.contentView)
+            let textFrame = try #require(content.textFrame)
+            #expect(content.padding == MessageContextMenuPreview.contentPadding && content.bubble == nil)
+            #expect(textFrame.maxY < gridRect.minY)
+            #expect(isClose(content.rect, textFrame.union(gridRect)))
+            #expect(content.blocks.contains(gridRect.minY ... gridRect.maxY))
+            let preview = try #require(row.makeContextMenuPreview())
+            try expectSolid(preview)
+            #expect(preview.size == content.rect.insetBy(dx: -content.padding, dy: -content.padding).size)
+            let card = try card(of: preview)
+            #expect(!card.showsEllipsis)
+            #expect(try inkedRows(card.image, in: content.padding ..< (content.padding + content.rect.height)) > 20)
+        }
+    }
+
+    @Test
+    func toolAttachmentsRowLiftsOnAPaddedCardCoveringTheImageGrid() async throws {
+        try await withRow(ToolAttachmentsView.self, {
+            let tool = $0.addTool("flowdown_script", state: 1, message: "Done")
+            $0.addAttachments([Self.makeSamplePhoto()], to: tool)
+        }) { row, _, _ in
+            let content = row.contextMenuPreviewContent(showingAtMost: 1000)
+            let grid = try #require(descendants(of: row.contentView, MessageImageGrid.self).first)
+            let gridRect = grid.convert(grid.bounds, to: row.contentView)
+            #expect(content.padding == MessageContextMenuPreview.contentPadding && content.bubble == nil)
+            #expect(isClose(content.rect, gridRect))
+            #expect(content.blocks == [gridRect.minY ... gridRect.maxY])
+            let preview = try #require(row.makeContextMenuPreview())
+            try expectSolid(preview)
+            #expect(preview.size == content.rect.insetBy(dx: -content.padding, dy: -content.padding).size)
+            let card = try card(of: preview)
+            #expect(!card.showsEllipsis)
+            #expect(try inkedRows(card.image, in: content.padding ..< (content.padding + gridRect.height)) > 10)
+        }
+    }
 }
 
 /// Stands in for UIKit's menu animator: holds what is added to it and runs it when told to.

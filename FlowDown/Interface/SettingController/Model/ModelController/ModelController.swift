@@ -7,44 +7,12 @@ import UniformTypeIdentifiers
 
 extension SettingController.SettingContent {
     class ModelController: UIViewController {
-        enum ModelActionType {
-            case local(verify: @MainActor () async -> Void, evaluate: @MainActor () async -> Void, openHuggingFace: @MainActor () -> Void, export: @MainActor () async -> Void, delete: @MainActor () -> Void)
-            case cloud(verify: @MainActor () async -> Void, evaluate: @MainActor () async -> Void, export: @MainActor () -> Void, duplicate: @MainActor () -> Void, delete: @MainActor () -> Void)
-        }
-
-        static func makeNewChatMenuElement(for modelIdentifier: ModelManager.ModelIdentifier, controller: UIViewController?) -> [UIAction] {
-            let isDefault = modelIdentifier == ModelManager.ModelIdentifier.defaultModelForConversation
-            return [menuAction("New Chat", icon: "plus.bubble") { [weak controller] in
-                if !isDefault { ModelManager.ModelIdentifier.defaultModelForConversation = modelIdentifier }
-                let conversation = ConversationManager.shared.createNewConversation()
-                ChatSelection.shared.select(conversation.id, options: [.collapseSidebar, .focusEditor])
-                controller?.navigationController?.dismiss(animated: true)
-            }]
-        }
-
-        static func makeActionMenuElements(for modelIdentifier: ModelManager.ModelIdentifier, controller: UIViewController?, actionType: ModelActionType) -> [UIMenuElement] {
-            let parts: (verify: @MainActor () async -> Void, evaluate: @MainActor () async -> Void, delete: @MainActor () -> Void, middle: [UIAction]) = switch actionType {
-            case let .local(v, e, openHF, export, d):
-                (v, e, d, [
-                    menuAction("Open in Hugging Face", icon: "safari") { Task { @MainActor in openHF() } },
-                    menuAction("Export Model", icon: "square.and.arrow.up") { Task { @MainActor in await export() } },
-                ])
-            case let .cloud(v, e, export, duplicate, d):
-                (v, e, d, [
-                    menuAction("Export Model", icon: "square.and.arrow.up") { Task { @MainActor in export() } },
-                    menuAction("Duplicate", icon: "doc.on.doc") { Task { @MainActor in duplicate() } },
-                ])
-            }
-            return [
-                inlineMenu(makeNewChatMenuElement(for: modelIdentifier, controller: controller)),
-                inlineMenu([
-                    menuAction("Verify Model", icon: "testtube.2") { Task { @MainActor in await parts.verify() } },
-                    menuAction("Evaluate", icon: "chart.bar.xaxis.ascending") { Task { @MainActor in await parts.evaluate() } },
-                ]),
-                inlineMenu(parts.middle),
-                inlineMenu([menuAction("Delete Model", icon: "trash", attributes: [.destructive]) { Task { @MainActor in parts.delete() } }]),
-            ]
-        }
+        private static let modelDropTypeIdentifiers: [String] = [
+            UTType(filenameExtension: "fdmodel")?.identifier ?? "wiki.qaq.fdmodel",
+            UTType.zip.identifier,
+            UTType.propertyList.identifier,
+            UTType.fileURL.identifier,
+        ]
 
         enum ModelType: String { case local, cloud }
         struct ModelViewModel: Hashable {
@@ -56,7 +24,28 @@ extension SettingController.SettingContent {
         typealias Snapshot = NSDiffableDataSourceSnapshot<ModelType, ModelViewModel>
 
         let tableView = UITableView(frame: .zero, style: .plain)
-        let dataSource: DataSource
+        lazy var dataSource: DataSource = DataSource(tableView: tableView) { [weak self] tableView, indexPath, item in
+            let cell = tableView.dequeueReusableCell(withIdentifier: "ModelCell", for: indexPath) as! ConfigurablePageCell
+            if item.type == .local, let model = ModelManager.shared.localModel(identifier: item.identifier) {
+                cell.configure(icon: .modelLocal, title: model.modelDisplayName, description: model.tags.joined(separator: ", "))
+            } else if item.type == .cloud, let model = ModelManager.shared.cloudModel(identifier: item.identifier) {
+                let description: String = if let missing = ModelManager.shared.missingSecretMessage(forCloudModel: model.id) {
+                    ([missing] + model.tags).joined(separator: ", ")
+                } else {
+                    model.tags.joined(separator: ", ")
+                }
+                cell.configure(icon: .modelCloud, title: model.modelDisplayName, description: description)
+            }
+            if let self, let subject = self.menuSubject(for: item) {
+                cell.accessibilityCustomActions = self.menuHost.accessibilityCustomActions(for: subject, facts: MenuFacts())
+            } else {
+                cell.accessibilityCustomActions = nil
+            }
+            return cell
+        }
+        lazy var menuHost = MenuHost.makeModelHost(viewController: self, screen: .modelListRow)
+        private var hasPendingDataSourceUpdate = false
+        private var hasPendingVisibleItemsUpdate = false
         var cancellable: Set<AnyCancellable> = []
 
         @TypedStorage(key: "ModelController.showCloudModel", defaultValue: true)
@@ -65,29 +54,34 @@ extension SettingController.SettingContent {
         @TypedStorage(key: "ModelController.showLocalModel", defaultValue: true)
         var showLocalModels { didSet { updateDataSource() } }
 
-        lazy var addItem = UIBarButtonItem(title: String(localized: "Add Model"), image: UIImage(systemName: "plus"), menu: UIMenu(children: createAddModelMenuItems()))
-        lazy var filterBarItem = UIBarButtonItem(
-            title: String(localized: "Filter Options"), image: UIImage(systemName: "line.3.horizontal.decrease"),
-            menu: deferredMenu(title: String(localized: "Filter Options")) { [weak self] in self?.createFilterMenuItems() ?? [] },
-        )
+        lazy var addItem = MenuHost.barButtonItem(
+            title: String(localized: "Add Model"),
+            symbol: "plus",
+            priority: .high,
+        ) { [weak self] in
+            self?.createAddModelMenuItems() ?? []
+        }
+
+        lazy var filterBarItem = MenuHost.barButtonItem(
+            title: String(localized: "Filter Options"),
+            symbol: "line.3.horizontal.decrease",
+            priority: .low,
+            menuTitle: String(localized: "Filter Options"),
+        ) { [weak self] in
+            self?.createFilterMenuItems() ?? []
+        }
 
         var searchKey: String { navigationItem.searchController?.searchBar.text ?? "" }
 
         init() {
-            dataSource = DataSource(tableView: tableView) { tableView, indexPath, item in
-                let cell = tableView.dequeueReusableCell(withIdentifier: "ModelCell", for: indexPath) as! ConfigurablePageCell
-                if item.type == .local, let model = ModelManager.shared.localModel(identifier: item.identifier) {
-                    cell.configure(icon: .modelLocal, title: model.modelDisplayName, description: model.tags.joined(separator: ", "))
-                } else if item.type == .cloud, let model = ModelManager.shared.cloudModel(identifier: item.identifier) {
-                    cell.configure(icon: .modelCloud, title: model.modelDisplayName, description: model.tags.joined(separator: ", "))
-                }
-                return cell
-            }
-            tableView.register(ConfigurablePageCell.self, forCellReuseIdentifier: "ModelCell")
             super.init(nibName: nil, bundle: nil)
+            tableView.register(ConfigurablePageCell.self, forCellReuseIdentifier: "ModelCell")
+            _ = dataSource
             title = String(localized: "Model Management")
             Publishers.CombineLatest(ModelManager.shared.localModels.removeDuplicates(), ModelManager.shared.cloudModels.removeDuplicates())
                 .ensureMainThread().sink { [weak self] _ in self?.updateDataSource() }.store(in: &cancellable)
+            ModelManager.shared.secretStateChangedPublisher
+                .ensureMainThread().sink { [weak self] _ in self?.updateVisibleItems() }.store(in: &cancellable)
         }
 
         @available(*, unavailable)
@@ -103,6 +97,7 @@ extension SettingController.SettingContent {
                 $0.delegate = self
                 $0.allowsMultipleSelection = false
                 $0.dragDelegate = self
+                $0.dropDelegate = self
                 $0.dragInteractionEnabled = true
             }
             dataSource.defaultRowAnimation = .fade
@@ -112,7 +107,32 @@ extension SettingController.SettingContent {
             attachSearchController(placeholder: "Search Model", delegate: self)
         }
 
+        func menuSubject(for item: ModelViewModel) -> MenuSubject? {
+            switch item.type {
+            case .local:
+                ModelMenuExecutor.subject(forLocalModelID: item.identifier)
+            case .cloud:
+                ModelMenuExecutor.subject(forCloudModelID: item.identifier)
+            }
+        }
+
         func updateDataSource() {
+            if menuHost.isShowingContextMenu {
+                let localIDs = Set(ModelManager.shared.localModels.value.map(\.id))
+                let cloudIDs = Set(ModelManager.shared.cloudModels.value.map(\.id))
+                menuHost.dismissContextMenu(in: tableView) { itemID in
+                    localIDs.contains(itemID.payload) || cloudIDs.contains(itemID.payload)
+                }
+                guard !hasPendingDataSourceUpdate else { return }
+                hasPendingDataSourceUpdate = true
+                menuHost.afterContextMenuCloses { [weak self] in
+                    guard let self else { return }
+                    hasPendingDataSourceUpdate = false
+                    updateDataSource()
+                }
+                return
+            }
+
             var snapshot = Snapshot()
             let matches: (String) -> Bool = { [searchKey] in searchKey.isEmpty || $0.localizedCaseInsensitiveContains(searchKey) }
             let appendSection: (ModelType, [String], Bool) -> Void = { type, ids, show in
@@ -128,6 +148,16 @@ extension SettingController.SettingContent {
         }
 
         func updateVisibleItems() {
+            if menuHost.isShowingContextMenu {
+                guard !hasPendingVisibleItemsUpdate else { return }
+                hasPendingVisibleItemsUpdate = true
+                menuHost.afterContextMenuCloses { [weak self] in
+                    guard let self else { return }
+                    hasPendingVisibleItemsUpdate = false
+                    updateVisibleItems()
+                }
+                return
+            }
             var snapshot = dataSource.snapshot()
             snapshot.reconfigureItems(tableView.indexPathsForVisibleRows?.compactMap { dataSource.itemIdentifier(for: $0) } ?? [])
             dataSource.apply(snapshot, animatingDifferences: true)
@@ -182,34 +212,19 @@ extension SettingController.SettingContent {
             ]
         }
 
-        func createModelMenuElements(for item: ModelViewModel) -> [UIMenuElement] {
-            let id = item.identifier
-            switch item.type {
-            case .local:
-                return Self.makeActionMenuElements(for: id, controller: self, actionType: .local(
-                    verify: { [weak self] in if let self { ModelActions.verifyLocal(identifier: id, from: self) } },
-                    evaluate: { [weak self] in EvaluationController.begin(controller: self, model: id) },
-                    openHuggingFace: {
-                        if let model = ModelManager.shared.localModel(identifier: id),
-                           let url = URL(string: "https://huggingface.co/\(model.scopeIdentifier)") { UIApplication.shared.open(url) }
-                    },
-                    export: { [weak self] in if let self { ModelActions.exportLocal(identifier: id, from: self) } },
-                    delete: { ModelManager.shared.removeLocalModel(identifier: id) },
-                ))
-            case .cloud:
-                return Self.makeActionMenuElements(for: id, controller: self, actionType: .cloud(
-                    verify: { [weak self] in if let self { ModelActions.verifyCloud(identifier: id, from: self) } },
-                    evaluate: { [weak self] in EvaluationController.begin(controller: self, model: id) },
-                    export: { [weak self] in if let self { ModelActions.exportCloud(identifier: id, from: self) } },
-                    duplicate: { ModelActions.duplicateCloud(identifier: id, insertCopy: true) },
-                    delete: { ModelManager.shared.removeCloudModel(identifier: id) },
-                ))
+        fileprivate func indexPath(for itemID: MenuItemID) -> IndexPath? {
+            let snapshot = dataSource.snapshot()
+            for item in snapshot.itemIdentifiers where item.identifier == itemID.payload {
+                if let indexPath = dataSource.indexPath(for: item) {
+                    return indexPath
+                }
             }
+            return nil
         }
     }
 }
 
-extension SettingController.SettingContent.ModelController: UITableViewDelegate, UISearchControllerDelegate, UISearchBarDelegate, UIDocumentPickerDelegate, UITableViewDragDelegate {
+extension SettingController.SettingContent.ModelController: UITableViewDelegate, UISearchControllerDelegate, UISearchBarDelegate, UIDocumentPickerDelegate, UITableViewDragDelegate, UITableViewDropDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
@@ -217,20 +232,46 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
         navigationController?.pushViewController(controller, animated: true)
     }
 
+    func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt _: IndexPath) -> UISwipeActionsConfiguration? {
+        nil
+    }
+
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        let delete = UIContextualAction(style: .destructive, title: String(localized: "Delete")) { _, _, completion in
-            if item.type == .local { ModelManager.shared.removeLocalModel(identifier: item.identifier) }
-            else { ModelManager.shared.removeCloudModel(identifier: item.identifier) }
-            completion(true)
-        }
-        delete.image = UIImage(systemName: "trash")
-        return UISwipeActionsConfiguration(actions: [delete])
+        guard let item = dataSource.itemIdentifier(for: indexPath),
+              let subject = menuSubject(for: item)
+        else { return nil }
+        return menuHost.trailingSwipeActions(for: subject, facts: MenuFacts())
     }
 
     func tableView(_: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
-        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in UIMenu(children: self.createModelMenuElements(for: item)) }
+        guard let item = dataSource.itemIdentifier(for: indexPath),
+              let subject = menuSubject(for: item)
+        else { return nil }
+        return menuHost.contextMenuConfiguration(
+            for: subject,
+            id: .model(item.identifier),
+            facts: { MenuFacts() },
+        )
+    }
+
+    func tableView(_ tableView: UITableView, previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    func tableView(_ tableView: UITableView, previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: tableView) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    func tableView(_: UITableView, willDisplayContextMenu configuration: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        menuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    func tableView(_: UITableView, willEndContextMenuInteraction _: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        menuHost.contextMenuWillEnd()
     }
 
     func searchBar(_: UISearchBar, textDidChange _: String) {
@@ -247,18 +288,37 @@ extension SettingController.SettingContent.ModelController: UITableViewDelegate,
 
     func tableView(_: UITableView, itemsForBeginning _: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
         guard let item = dataSource.itemIdentifier(for: indexPath), item.type == .cloud,
-              let model = ModelManager.shared.cloudModel(identifier: item.identifier) else { return [] }
-        do {
-            let encoder = PropertyListEncoder()
-            encoder.outputFormat = .xml
-            let provider = NSItemProvider(item: try encoder.encode(model) as NSSecureCoding, typeIdentifier: "wiki.qaq.fdmodel")
-            provider.suggestedName = "Export-\(model.modelDisplayName.sanitizedFileName)\(model.auxiliaryIdentifier).fdmodel"
-            let dragItem = UIDragItem(itemProvider: provider)
-            dragItem.localObject = model
-            return [dragItem]
-        } catch {
-            Logger.model.errorFile("failed to encode model: \(error)")
-            return []
+              let model = ModelManager.shared.cloudModel(identifier: item.identifier)
+        else { return [] }
+        let dragItem = MenuHost.fileDragItem(
+            typeIdentifier: "wiki.qaq.fdmodel",
+            suggestedName: "Export-\(model.modelDisplayName.sanitizedFileName)\(model.auxiliaryIdentifier).fdmodel",
+            localObject: model,
+            encode: { try ModelManager.shared.exportCloudModelData(identifier: item.identifier) },
+        )
+        return dragItem.map { [$0] } ?? []
+    }
+
+    func tableView(_: UITableView, dropSessionDidUpdate session: UIDropSession, withDestinationIndexPath _: IndexPath?) -> UITableViewDropProposal {
+        guard session.localDragSession == nil else {
+            return MenuHost.tableDropProposal(from: MenuDragDrop.propose(payload: .unsupported, destination: .modelList))
+        }
+        let payload: MenuDragPayload = session.hasItemsConforming(toTypeIdentifiers: Self.modelDropTypeIdentifiers)
+            ? .modelFile
+            : .unsupported
+        return MenuHost.tableDropProposal(from: MenuDragDrop.propose(payload: payload, destination: .modelList))
+    }
+
+    func tableView(_: UITableView, performDropWith coordinator: UITableViewDropCoordinator) {
+        guard coordinator.session.localDragSession == nil else { return }
+        let providers = coordinator.items.map(\.dragItem.itemProvider)
+        MenuHost.enqueueDroppedFiles(
+            providers: providers,
+            typeIdentifiers: Self.modelDropTypeIdentifiers,
+            fallbackExtension: "fdmodel",
+        ) { [weak self] urls in
+            guard let self else { return }
+            await ModelMenuExecutor.importDroppedModelFiles(urls: urls, from: self)
         }
     }
 }

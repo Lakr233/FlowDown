@@ -27,6 +27,14 @@ class HubModelDownloadController: UIViewController {
     @TypedStorage(key: "ModelDownloadController.anchorToTextGenerationModels", defaultValue: true)
     var anchorToTextGenerationModels { didSet { updateDataSource() } }
 
+    lazy var filterBarItem = MenuHost.barButtonItem(
+        title: String(localized: "Filter Options"),
+        symbol: "line.3.horizontal.decrease",
+        priority: .low,
+    ) { [weak self] in
+        self?.createFilterMenuItems() ?? []
+    }
+
     init() {
         dataSource = DataSource(tableView: tableView) { tableView, indexPath, model in
             let cell = tableView.dequeueReusableCell(withIdentifier: "cell", for: indexPath) as! ConfigurablePageCell
@@ -67,11 +75,15 @@ class HubModelDownloadController: UIViewController {
     }
 
     private func updateRightBarButtons() {
-        let filterItem = UIBarButtonItem(
-            title: String(localized: "Filter Options"), image: UIImage(systemName: "line.3.horizontal.decrease"),
-            menu: deferredMenu { [weak self] in self?.createFilterMenuItems() ?? [] },
-        )
-        navigationItem.rightBarButtonItems = activityIndicator.isAnimating ? [filterItem, UIBarButtonItem(customView: activityIndicator)] : [filterItem]
+        if activityIndicator.isAnimating {
+            let spinnerItem = UIBarButtonItem(customView: activityIndicator)
+            spinnerItem.title = String(localized: "Refresh")
+            spinnerItem.accessibilityLabel = String(localized: "Refresh")
+            spinnerItem.applyDuoPriority(.low)
+            navigationItem.rightBarButtonItems = [filterBarItem, spinnerItem]
+        } else {
+            navigationItem.rightBarButtonItems = [filterBarItem]
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {

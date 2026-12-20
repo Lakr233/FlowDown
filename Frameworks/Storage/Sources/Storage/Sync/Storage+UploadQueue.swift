@@ -43,12 +43,13 @@ package extension Storage {
         skipEnqueueHandler: Bool = false,
         handle: Handle? = nil,
     ) throws {
-        guard !sources.isEmpty else { return }
+        guard !isReadOnly, !sources.isEmpty else { return }
         if let handle { try enqueueUpload(sources, on: handle) } else { try enqueueUpload(sources, on: db) }
         if !skipEnqueueHandler { uploadQueueEnqueueHandler?() }
     }
 
     private func enqueueUpload<E: StorageExecutor>(_ sources: [(source: any Syncable, changes: UploadQueue.Changes)], on executor: E) throws {
+        guard !isReadOnly else { return }
         var nextId = try Self.maxUploadQueueId(on: executor) + 1
         let queues = try sources.map { source, changes -> UploadQueue in
             let item = try UploadQueue(source: source, changes: changes)
@@ -123,7 +124,7 @@ package extension Storage {
     }
 
     func pendingUploadList(tables: [String], batchSize: Int = 0) -> [UploadQueue] {
-        guard !tables.isEmpty, let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else { return [] }
+        guard hasBackingDatabase, !tables.isEmpty, let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else { return [] }
         let subSelect = StatementSelect()
             .select(UploadQueue.Properties.id.max())
             .from(UploadQueue.tableName)
@@ -146,7 +147,7 @@ package extension Storage {
     }
 
     func pendingUploadList(queueIds: [UploadQueue.ID], queryRealObject: Bool = false) -> [UploadQueue] {
-        guard let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else { return [] }
+        guard hasBackingDatabase, let select = try? db.prepareSelect(of: UploadQueue.self, fromTable: UploadQueue.tableName) else { return [] }
         select.where(
             UploadQueue.Properties.id.in(queueIds)
                 && UploadQueue.Properties.state != UploadQueue.State.finish
@@ -180,6 +181,7 @@ package extension Storage {
     }
 
     func pendingUploadEnqueueAll(tables: [String]) throws {
+        guard !isReadOnly else { return }
         let matched = Storage.syncableTables.filter { tables.contains($0.tableName) }
         try db.run(transaction: { [self] handle in
             try Storage.enqueueAllRows(for: matched, db: db, handle: handle)

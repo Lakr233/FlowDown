@@ -22,6 +22,14 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
     private var hasDeliveredCallback = false
     private var currentSearchToken = UUID()
     private var keyboardObserverTokens: [NSObjectProtocol] = []
+    private var hasPendingMenuRefresh = false
+    private(set) lazy var menuHost: MenuHost = MenuHost.makeConversationHost(
+        viewController: self,
+        place: MenuPlace(screen: .searchResultRow),
+        anchorViewProvider: { [weak self] in self?.tableView },
+        onSelectConversation: { [weak self] id in self?.dismissPanel(selecting: id) },
+        onDidMutateConversations: { [weak self] in self?.scheduleRefreshAfterMenuMutation() },
+    )
 
     var searchResults: [ConversationSearchResult] = [] {
         didSet {
@@ -106,6 +114,7 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
         clearButton.with {
             $0.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)), for: .normal)
             $0.tintColor = .tertiaryLabel
+            $0.accessibilityLabel = String(localized: "Clear")
             $0.addTarget(self, action: #selector(clearButtonTapped), for: .touchUpInside)
         }
         searchField.with {
@@ -195,7 +204,10 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
             let results = provider(query)
             Task { @MainActor [weak self] in
                 guard let self, currentSearchToken == token else { return }
-                searchResults = results
+                menuHost.afterContextMenuCloses { [weak self] in
+                    guard let self, currentSearchToken == token else { return }
+                    searchResults = results
+                }
             }
         }
     }
@@ -280,6 +292,26 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
         callback(conversationId)
     }
 
+    func scheduleRefreshAfterMenuMutation() {
+        guard !hasPendingMenuRefresh else { return }
+        hasPendingMenuRefresh = true
+        menuHost.afterContextMenuCloses { [weak self] in
+            guard let self else { return }
+            hasPendingMenuRefresh = false
+            let trimmed = trimmedQueryText
+            if trimmed.isEmpty {
+                searchResults = recentConversationsProvider()
+            } else {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(performSearch(query:)), object: nil)
+                performSearch(query: trimmed)
+            }
+        }
+    }
+
+    private func resolvedConversation(for result: ConversationSearchResult) -> Conversation {
+        ConversationManager.shared.conversation(identifier: result.conversation.id) ?? result.conversation
+    }
+
     func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int { searchResults.count }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -292,18 +324,90 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
         if let next = context.nextFocusedIndexPath { updateHighlightedIndex(next, scrollToVisible: false) }
     }
 
+    func tableView(
+        _: UITableView,
+        contextMenuConfigurationForRowAt indexPath: IndexPath,
+        point _: CGPoint,
+    ) -> UIContextMenuConfiguration? {
+        guard searchResults.indices.contains(indexPath.row) else { return nil }
+        let conv = resolvedConversation(for: searchResults[indexPath.row])
+        let ref = MenuConversationRef.from(conversation: conv)
+        return menuHost.contextMenuConfiguration(
+            for: .conversation(ref),
+            id: .conversation(conv.id),
+            facts: { MenuFacts.forConversation(conv) },
+        )
+    }
+
+    func tableView(
+        _ tableView: UITableView,
+        previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration,
+    ) -> UITargetedPreview? {
+        targetedPreview(for: configuration, in: tableView)
+    }
+
+    func tableView(
+        _ tableView: UITableView,
+        previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration,
+    ) -> UITargetedPreview? {
+        targetedPreview(for: configuration, in: tableView)
+    }
+
+    func tableView(
+        _: UITableView,
+        willDisplayContextMenu configuration: UIContextMenuConfiguration,
+        animator _: (any UIContextMenuInteractionAnimating)?,
+    ) {
+        menuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    func tableView(
+        _: UITableView,
+        willEndContextMenuInteraction _: UIContextMenuConfiguration,
+        animator _: (any UIContextMenuInteractionAnimating)?,
+    ) {
+        menuHost.contextMenuWillEnd()
+    }
+
+    private func targetedPreview(
+        for configuration: UIContextMenuConfiguration,
+        in tableView: UITableView,
+    ) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(
+            for: configuration,
+            in: tableView,
+            cornerRadius: 10,
+            backgroundColor: .secondarySystemBackground,
+            targetView: { ($0 as? SearchResultCell)?.pillView ?? $0 },
+        ) { [weak self] itemID in
+            guard let self, itemID.kind == "conversation",
+                  let row = searchResults.firstIndex(where: { $0.conversation.id == itemID.payload })
+            else { return nil }
+            return IndexPath(row: row, section: 0)
+        }
+    }
+
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         guard let cell = tableView.dequeueReusableCell(withIdentifier: SearchResultCell.reuseIdentifier, for: indexPath) as? SearchResultCell else {
             assertionFailure()
             return UITableViewCell()
         }
+        let result = searchResults[indexPath.row]
         cell.configure(
-            with: searchResults[indexPath.row], searchTerm: trimmedQueryText, isHighlighted: focusedIndexPath == indexPath,
+            with: result, searchTerm: trimmedQueryText, isHighlighted: focusedIndexPath == indexPath,
             shortcutNumber: (showsShortcutBadges && indexPath.row < 9) ? (indexPath.row + 1) : nil, showsRelativeDate: !showsShortcutBadges,
         )
         cell.onHover = { [weak self, weak cell] in
             guard let self, let cell, let path = tableView.indexPath(for: cell) else { return }
             updateHighlightedIndex(path, scrollToVisible: false)
+        }
+        cell.accessibilityActionsProvider = { [weak self] in
+            guard let self else { return [] }
+            let conv = resolvedConversation(for: result)
+            return menuHost.accessibilityCustomActions(
+                for: .conversation(MenuConversationRef.from(conversation: conv)),
+                facts: MenuFacts.forConversation(conv),
+            )
         }
         return cell
     }
@@ -317,8 +421,14 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
         let subtitleLabel = UILabel()
         let trailingLabel = UILabel()
         var onHover: (() -> Void)?
+        var accessibilityActionsProvider: (() -> [UIAccessibilityCustomAction])?
         private var lastHoverLocation: CGPoint?
         private static let highlightFillColor = UIColor { UIColor.label.withAlphaComponent($0.userInterfaceStyle == .dark ? 0.11 : 0.075) }
+
+        override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+            get { accessibilityActionsProvider?() }
+            set { super.accessibilityCustomActions = newValue }
+        }
 
         override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
             super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -370,6 +480,7 @@ class SearchContentController: UIViewController, UITextFieldDelegate, UITableVie
             super.prepareForReuse()
             pillView.backgroundColor = .clear
             onHover = nil
+            accessibilityActionsProvider = nil
             lastHoverLocation = nil
         }
 

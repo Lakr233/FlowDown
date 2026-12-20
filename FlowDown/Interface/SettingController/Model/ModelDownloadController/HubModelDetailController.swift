@@ -100,18 +100,35 @@ class HubModelDetailController: SettingPageController {
 
     func updateBarItems() {
         if ModelManager.shared.localModelExists(repoIdentifier: model.id) {
-            let item = UIBarButtonItem(image: UIImage(systemName: "checkmark"), style: .done, target: self, action: #selector(download))
-            item.title = String(localized: "Done")
+            let item = UIBarButtonItem.duoItem(
+                title: String(localized: "Done"),
+                symbol: "checkmark",
+                priority: .high,
+            )
+            item.style = .done
+            item.target = self
+            item.action = #selector(download)
             navigationItem.rightBarButtonItem = item
         } else if let downloadSize {
             let title = downloadSize > 0
                 ? String(localized: "Download (\(ByteCountFormatter.string(fromByteCount: Int64(downloadSize), countStyle: .file)))")
                 : String(localized: "Download (Unknown Size)")
-            navigationItem.rightBarButtonItem = UIBarButtonItem(title: title, style: .plain, target: self, action: #selector(download))
+            let item = UIBarButtonItem.duoItem(
+                title: title,
+                accessibilityLabel: title,
+                priority: .high,
+            )
+            item.target = self
+            item.action = #selector(download)
+            navigationItem.rightBarButtonItem = item
         } else {
             navigationItem.rightBarButtonItem = nil
             downloadButtonIndicator.startAnimating()
-            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: downloadButtonIndicator)
+            let spinnerItem = UIBarButtonItem(customView: downloadButtonIndicator)
+            spinnerItem.title = String(localized: "Download")
+            spinnerItem.accessibilityLabel = String(localized: "Download")
+            spinnerItem.applyDuoPriority(.standard)
+            navigationItem.rightBarButtonItem = spinnerItem
             Task.detached { [weak self] in await self?.checkDownloadSize() }
         }
     }

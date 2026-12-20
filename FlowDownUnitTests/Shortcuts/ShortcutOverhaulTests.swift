@@ -6,7 +6,7 @@ import Storage
 import Testing
 import UniformTypeIdentifiers
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ShortcutOverhaulTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 
@@ -212,6 +212,7 @@ struct ShortcutOverhaulTests {
     func `continue conversation and headless web reader execute multi-turn and tool loops`() async throws {
         try await STTest.withConversation(title: "Multi-turn Shortcut") { conversation in
             let session = ConversationSessionManager.shared.session(for: conversation.id)
+            await session.waitUntilOpen()
             session.appendNewMessage(role: .system) { $0.update(\.document, to: "Conversation System") }
             session.appendNewMessage(role: .user) { $0.update(\.document, to: "First question") }
             session.appendNewMessage(role: .assistant) { $0.update(\.document, to: "First answer") }

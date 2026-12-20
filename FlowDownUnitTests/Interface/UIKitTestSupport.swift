@@ -30,7 +30,9 @@ func withTemporarySession(prefix: String = "Interface", _ body: @MainActor (Conv
     try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
     let conversation = sdb.conversationMake { $0.update(\.title, to: "\(prefix) \(UUID().uuidString.prefix(8))") }
     defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-    try await body(ConversationSessionManager.shared.session(for: conversation.id))
+    let session = ConversationSessionManager.shared.session(for: conversation.id)
+    await session.waitUntilOpen()
+    try await body(session)
 }
 
 @MainActor
@@ -121,6 +123,8 @@ extension MessageListView.Entry {
     var isUser: Bool { if case .userContent = self { true } else { false } }
     var isHint: Bool { if case .hint = self { true } else { false } }
     var activity: MessageListView.ActivitySummary? { if case let .activity(s) = self { s } else { nil } }
-    var aiReply: MessageListView.MessageRepresentation? { if case let .aiContent(_, r) = self { r } else { nil } }
+    var aiReply: MessageListView.MessageRepresentation? { if case let .aiContent(_, r, _) = self { r } else { nil } }
+    var aiAttachments: MessageListView.Attachments? { if case let .aiContent(_, _, a) = self { a } else { nil } }
+    var toolAttachments: MessageListView.Attachments? { if case let .toolAttachments(_, a) = self { a } else { nil } }
     var errorDescription: String? { if case let .error(_, _, d) = self { d } else { nil } }
 }

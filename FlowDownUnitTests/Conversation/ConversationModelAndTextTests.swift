@@ -4,7 +4,7 @@ import Foundation
 import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationModelAndTextTests {
     @Test @MainActor
     func `old conversation resolves to the global default without writing modelId`() async throws {

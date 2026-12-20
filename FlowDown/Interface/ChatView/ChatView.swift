@@ -10,6 +10,7 @@ class ChatView: UIView {
     var conversationIdentifier: Conversation.ID?
     var cancellables = Set<AnyCancellable>()
     private var toolApprovalCancellable: AnyCancellable?
+    private var readOnlyFallbackCancellable: AnyCancellable?
     let handlerColor = UIColor { $0.userInterfaceStyle == .light ? .white : .gray.withAlphaComponent(0.1) }
 
     #if !targetEnvironment(macCatalyst)
@@ -73,6 +74,10 @@ class ChatView: UIView {
     }
 
     let title = TitleBar()
+    /// Read-only notice shown beneath `title` when a 5.x conversation failed migration (step 3, commit 7).
+    let migrationReadOnlyBanner = MigrationReadOnlyBannerView().with {
+        $0.isHidden = true
+    }
     var onCreateNewChat: (() -> Void)?
     var onSuggestNewChat: ((Conversation.ID) -> Void)?
 
@@ -80,16 +85,17 @@ class ChatView: UIView {
         super.init(frame: .zero)
         #if !targetEnvironment(macCatalyst)
             let escapeButtonGlass = escapeButton.wrappedInFloatingButtonSurface()
-            ([bottomEdgeBlur, bottomEdgeFill, editorBackgroundView, editor] + [topEdgeBlur, topEdgeTint].compactMap(\.self) + [pullHintLabel, title, escapeButtonGlass]).forEach(addSubview)
+            ([bottomEdgeBlur, bottomEdgeFill, editorBackgroundView, editor] + [topEdgeBlur, topEdgeTint].compactMap(\.self) + [pullHintLabel, title, migrationReadOnlyBanner, escapeButtonGlass]).forEach(addSubview)
             editor.cardFillColor = .background
             let editorBounds: ConstraintRelatableTarget = safeAreaLayoutGuide
         #else
-            [editorBackgroundView, editor, title].forEach(addSubview)
+            [editorBackgroundView, editor, title, migrationReadOnlyBanner].forEach(addSubview)
             let editorBounds: ConstraintRelatableTarget = self
         #endif
 
         editor.handlerColor = handlerColor
         editor.delegate = self
+        addInteraction(UIDropInteraction(delegate: self))
         editor.toolApproval.onDecision = { [weak self] request, decision in
             if let self, let id = conversationIdentifier { sessionManager.session(for: id).toolApprovalGate.resolve(request.id, with: decision) }
         }
@@ -130,6 +136,11 @@ class ChatView: UIView {
             setupTitleLayout()
         #endif
 
+        migrationReadOnlyBanner.snp.makeConstraints { make in
+            make.top.equalTo(title.snp.bottom).offset(8)
+            make.left.right.equalTo(safeAreaLayoutGuide).inset(16)
+        }
+
         title.onCreateNewChat = { [weak self] in self?.onCreateNewChat?() }
         title.onSuggestSelection = { [weak self] in self?.onSuggestNewChat?($0) }
         updateEditorWidth(for: MessageContentWidth.current)
@@ -144,6 +155,7 @@ class ChatView: UIView {
             if let id { self?.use(conversation: id) }
         }
         onMain(ModelManager.shared.modelChangedPublisher) { [weak self] _ in self?.editor.updateModelinfoFile() }
+        onMain(DataAreaMigrationCoordinator.shared.failedItems) { [weak self] _ in self?.handleFailedItemsUpdated() }
         observeConversationNotification("RefreshRichEditor") { [weak self] _ in self?.editor.restoreEditorStatusIfPossible() }
         observeConversationNotification("TriggerSendMessage") { [weak self] id in
             _ = ShortcutPendingSendCoordinator.shared.consumePendingSend(for: id)
@@ -162,7 +174,48 @@ class ChatView: UIView {
         }
     }
 
-    func focusEditor() { editor.focus() }
+    var isReadOnlyMigrationFallback: Bool {
+        guard ConversationSessionManager.usesConversationFile(), let id = conversationIdentifier else { return false }
+        if DataAreaMigrationCoordinator.shared.isFailedConversation(id) { return true }
+        return sessionManager.cachedSession(for: id)?.isReadOnlyMigrationFallback ?? false
+    }
+
+    func focusEditor() {
+        guard !isReadOnlyMigrationFallback else { return }
+        editor.focus()
+    }
+
+    func updateReadOnlyMigrationState() {
+        let readOnly = isReadOnlyMigrationFallback
+        let wasHidden = migrationReadOnlyBanner.isHidden
+        migrationReadOnlyBanner.isHidden = !readOnly
+        editor.isUserInteractionEnabled = !readOnly
+        editor.alpha = readOnly ? 0.45 : 1.0
+        if readOnly {
+            editor.endEditing(true)
+        }
+        if wasHidden != migrationReadOnlyBanner.isHidden {
+            setNeedsLayout()
+            updateCurrentMessageListInsets()
+        }
+    }
+
+    private func handleFailedItemsUpdated() {
+        guard ConversationSessionManager.usesConversationFile() else {
+            updateReadOnlyMigrationState()
+            return
+        }
+        if let id = conversationIdentifier {
+            let latestSession = sessionManager.session(for: id)
+            if let listView = messageListViews[id], listView.session !== latestSession {
+                listView.session = latestSession
+            }
+            readOnlyFallbackCancellable = latestSession.readOnlyMigrationFallback.ensureMainThread().sink { [weak self] _ in
+                self?.updateReadOnlyMigrationState()
+            }
+        }
+        updateReadOnlyMigrationState()
+    }
 
     private func focusLinkedMessageIfNeeded(in conversation: Conversation.ID) {
         if let messageID = FlowDownLinkRouter.takePendingFocus(for: conversation) { currentMessageListView?.focus(onMessage: messageID) }
@@ -185,8 +238,10 @@ class ChatView: UIView {
         }
         conversationIdentifier = nil
         toolApprovalCancellable = nil
+        readOnlyFallbackCancellable = nil
         editor.showToolApproval(nil)
         editor.prepareForReuse()
+        updateReadOnlyMigrationState()
     }
 
     func setupTitleLayout(_ height: CGFloat? = nil) {
@@ -236,8 +291,12 @@ class ChatView: UIView {
         let openedSession = sessionManager.session(for: conversation)
         DispatchQueue.main.async { openedSession.applyFallbackTitleIfNeeded() }
         editor.setProcessingMode(sessionManager.isSessionExecuting(conversation), animated: false)
+        updateReadOnlyMigrationState()
         updateCurrentMessageListInsets()
         toolApprovalCancellable = openedSession.toolApprovalGate.pendingRequest.ensureMainThread().sink { [weak self] in self?.editor.showToolApproval($0) }
+        readOnlyFallbackCancellable = openedSession.readOnlyMigrationFallback.ensureMainThread().sink { [weak self] _ in
+            self?.updateReadOnlyMigrationState()
+        }
         offloadModelsToSession(modelIdentifier: modelIdentifier())
         removeUnusedListViews()
         focusLinkedMessageIfNeeded(in: conversation)
@@ -393,13 +452,16 @@ class ChatView: UIView {
         guard let listView = currentMessageListView else { return }
         let visibleEditorTop = min(editor.frame.minY, editorBackgroundView.frame.minY)
         let contentBottom = bounds.height - visibleEditorTop + 16
-        listView.contentSafeAreaInsets = UIEdgeInsets(top: title.frame.maxY + 16, left: 0, bottom: contentBottom, right: 0)
+        let topAnchor = migrationReadOnlyBanner.isHidden
+            ? title.frame.maxY
+            : max(title.frame.maxY, migrationReadOnlyBanner.frame.maxY)
+        listView.contentSafeAreaInsets = UIEdgeInsets(top: topAnchor + 16, left: 0, bottom: contentBottom, right: 0)
         #if targetEnvironment(macCatalyst)
             let indicatorBottom = bounds.height - visibleEditorTop
         #else
             let indicatorBottom = contentBottom
         #endif
-        listView.scrollIndicatorInsets = UIEdgeInsets(top: title.frame.maxY, left: 0, bottom: indicatorBottom, right: 0)
+        listView.scrollIndicatorInsets = UIEdgeInsets(top: topAnchor, left: 0, bottom: indicatorBottom, right: 0)
     }
 
     private func removeUnusedListViews() {
@@ -409,6 +471,43 @@ class ChatView: UIView {
 }
 
 extension ChatView {
+    final class MigrationReadOnlyBannerView: UIView {
+        let iconView = UIImageView(image: UIImage(systemName: "exclamationmark.triangle.fill")).with {
+            $0.tintColor = .systemOrange
+            $0.contentMode = .scaleAspectFit
+            $0.setContentHuggingPriority(.required, for: .horizontal)
+            $0.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        let label = UILabel().with {
+            $0.font = .preferredFont(forTextStyle: .footnote)
+            $0.textColor = .secondaryLabel
+            $0.numberOfLines = 0
+            $0.text = String(
+                localized: "This conversation could not be updated. You can view and export it, but cannot send new messages.",
+            )
+        }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .secondarySystemBackground
+            layer.cornerRadius = 10
+            layer.cornerCurve = .continuous
+            let stack = UIStackView(arrangedSubviews: [iconView, label]).with {
+                $0.axis = .horizontal
+                $0.alignment = .top
+                $0.spacing = 8
+            }
+            addSubview(stack)
+            iconView.snp.makeConstraints { $0.width.height.equalTo(16) }
+            stack.snp.makeConstraints { make in
+                make.edges.equalToSuperview().inset(UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12))
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) { fatalError() }
+    }
+
     class TitleBar: UIView {
         class EasyMenuButton: UIButton {
             open var easyHitInsets = UIEdgeInsets(top: -16, left: -16, bottom: -16, right: -16)
@@ -443,6 +542,7 @@ extension ChatView {
             $0.imageView?.contentMode = .scaleAspectFit
             $0.configuration = config
             $0.showsMenuAsPrimaryAction = true
+            $0.accessibilityLabel = String(localized: "Conversation Actions")
         }
         #if targetEnvironment(macCatalyst)
             let bg = UIView().with { $0.backgroundColor = .background }
@@ -454,6 +554,13 @@ extension ChatView {
         var onCreateNewChat: (() -> Void)?
         var onSuggestSelection: ((Conversation.ID) -> Void)?
         private var conv: Conversation.ID?
+        private(set) lazy var menuHost: MenuHost = MenuHost.makeConversationHost(
+            viewControllerProvider: { [weak self] in self?.parentViewController },
+            place: currentMenuPlace(),
+            anchorViewProvider: { [weak self] in self?.menuButton },
+            onCreateNewChat: { [weak self] in self?.onCreateNewChat?() },
+            onSelectConversation: { [weak self] id in self?.onSuggestSelection?(id) },
+        )
 
         init() {
             super.init(frame: .zero)
@@ -497,9 +604,24 @@ extension ChatView {
                 #endif
                 make.right.lessThanOrEqualTo(menuTarget.snp.left).offset(-8)
             }
-            menuButton.menu = UIMenu(children: [
-                UIDeferredMenuElement.uncached { [weak self] in $0(self?.buildMenu()?.children ?? []) },
-            ])
+            menuHost.attachButtonMenu(
+                to: menuButton,
+                subject: { [weak self] in
+                    guard let conv = self?.conv,
+                          let conversation = ConversationManager.shared.conversation(identifier: conv)
+                    else { return nil }
+                    return .conversation(MenuConversationRef.from(conversation: conversation))
+                },
+                facts: { [weak self] in
+                    guard let conv = self?.conv,
+                          let conversation = ConversationManager.shared.conversation(identifier: conv)
+                    else { return MenuFacts() }
+                    return MenuFacts.forConversation(conversation)
+                },
+                place: { [weak self] in
+                    self?.currentMenuPlace() ?? MenuPlace(screen: .chatTitleBar)
+                },
+            )
             ConversationManager.shared.conversations.ensureMainThread()
                 .sink { [weak self] _ in self?.use(identifier: self?.conv) }.store(in: &cancellables)
             #if !targetEnvironment(macCatalyst)
@@ -541,32 +663,21 @@ extension ChatView {
             doWithAnimation { self.textLabel.text = title }
         }
 
-        private func buildMenu() -> UIMenu? {
-            guard let conv, let convMenu = ConversationManager.shared.menu(forConversation: conv, view: menuButton) else { return nil }
+        func currentMenuPlace(
+            isMacCatalystOverride: Bool? = nil,
+            isSidebarCollapsedOverride: Bool? = nil,
+        ) -> MenuPlace {
             #if targetEnvironment(macCatalyst)
-                guard let mainController = parentViewController as? MainController, mainController.isSidebarCollapsed else { return convMenu }
-                return UIMenu(children: [
-                    convMenu,
-                    UIAction(title: String(localized: "Show Sidebar"), image: UIImage(systemName: "sidebar.left")) { _ in mainController.openSidebar() },
-                ])
+                let isCatalyst = isMacCatalystOverride ?? true
             #else
-                var newChatOptions: [UIMenuElement] = [
-                    UIAction(title: String(localized: "Start New Chat"), image: UIImage(systemName: "plus")) { [weak self] _ in self?.onCreateNewChat?() },
-                ]
-                let templates = ChatTemplateManager.shared.templates
-                if !templates.isEmpty {
-                    let actions = templates.values.map { template in
-                        UIAction(title: template.name, image: UIImage(data: template.avatar)) { [weak self] _ in
-                            self?.onSuggestSelection?(ChatTemplateManager.shared.createConversationFromTemplate(template))
-                        }
-                    }
-                    newChatOptions.append(UIMenu(title: String(localized: "Choose Template"), image: UIImage(systemName: "folder"), children: actions))
-                }
-                return UIMenu(children: [
-                    UIMenu(title: String(localized: "New Conversation"), options: [.displayInline], children: newChatOptions),
-                    convMenu,
-                ])
+                let isCatalyst = isMacCatalystOverride ?? false
             #endif
+            let isCollapsed = isSidebarCollapsedOverride ?? ((parentViewController as? MainController)?.isSidebarCollapsed ?? false)
+            return MenuPlace(
+                screen: .chatTitleBar,
+                isMacCatalyst: isCatalyst,
+                isSidebarCollapsed: isCollapsed,
+            )
         }
     }
 }

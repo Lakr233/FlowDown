@@ -33,12 +33,6 @@ extension UIViewController {
     }
 }
 
-private let dateFormatter = DateFormatter().with {
-    $0.locale = .current
-    $0.dateStyle = .short
-    $0.timeStyle = .short
-}
-
 extension ConversationManager {
     enum ExportFormat: String { case plainText, markdown }
 
@@ -56,7 +50,23 @@ extension ConversationManager {
             return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
         }
         func joined(_ parts: [String], sep: String) -> String { parts.compactMap(\.nilIfEmpty).joined(separator: sep) }
-        let messages = ConversationSessionManager.shared.session(for: identifier).messages.map { m in
+        let session = ConversationSessionManager.shared.session(for: identifier)
+        if let engine = session.engine, engine.isOpening {
+            // The 6.0 path (step 3, commit 3.5): the conversation's file opens off the main thread; the export is made
+            // once it is open.
+            Task { @MainActor in
+                await engine.waitUntilOpen()
+                guard ConversationManager.shared.conversation(identifier: identifier) != nil else {
+                    return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
+                }
+                self.exportConversation(identifier: identifier, exportFormat: exportFormat, completion: completion)
+            }
+            return
+        }
+        if let openFailure = session.engine?.openFailureError(domain: "ConversationManager") {
+            return completion(.failure(openFailure))
+        }
+        let messages = session.messages.map { m in
             let role = m.role.rawValue.capitalized
             let date = m.creation.formatted(date: .abbreviated, time: .omitted)
             return exportFormat == .plainText
@@ -73,6 +83,13 @@ extension ConversationManager {
         onConversationCreated: @escaping (Conversation.ID) -> Void,
         completion: @escaping (Result<Conversation.ID, Error>) -> Void,
     ) {
+        // The menu calls this from a background task: the export reads the session, and the new conversation, its
+        // session (which opens or makes its file on the 6.0 path) and its rows are made on the main thread.
+        guard Thread.isMainThread else {
+            return DispatchQueue.main.async {
+                self.compressConversation(identifier: identifier, model: model, onConversationCreated: onConversationCreated, completion: completion)
+            }
+        }
         guard let source = conversation(identifier: identifier) else {
             assertionFailure()
             return completion(.failure(NSError.localized(String(localized: "Unknown Error"), domain: "ConversationManager", code: 404)))
@@ -82,7 +99,7 @@ extension ConversationManager {
                 if case let .failure(error) = result { completion(.failure(error)) }
                 return
             }
-            let title = source.title
+            let title = self.conversation(identifier: identifier)?.title ?? source.title
             let conv = ConversationManager.shared.createNewConversation {
                 $0.update(\.title, to: title)
                 $0.update(\.icon, to: "🗜️".textToImage(size: 64)?.pngData() ?? .init())
@@ -113,11 +130,15 @@ extension ConversationManager {
                 .user(content: .text(text), name: String(localized: "Previous Conversation")),
             ]
 
-            Task.detached {
-                await MainActor.run { onConversationCreated(conv.id) }
+            // The summary's row is changed on the main thread only, as a send changes its rows: the chat view reads it there
+            // while it streams.
+            Task { @MainActor in
+                onConversationCreated(conv.id)
+                var summary: Message?
                 do {
                     let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody)
                     let mess = sess.appendNewMessage(role: .assistant)
+                    summary = mess
                     var compressed = ""
                     for try await chunk in stream {
                         switch chunk {
@@ -130,166 +151,53 @@ extension ConversationManager {
                         sess.notifyMessagesDidChange()
                         sess.save()
                     }
+                    // The 6.0 path writes the summary once it is whole (review item 12), not as it streams.
+                    sess.engine?.finishFilling(mess)
                     sess.notifyMessagesDidChange()
                     sess.save()
-                    await MainActor.run { completion(.success(conv.id)) }
+                    await sess.waitUntilOpen()
+                    completion(.success(conv.id))
                 } catch {
-                    await MainActor.run {
-                        sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
-                        sess.notifyMessagesDidChange()
-                        sess.save()
-                        completion(.failure(error))
-                    }
+                    // The 6.0 path writes no part of a summary that failed (review item 9 of commit 7): it is dropped before
+                    // the error row, which would otherwise end its filling and write it.
+                    if let engine = sess.engine, let summary { engine.discard(summary.objectId) }
+                    sess.appendNewMessage(role: .assistant) { $0.update(\.document, to: String(localized: "An error occurred during compression: \(error.localizedDescription)")) }
+                    sess.notifyMessagesDidChange()
+                    sess.save()
+                    await sess.waitUntilOpen()
+                    completion(.failure(error))
                 }
             }
         }
     }
 
+    @MainActor
     func menu(forConversation identifier: Conversation.ID?, view: UIView) -> UIMenu? {
-        guard let controller = view.parentViewController, let conv = conversation(identifier: identifier) else { return nil }
-        let session = ConversationSessionManager.shared.session(for: conv.id)
-        let isEmpty = !session.messages.contains { $0.role == .user || $0.role == .assistant }
-
-        func confirmWithModel(title: String.LocalizationValue, message: (String) -> String.LocalizationValue, confirmTitle: String.LocalizationValue, onConfirm: @escaping (ModelManager.ModelIdentifier) -> Void) {
-            let model = session.models.chat
-            let name = ModelManager.shared.modelName(identifier: model)
-            guard let model, !name.isEmpty else {
-                return controller.presentNotice(title: "Model Not Available", message: "Please select a model to generate chat template.")
-            }
-            controller.presentConfirmation(title: title, message: message(name), confirmTitle: confirmTitle) { onConfirm(model) }
-        }
-
-        func deleteAndSelectFirst() {
-            ConversationManager.shared.deleteConversation(identifier: conv.id)
-            if let first = ConversationManager.shared.conversations.value.values.first?.id { ChatSelection.shared.select(first) }
-        }
-
-        let mainMenu = UIMenu(title: dateFormatter.string(from: conv.creation), options: [.displayInline], children: [
-            UIAction(title: String(localized: "Rename"), image: UIImage(systemName: "pencil.tip.crop.circle.badge.arrow.forward")) { _ in
-                let alert = AlertInputViewController(title: "Rename", message: "Set a new title for the conversation. Leave empty to keep unchanged. This will disable auto-renaming.", placeholder: "Title", text: conv.title) { text in
-                    guard !text.isEmpty else { return }
-                    ConversationManager.shared.editConversation(identifier: conv.id) {
-                        $0.update(\.title, to: text)
-                        $0.update(\.shouldAutoRename, to: false)
-                    }
-                }
-                controller.present(alert, animated: true)
+        guard let controller = view.parentViewController,
+              let conv = conversation(identifier: identifier)
+        else { return nil }
+        let host = MenuHost.makeConversationHost(
+            viewController: controller,
+            place: MenuPlace(screen: .sidebarRow),
+            anchorViewProvider: { [weak view] in view },
+        )
+        let subject = MenuSubject.conversation(MenuConversationRef.from(conversation: conv))
+        let facts = MenuFacts.forConversation(conv)
+        let plan = MenuPlanner.plan(
+            subject: subject,
+            place: host.place,
+            surface: .contextMenu,
+            facts: facts,
+        )
+        guard !plan.isEmpty else { return nil }
+        let renderer = MenuRenderer(
+            deferredFactory: host.deferredFactory,
+            imageProvider: host.imageProvider,
+            perform: { item in
+                host.execute(item, subject: subject)
             },
-            UIAction(title: String(localized: "Pick New Icon"), image: UIImage(systemName: "person.crop.circle.badge.plus")) { _ in
-                controller.present(EmojiPickerViewController(sourceView: view) { emoji in
-                    ConversationManager.shared.editConversation(identifier: conv.id) {
-                        $0.update(\.icon, to: emoji.emoji.textToImage(size: 128)?.pngData() ?? .init())
-                        $0.update(\.shouldAutoRename, to: false)
-                    }
-                }, animated: true)
-            },
-        ])
-
-        let exportSpecs: [(String, String.LocalizationValue, String, ExportFormat, String)] = [
-            (String(localized: "Export Plain Text"), "Export Plain Text", "doc.plaintext", .plainText, "txt"),
-            (String(localized: "Export Markdown"), "Export Markdown", "doc.richtext", .markdown, "md"),
-        ]
-        let exportDocumentMenu = UIMenu(title: String(localized: "Export Document"), image: UIImage(systemName: "doc"), children: exportSpecs.map { title, exportTitle, icon, format, ext in
-            UIAction(title: title, image: UIImage(systemName: icon)) { _ in
-                ConversationManager.shared.exportConversation(identifier: conv.id, exportFormat: format) { result in
-                    if case let .success(content) = result {
-                        DisposableExporter(data: Data(content.utf8), name: "Exported-\(Int(Date().timeIntervalSince1970))", pathExtension: ext, title: exportTitle).run(anchor: view, mode: .file)
-                    } else { Indicator.present(title: "Export Failed", preset: .error, referencingView: view) }
-                }
-            }
-        })
-
-        let saveImageMenu = UIMenu(title: String(localized: "Save Image"), image: UIImage(systemName: "text.below.photo"), children: ConversationCaptureView.LayoutPreset.allCases.map { preset in
-            UIAction(title: preset.displayName, image: UIImage(systemName: "text.below.photo")) { _ in
-                let captureView = ConversationCaptureView(session: session, preset: preset)
-                Indicator.progress(title: "Rendering Content", controller: controller) { completion in
-                    let image = await withCheckedContinuation { cont in Task { @MainActor in captureView.capture(controller: controller) { cont.resume(returning: $0) } } }
-                    guard let png = image?.pngData() else { throw NSError() }
-                    let exporter = DisposableExporter(data: png, name: "Exported-\(Int(Date().timeIntervalSince1970))-\(Int(preset.rawValue))".sanitizedFileName, pathExtension: "png", title: "Export Image")
-                    await completion { exporter.run(anchor: view) }
-                }
-            }
-        })
-
-        let canGenerateTitle = (session.models.auxiliary ?? session.models.chat).map { ModelManager.shared.modelCapabilities(identifier: $0).contains(.tool) } ?? false
-        let automationMenu = UIMenu(title: String(localized: "Automation"), options: [.displayInline], children: [
-            UIAction(title: String(localized: "Generate New Title"), image: UIImage(systemName: "arrow.clockwise"), attributes: canGenerateTitle ? [] : [.disabled]) { _ in
-                Indicator.progress(title: "Generating New Title", controller: controller) { completion in
-                    let metadata = await ConversationSessionManager.shared.session(for: conv.id).generateConversationMetadata()
-                    await completion {
-                        if let metadata { ConversationManager.shared.applyMetadata(metadata, to: conv.id, isAutomatic: false) }
-                        else { Indicator.present(title: "Unable to generate title", preset: .error, referencingView: view) }
-                    }
-                }
-            },
-        ])
-
-        var managementGroup: [UIMenuElement] = [
-            UIAction(title: conv.isFavorite ? String(localized: "Unfavorite") : String(localized: "Favorite"), image: UIImage(systemName: conv.isFavorite ? "star.slash" : "star")) { _ in
-                ConversationManager.shared.editConversation(identifier: conv.id) { $0.update(\.isFavorite, to: !conv.isFavorite) }
-            },
-        ]
-
-        if !isEmpty {
-            managementGroup.append(UIMenu(options: [.displayInline], children: [saveImageMenu, exportDocumentMenu]))
-            managementGroup.append(UIMenu(options: [.displayInline], children: [
-                UIAction(title: String(localized: "Compress to New Chat"), image: UIImage(systemName: "arrow.down.doc")) { _ in
-                    confirmWithModel(title: "Compress to New Chat", message: { "This will use \($0) compress the current conversation into a short summary and create a new chat with it. The original conversation will remain unchanged." }, confirmTitle: "Compress") { model in
-                        Indicator.progress(title: "Compressing", controller: controller) { completion in
-                            let result = await withCheckedContinuation { cont in
-                                ConversationManager.shared.compressConversation(identifier: conv.id, model: model) { ChatSelection.shared.select($0, options: [.collapseSidebar]) } completion: { cont.resume(returning: $0) }
-                            }
-                            _ = try result.get()
-                            await completion { Indicator.present(title: "Conversation Compressed", preset: .done, referencingView: view) }
-                        }
-                    }
-                },
-                UIAction(title: String(localized: "Generate Chat Template"), image: UIImage(systemName: "wind"), attributes: ChatTemplateManager.modelSupportsToolCalls(session.models.chat) ? [] : [.disabled]) { _ in
-                    confirmWithModel(title: "Generate Chat Template", message: { "This will extract your requests from the current conversation using \($0) and save it as a template for later use. This may take some time." }, confirmTitle: "Generate") { model in
-                        Indicator.progress(title: "Generating Template", controller: controller) { completion in
-                            let result = await withCheckedContinuation { cont in ChatTemplateManager.shared.createTemplateFromConversation(conv, model: model) { cont.resume(returning: $0) } }
-                            let template = try result.get()
-                            await completion {
-                                ChatTemplateManager.shared.addTemplate(template)
-                                controller.presentConfirmation(title: "Template Generated", message: "Template \(template.name) has been successfully generated and saved.", cancelTitle: "OK", confirmTitle: "Edit") {
-                                    let setting = SettingController()
-                                    SettingController.setNextEntryPage(.chatTemplateEditor(templateIdentifier: template.id))
-                                    controller.present(setting, animated: true)
-                                }
-                            }
-                        }
-                    }
-                },
-                UIAction(title: String(localized: "Duplicate"), image: UIImage(systemName: "doc.on.doc")) { _ in
-                    if let id = ConversationManager.shared.duplicateConversation(identifier: conv.id) { ChatSelection.shared.select(id, options: [.collapseSidebar]) }
-                },
-            ]))
-        }
-
-        if isEmpty {
-            managementGroup.append(UIAction(title: String(localized: "Delete"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in deleteAndSelectFirst() })
-        } else {
-            var deleteChildren: [UIMenuElement] = []
-            if !conv.icon.isEmpty {
-                deleteChildren.append(UIAction(title: String(localized: "Delete Icon"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
-                    ConversationManager.shared.editConversation(identifier: conv.id) { $0.update(\.icon, to: .init()) }
-                })
-            }
-            deleteChildren.append(UIAction(title: String(localized: "Delete Conversation"), image: UIImage(systemName: "trash"), attributes: .destructive) { _ in deleteAndSelectFirst() })
-            managementGroup.append(UIMenu(title: String(localized: "Delete"), options: [.displayInline], children: deleteChildren))
-        }
-
-        let management = UIMenu(title: String(localized: "Other"), image: UIImage(systemName: "ellipsis.circle"), options: managementGroup.count <= 3 ? .displayInline : [], children: managementGroup)
-        var finalChildren: [UIMenuElement] = []
-        if session.currentTask != nil {
-            finalChildren.append(UIMenu(options: [.displayInline], children: [
-                UIAction(title: String(localized: "Terminate"), image: UIImage(systemName: "stop.circle"), attributes: [.destructive]) { _ in session.cancelCurrentTask {} },
-            ]))
-        }
-        finalChildren.append(mainMenu)
-        if !isEmpty { finalChildren.append(automationMenu) }
-        if !management.children.isEmpty { finalChildren.append(management) }
-        return UIMenu(options: [.displayInline], children: finalChildren)
+        )
+        return renderer.menu(for: plan)
     }
 }
 
@@ -308,6 +216,7 @@ enum RewriteAction: String, CaseIterable, Hashable {
     }
 
     var title: String { descriptor.title }
+    var symbolName: String { descriptor.icon }
     var icon: UIImage? { UIImage(systemName: descriptor.icon) }
     var prompt: String { descriptor.prompt }
 
@@ -327,22 +236,50 @@ enum RewriteAction: String, CaseIterable, Hashable {
             let stream = try await ModelManager.shared.streamingInfer(with: model, input: messageBody, failsOnCollectedErrors: true)
             var rewritten = ""
             do {
-                for try await resp in stream {
-                    if case let .text(value) = resp {
-                        rewritten += value
-                        message.update(\.document, to: rewritten)
-                    }
-                    session.notifyMessagesDidChange(scrolling: false)
-                }
+                rewritten = try await Self.show(stream, in: message, of: session)
                 guard rewritten.nilIfEmpty != nil else { throw NSError.localized(String(localized: "No response from model."), domain: "Inference Service") }
             } catch {
-                message.update(\.document, to: original)
-                session.notifyMessagesDidChange(scrolling: false)
-                session.save()
+                await Self.change(in: session) {
+                    message.update(\.document, to: original)
+                    session.notifyMessagesDidChange(scrolling: false)
+                }
+                if session.engine == nil { session.save() }
                 throw error
+            }
+            if let engine = session.engine {
+                // The 6.0 path (review item 9): the rewritten text is an edit of the message (a context_edit record);
+                // what streamed in was only shown.
+                let id = message.objectId
+                await MainActor.run { _ = message.update(\.document, to: original) }
+                await completionHandler { engine.applyRewrite(id, text: rewritten) }
+                return
             }
             session.save()
             await completionHandler { session.notifyMessagesDidChange(scrolling: false) }
         }
+    }
+
+    /// Shows the rewritten text in the message's row as it streams in, and returns it whole.
+    static func show(_ stream: AsyncThrowingStream<ChatResponseChunk, Error>, in message: Message, of session: ConversationSession) async throws -> String {
+        var rewritten = ""
+        for try await resp in stream {
+            var shown: String?
+            if case let .text(value) = resp {
+                rewritten += value
+                shown = rewritten
+            }
+            await change(in: session) {
+                if let shown { message.update(\.document, to: shown) }
+                session.notifyMessagesDidChange(scrolling: false)
+            }
+        }
+        return rewritten
+    }
+
+    /// Changes the row being rewritten. On the 6.0 path its rows change on the main thread only, where the message list
+    /// copies them (review of commit 8, M1): a row changed here, off it, while the list copies it is the crash of a
+    /// streaming reply of commit 7 (A2). Today's path changes it where the rewrite runs, as today.
+    private static func change(in session: ConversationSession, _ body: @escaping () -> Void) async {
+        if session.engine != nil { await MainActor.run { body() } } else { body() }
     }
 }

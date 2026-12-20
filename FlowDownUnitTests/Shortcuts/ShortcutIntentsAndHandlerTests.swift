@@ -63,7 +63,7 @@ struct InferenceIntentHandlerTests {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await STTest.withNoGuideMessage {
             let expectedIconData = InferenceIntentHandler.quickReplyIconEmoji.textToImage(size: 128)?.pngData() ?? Data()
-            let conversation = InferenceIntentHandler.persistQuickReplyConversation(
+            let conversation = await InferenceIntentHandler.persistQuickReplyConversation(
                 modelIdentifier: "shortcut-model", userMessage: "Explain Swift concurrency\nin one sentence", attachments: [],
                 response: "Structured concurrency scopes async tasks cleanly.", reasoning: "",
                 date: Date(timeIntervalSince1970: 1_700_000_000), titleSource: "Explain Swift concurrency\nin one sentence",

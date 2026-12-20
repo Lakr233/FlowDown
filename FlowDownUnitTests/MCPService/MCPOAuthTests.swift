@@ -6,7 +6,7 @@ import Security
 import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct MCPOAuthTests {
     private struct OAuthEnv {
         let backend: MCPOAuthTestServer

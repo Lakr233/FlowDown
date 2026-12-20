@@ -114,6 +114,43 @@ public final class CloudModel: Identifiable, Codable, Equatable, Hashable, Table
         removed = try c.decodeOrDefault(.removed, default: false)
     }
 
+    public static let defaultHeaders: [String: String] = ["HTTP-Referer": "https://flowdown.ai/", "X-Title": "FlowDown"]
+
+    /// Whether a cloud model with `token` and `headers` expects a Keychain secret on another device.
+    /// Keyless models (empty token and either empty headers or only FlowDown's built-in default attribution headers)
+    /// return false so local gateways (Ollama, LM Studio, etc.) are never flagged as missing an API key.
+    public static func expectsSecret(token: String, headers: [String: String]) -> Bool {
+        if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return headers.contains { key, value in defaultHeaders[key] != value }
+    }
+
+    public func repairEmptyObjectIdIfNeeded() {
+        if objectId.isEmpty { objectId = UUID().uuidString }
+    }
+
+    /// Returns an independent copy of this cloud model, optionally overriding `token` and `headers`.
+    public func clone(token overrideToken: String? = nil, headers overrideHeaders: [String: String]? = nil) -> CloudModel {
+        let copy = CloudModel(
+            deviceId: deviceId,
+            objectId: objectId,
+            model_identifier: model_identifier,
+            model_list_endpoint: model_list_endpoint,
+            creation: creation,
+            endpoint: endpoint,
+            token: overrideToken ?? token,
+            headers: overrideHeaders ?? headers,
+            bodyFields: bodyFields,
+            context: context,
+            capabilities: capabilities,
+            comment: comment,
+            name: name,
+            response_format: response_format,
+        )
+        copy.modified = modified
+        copy.removed = removed
+        return copy
+    }
+
     public func markModified(_ date: Date = .now) { modified = date }
 
     public static func == (lhs: CloudModel, rhs: CloudModel) -> Bool { lhs.hashValue == rhs.hashValue }
@@ -127,7 +164,7 @@ public final class CloudModel: Identifiable, Codable, Equatable, Hashable, Table
 }
 
 public extension CloudModel {
-    enum ResponseFormat: String, CaseIterable, Codable, ColumnCodable {
+    enum ResponseFormat: String, CaseIterable, Codable, Sendable, ColumnCodable {
         case chatCompletions
         case responses
 

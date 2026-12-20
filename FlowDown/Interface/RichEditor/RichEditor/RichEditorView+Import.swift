@@ -118,42 +118,154 @@ extension RichEditorView {
     func process(image: UIImage) { attachImage { await Object.Attachment.makeImageAttachment(image: image, storage: $0) } }
     func process(imageData data: Data) { attachImage { await Object.Attachment.makeImageAttachment(data: data, storage: $0) } }
 
-    private func attachImage(_ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) {
-        let targetStorage = storage
-        Task { @MainActor [weak self] in
-            let attachment = await make(targetStorage)
-            guard let self else { return }
-            guard let attachment else {
+    @discardableResult
+    func importMessageAttachment(_ item: Object.Attachment) -> Object.Attachment? {
+        guard delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return nil }
+        switch item.type {
+        case .image:
+            let rawData = item.imageRepresentation.isEmpty ? item.previewImage : item.imageRepresentation
+            guard !rawData.isEmpty else {
                 delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
-                return
+                return nil
             }
-            guard targetStorage === storage else {
-                try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
-                return
+            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
+            let ext = suffixExt.isEmpty ? "png" : suffixExt
+            let previewData = item.previewImage.isEmpty
+                ? (ImageAttachmentProcessor.previewData(for: rawData) ?? rawData)
+                : item.previewImage
+            guard let newSuffix = try? storage.write(rawData, fileExtension: ext) else {
+                delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
+                return nil
             }
-            attachmentsBar.insert(item: attachment)
+            let imported = Object.Attachment(
+                type: .image,
+                name: item.name,
+                previewImage: previewData,
+                imageRepresentation: rawData,
+                textRepresentation: item.textRepresentation,
+                storageSuffix: newSuffix,
+            )
+            attachmentsBar.insert(item: imported)
+            return imported
+
+        case .audio:
+            guard !item.imageRepresentation.isEmpty else {
+                delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
+                return nil
+            }
+            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
+            let ext = suffixExt.isEmpty ? "m4a" : suffixExt
+            guard let newSuffix = try? storage.write(item.imageRepresentation, fileExtension: ext) else {
+                delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
+                return nil
+            }
+            let imported = Object.Attachment(
+                type: .audio,
+                name: item.name,
+                previewImage: item.previewImage,
+                imageRepresentation: item.imageRepresentation,
+                textRepresentation: item.textRepresentation,
+                storageSuffix: newSuffix,
+            )
+            attachmentsBar.insert(item: imported)
+            return imported
+
+        case .text:
+            let rawData = Data(item.textRepresentation.utf8)
+            let nameExt = URL(fileURLWithPath: item.name).pathExtension
+            let suffixExt = URL(fileURLWithPath: item.storageSuffix).pathExtension
+            let ext = !nameExt.isEmpty ? nameExt : (!suffixExt.isEmpty ? suffixExt : "txt")
+            guard let newSuffix = try? storage.write(rawData, fileExtension: ext) else {
+                delegate?.onRichEditorError(NSLocalizedString("Failed to save text.", comment: ""))
+                return nil
+            }
+            let imported = Object.Attachment(
+                type: .text,
+                name: item.name,
+                previewImage: item.previewImage,
+                imageRepresentation: Data(),
+                textRepresentation: item.textRepresentation,
+                storageSuffix: newSuffix,
+            )
+            attachmentsBar.insert(item: imported)
+            return imported
         }
+    }
+
+    func handleDroppedText(_ text: String) {
+        guard !text.isEmpty, delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return }
+        if EditorBehavior.pasteLargeTextContentAsFile, text.count > 512 {
+            insertTextAttachment(content: text, preferredName: nil)
+            return
+        }
+        let existing = inputEditor.textView.text ?? ""
+        let updated = existing.isEmpty ? text : existing + text
+        inputEditor.set(text: updated)
+        handleTextChanged(updated)
+    }
+
+    private func attachImage(_ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) {
+        Task { @MainActor [weak self] in
+            await self?.attachImageSerialized(make)
+        }
+    }
+
+    private func attachImageSerialized(_ make: @escaping @MainActor (TemporaryStorage) async -> Object.Attachment?) async {
+        let targetStorage = storage
+        let attachment = await make(targetStorage)
+        guard let attachment else {
+            delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
+            return
+        }
+        guard targetStorage === storage else {
+            try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
+            return
+        }
+        attachmentsBar.insert(item: attachment)
     }
 
     func process(file: URL) {
         let fileType = UTType(filenameExtension: file.pathExtension)
-        if fileType?.conforms(to: .audio) == true {
-            guard let parentViewController else { return }
-            Indicator.progress(title: "Encoding Audio", controller: parentViewController) { completion in
-                let transcode = try await AudioTranscoder.transcode(url: file)
-                let attachment = try await Object.Attachment.makeAudioAttachment(transcoded: transcode, storage: self.storage, suggestedName: file.lastPathComponent)
-                await completion { @MainActor in self.attachmentsBar.insert(item: attachment) }
+        if fileType?.conforms(to: .audio) == true || fileType?.conforms(to: .pdf) == true || file.pathExtension.lowercased() == "pdf" {
+            importQueue.enqueue { [weak self] in
+                await self?.processFileSerialized(file, cleanupDir: nil)
             }
             return
         }
-        if fileType?.conforms(to: .pdf) != true, let data = try? Data(contentsOf: file, options: .mappedIfSafe), data.isImageData {
+        if let data = try? Data(contentsOf: file, options: .mappedIfSafe), data.isImageData {
             process(imageData: data)
             return
         }
-        if file.pathExtension.lowercased() == "pdf" {
-            processPDF(file: file)
+        importPlainTextFile(file)
+    }
+
+    func processFileSerialized(_ file: URL, cleanupDir: URL?) async {
+        defer {
+            if let cleanupDir {
+                try? FileManager.default.removeItem(at: cleanupDir)
+            }
+        }
+        guard delegate?.onRichEditorIsReadOnly() != true else { return }
+        let fileType = UTType(filenameExtension: file.pathExtension)
+        if fileType?.conforms(to: .audio) == true {
+            await transcodeAndAttachAudioSerialized(file: file)
             return
         }
+        if fileType?.conforms(to: .pdf) != true,
+           let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+           data.isImageData
+        {
+            await attachImageSerialized { await Object.Attachment.makeImageAttachment(data: data, storage: $0) }
+            return
+        }
+        if fileType?.conforms(to: .pdf) == true || file.pathExtension.lowercased() == "pdf" {
+            await processPDFSerialized(file: file)
+            return
+        }
+        importPlainTextFile(file)
+    }
+
+    private func importPlainTextFile(_ file: URL) {
         guard let attachment = Object.Attachment(file: file, storage: storage) else {
             delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
             return
@@ -166,7 +278,98 @@ extension RichEditorView {
         attachmentsBar.insert(item: attachment)
     }
 
-    private func processPDF(file: URL) {
+    private func transcodeAndAttachAudioSerialized(file: URL) async {
+        let targetStorage = storage
+        guard let presenter = parentViewController?.topPresentableController else {
+            do {
+                let transcode = try await Task.detached(priority: .userInitiated) {
+                    try await AudioTranscoder.transcode(url: file)
+                }.value
+                let attachment = try await Object.Attachment.makeAudioAttachment(
+                    transcoded: transcode,
+                    storage: targetStorage,
+                    suggestedName: file.lastPathComponent,
+                )
+                guard targetStorage === storage else {
+                    try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
+                    return
+                }
+                attachmentsBar.insert(item: attachment)
+            } catch {
+                delegate?.onRichEditorError(error.localizedDescription)
+            }
+            return
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alert = AlertProgressIndicatorViewController(title: "Encoding Audio")
+            let presented = presenter.presentOnTop(alert, animated: true) { [weak self, weak presenter] in
+                Task { @MainActor [weak self, weak presenter] in
+                    var caughtError: Error?
+                    var attachment: Object.Attachment?
+                    do {
+                        let transcode = try await Task.detached(priority: .userInitiated) {
+                            try await AudioTranscoder.transcode(url: file)
+                        }.value
+                        attachment = try await Object.Attachment.makeAudioAttachment(
+                            transcoded: transcode,
+                            storage: targetStorage,
+                            suggestedName: file.lastPathComponent,
+                        )
+                    } catch {
+                        caughtError = error
+                    }
+                    await withCheckedContinuation { (dismissCont: CheckedContinuation<Void, Never>) in
+                        alert.dismiss(animated: true) { dismissCont.resume() }
+                    }
+                    if let attachment, let self {
+                        if targetStorage === self.storage {
+                            self.attachmentsBar.insert(item: attachment)
+                        } else {
+                            try? FileManager.default.removeItem(at: targetStorage.absoluteURL(attachment.storageSuffix))
+                        }
+                    } else if let caughtError {
+                        if let presenter {
+                            await Self.presentAlertAndWait(
+                                on: presenter,
+                                title: "Error",
+                                message: "An error occurred: \(caughtError.localizedDescription)",
+                            )
+                        } else {
+                            self?.delegate?.onRichEditorError(caughtError.localizedDescription)
+                        }
+                    }
+                    continuation.resume()
+                }
+            }
+            if !presented {
+                continuation.resume()
+            }
+        }
+    }
+
+    private enum PDFImportChoice {
+        case cancel
+        case importText
+        case convertToImages
+    }
+
+    @MainActor
+    private final class ResumeGate<Value> {
+        private var continuation: CheckedContinuation<Value, Never>?
+
+        init(_ continuation: CheckedContinuation<Value, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume(_ value: Value) {
+            continuation?.resume(returning: value)
+            continuation = nil
+        }
+    }
+
+    private func processPDFSerialized(file: URL) async {
+        let targetStorage = storage
         guard let pdf = PDFDocument(url: file) else {
             delegate?.onRichEditorError(NSLocalizedString("Failed to load PDF file.", comment: ""))
             return
@@ -176,57 +379,106 @@ extension RichEditorView {
             delegate?.onRichEditorError(NSLocalizedString("PDF file is empty.", comment: ""))
             return
         }
-        let alert = AlertViewController(
-            title: "Import PDF",
-            message: "This PDF has \(pageCount) page(s). You can select whether to import it as text or convert it to images.",
-        ) { [weak self] context in
-            context.addAction(title: "Cancel") { context.dispose() }
-            context.addAction(title: "Import Text", attribute: .accent) {
-                context.dispose { [weak self] in
-                    guard let self else { return }
-                    let text = pdf.string ?? ""
-                    guard text.count <= 1_000_000 else {
-                        delegate?.onRichEditorError(NSLocalizedString("Text too long.", comment: ""))
-                        return
-                    }
-                    attachmentsBar.insert(item: Object.Attachment(type: .text, name: file.lastPathComponent, textRepresentation: text, storageSuffix: file.lastPathComponent))
+        guard let presenter = parentViewController?.topPresentableController else { return }
+
+        let choice: PDFImportChoice = await withCheckedContinuation { continuation in
+            let gate = ResumeGate(continuation)
+            let alert = AlertViewController(
+                title: "Import PDF",
+                message: "This PDF has \(pageCount) page(s). You can select whether to import it as text or convert it to images.",
+            ) { context in
+                context.addAction(title: "Cancel") {
+                    context.dispose { gate.resume(.cancel) }
+                }
+                context.addAction(title: "Import Text", attribute: .accent) {
+                    context.dispose { gate.resume(.importText) }
+                }
+                context.addAction(title: "Convert to Image", attribute: .accent) {
+                    context.dispose { gate.resume(.convertToImages) }
                 }
             }
-            context.addAction(title: "Convert to Image", attribute: .accent) {
-                context.dispose { self?.convertPDFToImages(pdf) }
+            if !presenter.presentOnTop(alert, animated: true) {
+                gate.resume(.cancel)
             }
         }
-        parentViewController?.present(alert, animated: true)
+
+        guard targetStorage === storage else { return }
+
+        switch choice {
+        case .cancel:
+            return
+        case .importText:
+            let text = pdf.string ?? ""
+            guard text.count <= 1_000_000 else {
+                delegate?.onRichEditorError(NSLocalizedString("Text too long.", comment: ""))
+                return
+            }
+            attachmentsBar.insert(item: Object.Attachment(type: .text, name: file.lastPathComponent, textRepresentation: text, storageSuffix: file.lastPathComponent))
+        case .convertToImages:
+            await convertPDFToImagesSerialized(pdf, targetStorage: targetStorage)
+        }
     }
 
-    private func convertPDFToImages(_ pdf: PDFDocument) {
+    private func convertPDFToImagesSerialized(_ pdf: PDFDocument, targetStorage: TemporaryStorage) async {
         let pageCount = pdf.pageCount
-        let indicator = AlertProgressIndicatorViewController(title: "Converting PDF")
-        parentViewController?.present(indicator, animated: true) { [weak self] in
-            Task { @MainActor [weak self] in
-                let images = await Task.detached(priority: .userInitiated) {
-                    (0 ..< pageCount).compactMap { index -> UIImage? in
-                        guard let page = pdf.page(at: index) else { return nil }
-                        let rect = page.bounds(for: .mediaBox)
-                        return UIGraphicsImageRenderer(size: rect.size).image { context in
-                            UIColor.white.set()
-                            context.fill(CGRect(origin: .zero, size: rect.size))
-                            context.cgContext.translateBy(x: 0, y: rect.height)
-                            context.cgContext.scaleBy(x: 1, y: -1)
-                            context.cgContext.translateBy(x: -rect.minX, y: -rect.minY)
-                            page.draw(with: .mediaBox, to: context.cgContext)
+        guard let presenter = parentViewController?.topPresentableController else { return }
+
+        let images: [UIImage] = await withCheckedContinuation { continuation in
+            let indicator = AlertProgressIndicatorViewController(title: "Converting PDF")
+            let presented = presenter.presentOnTop(indicator, animated: true) {
+                Task { @MainActor in
+                    let rendered = await Task.detached(priority: .userInitiated) {
+                        (0 ..< pageCount).compactMap { index -> UIImage? in
+                            guard let page = pdf.page(at: index) else { return nil }
+                            let rect = page.bounds(for: .mediaBox)
+                            return UIGraphicsImageRenderer(size: rect.size).image { context in
+                                UIColor.white.set()
+                                context.fill(CGRect(origin: .zero, size: rect.size))
+                                context.cgContext.translateBy(x: 0, y: rect.height)
+                                context.cgContext.scaleBy(x: 1, y: -1)
+                                context.cgContext.translateBy(x: -rect.minX, y: -rect.minY)
+                                page.draw(with: .mediaBox, to: context.cgContext)
+                            }
                         }
+                    }.value
+                    await withCheckedContinuation { (dismissCont: CheckedContinuation<Void, Never>) in
+                        indicator.dismiss(animated: true) { dismissCont.resume() }
                     }
-                }.value
-                indicator.dismiss(animated: true) { [weak self] in
-                    guard let self else { return }
-                    guard !images.isEmpty else {
-                        parentViewController?.presentOKAlert(title: "Error", message: "Failed to convert PDF pages to images.")
-                        return
-                    }
-                    images.forEach(process(image:))
-                    parentViewController?.presentOKAlert(title: "Success", message: "Successfully imported \(images.count) page(s) from PDF.")
+                    continuation.resume(returning: rendered)
                 }
+            }
+            if !presented {
+                continuation.resume(returning: [])
+            }
+        }
+
+        guard targetStorage === storage else { return }
+        guard !images.isEmpty else {
+            await Self.presentAlertAndWait(on: presenter, title: "Error", message: "Failed to convert PDF pages to images.")
+            return
+        }
+        for image in images {
+            guard targetStorage === storage else { return }
+            await attachImageSerialized { await Object.Attachment.makeImageAttachment(image: image, storage: $0) }
+        }
+        guard targetStorage === storage else { return }
+        await Self.presentAlertAndWait(on: presenter, title: "Success", message: "Successfully imported \(images.count) page(s) from PDF.")
+    }
+
+    private static func presentAlertAndWait(
+        on presenter: UIViewController,
+        title: String.LocalizationValue,
+        message: String.LocalizationValue,
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = ResumeGate(continuation)
+            let alert = AlertViewController(title: title, message: message) { context in
+                context.addAction(title: "OK", attribute: .accent) {
+                    context.dispose { gate.resume(()) }
+                }
+            }
+            if !presenter.presentOnTop(alert, animated: true) {
+                gate.resume(())
             }
         }
     }
@@ -252,43 +504,201 @@ extension RichEditorView {
         return nil
     }
 
-    // Copies to a disposable folder removed after 30 s so background transcoding finishes reading.
-    private nonisolated static func stageDisposableCopy(of url: URL) -> URL? {
+    private struct StagedImport: Sendable {
+        let fileURL: URL
+        let cleanupDir: URL
+    }
+
+    private nonisolated static func stageDisposableCopy(of url: URL) -> StagedImport? {
         let dir = disposableResourcesDir.appendingPathComponent(UUID().uuidString)
         let target = dir.appendingPathComponent(url.lastPathComponent)
         guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
               (try? FileManager.default.copyItem(at: url, to: target)) != nil
         else { return nil }
-        Task.detached {
-            try? await Task.sleep(for: .seconds(30))
-            try? FileManager.default.removeItem(at: dir)
-        }
-        return target
+        return StagedImport(fileURL: target, cleanupDir: dir)
     }
 
-    private func setDropHighlight(_ active: Bool) {
-        UIView.animate(withDuration: 0.25) { self.dropContainer.backgroundColor = active ? .accent.withAlphaComponent(0.05) : .clear }
+    private nonisolated static func stageFolderImports(from folderURL: URL) -> (staged: [StagedImport], truncated: Bool, empty: Bool) {
+        let collected = MenuDragDrop.collectImportableFiles(
+            from: folderURL,
+            maxCount: MenuDragDrop.maxFolderDropFileCount,
+        )
+        let staged = collected.files.compactMap(Self.stageDisposableCopy(of:))
+        return (staged, collected.truncated, collected.files.isEmpty)
+    }
+
+    private func enqueueFolderImports(_ result: (staged: [StagedImport], truncated: Bool, empty: Bool)) {
+        if result.empty {
+            delegate?.onRichEditorError(String(localized: "No importable files found in folder."))
+            return
+        }
+        for item in result.staged {
+            importQueue.enqueue { [weak self] in
+                await self?.processFileSerialized(item.fileURL, cleanupDir: item.cleanupDir)
+            }
+        }
+        if result.truncated {
+            importQueue.enqueue { [weak self] in
+                guard let self else { return }
+                Indicator.present(
+                    title: "Imported first \(MenuDragDrop.maxFolderDropFileCount) files",
+                    preset: .done,
+                    referencingView: self,
+                )
+            }
+        }
+    }
+
+    private func setDropHighlight(_ active: Bool, for interaction: UIDropInteraction) {
+        let key = ObjectIdentifier(interaction)
+        if active {
+            activeDropInteractions.insert(key)
+        } else {
+            activeDropInteractions.remove(key)
+        }
+        let highlighted = !activeDropInteractions.isEmpty
+        UIView.animate(withDuration: 0.25) {
+            self.dropContainer.backgroundColor = highlighted ? .accent.withAlphaComponent(0.05) : .clear
+        }
+    }
+
+    private func clearAllDropHighlights() {
+        activeDropInteractions.removeAll()
+        UIView.animate(withDuration: 0.25) {
+            self.dropContainer.backgroundColor = .clear
+        }
     }
 }
 
 extension RichEditorView: UIDropInteractionDelegate {
     public func dropInteraction(_: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
-        session.localDragSession == nil && session.items.map(\.itemProvider).allSatisfy {
-            !$0.hasItemConformingToTypeIdentifier(UTType.folder.identifier) && $0.hasItemConformingToTypeIdentifier(UTType.item.identifier)
-        }
+        guard delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return false }
+        let payload = MenuHost.chatInputDropPayload(for: session)
+        let proposal = MenuDragDrop.propose(payload: payload, destination: .chatInput(isReadOnly: false))
+        return proposal.operation == .copy || proposal.operation == .move
     }
 
-    public func dropInteraction(_: UIDropInteraction, sessionDidUpdate _: UIDropSession) -> UIDropProposal { .init(operation: .copy) }
-    public func dropInteraction(_: UIDropInteraction, sessionDidEnter _: UIDropSession) { setDropHighlight(true) }
-    public func dropInteraction(_: UIDropInteraction, sessionDidExit _: any UIDropSession) { setDropHighlight(false) }
-    public func dropInteraction(_: UIDropInteraction, sessionDidEnd _: UIDropSession) { setDropHighlight(false) }
+    public func dropInteraction(_: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        let isReadOnly = delegate?.onRichEditorIsReadOnly() == true || toolApproval.isPresenting
+        let payload = MenuHost.chatInputDropPayload(for: session)
+        let proposal = MenuDragDrop.propose(payload: payload, destination: .chatInput(isReadOnly: isReadOnly))
+        return MenuHost.dropProposal(from: proposal)
+    }
+
+    public func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnter _: UIDropSession) {
+        setDropHighlight(true, for: interaction)
+    }
+
+    public func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit _: any UIDropSession) {
+        setDropHighlight(false, for: interaction)
+    }
+
+    public func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd _: UIDropSession) {
+        setDropHighlight(false, for: interaction)
+    }
 
     public func dropInteraction(_: UIDropInteraction, performDrop session: any UIDropSession) {
-        setDropHighlight(false)
+        clearAllDropHighlights()
+        guard delegate?.onRichEditorIsReadOnly() != true, !toolApproval.isPresenting else { return }
+
+        let localAttachments = MenuHost.localDraggedAttachments(in: session)
+        if !localAttachments.isEmpty {
+            var insertedAny = false
+            for dragged in localAttachments {
+                if importMessageAttachment(dragged.item) != nil {
+                    insertedAny = true
+                }
+            }
+            if insertedAny {
+                Indicator.present(title: "Added", preset: .done, referencingView: self)
+            }
+            return
+        }
+
         for provider in session.items.map(\.itemProvider) {
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { [weak self] url, _ in
-                guard let url, let target = Self.stageDisposableCopy(of: url) else { return }
-                Task { @MainActor [weak self] in self?.process(file: target) }
+            if provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier) {
+                provider.loadFileRepresentation(forTypeIdentifier: UTType.folder.identifier) { [weak self] url, _ in
+                    guard let url else { return }
+                    let result = Self.stageFolderImports(from: url)
+                    Task { @MainActor [weak self] in
+                        guard let self else {
+                            result.staged.forEach { try? FileManager.default.removeItem(at: $0.cleanupDir) }
+                            return
+                        }
+                        enqueueFolderImports(result)
+                    }
+                }
+            } else if !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                      !provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+                      provider.canLoadObject(ofClass: NSString.self) || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+            {
+                if provider.canLoadObject(ofClass: NSString.self) {
+                    _ = provider.loadObject(ofClass: NSString.self) { [weak self] reading, _ in
+                        guard let text = reading as? String else { return }
+                        Task { @MainActor [weak self] in
+                            self?.importQueue.enqueue { [weak self] in
+                                self?.handleDroppedText(text)
+                            }
+                        }
+                    }
+                } else {
+                    provider.loadDataRepresentation(forTypeIdentifier: UTType.plainText.identifier) { [weak self] data, _ in
+                        guard let data, let text = String(data: data, encoding: .utf8) else { return }
+                        Task { @MainActor [weak self] in
+                            self?.importQueue.enqueue { [weak self] in
+                                self?.handleDroppedText(text)
+                            }
+                        }
+                    }
+                }
+            } else if !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                      provider.canLoadObject(ofClass: UIImage.self) || provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            {
+                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                    provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
+                        guard let data, !data.isEmpty else { return }
+                        Task { @MainActor [weak self] in
+                            self?.importQueue.enqueue { [weak self] in
+                                await self?.attachImageSerialized { await Object.Attachment.makeImageAttachment(data: data, storage: $0) }
+                            }
+                        }
+                    }
+                } else {
+                    _ = provider.loadObject(ofClass: UIImage.self) { [weak self] reading, _ in
+                        guard let image = reading as? UIImage else { return }
+                        Task { @MainActor [weak self] in
+                            self?.importQueue.enqueue { [weak self] in
+                                await self?.attachImageSerialized { await Object.Attachment.makeImageAttachment(image: image, storage: $0) }
+                            }
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { [weak self] url, _ in
+                    guard let url else { return }
+                    var isDirectory: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                        let result = Self.stageFolderImports(from: url)
+                        Task { @MainActor [weak self] in
+                            guard let self else {
+                                result.staged.forEach { try? FileManager.default.removeItem(at: $0.cleanupDir) }
+                                return
+                            }
+                            enqueueFolderImports(result)
+                        }
+                        return
+                    }
+                    guard let staged = Self.stageDisposableCopy(of: url) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self else {
+                            try? FileManager.default.removeItem(at: staged.cleanupDir)
+                            return
+                        }
+                        importQueue.enqueue { [weak self] in
+                            await self?.processFileSerialized(staged.fileURL, cleanupDir: staged.cleanupDir)
+                        }
+                    }
+                }
             }
         }
     }
@@ -327,11 +737,13 @@ extension RichEditorView: UIDocumentPickerDelegate {
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let target = Self.stageDisposableCopy(of: url) else {
+            guard let staged = Self.stageDisposableCopy(of: url) else {
                 delegate?.onRichEditorError(NSLocalizedString("Unsupported format.", comment: ""))
                 continue
             }
-            process(file: target)
+            importQueue.enqueue { [weak self] in
+                await self?.processFileSerialized(staged.fileURL, cleanupDir: staged.cleanupDir)
+            }
         }
     }
 }

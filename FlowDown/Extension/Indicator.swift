@@ -8,15 +8,21 @@ enum Indicator {
     typealias CompletionCallback = (@MainActor () async -> Void) async -> Void
     typealias ProgressCallback = @MainActor (String) -> Void
 
+    /// Optional test observer notified on the main actor with the localized title and message passed to `present`.
+    @MainActor static var presentObserver: ((String, String?) -> Void)?
+    /// Optional test observer notified on the main actor when an `Indicator.progress` task throws an error.
+    @MainActor static var progressErrorObserver: ((Error) -> Void)?
+
     static func present(
         title: String.LocalizationValue,
         message: String.LocalizationValue? = nil,
         preset: SPIndicatorIconPreset = .done,
         referencingView: UIView? = nil,
     ) {
-        let show = {
+        let show: @MainActor () -> Void = {
             let titleText = String(localized: title)
             let messageText = message.map { String(localized: $0) }
+            presentObserver?(titleText, messageText)
             #if !targetEnvironment(macCatalyst)
                 let view = SafeAreaIndicatorView(title: titleText, message: messageText, preset: preset)
             #else
@@ -25,7 +31,7 @@ enum Indicator {
             view.presentWindow = referencingView as? UIWindow ?? referencingView?.window
             view.present(haptic: .success, completion: nil)
         }
-        if Thread.isMainThread { show() } else { Task { @MainActor in show() } }
+        if Thread.isMainThread { MainActor.assumeIsolated { show() } } else { Task { @MainActor in show() } }
     }
 
     #if !targetEnvironment(macCatalyst)
@@ -78,6 +84,7 @@ enum Indicator {
         let completion: CompletionCallback = { @MainActor callerCompletion in
             await withCheckedContinuation { cont in alert.dismiss(animated: true) { cont.resume() } }
             if let error = capturedError {
+                progressErrorObserver?(error)
                 let errorAlert = AlertViewController(title: "Error", message: "An error occurred: \(error.localizedDescription)") { context in
                     context.allowSimpleDispose()
                     context.addAction(title: "OK", attribute: .accent) { context.dispose() }

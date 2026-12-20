@@ -61,6 +61,7 @@ extension CloudModel.ResponseFormat {
 
 extension ModelManager {
     func scanCloudModels() -> [CloudModel] {
+        if usesDataAreaForCloudModels { return scanCloudModelsInDataArea() }
         let models = sdb.cloudModelList()
         for model in models where model.id.isEmpty {
             model.update(\.objectId, to: UUID().uuidString)
@@ -84,25 +85,46 @@ extension ModelManager {
     }
 
     func insertCloudModel(_ model: CloudModel) {
+        if usesDataAreaForCloudModels {
+            saveCloudModelInDataArea(model)
+            return
+        }
         try? sdb.cloudModelPut(model)
         cloudModels.send(scanCloudModels())
     }
 
-    func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? { identifier.flatMap { sdb.cloudModel(with: $0) } }
+    func cloudModel(identifier: CloudModelIdentifier?) -> CloudModel? {
+        guard let identifier else { return nil }
+        if usesDataAreaForCloudModels { return cloudModelInDataArea(identifier: identifier) }
+        return sdb.cloudModel(with: identifier)
+    }
 
     func removeCloudModel(identifier: CloudModelIdentifier) {
+        if usesDataAreaForCloudModels {
+            removeCloudModelInDataArea(identifier: identifier)
+            return
+        }
         sdb.cloudModelRemove(identifier: identifier)
         cloudModels.send(scanCloudModels())
     }
 
-    func editCloudModel(identifier: CloudModelIdentifier?, block: @escaping (inout CloudModel) -> Void) {
+    func editCloudModel(
+        identifier: CloudModelIdentifier?,
+        updatesSecrets: Bool = false,
+        block: @escaping (inout CloudModel) -> Void,
+    ) {
         guard let identifier else { return }
+        if usesDataAreaForCloudModels {
+            editCloudModelInDataArea(identifier: identifier, updatesSecrets: updatesSecrets, block: block)
+            return
+        }
         sdb.cloudModelEdit(identifier: identifier, block)
         cloudModels.send(scanCloudModels())
     }
 
     func fetchModelList(identifier: CloudModelIdentifier?, block: @escaping ([String]) -> Void) {
         guard let model = cloudModel(identifier: identifier) else { return block([]) }
+        if isMissingSecret(forCloudModel: model.id) { return block([]) }
         var endpoint = model.model_list_endpoint
         if endpoint.contains("$INFERENCE_ENDPOINT$") {
             guard !model.endpoint.isEmpty else { return block([]) }
@@ -147,6 +169,15 @@ extension ModelManager {
     }
 
     func importCloudModel(at url: URL) throws -> CloudModel {
+        if usesDataAreaForCloudModels {
+            if let area = dataAreaForCloudModels {
+                if case let .readOnly(version) = area.access {
+                    throw DataAreaError.readOnly(path: area.modelsURL.path, formatVersion: version)
+                }
+            } else if FDConvSession.rootState() != .opening {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
         let model = try PropertyListDecoder().decode(CloudModel.self, from: Data(contentsOf: url))
         let now = dateProvider()
         model.update(\.deviceId, to: Storage.deviceId)

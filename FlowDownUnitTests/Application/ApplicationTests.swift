@@ -33,9 +33,9 @@ struct ApplicationTests {
     @MainActor
     func `sidebarOrderedIdentifiers places favorites first and preserves storage order`() {
         let conversations = (0 ..< 3).map { _ in Conversation(deviceId: "test") }
-        #expect(AppDelegate.sidebarOrderedIdentifiers(conversations) == conversations.map(\.id))
+        #expect(MenuCommands.sidebarOrderedIdentifiers(conversations) == conversations.map(\.id))
         conversations[2].update(\.isFavorite, to: true)
-        #expect(AppDelegate.sidebarOrderedIdentifiers(conversations) == [conversations[2].id, conversations[0].id, conversations[1].id])
+        #expect(MenuCommands.sidebarOrderedIdentifiers(conversations) == [conversations[2].id, conversations[0].id, conversations[1].id])
     }
 
     @Test

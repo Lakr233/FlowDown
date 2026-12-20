@@ -28,6 +28,8 @@ struct ModelToolSet: @unchecked Sendable {
 
     var isEmpty: Bool { entries.isEmpty }
     var definitions: [ChatRequestBody.Tool]? { entries.isEmpty ? nil : entries.map(\.definition) }
+    /// Each tool with the definition the request sends for it, in `definitions` order.
+    var toolDefinitions: [(tool: any ModelTool, definition: ChatRequestBody.Tool)] { entries.map { ($0.tool, $0.definition) } }
     func definition(named name: String) -> ChatRequestBody.Tool? { entry(named: name)?.definition }
     func resolve(_ request: ToolRequest) -> Call? {
         guard let entry = entry(named: request.name) else { return nil }

@@ -2,10 +2,17 @@ import AlertController
 import ConfigurableKit
 import Storage
 import UIKit
+import UniformTypeIdentifiers
 
-class EvaluationAssistantController: StackScrollController, UIDocumentPickerDelegate {
+class EvaluationAssistantController: StackScrollController, UIDocumentPickerDelegate, UIDropInteractionDelegate {
+    private static let manifestDropTypeIdentifiers: [String] = [
+        UTType(filenameExtension: "fdem")?.identifier ?? "wiki.qaq.fdem",
+        UTType.json.identifier,
+        UTType.fileURL.identifier,
+    ]
+
     let identifier: ModelManager.ModelIdentifier
-    private var options: EvaluationOptions
+    var options: EvaluationOptions
 
     init(identifier: ModelManager.ModelIdentifier) {
         self.identifier = identifier
@@ -19,25 +26,30 @@ class EvaluationAssistantController: StackScrollController, UIDocumentPickerDele
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let moreMenu = UIMenu(children: [
-            UIMenu(options: [.displayInline], children: [
-                UIAction(title: String(localized: "Import Test Manifest"), image: UIImage(systemName: "square.and.arrow.down")) { [weak self] _ in
-                    guard let self else { return }
-                    EvaluationUI.presentDocumentPicker(utTypeIdentifier: "wiki.qaq.fdem", delegate: self, from: self)
-                },
-            ]),
-            UIMenu(options: [.displayInline], children: [
-                UIAction(title: String(localized: "Evaluation History"), image: UIImage(systemName: "clock.arrow.circlepath")) { [weak self] _ in
-                    self?.navigationController?.pushViewController(EvaluationHistoryController())
-                },
-            ]),
-        ])
+        view.addInteraction(UIDropInteraction(delegate: self))
+        let moreBarItem = MenuHost.barButtonItem(
+            title: String(localized: "More"),
+            symbol: "ellipsis",
+            accessibilityLabel: String(localized: "More"),
+            priority: .low,
+        ) { [weak self] in
+            [
+                UIMenu(options: [.displayInline], children: [
+                    UIAction(title: String(localized: "Import Test Manifest"), image: UIImage(systemName: "square.and.arrow.down")) { [weak self] _ in
+                        guard let self else { return }
+                        EvaluationUI.presentDocumentPicker(utTypeIdentifier: "wiki.qaq.fdem", delegate: self, from: self)
+                    },
+                ]),
+                UIMenu(options: [.displayInline], children: [
+                    UIAction(title: String(localized: "Evaluation History"), image: UIImage(systemName: "clock.arrow.circlepath")) { [weak self] _ in
+                        self?.navigationController?.pushViewController(EvaluationHistoryController())
+                    },
+                ]),
+            ]
+        }
         navigationItem.rightBarButtonItems = [
-            EvaluationUI.barButton(symbol: "play.fill", title: String(localized: "Start"), style: .done, target: self, action: #selector(startTapped)),
-            UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: moreMenu).with {
-                $0.title = String(localized: "More")
-                $0.accessibilityLabel = String(localized: "More")
-            },
+            EvaluationUI.barButton(symbol: "play.fill", title: String(localized: "Start"), style: .done, priority: .high, target: self, action: #selector(startTapped)),
+            moreBarItem,
         ]
     }
 
@@ -116,21 +128,52 @@ class EvaluationAssistantController: StackScrollController, UIDocumentPickerDele
 
     func documentPicker(_: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         EvaluationUI.runImport(title: "Importing Dataset", urls: urls, from: self, decode: Self.decodeImportedManifests(from:)) { [weak self] imported, failures in
-            guard let self else { return }
-            if !imported.isEmpty {
-                for item in imported {
-                    let key = String(localized: item.title)
-                    options.manifesets.removeAll { String(localized: $0.title) == key }
-                    options.manifesets.append(item)
-                }
-                scheduleRefresh(delay: 0)
-            }
-            if !failures.isEmpty {
-                EvaluationUI.presentOKAlert(title: "Import Failed", message: "\(imported.count) manifest(s) imported successfully, \(failures.count) failed.", from: self)
-            } else {
-                Indicator.present(title: "Imported \(imported.count) manifest(s).", preset: .done, referencingView: view)
-            }
+            self?.applyImportedManifests(imported, failures: failures)
         }
+    }
+
+    private func applyImportedManifests(_ imported: [EvaluationManifest], failures: [Error]) {
+        if !imported.isEmpty {
+            for item in imported {
+                let key = String(localized: item.title)
+                options.manifesets.removeAll { String(localized: $0.title) == key }
+                options.manifesets.append(item)
+            }
+            scheduleRefresh(delay: 0)
+        }
+        if !failures.isEmpty {
+            EvaluationUI.presentOKAlert(title: "Import Failed", message: "\(imported.count) manifest(s) imported successfully, \(failures.count) failed.", from: self)
+        } else if !imported.isEmpty {
+            Indicator.present(title: "Imported \(imported.count) manifest(s).", preset: .done, referencingView: view)
+        }
+    }
+
+    func dropInteraction(_: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        session.localDragSession == nil && session.hasItemsConforming(toTypeIdentifiers: Self.manifestDropTypeIdentifiers)
+    }
+
+    func dropInteraction(_: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        let payload: MenuDragPayload = (session.localDragSession == nil && session.hasItemsConforming(toTypeIdentifiers: Self.manifestDropTypeIdentifiers))
+            ? .evaluationManifestFile
+            : .unsupported
+        return MenuHost.dropProposal(from: MenuDragDrop.propose(payload: payload, destination: .evaluationAssistant))
+    }
+
+    func dropInteraction(_: UIDropInteraction, performDrop session: UIDropSession) {
+        guard session.localDragSession == nil else { return }
+        let providers = session.items.map(\.itemProvider)
+        var collected: [EvaluationManifest] = []
+        MenuHost.enqueueDroppedData(
+            providers: providers,
+            typeIdentifiers: Self.manifestDropTypeIdentifiers,
+            label: "evaluation manifest",
+            onData: { data in
+                collected.append(contentsOf: try Self.decodeImportedManifests(from: data))
+            },
+            onComplete: { [weak self] _, errors in
+                self?.applyImportedManifests(collected, failures: errors)
+            },
+        )
     }
 
     private func scheduleRefresh(delay: TimeInterval) {

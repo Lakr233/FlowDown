@@ -12,11 +12,6 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
         changedSections: [UUID],
     )
 
-    private static let exportDateFormatter = DateFormatter().with {
-        $0.dateFormat = "yyyy-MM-dd-HH-mm-ss"
-        $0.locale = Locale(identifier: "en_US_POSIX")
-    }
-
     let session: EvaluationSession
 
     private var outcomeFilter: EvaluationManifest.Suite.Case.Result.Outcome?
@@ -25,24 +20,40 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
     private var lastHeaderStates: [UUID: HeaderText] = [:]
     private var isApplyingSnapshot = false
     private var pendingApply: SnapshotBuild?
+    private var hasPendingSessionUpdate = false
 
-    private lazy var shareBarItem = EvaluationUI.barButton(symbol: "square.and.arrow.up", title: String(localized: "Share"), target: self, action: #selector(shareTapped))
+    lazy var caseMenuHost = MenuHost.makeEvaluationCaseHost(
+        viewController: self,
+        screen: .evaluationCaseCard,
+        session: session,
+        caseProvider: { [weak self] id in
+            guard let self, let uuid = UUID(uuidString: id) else { return nil }
+            return session.allCases.first { $0.id == uuid }
+        },
+        onMutated: { [weak self] _ in
+            self?.applySessionUpdate()
+        },
+    )
+
+    private lazy var shareBarItem = EvaluationUI.barButton(symbol: "square.and.arrow.up", title: String(localized: "Share"), priority: .standard, target: self, action: #selector(shareTapped))
     // The system Back cannot ask before leaving a running evaluation, so this stands in for it.
-    private lazy var backBarItem = EvaluationUI.barButton(symbol: "chevron.left", title: String(localized: "Back"), target: self, action: #selector(backTapped))
+    private lazy var backBarItem = EvaluationUI.barButton(symbol: "chevron.left", title: String(localized: "Back"), priority: .high, target: self, action: #selector(backTapped))
 
-    lazy var filterBarItem = UIBarButtonItem(
+    lazy var filterBarItem = MenuHost.barButtonItem(
         title: String(localized: "Filter Options"),
-        image: .init(systemName: "line.3.horizontal.decrease"),
-        menu: UIMenu(title: String(localized: "Filter Options"), children: [
-            UIDeferredMenuElement.uncached { [weak self] completion in
-                let options: [EvaluationManifest.Suite.Case.Result.Outcome?] = [nil] + EvaluationManifest.Suite.Case.Result.Outcome.displayOrder
-                completion(options.map { option in
-                    let title = option.map { String(localized: $0.display.titleKey) } ?? String(localized: "All")
-                    return UIAction(title: title, state: self?.outcomeFilter == option ? .on : .off) { [weak self] _ in self?.applyOutcomeFilter(option) }
-                })
-            },
-        ]),
-    ).with { $0.accessibilityLabel = String(localized: "Filter Options") }
+        symbol: "line.3.horizontal.decrease",
+        accessibilityLabel: String(localized: "Filter Options"),
+        priority: .low,
+        menuTitle: String(localized: "Filter Options"),
+    ) { [weak self] in
+        let options: [EvaluationManifest.Suite.Case.Result.Outcome?] = [nil] + EvaluationManifest.Suite.Case.Result.Outcome.displayOrder
+        return options.map { option in
+            let title = option.map { String(localized: $0.display.titleKey) } ?? String(localized: "All")
+            return UIAction(title: title, state: self?.outcomeFilter == option ? .on : .off) { [weak self] _ in
+                self?.applyOutcomeFilter(option)
+            }
+        }
+    }
 
     private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: createLayout()).with {
         $0.backgroundColor = .clear
@@ -54,7 +65,13 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
     private lazy var dataSource: UICollectionViewDiffableDataSource<UUID, Item> = {
         let ds = UICollectionViewDiffableDataSource<UUID, Item>(collectionView: collectionView) { [weak self] cv, indexPath, item in
             guard let self, let cell = cv.dequeueReusableCell(withReuseIdentifier: "EvaluationStatusCell", for: indexPath) as? EvaluationStatusCell else { return UICollectionViewCell() }
-            if let caseItem = caseItem(for: item) { cell.configure(with: caseItem) }
+            if let caseItem = caseItem(for: item) {
+                cell.configure(with: caseItem)
+                let subject = EvaluationMenuExecutor.caseSubject(for: caseItem, in: session)
+                cell.accessibilityCustomActions = caseMenuHost.accessibilityCustomActions(for: subject, facts: MenuFacts())
+            } else {
+                cell.accessibilityCustomActions = nil
+            }
             return cell
         }
         ds.supplementaryViewProvider = { [weak self] cv, kind, indexPath in
@@ -162,13 +179,7 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
     }
 
     @objc private func shareTapped() {
-        _ = try? EvaluationSessionManager.shared.save(session)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(session) else { return }
-        let name = "ModelEvaluationResult-\(ModelManager.shared.modelName(identifier: session.modelIdentifier).sanitizedFileName)-\(Self.exportDateFormatter.string(from: Date()))"
-        DisposableExporter(data: data, name: name, pathExtension: "fder").run(anchor: shareBarItem, presenter: self, mode: .file)
+        EvaluationMenuExecutor.exportSession(session, from: self, barItem: shareBarItem)
     }
 
     private func updateTitle() {
@@ -183,6 +194,20 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
 
     private func applySessionUpdate() {
         guard isViewLoaded else { return }
+        if caseMenuHost.isShowingContextMenu {
+            let validIDs = Set(session.allCases.map(\.id.uuidString))
+            caseMenuHost.dismissContextMenu(in: collectionView) { itemID in
+                validIDs.contains(itemID.payload)
+            }
+            guard !hasPendingSessionUpdate else { return }
+            hasPendingSessionUpdate = true
+            caseMenuHost.afterContextMenuCloses { [weak self] in
+                guard let self else { return }
+                hasPendingSessionUpdate = false
+                applySessionUpdate()
+            }
+            return
+        }
         let build = buildSnapshot()
         if isApplyingSnapshot {
             pendingApply = build
@@ -286,6 +311,16 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
     private func suite(for suiteID: UUID) -> EvaluationManifest.Suite? { session.manifests.lazy.flatMap(\.suites).first { $0.id == suiteID } }
     private func caseItem(for item: Item) -> EvaluationManifest.Suite.Case? { suite(for: item.suiteID)?.cases.first { $0.id == item.caseID } }
 
+    private func indexPath(for itemID: MenuItemID) -> IndexPath? {
+        guard let caseUUID = UUID(uuidString: itemID.payload) else { return nil }
+        for item in dataSource.snapshot().itemIdentifiers where item.caseID == caseUUID {
+            if let path = dataSource.indexPath(for: item) {
+                return path
+            }
+        }
+        return nil
+    }
+
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let item = dataSource.itemIdentifier(for: indexPath), let caseItem = caseItem(for: item) else { return }
@@ -294,9 +329,31 @@ final class EvaluationStatusController: UIViewController, UICollectionViewDelega
 
     func collectionView(_: UICollectionView, contextMenuConfigurationForItemAt indexPath: IndexPath, point _: CGPoint) -> UIContextMenuConfiguration? {
         guard let item = dataSource.itemIdentifier(for: indexPath), let caseItem = caseItem(for: item) else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            self.map { EvaluationMenuFactory.makeMenu(session: $0.session, caseItem: caseItem) { [weak self] in self?.applySessionUpdate() } }
+        return caseMenuHost.contextMenuConfiguration(
+            for: EvaluationMenuExecutor.caseSubject(for: caseItem, in: session),
+            id: .evaluationCase(caseItem.id.uuidString),
+            facts: { MenuFacts() },
+        )
+    }
+
+    func collectionView(_ collectionView: UICollectionView, previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: collectionView, cornerRadius: 16) { [weak self] itemID in
+            self?.indexPath(for: itemID)
         }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, previewForDismissingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: configuration, in: collectionView, cornerRadius: 16) { [weak self] itemID in
+            self?.indexPath(for: itemID)
+        }
+    }
+
+    func collectionView(_: UICollectionView, willDisplayContextMenu configuration: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        caseMenuHost.contextMenuWillDisplay(identifier: MenuItemID(identifier: configuration.identifier))
+    }
+
+    func collectionView(_: UICollectionView, willEndContextMenuInteraction _: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
+        caseMenuHost.contextMenuWillEnd()
     }
 }
 
@@ -328,6 +385,11 @@ private final class EvaluationStatusCell: UICollectionViewCell {
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        accessibilityCustomActions = nil
+    }
 
     func configure(with item: EvaluationManifest.Suite.Case) {
         titleLabel.text = item.title

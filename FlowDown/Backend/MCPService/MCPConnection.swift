@@ -98,6 +98,16 @@ final class MCPServerDeviceEnabledStore: @unchecked Sendable {
     func enabledServerIDs() -> Set<ModelContextServer.ID> { lock.withLock { Set(loadLocked().compactMap { $0.value ? $0.key : nil }) } }
     func remove(serverID: ModelContextServer.ID) { mutate { $0.removeValue(forKey: serverID) != nil } }
 
+    func removeMatching(lowercasedIDs: Set<String>) {
+        guard !lowercasedIDs.isEmpty else { return }
+        mutate { states in
+            let filtered = states.filter { !lowercasedIDs.contains($0.key.lowercased()) }
+            guard filtered.count != states.count else { return false }
+            states = filtered
+            return true
+        }
+    }
+
     func setEnabled(_ isEnabled: Bool, for serverID: ModelContextServer.ID) {
         mutate { states in
             states[serverID] = isEnabled
@@ -108,6 +118,15 @@ final class MCPServerDeviceEnabledStore: @unchecked Sendable {
     func purge(keeping validIDs: Set<ModelContextServer.ID>) {
         mutate { states in
             let filtered = states.filter { validIDs.contains($0.key) }
+            guard filtered.count != states.count else { return false }
+            states = filtered
+            return true
+        }
+    }
+
+    func purge(keepingLowercasedIDs validLowerIDs: Set<String>) {
+        mutate { states in
+            let filtered = states.filter { validLowerIDs.contains($0.key.lowercased()) }
             guard filtered.count != states.count else { return false }
             states = filtered
             return true

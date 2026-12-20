@@ -5,7 +5,7 @@ import MCP
 import Storage
 import Testing
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ConversationPromptTests {
     private typealias Builder = ConversationSystemPromptBuilder
 

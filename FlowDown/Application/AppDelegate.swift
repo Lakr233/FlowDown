@@ -1,7 +1,6 @@
 import AlertController
 import ChatClientKit
 import CloudKit
-import Combine
 import ConfigurableKit
 import MarkdownView
 import MLX
@@ -11,7 +10,7 @@ import UIKit
 
 @objc(AppDelegate)
 class AppDelegate: UIResponder, UIApplicationDelegate {
-    private var templateMenuCancellable: AnyCancellable?
+    private var menuCommandsRebuildObserver: MenuCommandsRebuildObserver?
     private var isPresentingExitConfirmation = false
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -40,16 +39,26 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         AlertControllerConfiguration.separatorColor = SeparatorView.color
         DefaultMessageSanitizerConfiguration.placeholderText = String(localized: "Continue if not finished")
 
-        templateMenuCancellable = ChatTemplateManager.shared.$templates.sink { _ in
-            Task { @MainActor in UIMenuSystem.main.setNeedsRebuild() }
+        menuCommandsRebuildObserver = MenuCommandsRebuildObserver()
+        // The 6.0 path (switch on): the data area opened (step 2's files moved first, before any package is touched), then
+        // the files of conversations deleted before the app could remove them, then the conversation files listed for the
+        // conversation list (step 3), all off the main thread. Legacy CloudKit SyncEngine, 30-day purge, and database
+        // shrink are disabled on 6.0 so legacy `Objects.db` stays strictly read-only on disk until 6.1 (step 3, commit 8).
+        if ConversationSessionManager.usesConversationFile() {
+            // The main thread never waits for the files of the data area (step 3, commit 3.5): a wait left on it asserts in
+            // DEBUG (not in tests, which wait on purpose to check what was written) and is timed.
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { DataAreaQueue.forbidsMainThreadWaits = true }
+            DataAreaMigrationCoordinator.shared.startAtLaunch()
+            DataAreaSyncStatusMonitor.shared.start()
+        } else {
+            application.registerForRemoteNotifications()
+            Task {
+                await syncEngine.migrateSyncScopeIfNeeded()
+                if SyncEngine.isSyncEnabled { try? await syncEngine.fetchChanges() }
+            }
+            sdb.clearDeletedRecords()
+            DatabaseShrinkScheduler.install()
         }
-        application.registerForRemoteNotifications()
-        Task {
-            await syncEngine.migrateSyncScopeIfNeeded()
-            if SyncEngine.isSyncEnabled { try? await syncEngine.fetchChanges() }
-        }
-        sdb.clearDeletedRecords()
-        DatabaseShrinkScheduler.install()
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
         #endif
@@ -64,6 +73,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        // On 6.0 (switch on), ignore legacy CloudKit push notifications and never call `syncEngine.fetchChanges()`.
+        guard !ConversationSessionManager.usesConversationFile() else { return completionHandler(.noData) }
         guard let notification = CKNotification(fromRemoteNotificationDictionary: userInfo) else { return completionHandler(.noData) }
         logger.infoFile("Received cloudkit notification: \(notification)")
         guard notification.containerIdentifier == CloudKitConfig.containerIdentifier else { return completionHandler(.noData) }

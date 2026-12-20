@@ -15,7 +15,7 @@ public extension Storage {
     }
 
     enum ShrinkSkipReason: String, Sendable {
-        case busy, tooSoon, notEnoughReclaimable, tooMuchLiveData, notEnoughFreeDisk, unableToMeasure
+        case readOnly, busy, tooSoon, notEnoughReclaimable, tooMuchLiveData, notEnoughFreeDisk, unableToMeasure
     }
 
     enum ShrinkResult: Equatable, Sendable {
@@ -37,6 +37,9 @@ public extension Storage {
     static let nextShrinkDateKey = "FlowdownStorageNextShrinkDate"
 
     func databaseUsage() throws -> DatabaseUsage {
+        guard hasBackingDatabase else {
+            return DatabaseUsage(pageSize: 0, pageCount: 0, freePageCount: 0)
+        }
         func pragmaInt(_ pragma: Pragma, _ name: String) throws -> Int64 {
             guard let value = try db.getValue(from: StatementPragma().pragma(pragma)) else {
                 throw NSError(domain: "Storage", code: -1, userInfo: [NSLocalizedDescriptionKey: "No value for pragma \(name)"])
@@ -58,6 +61,7 @@ public extension Storage {
         now: Date = .now,
         shouldContinue: @escaping @Sendable () -> Bool = { true },
     ) -> ShrinkResult {
+        guard !isReadOnly else { return .skipped(.readOnly) }
         guard maintenanceGate.beginShrink() else { return .skipped(.busy) }
         defer { maintenanceGate.endShrink() }
 

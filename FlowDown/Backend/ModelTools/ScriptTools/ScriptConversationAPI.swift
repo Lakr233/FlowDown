@@ -123,7 +123,7 @@ final class ScriptConversationAPI: @unchecked Sendable {
     /// Gives up between messages once `shouldStop` says the run is over.
     func read(_ arguments: [Any], shouldStop: () -> Bool = { false }) throws -> [String: Any] {
         let request = try Self.parseRead(arguments)
-        guard let conversation = sdb.conversationWith(identifier: request.conversationID) else { throw Self.notFoundError }
+        guard let conversation = ConversationManager.shared.lookupConversation(identifier: request.conversationID) else { throw Self.notFoundError }
         let messages = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: request.includeReasoning, hidesEmptyAndFailedReplies: true)
         if shouldStop() { throw Self.stoppedError }
         let attachments = sdb.attachmentNames(forMessages: messages.map(\.id))

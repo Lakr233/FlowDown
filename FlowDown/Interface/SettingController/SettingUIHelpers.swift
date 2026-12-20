@@ -21,32 +21,6 @@ func inlineMenu(_ title: String.LocalizationValue, icon: String? = nil, _ childr
     UIMenu(title: String(localized: title), image: icon.flatMap(UIImage.init(systemName:)), options: [.displayInline], children: children)
 }
 
-func makeFileDragItem(typeIdentifier: String, suggestedName: String, localObject: Any, encode: () throws -> Data) -> UIDragItem {
-    let provider = NSItemProvider()
-    do {
-        let data = try encode()
-        provider.registerDataRepresentation(forTypeIdentifier: typeIdentifier, visibility: .all) { completion in
-            completion(data, nil)
-            return nil
-        }
-        provider.suggestedName = suggestedName
-    } catch { Logger.app.errorFile("failed to encode item for drag: \(error)") }
-    let item = UIDragItem(itemProvider: provider)
-    item.localObject = localObject
-    return item
-}
-
-func loadDroppedData(from provider: NSItemProvider, typeIdentifier: String, label: String, onData: @escaping @MainActor (Data) throws -> Void) {
-    guard provider.hasItemConformingToTypeIdentifier(typeIdentifier) else { return }
-    provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, error in
-        guard let data, error == nil else { return }
-        Task { @MainActor in
-            do { try onData(data) }
-            catch { Logger.app.errorFile("failed to import dropped \(label): \(error)") }
-        }
-    }
-}
-
 extension DisposableExporter {
     func run(anchor barItem: UIBarButtonItem?, fallback: UIView, presenter: UIViewController, mode: RunMode = .file) {
         if let barItem { run(anchor: barItem, presenter: presenter, mode: mode) } else { run(anchor: fallback, mode: mode) }
@@ -153,14 +127,20 @@ extension SettingPageController {
         return view
     }
 
-    func addContextLengthRow(current: ModelContextLength?, menuTitle: String.LocalizationValue? = nil, onSelect: @escaping (ModelContextLength) -> Void) {
+    @discardableResult
+    func addContextLengthRow(
+        current: @escaping @MainActor () -> ModelContextLength?,
+        menuTitle: String.LocalizationValue? = nil,
+        onSelect: @escaping (ModelContextLength) -> Void,
+    ) -> ConfigurableInfoView {
         addInfoRow(
             icon: "list.bullet", title: "Context",
             description: "The context length for inference refers to the amount of information the model can retain and process at a given time. This context serves as the model’s memory, allowing it to understand and generate responses based on prior input.",
-            value: current?.title ?? String(localized: "Not Configured"),
+            value: current()?.title ?? String(localized: "Not Configured"),
             menu: { view in
+                let active = current()
                 let actions = ModelContextLength.allCases.map { item in
-                    UIAction(title: item.title, image: UIImage(systemName: item.icon)) { _ in
+                    UIAction(title: item.title, image: UIImage(systemName: item.icon), state: active == item ? .on : .off) { _ in
                         onSelect(item)
                         view.configure(value: item.title)
                     }
@@ -168,6 +148,19 @@ extension SettingPageController {
                 return menuTitle.map { [inlineMenu($0, actions)] } ?? actions
             },
         )
+    }
+
+    @discardableResult
+    func addContextLengthRow(
+        current: ModelContextLength?,
+        menuTitle: String.LocalizationValue? = nil,
+        onSelect: @escaping (ModelContextLength) -> Void,
+    ) -> ConfigurableInfoView {
+        var selected = current
+        return addContextLengthRow(current: { selected }, menuTitle: menuTitle) { item in
+            selected = item
+            onSelect(item)
+        }
     }
 
     func observePopWhenRemoved<P: Publisher>(_ publisher: P, contains: @escaping (P.Output) -> Bool, storeIn cancellables: inout Set<AnyCancellable>) where P.Failure == Never, P.Output: Equatable {
@@ -269,11 +262,18 @@ extension UIViewController {
     }
 
     func makeEditorNavBarItems(doneSelector: Selector, actionsItem: UIBarButtonItem, menu: UIMenu) -> [UIBarButtonItem] {
-        let doneItem = UIBarButtonItem(image: UIImage(systemName: "checkmark"), style: .done, target: self, action: doneSelector)
-        doneItem.title = String(localized: "Done")
+        let doneItem = UIBarButtonItem.duoItem(
+            title: String(localized: "Done"),
+            symbol: "checkmark",
+            priority: .high,
+        )
+        doneItem.style = .done
+        doneItem.target = self
+        doneItem.action = doneSelector
         actionsItem.title = String(localized: "More Actions")
         actionsItem.accessibilityLabel = String(localized: "More Actions")
-        actionsItem.menu = menu
+        actionsItem.applyDuoPriority(.low)
+        MenuHost.attachMenu(menu, to: actionsItem)
         return [doneItem, actionsItem]
     }
 }
@@ -311,11 +311,26 @@ final class ConfigurablePageCell: UITableViewCell {
 }
 
 final class ContextMenuDelegate: NSObject, UIContextMenuInteractionDelegate {
+    private let identifier: MenuItemID
     private let buildMenu: @MainActor () -> UIMenu?
-    init(_ buildMenu: @escaping @MainActor () -> UIMenu?) { self.buildMenu = buildMenu }
+
+    init(identifier: MenuItemID = MenuItemID(rawValue: "contextMenu:row"), _ buildMenu: @escaping @MainActor () -> UIMenu?) {
+        self.identifier = identifier
+        self.buildMenu = buildMenu
+    }
 
     func contextMenuInteraction(_: UIContextMenuInteraction, configurationForMenuAtLocation _: CGPoint) -> UIContextMenuConfiguration? {
-        UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in self?.buildMenu() }
+        MenuHost.makeContextMenuConfiguration(identifier: identifier) { [weak self] in
+            self?.buildMenu()
+        }
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, previewForHighlightingMenuWithConfiguration _: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: interaction.view)
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, previewForDismissingMenuWithConfiguration _: UIContextMenuConfiguration) -> UITargetedPreview? {
+        MenuPreview.targetedPreview(for: interaction.view)
     }
 }
 
@@ -364,12 +379,11 @@ enum ModelActions {
 
     static func exportCloud(identifier: CloudModel.ID, from controller: UIViewController, barItem: UIBarButtonItem? = nil) {
         guard let model = ModelManager.shared.cloudModel(identifier: identifier) else { return }
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .xml
         do {
             let suffix = barItem != nil ? model.auxiliaryIdentifier : ""
             DisposableExporter(
-                data: try encoder.encode(model), name: "Export-\(model.modelDisplayName.sanitizedFileName)\(suffix)",
+                data: try ModelManager.shared.exportCloudModelData(identifier: identifier),
+                name: "Export-\(model.modelDisplayName.sanitizedFileName)\(suffix)",
                 pathExtension: ModelManager.flowdownModelConfigurationExtension, title: "Export Model",
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch { Logger.model.errorFile("failed to export model: \(error)") }

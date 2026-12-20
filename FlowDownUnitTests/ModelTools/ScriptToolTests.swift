@@ -504,7 +504,7 @@ private final class ScriptFlag: @unchecked Sendable {
     func set() { lock.withLock { raised = true } }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .globalAppState)
 struct ScriptToolTests {
     @Test
     func `flowdown_script contract approval toggle and arguments`() async throws {

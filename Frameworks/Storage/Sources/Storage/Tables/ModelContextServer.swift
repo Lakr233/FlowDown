@@ -1,7 +1,7 @@
 import Foundation
 import WCDBSwift
 
-public struct StringArrayCodable: ColumnCodable {
+public struct StringArrayCodable: ColumnCodable, Equatable, Sendable {
     public let array: [String]
 
     public init(_ array: [String]) { self.array = array }
@@ -135,6 +135,45 @@ public final class ModelContextServer: Identifiable, Codable, Equatable, Hashabl
         modified = try c.decodeOrDefault(.modified, default: Date())
     }
 
+    /// Whether an MCP server with `header` expects a Keychain secret on another device.
+    public static func expectsSecret(header: String) -> Bool {
+        !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func repairEmptyObjectIdIfNeeded() {
+        if objectId.isEmpty { objectId = UUID().uuidString }
+    }
+
+    /// Returns an independent copy of this MCP server, optionally overriding hydrated/runtime fields.
+    public func clone(
+        header overrideHeader: String? = nil,
+        lastConnected overrideLastConnected: Date?? = nil,
+        connectionStatus overrideStatus: ConnectionStatus? = nil,
+        capabilities overrideCapabilities: StringArrayCodable? = nil,
+    ) -> ModelContextServer {
+        let copy = ModelContextServer(
+            name: name,
+            comment: comment,
+            type: type,
+            endpoint: endpoint,
+            header: overrideHeader ?? header,
+            timeout: timeout,
+            isEnabled: isEnabled,
+            toolsEnabled: toolsEnabled,
+            resourcesEnabled: resourcesEnabled,
+            templateEnabled: templateEnabled,
+            lastConnected: overrideLastConnected ?? lastConnected,
+            connectionStatus: overrideStatus ?? connectionStatus,
+            capabilities: overrideCapabilities ?? capabilities,
+        )
+        copy.objectId = objectId
+        copy.deviceId = deviceId
+        copy.creation = creation
+        copy.modified = modified
+        copy.removed = removed
+        return copy
+    }
+
     public func markModified(_ date: Date = .now) { modified = date }
     public static func == (lhs: ModelContextServer, rhs: ModelContextServer) -> Bool { lhs.objectId == rhs.objectId }
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -147,15 +186,15 @@ public final class ModelContextServer: Identifiable, Codable, Equatable, Hashabl
         return try decoder.decode(ModelContextServer.self, from: data)
     }
 
-    public enum ServerType: String, Codable, ColumnCodable, Equatable {
+    public enum ServerType: String, Codable, ColumnCodable, Equatable, Sendable {
         case http
     }
 
-    public enum ConnectionStatus: String, Codable, ColumnCodable, Equatable {
+    public enum ConnectionStatus: String, Codable, ColumnCodable, Equatable, Sendable {
         case disconnected, connecting, connected, failed
     }
 
-    public struct EnableCodable: JSONBlobColumnCodable {
+    public struct EnableCodable: JSONBlobColumnCodable, Equatable, Sendable {
         public var value: [String: Bool] = [:]
 
         public init() { value = [:] }

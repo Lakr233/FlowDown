@@ -2,9 +2,15 @@ import Foundation
 import WCDBSwift
 
 extension Storage {
-    /// Clears synced tables and account-bound sync state after sign-out or account switch.
+    /// Clears synced tables and account-bound sync state after sign-out or account switch. The files of the conversations
+    /// marked deleted (deleted with the 6.0 switch off, or before their files could be removed) go on the list of deletions
+    /// first (review of commit 9, M-1); those of the others stay, as the messages since 6.0 are in them alone.
     func clearLocalData(tables: [String]) throws {
         try db.run(transaction: { handle in
+            if tables.contains(Conversation.tableName) {
+                let deleted = try self.deletedConversations(where: SyncColumn.removed == true, handle: handle)
+                self.listFilesOfDeletedConversationsLoggingErrors(deleted, "a sign-out")
+            }
             for table in tables {
                 try handle.delete(fromTable: table)
             }
@@ -42,7 +48,8 @@ package extension Storage {
     }
 
     func findSyncMetadata(zoneName: String, ownerName: String, recordName: String) throws -> SyncMetadata? {
-        try db.getObject(
+        guard hasBackingDatabase else { return nil }
+        return try db.getObject(
             fromTable: SyncMetadata.tableName,
             where: SyncMetadata.Properties.recordName == recordName
                 && SyncMetadata.Properties.zoneName == zoneName
@@ -56,7 +63,8 @@ package extension Storage {
     }
 
     func syncDeferredDeletionList(tables: [String]) throws -> [SyncDeferredDeletion] {
-        guard !tables.isEmpty else { return [] }
+        guard hasBackingDatabase, !tables.isEmpty else { return [] }
+        if isReadOnly, try !db.isTableExists(SyncDeferredDeletion.tableName) { return [] }
         return try db.getObjects(
             fromTable: SyncDeferredDeletion.tableName,
             where: SyncDeferredDeletion.Properties.tableName.in(tables),

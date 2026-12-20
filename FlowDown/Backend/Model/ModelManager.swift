@@ -60,6 +60,8 @@ class ModelManager: NSObject {
     var localModels: CurrentValueSubject<[LocalModel], Never> = .init([])
     var cloudModels: CurrentValueSubject<[CloudModel], Never> = .init([])
     let modelChangedPublisher: PassthroughSubject<Void, Never> = .init()
+    let secretStateChangedPublisher: PassthroughSubject<Void, Never> = .init()
+    let cloudDataArea = CloudModelDataAreaBox()
     let encoder = PropertyListEncoder()
     let decoder = PropertyListDecoder()
 
@@ -113,7 +115,7 @@ class ModelManager: NSObject {
         )
         .debounce(for: .seconds(2), scheduler: RunLoop.main)
         .sink { [weak self] _ in
-            guard let self else { return }
+            guard let self, !ConversationSessionManager.usesConversationFile() else { return }
             cloudModels.send(scanCloudModels())
         }
         .store(in: &cancellables)
@@ -133,6 +135,7 @@ class ModelManager: NSObject {
     func checkDefaultModels() {
         defer { modelChangedPublisher.send() }
         if !defaultModelForConversation.isEmpty,
+           !shouldDeferDefaultModelReset(for: defaultModelForConversation),
            localModel(identifier: defaultModelForConversation) == nil,
            cloudModel(identifier: defaultModelForConversation) == nil,
            defaultModelForConversation != appleIntelligenceID,
@@ -199,16 +202,21 @@ class ModelManager: NSObject {
 
     func dumpEligibleModelsToAppGroup() {
         guard let dir = AppGroup.sharedCloudModelsURL else { return Logger.model.errorFile("unable to determine app group location, skipping model sync") }
+        dumpEligibleModelsToAppGroup(into: dir)
+    }
+
+    func dumpEligibleModelsToAppGroup(into dir: URL) {
         Logger.model.infoFile("syncing eligible model configurations to \(dir)")
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = PropertyListEncoder()
         for model in cloudModels.value {
-            guard let data = try? encoder.encode(model) else {
+            let hydrated = hydratedCloudModel(model)
+            guard let data = try? encoder.encode(hydrated) else {
                 assertionFailure()
                 continue
             }
-            let url = dir.appendingPathComponent(model.id).appendingPathExtension("plist")
+            let url = dir.appendingPathComponent(hydrated.id).appendingPathExtension("plist")
             do {
                 try data.write(to: url)
                 Logger.model.infoFile("successfully write to \(url.path)")

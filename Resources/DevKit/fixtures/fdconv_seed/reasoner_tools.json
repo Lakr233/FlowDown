@@ -1,0 +1,262 @@
+{
+ "name": "reasoner_tools",
+ "recorded_at": "2026-12-15",
+ "source": "api.deepseek.com chat/completions, stream=true (response bodies only, no request headers)",
+ "request": {
+  "model": "deepseek-reasoner",
+  "max_tokens": 3000,
+  "messages": [
+   {
+    "role": "user",
+    "content": "What time is it in Shanghai right now? Use the tool."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. Tokyo"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_time",
+     "description": "Get the current local time in a timezone.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "timezone": {
+        "type": "string",
+        "description": "IANA timezone, e.g. Asia/Shanghai"
+       }
+      },
+      "required": [
+       "timezone"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "finish_reason": "tool_calls",
+ "usage": {
+  "prompt_tokens": 384,
+  "completion_tokens": 42,
+  "total_tokens": 426,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  },
+  "completion_tokens_details": {
+   "reasoning_tokens": 0
+  },
+  "prompt_cache_hit_tokens": 0,
+  "prompt_cache_miss_tokens": 384
+ },
+ "sse_keepalive_comments": 0,
+ "samples": {
+  "first": {
+   "id": "842b0c80-69bd-4f6a-a915-df681d1a4fdd",
+   "object": "chat.completion.chunk",
+   "created": 1797323929,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": ""
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "tool_call_head": {
+   "id": "842b0c80-69bd-4f6a-a915-df681d1a4fdd",
+   "object": "chat.completion.chunk",
+   "created": 1797323929,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "tool_calls": [
+       {
+        "index": 0,
+        "id": "call_00_ET_j7Zufhp2SCxKqzUpxtnr8493",
+        "type": "function",
+        "function": {
+         "name": "get_time",
+         "arguments": ""
+        }
+       }
+      ]
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "tool_call_arguments": {
+   "id": "842b0c80-69bd-4f6a-a915-df681d1a4fdd",
+   "object": "chat.completion.chunk",
+   "created": 1797323929,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "tool_calls": [
+       {
+        "index": 0,
+        "function": {
+         "arguments": "{\""
+        }
+       }
+      ]
+     },
+     "logprobs": null,
+     "finish_reason": null
+    }
+   ],
+   "usage": null
+  },
+  "finish_with_usage": {
+   "id": "842b0c80-69bd-4f6a-a915-df681d1a4fdd",
+   "object": "chat.completion.chunk",
+   "created": 1797323929,
+   "model": "deepseek-flash",
+   "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397",
+   "choices": [
+    {
+     "index": 0,
+     "delta": {
+      "content": "",
+      "reasoning_content": null
+     },
+     "logprobs": null,
+     "finish_reason": "tool_calls"
+    }
+   ],
+   "usage": {
+    "prompt_tokens": 384,
+    "completion_tokens": 42,
+    "total_tokens": 426,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 384
+   }
+  }
+ },
+ "deltas": [
+  [
+   "t",
+   0,
+   "call_00_ET_j7Zufhp2SCxKqzUpxtnr8493",
+   "get_time",
+   ""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "{\""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "time"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "zone"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "\""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   ": \""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "Asia"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "/"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "Shang"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "hai"
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "\""
+  ],
+  [
+   "t",
+   0,
+   null,
+   null,
+   "}"
+  ]
+ ]
+}
