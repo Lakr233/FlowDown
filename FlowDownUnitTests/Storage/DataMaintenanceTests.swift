@@ -29,11 +29,6 @@ struct DataMaintenanceTests {
     }
 
     @Test
-    func cleanUp_keepsThePayloadsTheSyncEngineIsSending() {
-        #expect(SyncEngine.temporaryDirectory.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL)
-    }
-
-    @Test
     func removeAppFiles_keepsPreferencesAndTheDatabaseUntilItCloses() throws {
         let root = try StorageUnitTestSupport.makeTempDir("DataMaintenanceTests")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -56,7 +51,7 @@ struct DataMaintenanceTests {
     func resetSettings_removesEveryValueOfTheDomain() throws {
         let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("DataMaintenanceTests")
         defer { defaults.removePersistentDomain(forName: suite) }
-        let keys = [SyncEngine.syncEnabledDefaultsKey, "wiki.qaq.some.setting", "wiki.qaq.conversation.editor.objects"]
+        let keys = [SyncSettings.syncEnabledDefaultsKey, "wiki.qaq.some.setting", "wiki.qaq.conversation.editor.objects"]
         defaults.set(true, forKey: keys[0])
         defaults.set("value", forKey: keys[1])
         defaults.set(Data("drafts".utf8), forKey: keys[2])

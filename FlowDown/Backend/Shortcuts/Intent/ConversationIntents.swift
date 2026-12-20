@@ -354,10 +354,7 @@ struct GetLatestConversationDetailsIntent: AppIntent {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
         await ConversationManager.shared.conversationFilesListed()
         let latest = try await MainActor.run { () -> Conversation in
-            let candidate = ConversationSessionManager.usesConversationFile()
-                ? ConversationManager.shared.conversations.value.values.first
-                : sdb.conversationList().first
-            guard let found = candidate else {
+            guard let found = ConversationManager.shared.conversations.value.values.first else {
                 throw ShortcutUtilitiesError.conversationNotFound
             }
             return found
@@ -392,9 +389,8 @@ private enum ConversationSearchHelper {
         guard AppEnvironment.isBootstrapped else { return [] }
         let limit = min(max(maxResults, 1), maximumResultLimit)
         let keyword = keyword?.nilIfEmpty
-        let usesFiles = ConversationSessionManager.usesConversationFile()
         let conversations = ConversationManager.shared.snapshotActiveConversations(renderEmojiIcon: false)
-        let prefilter = makeIndexPrefilter(keyword: keyword, usesFiles: usesFiles)
+        let prefilter = makeIndexPrefilter(keyword: keyword)
 
         var matched: [Conversation] = []
         for conversation in conversations {
@@ -415,9 +411,8 @@ private enum ConversationSearchHelper {
         guard AppEnvironment.isBootstrapped else { return [] }
         let limit = min(max(maxResults, 1), maximumResultLimit)
         let keyword = keyword?.nilIfEmpty
-        let usesFiles = ConversationSessionManager.usesConversationFile()
         let conversations = ConversationManager.shared.snapshotActiveConversations(renderEmojiIcon: false)
-        let prefilter = makeIndexPrefilter(keyword: keyword, usesFiles: usesFiles)
+        let prefilter = makeIndexPrefilter(keyword: keyword)
 
         let headerFormatter = DateFormatter()
         headerFormatter.dateStyle = .medium
@@ -466,14 +461,12 @@ private enum ConversationSearchHelper {
     }
 
     private struct IndexPrefilter {
-        let usesFiles: Bool
         let keyword: String?
         let candidateIds: Set<String>?
         let indexedFileIds: Set<String>
         let openFileIds: Set<String>
 
         func shouldInspectMessages(for conversationId: Conversation.ID) -> Bool {
-            guard usesFiles else { return true }
             let files = ConversationManager.shared.files
             switch files.known(conversationId) {
             case .deleted:
@@ -493,10 +486,7 @@ private enum ConversationSearchHelper {
         }
     }
 
-    private static func makeIndexPrefilter(keyword: String?, usesFiles: Bool) -> IndexPrefilter {
-        guard usesFiles else {
-            return IndexPrefilter(usesFiles: false, keyword: keyword, candidateIds: nil, indexedFileIds: [], openFileIds: [])
-        }
+    private static func makeIndexPrefilter(keyword: String?) -> IndexPrefilter {
         let files = ConversationManager.shared.files
         let candidateIds: Set<String>? = if let keyword, let index = files.activeIndex {
             try? index.searchConversationIds(matchingAllTerms: [keyword])
@@ -504,7 +494,6 @@ private enum ConversationSearchHelper {
             nil
         }
         return IndexPrefilter(
-            usesFiles: true,
             keyword: keyword,
             candidateIds: candidateIds,
             indexedFileIds: files.indexedConversationIds(),

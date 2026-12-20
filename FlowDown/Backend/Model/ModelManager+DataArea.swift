@@ -239,24 +239,13 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
 }
 
 extension ModelManager {
-    /// Active data area for cloud models when `KWWKPathSwitch` is on (nil when switch off or non-data-area test dir).
+    /// Active data area for cloud models.
     var dataAreaForCloudModels: (any DataArea)? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         if let active = SmallFilesCoordinator.shared.activeArea {
             return active
         }
         guard let root = FDConvSession.packageRootWithoutWaiting() else { return nil }
         return DataAreaRegistry.area(containing: root)
-    }
-
-    /// Whether cloud model CRUD routes through `Models/*.fdmodel` + iCloud Keychain instead of `sdb`.
-    /// On 6.0, `.unavailable` or read-only `sdb` also routes here so mutations never fall back to writable `sdb` (Ato 5846 H1).
-    var usesDataAreaForCloudModels: Bool {
-        dataAreaForCloudModels != nil
-            || (ConversationSessionManager.usesConversationFile()
-                && (FDConvSession.rootState() == .opening
-                    || FDConvSession.rootState() == .unavailable
-                    || legacyDB.isReadOnly))
     }
 
     /// Keychain secrets store used by `ModelManager` (injectable for fake-Keychain testing).
@@ -285,7 +274,6 @@ extension ModelManager {
 
     /// Prevents cold-launch or in-flight iCloud `.fdmodel` downloads from clearing the user's 6.0 default model.
     func shouldDeferDefaultModelReset(for identifier: ModelIdentifier) -> Bool {
-        guard usesDataAreaForCloudModels else { return false }
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
         return cloudDataArea.shouldDeferDefaultModelReset(
@@ -296,14 +284,12 @@ extension ModelManager {
 
     /// Re-reads Keychain live on app foreground so newly synced secrets clear missing-key notices immediately.
     func refreshSecretsOnForeground() {
-        guard usesDataAreaForCloudModels else { return }
         cloudModels.send(scanCloudModels())
         secretStateChangedPublisher.send(())
     }
 
     /// Live Keychain status check for `identifier`. NEVER caches a missing secret.
     func cloudModelSecretStatus(for identifier: CloudModelIdentifier) -> SmallFileSecretStatus {
-        guard usesDataAreaForCloudModels else { return .available }
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
@@ -358,8 +344,7 @@ extension ModelManager {
 
     /// Hydrates a cloud model with live Keychain credentials when backed by a data-area `.fdmodel`.
     func hydratedCloudModel(_ model: CloudModel) -> CloudModel {
-        guard usesDataAreaForCloudModels else { return model }
-        return cloudModel(identifier: model.id) ?? model
+        cloudModel(identifier: model.id) ?? model
     }
 
     /// Encodes a cloud model for explicit user export (`.fdmodel` XML plist), hydrating `token` and `headers` live
@@ -373,7 +358,7 @@ extension ModelManager {
         return try encoder.encode(model)
     }
 
-    // MARK: Data-Area CRUD (Zero Writes To `sdb`)
+    // MARK: Data-Area CRUD
 
     func scanCloudModelsInDataArea() -> [CloudModel] {
         let area = dataAreaForCloudModels

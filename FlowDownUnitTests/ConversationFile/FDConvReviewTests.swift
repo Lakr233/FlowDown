@@ -66,16 +66,25 @@ struct FDConvReviewTests {
         }
     }
 
-    /// A conversation of `factory`'s database rows opened on the 6.0 path (converted as it opens), sending to `h`'s
+    /// A conversation of `factory`'s legacy database rows opened on the 6.0 path (converted as it opens), sending to `h`'s
     /// script. Deleted when the body ends.
     @MainActor
     static func withConverted(_ factory: LegacyFactory, _ h: Harness, _ body: @MainActor (ConversationSession) async throws -> Void) async throws {
-        let conversation = sdb.conversationMake { $0.update(\.title, to: "Converted \(UUID().uuidString.prefix(6))") }
-        defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-converted-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tempStorage = try Storage.makeForTesting(name: "FDConvReviewConverted", databaseDir: dir)
+        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Converted \(UUID().uuidString.prefix(6))") }
+        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: tempStorage)
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        defer {
+            ConversationManager.shared.deleteConversation(identifier: conversation.id)
+            AppEnvironment.restoreForTesting(previousEnv)
+            tempStorage.closeForTesting()
+            try? FileManager.default.removeItem(at: dir)
+        }
         let session = ConversationSessionManager.shared.session(for: conversation.id)
         await session.waitUntilOpen()
-        let engine = try #require(session.engine, "a conversation opened with the switch on runs on the 6.0 path")
+        let engine = try #require(session.engine, "a converted conversation opens on the 6.0 path")
         #expect(engine.openError == nil)
         engine.httpClient = h.script
         session.models.chat = h.modelID
@@ -304,49 +313,6 @@ struct FDConvReviewTests {
         }
     }
 
-    // MARK: Item 5: Deleting a Conversation
-
-    /// The conversation row is marked deleted before its file goes: an app killed in between (here, a file that cannot
-    /// be removed) leaves a file of a deleted conversation, on the list of deletions in progress, never a conversation
-    /// without its file (which would be converted again from its old rows). The next launch removes that file and keeps
-    /// the others: one of a conversation that is not deleted, and one whose header cannot be read.
-    @Test @MainActor
-    func `delete marks the conversation deleted before its file goes, and the next launch removes a file left behind`() async throws {
-        try await S.run(script: Script([])) { h in
-            try await h.sendAndWait("Hello.")
-            let id = h.conversation.id
-            let package = h.store.packageURL
-            let root = try FDConvSession.packageRoot()
-            let other = sdb.conversationMake { $0.update(\.title, to: "Kept \(UUID().uuidString.prefix(6))") }
-            defer { ConversationManager.shared.deleteConversation(identifier: other.id) }
-            let kept = try FDConvStore.open(conversationId: other.id, creation: other.creation, root: root).packageURL
-            let unreadable = root.appendingPathComponent("2026-01/2026-01-01/00-00-00-unknown.fdconv", isDirectory: true)
-            try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
-
-            let remove = FDConvSession.removePackage
-            defer { FDConvSession.removePackage = remove }
-            var markedFirst: Bool?
-            FDConvSession.removePackage = { _ in
-                markedFirst = try? !sdb.conversationActiveIdentifiers().contains(id)
-                throw CocoaError(.fileWriteUnknown)
-            }
-            ConversationManager.shared.deleteConversation(identifier: id)
-            #expect(markedFirst == true, "the row was marked deleted before the file was removed")
-            #expect(FileManager.default.fileExists(atPath: package.path), "the file is left behind")
-            #expect(ConversationManager.shared.conversation(identifier: id) == nil)
-            let list = FDConvSession.pendingDeletionsURL(root: root)
-            #expect(FDConvStore.pendingDeletions(in: list).map(\.conversationId) == [id.lowercased()], "it stays listed")
-            FDConvSession.removePackage = remove
-
-            let removed = FDConvSession.removeDeletedPackages()
-            #expect(removed.map(\.lastPathComponent) == [package.lastPathComponent], "\(removed)")
-            #expect(!FileManager.default.fileExists(atPath: package.path))
-            #expect(FileManager.default.fileExists(atPath: kept.path) && FileManager.default.fileExists(atPath: unreadable.path))
-            #expect(!FileManager.default.fileExists(atPath: list.path), "the list is empty, and its file gone")
-            #expect(FDConvSession.removeDeletedPackages().isEmpty)
-        }
-    }
-
     // MARK: Item 6: Retry Settings
 
     /// Today's retry takes the composer's settings at the time of the retry (`retry(byClearAfter:)`); so does the 6.0
@@ -401,6 +367,7 @@ struct FDConvReviewTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.contains("assistant Hel") }
             let copyId = try #require(ConversationManager.shared.duplicateConversation(identifier: h.conversation.id))
             defer { ConversationManager.shared.deleteConversation(identifier: copyId) }
+            try await DataAreaQueue.conversation(copyId).perform {}
             h.script.release()
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
             #expect(h.records == ["user Say hello.", "assistant stop Hello."], "\(h.records)")
@@ -408,7 +375,7 @@ struct FDConvReviewTests {
             await copy.waitUntilOpen()
             #expect(copy.engine?.openError == nil)
             #expect(Self.rows(copy) == ["user Say hello."], "\(Self.rows(copy))")
-            #expect(sdb.listMessages(within: copyId).isEmpty)
+            #expect(legacyDB.listMessages(within: copyId).isEmpty)
         }
     }
 
@@ -428,11 +395,15 @@ struct FDConvReviewTests {
             #expect(h.engine.openError != nil)
             #expect(ConversationManager.shared.duplicateConversation(identifier: id) == nil)
             ConversationSessionManager.shared.invalidateSession(for: id)
-            #expect(ConversationManager.shared.duplicateConversation(identifier: id) == nil)
+            if let copyId = ConversationManager.shared.duplicateConversation(identifier: id) {
+                try await DataAreaQueue.conversation(copyId).perform {}
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { Self.copies(of: h.conversation.title) == 0 }
+            }
             #expect(Self.copies(of: h.conversation.title) == 0)
             #expect(ConversationSessionManager.shared.cachedSession(for: id) == nil, "duplicate opened no session")
 
             ConversationManager.shared.deleteConversation(identifier: id)
+            try await DataAreaQueue.conversation(id).perform {}
             #expect(!FileManager.default.fileExists(atPath: package.path))
             #expect(ConversationManager.shared.conversation(identifier: id) == nil)
         }
@@ -511,7 +482,7 @@ struct FDConvReviewTests {
                 #expect(!Self.rows(session).contains { $0.contains("Half a summ") }, "\(Self.rows(session))")
                 session.refreshContentsFromDatabase()
                 #expect(!Self.rows(session).contains { $0.contains("Half a summ") }, "\(Self.rows(session))")
-                #expect(sdb.listMessages(within: id).isEmpty)
+                #expect(legacyDB.listMessages(within: id).isEmpty)
             }
         }
     }
@@ -590,24 +561,30 @@ struct FDConvReviewTests {
     // MARK: Section 3
 
     /// Previous versions a conversation had before 6.0 (converted as branches, `fd.versionOf`) are in the switcher as
-    /// today shows them, and a retry on the 6.0 path adds the reply it replaces in front of them.
+    /// legacy rows showed them, and a retry on the 6.0 path adds the reply it replaces in front of them.
     @Test @MainActor
     func `converted previous versions are in the switcher as today, and a retry adds to them`() async throws {
         let factory = LegacyScenarios.versions().factory
         try await S.run(script: Script([.stream(Script.text("Fourth haiku."))])) { h in
-            let conversation = sdb.conversationMake { $0.update(\.title, to: "Versions \(UUID().uuidString.prefix(6))") }
-            defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-            ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id)
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-versions-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tempStorage = try Storage.makeForTesting(name: "FDConvReviewVersions", databaseDir: dir)
+            let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Versions \(UUID().uuidString.prefix(6))") }
+            ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: tempStorage)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+            defer {
+                ConversationManager.shared.deleteConversation(identifier: conversation.id)
+                AppEnvironment.restoreForTesting(previousEnv)
+                tempStorage.closeForTesting()
+                try? FileManager.default.removeItem(at: dir)
+            }
 
-            // Today's session on the rows.
-            ConversationSessionManager.usesConversationFile = { false }
-            let today = ConversationSessionManager.shared.session(for: conversation.id)
-            #expect(today.engine == nil)
+            // Legacy in-memory session reading the rows for comparison.
+            let today = ConversationSession.makeInMemoryForTesting(id: conversation.id)
+            today.refreshContentsFromDatabase(sanitizeInterrupted: true)
             let todayReply = try #require(today.messages.first { $0.document == "Third haiku." })
             let todayVersions = today.previousVersions(of: todayReply).map(\.document)
             #expect(todayVersions == ["Second haiku.", "First haiku."], "\(todayVersions)")
-            ConversationSessionManager.shared.invalidateSession(for: conversation.id)
-            ConversationSessionManager.usesConversationFile = { true }
 
             let session = ConversationSessionManager.shared.session(for: conversation.id)
             await session.waitUntilOpen()
@@ -624,54 +601,7 @@ struct FDConvReviewTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { session.currentTask == nil && session.messages.contains { $0.document == "Fourth haiku." } }
             let fourth = try #require(session.messages.first { $0.document == "Fourth haiku." })
             #expect(session.previousVersions(of: fourth).map(\.document) == ["Third haiku."] + todayVersions, "\(session.previousVersions(of: fourth).map(\.document))")
-            #expect(sdb.listMessages(within: conversation.id).count == factory.messages.count, "the rows are only read")
+            #expect(tempStorage.listMessages(within: conversation.id).count == factory.messages.count, "the legacy rows are only read")
         }
-    }
-
-    /// With the switch off, the conversation list's menu, Duplicate and Delete are today's: the rows are copied and
-    /// deleted in the database, and no conversation file is made or read.
-    @Test @MainActor
-    func `with the switch off the list's menu, duplicate and delete are today's and touch no file`() async throws {
-        func titles(_ element: UIMenuElement) -> [String] {
-            if let menu = element as? UIMenu { return [menu.title] + menu.children.flatMap(titles) }
-            return [(element as? UIAction)?.title ?? ""]
-        }
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-off-\(UUID().uuidString)", isDirectory: true)
-        let originalRoot = FDConvSession.packageRoot
-        let originalSwitch = ConversationSessionManager.usesConversationFile
-        FDConvSession.packageRoot = { root }
-        ConversationSessionManager.usesConversationFile = { false }
-        defer {
-            FDConvSession.packageRoot = originalRoot
-            ConversationSessionManager.usesConversationFile = originalSwitch
-            try? FileManager.default.removeItem(at: root)
-        }
-        let controller = UIViewController()
-        let view = UIView()
-        controller.view.addSubview(view)
-        let title = "Switch off \(UUID().uuidString.prefix(6))"
-        let conversation = sdb.conversationMake { $0.update(\.title, to: title) }
-        defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-        sdb.makeMessage(with: conversation.id) {
-            $0.update(\.role, to: .user)
-            $0.update(\.document, to: "From the database.")
-        }
-        sdb.makeMessage(with: conversation.id) {
-            $0.update(\.role, to: .assistant)
-            $0.update(\.document, to: "A reply.")
-        }
-        ConversationManager.shared.scanAll()
-        let menu = try #require(ConversationManager.shared.menu(forConversation: conversation.id, view: view))
-        #expect(titles(menu).contains(String(localized: "Duplicate")), "\(titles(menu))")
-
-        let copyId = try #require(ConversationManager.shared.duplicateConversation(identifier: conversation.id))
-        #expect(sdb.listMessages(within: copyId).map(\.document) == ["From the database.", "A reply."])
-        #expect(ConversationManager.shared.conversation(identifier: copyId)?.title == String(localized: "\(title) Copy"))
-        #expect(ConversationSessionManager.shared.session(for: copyId).engine == nil)
-        ConversationManager.shared.deleteConversation(identifier: copyId)
-        #expect(ConversationManager.shared.conversation(identifier: copyId) == nil)
-        ConversationManager.shared.deleteConversation(identifier: conversation.id)
-        #expect(ConversationManager.shared.conversation(identifier: conversation.id) == nil)
-        #expect(!FileManager.default.fileExists(atPath: root.path), "no conversation file was made")
     }
 }

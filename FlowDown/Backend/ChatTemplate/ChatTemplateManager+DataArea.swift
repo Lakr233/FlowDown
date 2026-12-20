@@ -167,24 +167,13 @@ final class ChatTemplateDataAreaBox: @unchecked Sendable {
 }
 
 extension ChatTemplateManager {
-    /// Active data area for chat templates when `KWWKPathSwitch` is on.
+    /// Active data area for chat templates.
     var dataAreaForTemplates: (any DataArea)? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         if let active = SmallFilesCoordinator.shared.activeArea {
             return active
         }
         guard let root = FDConvSession.packageRootWithoutWaiting() else { return nil }
         return DataAreaRegistry.area(containing: root)
-    }
-
-    /// Whether template CRUD routes through `Templates/*.fdtemplate` instead of `sdb`.
-    /// On 6.0, `.unavailable` or read-only `sdb` also routes here so mutations never fall back to writable `sdb` (Ato 5846 H1).
-    var usesDataAreaForTemplates: Bool {
-        dataAreaForTemplates != nil
-            || (ConversationSessionManager.usesConversationFile()
-                && (FDConvSession.rootState() == .opening
-                    || FDConvSession.rootState() == .unavailable
-                    || legacyDB.isReadOnly))
     }
 
     /// Count of corrupt `.fdtemplate` files with no valid conflict version.
@@ -203,7 +192,7 @@ extension ChatTemplateManager {
         reloadFromStorage()
     }
 
-    // MARK: Data-Area CRUD (Zero Writes To `sdb`)
+    // MARK: Data-Area CRUD
 
     private func mergedTemplateFilesInDataArea() -> [ChatTemplateFile] {
         let area = dataAreaForTemplates

@@ -88,10 +88,9 @@ enum ShortcutFileReader {
 enum ShortcutUtilities {
     static func latestConversationTranscript() throws -> String {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        let latest: Conversation? = ConversationSessionManager.usesConversationFile()
-            ? ConversationManager.shared.conversations.value.values.first
-            : sdb.conversationList().first
-        guard let latest else { throw ShortcutUtilitiesError.conversationNotFound }
+        guard let latest = ConversationManager.shared.conversations.value.values.first else {
+            throw ShortcutUtilitiesError.conversationNotFound
+        }
         return try conversationTranscript(for: latest)
     }
 
@@ -136,7 +135,6 @@ enum ShortcutUtilities {
     }
 
     private static func dataAreaMessagesIfNeeded(for conversationID: Conversation.ID) async throws -> [Message]? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         let session: ConversationSession? = await MainActor.run {
             let knownInDataArea = ConversationManager.shared.files.known(conversationID) == .described
             let hasEngine = ConversationSessionManager.shared.cachedSession(for: conversationID)?.engine != nil

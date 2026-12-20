@@ -2,6 +2,7 @@ import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
 @testable import Storage
+import class Storage.Attachment
 import Testing
 import UIKit
 
@@ -41,6 +42,7 @@ final class FDSeedPipeline {
         /// pipeline: ConversationSession and the scripted server; app-api: an app entry point with no model call
         /// (template, compress, duplicate, Shortcuts); app-launch: made when the test host started; storage: written row by row.
         let writer: String
+        var modelId: String = ""
         var sourceCommits: [String] = []
         var notes: [String] = []
     }
@@ -71,6 +73,7 @@ final class FDSeedPipeline {
     let now = FDSeedClock.now
     let workDirectory: URL
     let sharedFolder: URL
+    let seedStorage: Storage
     let editorStorage: TemporaryStorage
     let recordings = FDSeedEnvironment.recordings()
     private(set) var models: Models!
@@ -81,6 +84,7 @@ final class FDSeedPipeline {
     private var approvalSubscriptions: [Conversation.ID: AnyCancellable] = [:]
     private var approvalPolicy: (ModelToolApprovalRequest) -> Approval = { _ in .deny }
     private var createdByRun: Set<Conversation.ID> = []
+    private var deletedRowsByConversation: [Conversation.ID: [Message]] = [:]
     private let originalDynamicInfo: Bool
     private let originalConfirmation: Bool
 
@@ -88,7 +92,10 @@ final class FDSeedPipeline {
         self.endpoint = endpoint
         workDirectory = try FDSeedEnvironment.makeWorkDirectory("seed")
         sharedFolder = workDirectory.appendingPathComponent("SharedFolder", isDirectory: true)
+        let seedDBDir = workDirectory.appendingPathComponent("SeedDB", isDirectory: true)
         try FileManager.default.createDirectory(at: sharedFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: seedDBDir, withIntermediateDirectories: true)
+        seedStorage = try Storage.makeForTesting(name: "FDSeedPipeline", databaseDir: seedDBDir)
         try FDSeedMedia.photoJPEG(seed: 11, width: 640, height: 480, label: "photo.jpg").write(to: sharedFolder.appendingPathComponent("photo.jpg"))
         try FDSeedMedia.alphaPNG(seed: 12, side: 256, label: "alpha.png").write(to: sharedFolder.appendingPathComponent("alpha.png"))
         editorStorage = TemporaryStorage(id: "fdseed-\(UUID().uuidString)")
@@ -137,20 +144,21 @@ final class FDSeedPipeline {
         for id in createdByRun { ConversationManager.shared.deleteConversation(identifier: id) }
         for model in registered { ModelManager.shared.removeCloudModel(identifier: model.id) }
         editorStorage.removeAll()
+        seedStorage.closeForTesting()
     }
 
     // MARK: Order
 
     func run() async throws {
-        let writer = FDSeedLegacyWriter(storage: sdb, modelID: models.chat)
+        let writer = FDSeedLegacyWriter(storage: seedStorage, modelID: models.chat)
         // Rows removed before the last launch go in first, then the launch clean-up empties them, as
-        // AppDelegate's clearDeletedRecords does. Everything the pipeline removes later keeps its content.
+        // 5.x clearDeletedRecords did. Everything the pipeline removes later keeps its content.
         try await timed("storage: removed before launch") {
             let removed = try writer.removedRowsBeforeLaunch(now: self.now)
             self.addStorage(removed.active)
             self.addStorage(removed.removed)
             let cutoff = self.now.addingTimeInterval(-Storage.DeleteAfterDuration)
-            try sdb.runTransaction { _ = try sdb.clearRemovedContent(modifiedAfter: cutoff, handle: $0) }
+            try self.seedStorage.runTransaction { _ = try self.seedStorage.clearRemovedContent(modifiedAfter: cutoff, handle: $0) }
         }
 
         let chatZH = try await timed("chat-zh") { try await self.chatZH() }
@@ -173,7 +181,7 @@ final class FDSeedPipeline {
         try await timed("auto-rename") { try await self.autoRename() }
         try await timed("template") { try await self.template() }
         try await timed("compressed") { try await self.compressed(source: chatZH) }
-        try await timed("duplicated") { try self.duplicated(source: reasoning) }
+        try await timed("duplicated") { try await self.duplicated(source: reasoning) }
         try await timed("shortcut") { try await self.shortcut() }
         try await timed("welcome-guide") { try await self.welcomeGuide() }
 
@@ -223,7 +231,7 @@ final class FDSeedPipeline {
             if let icon { $0.update(\.icon, to: FDSeedRowFactory.icon(icon)) }
         }
         createdByRun.insert(conversation.id)
-        entries.append(.init(scenario: scenario, id: conversation.id, writer: "pipeline"))
+        entries.append(.init(scenario: scenario, id: conversation.id, writer: "pipeline", modelId: model))
         return await attach(conversation.id, model: model)
     }
 
@@ -386,7 +394,9 @@ final class FDSeedPipeline {
         #expect(versions.count >= 3)
         let target = try #require(versions.dropFirst().first)
         session.restorePreviousVersion(id: target.id, for: reply.objectId)
-        try await ConvTest.waitUntil(timeout: .seconds(30), pollInterval: .milliseconds(50)) { reply.document == target.document }
+        try await ConvTest.waitUntil(timeout: .seconds(30), pollInterval: .milliseconds(50)) {
+            session.messages.last { $0.role == .assistant }?.document == target.document
+        }
         try await send(session, "[seed:retry-restore] Thanks, that version is the one.", model: models.chat)
         note(session.id, "Retried three times, then restored the second-newest earlier version.")
     }
@@ -402,13 +412,20 @@ final class FDSeedPipeline {
         let edited = replies[0]
         let editedText = edited.document + "\n\n(edited in place)"
         session.update(messageIdentifier: edited.objectId, content: editedText)
-        try await ConvTest.waitUntil(timeout: .seconds(30), pollInterval: .milliseconds(50)) { edited.document == editedText }
+        try await ConvTest.waitUntil(timeout: .seconds(30), pollInterval: .milliseconds(50)) {
+            session.messages.first { $0.objectId == edited.objectId }?.document == editedText
+        }
 
-        let removed = replies[1].objectId
+        let removedRow = replies[1]
+        let removed = removedRow.objectId
+        deletedRowsByConversation[session.id, default: []].append(removedRow)
         session.delete(messageIdentifier: removed)
         try await ConvTest.waitUntil(timeout: .seconds(30), pollInterval: .milliseconds(50)) { !session.messages.contains { $0.objectId == removed } }
 
-        let redo = users[3].objectId
+        let redoRow = users[3]
+        let redoReplyRow = replies[3]
+        let redo = redoRow.objectId
+        deletedRowsByConversation[session.id, default: []].append(contentsOf: [redoRow, redoReplyRow])
         session.noteResending(redo)
         let deleted = ConvTest.Flag()
         session.deleteCurrentAndAfter(messageIdentifier: redo) { deleted.value = true }
@@ -500,7 +517,7 @@ final class FDSeedPipeline {
         )
         let id = ChatTemplateManager.shared.createConversationFromTemplate(template)
         createdByRun.insert(id)
-        entries.append(.init(scenario: "template", id: id, writer: "pipeline", notes: ["Created by ChatTemplateManager.createConversationFromTemplate (not inheriting the app prompt, so the app's system row is deleted), then one turn; the conversation was renamed by the metadata call."]))
+        entries.append(.init(scenario: "template", id: id, writer: "pipeline", modelId: models.chat, notes: ["Created by ChatTemplateManager.createConversationFromTemplate (not inheriting the app prompt, so the app's system row is deleted), then one turn; the conversation was renamed by the metadata call."]))
         hintItems[String(localized: "This conversation is based on the template: \(template.name).")] = "conv:template"
         ConversationManager.shared.editConversation(identifier: id) { $0.update(\.modelId, to: self.models.chat) }
         let session = await attach(id, model: models.chat)
@@ -518,13 +535,14 @@ final class FDSeedPipeline {
         createdByRun.insert(id)
         if case let .failure(error) = outcome { Issue.record(error) }
         hintItems[String(localized: "This conversation is created by compressing \"\(title)\".")] = "conv:compressed"
-        entries.append(.init(scenario: "compressed", id: id, writer: "pipeline", notes: ["ConversationManager.compressConversation of the chat-zh conversation; the summary is streamed from the scripted server."]))
+        entries.append(.init(scenario: "compressed", id: id, writer: "pipeline", modelId: models.chat, notes: ["ConversationManager.compressConversation of the chat-zh conversation; the summary is streamed from the scripted server."]))
     }
 
-    private func duplicated(source: Conversation.ID) throws {
+    private func duplicated(source: Conversation.ID) async throws {
         let id = try #require(ConversationManager.shared.duplicateConversation(identifier: source))
+        try await DataAreaQueue.conversation(id).perform {}
         createdByRun.insert(id)
-        entries.append(.init(scenario: "duplicated", id: id, writer: "app-api", notes: ["ConversationManager.duplicateConversation of the reasoning conversation."]))
+        entries.append(.init(scenario: "duplicated", id: id, writer: "app-api", modelId: models.reasoner, notes: ["ConversationManager.duplicateConversation of the reasoning conversation."]))
     }
 
     private func shortcut() async throws {
@@ -533,8 +551,9 @@ final class FDSeedPipeline {
             modelIdentifier: models.chat, userMessage: "[seed:shortcut] " + answer.prompt, attachments: [],
             response: answer.content, reasoning: "", date: now, titleSource: answer.prompt,
         )
+        try await DataAreaQueue.conversation(conversation.id).perform {}
         createdByRun.insert(conversation.id)
-        entries.append(.init(scenario: "shortcut", id: conversation.id, writer: "app-api", notes: ["InferenceIntentHandler.persistQuickReplyConversation, as a Shortcuts quick reply saves it; the reply text is the recorded DeepSeek answer."]))
+        entries.append(.init(scenario: "shortcut", id: conversation.id, writer: "app-api", modelId: models.chat, notes: ["InferenceIntentHandler.persistQuickReplyConversation, as a Shortcuts quick reply saves it; the reply text is the recorded DeepSeek answer."]))
     }
 
     /// The guide ConversationManager.createNewConversation writes into the first conversation of a fresh install.
@@ -566,11 +585,10 @@ final class FDSeedPipeline {
             return rows.count == 2 && rows[0].role == .assistant && rows[0].document == Self.guideText && rows[1].role == .system
         }
         if let pristine {
-            entries.append(.init(scenario: "welcome-guide", id: pristine.id, writer: "app-launch", notes: ["Written by ConversationManager.createNewConversation when the test host launched with no conversations."]))
+            entries.append(.init(scenario: "welcome-guide", id: pristine.id, writer: "app-launch", modelId: models.chat, notes: ["Written by ConversationManager.createNewConversation when the test host launched with no conversations."]))
             return
         }
-        let conversation = sdb.conversationMake {
-            $0.update(\.title, to: String(localized: "Conversation"))
+        let conversation = FlowDownTestContext.makeConversation(title: String(localized: "Conversation")) {
             $0.update(\.modelId, to: self.models.chat)
         }
         createdByRun.insert(conversation.id)
@@ -587,24 +605,156 @@ final class FDSeedPipeline {
         }
         session.prepareSystemPrompt()
         session.save()
-        entries.append(.init(scenario: "welcome-guide", id: conversation.id, writer: "app-api", notes: ["The simulator already had conversations, so the steps of ConversationManager.createNewConversation's guide branch ran here: guide row, title, icon, then the system prompt."]))
+        await FlowDownTestContext.flushConversation(conversation.id)
+        entries.append(.init(scenario: "welcome-guide", id: conversation.id, writer: "app-api", modelId: models.chat, notes: ["The simulator already had conversations, so the steps of ConversationManager.createNewConversation's guide branch ran here: guide row, title, icon, then the system prompt."]))
     }
 
     // MARK: Export
 
+    /// Materializes every 6.0 `.fdconv` conversation produced by the pipeline scenarios into `seedStorage` in exact
+    /// legacy 5.x SQLite row format (including 5.x `attachment_holder` rows for generated and tool-provided images)
+    /// so downstream migration/converter fixture tests exercise the full 31-conversation legacy seed database.
+    private func materializePipelineConversations() async throws {
+        let generatedImagePrefix = String(localized: "Generated Image")
+        let toolImageName = String(localized: "Tool Provided Image")
+        let receivedImageText = String(localized: "Received an image")
+        let factory = FDSeedRowFactory()
+
+        for entry in entries where entry.writer != "storage" {
+            try await DataAreaQueue.conversation(entry.id).perform {}
+            guard let liveConv = ConversationManager.shared.conversation(identifier: entry.id) else { continue }
+            let session = ConversationSessionManager.shared.session(for: entry.id)
+            await session.waitUntilOpen()
+
+            let convCopy = Conversation(deviceId: Storage.deviceId)
+            convCopy.objectId = liveConv.objectId
+            convCopy.title = liveConv.title
+            convCopy.icon = liveConv.icon
+            convCopy.isFavorite = liveConv.isFavorite
+            convCopy.shouldAutoRename = liveConv.shouldAutoRename
+            convCopy.modelId = (liveConv.modelId?.isEmpty == false) ? liveConv.modelId : entry.modelId
+            convCopy.creation = liveConv.creation
+            convCopy.modified = liveConv.modified
+            convCopy.removed = liveConv.removed
+
+            var messagesToInsert: [Message] = []
+            var attachmentsToInsert: [Attachment] = []
+
+            func cloneMessage(_ row: Message) -> Message {
+                let copy = Message(deviceId: Storage.deviceId)
+                copy.objectId = row.objectId
+                copy.conversationId = entry.id
+                copy.creation = row.creation
+                copy.modified = row.modified
+                copy.removed = row.removed
+                copy.role = row.role
+                copy.thinkingDuration = row.thinkingDuration
+                copy.reasoningContent = row.reasoningContent
+                copy.isThinkingFold = row.isThinkingFold
+                copy.document = row.document
+                copy.webSearchStatus = row.webSearchStatus
+                copy.toolStatus = row.toolStatus
+                copy.metadata = row.metadata
+                return copy
+            }
+
+            func cloneAttachment(_ att: Attachment, messageId: String) -> Attachment {
+                let copy = Attachment(deviceId: Storage.deviceId)
+                copy.objectId = att.objectId
+                copy.messageId = messageId
+                copy.type = att.type
+                copy.name = att.name
+                copy.storageSuffix = att.storageSuffix
+                copy.data = att.data
+                copy.previewImageData = att.previewImageData
+                copy.imageRepresentation = att.imageRepresentation
+                copy.representedDocument = att.representedDocument
+                copy.creation = att.creation
+                copy.modified = att.modified
+                copy.removed = att.removed
+                return copy
+            }
+
+            for row in session.messages {
+                let msgCopy = cloneMessage(row)
+                var meta = row.metadata.flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) as? [String: Any] } ?? [:]
+                if meta["previous_versions"] != nil, meta["version_created_at"] == nil {
+                    meta["version_created_at"] = Double(ConversationTimestamp.milliseconds(of: row.creation) + 1000)
+                    msgCopy.metadata = FDSeedRowFactory.json(meta)
+                }
+
+                let rowAttachments = session.attachments(for: row.objectId)
+                if row.role == .assistant {
+                    let generatedImages = rowAttachments.filter { $0.name.hasPrefix(generatedImagePrefix) }
+                    let otherAttachments = rowAttachments.filter { !$0.name.hasPrefix(generatedImagePrefix) }
+                    if !generatedImages.isEmpty {
+                        if msgCopy.document.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            msgCopy.document = receivedImageText
+                        }
+                        messagesToInsert.append(msgCopy)
+                        for att in otherAttachments { attachmentsToInsert.append(cloneAttachment(att, messageId: msgCopy.objectId)) }
+                        for (index, att) in generatedImages.enumerated() {
+                            let holder = factory.message(
+                                entry.id, .user,
+                                at: row.creation.addingTimeInterval(0.001 * Double(index + 1)),
+                                document: receivedImageText,
+                                metadata: ["attachment_holder": true],
+                            )
+                            messagesToInsert.append(holder)
+                            attachmentsToInsert.append(cloneAttachment(att, messageId: holder.objectId))
+                        }
+                        continue
+                    }
+                } else if row.role == .toolHint {
+                    let toolImages = rowAttachments.filter { $0.name == toolImageName }
+                    let otherAttachments = rowAttachments.filter { $0.name != toolImageName }
+                    if !toolImages.isEmpty {
+                        messagesToInsert.append(msgCopy)
+                        for att in otherAttachments { attachmentsToInsert.append(cloneAttachment(att, messageId: msgCopy.objectId)) }
+                        let group = (meta["tool_call_group"] as? String) ?? UUID().uuidString
+                        let holder = factory.message(
+                            entry.id, .user,
+                            at: row.creation.addingTimeInterval(0.001),
+                            document: "Collected \(toolImages.count) attachments from tool \(row.toolStatus.name).",
+                            metadata: ["attachment_holder": true, "tool_call_group": group],
+                        )
+                        messagesToInsert.append(holder)
+                        for att in toolImages { attachmentsToInsert.append(cloneAttachment(att, messageId: holder.objectId)) }
+                        continue
+                    }
+                }
+
+                messagesToInsert.append(msgCopy)
+                for att in rowAttachments { attachmentsToInsert.append(cloneAttachment(att, messageId: msgCopy.objectId)) }
+            }
+
+            if let deletedRows = deletedRowsByConversation[entry.id] {
+                for deleted in deletedRows {
+                    let copy = cloneMessage(deleted)
+                    copy.removed = true
+                    messagesToInsert.append(copy)
+                }
+                messagesToInsert.sort { $0.creation < $1.creation }
+            }
+
+            try FDSeedRowFactory.insert(into: seedStorage, conversations: [convCopy], messages: messagesToInsert, attachments: attachmentsToInsert)
+        }
+    }
+
     func export() async throws -> ExportResult {
+        try await materializePipelineConversations()
         let ids = entries.map(\.id)
         let staging = workDirectory.appendingPathComponent("export", isDirectory: true)
         var file = staging.appendingPathComponent("database.db")
         for attempt in 1 ... 3 {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: .milliseconds(200))
             try? FileManager.default.removeItem(at: staging)
-            file = try FDSeedDatabaseFiles.copySingleFile(from: sdb.databaseDir, to: staging)
+            file = try FDSeedDatabaseFiles.copySingleFile(from: seedStorage.databaseDir, to: staging)
             let db = try FDSQLite(path: file.path)
             let marks = Array(repeating: "?", count: ids.count).joined(separator: ",")
             let present = try db.scalar("SELECT COUNT(*) FROM Conversation WHERE objectId IN (\(marks))", ids).int
             if try db.scalar("PRAGMA integrity_check").string == "ok", present == Set(ids).count { break }
-            if attempt == 3 { throw FDSQLite.Failure(description: "the copy of the live database is incomplete (\(present) of \(ids.count) conversations)") }
+            if attempt == 3 { throw FDSQLite.Failure(description: "the copy of the seed database is incomplete (\(present) of \(ids.count) conversations)") }
         }
 
         let db = try FDSQLite(path: file.path)

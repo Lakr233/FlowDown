@@ -58,26 +58,24 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     }
 }
 
-/// App-level coordinator for FlowDown 5.x -> 6.0 data-area migration (step 3, commit 7; mapping sections 1, 2.1, 5;
+/// App-level coordinator for FlowDown 5.x -> 6.0 data-area migration (mapping sections 1, 2.1, 5;
 /// Ato review question 4 items 1-5; Ato 5817 reminders 1-5).
 ///
 /// Responsibilities:
-/// 1. Launch sequencing when `KWWKPathSwitch` is on:
+/// 1. Launch sequencing:
 ///    - Phase 1 (small files: `Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`) completes and
 ///      populates `ModelManager` / `MCPService` / `ChatTemplateManager` BEFORE revealing the conversation list.
 ///    - Conversation list opens immediately (deduplicated merge of indexed files + not-yet-migrated / failed legacy DB
 ///      conversations) while background CloudKit read-only pull + Phase 2 migrate conversations newest-to-oldest.
-/// 2. Temporary read-only `sdb` overlay retirement:
-///    - Retires small-file `sdb` overlay once `smallFilesCompleted == true` for the active area.
-///    - Retires normal conversation `sdb` overlay once `conversationsCompleted == true` for the active area, keeping
+/// 2. Temporary read-only legacy database overlay retirement:
+///    - Retires small-file legacy overlay once `smallFilesCompleted == true` for the active area.
+///    - Retires normal conversation legacy overlay once `conversationsCompleted == true` for the active area, keeping
 ///      ONLY conversations currently in `failedItems` visible from read-only `Objects.db` (read-only fallback mode).
 /// 3. Mid-migration on-demand conversion (`ensureConversationMigrated` / `ensureConversationMigratedOnQueue`) for open,
 ///    send, rename/favorite/icon edit, and tombstone cleanup on delete.
 /// 4. Live Combine publishers for the conversation list's subtle top progress bar (`progress`) and ChatView / Settings
 ///    failed-item indicators (`failedItems`).
 /// 5. Clean stop & resume across `DataAreaSwitchCoordinator` root switches and live iCloud account changes.
-///
-/// With `KWWKPathSwitch` off, nothing here runs and 5.x behavior is 100% untouched.
 final class DataAreaMigrationCoordinator: @unchecked Sendable {
     static let shared = DataAreaMigrationCoordinator()
 
@@ -174,10 +172,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     // MARK: Overlay Retirement & Failed-Item Queries
 
-    /// Whether `ModelManager`, `MCPService`, and `ChatTemplateManager` should overlay legacy read-only `sdb` rows.
+    /// Whether `ModelManager`, `MCPService`, and `ChatTemplateManager` should overlay legacy read-only rows.
     /// Retires (`false`) once Phase 1 (`smallFilesCompleted`) completes for `area` (Ato 5817 item 2).
     func shouldOverlayLegacySmallFiles(for area: (any DataArea)?) -> Bool {
-        guard ConversationSessionManager.usesConversationFile() else { return true }
         guard let area else { return true }
         return state.withLock { s in
             guard let migrationState = s.activeMigrationState,
@@ -187,10 +184,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Whether `ConversationManager` should overlay normal legacy read-only `sdb` conversation rows.
+    /// Whether `ConversationManager` should overlay normal legacy read-only conversation rows.
     /// Retires (`false`) once Phase 2 (`conversationsCompleted`) completes for `area` (Ato 5817 item 2).
     func shouldOverlayLegacyConversations(for area: (any DataArea)?) -> Bool {
-        guard ConversationSessionManager.usesConversationFile() else { return true }
         guard let area else { return true }
         return state.withLock { s in
             guard let migrationState = s.activeMigrationState,
@@ -202,7 +198,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Lowercased ids of conversations currently listed in `failedItems` for `area`.
     func failedConversationIds(for area: (any DataArea)?) -> Set<String> {
-        guard ConversationSessionManager.usesConversationFile(), let area else { return [] }
+        guard let area else { return [] }
         return state.withLock { s in
             guard let migrationState = s.activeMigrationState,
                   migrationState.matchesAreaIdentity(area.identity)
@@ -213,7 +209,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Whether `identifier` is currently a failed-migration conversation that must open in read-only fallback mode.
     func isFailedConversation(_ identifier: Conversation.ID, for area: (any DataArea)? = nil) -> Bool {
-        guard ConversationSessionManager.usesConversationFile() else { return false }
         let resolvedArea = area ?? currentActiveArea()
         guard let resolvedArea else { return false }
         let key = MigrationState.failureKey(kind: .conversation, id: identifier)
@@ -236,17 +231,16 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// Pure launch trigger matrix for `MigrationFlow`:
-    /// - Switch OFF, clean install (no legacy `Objects.db`), read-only area, or already-migrated area -> `.notNeeded`.
+    /// - Clean install (no legacy `Objects.db`), read-only area, or already-migrated area -> `.notNeeded`.
     /// - First-time upgrade with no checkpoint progress yet -> `.intro` (Page 1).
     /// - Interrupted upgrade with existing checkpoint progress for this area -> `.resumeProgress` (Page 2 directly).
     static func evaluateLaunchDecision(
-        usesConversationFile: Bool,
         hasLegacyDatabase: Bool,
         isAreaReadOnly: Bool,
         areaIdentity: String,
         state: MigrationState,
     ) -> MigrationLaunchDecision {
-        guard usesConversationFile, hasLegacyDatabase, !isAreaReadOnly else {
+        guard hasLegacyDatabase, !isAreaReadOnly else {
             return .notNeeded
         }
         let matchesArea = state.matchesAreaIdentity(areaIdentity)
@@ -321,7 +315,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Resumes or retries migration from `MigrationProgressPage` after a `.stopped` interruption.
     func retryFromFlow(isReimport: Bool) async {
-        guard ConversationSessionManager.usesConversationFile() else { return }
         if isReimport {
             do {
                 _ = try await reimportFromPreviousICloud()
@@ -336,7 +329,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     // MARK: Launch Orchestration (Phase 1 -> Reveal List -> Background CloudKit Pull + Phase 2)
 
-    /// Starts the 6.0 launch pipeline off the main thread when `KWWKPathSwitch` is on (returns immediately):
+    /// Starts the 6.0 launch pipeline off the main thread (returns immediately):
     /// 1. Prepares the data area off-main and evaluates whether `MigrationFlow` should present (Page 1 or Page 2).
     /// 2. On interactive first upgrade (`awaitUserConfirmationOnFirstUpgrade == true` and decision `.intro`), pauses
     ///    before Phase 1 until `confirmFirstUpgradeMigration()` is called when the user taps "Continue".
@@ -345,10 +338,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// 4. Reveals the conversation list via `ConversationManager.attachDataAreaForLaunch`.
     /// 5. Runs background read-only CloudKit pull (if needed) + Phase 2 conversations newest-to-oldest.
     func startAtLaunch(awaitUserConfirmationOnFirstUpgrade: Bool = false) {
-        guard ConversationSessionManager.usesConversationFile() else {
-            publishLaunchDecision(.notNeeded)
-            return
-        }
         let listToken = ConversationManager.shared.files.startListing()
         let (gen, previousBg, previousLaunch, previousConfirmGate) = state.withLock {
             s -> (Int, Task<MigrationRunResult?, Never>?, Task<Void, Never>?, CheckedContinuation<Void, Never>?) in
@@ -430,7 +419,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let config = state.withLock { $0.configurationProvider() }
         let hasLegacyDatabase = state.withLock { $0.legacyDatabaseExistsProvider() }
         let decision = Self.evaluateLaunchDecision(
-            usesConversationFile: ConversationSessionManager.usesConversationFile(),
             hasLegacyDatabase: hasLegacyDatabase,
             isAreaReadOnly: area.access.isReadOnly,
             areaIdentity: area.identity,
@@ -591,7 +579,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             do {
                 let result = try await orchestrator.run(configuration: runConfig)
                 guard isCurrentGeneration(generation) else { return result }
-                // Drain the index reconciler and flush its main-queue adoption BEFORE retiring the read-only `sdb`
+                // Drain the index reconciler and flush its main-queue adoption BEFORE retiring the read-only legacy
                 // overlay via `applyStateSnapshot` so newly migrated conversations never vanish between Phase 2 and
                 // index delivery.
                 if let reconciler {
@@ -646,7 +634,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Migrates one not-yet-migrated conversation on-demand asynchronously on `DataAreaQueue.conversation(id)`.
     @discardableResult
     func ensureConversationMigrated(id: Conversation.ID) async throws -> SingleConversationMigrationOutcome {
-        guard ConversationSessionManager.usesConversationFile() else { return .notFoundInLegacyDB }
         let area: (any DataArea)? = try await DataAreaQueue.shared.perform {
             if let active = FDConvDataArea.activeArea { return active }
             guard let root = try? FDConvSession.packageRoot() else { return nil }
@@ -674,7 +661,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         legacyReader: any LegacyDatabaseReading,
         localModels: [String: String],
     ) throws -> SingleConversationMigrationOutcome {
-        guard ConversationSessionManager.usesConversationFile() else { return .notFoundInLegacyDB }
         let stateURL = MigrationStateStore.fileURL(for: area)
         let reconciler = ConversationManager.shared.files.activeReconciler
         let failureHook = state.withLock { $0.itemFailureHook }
@@ -707,10 +693,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Serialized through `DataAreaSwitchCoordinator` so it never races with sync switches, account changes, or erase
     /// (Ato 5824 M2).
     func reimportFromPreviousICloud() async throws -> DataAreaReimportOutcome {
-        guard ConversationSessionManager.usesConversationFile() else {
-            return DataAreaReimportOutcome(deferred: false, result: MigrationRunResult())
-        }
-        return try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
+        try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
             await stopAndWait()
 
             let area = try await resolveActiveAreaForAction()
@@ -784,10 +767,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Serialized through `DataAreaSwitchCoordinator` to prevent re-entrancy or races with area switches (Ato 5824 M2).
     @discardableResult
     func retryFailedItems() async throws -> MigrationRunResult {
-        guard ConversationSessionManager.usesConversationFile() else {
-            return MigrationRunResult()
-        }
-        return try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
+        try await DataAreaSwitchCoordinator.shared.runSerializedOperation { [self] in
             await stopAndWait()
 
             let area = try await resolveActiveAreaForAction()
@@ -897,7 +877,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Called by `DataAreaSwitchCoordinator.activateArea(_:)` after switching to a new active data area.
     func handleActiveAreaChanged(to area: any DataArea) {
-        guard ConversationSessionManager.usesConversationFile() else { return }
         let (started, gen) = state.withLock { s -> (Bool, Int) in
             s.activeAreaIdentity = area.identity
             s.activeAreaRootPath = area.rootURL.standardizedFileURL.path
@@ -918,7 +897,6 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Removes one item from `failedItems` (for example when the user deletes a failed conversation).
     func clearFailedItem(kind: MigrationItemKind, id: String, for area: (any DataArea)? = nil) {
-        guard ConversationSessionManager.usesConversationFile() else { return }
         guard let targetArea = area ?? currentActiveArea() else { return }
         let failKey = MigrationState.failureKey(kind: kind, id: id)
         let stateURL = MigrationStateStore.fileURL(for: targetArea)

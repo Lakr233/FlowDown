@@ -61,7 +61,7 @@ class ChatSelection {
             }
         } else {
             let initialID = ConversationManager.shared.conversations.value.keys.first
-                ?? (ConversationSessionManager.usesConversationFile() ? legacyDB.conversationList() : sdb.conversationList()).first?.id
+                ?? legacyDB.conversationList().first?.id
                 ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
             subject.send(.conversation(id: initialID))
         }
@@ -70,6 +70,8 @@ class ChatSelection {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] dict in
                 guard let self, dict.isEmpty else { return }
+                guard !ConversationManager.shared.isListingConversationFiles,
+                      MainActor.assumeIsolated({ ConversationSelectionView.autoCreatesInitialConversationWhenEmpty }) else { return }
                 if case .none = subject.value { return }
                 Logger.ui.infoFile("No conversations left, auto-creating a new conversation")
                 subject.send(.conversation(id: ConversationManager.shared.createNewConversation(autoSelect: false).id))

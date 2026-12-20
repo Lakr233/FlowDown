@@ -230,7 +230,6 @@ struct DataAreaLegacySQLiteSwitchTests {
     @MainActor
     private final class SwitchTestHarness {
         let previousContainer: AppEnvironment.Container?
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origPrepare = ConversationManager.prepareDataAreaAtLaunch
         let origSyncEnabled = SyncSettings.isSyncEnabled
@@ -244,7 +243,6 @@ struct DataAreaLegacySQLiteSwitchTests {
 
         init(legacyReader: LegacySQLiteReader) {
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
-            ConversationSessionManager.usesConversationFile = { true }
             let container60 = AppEnvironment.Container.makeLiveForDataArea(
                 legacyDatabase: legacyReader,
                 isRunningTests: true,
@@ -267,8 +265,8 @@ struct DataAreaLegacySQLiteSwitchTests {
                 )
             }
             FDConvSession.packageRootSource = .init(
-                resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                state: { FDConvDataArea.rootState(switchOn: true) },
+                resolve: { try FDConvDataArea.conversationsRoot() },
+                state: { FDConvDataArea.rootState() },
             )
             ConversationManager.prepareDataAreaAtLaunch = { _ = try FDConvDataArea.prepare() }
             ConversationManager.shouldShowGuideMessage = false
@@ -300,7 +298,6 @@ struct DataAreaLegacySQLiteSwitchTests {
 
             SyncSettings.setSyncEnabled(origSyncEnabled)
             ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ConversationManager.prepareDataAreaAtLaunch = origPrepare
             ModelManager.shared.secretStore = origModelSecrets
@@ -347,7 +344,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                 harness.configureSandbox(sandbox, secretStore: secretStore)
                 DataMaintenance.secretStore = secretStore
 
-                #expect(AppEnvironment.current.existingStorage == nil, "6.0 container must not eagerly open WCDB Storage")
                 #expect(legacyDB.hasLegacyDatabase == true)
                 #expect(legacyDB.isReadOnly == true)
                 #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
@@ -486,11 +482,8 @@ struct DataAreaLegacySQLiteSwitchTests {
                 // DataMaintenance.deleteICloudData wipes 6.0 iCloud Drive + Keychain and NEVER touches 5.x CloudKit zone.
                 let fakeICloudRoot = sandbox.container.appendingPathComponent("FlowDown", isDirectory: true)
                 try FileManager.default.createDirectory(at: fakeICloudRoot, withIntermediateDirectories: true)
-                let legacyZoneDeleted = OSAllocatedUnfairLock<Bool>(initialState: false)
                 DataMaintenance.iCloudAreaRootProvider = { fakeICloudRoot }
-                DataMaintenance.legacyCloudKitDeleteHandler = { _ in legacyZoneDeleted.withLock { $0 = true } }
-                try await DataMaintenance.deleteICloudData(timeout: .seconds(5))
-                #expect(legacyZoneDeleted.withLock { $0 } == false, "PR #512 guarantee: 6.0 deleteICloudData must NEVER touch 5.x FlowDownSync zone")
+                try await DataMaintenance.deleteICloudData()
                 #expect(!FileManager.default.fileExists(atPath: fakeICloudRoot.path))
                 #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
@@ -523,7 +516,7 @@ struct DataAreaLegacySQLiteSwitchTests {
                         defaults: resetDefaults,
                         domain: resetSuite,
                         cleanCaches: {},
-                        sdbReset: {
+                        legacyDatabaseReset: {
                             resetCallbackInvoked.withLock { $0 = true }
                             try? FileManager.default.removeItem(at: resetDB)
                         },
@@ -539,7 +532,6 @@ struct DataAreaLegacySQLiteSwitchTests {
 
                 // Final hard invariant: ZERO WCDB opens across the entire 6.0 lifecycle!
                 #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
-                #expect(AppEnvironment.current.existingStorage == nil)
 
                 await harness.restore()
             } catch {
@@ -603,7 +595,6 @@ struct DataAreaLegacySQLiteSwitchTests {
 
                 #expect(!FileManager.default.fileExists(atPath: absentDir.path))
                 #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
-                #expect(AppEnvironment.current.existingStorage == nil)
 
                 await harness.restore()
             } catch {
@@ -628,18 +619,17 @@ struct DataAreaLegacySQLiteSwitchTests {
 
         let wcdbOpensBefore = Storage.wcdbOpenCount
         #expect(SyncSettings.syncEnabledDefaultsKey == "com.flowdown.storage.sync.manually.enabled")
-        #expect(SyncEngine.syncEnabledDefaultsKey == SyncSettings.syncEnabledDefaultsKey)
         #expect(SyncSettings.retiredTables == ["Memory"])
 
         SyncSettings.setSyncEnabled(true)
         #expect(UserDefaults.standard.bool(forKey: "com.flowdown.storage.sync.manually.enabled") == true)
-        #expect(SyncEngine.isSyncEnabled == true)
+        #expect(SyncSettings.isSyncEnabled == true)
         SyncSettings.setSyncEnabled(false)
-        #expect(SyncEngine.isSyncEnabled == false)
+        #expect(SyncSettings.isSyncEnabled == false)
 
         let remoteConv = Conversation(deviceId: "other-device")
         remoteConv.update(\.title, to: "Decoupled Pull Chat")
-        let record = try SyncTestEnv.serverRecord(for: remoteConv, tableName: Conversation.tableName)
+        let record = try LegacyCloudKitTestRecord.serverRecord(for: remoteConv, tableName: Conversation.tableName)
         let delta = LegacyCloudKitRecordDecoder.decode(
             records: [record],
             deletedRecordNames: ["conv-del:Conversation", "mem-del:Memory"],
@@ -647,34 +637,5 @@ struct DataAreaLegacySQLiteSwitchTests {
         #expect(delta.conversations.map(\.objectId) == [remoteConv.objectId])
         #expect(delta.deletedRecordKeys == [LegacyDeletedRecordKey(tableName: "Conversation", objectId: "conv-del")])
         #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
-    }
-
-    // MARK: 4. 5.x Switch-OFF Rollback Path Remains Intact
-
-    @Test @MainActor
-    func `5.x switch-off rollback path remains default and functional`() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        #expect(KWWKPathSwitch.defaultValue == false, "KWWKPathSwitch.defaultValue must remain false in PR 3")
-
-        let origSwitch = ConversationSessionManager.usesConversationFile
-        let origGuide = ConversationManager.shouldShowGuideMessage
-        ConversationSessionManager.usesConversationFile = { false }
-        ConversationManager.shouldShowGuideMessage = false
-        defer {
-            ConversationSessionManager.usesConversationFile = origSwitch
-            ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationManager.shared.scanAll()
-        }
-
-        let conv = ConversationManager.shared.createNewConversation { $0.update(\.title, to: "5.x Rollback Check") }
-        defer { ConversationManager.shared.deleteConversation(identifier: conv.id) }
-        #expect(sdb.conversationWith(identifier: conv.id)?.title == "5.x Rollback Check")
-
-        let session = ConversationSessionManager.shared.session(for: conv.id)
-        #expect(session.engine == nil)
-        session.appendNewMessage(role: .user) { $0.update(\.document, to: "Rollback 5.x text") }
-        session.save()
-        #expect(ConversationArchive.chatMessages(in: conv.id).contains { $0.document == "Rollback 5.x text" })
-        #expect(ConversationManager.shared.searchConversations(query: "Rollback 5.x text").contains { $0.conversation.id == conv.id })
     }
 }

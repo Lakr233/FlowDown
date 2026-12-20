@@ -27,42 +27,41 @@ enum StorageTestSupport {
 
 struct CloudModelMCPTests {
     @Test
-    func `cloud models and model context servers support CRUD and pending upload tracking`() throws {
+    func `cloud models and model context servers support CRUD`() throws {
         try StorageTestSupport.withTemporaryStorage { storage in
             let model = CloudModel(deviceId: Storage.deviceId, model_identifier: "unit-model", endpoint: "https://example.com/v1/chat/completions", token: "token")
             try storage.cloudModelPut(model)
-            #expect(try #require(storage.cloudModel(with: model.id)).model_identifier == "unit-model" && storage.pendingUploadList(tables: [CloudModel.tableName]).first?.changes == .insert)
+            #expect(try #require(storage.cloudModel(with: model.id)).model_identifier == "unit-model")
             storage.cloudModelEdit(identifier: model.id) { $0.update(\.name, to: "Renamed Model") }
-            #expect(storage.cloudModel(with: model.id)?.name == "Renamed Model" && storage.pendingUploadList(tables: [CloudModel.tableName]).first?.changes == .update)
+            #expect(storage.cloudModel(with: model.id)?.name == "Renamed Model")
 
             let server = storage.modelContextServerMake {
                 $0.update(\.name, to: "Unit MCP")
                 $0.update(\.endpoint, to: "https://example.com/mcp")
             }
-            #expect(storage.modelContextServerList().map(\.id) == [server.id] && storage.pendingUploadList(tables: [ModelContextServer.tableName]).first?.changes == .insert)
+            #expect(storage.modelContextServerList().map(\.id) == [server.id])
             storage.modelContextServerEdit(identifier: server.id) { $0.update(\.comment, to: "Updated") }
-            #expect(storage.modelContextServerWith(server.id)?.comment == "Updated" && storage.pendingUploadList(tables: [ModelContextServer.tableName]).first?.changes == .update)
+            #expect(storage.modelContextServerWith(server.id)?.comment == "Updated")
 
             storage.cloudModelRemove(identifier: model.id)
             storage.modelContextServerRemove(identifier: server.id)
             #expect(storage.cloudModel(with: model.id) == nil && storage.modelContextServerWith(server.id) == nil)
-            #expect(storage.pendingUploadList(tables: [CloudModel.tableName]).first?.changes == .delete && storage.pendingUploadList(tables: [ModelContextServer.tableName]).first?.changes == .delete)
         }
     }
 }
 
 struct ConversationStorageTests {
     @Test
-    func `conversation create update duplicate remove and upload queue lifecycle`() throws {
+    func `conversation create update duplicate and remove lifecycle`() throws {
         try StorageTestSupport.withTemporaryStorage { storage in
             let conv = storage.conversationMake {
                 $0.update(\.title, to: "Original")
                 $0.update(\.shouldAutoRename, to: false)
             }
-            #expect(storage.conversationList().map(\.id) == [conv.id] && storage.conversationListAllIdentifiers() == Set([conv.id]) && storage.pendingUploadList(tables: [Conversation.tableName]).map(\.changes) == [.insert])
+            #expect(storage.conversationList().map(\.id) == [conv.id] && storage.conversationListAllIdentifiers() == Set([conv.id]))
             conv.update(\.title, to: "Updated")
             storage.conversationUpdate(object: conv)
-            #expect(storage.conversationWith(identifier: conv.id)?.title == "Updated" && storage.pendingUploadList(tables: [Conversation.tableName]).map(\.changes) == [.update])
+            #expect(storage.conversationWith(identifier: conv.id)?.title == "Updated")
 
             let msg = storage.makeMessage(with: conv.id) {
                 $0.update(\.role, to: .user)
@@ -79,12 +78,8 @@ struct ConversationStorageTests {
             let dupAtt = try #require(storage.attachment(for: dupMsg.id).first)
             #expect(try #require(storage.conversationWith(identifier: dupID)).title == "Copy" && dupMsgs.count == 1 && dupMsg.id != msg.id && dupAtt.id != att.id)
 
-            let queues = storage.pendingUploadList(tables: [Conversation.tableName])
-            #expect(queues.count == 2 && queues.contains { $0.objectId == conv.id && $0.changes == .update } && queues.contains { $0.objectId == dupID && $0.changes == .insert })
             storage.conversationRemove(conversationWith: conv.id)
             #expect(storage.conversationWith(identifier: conv.id) == nil && storage.conversationListAllIdentifiers() == Set([dupID]))
-            let removed = storage.pendingUploadList(tables: [Conversation.tableName])
-            #expect(removed.count == 2 && removed.contains { $0.objectId == conv.id && $0.changes == .delete } && removed.contains { $0.objectId == dupID && $0.changes == .insert })
         }
     }
 }
@@ -110,8 +105,6 @@ struct MessageStorageTests {
             #expect(storage.attachment(for: msgs[1].id).count == 1 && storage.attachment(for: msgs[2].id).count == 1)
             storage.deleteAfter(messageIdentifier: msgs[0].id)
             #expect(storage.listMessages(within: conv.id).map(\.id) == [msgs[0].id] && storage.attachment(for: msgs[1].id).isEmpty && storage.attachment(for: msgs[2].id).isEmpty)
-            let queues = storage.pendingUploadList(tables: [Message.tableName])
-            #expect(queues.count == 3 && queues.contains { $0.objectId == msgs[0].id && $0.changes == .insert } && queues.contains { $0.objectId == msgs[1].id && $0.changes == .delete } && queues.contains { $0.objectId == msgs[2].id && $0.changes == .delete })
         }
     }
 }

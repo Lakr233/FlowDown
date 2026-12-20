@@ -51,7 +51,6 @@ struct DataAreaReviewFixesTests {
         let originalDefaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
         let originalFactory = modelManager.chatServiceFactory
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
 
         let seenRequests = DataAreaNotes<String>()
@@ -82,7 +81,6 @@ struct DataAreaReviewFixesTests {
         ModelManager.ModelIdentifier.defaultModelForConversation = model.id
         modelManager.chatServiceFactory = { _, _ in spy }
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
 
         var createdId: Conversation.ID?
@@ -92,7 +90,6 @@ struct DataAreaReviewFixesTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             modelManager.chatServiceFactory = originalFactory
             ModelManager.ModelIdentifier.defaultModelForConversation = originalDefaultModel
@@ -180,12 +177,10 @@ struct DataAreaReviewFixesTests {
         modelManager.insertCloudModel(model)
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
         DataAreaFiles.coordinationDelay = 0.05
 
@@ -197,7 +192,6 @@ struct DataAreaReviewFixesTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             modelManager.removeCloudModel(identifier: model.id)
             manager.files.reset()
@@ -315,10 +309,11 @@ struct DataAreaReviewFixesTests {
         modelManager.insertCloudModel(model)
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalPrepare = ConversationManager.prepareDataAreaAtLaunch
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
+        let originalAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
 
+        ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
         FDConvSession.packageRootSource = .init(
             resolve: prepareOnce,
             state: {
@@ -328,13 +323,13 @@ struct DataAreaReviewFixesTests {
                 }
             },
         )
-        ConversationSessionManager.usesConversationFile = { true }
         ConversationManager.prepareDataAreaAtLaunch = { _ = try prepareOnce() }
         DataAreaQueue.forbidsMainThreadWaits = true
         manager.files.reset()
 
         var createdId: Conversation.ID?
         defer {
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = originalAutoCreate
             DataAreaQueue.forbidsMainThreadWaits = originalForbids
             if FileManager.default.fileExists(atPath: formatPlaceholder.path) {
                 try? Data(#"{"version":1}"#.utf8).write(to: formatURL, options: .atomic)
@@ -347,7 +342,6 @@ struct DataAreaReviewFixesTests {
                 try? DataAreaQueue.conversation(id).run {}
             }
             ConversationManager.prepareDataAreaAtLaunch = originalPrepare
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             modelManager.removeCloudModel(identifier: model.id)
             manager.files.reset()
@@ -414,12 +408,10 @@ struct DataAreaReviewFixesTests {
 
         let manager = ConversationManager.shared
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
         DataAreaFiles.coordinationDelay = 0.15
 
@@ -434,7 +426,6 @@ struct DataAreaReviewFixesTests {
                 try? DataAreaQueue.conversation(id).run {}
             }
             ChatTemplateManager.shared.remove(for: template.id)
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             manager.files.reset()
             manager.scanAll()
@@ -519,13 +510,11 @@ struct DataAreaReviewFixesTests {
         modelManager.insertCloudModel(model)
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
         let originalObserver = Indicator.presentObserver
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
 
         var createdIds: [Conversation.ID] = []
@@ -540,7 +529,6 @@ struct DataAreaReviewFixesTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             modelManager.removeCloudModel(identifier: model.id)
             manager.files.reset()
@@ -580,8 +568,8 @@ struct DataAreaReviewFixesTests {
         openGate.signal()
         await slowSession.waitUntilOpen()
 
-        // M1b: cancel during slow open whose openOnQueue falls back to .todaysPath or hits openError ->
-        // must neither invoke 5.x doInfere nor present "Unable to Send".
+        // M1b: cancel during slow open whose openOnQueue hits openError ->
+        // must not present "Unable to Send".
         let unavailableId = F.newId()
         createdIds.append(unavailableId)
         manager.files.made(Conversation.inMemory(id: unavailableId, creation: ConvArea.creation(F.creationMs + 1000)), info: ConversationInfo(title: "Corrupt Open"))
@@ -605,34 +593,6 @@ struct DataAreaReviewFixesTests {
         #expect(errSession.engine?.openError != nil)
         #expect(!presentedIndicators.all.contains(String(localized: "Unable to Send")), "cancelled send must not present Unable to Send on openError")
         try await ConvTest.runOffMain { try? DataAreaFiles.remove(badPkg) }
-
-        // M1c: cancel during slow open that falls back to .todaysPath -> must NOT invoke 5.x doInfere.
-        let fallbackConv = sdb.conversationMake { $0.update(\.title, to: "Cancel Before Fallback") }
-        let fbId = fallbackConv.id
-        createdIds.append(fbId)
-        defer { sdb.conversationRemove(conversationWith: fbId) }
-        manager.scanAll()
-        let savedSource = FDConvSession.packageRootSource
-        FDConvSession.packageRootSource = .init(resolve: { throw CocoaError(.fileWriteNoPermission) }, state: { .ready(root) })
-        let fbGate = DispatchSemaphore(value: 0)
-        DataAreaQueue.conversation(fbId).enqueue { fbGate.wait() }
-        defer {
-            fbGate.signal()
-            FDConvSession.packageRootSource = savedSource
-        }
-        let fbSession = ConversationSessionManager.shared.session(for: fbId)
-        let fbDone = ConvTest.Flag()
-        fbSession.doInfere(modelID: model.id, inputObject: .init(text: "Cancel before todaysPath", options: [.tools: .bool(false)])) {
-            fbDone.value = true
-        }
-        try await Task.sleep(for: .milliseconds(40))
-        fbSession.cancelCurrentTask {}
-        fbGate.signal()
-        try await ConvTest.waitUntil(timeout: .seconds(2)) { fbDone.value }
-        await fbSession.waitUntilOpen()
-        FDConvSession.packageRootSource = savedSource
-        #expect(fbSession.engine == nil, "session fell back to todaysPath")
-        #expect(!sdb.listMessages(within: fbId).contains { $0.role == .user && $0.document == "Cancel before todaysPath" }, "cancelled send did not forward to 5.x doInfere")
 
         // M5a: cancel during slow multi-attachment write skips remaining attachments and user message append.
         let attConv = manager.createNewConversation {
@@ -696,93 +656,6 @@ struct DataAreaReviewFixesTests {
         #expect(store.contents.lines.count == initialLineCount, "closed store did not mutate contents after await")
     }
 
-    // MARK: 5b. M2 — .todaysPath Fallback Replays Queued Rows, Attachments, and Metadata Edits
-
-    @Test @MainActor
-    func `todaysPath fallback replays queued rows, attachments, and describe edits into database`() async throws {
-        let sandbox = try DataAreaSandbox("c36-m2-todays-path")
-        defer { sandbox.finish() }
-        let area = try ConvArea.area(sandbox)
-        let root = area.conversationsURL
-
-        let manager = ConversationManager.shared
-        let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
-        let originalForbids = DataAreaQueue.forbidsMainThreadWaits
-
-        let failOpen = OSAllocatedUnfairLock(initialState: false)
-        FDConvSession.packageRootSource = .init(
-            resolve: {
-                if failOpen.withLock({ $0 }) { throw CocoaError(.fileWriteNoPermission) }
-                return root
-            },
-            state: { .ready(root) },
-        )
-        ConversationSessionManager.usesConversationFile = { true }
-        DataAreaQueue.forbidsMainThreadWaits = true
-
-        var createdId: Conversation.ID?
-        defer {
-            DataAreaQueue.forbidsMainThreadWaits = originalForbids
-            if let id = createdId {
-                ConversationDataAreaSessionTests.close(id)
-                sdb.conversationRemove(conversationWith: id)
-                try? DataAreaQueue.conversation(id).run {}
-            }
-            ConversationSessionManager.usesConversationFile = originalSwitch
-            FDConvSession.packageRootSource = originalSource
-            manager.files.reset()
-            manager.scanAll()
-        }
-
-        // Seed a conversation in sdb, gate its conversation queue, then force packageRoot() to fail -> .todaysPath.
-        let conv = sdb.conversationMake {
-            $0.update(\.title, to: "Before Fallback")
-            $0.update(\.isFavorite, to: false)
-        }
-        let id = conv.id
-        createdId = id
-        manager.scanAll()
-
-        let gate = DispatchSemaphore(value: 0)
-        DataAreaQueue.conversation(id).enqueue { gate.wait() }
-        defer { gate.signal() }
-        failOpen.withLock { $0 = true }
-
-        let session = ConversationSessionManager.shared.session(for: id)
-        let engine = try #require(session.engine)
-        #expect(engine.isOpening)
-
-        let editorStorage = TemporaryStorage(id: "c36-m2-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: editorStorage.storageDir) }
-        let attachment = try #require(await RichEditorView.Object.Attachment.makeImageAttachment(data: FDConvGeneratedImageTests.png(7), storage: editorStorage))
-
-        // Queue rows, attachments, and metadata edits while opening.
-        session.appendNewMessage(role: .system) { $0.update(\.document, to: "Fallback system") }
-        session.appendNewMessage(role: .hint) { $0.update(\.document, to: "Fallback hint") }
-        let userRow = session.appendNewMessage(role: .user) { $0.update(\.document, to: "Fallback question") }
-        session.addAttachments([attachment], to: userRow)
-        session.appendNewMessage(role: .assistant) { $0.update(\.document, to: "Fallback answer") }
-        session.save()
-        manager.editConversation(identifier: id) {
-            $0.update(\.title, to: "Replayed Fallback Title")
-            $0.update(\.isFavorite, to: true)
-        }
-
-        // Let openOnQueue fail and finishOpening run .todaysPath fallback.
-        gate.signal()
-        await session.waitUntilOpen()
-
-        #expect(session.engine == nil, "session fell back to today's path")
-        let storedConv = try #require(sdb.conversationWith(identifier: id))
-        #expect(storedConv.title == "Replayed Fallback Title")
-        #expect(storedConv.isFavorite == true)
-        let storedMessages = sdb.listMessages(within: id)
-        #expect(storedMessages.map(\.document) == ["Fallback system", "Fallback hint", "Fallback question", "Fallback answer"])
-        #expect(session.messages.map(\.document) == ["Fallback system", "Fallback hint", "Fallback question", "Fallback answer"])
-        #expect(session.attachments(for: userRow.objectId).count == 1)
-    }
-
     // MARK: 5c. M3 + L2 — .notDownloaded Handling Across Callers and showsMessages
 
     @Test @MainActor
@@ -803,14 +676,12 @@ struct DataAreaReviewFixesTests {
 
         let originalDefaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalPresentObserver = Indicator.presentObserver
         let originalProgressErrorObserver = Indicator.progressErrorObserver
 
         ModelManager.ModelIdentifier.defaultModelForConversation = model.id
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
 
         let id = F.newId()
@@ -829,7 +700,6 @@ struct DataAreaReviewFixesTests {
             Indicator.progressErrorObserver = originalProgressErrorObserver
             ConversationDataAreaSessionTests.close(id)
             try? DataAreaQueue.conversation(id).run {}
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             ModelManager.ModelIdentifier.defaultModelForConversation = originalDefaultModel
             modelManager.removeCloudModel(identifier: model.id)
@@ -936,11 +806,9 @@ struct DataAreaReviewFixesTests {
 
         let manager = ConversationManager.shared
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
 
         var createdIds: [Conversation.ID] = []
@@ -950,7 +818,6 @@ struct DataAreaReviewFixesTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             manager.files.reset()
             manager.scanAll()
@@ -1048,14 +915,12 @@ struct DataAreaReviewFixesTests {
 
         let manager = ConversationManager.shared
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
         let originalProbe = DataAreaFiles.threadProbe
         let probe = DataAreaNotes<Bool>()
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
         DataAreaFiles.threadProbe = { probe.add($0) }
 
@@ -1068,7 +933,6 @@ struct DataAreaReviewFixesTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             manager.files.reset()
             manager.scanAll()
@@ -1189,13 +1053,11 @@ struct DataAreaReviewFixesTests {
         modelManager.insertCloudModel(model)
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
         let originalGuide = ConversationManager.shouldShowGuideMessage
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         DataAreaQueue.forbidsMainThreadWaits = true
         ConversationManager.shouldShowGuideMessage = false
 
@@ -1208,7 +1070,6 @@ struct DataAreaReviewFixesTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             modelManager.removeCloudModel(identifier: model.id)
             manager.files.reset()

@@ -175,7 +175,7 @@ class ChatView: UIView {
     }
 
     var isReadOnlyMigrationFallback: Bool {
-        guard ConversationSessionManager.usesConversationFile(), let id = conversationIdentifier else { return false }
+        guard let id = conversationIdentifier else { return false }
         if DataAreaMigrationCoordinator.shared.isFailedConversation(id) { return true }
         return sessionManager.cachedSession(for: id)?.isReadOnlyMigrationFallback ?? false
     }
@@ -201,10 +201,6 @@ class ChatView: UIView {
     }
 
     private func handleFailedItemsUpdated() {
-        guard ConversationSessionManager.usesConversationFile() else {
-            updateReadOnlyMigrationState()
-            return
-        }
         if let id = conversationIdentifier {
             let latestSession = sessionManager.session(for: id)
             if let listView = messageListViews[id], listView.session !== latestSession {

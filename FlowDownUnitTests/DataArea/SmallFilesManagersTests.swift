@@ -34,7 +34,6 @@ struct SmallFilesManagersTests {
         let backend = FakeKeychainBackend()
         let secretStore = SecretStore(backend: backend)
 
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origModelSecrets = ModelManager.shared.secretStore
         let origMCPSecrets = MCPService.shared.secretStore
@@ -43,77 +42,76 @@ struct SmallFilesManagersTests {
         let origThreadProbe = DataAreaFiles.threadProbe
         let origPresenterHook = DataAreaFilePresenterRegistry.onRegistration
 
-        // Clear any leftover DB rows from earlier suites so DB-overlay assertions are clean and deterministic.
-        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
-        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
-        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
+        let emptyLegacyReader = LegacySQLiteReader(databaseDir: sandbox.folder.appendingPathComponent("NoLegacyDB", isDirectory: true))
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: emptyLegacyReader))
 
         FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .ready(area.conversationsURL) })
-        ConversationSessionManager.usesConversationFile = { true }
         await SmallFilesCoordinator.shared.activate(area: area, secretStore: secretStore)
 
-        do {
-            try await body(sandbox, area, backend, secretStore)
-        } catch {
+        @MainActor
+        func cleanUp() async {
             DataAreaFiles.coordinationDelay = origDelay
             DataAreaFiles.threadProbe = origThreadProbe
             DataAreaQueue.forbidsMainThreadWaits = origForbids
             DataAreaFilePresenterRegistry.onRegistration = origPresenterHook
             await SmallFilesCoordinator.shared.deactivate()
+            AppEnvironment.restoreForTesting(previousEnv)
+            emptyLegacyReader.close()
             ModelManager.shared.secretStore = origModelSecrets
             MCPService.shared.secretStore = origMCPSecrets
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
             MCPService.shared.updateFromDatabase()
             ChatTemplateManager.shared.reloadFromStorage()
+        }
+
+        do {
+            try await body(sandbox, area, backend, secretStore)
+        } catch {
+            await cleanUp()
             throw error
         }
 
-        DataAreaFiles.coordinationDelay = origDelay
-        DataAreaFiles.threadProbe = origThreadProbe
-        DataAreaQueue.forbidsMainThreadWaits = origForbids
-        DataAreaFilePresenterRegistry.onRegistration = origPresenterHook
-        await SmallFilesCoordinator.shared.deactivate()
-        ModelManager.shared.secretStore = origModelSecrets
-        MCPService.shared.secretStore = origMCPSecrets
-        ConversationSessionManager.usesConversationFile = origSwitch
-        FDConvSession.packageRootSource = origRootSource
-        ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
-        MCPService.shared.updateFromDatabase()
-        ChatTemplateManager.shared.reloadFromStorage()
+        await cleanUp()
     }
 
-    // MARK: 1. All 3 Managers CRUD, Zero sdb Writes, Pre-6.0 Overlay, Export/AppGroup Hydration, MCP Runtime Isolation, Template Reorder
+    // MARK: 1. All 3 Managers CRUD, Zero Legacy DB Writes, Pre-6.0 Overlay, Export/AppGroup Hydration, MCP Runtime Isolation, Template Reorder
 
     @Test @MainActor
     func `managers write only to small files and Keychain, keep DB overlay, hydrate exports and App Group, keep MCP runtime in memory, and persist template order`() async throws {
         try await Self.withWiredManagers("managers-crud") { sandbox, area, _, secretStore in
-            // Seed pre-6.0 DB rows (simulating unmigrated 5.x data) before reload.
+            // Seed pre-6.0 DB rows (simulating unmigrated 5.x data) into a read-only LegacySQLiteReader.
+            let legacyDir = sandbox.folder.appendingPathComponent("LegacyOverlayDB", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
             let legacyModel = CloudModel(
                 deviceId: "legacy-dev", objectId: "legacy-model-id", model_identifier: "legacy/model",
                 endpoint: "https://legacy.invalid/v1/chat/completions", token: "legacy-db-tok",
             )
-            try sdb.cloudModelPut(legacyModel)
             let legacyMCP = ModelContextServer(name: "Legacy MCP", endpoint: "https://legacy-mcp.invalid/mcp", header: "Bearer legacy")
             legacyMCP.objectId = "legacy-mcp-id"
-            sdb.modelContextServerPut(object: legacyMCP)
             let legacyTemplateId = UUID()
-            sdb.templateSave(record: ChatTemplateRecord(
-                deviceId: "legacy-dev", objectId: legacyTemplateId.uuidString, name: "Legacy Template",
-                avatar: Data([1, 2]), prompt: "Legacy prompt", inheritApplicationPrompt: true, sortIndex: 0,
-            ))
+            do {
+                let seeder = try Storage.makeForTesting(name: "SmallFilesOverlay", databaseDir: legacyDir)
+                defer { seeder.closeForTesting() }
+                try seeder.cloudModelPut(legacyModel)
+                seeder.modelContextServerPut(object: legacyMCP)
+                seeder.templateSave(record: ChatTemplateRecord(
+                    deviceId: "legacy-dev", objectId: legacyTemplateId.uuidString, name: "Legacy Template",
+                    avatar: Data([1, 2]), prompt: "Legacy prompt", inheritApplicationPrompt: true, sortIndex: 0,
+                ))
+            }
+            let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
+            let previousOverlay = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
             defer {
-                sdb.cloudModelRemove(identifier: legacyModel.id)
-                sdb.modelContextServerRemove(identifier: legacyMCP.id)
-                sdb.templateMarkDelete(identifier: legacyTemplateId.uuidString)
+                AppEnvironment.restoreForTesting(previousOverlay)
+                legacyReader.close()
             }
             await SmallFilesCoordinator.shared.reloadNow()
             #expect(ModelManager.shared.cloudModel(identifier: legacyModel.id)?.token == "legacy-db-tok", "pre-6.0 DB overlay visible")
             #expect(MCPService.shared.server(with: legacyMCP.id)?.name == "Legacy MCP")
             #expect(ChatTemplateManager.shared.template(for: legacyTemplateId)?.name == "Legacy Template")
 
-            // --- CloudModel CRUD (zero writes to sdb!) ---
+            // --- CloudModel CRUD (zero writes to legacy DB!) ---
             let createdModel = CloudModel(
                 deviceId: Storage.deviceId,
                 model_identifier: "provider/fast-1",
@@ -130,7 +128,7 @@ struct SmallFilesManagersTests {
             ModelManager.shared.insertCloudModel(createdModel)
             await ModelManager.shared.waitForPendingCloudModelWrites()
 
-            #expect(sdb.cloudModel(with: createdModel.id) == nil, "new cloud model must NEVER be written to sdb")
+            #expect(legacyDB.cloudModel(with: createdModel.id) == nil, "new cloud model must NEVER be written to legacy DB")
             let rawModelData = try DataAreaFiles.read(SmallFileKind.model.fileURL(in: area, id: createdModel.id))
             let rawModelText = String(decoding: rawModelData, as: UTF8.self)
             #expect(!rawModelText.contains("model-secret-bearer-01") && !rawModelText.contains("org-secret-01"))
@@ -155,7 +153,7 @@ struct SmallFilesManagersTests {
             #expect(duplicated.id != createdModel.id)
             #expect(ModelManager.shared.cloudModel(identifier: createdModel.id)?.model_identifier == "provider/fast-1")
             #expect(ModelManager.shared.cloudModel(identifier: duplicated.id)?.token == "model-secret-bearer-01")
-            #expect(sdb.cloudModel(with: duplicated.id) == nil)
+            #expect(legacyDB.cloudModel(with: duplicated.id) == nil)
             ModelManager.shared.removeCloudModel(identifier: duplicated.id)
             await ModelManager.shared.waitForPendingCloudModelWrites()
             #expect(secretStore.readModelSecret(for: duplicated.id) == nil)
@@ -164,7 +162,7 @@ struct SmallFilesManagersTests {
             ModelManager.shared.editCloudModel(identifier: legacyModel.id) { $0.update(\.name, to: "Overridden From File") }
             await ModelManager.shared.waitForPendingCloudModelWrites()
             #expect(ModelManager.shared.cloudModel(identifier: legacyModel.id)?.name == "Overridden From File")
-            #expect(sdb.cloudModel(with: legacyModel.id)?.name == "", "DB row remained untouched")
+            #expect(legacyDB.cloudModel(with: legacyModel.id)?.name == "", "DB row remained untouched")
             ModelManager.shared.removeCloudModel(identifier: legacyModel.id)
             await ModelManager.shared.waitForPendingCloudModelWrites()
             #expect(ModelManager.shared.cloudModel(identifier: legacyModel.id) == nil, "deletion marker hides pre-6.0 DB row")
@@ -187,7 +185,7 @@ struct SmallFilesManagersTests {
                 $0.update(\.isEnabled, to: false)
             }
             await MCPService.shared.waitForPendingMCPWrites()
-            #expect(sdb.modelContextServerWith(createdMCP.id) == nil, "new MCP server must NEVER be written to sdb")
+            #expect(legacyDB.modelContextServerWith(createdMCP.id) == nil, "new MCP server must NEVER be written to legacy DB")
             let mcpFileURL = SmallFileKind.mcp.fileURL(in: area, id: createdMCP.id)
             let mcpBytesBeforeConnect = try DataAreaFiles.read(mcpFileURL)
             let mcpAttrBefore = try FileManager.default.attributesOfItem(atPath: mcpFileURL.path)
@@ -230,7 +228,7 @@ struct SmallFilesManagersTests {
             ChatTemplateManager.shared.addTemplate(t1)
             ChatTemplateManager.shared.addTemplate(t2)
             await ChatTemplateManager.shared.waitForPendingTemplateWrites()
-            #expect(sdb.template(with: t1.id.uuidString) == nil && sdb.template(with: t2.id.uuidString) == nil, "templates never write to sdb")
+            #expect(legacyDB.template(with: t1.id.uuidString) == nil && legacyDB.template(with: t2.id.uuidString) == nil, "templates never write to legacy DB")
 
             // Drag reorder reverses order and persists sortIndex to .fdtemplate files.
             ChatTemplateManager.shared.reorderTemplates([t2.id, t1.id, legacyTemplateId])
@@ -255,7 +253,7 @@ struct SmallFilesManagersTests {
             let importedTemplate = try ChatTemplateManager.shared.importTemplate(from: legacyPlist)
             await ChatTemplateManager.shared.waitForPendingTemplateWrites()
             #expect(Array(ChatTemplateManager.shared.templates.keys).last == importedTemplate.id)
-            #expect(sdb.template(with: importedTemplate.id.uuidString) == nil)
+            #expect(legacyDB.template(with: importedTemplate.id.uuidString) == nil)
         }
     }
 
@@ -528,60 +526,6 @@ struct SmallFilesManagersTests {
             let regs = presenterRegs.all
             #expect(regs.contains { $0.isAdd } && regs.contains { !$0.isAdd })
             #expect(!regs.contains { $0.isMain }, "small-file NSFilePresenter add/remove never ran on main thread")
-        }
-    }
-
-    // MARK: 4. Switch Off Isolation
-
-    @Test @MainActor
-    func `with switch off all three managers use 5x database path and write nothing to data area or SecretStore`() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        try await Sandbox.withAsync("managers-switch-off") { sandbox in
-            let result = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
-            let area = result.area
-            let backend = FakeKeychainBackend()
-            let secretStore = SecretStore(backend: backend)
-
-            let origSwitch = ConversationSessionManager.usesConversationFile
-            let origRootSource = FDConvSession.packageRootSource
-            let origModelSecrets = ModelManager.shared.secretStore
-            let origMCPSecrets = MCPService.shared.secretStore
-
-            FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .ready(area.conversationsURL) })
-            ConversationSessionManager.usesConversationFile = { false }
-            ModelManager.shared.secretStore = secretStore
-            MCPService.shared.secretStore = secretStore
-            defer {
-                ModelManager.shared.secretStore = origModelSecrets
-                MCPService.shared.secretStore = origMCPSecrets
-                ConversationSessionManager.usesConversationFile = origSwitch
-                FDConvSession.packageRootSource = origRootSource
-            }
-
-            let model = CloudModel(deviceId: Storage.deviceId, model_identifier: "five-x-model", endpoint: "https://5x.invalid", token: "five-x-tok")
-            ModelManager.shared.insertCloudModel(model)
-            defer { ModelManager.shared.removeCloudModel(identifier: model.id) }
-            #expect(sdb.cloudModel(with: model.id)?.token == "five-x-tok")
-
-            let server = MCPService.shared.create {
-                $0.update(\.name, to: "5x MCP")
-                $0.update(\.endpoint, to: "https://5x-mcp.invalid/mcp")
-                $0.update(\.header, to: "Bearer 5x-hdr")
-                $0.update(\.isEnabled, to: false)
-            }
-            defer { MCPService.shared.remove(server.id) }
-            #expect(sdb.modelContextServerWith(server.id)?.header == "Bearer 5x-hdr")
-
-            let template = ChatTemplate(id: UUID(), name: "5x Template", avatar: Data([1]), prompt: "5x prompt", inheritApplicationPrompt: true)
-            ChatTemplateManager.shared.addTemplate(template)
-            defer { ChatTemplateManager.shared.remove(for: template.id) }
-            #expect(sdb.template(with: template.id.uuidString)?.name == "5x Template")
-
-            // Zero small files written to data area and zero Keychain writes!
-            #expect(DataAreaItems.list(in: area.modelsURL).isEmpty)
-            #expect(DataAreaItems.list(in: area.mcpURL).isEmpty)
-            #expect(DataAreaItems.list(in: area.templatesURL).isEmpty)
-            #expect(backend.writeCount == 0 && backend.readCount == 0)
         }
     }
 }

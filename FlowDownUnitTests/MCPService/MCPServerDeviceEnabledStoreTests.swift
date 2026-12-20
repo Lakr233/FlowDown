@@ -55,8 +55,7 @@ struct MCPServerDeviceEnabledStoreTests {
         let syncedURL = "https://synced-\(UUID().uuidString).example.com/mcp"
         let syncedSpy = MCPTestSpy(toolNames: ["synced_tool"])
         try await withIsolatedStore(routes: [syncedURL: [syncedSpy]]) { service, _, defaults, fixture in
-            let synced = fixture.insertSyncedServer(name: "Synced MCP", endpoint: syncedURL, isEnabled: true)
-            service.updateFromDatabase()
+            let synced = try await fixture.insertSyncedServer(name: "Synced MCP", endpoint: syncedURL, isEnabled: true)
             #expect(!service.isEnabled(for: synced.id) && MCPServerDeviceEnabledStore(defaults: defaults, key: key).storedState(for: synced.id) == nil)
             try await Task.sleep(for: .milliseconds(150))
             await service.prepareForConversation()
@@ -80,21 +79,24 @@ struct MCPServerDeviceEnabledStoreTests {
         let endpoint = "https://nosync-\(UUID().uuidString).example.com/mcp"
         let spy = MCPTestSpy(toolNames: ["ping"])
         try await withIsolatedStore(routes: [endpoint: [spy]]) { service, _, defaults, fixture in
-            let server = fixture.insertSyncedServer(name: "Local Toggle MCP", endpoint: endpoint, isEnabled: false)
-            service.updateFromDatabase()
-
-            let isPending: () -> Bool = { sdb.pendingUploadList(tables: [ModelContextServer.tableName]).contains { $0.objectId == server.id } }
+            let server = try await fixture.insertSyncedServer(name: "Local Toggle MCP", endpoint: endpoint, isEnabled: false)
+            let area = try #require(SmallFilesCoordinator.shared.activeArea ?? FDConvDataArea.activeArea)
+            let fileURL = SmallFileKind.mcp.fileURL(in: area, id: server.id)
+            let initialBytes = try Data(contentsOf: fileURL)
             let initialModified = try #require(service.server(with: server.id)).modified
-            #expect(!isPending())
 
             service.setEnabled(false, for: server.id)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
             let afterDisable = try #require(service.server(with: server.id))
-            #expect(afterDisable.isEnabled == false && afterDisable.modified == initialModified && !isPending())
+            #expect(afterDisable.isEnabled == false && afterDisable.modified == initialModified)
+            #expect(try Data(contentsOf: fileURL) == initialBytes)
 
             service.setEnabled(true, for: server.id)
             #expect(await MCPTest.eventually { spy.connectCount == 1 })
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
             #expect(MCPServerDeviceEnabledStore(defaults: defaults, key: key).isEnabled(for: server.id))
-            #expect(try #require(service.server(with: server.id)).isEnabled == false && !isPending())
+            #expect(try #require(service.server(with: server.id)).isEnabled == false)
+            #expect(try Data(contentsOf: fileURL) == initialBytes)
         }
     }
 
@@ -122,6 +124,8 @@ struct MCPServerDeviceEnabledStoreTests {
             #expect(store.storedState(for: orphanedID) == nil && store.storedState(for: removable.id) == false)
 
             service.remove(removable.id)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            await MainActor.run {}
             #expect(store.storedState(for: removable.id) == nil && !service.isEnabled(for: removable.id))
         }
     }
@@ -133,8 +137,8 @@ struct MCPServerDeviceEnabledStoreTests {
         let onSpy = MCPTestSpy(toolNames: ["active_tool"])
         let offSpy = MCPTestSpy(toolNames: ["inactive_tool"])
         try await withIsolatedStore(routes: [onURL: [onSpy], offURL: [offSpy]]) { service, _, _, fixture in
-            let enabled = fixture.insertSyncedServer(name: "Locally Enabled", endpoint: onURL, isEnabled: false)
-            let disabled = fixture.insertSyncedServer(name: "Locally Disabled", endpoint: offURL, isEnabled: true)
+            let enabled = try await fixture.insertSyncedServer(name: "Locally Enabled", endpoint: onURL, isEnabled: false)
+            let disabled = try await fixture.insertSyncedServer(name: "Locally Disabled", endpoint: offURL, isEnabled: true)
             service.setEnabled(true, for: enabled.id)
             service.updateFromDatabase()
 

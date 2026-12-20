@@ -69,7 +69,7 @@ struct InferenceIntentHandlerTests {
                 date: Date(timeIntervalSince1970: 1_700_000_000), titleSource: "Explain Swift concurrency\nin one sentence",
             )
             defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-            let stored = try #require(sdb.conversationWith(identifier: conversation.id))
+            let stored = try #require(ConversationManager.shared.conversation(identifier: conversation.id))
             #expect(stored.title == "Explain Swift concurrency in one sentence" && stored.shouldAutoRename == false && stored.icon == expectedIconData && !stored.icon.isEmpty)
         }
     }
@@ -85,7 +85,7 @@ struct ShortcutIntentSmokeTests {
         try await STTest.withNoGuideMessage {
             let entity = try #require(try await STTest.make(CreateNewConversationIntent()) { $0.switchToConversation = false }.perform().value)
             defer { ConversationManager.shared.deleteConversation(identifier: entity.id) }
-            #expect(!entity.id.isEmpty && sdb.conversationWith(identifier: entity.id) != nil)
+            #expect(!entity.id.isEmpty && ConversationManager.shared.conversation(identifier: entity.id) != nil)
         }
 
         let unique = UUID().uuidString

@@ -73,11 +73,11 @@ struct FDConvSessionTests {
             session.engine?.httpClient = script
         }
 
-        /// What the database holds for the conversation: its message rows and their attachment rows.
+        /// What the legacy database holds for the conversation: its message rows and their attachment rows.
         var databaseRows: (messages: Int, attachments: Int) {
-            let messages = sdb.listMessages(within: conversation.id)
+            let messages = legacyDB.listMessages(within: conversation.id)
             let ids = Set(messages.map(\.objectId) + session.messages.map(\.objectId))
-            return (messages.count, ids.reduce(0) { $0 + sdb.attachment(for: $1).count })
+            return (messages.count, ids.reduce(0) { $0 + legacyDB.attachment(for: $1).count })
         }
     }
 
@@ -92,31 +92,43 @@ struct FDConvSessionTests {
             context: context, capabilities: capabilities, response_format: .chatCompletions,
         )
         manager.insertCloudModel(model)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-session-\(UUID().uuidString)", isDirectory: true)
+        let areaRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-session-\(UUID().uuidString)", isDirectory: true)
+        let area = LocalDataArea(rootURL: areaRoot, versions: FakeVersionProvider())
+        let root = area.conversationsURL
+        let localDir = areaRoot.appendingPathComponent("Local", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        DataAreaRegistry.register(area)
+        DataAreaRegistry.registerLocalState(localDir, forConversationsRoot: root)
         let originalRoot = FDConvSession.packageRoot
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalDynamicInfo = manager.includeDynamicSystemInfo
         let originalConfirmation = ModelToolAuthorization.requiresConfirmation
         FDConvSession.packageRoot = { root }
-        ConversationSessionManager.usesConversationFile = { true }
         manager.includeDynamicSystemInfo = dynamicInfo
         ModelToolAuthorization.requiresConfirmation = requiresConfirmation
         ModelToolsManager.shared.toolSetProvider = { ModelToolSet(tools: tools) }
-        defer {
+        func cleanUp() async {
+            await DataAreaQueue.drainAllQueues()
             ModelToolsManager.shared.toolSetProvider = nil
             ModelToolAuthorization.requiresConfirmation = originalConfirmation
             manager.includeDynamicSystemInfo = originalDynamicInfo
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRoot = originalRoot
+            DataAreaRegistry.unregisterLocalState(forConversationsRoot: root)
+            DataAreaRegistry.unregister(area)
             manager.removeCloudModel(identifier: model.id)
-            try? FileManager.default.removeItem(at: root)
-            try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root))
+            try? FileManager.default.removeItem(at: areaRoot)
         }
-        try await ConvTest.withSession(modelID: model.id, shouldAutoRename: false, setChatModel: true) { conversation, session in
-            let engine = try #require(session.engine, "a session made with the switch on runs on the 6.0 path")
-            #expect(engine.store.packageURL.path.hasPrefix(root.path))
-            engine.httpClient = script
-            try await body(Harness(conversation: conversation, session: session, modelID: model.id, script: script))
+        do {
+            try await ConvTest.withSession(modelID: model.id, shouldAutoRename: false, setChatModel: true) { conversation, session in
+                let engine = try #require(session.engine, "sessions run on the 6.0 path")
+                #expect(engine.store.packageURL.path.hasPrefix(root.path))
+                engine.httpClient = script
+                try await body(Harness(conversation: conversation, session: session, modelID: model.id, script: script))
+            }
+            await cleanUp()
+        } catch {
+            await cleanUp()
+            throw error
         }
     }
 
@@ -732,26 +744,6 @@ struct FDConvSessionTests {
             #expect(h.databaseRows.messages == 0 && h.databaseRows.attachments == 0)
             await h.reopen()
             #expect(h.rows.contains("user From a shortcut.") && h.session.attachments(for: user.objectId).count == 1)
-        }
-    }
-
-    /// With the switch off a session has no engine and makes no package.
-    @Test @MainActor
-    func `switch off: today's session, no package`() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-session-off-\(UUID().uuidString)", isDirectory: true)
-        let originalRoot = FDConvSession.packageRoot
-        let originalSwitch = ConversationSessionManager.usesConversationFile
-        FDConvSession.packageRoot = { root }
-        ConversationSessionManager.usesConversationFile = { false }
-        defer {
-            FDConvSession.packageRoot = originalRoot
-            ConversationSessionManager.usesConversationFile = originalSwitch
-        }
-        try await ConvTest.withSession { _, session in
-            #expect(session.engine == nil)
-            ConvTest.append(session, .user, "Today's row.")
-            session.save()
-            #expect(!FileManager.default.fileExists(atPath: root.path))
         }
     }
 

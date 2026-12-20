@@ -1283,7 +1283,7 @@ struct LegacySQLiteReaderTests {
     }
 
     @Test
-    func `SyncSettings preserves 5.x UserDefaults key and decouples LegacyCloudKitPuller from SyncEngine and UploadQueue`() {
+    func `SyncSettings preserves 5.x UserDefaults key and supports LegacyCloudKitPuller record decoding`() {
         let original = UserDefaults.standard.object(forKey: SyncSettings.syncEnabledDefaultsKey)
         defer {
             if let original {
@@ -1294,22 +1294,17 @@ struct LegacySQLiteReaderTests {
         }
 
         #expect(SyncSettings.syncEnabledDefaultsKey == "com.flowdown.storage.sync.manually.enabled")
-        #expect(SyncEngine.syncEnabledDefaultsKey == SyncSettings.syncEnabledDefaultsKey)
         #expect(SyncSettings.retiredTables == ["Memory"])
-        #expect(SyncEngine.retiredTables == SyncSettings.retiredTables)
-        #expect(SyncSettings.isCloudSyncSupported == SyncEngine.isCloudSyncSupported)
 
         SyncSettings.setSyncEnabled(true)
         #expect(UserDefaults.standard.bool(forKey: "com.flowdown.storage.sync.manually.enabled") == true)
-        #expect(SyncEngine.isSyncEnabled == true)
-        SyncEngine.setSyncEnabled(false)
+        #expect(SyncSettings.isSyncEnabled == true)
+        SyncSettings.setSyncEnabled(false)
         #expect(SyncSettings.isSyncEnabled == false)
 
         let parsed = SyncSettings.parseCKRecordID("11111111-1111-4111-8111-111111111111:Conversation")
         #expect(parsed?.objectId == "11111111-1111-4111-8111-111111111111")
         #expect(parsed?.tableName == "Conversation")
-        let uploadParsed = UploadQueue.parseCKRecordID("11111111-1111-4111-8111-111111111111:Conversation")
-        #expect(uploadParsed?.objectId == parsed?.objectId && uploadParsed?.tableName == parsed?.tableName)
         #expect(SyncSettings.parseCKRecordID("invalid-without-separator") == nil)
         #expect(SyncSettings.parseCKRecordID("too:many:colons") == nil)
 

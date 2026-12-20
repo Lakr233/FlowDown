@@ -47,9 +47,6 @@ public class Storage {
     public var hasLegacyDatabase: Bool { hasBackingDatabase }
     public let databaseDir: URL
     public let databaseLocation: URL
-    package weak var syncEngine: SyncEngine?
-    package typealias UploadQueueEnqueueHandler = () -> Void
-    package var uploadQueueEnqueueHandler: UploadQueueEnqueueHandler?
     /// Keeps a database shrink apart from export and import.
     let maintenanceGate = MaintenanceGate()
     private let conversationFilesRootLock = OSAllocatedUnfairLock<(@Sendable () -> URL?)?>(initialState: nil)
@@ -87,16 +84,6 @@ public class Storage {
         let new = try Storage(name: "Main", readOnly: readOnly)
         instance = new
         return new
-    }
-
-    public static func setSyncEngine(_ syncEngine: SyncEngine) {
-        guard let instance, !instance.isReadOnly else { return }
-        instance.syncEngine = syncEngine
-    }
-
-    public func detachSyncEngine() {
-        syncEngine = nil
-        uploadQueueEnqueueHandler = nil
     }
 
     convenience init(name: String, readOnly: Bool = false) throws {
@@ -208,8 +195,6 @@ public class Storage {
         #endif
 
         try setup(db: db)
-        try resetUploadQueueSequence(on: db)
-        try db.run(transaction: { [unowned self] in try pendingUploadRestToPendingState(handle: $0) })
     }
 
     #if DEBUG
@@ -257,15 +242,6 @@ public class Storage {
         if let handle { try handle.run(transaction: transaction) } else { try db.run(transaction: transaction) }
     }
 
-    func resetUploadQueueSequence<E: StorageExecutor>(on executor: E) throws {
-        let row = try executor.getRow(on: UploadQueue.Properties.id.count(), fromTable: UploadQueue.tableName)
-        guard row.first?.int64Value == 0 else { return }
-        let update = StatementUpdate().update(table: "sqlite_sequence")
-            .set(Column(named: "seq")).to(0)
-            .where(Column(named: "name") == UploadQueue.tableName)
-        try executor.exec(update)
-    }
-
     // MARK: - Maintenance & Transfer
 
     @discardableResult
@@ -291,13 +267,6 @@ public class Storage {
                         try handle.delete(fromTable: table.tableName, where: SyncColumn.modified <= deleteAt && SyncColumn.removed == true)
                     }
                     try handle.delete(fromTable: CloudModel.tableName, where: CloudModel.Properties.objectId == "")
-                    try handle.delete(
-                        fromTable: UploadQueue.tableName,
-                        where: UploadQueue.Properties.tableName.in(Storage.syncableTables.map { $0.tableName })
-                            && (UploadQueue.Properties.state == UploadQueue.State.finish
-                                || (UploadQueue.Properties.state.in([UploadQueue.State.pending, UploadQueue.State.failed])
-                                    && UploadQueue.Properties.failCount >= UploadQueue.maxFailCount)),
-                    )
                     try self.clearRemovedContent(modifiedAfter: deleteAt, handle: handle)
                 })
                 Logger.database.infoFile("clearDeletedRecords end elapsed \(Int(Date.now.timeIntervalSince(nowDate) * 1000.0))ms")
@@ -407,7 +376,6 @@ public class Storage {
             }
 
             let tempDB = try Storage(name: "Import", databaseDir: unzipTarget)
-            try tempDB.reinitializeUploadQueue()
             tempDB.db.close()
 
             Task { @MainActor [self] in

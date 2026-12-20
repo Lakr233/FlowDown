@@ -77,7 +77,7 @@ struct ConversationSessionTests {
     @Test(.timeLimit(.minutes(1))) @MainActor
     func releaseOffMainThread_marksSessionCompletedOnMainThread() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let identifier = sdb.conversationMake { $0.update(\.title, to: "Deinit Tests \(UUID().uuidString.prefix(8))") }.id
+        let identifier = FlowDownTestContext.makeConversation(title: "Deinit Tests \(UUID().uuidString.prefix(8))").id
         defer { ConversationManager.shared.deleteConversation(identifier: identifier) }
 
         let holder = SessionHolder()
@@ -96,7 +96,7 @@ struct ConversationSessionTests {
 
     @Test @MainActor
     func discardAndDeleteMessage_preserveAndCleanSupplementRows() async throws {
-        try await ConvTest.withSession { conversation, session in
+        try await ConvTest.withSession { _, session in
             try await appendSpaced(session, .user, "First question")
             let firstSearch = try await appendSpaced(session, .webSearch)
             try await appendSpaced(session, .assistant, "First answer")
@@ -105,22 +105,22 @@ struct ConversationSessionTests {
             let followUp = try await appendSpaced(session, .assistant)
             session.save()
             session.discard(messageIdentifier: followUp.objectId)
-            let stored = sdb.listMessages(within: conversation.id).map(\.objectId)
+            let stored = session.messages.map(\.objectId)
             #expect(!stored.contains(followUp.objectId) && stored.contains(firstSearch.objectId) && stored.contains(secondSearch.objectId))
         }
-        try await ConvTest.withSession { conversation, session in
+        try await ConvTest.withSession { _, session in
             try await appendSpaced(session, .user, "First question")
             let earlierHint = try await appendSpaced(session, .hint, "Earlier hint")
             let firstAnswer = try await appendSpaced(session, .assistant, "First answer")
             try await appendSpaced(session, .user, "Second question")
-            let search = try await appendSpaced(session, .webSearch)
-            let hint = try await appendSpaced(session, .hint, "Attached hint")
+            let hint1 = try await appendSpaced(session, .hint, "Attached search hint")
+            let hint2 = try await appendSpaced(session, .hint, "Attached hint")
             let secondAnswer = try await appendSpaced(session, .assistant, "Second answer")
             session.save()
             session.delete(messageIdentifier: secondAnswer.objectId)
-            try await ConvTest.waitUntil(timeout: .seconds(2)) { !sdb.listMessages(within: conversation.id).contains { $0.objectId == secondAnswer.objectId } }
-            let stored = sdb.listMessages(within: conversation.id).map(\.objectId)
-            #expect(stored.contains(earlierHint.objectId) && stored.contains(firstAnswer.objectId) && !stored.contains(search.objectId) && !stored.contains(hint.objectId))
+            try await ConvTest.waitUntil(timeout: .seconds(2)) { !session.messages.contains { $0.objectId == secondAnswer.objectId } }
+            let stored = session.messages.map(\.objectId)
+            #expect(stored.contains(earlierHint.objectId) && stored.contains(firstAnswer.objectId) && !stored.contains(hint1.objectId) && !stored.contains(hint2.objectId))
         }
     }
 
@@ -192,7 +192,8 @@ struct ConversationSessionTests {
             let byteCapped = AssistantReplyVersion.normalized(oversized, maxCount: 10, maxEncodedBytes: 3000)
             #expect(byteCapped.count < oversized.count && byteCapped.first?.document.hasPrefix("V1-") == true && AssistantReplyVersion.encodedByteCount(of: byteCapped) <= 3000)
         }
-        try await ConvTest.withSession { _, session in
+        do {
+            let session = ConversationSession.makeInMemoryForTesting()
             ConvTest.append(session, .user, "Pick a color.")
             let assistant = ConvTest.append(session, .assistant, "Current blue answer", reasoning: "Blue reasoning", thinkingDuration: 3)
             let originalCreation = assistant.creation

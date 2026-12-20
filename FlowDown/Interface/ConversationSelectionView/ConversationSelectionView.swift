@@ -251,9 +251,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     // MARK: - Migration Progress & Data Source
 
     func applyMigrationProgress(_ progress: MigrationProgress) {
-        let shouldShow = ConversationSessionManager.usesConversationFile()
-            && progress.phase == .conversations
-            && progress.total > 0
+        let shouldShow = progress.phase == .conversations && progress.total > 0
         guard shouldShow else {
             migrationProgressBanner.isHidden = true
             if tableView.tableHeaderView === migrationProgressBanner {

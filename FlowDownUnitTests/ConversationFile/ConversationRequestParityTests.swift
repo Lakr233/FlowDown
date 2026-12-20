@@ -42,11 +42,11 @@ struct ConversationRequestParityTests {
         return copy
     }
 
-    /// Inserts the rows into the app database under `conversationId` with fresh ids (the attachments keep theirs with
+    /// Inserts the rows into `storage` under `conversationId` with fresh ids (the attachments keep theirs with
     /// `keepingAttachmentIds`, which must then be new to the database); times, roles, payloads, metadata and removed
     /// flags are kept, and the attachments go in in the snapshot's order.
     @MainActor
-    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, storage: Storage = sdb, keepingAttachmentIds: Bool = false) {
+    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, storage: Storage, keepingAttachmentIds: Bool = false) {
         var ids: [String: String] = [:]
         var messages: [Message] = []
         for row in snapshot.messages {
@@ -139,47 +139,52 @@ struct ConversationRequestParityTests {
         var keyOrderOnly = 0
         var converted: ConvertedConversation?
         var today: [(configuration: Configuration, bytes: Data)] = []
-        try await ConvTest.withSession(title: "Parity \(name)") { conversation, session in
-            insert(source, into: conversation.id, keepingAttachmentIds: keepingAttachmentIds)
-            // The snapshot is taken before the session sanitizes interrupted tools, as a migration would see the rows.
-            let snapshot = try #require(try sdb.legacyConversationSnapshot(identifier: conversation.id))
-            #expect(snapshot.messages.count == source.messages.count && snapshot.attachments.count == source.attachments.count)
-            let file = try LegacyConversationConverter.convert(snapshot, models: try sdb.legacyModelLookup())
-            converted = file
-            session.refreshContentsFromDatabase(sanitizeInterrupted: true)
-            let projection = ConversationTree(data: file.jsonl).projection()
-            let directory = FDConv.outputDirectory("parity").appendingPathComponent(name, isDirectory: true)
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            for configuration in Configuration.all {
-                var app: [ChatRequestBody.Message] = []
-                await session.buildInitialRequestMessages(&app, configuration.capabilities, contextPlacement: configuration.placement, includeDynamicSystemInfo: configuration.dynamicInfo)
-                let renderer = ConversationRequestRenderer(
-                    placement: configuration.placement,
-                    includeDynamicSystemInfo: configuration.dynamicInfo,
-                    files: file.attachments,
-                    renderAttachments: { await session.makeMessageFromAttachments($0, modelCapabilities: configuration.capabilities) },
-                    normalizeLegacyCall: { await session.normalizeStoredToolRequest($0) },
-                )
-                let ours = await renderer.render(projection)
-                let appBytes = try ConversationRequestRenderer.encoded(app)
-                let fileBytes = try ConversationRequestRenderer.encoded(ours)
-                today.append((configuration, appBytes))
-                try appBytes.write(to: directory.appendingPathComponent("\(configuration).app.json"))
-                try fileBytes.write(to: directory.appendingPathComponent("\(configuration).file.json"))
-                guard appBytes != fileBytes else { continue }
-                if elements(appBytes, sortingSearchResultKeys: true) == elements(fileBytes, sortingSearchResultKeys: true) {
-                    keyOrderOnly += 1
-                    continue
-                }
-                let a = elements(appBytes)
-                let b = elements(fileBytes)
-                let index = (0 ..< min(a.count, b.count)).first { a[$0] != b[$0] } ?? min(a.count, b.count)
-                mismatches.append(Mismatch(
-                    configuration: configuration, index: index,
-                    app: a.indices.contains(index) ? a[index] : "<end, \(a.count) messages>",
-                    file: b.indices.contains(index) ? b[index] : "<end, \(b.count) messages>",
-                ))
+        let tempDir = try StorageUnitTestSupport.makeTempDir("Parity-\(name)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempStorage = try Storage.makeForTesting(databaseDir: tempDir)
+        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Parity \(name)") }
+        insert(source, into: conversation.id, storage: tempStorage, keepingAttachmentIds: keepingAttachmentIds)
+        // The snapshot is taken before the session sanitizes interrupted tools, as a migration would see the rows.
+        let snapshot = try #require(try tempStorage.legacyConversationSnapshot(identifier: conversation.id))
+        #expect(snapshot.messages.count == source.messages.count && snapshot.attachments.count == source.attachments.count)
+        let file = try LegacyConversationConverter.convert(snapshot, models: try tempStorage.legacyModelLookup())
+        converted = file
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        defer { _ = AppEnvironment.swapForTesting(previousEnv) }
+        let session = ConversationSession.makeInMemoryForTesting(id: conversation.id)
+        session.refreshContentsFromDatabase(sanitizeInterrupted: true)
+        let projection = ConversationTree(data: file.jsonl).projection()
+        let directory = FDConv.outputDirectory("parity").appendingPathComponent(name, isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for configuration in Configuration.all {
+            var app: [ChatRequestBody.Message] = []
+            await session.buildInitialRequestMessages(&app, configuration.capabilities, contextPlacement: configuration.placement, includeDynamicSystemInfo: configuration.dynamicInfo)
+            let renderer = ConversationRequestRenderer(
+                placement: configuration.placement,
+                includeDynamicSystemInfo: configuration.dynamicInfo,
+                files: file.attachments,
+                renderAttachments: { await session.makeMessageFromAttachments($0, modelCapabilities: configuration.capabilities) },
+                normalizeLegacyCall: { await session.normalizeStoredToolRequest($0) },
+            )
+            let ours = await renderer.render(projection)
+            let appBytes = try ConversationRequestRenderer.encoded(app)
+            let fileBytes = try ConversationRequestRenderer.encoded(ours)
+            today.append((configuration, appBytes))
+            try appBytes.write(to: directory.appendingPathComponent("\(configuration).app.json"))
+            try fileBytes.write(to: directory.appendingPathComponent("\(configuration).file.json"))
+            guard appBytes != fileBytes else { continue }
+            if elements(appBytes, sortingSearchResultKeys: true) == elements(fileBytes, sortingSearchResultKeys: true) {
+                keyOrderOnly += 1
+                continue
             }
+            let a = elements(appBytes)
+            let b = elements(fileBytes)
+            let index = (0 ..< min(a.count, b.count)).first { a[$0] != b[$0] } ?? min(a.count, b.count)
+            mismatches.append(Mismatch(
+                configuration: configuration, index: index,
+                app: a.indices.contains(index) ? a[index] : "<end, \(a.count) messages>",
+                file: b.indices.contains(index) ? b[index] : "<end, \(b.count) messages>",
+            ))
         }
         return (mismatches, keyOrderOnly, try #require(converted), today)
     }

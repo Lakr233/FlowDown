@@ -46,7 +46,6 @@ struct ConversationIndexAppTests {
         let root = area.conversationsURL
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalPrepare = ConversationManager.prepareDataAreaAtLaunch
         let originalScanner = ConversationManager.makePackageScanner
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
@@ -56,7 +55,6 @@ struct ConversationIndexAppTests {
 
         ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         ConversationManager.prepareDataAreaAtLaunch = {}
         ConversationManager.makePackageScanner = nil
         await ConversationManager.shared.files.resetAndStopReconciler()
@@ -67,7 +65,6 @@ struct ConversationIndexAppTests {
             DataAreaQueue.forbidsMainThreadWaits = originalForbids
             ConversationManager.prepareDataAreaAtLaunch = originalPrepare
             ConversationManager.makePackageScanner = originalScanner
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             ConversationManager.shared.files.activeReconciler?.stopAndWait()
             ConversationManager.shared.files.reset()
@@ -380,7 +377,7 @@ struct ConversationIndexAppTests {
             ConversationManager.listConversationFilesAtLaunch()
             await manager.conversationFilesListed()
 
-            #expect(sdb.conversationWith(identifier: id) == nil, "no DB row exists")
+            #expect(legacyDB.conversationWith(identifier: id) == nil, "no DB row exists")
             #expect(manager.conversationExists(id))
             #expect(manager.conversation(identifier: id)?.title == "Rowless Lookup Target")
             #expect(manager.lookupConversation(identifier: id)?.title == "Rowless Lookup Target")
@@ -457,7 +454,7 @@ struct ConversationIndexAppTests {
                         ConversationDataAreaSessionTests.close(createdId)
                         try? DataAreaQueue.conversation(createdId).run {}
                     }
-                    #expect(sdb.conversationWith(identifier: createdId) == nil, "template conversation on new path has no DB row")
+                    #expect(legacyDB.conversationWith(identifier: createdId) == nil, "template conversation on new path has no DB row")
                     #expect(manager.conversation(identifier: createdId)?.title == "From Template On New Path")
 
                     // Immediately calling GetConversationContentIntent finds the conversation (throws no-replies, NOT not-found).
@@ -491,27 +488,6 @@ struct ConversationIndexAppTests {
             #expect(FlowDownLinkRouter.conversationExists(id))
             ConversationDataAreaSessionTests.close(id)
             try await DataAreaQueue.conversation(id).perform {}
-        }
-    }
-
-    // MARK: 6. Switch Off: 5.x Unchanged
-
-    @Test @MainActor
-    func `with switch off index and downloading state are unused and 5x behavior is unchanged`() async throws {
-        try await Self.withAppArea("app-switch-off-c4") { _, area, _ in
-            ConversationSessionManager.usesConversationFile = { false }
-            let manager = ConversationManager.shared
-            let conv = manager.createNewConversation { $0.update(\.title, to: "Legacy 5x") }
-            defer { manager.deleteConversation(identifier: conv.id) }
-
-            #expect(sdb.conversationWith(identifier: conv.id)?.title == "Legacy 5x")
-            #expect(!manager.isConversationDownloading(conv.id))
-            #expect(manager.files.lastMessagePreview(for: conv.id).found == false)
-            let cell = ConversationSelectionView.Cell(style: .default, reuseIdentifier: "Cell")
-            cell.use(conv)
-            #expect(cell.titleLabel.text == "Legacy 5x")
-            #expect(cell.subtitleLabel.isHidden == true)
-            #expect(FDConvStore.packages(root: area.conversationsURL).isEmpty)
         }
     }
 }

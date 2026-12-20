@@ -6,10 +6,8 @@ import os
 import Storage
 import UIKit
 
-/// The 6.0 path of one conversation (component C5 of the step 2 design): its conversation file (`FDConvStore`) and a
-/// kwwk agent, behind the `ConversationSession` the app already holds. `ConversationSessionManager` gives a session one
-/// when the development switch (`KWWKPathSwitch`) is on as the session is made; the session's methods that would read
-/// or write message rows hand over to it, and with the switch off nothing here runs.
+/// The 6.0 conversation engine (`FDConvStore` + kwwk agent), behind the `ConversationSession` the app holds.
+/// `ConversationSessionManager` attaches one to every writable session (except failed-migration read-only fallback).
 ///
 /// - Rows: the view keeps reading `Storage.Message` rows. They are built in memory from the file
 ///   (`FDConvDisplayRows`), and the rows of a send are kept in memory while it runs. Nothing is written to the database
@@ -42,11 +40,9 @@ import UIKit
 ///   file work to that queue (`FDConvStore.handsFileWorkOver`), a send awaits the files of the user's message, and the
 ///   attachment bytes the rows show are read there (`loadAttachments`).
 final class FDConvSession: @unchecked Sendable {
-    /// Where conversation packages are kept: the data area's `Conversations/` with the switch on, step 2's folder with it
-    /// off (`FDConvDataArea.conversationsRoot`). Tests use a folder of their own. Read from any
-    /// thread (the sync actor and the database's queues through `Storage.conversationFilesRoot`, the launch clean-up on
-    /// a queue, the main thread) and set by tests, so it is kept under a lock (review of commit 10): the closure is read
-    /// under it and called outside it.
+    /// Where conversation packages are kept: the data area's `Conversations/` (`FDConvDataArea.conversationsRoot`).
+    /// Tests use a folder of their own. Read from any thread and set by tests, so it is kept under a lock: the closure
+    /// is read under it and called outside it.
     ///
     /// It may wait for the data area's first opening: never called on the main thread (step 3, commit 3.5), which asks
     /// `rootState` instead. A folder a test sets is known at once.
@@ -309,17 +305,12 @@ final class FDConvSession: @unchecked Sendable {
 
     // MARK: Opening
 
-    /// The engine of a session made while the switch is on: its package under `packageRoot`, converted from the database
-    /// rows on the conversation's first open (they are only read). The main thread does not wait for it (step 3, commit
-    /// 3.5; Ato 5711 item 1): the engine comes back at once, opening (`isOpening`: the activity row shows), and the
-    /// package is opened on the conversation's queue, after every write handed to it before (a conversation just made
-    /// there, `FDConvStore.describe`), waiting there for the data area when it is still being opened. Then:
-    /// - opened: the rows are built from it, and what was asked meanwhile is done (`afterOpening`);
-    /// - in iCloud and not downloaded yet: the activity row stays until it is here (`waitForDownload`);
-    /// - a file that exists but cannot be opened is never left for the database: the engine is then `unavailable`
-    ///   (review item 8);
-    /// - no file yet and none could be made (or no folder for conversation files): the session goes on today's path
-    ///   (`ConversationSession.leaveConversationFile`), as it did when this was known as the session was made.
+    /// Opens a session's conversation package under `packageRoot`, converting from read-only legacy database rows on
+    /// first open when needed. The main thread never waits for it: the engine returns at once (`isOpening`), and the
+    /// package is opened on the conversation's queue, waiting there for the data area when it is still opening. Then:
+    /// - opened: rows are built from the file and queued work (`afterOpening`) runs;
+    /// - in iCloud and not downloaded yet: the activity row stays until it arrives (`waitForDownload`);
+    /// - cannot be opened: returns `.readOnlyMigrationFallback` for a readable legacy conversation or `.unavailable`.
     static func open(for session: ConversationSession) -> FDConvSession? {
         let id = session.id
         let creation = ConversationManager.shared.conversation(identifier: id)?.creation ?? Date()
@@ -340,7 +331,6 @@ final class FDConvSession: @unchecked Sendable {
         case placeholderDownloaded(FDConvStore, Error, package: URL, root: URL)
         case unavailable(FDConvStore, Error)
         case readOnlyMigrationFallback
-        case todaysPath
     }
 
     /// `Opening`, handed from the conversation's queue to the main thread.
@@ -391,23 +381,17 @@ final class FDConvSession: @unchecked Sendable {
     ) -> Opening {
         let root: URL
         do { root = try packageRoot() } catch {
-            // Step 3, commit 8.1 (Ato 5846 H1): NEVER fall back to writable `sdb` (`.todaysPath`) when `storage` is
-            // read-only or when the data area is `.unavailable`.
-            if storage.isReadOnly || rootState() == .unavailable {
-                if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
-                    Logger.app.errorFile("[KWWK] no folder for conversation files on read-only/unavailable path; opening legacy \(id) read-only: \(error)")
-                    return .readOnlyMigrationFallback
-                }
-                let fallbackRoot = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("flowdown-unavailable-area", isDirectory: true)
-                let fallbackPackage = packageRelativePath.map { fallbackRoot.appendingPathComponent($0, isDirectory: true) }
-                    ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: fallbackRoot)
-                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: fallbackPackage, root: fallbackRoot)
-                Logger.app.errorFile("[KWWK] no folder for conversation files on read-only/unavailable path; refusing writable fallback for \(id): \(error)")
-                return .unavailable(unavailable, error)
+            if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
+                Logger.app.errorFile("[KWWK] no folder for conversation files; opening legacy \(id) read-only: \(error)")
+                return .readOnlyMigrationFallback
             }
-            Logger.app.errorFile("[KWWK] no folder for conversation files, \(id) stays on today's path: \(error)")
-            return .todaysPath
+            let fallbackRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("flowdown-unavailable-area", isDirectory: true)
+            let fallbackPackage = packageRelativePath.map { fallbackRoot.appendingPathComponent($0, isDirectory: true) }
+                ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: fallbackRoot)
+            let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: fallbackPackage, root: fallbackRoot)
+            Logger.app.errorFile("[KWWK] no folder for conversation files; marking \(id) unavailable: \(error)")
+            return .unavailable(unavailable, error)
         }
         let package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
             ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
@@ -505,20 +489,13 @@ final class FDConvSession: @unchecked Sendable {
                 Logger.app.errorFile("[KWWK] the conversation file of \(id) cannot be opened; it is not read from the database: \(error)")
                 return .unavailable(unavailable, error)
             }
-            // Step 3, commit 8.1 (Ato 5846 H1): NEVER fall back to writable `sdb` (`.todaysPath`) when `storage` is
-            // read-only or when `root` belongs to a registered 6.0 data area.
-            if storage.isReadOnly || DataAreaRegistry.area(containing: root) != nil {
-                if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
-                    Logger.app.errorFile("[KWWK] cannot make conversation file for legacy \(id) in data area or read-only DB; opening read-only fallback: \(error)")
-                    return .readOnlyMigrationFallback
-                }
-                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
-                Logger.app.errorFile("[KWWK] cannot make conversation file for \(id) in data area or read-only DB; refusing writable fallback: \(error)")
-                return .unavailable(unavailable, error)
+            if (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
+                Logger.app.errorFile("[KWWK] cannot make conversation file for legacy \(id); opening read-only fallback: \(error)")
+                return .readOnlyMigrationFallback
             }
-            // Nothing was converted: `FDConvStore.open` removed what it had made, so the next open starts again from the rows.
-            Logger.app.errorFile("[KWWK] cannot make the conversation file of \(id), it stays on today's path: \(error)")
-            return .todaysPath
+            let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+            Logger.app.errorFile("[KWWK] cannot make conversation file for \(id); marking unavailable: \(error)")
+            return .unavailable(unavailable, error)
         }
     }
 
@@ -551,6 +528,7 @@ final class FDConvSession: @unchecked Sendable {
             }
             return
         }
+        var skipDescribeHandoff = false
         switch opening {
         case let .opened(opened, attachments):
             store = opened
@@ -568,6 +546,10 @@ final class FDConvSession: @unchecked Sendable {
         case let .unavailable(unavailable, error):
             store = unavailable
             openError = error
+            skipDescribeHandoff = true
+            if let maxDescribeGen {
+                ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
+            }
         case .readOnlyMigrationFallback:
             if let maxDescribeGen {
                 ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
@@ -576,9 +558,6 @@ final class FDConvSession: @unchecked Sendable {
             tailAttachments.removeAll()
             pending.removeAll()
             session.enterReadOnlyMigrationFallback(self)
-            return
-        case .todaysPath:
-            replayQueuedWorkOnTodaysPath(work, into: session)
             return
         }
         for item in work {
@@ -591,7 +570,7 @@ final class FDConvSession: @unchecked Sendable {
                     if !describe(change, iconPicture: iconPicture, writeGeneration: writeGen), let writeGen {
                         ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: writeGen)
                     }
-                } else {
+                } else if !skipDescribeHandoff {
                     Self.describeOnQueue(
                         change, iconPicture: iconPicture, conversationId: conversationId, creation: creation,
                         packagePath: packageRelativePath, writeGeneration: writeGen,
@@ -601,79 +580,6 @@ final class FDConvSession: @unchecked Sendable {
         }
         if !isWaitingForDownload { session.endActivity() }
         session.refreshContentsFromDatabase()
-    }
-
-    /// Replays rows, attachments, and metadata edits queued while opening into `session` (`sdb`) when falling back to
-    /// today's path (step 3, commit 3.6; Ato 5757 M2).
-    private func replayQueuedWorkOnTodaysPath(_ work: [OpeningWork], into session: ConversationSession) {
-        let queuedRows = tail
-        var queuedFiles: [Row.ID: [RichEditorView.Object.Attachment]] = [:]
-        var describes: [(ConversationInfo, Data?)] = []
-        for item in work {
-            switch item {
-            case let .writeRow(row, files): queuedFiles[row.objectId] = files
-            case let .describe(change, iconPicture, _): describes.append((change, iconPicture))
-            }
-        }
-        if let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: work) {
-            ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
-        }
-        let queuedPending = pending
-        tail.removeAll()
-        tailAttachments.removeAll()
-        pending.removeAll()
-
-        session.leaveConversationFile(self)
-
-        if !describes.isEmpty || sdb.conversationWith(identifier: conversationId) == nil,
-           let base = sdb.conversationWith(identifier: conversationId) ?? ConversationManager.shared.conversation(identifier: conversationId)?.copy()
-        {
-            var changed = false
-            for (change, iconPicture) in describes {
-                if let title = change.title {
-                    base.update(\.title, to: title)
-                    changed = true
-                }
-                if let icon = change.icon {
-                    switch icon {
-                    case let .emoji(emoji): base.update(\.icon, to: ConversationIcon.data(emoji: emoji))
-                    case .attachment: base.update(\.icon, to: iconPicture ?? Data())
-                    case .removed: base.update(\.icon, to: Data())
-                    }
-                    changed = true
-                }
-                if let isFavorite = change.isFavorite {
-                    base.update(\.isFavorite, to: isFavorite)
-                    changed = true
-                }
-                if let autoRename = change.autoRename {
-                    base.update(\.shouldAutoRename, to: autoRename)
-                    changed = true
-                }
-            }
-            if changed || sdb.conversationWith(identifier: conversationId) == nil {
-                sdb.conversationUpdate(object: base)
-                ConversationManager.shared.scanAll()
-            }
-        }
-
-        var replayedAny = false
-        for row in queuedRows {
-            let files: [RichEditorView.Object.Attachment]
-            if let writtenFiles = queuedFiles[row.objectId] {
-                files = writtenFiles
-            } else if let entry = queuedPending[row.objectId] {
-                files = entry.files
-            } else {
-                continue
-            }
-            session.replayRowFromEngine(row, attachments: files)
-            replayedAny = true
-        }
-        if replayedAny {
-            session.save()
-            session.notifyMessagesDidChange()
-        }
     }
 
     /// Waits until the package is open (at once when it is), or until the awaiting task is cancelled (step 3, commit
@@ -853,10 +759,12 @@ final class FDConvSession: @unchecked Sendable {
         }
         self.watcher = watcher
         watcher.start()
+        store.ownFilePresenter = watcher.filePresenter
     }
 
     deinit {
         closedState.withLock { $0 = true }
+        store.ownFilePresenter = nil
         watcher?.stop()
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
         if let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: afterOpening) {
@@ -1083,6 +991,7 @@ final class FDConvSession: @unchecked Sendable {
         if !isOpening, openError == nil {
             let shows = displayed.contains { $0.role == .user || $0.role == .assistant }
             Self.shownMessages.withLock { $0[conversationId.lowercased()] = shows }
+            ConversationManager.shared.files.updateHasChatMessages(conversationId, hasChatMessages: shows)
         }
         session?.showRows(displayed, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
     }
@@ -1233,12 +1142,18 @@ final class FDConvSession: @unchecked Sendable {
     /// `addAttachments` on this path: the files of a row not in the file yet, written with it.
     func addAttachments(_ objects: [RichEditorView.Object.Attachment], to row: Row) {
         Self.onMain { [self] in
-            guard pending[row.objectId] != nil else {
-                return Logger.app.errorFile("[KWWK] attachments for row \(row.objectId), which is in the file already, are not kept")
+            if pending[row.objectId] != nil {
+                pending[row.objectId]?.files += objects
+                tailAttachments[row.objectId, default: []] += displayAttachments(objects, rowId: row.objectId, creation: row.creation)
+                show()
+                return
             }
-            pending[row.objectId]?.files += objects
-            tailAttachments[row.objectId, default: []] += displayAttachments(objects, rowId: row.objectId, creation: row.creation)
-            show()
+            if row.role == .toolHint, tail.contains(where: { $0.objectId == row.objectId }) {
+                tailAttachments[row.objectId, default: []] += displayAttachments(objects, rowId: row.objectId, creation: row.creation)
+                show()
+                return
+            }
+            Logger.app.errorFile("[KWWK] attachments for row \(row.objectId), which is in the file already, are not kept")
         }
     }
 
@@ -1302,8 +1217,9 @@ final class FDConvSession: @unchecked Sendable {
         if dropUnwritten(messageIdentifier) { return show() }
         guard store.tree.entry(id: messageIdentifier) != nil else { return Logger.app.errorFile("[KWWK] delete: no record \(messageIdentifier)") }
         var ids: Set<String> = [messageIdentifier]
-        if let index = baseRows.firstIndex(where: { $0.objectId == messageIdentifier }) {
-            for row in baseRows[..<index].reversed() {
+        let allRows = baseRows + tail
+        if let index = allRows.firstIndex(where: { $0.objectId == messageIdentifier }) {
+            for row in allRows[..<index].reversed() {
                 guard row.role.isSupplementKind else { break }
                 if store.tree.entry(id: row.objectId) != nil { ids.insert(row.objectId) }
             }
@@ -1359,8 +1275,9 @@ final class FDConvSession: @unchecked Sendable {
         }
         guard store.tree.entry(id: messageIdentifier) != nil else { return Logger.app.errorFile("[KWWK] delete and after: no record \(messageIdentifier)") }
         var before: Set<String> = []
-        if let index = baseRows.firstIndex(where: { $0.objectId == messageIdentifier }) {
-            for row in baseRows[..<index].reversed() {
+        let allRows = baseRows + tail
+        if let index = allRows.firstIndex(where: { $0.objectId == messageIdentifier }) {
+            for row in allRows[..<index].reversed() {
                 guard row.role.isSupplementKind else { break }
                 if store.tree.entry(id: row.objectId) != nil { before.insert(row.objectId) }
             }
@@ -1479,6 +1396,7 @@ final class FDConvSession: @unchecked Sendable {
             afterOpening = []
             resumeOpenWaiters()
         }
+        store.ownFilePresenter = nil
         watcher?.stop()
         store.close()
         ConversationManager.shared.files.clearLocalInfoPending(conversationId)
@@ -1488,10 +1406,6 @@ final class FDConvSession: @unchecked Sendable {
     /// Removes a conversation's package (deleting the conversation), coordinated and off the main thread
     /// (`DataAreaFiles.remove`). Tests stand in for it to check the order of a delete.
     static var removePackage: (URL) throws -> Void = { try DataAreaFiles.remove($0) }
-
-    /// Marks a conversation's row deleted (deleting the conversation), throwing when it cannot (review of commit 8, L4).
-    /// Tests stand in for it to make it fail.
-    static var markConversationRemoved: (Conversation.ID) throws -> Void = { try sdb.conversationMarkRemoved(conversationWith: $0) }
 
     /// The list of the conversations being deleted (`FDConvStore.pendingDeletions`), in the root.
     static func pendingDeletionsURL(root: URL) -> URL { FDConvStore.pendingDeletionsURL(root: root) }
@@ -1521,8 +1435,7 @@ final class FDConvSession: @unchecked Sendable {
     /// the rows decide nothing there, except for an entry step 2 listed before its row was marked.
     @discardableResult
     static func removeDeletedPackages(storage: (any LegacyDatabaseReading)? = nil) -> [URL] {
-        let resolvedStorage: any LegacyDatabaseReading = storage
-            ?? (ConversationSessionManager.usesConversationFile() ? legacyDB : sdb)
+        let resolvedStorage: any LegacyDatabaseReading = storage ?? legacyDB
         let manager = FileManager.default
         let root: URL
         do { root = try packageRoot() } catch {
@@ -2752,7 +2665,7 @@ final class FDConvSession: @unchecked Sendable {
     // MARK: Helpers
 
     private static func hasReceived(_ reply: KWWKAI.AssistantMessage) -> Bool {
-        !text(of: reply.content).isEmpty || !thinking(of: reply.content).isEmpty
+        text(of: reply.content).nilIfEmpty != nil || thinking(of: reply.content).nilIfEmpty != nil
     }
 
     static func text(of content: [KWWKAI.AssistantBlock]) -> String {

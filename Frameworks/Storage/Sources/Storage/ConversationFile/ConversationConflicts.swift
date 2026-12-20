@@ -132,6 +132,10 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
     /// How many times the package was looked at (tests).
     public var looks: Int { state.withLock { $0.looks } }
 
+    /// The active `NSFilePresenter` registered for this package, if watching. Callers that own this package pass it to
+    /// `NSFileCoordinator(filePresenter:)` so their own coordinated writes avoid self-relinquishment and self-read loops.
+    public var filePresenter: (any NSFilePresenter)? { state.withLock { $0.presenter } }
+
     /// Starts watching, and looks at the package once (versions that came while it was closed). Registration runs off
     /// the main thread via `DataAreaFilePresenterRegistry`; a follow-up `check()` after registration catches any write
     /// that arrived while registering.
@@ -176,10 +180,10 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
     }
 
     private func look() {
-        let stopped = state.withLock { state -> Bool in
+        let (stopped, presenter) = state.withLock { state -> (Bool, PackagePresenter?) in
             state.scheduled = false
             state.looks += 1
-            return state.stopped
+            return (state.stopped, state.presenter)
         }
         guard !stopped else { return }
         if let versions {
@@ -189,7 +193,7 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         }
         guard FDConvStore.packageStatus(of: package) == .downloaded else { return }
         do {
-            let data = try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
+            let data = try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package), filePresenter: presenter)
             guard !state.withLock({ $0.stopped }) else { return }
             changed(ConversationFileContents.parse(data))
         } catch {

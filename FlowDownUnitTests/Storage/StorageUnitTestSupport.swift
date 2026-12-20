@@ -28,8 +28,11 @@ enum StorageUnitTestSupport {
         try body(Storage.makeForTesting(databaseDir: dir))
     }
 
+    typealias BlobPair = (message: String, attachment: String, blobs: [Data])
+    static let blobSize = 128 * 1024
+
     static func randomBytes(_ count: Int) -> Data { Data((0 ..< count).map { _ in UInt8.random(in: .min ... .max) }) }
-    static func randomBlobs(size: Int = RemovedContentFixture.blobSize, count: Int = 3) -> [Data] { (0 ..< count).map { _ in randomBytes(size) } }
+    static func randomBlobs(size: Int = blobSize, count: Int = 3) -> [Data] { (0 ..< count).map { _ in randomBytes(size) } }
     static func makeCloudModel(id: String = "synced-model", token: String = "synced-token") -> CloudModel {
         CloudModel(deviceId: Storage.deviceId, model_identifier: id, endpoint: "https://example.com/v1/chat/completions", token: token)
     }
@@ -46,7 +49,7 @@ enum StorageUnitTestSupport {
         try await withCheckedContinuation { cont in target.importDatabase(from: archive) { cont.resume(returning: $0) } }.get()
     }
 
-    static func addBlobMessage(to convID: String, title: String, document: String? = nil, rich: Bool = false, in storage: Storage) -> (RemovedContentFixture.Pair, Attachment) {
+    static func addBlobMessage(to convID: String, title: String, document: String? = nil, rich: Bool = false, in storage: Storage) -> (BlobPair, Attachment) {
         let blobs = randomBlobs()
         let doc = document ?? "\(title) document"
         let msg = storage.makeMessage(with: convID) {
@@ -173,201 +176,30 @@ enum SQLiteProbe {
     }
 }
 
-final class SyncTestEnv {
+enum LegacyCloudKitTestRecord {
     static let zoneID = CKRecordZone.ID(zoneName: "FlowDownSync", ownerName: CKCurrentUserDefaultName)
     static let recordType: CKRecord.RecordType = "SyncObject"
 
-    let directory: URL
-    let storage: Storage
-    let engine: SyncEngine
-    let mock: MockSyncEngine
-    private let ownsDirectory: Bool
-
-    init(directory existing: URL? = nil, storage existingStorage: Storage? = nil) throws {
-        ownsDirectory = existingStorage == nil && existing == nil
-        directory = try existingStorage?.databaseDir ?? existing ?? StorageUnitTestSupport.makeTempDir("SyncTests")
-        storage = try existingStorage ?? Storage.makeForTesting(databaseDir: directory)
-        let id = "iCloud.wiki.qaq.flowdown.tests.\(UUID().uuidString)"
-        engine = SyncEngine(storage: storage, containerIdentifier: id, mode: .mock, automaticallySync: false)
-        mock = Self.makeMock(engine: engine, containerID: id)
+    static func recordName(objectId: String, tableName: String) -> String {
+        "\(objectId)\(SyncSettings.ckRecordIDSeparator)\(tableName)"
     }
 
-    func tearDown() { if ownsDirectory { try? FileManager.default.removeItem(at: directory) } }
-    static func with(isolation: isolated (any Actor)? = #isolation, _ body: (SyncTestEnv) async throws -> Void) async throws {
-        let env = try SyncTestEnv()
-        defer { env.tearDown() }
-        try await body(env)
+    static func recordID(_ recordName: String) -> CKRecord.ID {
+        CKRecord.ID(recordName: recordName, zoneID: zoneID)
     }
-    static func makeMock(engine: SyncEngine, containerID: String = "iCloud.wiki.qaq.flowdown.tests.\(UUID().uuidString)") -> MockSyncEngine {
-        MockSyncEngine(database: MockCloudContainer.createContainer(identifier: containerID).privateCloudDatabase, parentSyncEngine: engine, state: MockSyncEngineState(), delegate: engine)
-    }
-    static func recordName(objectId: String, tableName: String) -> String { "\(objectId)\(UploadQueue.CKRecordIDSeparator)\(tableName)" }
-    static func recordID(_ recordName: String) -> CKRecord.ID { CKRecord.ID(recordName: recordName, zoneID: zoneID) }
-    static func recordID(objectId: String, tableName: String) -> CKRecord.ID { recordID(recordName(objectId: objectId, tableName: tableName)) }
-    static func objectId(of recordID: CKRecord.ID) -> String? { UploadQueue.parseCKRecordID(recordID.recordName)?.objectId }
-    static func metadata(recordName: String) -> SyncMetadata { SyncMetadata(record: CKRecord(recordType: recordType, recordID: recordID(recordName))) }
-    static func findMetadata(recordName: String, in storage: Storage) throws -> SyncMetadata? {
-        try storage.findSyncMetadata(zoneName: zoneID.zoneName, ownerName: zoneID.ownerName, recordName: recordName)
-    }
-    static func sentSaveRecordID(queueId: UploadQueue.ID, objectId: String) -> CKRecord.ID {
-        recordID("\(queueId)\(SyncEngine.CKRecordSentQueueIdSeparator)\(objectId)\(SyncEngine.CKRecordSentQueueIdSeparator)\(Storage.deviceId)")
-    }
+
     static func serverRecord(recordName: String, payload: Data?, modifiedMilliseconds: Int64) -> CKRecord {
         let record = CKRecord(recordType: recordType, recordID: recordID(recordName))
         record.encryptedValues["payload"] = payload
         record.lastModifiedMilliseconds = modifiedMilliseconds
         return record
     }
+
     static func serverRecord(for object: any Syncable, tableName: String, modifiedDeltaMs: Int64 = 0) throws -> CKRecord {
-        serverRecord(recordName: recordName(objectId: object.objectId, tableName: tableName), payload: try object.encodePayload(), modifiedMilliseconds: object.modified.millisecondsSince1970 + modifiedDeltaMs)
-    }
-    func nextBatch(using overrideMock: MockSyncEngine? = nil) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        await engine.nextRecordZoneChangeBatch(reason: .manual, options: CKSyncEngine.SendChangesOptions(), syncEngine: overrideMock ?? mock)
-    }
-    func nextBatchForQueue(_ queue: [UploadQueue], deletionsAsSaves: Bool = false, freshMock: Bool = false) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        let target = freshMock ? Self.makeMock(engine: engine) : mock
-        target.state.add(pendingRecordZoneChanges: queue.map {
-            $0.changes == .delete && !deletionsAsSaves ? .deleteRecord(Self.recordID($0.ckRecordID)) : .saveRecord(Self.sentSaveRecordID(queueId: $0.id, objectId: $0.objectId))
-        })
-        return await nextBatch(using: target)
-    }
-    func fetch(modifications: [CKRecord] = [], deletions: [CKRecord.ID] = []) async {
-        await engine.handleEvent(.fetchedRecordZoneChanges(modifications: modifications, deletions: deletions.map { (recordID: $0, recordType: Self.recordType) }), syncEngine: mock)
-    }
-    func fetchRecordNames(modifications: [String] = [], deletions: [String] = []) async {
-        await fetch(modifications: modifications.map { CKRecord(recordType: Self.recordType, recordID: Self.recordID($0)) }, deletions: deletions.map(Self.recordID))
-    }
-    @discardableResult
-    static func markUploaded<T: Syncable>(_ object: T, in storage: Storage) throws -> String {
-        try storage.pendingUploadDequeueDeleted(by: [(objectId: object.objectId, tableName: T.tableName)])
-        let name = recordName(objectId: object.objectId, tableName: T.tableName)
-        try storage.syncMetadataUpdate([metadata(recordName: name)])
-        #expect(try storage.pendingUploadList(tables: [T.tableName]).allSatisfy { $0.objectId != object.objectId } && findMetadata(recordName: name, in: storage) != nil)
-        return name
-    }
-}
-
-struct StoredObjects {
-    var conversations: [String: Conversation] = [:]
-    var messages: [String: Message] = [:]
-    var attachments: [String: Attachment] = [:]
-    var contents: [String: Data] = [:]
-
-    static func load(from storage: Storage) throws -> StoredObjects {
-        let lastID = try #require(storage.pendingUploadList(tables: StorageUnitTestSupport.coreTables).map(\.id).max())
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        var result = StoredObjects()
-        for entry in storage.pendingUploadList(queueIds: Array(0 ... lastID), queryRealObject: true) {
-            result.contents["UploadQueue \(entry.id)"] = Data("\(entry.tableName) \(entry.objectId) \(entry.changes) \(entry.state) \(entry.failCount)".utf8)
-            let key = "\(entry.tableName) \(entry.objectId)"
-            if let obj = entry.realObject {
-                result.contents[key] = try encoder.encode(obj)
-                switch obj {
-                case let conv as Conversation: result.conversations[conv.objectId] = conv
-                case let msg as Message: result.messages[msg.objectId] = msg
-                case let att as Attachment: result.attachments[att.objectId] = att
-                default: Issue.record("no row for the queued upload of \(key)")
-                }
-            } else { Issue.record("no row for the queued upload of \(key)") }
-        }
-        return result
-    }
-}
-
-struct RemovedContentFixture {
-    typealias Pair = (message: String, attachment: String, blobs: [Data])
-    static let blobSize = 128 * 1024
-
-    let conversation: String
-    let inUse: Pair
-    let removed: Pair
-    let removedAttachmentPayload: Data
-    let removedConversation: String
-    let cascaded: Pair
-    let orphan: (conversation: String, pair: Pair)?
-
-    var expectedChanges: [String: UploadQueue.Changes] {
-        [
-            conversation: .insert, inUse.message: .insert, inUse.attachment: .insert,
-            removed.message: .delete, removed.attachment: .delete,
-            removedConversation: .delete, cascaded.message: .delete, cascaded.attachment: .delete,
-        ].merging(orphan.map { [$0.conversation: .delete, $0.pair.message: .insert, $0.pair.attachment: .insert] } ?? [:]) { _, new in new }
-    }
-
-    init(in storage: Storage, includeOrphan: Bool = false) throws {
-        conversation = storage.conversationMake { $0.update(\.title, to: "In use") }.id
-        inUse = StorageUnitTestSupport.addBlobMessage(to: conversation, title: "In use", rich: true, in: storage).0
-        let removedBuilt = StorageUnitTestSupport.addBlobMessage(to: conversation, title: "Removed", rich: true, in: storage)
-        removed = removedBuilt.0
-        removedAttachmentPayload = try removedBuilt.1.encodePayload()
-        storage.delete(messageIdentifier: removed.message)
-        removedConversation = storage.conversationMake { $0.update(\.title, to: "Removed") }.id
-        cascaded = StorageUnitTestSupport.addBlobMessage(to: removedConversation, title: "Cascaded", rich: true, in: storage).0
-        storage.conversationRemove(conversationWith: removedConversation)
-        if includeOrphan {
-            let conv = storage.conversationMake { $0.update(\.title, to: "Removed alone") }.id
-            storage.conversationRemove(conversationWith: conv)
-            orphan = (conv, StorageUnitTestSupport.addBlobMessage(to: conv, title: "Orphan", rich: true, in: storage).0)
-        } else {
-            orphan = nil
-        }
-        let objects = try StoredObjects.load(from: storage)
-        let expected = includeOrphan ? 4 : 3
-        #expect(objects.conversations.count == (includeOrphan ? 3 : 2) && objects.messages.count == expected && objects.attachments.count == expected && objects.messages.values.filter(\.removed).count == 2 && objects.attachments.values.filter(\.removed).count == 2)
-    }
-
-    func expectContentInUse(in storage: Storage) {
-        let (convs, msgs, atts) = (storage.conversationList(), storage.listMessages(within: conversation), storage.attachment(for: inUse.message))
-        #expect(convs.map(\.id) == [conversation] && convs.map(\.title) == ["In use"])
-        #expect(msgs.map(\.id) == [inUse.message] && msgs.map(\.document) == ["In use document"] && msgs.map(\.reasoningContent) == ["In use reasoning"] && msgs.map(\.metadata) == [Data("metadata".utf8)])
-        #expect(atts.map(\.id) == [inUse.attachment] && atts.map(\.representedDocument) == ["In use text"] && atts.map { [$0.data, $0.previewImageData, $0.imageRepresentation] } == [inUse.blobs])
-    }
-
-    func expectRemovedIdentityPreserved(between first: URL, and second: URL) throws {
-        for (table, cols) in [
-            ("Message", "objectId, deviceId, conversationId, creation, role, thinkingDuration, isThinkingFold, removed, modified"),
-            ("Attachment", "objectId, deviceId, messageId, type, name, storageSuffix, removed, creation, modified"),
-        ] {
-            let rows = try SQLiteProbe.dataRows("SELECT \(cols) FROM \(table) WHERE removed = 1 ORDER BY objectId", in: first)
-            #expect(try rows.count == 2 && rows == SQLiteProbe.dataRows("SELECT \(cols) FROM \(table) WHERE removed = 1 ORDER BY objectId", in: second))
-        }
-    }
-
-    func expectEmptiedRemovedRows(in storage: Storage) throws {
-        let objects = try StoredObjects.load(from: storage)
-        for id in [removed.message, cascaded.message] {
-            let msg = try #require(objects.messages[id])
-            var emptySearch = Message.WebSearchStatus()
-            emptySearch.id = msg.webSearchStatus.id
-            var emptyTool = Message.ToolStatus()
-            emptyTool.id = msg.toolStatus.id
-            #expect(msg.removed && msg.document.isEmpty && msg.reasoningContent.isEmpty && msg.documentNodes.isEmpty && msg.metadata == nil && msg.webSearchStatus == emptySearch && msg.toolStatus == emptyTool)
-        }
-        for id in [removed.attachment, cascaded.attachment] {
-            let att = try #require(objects.attachments[id])
-            #expect(att.removed && att.data.isEmpty && att.previewImageData.isEmpty && att.imageRepresentation.isEmpty && att.representedDocument.isEmpty)
-        }
-    }
-
-    func expectSavedPayloads(in batch: CKSyncEngine.RecordZoneChangeBatch) throws {
-        var blobs: [String: [Data]] = [:]
-        var docs: [String: String] = [:]
-        for record in batch.recordsToSave {
-            let payload = try #require(record.payloadData)
-            switch UploadQueue.parseCKRecordID(record.recordID.recordName)?.tableName {
-            case Attachment.tableName:
-                let att = try Attachment.decodePayload(payload)
-                #expect(!att.removed)
-                blobs[att.objectId] = [att.data, att.previewImageData, att.imageRepresentation]
-            case Message.tableName:
-                let msg = try Message.decodePayload(payload)
-                #expect(!msg.removed)
-                docs[msg.objectId] = msg.document
-            default: #expect(try !Conversation.decodePayload(payload).removed)
-            }
-        }
-        #expect(blobs == (orphan.map { [inUse.attachment: inUse.blobs, $0.pair.attachment: $0.pair.blobs] } ?? [inUse.attachment: inUse.blobs]))
-        #expect(docs == (orphan.map { [inUse.message: "In use document", $0.pair.message: "Orphan document"] } ?? [inUse.message: "In use document"]))
+        serverRecord(
+            recordName: recordName(objectId: object.objectId, tableName: tableName),
+            payload: try object.encodePayload(),
+            modifiedMilliseconds: object.modified.millisecondsSince1970 + modifiedDeltaMs,
+        )
     }
 }

@@ -20,9 +20,6 @@ struct ChatTemplate: Identifiable, Codable, Equatable {
 
 class ChatTemplateManager {
     static let shared = ChatTemplateManager()
-    private let legacyStoreKey = "ChatTemplates"
-    private let legacyMigrationFlagKey = "ChatTemplatesMigratedToStorage"
-    private var cancellables = Set<AnyCancellable>()
     let templateDataArea = ChatTemplateDataAreaBox()
     @Published private(set) var templates: OrderedDictionary<ChatTemplate.ID, ChatTemplate> = [:]
 
@@ -32,27 +29,11 @@ class ChatTemplateManager {
 
     private init() {
         reloadFromStorage()
-        migrateLegacyTemplatesIfNeeded()
-        Publishers.Merge(
-            NotificationCenter.default.publisher(for: SyncEngine.ChatTemplateChanged),
-            NotificationCenter.default.publisher(for: SyncEngine.LocalDataDeleted),
-        )
-        .debounce(for: .seconds(1), scheduler: RunLoop.main)
-        .sink { [weak self] _ in
-            guard !ConversationSessionManager.usesConversationFile() else { return }
-            self?.reloadFromStorage()
-        }
-        .store(in: &cancellables)
     }
 
     func addTemplate(_ template: ChatTemplate) {
         assert(Thread.isMainThread)
-        if usesDataAreaForTemplates {
-            addTemplateInDataArea(template)
-            return
-        }
-        sdb.templateSave(record: makeRecord(from: template, existing: nil, sortIndex: sdb.templateNextSortIndex()))
-        reloadFromStorage()
+        addTemplateInDataArea(template)
     }
 
     @discardableResult
@@ -70,14 +51,7 @@ class ChatTemplateManager {
     }
 
     func exportTemplateData(_ template: ChatTemplate) throws -> Data {
-        if usesDataAreaForTemplates {
-            return try exportTemplateFileDataInDataArea(template)
-        }
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .xml
-        let data = try encoder.encode(template)
-        _ = try PropertyListDecoder().decode(ChatTemplate.self, from: data)
-        return data
+        try exportTemplateFileDataInDataArea(template)
     }
 
     func template(for itemIdentifier: ChatTemplate.ID) -> ChatTemplate? {
@@ -87,78 +61,22 @@ class ChatTemplateManager {
 
     func update(_ template: ChatTemplate) {
         assert(Thread.isMainThread)
-        if usesDataAreaForTemplates {
-            updateTemplateInDataArea(template)
-            return
-        }
-        guard let record = sdb.template(with: template.id.uuidString) else { return addTemplate(template) }
-        sdb.templateSave(record: makeRecord(from: template, existing: record, sortIndex: record.sortIndex, shouldMarkModified: true))
-        reloadFromStorage()
+        updateTemplateInDataArea(template)
     }
 
     func remove(for itemIdentifier: ChatTemplate.ID) {
         assert(Thread.isMainThread)
-        if usesDataAreaForTemplates {
-            removeTemplateInDataArea(for: itemIdentifier)
-            return
-        }
-        sdb.templateMarkDelete(identifier: itemIdentifier.uuidString)
-        reloadFromStorage()
+        removeTemplateInDataArea(for: itemIdentifier)
     }
 
     func reorderTemplates(_ orderedIDs: [ChatTemplate.ID]) {
         assert(Thread.isMainThread)
         guard !orderedIDs.isEmpty else { return }
-        if usesDataAreaForTemplates {
-            reorderTemplatesInDataArea(orderedIDs)
-            return
-        }
-        sdb.templateReorder(orderedIDs.map(\.uuidString))
-        reloadFromStorage()
+        reorderTemplatesInDataArea(orderedIDs)
     }
 
     func reloadFromStorage() {
-        if usesDataAreaForTemplates {
-            reloadFromDataArea()
-            return
-        }
-        templates = OrderedDictionary(uniqueKeysWithValues: sdb.templateList().map(makeTemplate(from:)).map { ($0.id, $0) })
-        Logger.model.infoFile("loaded \(templates.count) chat templates from storage")
-    }
-
-    private func makeTemplate(from record: ChatTemplateRecord) -> ChatTemplate {
-        let identifier = UUID(uuidString: record.objectId) ?? UUID()
-        let template = ChatTemplate(id: identifier, name: record.name, avatar: record.avatar, prompt: record.prompt, inheritApplicationPrompt: record.inheritApplicationPrompt)
-        if identifier.uuidString != record.objectId {
-            sdb.templateSave(record: makeRecord(from: template, existing: record, sortIndex: record.sortIndex, shouldMarkModified: true))
-        }
-        return template
-    }
-
-    private func makeRecord(from template: ChatTemplate, existing: ChatTemplateRecord?, sortIndex: Double? = nil, creation: Date? = nil, shouldMarkModified: Bool = false) -> ChatTemplateRecord {
-        let record = ChatTemplateRecord(
-            deviceId: existing?.deviceId ?? Storage.deviceId, objectId: existing?.objectId ?? template.id.uuidString,
-            name: template.name, avatar: template.avatar, prompt: template.prompt, inheritApplicationPrompt: template.inheritApplicationPrompt,
-            sortIndex: sortIndex ?? existing?.sortIndex ?? sdb.templateNextSortIndex(), creation: creation ?? existing?.creation ?? Date.now,
-        )
-        if shouldMarkModified { record.markModified() }
-        return record
-    }
-
-    private func migrateLegacyTemplatesIfNeeded() {
-        guard !usesDataAreaForTemplates else { return }
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: legacyMigrationFlagKey) else { return }
-        defer {
-            defaults.set(true, forKey: legacyMigrationFlagKey)
-            defaults.removeObject(forKey: legacyStoreKey)
-        }
-        guard templates.isEmpty, let data = defaults.data(forKey: legacyStoreKey), !data.isEmpty,
-              let decoded = try? PropertyListDecoder().decode(OrderedDictionary<ChatTemplate.ID, ChatTemplate>.self, from: data), !decoded.isEmpty
-        else { return }
-        let now = Date.now
-        sdb.templateSave(records: decoded.values.enumerated().map { makeRecord(from: $1, existing: nil, sortIndex: Double($0), creation: now) })
-        reloadFromStorage()
+        reloadFromDataArea()
     }
 
     func createConversationFromTemplate(_ template: ChatTemplate) -> Conversation.ID {

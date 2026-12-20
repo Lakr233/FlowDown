@@ -324,39 +324,16 @@ final class WelcomeSyncPage: UIViewController {
 
     static func offersSync(supported: Bool, enabled: Bool, accountStatus: CKAccountStatus?) -> Bool { supported && !enabled && accountStatus == .available }
 
-    static func isOffered(timeout: Duration = .seconds(2)) async -> Bool {
+    static func isOffered(timeout _: Duration = .seconds(2)) async -> Bool {
         let env = ProcessInfo.processInfo.environment
         #if DEBUG
-            if let fixture = env[fixtureKey] { return offersSync(supported: true, enabled: SyncEngine.isSyncEnabled, accountStatus: fixture == "available" ? .available : nil) }
+            if let fixture = env[fixtureKey] { return offersSync(supported: true, enabled: SyncSettings.isSyncEnabled, accountStatus: fixture == "available" ? .available : nil) }
         #endif
-        guard !SyncEngine.isSyncEnabled, env["XCTestConfigurationFilePath"] == nil else { return false }
-        if ConversationSessionManager.usesConversationFile() {
-            let areaEnv = await Task.detached(priority: .userInitiated) {
-                FDConvDataArea.currentEnvironment(syncEnabled: true)
-            }.value
-            return areaEnv.ubiquityContainer != nil && areaEnv.ubiquityIdentityToken != nil
-        }
-        guard SyncEngine.isCloudSyncSupported else { return false }
-        let status = await accountStatus(timeout: timeout)
-        return offersSync(supported: SyncEngine.isCloudSyncSupported, enabled: SyncEngine.isSyncEnabled, accountStatus: status)
-    }
-
-    /// Unstructured tasks race the non-cancellable CloudKit call against the timeout.
-    private static func accountStatus(timeout: Duration) async -> CKAccountStatus? {
-        await withCheckedContinuation { continuation in
-            let pending = OSAllocatedUnfairLock<CheckedContinuation<CKAccountStatus?, Never>?>(initialState: continuation)
-            let resume: @Sendable (CKAccountStatus?) -> Void = { status in
-                pending.withLock { value in
-                    defer { value = nil }
-                    return value
-                }?.resume(returning: status)
-            }
-            Task { resume(try? await CKContainer(identifier: CloudKitConfig.containerIdentifier).accountStatus()) }
-            Task {
-                try? await Task.sleep(for: timeout)
-                resume(nil)
-            }
-        }
+        guard !SyncSettings.isSyncEnabled, env["XCTestConfigurationFilePath"] == nil else { return false }
+        let areaEnv = await Task.detached(priority: .userInitiated) {
+            FDConvDataArea.currentEnvironment(syncEnabled: true)
+        }.value
+        return areaEnv.ubiquityContainer != nil && areaEnv.ubiquityIdentityToken != nil
     }
 
     override func viewDidLoad() {
@@ -400,29 +377,15 @@ final class WelcomeSyncPage: UIViewController {
         navigationController?.setNavigationBarHidden(false, animated: animated)
     }
 
-    /// Enables iCloud Sync from onboarding. On the 6.0 path, delegates persistence and error rollback strictly to
-    /// `DataAreaSwitchCoordinator.shared.setSyncEnabled(true)` without pre-setting `SyncEngine.isSyncEnabled`
+    /// Enables iCloud Sync from onboarding, delegating persistence and error rollback strictly to
+    /// `DataAreaSwitchCoordinator.shared.setSyncEnabled(true)` without pre-setting `SyncSettings.isSyncEnabled`
     /// (Ato 5807 High 4).
     static func performEnableSync() async {
-        if ConversationSessionManager.usesConversationFile() {
-            _ = try? await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
-        } else {
-            SyncEngine.setSyncEnabled(true)
-            try? await syncEngine.stopSyncIfNeeded()
-            try? await syncEngine.reloadDataForcefully()
-        }
+        _ = try? await DataAreaSwitchCoordinator.shared.setSyncEnabled(true)
     }
 
     private func enableSync() {
-        if ConversationSessionManager.usesConversationFile() {
-            Task { await Self.performEnableSync() }
-        } else {
-            SyncEngine.setSyncEnabled(true)
-            Task {
-                try? await syncEngine.stopSyncIfNeeded()
-                try? await syncEngine.reloadDataForcefully()
-            }
-        }
+        Task { await Self.performEnableSync() }
         flow.showCaution(replacing: self)
     }
 }

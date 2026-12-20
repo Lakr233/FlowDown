@@ -112,15 +112,14 @@ struct DataAreaMainThreadTests {
         modelManager.insertCloudModel(model)
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalDelay = DataAreaFiles.coordinationDelay
         let originalProbe = DataAreaFiles.threadProbe
         let originalGuide = ConversationManager.shouldShowGuideMessage
         let probe = DataAreaNotes<Bool>()
 
+        await manager.files.resetAndStopReconciler()
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         ConversationManager.shouldShowGuideMessage = false
         DataAreaQueue.forbidsMainThreadWaits = true
         DataAreaFiles.coordinationDelay = 0.35
@@ -137,7 +136,6 @@ struct DataAreaMainThreadTests {
                 ConversationDataAreaSessionTests.close(id)
                 try? DataAreaQueue.conversation(id).run {}
             }
-            ConversationSessionManager.usesConversationFile = originalSwitch
             ConversationManager.shouldShowGuideMessage = originalGuide
             FDConvSession.packageRootSource = originalSource
             manager.files.reset()
@@ -344,7 +342,6 @@ struct DataAreaMainThreadTests {
 
         let manager = ConversationManager.shared
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalPrepare = ConversationManager.prepareDataAreaAtLaunch
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
 
@@ -357,7 +354,6 @@ struct DataAreaMainThreadTests {
                 }
             },
         )
-        ConversationSessionManager.usesConversationFile = { true }
         ConversationManager.prepareDataAreaAtLaunch = { _ = try prepareOnce() }
         DataAreaQueue.forbidsMainThreadWaits = true
         manager.files.reset()
@@ -380,7 +376,6 @@ struct DataAreaMainThreadTests {
             try? DataAreaQueue.conversation(conv2).run {}
             manager.setRichEditorObject(identifier: conv2, nil)
             ConversationManager.prepareDataAreaAtLaunch = originalPrepare
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             manager.files.activeReconciler?.stopAndWait()
             manager.files.reset()
@@ -481,20 +476,18 @@ struct DataAreaMainThreadTests {
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
         let originalHook = FDConvStore.beforePendingDeletionWrite
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
-
-        DataAreaQueue.slowMainThreadWait = 0.1
-        DataAreaQueue.slowMainThreadWaitObserver = { name, seconds in recorded.add((name, seconds)) }
-        FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
 
         let manager = ConversationManager.shared
+        DataAreaQueue.slowMainThreadWait = 0.1
+        DataAreaQueue.slowMainThreadWaitObserver = { name, seconds in recorded.add((name, seconds)) }
+        await manager.files.resetAndStopReconciler()
+        FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
+
         defer {
             DataAreaQueue.slowMainThreadWaitObserver = originalObserver
             DataAreaQueue.slowMainThreadWait = originalThreshold
             DataAreaQueue.forbidsMainThreadWaits = originalForbids
             FDConvStore.beforePendingDeletionWrite = originalHook
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             manager.files.reset()
             manager.scanAll()

@@ -50,16 +50,24 @@ enum STTest {
 
     @MainActor
     static func withConversation(title: String, messages: [(Message.Role, String, String)] = [], body: (Conversation) async throws -> Void) async throws {
-        let conversation = sdb.conversationMake { $0.update(\.title, to: title) }
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        let conversation = FlowDownTestContext.makeConversation(title: title) {
+            $0.update(\.shouldAutoRename, to: false)
+        }
         defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
         if !messages.isEmpty {
-            sdb.messagePut(messages: messages.map { role, doc, reasoning in
-                sdb.makeMessage(with: conversation.id) {
-                    $0.update(\.role, to: role)
+            let session = ConversationSessionManager.shared.session(for: conversation.id)
+            await session.waitUntilOpen()
+            for (role, doc, reasoning) in messages {
+                session.appendNewMessage(role: role) {
                     $0.update(\.document, to: doc)
                     if !reasoning.isEmpty { $0.update(\.reasoningContent, to: reasoning) }
                 }
-            })
+            }
+            session.save()
+            await FlowDownTestContext.flushConversation(conversation.id)
+        } else {
+            await FlowDownTestContext.flushConversation(conversation.id)
         }
         try await body(conversation)
     }

@@ -64,20 +64,10 @@ struct DataAreaMigrationReviewFixesTests {
     }
 
     @MainActor
-    private static func clearLegacyDBRows() {
-        ChatSelection.shared.select(.none)
-        for conv in sdb.conversationList() { sdb.conversationRemove(conversationWith: conv.id) }
-        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
-        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
-        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
-    }
-
-    @MainActor
     private final class AppTestHarness {
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origPrepare = ConversationManager.prepareDataAreaAtLaunch
-        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origSyncEnabled = SyncSettings.isSyncEnabled
         let origGuide = ConversationManager.shouldShowGuideMessage
         let origModelSecrets = ModelManager.shared.secretStore
         let origMCPSecrets = MCPService.shared.secretStore
@@ -88,8 +78,35 @@ struct DataAreaMigrationReviewFixesTests {
         let origThreadProbe = DataAreaFiles.threadProbe
         let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
 
+        private var legacyDBDir: URL?
+        private var legacyReader: LegacySQLiteReader?
+        private var previousEnv: AppEnvironment.Container?
+        private var hasSwappedEnv = false
+
         init() {
+            ChatSelection.shared.select(.none)
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+        }
+
+        @discardableResult
+        func seedAndInstallLegacyDB(in sandbox: Sandbox, _ seed: (Storage) throws -> Void) throws -> URL {
+            let dir = legacyDBDir ?? sandbox.folder.appendingPathComponent("LegacyDB-\(UUID().uuidString)", isDirectory: true)
+            legacyDBDir = dir
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            legacyReader?.close()
+            do {
+                let seeder = try Storage.makeForTesting(name: "LegacyReviewSeed", databaseDir: dir)
+                defer { seeder.closeForTesting() }
+                try seed(seeder)
+            }
+            let reader = LegacySQLiteReader(databaseDir: dir)
+            legacyReader = reader
+            let prev = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
+            if !hasSwappedEnv {
+                previousEnv = prev
+                hasSwappedEnv = true
+            }
+            return dir
         }
 
         func configureSandbox(
@@ -102,6 +119,13 @@ struct DataAreaMigrationReviewFixesTests {
         ) {
             let container = sandbox.container
             let directories = sandbox.directories
+            if !hasSwappedEnv {
+                let emptyDir = sandbox.folder.appendingPathComponent("EmptyLegacyDB-\(UUID().uuidString)", isDirectory: true)
+                let reader = LegacySQLiteReader(databaseDir: emptyDir)
+                legacyReader = reader
+                previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
+                hasSwappedEnv = true
+            }
             FDConvDataArea.resetForTesting()
             FDConvDataArea.directoriesProvider = { directories }
             FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
@@ -114,13 +138,12 @@ struct DataAreaMigrationReviewFixesTests {
                 )
             }
             FDConvSession.packageRootSource = .init(
-                resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                state: { FDConvDataArea.rootState(switchOn: true) },
+                resolve: { try FDConvDataArea.conversationsRoot() },
+                state: { FDConvDataArea.rootState() },
             )
             ConversationManager.prepareDataAreaAtLaunch = {
                 _ = try FDConvDataArea.prepare()
             }
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
@@ -130,7 +153,7 @@ struct DataAreaMigrationReviewFixesTests {
             DataMaintenance.localModelDirProvider = { localModelsDir }
             DataMaintenance.appGroupCloudModelsURL = { nil }
             DataMaintenance.evaluationDeleteHandler = {}
-            SyncEngine.setSyncEnabled(syncEnabled)
+            SyncSettings.setSyncEnabled(syncEnabled)
 
             DataAreaMigrationCoordinator.shared.configurationProvider = {
                 var cfg = DataAreaMigrationOrchestrator.Configuration()
@@ -147,7 +170,6 @@ struct DataAreaMigrationReviewFixesTests {
         }
 
         func restore() async {
-            sdb.traceStatements { _, _ in }
             DataAreaFiles.coordinationDelay = origDelay
             DataAreaFiles.threadProbe = origThreadProbe
             DataAreaQueue.forbidsMainThreadWaits = origForbids
@@ -163,9 +185,16 @@ struct DataAreaMigrationReviewFixesTests {
             DataAreaStorageQuotaTracker.shared.reset()
             DataMaintenance.resetHooksForTesting()
 
-            SyncEngine.setSyncEnabled(origSyncEnabled)
+            legacyReader?.close()
+            legacyReader = nil
+            if hasSwappedEnv {
+                AppEnvironment.restoreForTesting(previousEnv)
+                hasSwappedEnv = false
+                previousEnv = nil
+            }
+
+            SyncSettings.setSyncEnabled(origSyncEnabled)
             ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ConversationManager.prepareDataAreaAtLaunch = origPrepare
             ModelManager.shared.secretStore = origModelSecrets
@@ -174,7 +203,6 @@ struct DataAreaMigrationReviewFixesTests {
             ModelManager.ModelIdentifier.defaultModelForConversation = origDefaultModel
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
 
-            DataAreaMigrationReviewFixesTests.clearLegacyDBRows()
             ConversationManager.shared.scanAll()
             ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
             MCPService.shared.updateFromDatabase()
@@ -233,42 +261,40 @@ struct DataAreaMigrationReviewFixesTests {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("h1-l2-failed-lowercase") { sandbox in
             let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
             do {
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 harness.configureSandbox(sandbox, secretStore: secretStore)
 
-                let failedUpper = sdb.conversationMake {
-                    $0.update(\.title, to: "Failed Uppercase Chat")
+                var failedUpperId = ""
+                let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    let failedUpper = legacy.conversationMake {
+                        $0.update(\.title, to: "Failed Uppercase Chat")
+                    }
+                    failedUpperId = failedUpper.id
+                    let m1 = Message(deviceId: Storage.deviceId)
+                    m1.update(\.conversationId, to: failedUpper.id)
+                    m1.update(\.role, to: .user)
+                    m1.update(\.document, to: "User line in failed uppercase chat")
+                    legacy.messagePut(object: m1)
                 }
-                #expect(failedUpper.id != failedUpper.id.lowercased())
-                let m1 = Message(deviceId: Storage.deviceId)
-                m1.update(\.conversationId, to: failedUpper.id)
-                m1.update(\.role, to: .user)
-                m1.update(\.document, to: "User line in failed uppercase chat")
-                sdb.messagePut(object: m1)
+                #expect(failedUpperId != failedUpperId.lowercased())
 
                 struct ForcedFail: Error {}
+                let failedUpperLower = failedUpperId.lowercased()
                 DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
-                    if key.kind == .conversation, key.id.lowercased() == failedUpper.id.lowercased() {
+                    if key.kind == .conversation, key.id.lowercased() == failedUpperLower {
                         throw ForcedFail()
                     }
                 }
 
-                let mutatingSQL = DataAreaNotes<String>()
-                sdb.traceStatements { _, sql in
-                    let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                    if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE") {
-                        mutatingSQL.add(sql)
-                    }
-                }
+                let legacySnapshotBefore = Sandbox.snapshot(of: legacyDir)
 
                 DataAreaMigrationCoordinator.shared.startAtLaunch()
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
                 await DataAreaQueue.drainAllQueues()
                 if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
 
-                let lowerId = failedUpper.id.lowercased()
+                let lowerId = failedUpperLower
                 let session = ConversationSessionManager.shared.session(for: lowerId)
                 #expect(session.isReadOnlyMigrationFallback)
                 #expect(session.messages.contains { $0.document == "User line in failed uppercase chat" })
@@ -297,7 +323,7 @@ struct DataAreaMigrationReviewFixesTests {
                 #expect(!titles.contains(String(localized: "Compress to New Chat")))
                 #expect(!titles.contains(String(localized: "Generate Chat Template")))
 
-                #expect(mutatingSQL.all.isEmpty)
+                #expect(Sandbox.snapshot(of: legacyDir) == legacySnapshotBefore)
             } catch {
                 await harness.restore()
                 throw error
@@ -575,45 +601,44 @@ struct DataAreaMigrationReviewFixesTests {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("h4-duplicate-mid-migration") { sandbox in
             let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
             do {
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 harness.configureSandbox(sandbox, secretStore: secretStore)
 
-                let sourceConv = sdb.conversationMake {
-                    $0.update(\.title, to: "Source Unmigrated Chat")
-                    $0.update(\.shouldAutoRename, to: false)
-                }
-                #expect(sourceConv.id != sourceConv.id.lowercased())
-                let m1 = Message(deviceId: Storage.deviceId)
-                m1.update(\.conversationId, to: sourceConv.id)
-                m1.update(\.role, to: .user)
-                m1.update(\.document, to: "Original user turn before duplicate")
-                sdb.messagePut(object: m1)
-                let m2 = Message(deviceId: Storage.deviceId)
-                m2.update(\.conversationId, to: sourceConv.id)
-                m2.update(\.role, to: .assistant)
-                m2.update(\.document, to: "Original assistant turn before duplicate")
-                sdb.messagePut(object: m2)
+                var sourceConvId = ""
+                var failedConvId = ""
+                let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    let sourceConv = legacy.conversationMake {
+                        $0.update(\.title, to: "Source Unmigrated Chat")
+                        $0.update(\.shouldAutoRename, to: false)
+                    }
+                    sourceConvId = sourceConv.id
+                    let m1 = Message(deviceId: Storage.deviceId)
+                    m1.update(\.conversationId, to: sourceConv.id)
+                    m1.update(\.role, to: .user)
+                    m1.update(\.document, to: "Original user turn before duplicate")
+                    legacy.messagePut(object: m1)
+                    let m2 = Message(deviceId: Storage.deviceId)
+                    m2.update(\.conversationId, to: sourceConv.id)
+                    m2.update(\.role, to: .assistant)
+                    m2.update(\.document, to: "Original assistant turn before duplicate")
+                    legacy.messagePut(object: m2)
 
-                let failedConv = sdb.conversationMake {
-                    $0.update(\.title, to: "Failed Chat Cannot Duplicate")
+                    failedConvId = legacy.conversationMake {
+                        $0.update(\.title, to: "Failed Chat Cannot Duplicate")
+                    }.id
                 }
+                #expect(sourceConvId != sourceConvId.lowercased())
 
                 struct ForcedDupFail: Error {}
+                let failedLowerId = failedConvId.lowercased()
                 DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
-                    if key.kind == .conversation, key.id.lowercased() == failedConv.id.lowercased() {
+                    if key.kind == .conversation, key.id.lowercased() == failedLowerId {
                         throw ForcedDupFail()
                     }
                 }
 
-                let mutatingSQL = DataAreaNotes<String>()
-                sdb.traceStatements { _, sql in
-                    let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                    if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE") {
-                        mutatingSQL.add(sql)
-                    }
-                }
+                let legacySnapshotBefore = Sandbox.snapshot(of: legacyDir)
 
                 let mainThreadAccesses = DataAreaNotes<Bool>()
                 DataAreaQueue.forbidsMainThreadWaits = true
@@ -625,7 +650,7 @@ struct DataAreaMigrationReviewFixesTests {
                 if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
 
                 // Duplicate unmigrated conversation using canonical lowercase sidebar ID.
-                let sourceLowerId = sourceConv.id.lowercased()
+                let sourceLowerId = sourceConvId.lowercased()
                 let copyId = try #require(ConversationManager.shared.duplicateConversation(identifier: sourceLowerId))
                 await DataAreaQueue.drainAllQueues()
 
@@ -641,10 +666,9 @@ struct DataAreaMigrationReviewFixesTests {
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
                 await DataAreaQueue.drainAllQueues()
 
-                let failedLowerId = failedConv.id.lowercased()
                 #expect(DataAreaMigrationCoordinator.shared.isFailedConversation(failedLowerId))
                 #expect(ConversationManager.shared.duplicateConversation(identifier: failedLowerId) == nil)
-                #expect(mutatingSQL.all.isEmpty, "Duplicate in 6.0 must never write to Objects.db: \(mutatingSQL.all)")
+                #expect(Sandbox.snapshot(of: legacyDir) == legacySnapshotBefore, "Duplicate in 6.0 must never write to Objects.db")
             } catch {
                 DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
                 await harness.restore()
@@ -664,12 +688,11 @@ struct DataAreaMigrationReviewFixesTests {
         // + M4(1) (edit rollback on failed on-demand migration) + M5 (banner hidden in .smallFiles).
         try await Sandbox.withAsync("m1-m2-m4-m5") { sandbox in
             let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
             do {
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 harness.configureSandbox(sandbox, secretStore: secretStore)
 
-                let flakyConv = sdb.conversationMake { $0.update(\.title, to: "Original Stable Title") }
+                var flakyConvId = ""
                 let flakyModel = CloudModel(
                     deviceId: Storage.deviceId,
                     objectId: "abababab-abab-4bab-8bab-abababababab",
@@ -677,17 +700,22 @@ struct DataAreaMigrationReviewFixesTests {
                     endpoint: "https://flaky.example.com/v1/chat/completions",
                     name: "Flaky Model",
                 )
-                try sdb.cloudModelPut(flakyModel)
+                try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    flakyConvId = legacy.conversationMake { $0.update(\.title, to: "Original Stable Title") }.id
+                    try legacy.cloudModelPut(flakyModel)
+                }
 
                 struct FlakyError: Error {}
                 let convAttempts = OSAllocatedUnfairLock(initialState: 0)
                 let modelAttempts = OSAllocatedUnfairLock(initialState: 0)
+                let flakyConvLower = flakyConvId.lowercased()
+                let flakyModelLower = flakyModel.id.lowercased()
                 DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
-                    if key.kind == .conversation, key.id.lowercased() == flakyConv.id.lowercased() {
+                    if key.kind == .conversation, key.id.lowercased() == flakyConvLower {
                         convAttempts.withLock { $0 += 1 }
                         throw FlakyError()
                     }
-                    if key.kind == .model, key.id.lowercased() == flakyModel.id.lowercased() {
+                    if key.kind == .model, key.id.lowercased() == flakyModelLower {
                         modelAttempts.withLock { $0 += 1 }
                         throw FlakyError()
                     }
@@ -738,9 +766,13 @@ struct DataAreaMigrationReviewFixesTests {
                 #expect(events.all == ["gate-start", "gate-end", "reimport-done"])
 
                 // M4(1): Failed on-demand migration during edit reverts optimistic sidebar change!
-                let editFailConv = sdb.conversationMake { $0.update(\.title, to: "Keep Real Title") }
+                var editFailConvId = ""
+                try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    editFailConvId = legacy.conversationMake { $0.update(\.title, to: "Keep Real Title") }.id
+                }
+                let editFailLower = editFailConvId.lowercased()
                 DataAreaMigrationCoordinator.shared.itemFailureHook = { key in
-                    if key.kind == .conversation, key.id.lowercased() == editFailConv.id.lowercased() {
+                    if key.kind == .conversation, key.id.lowercased() == editFailLower {
                         throw FlakyError()
                     }
                 }
@@ -750,7 +782,6 @@ struct DataAreaMigrationReviewFixesTests {
                 DataAreaMigrationCoordinator.shared.startAtLaunch()
                 await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
 
-                let editFailLower = editFailConv.id.lowercased()
                 ConversationManager.shared.editConversation(identifier: editFailLower) {
                     $0.update(\.title, to: "Unpersisted Fake Title")
                 }
@@ -778,10 +809,9 @@ struct DataAreaMigrationReviewFixesTests {
             await harness.restore()
         }
 
-        // Part B: M3 — Read-only data area (newer format.json version) NEVER falls back to writable `.todaysPath`!
+        // Part B: M3 — Read-only data area (newer format.json version) opens legacy chat read-only with zero DB writes!
         try await Sandbox.withAsync("m3-readonly-area-no-db-write") { sandbox in
             let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
             do {
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 harness.configureSandbox(sandbox, secretStore: secretStore)
@@ -792,20 +822,18 @@ struct DataAreaMigrationReviewFixesTests {
                     to: sandbox.directories.localData.appendingPathComponent("format.json", isDirectory: false),
                 )
 
-                let legacyConv = sdb.conversationMake { $0.update(\.title, to: "Read-Only Area Legacy Chat") }
-                let msg = Message(deviceId: Storage.deviceId)
-                msg.update(\.conversationId, to: legacyConv.id)
-                msg.update(\.role, to: .user)
-                msg.update(\.document, to: "Visible read-only in newer-format area")
-                sdb.messagePut(object: msg)
-
-                let mutatingSQL = DataAreaNotes<String>()
-                sdb.traceStatements { _, sql in
-                    let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                    if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE") {
-                        mutatingSQL.add(sql)
-                    }
+                var legacyConvId = ""
+                let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    let legacyConv = legacy.conversationMake { $0.update(\.title, to: "Read-Only Area Legacy Chat") }
+                    legacyConvId = legacyConv.id
+                    let msg = Message(deviceId: Storage.deviceId)
+                    msg.update(\.conversationId, to: legacyConv.id)
+                    msg.update(\.role, to: .user)
+                    msg.update(\.document, to: "Visible read-only in newer-format area")
+                    legacy.messagePut(object: msg)
                 }
+
+                let legacySnapshotBefore = Sandbox.snapshot(of: legacyDir)
 
                 DataAreaMigrationCoordinator.shared.startAtLaunch()
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
@@ -814,7 +842,7 @@ struct DataAreaMigrationReviewFixesTests {
                 sandbox.track(area)
                 #expect(area.access == .readOnly(formatVersion: 99))
 
-                let lowerId = legacyConv.id.lowercased()
+                let lowerId = legacyConvId.lowercased()
                 let chatView = ChatView()
                 chatView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
                 chatView.use(conversation: lowerId)
@@ -822,7 +850,7 @@ struct DataAreaMigrationReviewFixesTests {
                 let session = ConversationSessionManager.shared.session(for: lowerId)
                 await session.waitUntilOpen()
 
-                #expect(session.isReadOnlyMigrationFallback, "Read-only data area must open legacy chat read-only, never writable .todaysPath")
+                #expect(session.isReadOnlyMigrationFallback, "Read-only data area must open legacy chat read-only")
                 #expect(session.messages.contains { $0.document == "Visible read-only in newer-format area" })
                 try await ConvTest.waitUntil(timeout: .seconds(3)) {
                     !chatView.migrationReadOnlyBanner.isHidden && !chatView.editor.isUserInteractionEnabled
@@ -835,7 +863,7 @@ struct DataAreaMigrationReviewFixesTests {
                 }
                 #expect(submitAccepted.withLock { $0 } == false)
                 session.save()
-                #expect(mutatingSQL.all.isEmpty, "Read-only data area must NEVER mutate Objects.db: \(mutatingSQL.all)")
+                #expect(Sandbox.snapshot(of: legacyDir) == legacySnapshotBefore, "Read-only data area must NEVER mutate Objects.db")
             } catch {
                 await harness.restore()
                 throw error

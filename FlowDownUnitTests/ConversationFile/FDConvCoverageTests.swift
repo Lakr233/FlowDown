@@ -160,7 +160,7 @@ struct FDConvCoverageTests {
     func `switching to another conversation mid-reply: the reply goes on and is written whole`() async throws {
         let script = Script([.held([Script.chunk(["role": "assistant", "content": "Hello"])], then: [Script.chunk(["content": " world"]), Script.chunk([:], finish: "stop"), Script.done])])
         try await S.run(script: script) { h in
-            let other = sdb.conversationMake { $0.update(\.title, to: "Other \(UUID().uuidString.prefix(6))") }
+            let other = FlowDownTestContext.makeConversation(title: "Other \(UUID().uuidString.prefix(6))")
             defer { ConversationManager.shared.deleteConversation(identifier: other.id) }
             let controller = UIViewController()
             let chatView = ChatView()

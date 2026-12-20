@@ -17,7 +17,7 @@ struct WideLayoutEdgeBlurTests {
         @Test @MainActor
         func wideLayout_chatPage_drawsOwnEdgeBlurs_withoutSystemBarOrHairline() async throws {
             try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-            let conversation = sdb.conversationMake { $0.update(\.title, to: "Edge Blur \(UUID().uuidString.prefix(8))") }
+            let conversation = FlowDownTestContext.makeConversation(title: "Edge Blur \(UUID().uuidString.prefix(8))")
             ConversationManager.shared.scanAll()
             defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
 

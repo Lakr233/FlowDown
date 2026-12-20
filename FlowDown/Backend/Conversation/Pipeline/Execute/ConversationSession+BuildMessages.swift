@@ -352,6 +352,7 @@ extension ConversationSession {
 
     func restorePreviousVersion(id versionID: String, for messageIdentifier: Message.ID) {
         if let engine { return engine.afterStopping { engine.selectBranch(versionID) } }
+        guard !isReadOnlyMigrationFallback else { return }
         cancelCurrentTask { [self] in
             guard let message = self.message(for: messageIdentifier), message.role == .assistant else { return }
             var versions = previousVersions(of: message)
@@ -363,7 +364,6 @@ extension ConversationSession {
             message.update(\.thinkingDuration, to: selected.thinkingDuration)
             encodeAdditionalInfoAndAttachToMessage(message, dic: [Self.versionCreatedAtMetadataKey: selected.createdAt.timeIntervalSince1970 * 1000.0])
             encodePreviousVersions(versions, on: message)
-            sdb.messagePut(messages: [message])
             notifyMessagesDidChange()
         }
     }

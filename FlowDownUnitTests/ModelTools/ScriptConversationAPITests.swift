@@ -451,44 +451,43 @@ struct ScriptConversationAPITests {
 struct ScriptConversationAPIStorageTests {
     init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
 
+    @MainActor
+    private func openDataAreaSession(title: String) async throws -> (Conversation, ConversationSession, FDConvStore) {
+        let conv = FlowDownTestContext.makeConversation(title: title)
+        let session = ConversationSessionManager.shared.session(for: conv.id)
+        await session.waitUntilOpen()
+        let store = try #require(session.engine?.store)
+        return (conv, session, store)
+    }
+
     @Test
     @MainActor
     func `the API reads only chat text and never sees deleted conversations`() async throws {
         let unique = UUID().uuidString
         let start = Date().addingTimeInterval(-600)
-        let kept = sdb.conversationMake { $0.update(\.title, to: "Kept \(unique)") }
-        let deleted = sdb.conversationMake { $0.update(\.title, to: "Deleted \(unique)") }
+        let (kept, keptSession, keptStore) = try await openDataAreaSession(title: "Kept \(unique)")
+        let (deleted, deletedSession, deletedStore) = try await openDataAreaSession(title: "Deleted \(unique)")
         defer { ConversationManager.shared.deleteConversation(identifier: kept.id) }
-        sdb.messagePut(messages: [
-            sdb.makeMessage(with: kept.id) {
-                $0.update(\.role, to: .user)
-                $0.update(\.creation, to: start)
-                $0.update(\.document, to: "price \(unique) is 39 per month")
-            },
-            sdb.makeMessage(with: kept.id) {
-                $0.update(\.role, to: .assistant)
-                $0.update(\.creation, to: start.addingTimeInterval(60))
-                $0.update(\.document, to: "Agreed on 39 \(unique)")
-                $0.update(\.reasoningContent, to: "hidden reasoning \(unique)")
-            },
-            sdb.makeMessage(with: kept.id) {
-                $0.update(\.role, to: .toolHint)
-                $0.update(\.creation, to: start.addingTimeInterval(120))
-                $0.update(\.document, to: "tool output \(unique)")
-            },
-            sdb.makeMessage(with: deleted.id) {
-                $0.update(\.role, to: .user)
-                $0.update(\.document, to: "price \(unique) is 99 per month")
-            },
+
+        let u1Id = FDConvStore.newId()
+        let a1Id = FDConvStore.newId()
+        let t1Id = FDConvStore.newId()
+        let removedId = FDConvStore.newId()
+        let startMs = ConversationTimestamp.milliseconds(of: start)
+        try keptStore.append([
+            FDConvStore.Record(id: u1Id, parentId: keptStore.tree.activeLeafId, body: .message(.user(PIUserMessage(content: .text("price \(unique) is 39 per month"), timestamp: startMs)))),
+            FDConvStore.Record(id: a1Id, parentId: u1Id, body: .message(.assistant(PIAssistantMessage(content: [.thinking(.init(thinking: "hidden reasoning \(unique)")), .text(.init(text: "Agreed on 39 \(unique)"))], api: "", provider: "", model: "", stopReason: "stop", timestamp: startMs + 60_000)))),
+            FDConvStore.Record(id: t1Id, parentId: a1Id, body: .message(.toolResult(PIToolResultMessage(toolCallId: "tc-1", toolName: "tool", content: [.text(.init(text: "tool output \(unique)"))], details: nil, isError: false, timestamp: startMs + 120_000)))),
+            FDConvStore.Record(id: removedId, parentId: t1Id, body: .message(.user(PIUserMessage(content: .text("price \(unique) was 59 before"), timestamp: startMs + 180_000)))),
         ])
-        let removedMessage = sdb.makeMessage(with: kept.id) {
-            $0.update(\.role, to: .user)
-            $0.update(\.creation, to: start.addingTimeInterval(180))
-            $0.update(\.document, to: "price \(unique) was 59 before")
-        }
-        sdb.messagePut(messages: [removedMessage])
-        sdb.delete(messageIdentifier: removedMessage.objectId)
+        try keptStore.erase([removedId])
+        keptSession.refreshContentsFromDatabase()
+        try deletedStore.append([
+            FDConvStore.Record(id: FDConvStore.newId(), parentId: deletedStore.tree.activeLeafId, body: .message(.user(PIUserMessage(content: .text("price \(unique) is 99 per month"), timestamp: startMs)))),
+        ])
+        deletedSession.refreshContentsFromDatabase()
         ConversationManager.shared.deleteConversation(identifier: deleted.id)
+        await FlowDownTestContext.flushConversation(kept.id)
 
         let texts = ConversationArchive.chatMessageTexts(in: kept.id)
         #expect(texts.map(\.role) == [.user, .assistant] && texts.last?.reasoningContent == "hidden reasoning \(unique)")
@@ -521,28 +520,36 @@ struct ScriptConversationAPIStorageTests {
         let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 / 60).rounded(.down) * 60 - 3600)
         let placeholder = String(localized: "Thinking finished without output any content.")
         let failure = "Provider returned 503 from https://api.example.com/v1/chat \(unique)-FAILED"
-        let conversation = sdb.conversationMake { $0.update(\.title, to: "Noise \(unique)") }
+        let (conversation, session, store) = try await openDataAreaSession(title: "Noise \(unique)")
         defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-        func message(_ role: Message.Role, minute: Double, _ document: String, reasoning: String = "") -> Message {
-            let made = sdb.makeMessage(with: conversation.id, skipSave: true) {
-                $0.update(\.role, to: role)
-                $0.update(\.document, to: document)
-                $0.update(\.reasoningContent, to: reasoning)
-            }
-            made.update(\.creation, to: start.addingTimeInterval(minute * 60))
-            return made
+
+        func ts(_ minute: Double) -> Int64 {
+            ConversationTimestamp.milliseconds(of: start.addingTimeInterval(minute * 60))
         }
-        let question = message(.user, minute: 0, "What is the price \(unique)?")
-        let toolOnly = message(.assistant, minute: 1, "")
-        let toolOutput = message(.toolHint, minute: 2, "tool output \(unique)")
-        let thoughtThenTool = message(.assistant, minute: 3, placeholder, reasoning: "pondering \(unique)")
-        let answer = message(.assistant, minute: 4, "It is 39 per month \(unique).")
-        let drawRequest = message(.user, minute: 5, "Draw it \(unique)")
-        let picture = message(.assistant, minute: 6, " \n")
-        let followUp = message(.user, minute: 7, "And per year \(unique)?")
-        let failed = message(.assistant, minute: 8, ReplyErrorDocument.document(for: failure))
-        sdb.messagePut(messages: [question, toolOnly, toolOutput, thoughtThenTool, answer, drawRequest, picture, followUp, failed])
-        _ = sdb.attachmentMake(with: picture.id) { $0.update(\.name, to: "chart.png") }
+        let ids = (0 ..< 9).map { _ in FDConvStore.newId() }
+        let parent0 = store.tree.activeLeafId
+        try store.append([
+            FDConvStore.Record(id: ids[0], parentId: parent0, body: .message(.user(PIUserMessage(content: .text("What is the price \(unique)?"), timestamp: ts(0))))),
+            FDConvStore.Record(id: ids[1], parentId: ids[0], body: .message(.assistant(PIAssistantMessage(content: [.text(.init(text: " "))], api: "", provider: "", model: "", stopReason: "stop", timestamp: ts(1))))),
+            FDConvStore.Record(id: ids[2], parentId: ids[1], body: .message(.toolResult(PIToolResultMessage(toolCallId: "tc-noise", toolName: "tool", content: [.text(.init(text: "tool output \(unique)"))], details: nil, isError: false, timestamp: ts(2))))),
+            FDConvStore.Record(id: ids[3], parentId: ids[2], body: .message(.assistant(PIAssistantMessage(content: [.thinking(.init(thinking: "pondering \(unique)"))], api: "", provider: "", model: "", stopReason: "stop", timestamp: ts(3), fd: MessageFD(placeholder: placeholder))))),
+            FDConvStore.Record(id: ids[4], parentId: ids[3], body: .message(.assistant(PIAssistantMessage(content: [.text(.init(text: "It is 39 per month \(unique)."))], api: "", provider: "", model: "", stopReason: "stop", timestamp: ts(4))))),
+            FDConvStore.Record(id: ids[5], parentId: ids[4], body: .message(.user(PIUserMessage(content: .text("Draw it \(unique)"), timestamp: ts(5))))),
+            FDConvStore.Record(id: ids[6], parentId: ids[5], body: .message(.assistant(PIAssistantMessage(content: [.text(.init(text: " \n")), .image(.init(data: "", mimeType: "image/png", fd: BlockFD(kind: "image", name: "chart.png", id: UUID().uuidString)))], api: "", provider: "", model: "", stopReason: "stop", timestamp: ts(6))))),
+            FDConvStore.Record(id: ids[7], parentId: ids[6], body: .message(.user(PIUserMessage(content: .text("And per year \(unique)?"), timestamp: ts(7))))),
+            FDConvStore.Record(id: ids[8], parentId: ids[7], body: .message(.assistant(PIAssistantMessage(content: [.text(.init(text: ReplyErrorDocument.document(for: failure)))], api: "", provider: "", model: "", stopReason: "error", errorMessage: failure, timestamp: ts(8))))),
+        ])
+        session.refreshContentsFromDatabase()
+        await FlowDownTestContext.flushConversation(conversation.id)
+
+        let question = try #require(session.message(for: ids[0]))
+        let toolOnly = try #require(session.message(for: ids[1]))
+        let thoughtThenTool = try #require(session.message(for: ids[3]))
+        let answer = try #require(session.message(for: ids[4]))
+        let drawRequest = try #require(session.message(for: ids[5]))
+        let picture = try #require(session.message(for: ids[6]))
+        let followUp = try #require(session.message(for: ids[7]))
+        let failed = try #require(session.message(for: ids[8]))
 
         let filter = ConversationArchive.hiddenReplies
         #expect(filter.failurePrefix == ReplyErrorDocument.prefix)
@@ -597,7 +604,7 @@ struct ScriptConversationAPIStorageTests {
 
         // Paging walks the same filtered transcript the full read returns.
         let digest = ConversationDigest(conversation: conversation, messages: shown)
-        let attachments = sdb.attachmentNames(forMessages: shown.map(\.id))
+        let attachments = ConversationArchive.attachmentNames(in: conversation.id, forMessages: shown.map(\.id))
         func page(offset: Int, length: Int) throws -> (value: [String: Any], slice: ConversationTextSlice) {
             let request = ScriptConversationAPI.ReadRequest(conversationID: conversation.id, mode: .paged, offset: offset, maxLength: length, includeReasoning: false)
             return try ScriptConversationAPI.readResult(digest: digest, messages: shown, attachmentNames: attachments, request: request)
@@ -642,21 +649,22 @@ struct ScriptConversationAPIStorageTests {
     func `one flowdown_script run searches, reads and lists around the current conversation and still reaches Objective-C`() async throws {
         let unique = UUID().uuidString
         try await ConvTest.withSession(title: "Current \(unique)") { current, session in
-            let neighbour = sdb.conversationMake { $0.update(\.title, to: "Pricing \(unique)") }
+            let (neighbour, neighbourSession, neighbourStore) = try await openDataAreaSession(title: "Pricing \(unique)")
             defer { ConversationManager.shared.deleteConversation(identifier: neighbour.id) }
             let start = Date().addingTimeInterval(-300)
-            let question = sdb.makeMessage(with: neighbour.id) {
-                $0.update(\.role, to: .user)
-                $0.update(\.creation, to: start)
-                $0.update(\.document, to: "我们定的价格是 每月 39 元 \(unique)")
-            }
-            let answer = sdb.makeMessage(with: neighbour.id) {
-                $0.update(\.role, to: .assistant)
-                $0.update(\.creation, to: start.addingTimeInterval(60))
-                $0.update(\.document, to: "好的，每月 39 元。")
-            }
-            sdb.messagePut(messages: [question, answer])
+            let startMs = ConversationTimestamp.milliseconds(of: start)
+            let qId = FDConvStore.newId()
+            let aId = FDConvStore.newId()
+            try neighbourStore.append([
+                FDConvStore.Record(id: qId, parentId: neighbourStore.tree.activeLeafId, body: .message(.user(PIUserMessage(content: .text("我们定的价格是 每月 39 元 \(unique)"), timestamp: startMs)))),
+                FDConvStore.Record(id: aId, parentId: qId, body: .message(.assistant(PIAssistantMessage(content: [.text(.init(text: "好的，每月 39 元。"))], api: "", provider: "", model: "", stopReason: "stop", timestamp: startMs + 60_000)))),
+            ])
+            neighbourSession.refreshContentsFromDatabase()
+            let question = try #require(neighbourSession.message(for: qId))
             ConvTest.append(session, .user, "去隔壁对话找一下我们定的价格 \(unique)")
+            session.save()
+            await FlowDownTestContext.flushConversation(neighbour.id)
+            await FlowDownTestContext.flushConversation(current.id)
 
             let tool = MTFlowDownScriptTool()
             let context = ModelToolContext(session: session, row: nil)
@@ -747,18 +755,30 @@ struct ScriptConversationAPIStorageTests {
     @MainActor
     func `a full page of quote and line break heavy text reaches the model whole, with its paging details after the reminder`() async throws {
         let unique = UUID().uuidString
-        let conversation = sdb.conversationMake { $0.update(\.title, to: "Quotes \(unique)") }
+        let (conversation, session, store) = try await openDataAreaSession(title: "Quotes \(unique)")
         defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
         let heavy = String(repeating: "\"\n\\\t", count: 9000)
         let start = Date().addingTimeInterval(-600)
-        let messages = (0 ..< 4).map { index in
-            sdb.makeMessage(with: conversation.id) {
-                $0.update(\.role, to: index % 2 == 0 ? .user : .assistant)
-                $0.update(\.creation, to: start.addingTimeInterval(Double(index) * 60))
-                $0.update(\.document, to: "\(index) \(unique)\n" + heavy)
+        let startMs = ConversationTimestamp.milliseconds(of: start)
+        var parentId = store.tree.activeLeafId
+        var expectedDocs: [String] = []
+        var records: [FDConvStore.Record] = []
+        for index in 0 ..< 4 {
+            let recId = FDConvStore.newId()
+            let doc = "\(index) \(unique)\n" + heavy
+            expectedDocs.append(doc)
+            let ms = startMs + Int64(index) * 60_000
+            let body: ConversationEntryBody = if index % 2 == 0 {
+                .message(.user(PIUserMessage(content: .text(doc), timestamp: ms)))
+            } else {
+                .message(.assistant(PIAssistantMessage(content: [.text(.init(text: doc))], api: "", provider: "", model: "", stopReason: "stop", timestamp: ms)))
             }
+            records.append(FDConvStore.Record(id: recId, parentId: parentId, body: body))
+            parentId = recId
         }
-        sdb.messagePut(messages: messages)
+        try store.append(records)
+        session.refreshContentsFromDatabase()
+        await FlowDownTestContext.flushConversation(conversation.id)
 
         let tool = MTFlowDownScriptTool()
         var offset = 0
@@ -788,7 +808,7 @@ struct ScriptConversationAPIStorageTests {
 
         // The pages join up to the very transcript a read of everything at once would cut them from.
         let stored = ConversationArchive.chatMessageTexts(in: conversation.id, includesReasoning: false, hidesEmptyAndFailedReplies: true)
-        #expect(stored.map(\.document) == messages.map(\.document))
+        #expect(stored.map(\.document) == expectedDocs)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
@@ -802,7 +822,7 @@ struct ScriptConversationAPIStorageTests {
     @MainActor
     func `in-app links never create a conversation, fill a draft, or send`() async throws {
         try await STTest.withNoGuideMessage {
-            let before = Set(sdb.conversationList().map(\.id))
+            let before = Set(ConversationManager.shared.snapshotActiveConversations().map(\.id))
             for raw in ["flowdown://new/Draft%20only", "flowdown://new", "flowdown://models/exchange?stage=handshake"] {
                 let url = try #require(URL(string: raw))
                 #expect(FlowDownLinkRouter.openInApp(url, referencingView: nil), "\(raw)")
@@ -810,11 +830,11 @@ struct ScriptConversationAPIStorageTests {
             let web = try #require(URL(string: "https://example.com"))
             #expect(!FlowDownLinkRouter.openInApp(web, referencingView: nil))
             try await Task.sleep(for: .seconds(1))
-            let after = sdb.conversationList()
+            let after = ConversationManager.shared.snapshotActiveConversations()
             #expect(Set(after.map(\.id)) == before)
             for conversation in after {
                 #expect(ConversationManager.shared.getRichEditorObject(identifier: conversation.id)?.text != "Draft only")
-                #expect(!sdb.listMessages(within: conversation.id).contains { $0.document == "Draft only" })
+                #expect(!ConversationManager.shared.message(within: conversation.id).contains { $0.document == "Draft only" })
             }
         }
     }

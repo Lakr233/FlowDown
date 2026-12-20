@@ -110,7 +110,6 @@ enum ConversationIcon {
 /// - Not-downloaded packages are listed with their local creation date and downloading state until their package arrives.
 /// - Pending local edits recorded in `Local/pending-info-edits.json` (Ato 5738 item 1) overlay the list across
 ///   relaunches until written to the downloaded package.
-/// - With `KWWKPathSwitch` off, none of this is in use and the database rows pass through unchanged.
 final class ConversationFileList: @unchecked Sendable {
     /// One indexed or locally created conversation in the list cache.
     struct Described: @unchecked Sendable {
@@ -287,9 +286,8 @@ final class ConversationFileList: @unchecked Sendable {
 
     /// The rows with what the index/files say over them (title, icon, favourite, auto-rename), the row-less indexed
     /// conversations added, and those with a deletion marker left out, newest first. Passes rows through unchanged when
-    /// the switch is off or no data area is in use.
+    /// no data area is in use.
     func merging(rows: [Conversation]) -> [Conversation] {
-        guard ConversationSessionManager.usesConversationFile() else { return rows }
         if Thread.isMainThread {
             let uncachedEmojis: Set<String> = lock.withLock {
                 guard inUse else { return [] }
@@ -459,6 +457,17 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// Updates the in-memory `hasChatMessages` flag for `id` immediately when an open session adds or deletes chat
+    /// messages, so context menus and empty-chat reuse stay accurate before the debounced index reconciler runs.
+    func updateHasChatMessages(_ id: String, hasChatMessages: Bool) {
+        lock.withLock {
+            let key = id.lowercased()
+            guard var described = entries[key], described.hasChatMessages != hasChatMessages else { return }
+            described.hasChatMessages = hasChatMessages
+            entries[key] = described
+        }
+    }
+
     /// `change` written to the file (or queued in `Local/pending-info-edits.json` when not downloaded) of `edited`.
     func changed(_ edited: Conversation, by change: ConversationInfo, pendingEdit: PendingConversationEdit? = nil) {
         lock.withLock {
@@ -532,13 +541,12 @@ final class ConversationFileList: @unchecked Sendable {
     }
 
     /// What the list knows of a conversation from the in-memory index cache: deleted (a marker or pending local
-    /// delete), there (indexed or created), or unknown (fall back to the database rows; always unknown when the switch
-    /// is off or no data area is in use). Never synchronously queries SQLite (Ato 5768 H4).
+    /// delete), there (indexed or created), or unknown (fall back to the legacy database overlay; always unknown when
+    /// no data area is in use). Never synchronously queries SQLite (Ato 5768 H4).
     enum Known { case deleted, described, unknown }
 
     func known(_ id: String) -> Known {
-        guard ConversationSessionManager.usesConversationFile() else { return .unknown }
-        return lock.withLock {
+        lock.withLock {
             let key = id.lowercased()
             guard inUse else { return .unknown }
             if isDeletedLocked(key) { return .deleted }
@@ -551,7 +559,6 @@ final class ConversationFileList: @unchecked Sendable {
     /// Shortcuts, and `ConversationManager.conversation(identifier:)`). Never synchronously queries SQLite and never
     /// triggers UIKit emoji drawing under `lock` or off the main thread (Ato 5768 H4).
     func conversation(for id: String, renderEmojiIcon: Bool = true) -> Conversation? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         let snapshot: (described: Described, pending: PendingConversationEdit?)? = lock.withLock {
             let key = id.lowercased()
             guard inUse, !isDeletedLocked(key), let cached = entries[key] else { return nil }
@@ -568,8 +575,7 @@ final class ConversationFileList: @unchecked Sendable {
 
     /// Whether the conversation's package is currently not downloaded from iCloud.
     func isDownloading(_ id: String) -> Bool {
-        guard ConversationSessionManager.usesConversationFile() else { return false }
-        return lock.withLock {
+        lock.withLock {
             guard inUse, let described = entries[id.lowercased()] else { return false }
             return !described.isDownloaded
         }
@@ -578,8 +584,7 @@ final class ConversationFileList: @unchecked Sendable {
     /// Whether the conversation has a real title (from its file, index, or a local pending edit) rather than a
     /// date-only placeholder while downloading.
     func hasKnownTitle(_ id: String) -> Bool {
-        guard ConversationSessionManager.usesConversationFile() else { return true }
-        return lock.withLock {
+        lock.withLock {
             let key = id.lowercased()
             guard inUse, let described = entries[key] else { return true }
             let effective = Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false)
@@ -589,8 +594,7 @@ final class ConversationFileList: @unchecked Sendable {
 
     /// Cached index entry metadata for `id`, if present (zero disk I/O).
     func entry(for id: String) -> Described? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
-        return lock.withLock {
+        lock.withLock {
             guard inUse else { return nil }
             let key = id.lowercased()
             guard !isDeletedLocked(key) else { return nil }
@@ -601,8 +605,7 @@ final class ConversationFileList: @unchecked Sendable {
     /// Thread-safe snapshot of all active (non-deleted) described entries with pending offline edits applied.
     /// Zero disk I/O and never touches `ConversationIndex.lock` or UIKit.
     func allDescribedEntries() -> [Described] {
-        guard ConversationSessionManager.usesConversationFile() else { return [] }
-        return lock.withLock {
+        lock.withLock {
             guard inUse else { return [] }
             return entries.values.compactMap { described in
                 guard !isDeletedLocked(described.id.lowercased()) else { return nil }
@@ -613,8 +616,7 @@ final class ConversationFileList: @unchecked Sendable {
 
     /// Lowercased IDs of active conversations that are downloaded and have been indexed in `index.sqlite`.
     func indexedConversationIds() -> Set<String> {
-        guard ConversationSessionManager.usesConversationFile() else { return [] }
-        return lock.withLock {
+        lock.withLock {
             guard inUse else { return [] }
             var ids: Set<String> = []
             for (key, described) in entries where !isDeletedLocked(key) && described.isIndexed {
@@ -627,7 +629,6 @@ final class ConversationFileList: @unchecked Sendable {
     /// Thread-safe fresh `Conversation` snapshots of all active data-area conversations (safe off-main; never mutates
     /// shared `Described.conversation` instances and never invokes UIKit off the main thread).
     func allConversationSnapshots(renderEmojiIcon: Bool = true) -> [Conversation] {
-        guard ConversationSessionManager.usesConversationFile() else { return [] }
         let snapshots: [(described: Described, pending: PendingConversationEdit?)] = lock.withLock {
             guard inUse else { return [] }
             return entries.values.compactMap { described in
@@ -649,7 +650,6 @@ final class ConversationFileList: @unchecked Sendable {
     /// Known relative package path for `id` (from the index or a `fdconv-pending:` placeholder id).
     func packagePath(for id: String) -> String? {
         if let fromPlaceholder = ConversationIndex.packagePath(fromPlaceholderId: id) { return fromPlaceholder }
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         return lock.withLock {
             guard inUse else { return nil }
             return entries[id.lowercased()]?.packagePath
@@ -659,8 +659,7 @@ final class ConversationFileList: @unchecked Sendable {
     /// Last-message preview from the index for `id`. `found == false` means the conversation is not in the index (caller
     /// falls back to pre-6.0 database rows).
     func lastMessagePreview(for id: String) -> (found: Bool, preview: String?) {
-        guard ConversationSessionManager.usesConversationFile() else { return (false, nil) }
-        return lock.withLock {
+        lock.withLock {
             let key = id.lowercased()
             guard inUse, let described = entries[key] else { return (false, nil) }
             if let preview = described.lastMessagePreview { return (true, preview) }
@@ -950,27 +949,23 @@ final class ConversationFileList: @unchecked Sendable {
 }
 
 extension ConversationManager {
-    /// The folder of conversations when it is a data area's (the switch on, step 3): conversations there keep their info
-    /// in their files, a new one gets no row, and a delete writes a deletion marker. Nil otherwise (switch off, or a
-    /// folder that is no data area's: step 2's rules), and while the data area is being opened (`isOpeningDataArea`):
-    /// the main thread never waits for that (step 3, commit 3.5).
+    /// The folder of conversations when a data area is registered and ready: conversations keep their info in their
+    /// files, a new one gets no legacy DB row, and a delete writes a deletion marker. Nil while the data area is being
+    /// opened (`isOpeningDataArea`) or unavailable; the main thread never waits for opening.
     func dataAreaConversationsRoot() -> URL? {
-        guard ConversationSessionManager.usesConversationFile(), let root = FDConvSession.packageRootWithoutWaiting(), DataAreaRegistry.area(containing: root) != nil else { return nil }
+        guard let root = FDConvSession.packageRootWithoutWaiting(), DataAreaRegistry.area(containing: root) != nil else { return nil }
         return root
     }
 
-    /// The data area is being opened (the launch, step 3, commit 3.5): with the switch on, the folder of conversations is
-    /// the data area's once it is open. A conversation made or changed meanwhile goes by the data area's rules, its file
+    /// The data area is being opened: a conversation made or changed meanwhile goes by the data area's rules, its file
     /// written on its queue, which waits there for the folder (`FDConvStore.describe`).
     var isOpeningDataArea: Bool {
-        ConversationSessionManager.usesConversationFile() && FDConvSession.rootState() == .opening
+        FDConvSession.rootState() == .opening
     }
 
-    /// True on the 6.0 path when no writable data area is ready and legacy `sdb` must never be written (data area
-    /// failed to open as `.unavailable`, or legacy `sdb` is strictly read-only; step 3, commit 8.1, Ato 5846 H1).
-    var isDataAreaUnavailableOrReadOnlyDB: Bool {
-        ConversationSessionManager.usesConversationFile()
-            && (FDConvSession.rootState() == .unavailable || legacyDB.isReadOnly)
+    /// True when no writable data area is ready or opening (for example, opening failed with `.unavailable`).
+    var isDataAreaUnavailable: Bool {
+        dataAreaConversationsRoot() == nil && !isOpeningDataArea
     }
 
     /// Opens the data area at launch (`FDConvDataArea.prepare`). Tests replace this to run the launch path against a
@@ -1020,9 +1015,8 @@ extension ConversationManager {
         }
     }
 
-    /// Active data area for conversations when `KWWKPathSwitch` is on (nil when switch off or non-data-area folder).
+    /// Active data area for conversations, if open.
     func activeDataAreaForConversations() -> (any DataArea)? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         if let root = FDConvSession.packageRootWithoutWaiting(), let area = DataAreaRegistry.area(containing: root) {
             return area
         }
@@ -1038,15 +1032,12 @@ extension ConversationManager {
         return copy
     }
 
-    /// Read-only legacy `sdb` conversation rows to overlay into `ConversationFileList.merging(rows:)`.
-    /// Retires normal legacy `sdb` rows once Phase 2 migration completes (`conversationsCompleted == true`),
+    /// Read-only legacy database conversation rows to overlay into `ConversationFileList.merging(rows:)`.
+    /// Retires normal legacy rows once Phase 2 migration completes (`conversationsCompleted == true`),
     /// keeping ONLY conversations in `failedItems` visible from read-only `Objects.db` (Ato 5817 item 2).
     /// When migration is active, normalizes legacy overlay IDs to canonical lowercase so `UITableViewDiffableDataSource`
     /// never flashes or loses selection as conversations move from read-only `Objects.db` to `.fdconv` packages.
     func legacyConversationRowsForOverlay() -> [Conversation] {
-        guard ConversationSessionManager.usesConversationFile() else {
-            return sdb.conversationList()
-        }
         guard let area = activeDataAreaForConversations() else {
             return legacyDB.conversationList()
         }
@@ -1063,49 +1054,42 @@ extension ConversationManager {
 
     /// Read-only fallback lookup of one legacy conversation row (respecting Phase 2 overlay retirement).
     func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
-        let usesFile = ConversationSessionManager.usesConversationFile()
         var normalizeId = false
-        if usesFile, let area = activeDataAreaForConversations() {
+        if let area = activeDataAreaForConversations() {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
             normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         }
-        let reader: any LegacyDatabaseReading = usesFile ? legacyDB : sdb
-        if let exact = reader.conversationWith(identifier: identifier) {
+        if let exact = legacyDB.conversationWith(identifier: identifier) {
             return normalizedLegacyOverlayRow(exact, normalizeId: normalizeId)
         }
         let lower = identifier.lowercased()
-        if let matched = reader.conversationList().first(where: { $0.id.lowercased() == lower }) {
+        if let matched = legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) {
             return normalizedLegacyOverlayRow(matched, normalizeId: normalizeId)
         }
         return nil
     }
 
     /// Resolves the exact conversation ID stored in the legacy database when `identifier` is allowed to read legacy rows
-    /// (5.x switch OFF, non-data-area folder, or an active/failed Phase 2 overlay row). Preserves original DB casing
-    /// even when the overlay row's ID was normalized to lowercase.
+    /// (non-data-area fallback or an active/failed Phase 2 overlay row). Preserves original DB casing even when the
+    /// overlay row's ID was normalized to lowercase.
     func legacyDatabaseConversationId(for identifier: Conversation.ID) -> Conversation.ID? {
-        let usesFile = ConversationSessionManager.usesConversationFile()
-        if usesFile, let area = activeDataAreaForConversations() {
+        if let area = activeDataAreaForConversations() {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
         }
-        let reader: any LegacyDatabaseReading = usesFile ? legacyDB : sdb
-        if let exact = reader.conversationWith(identifier: identifier) {
+        if let exact = legacyDB.conversationWith(identifier: identifier) {
             return exact.id
         }
         let lower = identifier.lowercased()
-        return reader.conversationList().first(where: { $0.id.lowercased() == lower })?.id
+        return legacyDB.conversationList().first(where: { $0.id.lowercased() == lower })?.id
     }
 
     /// Thread-safe snapshot of all active conversations (6.0 indexed/created data-area files merged with any allowed
-    /// legacy overlay rows, excluding deleted markers, sorted newest first; falls back to `sdb.conversationList()` on 5.x).
+    /// legacy overlay rows, excluding deleted markers, sorted newest first).
     func snapshotActiveConversations(renderEmojiIcon: Bool = true) -> [Conversation] {
-        guard ConversationSessionManager.usesConversationFile() else {
-            return sdb.conversationList()
-        }
         let fileSnapshots = files.allConversationSnapshots(renderEmojiIcon: renderEmojiIcon)
         let overlayRows = legacyConversationRowsForOverlay()
         if fileSnapshots.isEmpty, files.known("") == .unknown {
@@ -1399,12 +1383,15 @@ extension ConversationManager {
     /// thread waiting, and its metadata is recorded in the index asynchronously.
     func makeConversationInDataArea(root: URL?, _ block: Storage.ConversationMakeInitDataBlock?) -> Conversation {
         let now = ConversationTimestamp.milliseconds(of: Date())
-        let creation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
-        let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: creation)
+        let initialCreation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
+        let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
         let defaultTitle = String(localized: "Conversation")
         conversation.update(\.title, to: defaultTitle)
         if conversation.modelId?.isEmpty ?? true { conversation.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation) }
         block?(conversation)
+        let createdMs = ConversationTimestamp.milliseconds(of: conversation.creation)
+        let creation = Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000)
+        conversation.update(\.creation, to: creation)
         var info = ConversationInfo()
         var picture: Data?
         if conversation.title != defaultTitle { info.title = conversation.title }
@@ -1415,7 +1402,7 @@ extension ConversationManager {
         }
         if conversation.isFavorite { info.isFavorite = true }
         if !conversation.shouldAutoRename { info.autoRename = false }
-        let relPath = ConversationPackage.relativePath(conversationId: conversation.id, creationMilliseconds: now)
+        let relPath = ConversationPackage.relativePath(conversationId: conversation.id, creationMilliseconds: createdMs)
         let reconciler = files.activeReconciler
         let fileList = files
         let convId = conversation.id
@@ -1437,13 +1424,13 @@ extension ConversationManager {
             id: convId,
             originalId: convId,
             packagePath: relPath,
-            createdMs: now,
+            createdMs: createdMs,
             title: info.title,
             icon: info.icon,
             iconData: picture,
             isFavorite: info.isFavorite ?? false,
             autoRename: info.autoRename ?? true,
-            lastActivityMs: now,
+            lastActivityMs: createdMs,
             lastMessagePreview: nil,
             rowCount: 0,
             hasChatMessages: false,

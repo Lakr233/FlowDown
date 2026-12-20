@@ -101,9 +101,18 @@ public final class FDConvStore {
         var onReloadedFromFile: (@Sendable () -> Void)?
         var onReloadFailed: (@Sendable () -> Void)?
         var onAsyncWriteSucceeded: (@Sendable () -> Void)?
+        weak var ownFilePresenter: (any NSFilePresenter)?
     }
 
     private let runtimeState = OSAllocatedUnfairLock(initialState: RuntimeState())
+
+    /// The `NSFilePresenter` owned by this store's open `ConversationPackageWatcher`, if any. Passed to
+    /// `NSFileCoordinator(filePresenter:)` for the store's own reads and writes so `filecoordinationd` skips redundant
+    /// self-relinquishment and self-change notifications while keeping full coordination with foreign writers and iCloud.
+    public var ownFilePresenter: (any NSFilePresenter)? {
+        get { runtimeState.withLock { $0.ownFilePresenter } }
+        set { runtimeState.withLock { $0.ownFilePresenter = newValue } }
+    }
 
     /// Closed (`close()`): every write throws `StoreError.closed`.
     public var isClosed: Bool { runtimeState.withLock { $0.isClosed } }
@@ -405,7 +414,10 @@ public final class FDConvStore {
     public func synchronize() throws {
         guard !isClosed else { return }
         let url = jsonlURL
-        try fileWork("flush the file of conversation \(conversationId)") { try DataAreaFiles.synchronize(url) }
+        let storeRef = StoreBox(self)
+        try fileWork("flush the file of conversation \(conversationId)") {
+            try DataAreaFiles.synchronize(url, filePresenter: storeRef.store?.ownFilePresenter)
+        }
     }
 
     /// Opens the branch that ends at `leafId` (a leaf from `ConversationTree.branches(at:)` or `leafId(below:)`): a
@@ -1088,7 +1100,10 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
         try DataAreaRegistry.checkWritable(url)
-        try fileWork("store an attachment of conversation \(conversationId)") { try Self.writeAttachment(data, to: url) }
+        let storeRef = StoreBox(self)
+        try fileWork("store an attachment of conversation \(conversationId)") {
+            try Self.writeAttachment(data, to: url, filePresenter: storeRef.store?.ownFilePresenter)
+        }
         return name
     }
 
@@ -1102,14 +1117,15 @@ public final class FDConvStore {
         let name = ConversationAttachmentFile.fileName(for: data, type: type)
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: name)
         try DataAreaRegistry.checkWritable(url)
-        try await queue.perform { try Self.writeAttachment(data, to: url) }
+        let storeRef = StoreBox(self)
+        try await queue.perform { try Self.writeAttachment(data, to: url, filePresenter: storeRef.store?.ownFilePresenter) }
         guard !isClosed else { throw StoreError.closed(conversationId) }
         return name
     }
 
     /// An attachment file, in a coordinated write, unless a file of its name is there (names are content hashes).
-    private static func writeAttachment(_ data: Data, to url: URL) throws {
-        try DataAreaFiles.writing(url) { actual in
+    private static func writeAttachment(_ data: Data, to url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try DataAreaFiles.writing(url, filePresenter: filePresenter) { actual in
             let manager = FileManager.default
             guard !manager.fileExists(atPath: actual.path) else { return }
             try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1122,7 +1138,10 @@ public final class FDConvStore {
     public func attachmentData(_ fileName: String) -> Data? {
         guard !fileName.isEmpty, !fileName.contains("/") else { return nil }
         let url = ConversationPackage.attachmentURL(package: packageURL, fileName: fileName)
-        return try? queue.run("read an attachment of conversation \(conversationId)") { try DataAreaFiles.readIfPresent(url) }
+        let storeRef = StoreBox(self)
+        return try? queue.run("read an attachment of conversation \(conversationId)") {
+            try DataAreaFiles.readIfPresent(url, filePresenter: storeRef.store?.ownFilePresenter)
+        }
     }
 
     /// The bytes of attachment files of the package (step 3, commit 3.5): read on the conversation's queue, after every
@@ -1131,10 +1150,12 @@ public final class FDConvStore {
     public func loadAttachmentData(_ fileNames: Set<String>, completion: @escaping @Sendable ([String: Data]) -> Void) {
         let package = packageURL
         let names = fileNames.filter { !$0.isEmpty && !$0.contains("/") }
+        let storeRef = StoreBox(self)
         queue.enqueue {
+            let presenter = storeRef.store?.ownFilePresenter
             var found: [String: Data] = [:]
             for name in names.sorted() {
-                if let data = try? DataAreaFiles.readIfPresent(ConversationPackage.attachmentURL(package: package, fileName: name)) { found[name] = data }
+                if let data = try? DataAreaFiles.readIfPresent(ConversationPackage.attachmentURL(package: package, fileName: name), filePresenter: presenter) { found[name] = data }
             }
             completion(found)
         }
@@ -1279,6 +1300,9 @@ public final class FDConvStore {
                             throw StoreError.sessionMismatch(existing: ConversationFileContents.parse(existing ?? Data()).header?.id, expected: copy)
                         }
                         let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: source)))
+                        if let header = contents.header?.id, header.lowercased() != id {
+                            throw StoreError.sessionMismatch(existing: header, expected: id)
+                        }
                         made.making(package)
                         try copyPackage(source, to: package, jsonl: copiedContents(contents, as: copy, creation: copyCreation).serialized())
                         return contents
@@ -1570,7 +1594,10 @@ public final class FDConvStore {
     public func deletePackage() throws {
         close()
         let url = packageURL
-        try fileWork("remove the file of conversation \(conversationId)") { try DataAreaFiles.remove(url) }
+        let storeRef = StoreBox(self)
+        try fileWork("remove the file of conversation \(conversationId)") {
+            try DataAreaFiles.remove(url, filePresenter: storeRef.store?.ownFilePresenter)
+        }
     }
 
     // MARK: Internals
@@ -1686,7 +1713,10 @@ public final class FDConvStore {
             let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
             let line = try ConversationLine(encoding: entry)
             let url = jsonlURL
-            try queue.run("append to the file of conversation \(conversationId)") { try DataAreaFiles.append(entry, to: url) }
+            let storeRef = StoreBox(self)
+            try queue.run("append to the file of conversation \(conversationId)") {
+                try DataAreaFiles.append(entry, to: url, filePresenter: storeRef.store?.ownFilePresenter)
+            }
             remember(line)
             written.append(entry)
             writtenIds.insert(entry.id)
@@ -1734,9 +1764,10 @@ public final class FDConvStore {
         let entries = written
         let id = conversationId
         if queue.isCurrent {
+            let presenter = ownFilePresenter
             try prepare?(package)
             for entry in entries {
-                try DataAreaFiles.append(entry, to: url)
+                try DataAreaFiles.append(entry, to: url, filePresenter: presenter)
             }
         } else {
             let wasOnMain = Thread.isMainThread
@@ -1759,8 +1790,9 @@ public final class FDConvStore {
                             try prepare?(package)
                             prepared = true
                         }
+                        let presenter = storeRef.store?.ownFilePresenter
                         while appended < entries.count {
-                            try DataAreaFiles.append(entries[appended], to: url)
+                            try DataAreaFiles.append(entries[appended], to: url, filePresenter: presenter)
                             appended += 1
                         }
                         lastError = nil
@@ -1790,7 +1822,7 @@ public final class FDConvStore {
                     }
                     let diskContents: ConversationFileContents?
                     do {
-                        diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
+                        diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url, filePresenter: storeRef.store?.ownFilePresenter))
                     } catch {
                         Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after write failure: \(error)")
                         diskContents = nil
@@ -1865,9 +1897,11 @@ public final class FDConvStore {
         // Later records are later than these, whatever is written while the file is.
         latestMilliseconds = latest
         let entries = written
+        let storeRef = StoreBox(self)
         try await queue.perform {
+            let presenter = storeRef.store?.ownFilePresenter
             for entry in entries {
-                try DataAreaFiles.append(entry, to: url)
+                try DataAreaFiles.append(entry, to: url, filePresenter: presenter)
             }
         }
         guard !isClosed else { throw StoreError.closed(conversationId) }
@@ -1950,7 +1984,7 @@ public final class FDConvStore {
                 for attempt in 1 ... totalAttempts {
                     do {
                         if let hook = rules.beforeWrite { try hook(id, attempt) }
-                        try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+                        try DataAreaFiles.writing(url, options: .forReplacing, filePresenter: done.store?.ownFilePresenter) { actual in
                             let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
                             try DataAreaFiles.replaceItem(at: actual, with: erased)
                         }
@@ -1976,7 +2010,7 @@ public final class FDConvStore {
                         diskContents = nil
                     } else {
                         do {
-                            diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
+                            diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url, filePresenter: done.store?.ownFilePresenter))
                         } catch {
                             Logger.database.errorFile("[KWWK] reload from disk failed for conversation \(id) after erase failure: \(error)")
                             diskContents = nil
@@ -2015,8 +2049,9 @@ public final class FDConvStore {
             return
         }
         // Read, erased and written again in one coordinated write: a temporary file renamed over the jsonl.
+        let storeRef = StoreBox(self)
         let erased = try queue.run("erase records in the file of conversation \(conversationId)") {
-            try DataAreaFiles.writing(url, options: .forReplacing) { actual in
+            try DataAreaFiles.writing(url, options: .forReplacing, filePresenter: storeRef.store?.ownFilePresenter) { actual in
                 let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
                 try DataAreaFiles.replaceItem(at: actual, with: erased)
                 return erased
@@ -2048,7 +2083,7 @@ public final class FDConvStore {
             }
             let diskContents: ConversationFileContents?
             do {
-                diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url))
+                diskContents = try ConversationFileContents.parse(DataAreaFiles.read(url, filePresenter: store.ownFilePresenter))
             } catch {
                 Logger.database.errorFile("[KWWK] tail reload from disk failed for conversation \(id): \(error)")
                 diskContents = nil

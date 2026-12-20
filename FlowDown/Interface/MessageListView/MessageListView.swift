@@ -48,7 +48,8 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 self?.updateFromUpstreamPublisher(v1.0, v1.1, isLoading: v2, isExecuting: isExecuting, showsSteps: showsSteps)
             }
             .store(in: &sessionScopedCancellables)
-            session.userDidSendMessage.sink { [unowned self] _ in
+            session.userDidSendMessage.sink { [weak self] _ in
+                guard let self else { return }
                 pendingFocusMessageID = nil
                 isAutoScrollingToBottom = true
             }.store(in: &sessionScopedCancellables)

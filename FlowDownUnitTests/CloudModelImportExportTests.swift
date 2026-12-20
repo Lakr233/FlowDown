@@ -11,16 +11,17 @@ struct ImportExportRoundTripSuite {
     @MainActor
     private func resetEnvironment() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
+        for model in ModelManager.shared.cloudModels.value { ModelManager.shared.removeCloudModel(identifier: model.id) }
         for server in MCPService.shared.servers.value { MCPService.shared.remove(server.id) }
         for templateId in Array(ChatTemplateManager.shared.templates.keys) { ChatTemplateManager.shared.remove(for: templateId) }
+        await SmallFilesCoordinator.shared.waitForPendingWrites()
     }
 
     @Test
     @MainActor
     func `Cloud model .fdmodel export/import round-trip persists data`() async throws {
         try await resetEnvironment()
-        #expect(sdb.cloudModelList().isEmpty)
+        #expect(ModelManager.shared.cloudModels.value.isEmpty)
 
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("CloudModelRoundTrip-\(UUID().uuidString)")
@@ -35,18 +36,19 @@ struct ImportExportRoundTripSuite {
             bodyFields: #"{"foo":"bar","temperature":0.2}"#, context: .medium_64k, capabilities: [.visual, .tool],
             comment: "test-comment", name: "Test Model", response_format: .chatCompletions,
         )
-        try sdb.cloudModelPut(original)
-        #expect(sdb.cloudModelList().count == 1)
+        try ModelManager.shared.insertCloudModel(original)
+        #expect(ModelManager.shared.cloudModels.value.count == 1)
 
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .xml
         try encoder.encode(original).write(to: fileURL, options: .atomic)
 
-        sdb.cloudModelRemove(identifier: original.id)
-        #expect(sdb.cloudModelList().isEmpty)
+        ModelManager.shared.removeCloudModel(identifier: original.id)
+        #expect(ModelManager.shared.cloudModels.value.isEmpty)
 
         let imported = try ModelManager.shared.importCloudModel(at: fileURL)
-        #expect(imported.id != original.id && sdb.cloudModel(with: imported.id) != nil)
+        defer { ModelManager.shared.removeCloudModel(identifier: imported.id) }
+        #expect(imported.id != original.id && ModelManager.shared.cloudModel(identifier: imported.id) != nil)
         #expect(imported.deviceId == Storage.deviceId && imported.model_identifier == original.model_identifier)
         #expect(imported.endpoint == original.endpoint && imported.token == original.token)
         #expect(imported.headers == original.headers && imported.bodyFields == original.bodyFields)

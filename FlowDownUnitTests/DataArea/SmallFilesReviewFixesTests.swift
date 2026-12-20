@@ -122,11 +122,8 @@ struct SmallFilesReviewFixesTests {
         )
     }
 
-    @MainActor
-    private static func clearLegacyDBRows() {
-        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
-        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
-        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
+    private static func emptyLegacyReader(in sandbox: DataAreaSandbox) -> LegacySQLiteReader {
+        LegacySQLiteReader(databaseDir: sandbox.folder.appendingPathComponent("NoLegacyDB-\(UUID().uuidString)", isDirectory: true))
     }
 
     // MARK: Group 1 — High 1 + Low 2
@@ -140,20 +137,20 @@ struct SmallFilesReviewFixesTests {
             let spy = SpySyncKeychainBackend()
             let secretStore = SecretStore(backend: spy)
 
-            let origSwitch = ConversationSessionManager.usesConversationFile
             let origRootSource = FDConvSession.packageRootSource
             let origModelSecrets = ModelManager.shared.secretStore
             let origMCPSecrets = MCPService.shared.secretStore
-            Self.clearLegacyDBRows()
+            let emptyLegacy = Self.emptyLegacyReader(in: sandbox)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: emptyLegacy))
 
             FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .ready(area.conversationsURL) })
-            ConversationSessionManager.usesConversationFile = { true }
             await SmallFilesCoordinator.shared.activate(area: area, secretStore: secretStore)
             let cleanup: @MainActor () async -> Void = {
                 await SmallFilesCoordinator.shared.deactivate()
+                AppEnvironment.restoreForTesting(previousEnv)
+                emptyLegacy.close()
                 ModelManager.shared.secretStore = origModelSecrets
                 MCPService.shared.secretStore = origMCPSecrets
-                ConversationSessionManager.usesConversationFile = origSwitch
                 FDConvSession.packageRootSource = origRootSource
                 ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
                 MCPService.shared.updateFromDatabase()
@@ -365,7 +362,6 @@ struct SmallFilesReviewFixesTests {
             let oauthMemStore = MCPOAuthMemoryStore()
             let oauthMgr = MCPOAuthManager(store: oauthMemStore, presenter: MCPOAuthWebPresenter())
 
-            let origSwitch = ConversationSessionManager.usesConversationFile
             let origRootSource = FDConvSession.packageRootSource
             let origModelSecrets = ModelManager.shared.secretStore
             let origMCPSecrets = MCPService.shared.secretStore
@@ -373,17 +369,19 @@ struct SmallFilesReviewFixesTests {
             let origOAuth = MCPService.shared.oauth
             let origFactory = MCPService.shared.connectionFactory
             let origDefaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
-            Self.clearLegacyDBRows()
+            let emptyLegacy = Self.emptyLegacyReader(in: sandbox)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: emptyLegacy))
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
 
             let cleanup: @MainActor () async -> Void = {
                 await SmallFilesCoordinator.shared.deactivate()
+                AppEnvironment.restoreForTesting(previousEnv)
+                emptyLegacy.close()
                 ModelManager.shared.secretStore = origModelSecrets
                 MCPService.shared.secretStore = origMCPSecrets
                 MCPService.shared.enabledStore = origEnabled
                 MCPService.shared.oauth = origOAuth
                 MCPService.shared.connectionFactory = origFactory
-                ConversationSessionManager.usesConversationFile = origSwitch
                 FDConvSession.packageRootSource = origRootSource
                 ModelManager.ModelIdentifier.defaultModelForConversation = origDefaultModel
                 ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
@@ -429,7 +427,6 @@ struct SmallFilesReviewFixesTests {
                 MCPService.shared.enabledStore = isolatedEnabled
                 MCPService.shared.oauth = oauthMgr
 
-                ConversationSessionManager.usesConversationFile = { true }
                 FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .opening })
                 ModelManager.shared.resetDataAreaState()
                 MCPService.shared.resetDataAreaState()
@@ -592,14 +589,14 @@ struct SmallFilesReviewFixesTests {
             let oauthMemStore = MCPOAuthMemoryStore()
             let oauthMgr = MCPOAuthManager(store: oauthMemStore, presenter: MCPOAuthWebPresenter())
 
-            let origSwitch = ConversationSessionManager.usesConversationFile
             let origRootSource = FDConvSession.packageRootSource
             let origModelSecrets = ModelManager.shared.secretStore
             let origMCPSecrets = MCPService.shared.secretStore
             let origEnabled = MCPService.shared.enabledStore
             let origOAuth = MCPService.shared.oauth
             let origFactory = MCPService.shared.connectionFactory
-            Self.clearLegacyDBRows()
+            let emptyLegacy = Self.emptyLegacyReader(in: sandbox)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: emptyLegacy))
 
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
             MCPService.shared.enabledStore = isolatedEnabled
@@ -607,16 +604,16 @@ struct SmallFilesReviewFixesTests {
             MCPService.shared.setEnabled(true, for: mcpId)
             oauthMemStore.setTokens(Self.makeOAuthToken(endpoint: "https://ro-mcp.invalid/mcp"), for: mcpId)
             FDConvSession.packageRootSource = .init(resolve: { roArea.conversationsURL }, state: { .ready(roArea.conversationsURL) })
-            ConversationSessionManager.usesConversationFile = { true }
             await SmallFilesCoordinator.shared.activate(area: roArea, secretStore: secretStore)
             let cleanupRO: @MainActor () async -> Void = {
                 await SmallFilesCoordinator.shared.deactivate()
+                AppEnvironment.restoreForTesting(previousEnv)
+                emptyLegacy.close()
                 ModelManager.shared.secretStore = origModelSecrets
                 MCPService.shared.secretStore = origMCPSecrets
                 MCPService.shared.enabledStore = origEnabled
                 MCPService.shared.oauth = origOAuth
                 MCPService.shared.connectionFactory = origFactory
-                ConversationSessionManager.usesConversationFile = origSwitch
                 FDConvSession.packageRootSource = origRootSource
                 ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
                 MCPService.shared.updateFromDatabase()
@@ -687,29 +684,29 @@ struct SmallFilesReviewFixesTests {
             let oauthMemStore = MCPOAuthMemoryStore()
             let oauthMgr = MCPOAuthManager(store: oauthMemStore, presenter: MCPOAuthWebPresenter())
 
-            let origSwitch = ConversationSessionManager.usesConversationFile
             let origRootSource = FDConvSession.packageRootSource
             let origModelSecrets = ModelManager.shared.secretStore
             let origMCPSecrets = MCPService.shared.secretStore
             let origEnabled = MCPService.shared.enabledStore
             let origOAuth = MCPService.shared.oauth
             let origFactory = MCPService.shared.connectionFactory
-            Self.clearLegacyDBRows()
+            let emptyLegacy = Self.emptyLegacyReader(in: sandbox)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: emptyLegacy))
 
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
             MCPService.shared.enabledStore = isolatedEnabled
             MCPService.shared.oauth = oauthMgr
             FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .ready(area.conversationsURL) })
-            ConversationSessionManager.usesConversationFile = { true }
             await SmallFilesCoordinator.shared.activate(area: area, secretStore: secretStore)
             let cleanupRB: @MainActor () async -> Void = {
                 await SmallFilesCoordinator.shared.deactivate()
+                AppEnvironment.restoreForTesting(previousEnv)
+                emptyLegacy.close()
                 ModelManager.shared.secretStore = origModelSecrets
                 MCPService.shared.secretStore = origMCPSecrets
                 MCPService.shared.enabledStore = origEnabled
                 MCPService.shared.oauth = origOAuth
                 MCPService.shared.connectionFactory = origFactory
-                ConversationSessionManager.usesConversationFile = origSwitch
                 FDConvSession.packageRootSource = origRootSource
                 ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
                 MCPService.shared.updateFromDatabase()

@@ -320,7 +320,6 @@ enum InferenceIntentHandler {
     /// its serial queue has hit disk, so background Shortcuts never lose writes on suspension (step 3, commit 3.6; Ato
     /// 5757 H4).
     static func flushConversationFile(for conversationID: Conversation.ID) async {
-        guard await MainActor.run(body: { ConversationManager.shared.usesConversationFile(conversationID) }) else { return }
         if let session = await MainActor.run(body: { ConversationSessionManager.shared.cachedSession(for: conversationID) }) {
             await session.waitUntilOpen()
         }

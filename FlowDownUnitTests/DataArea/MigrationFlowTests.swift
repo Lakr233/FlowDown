@@ -20,20 +20,10 @@ struct MigrationFlowTests {
     }
 
     @MainActor
-    private static func clearLegacyDBRows() {
-        ChatSelection.shared.select(.none)
-        for conv in sdb.conversationList() { sdb.conversationRemove(conversationWith: conv.id) }
-        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
-        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
-        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
-    }
-
-    @MainActor
     private final class CoordinatorHarness {
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origPrepare = ConversationManager.prepareDataAreaAtLaunch
-        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origSyncEnabled = SyncSettings.isSyncEnabled
         let origGuide = ConversationManager.shouldShowGuideMessage
         let origModelSecrets = ModelManager.shared.secretStore
         let origMCPSecrets = MCPService.shared.secretStore
@@ -66,18 +56,17 @@ struct MigrationFlowTests {
                 )
             }
             FDConvSession.packageRootSource = .init(
-                resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                state: { FDConvDataArea.rootState(switchOn: true) },
+                resolve: { try FDConvDataArea.conversationsRoot() },
+                state: { FDConvDataArea.rootState() },
             )
             ConversationManager.prepareDataAreaAtLaunch = {
                 _ = try FDConvDataArea.prepare()
             }
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
-            SyncEngine.setSyncEnabled(syncEnabled)
+            SyncSettings.setSyncEnabled(syncEnabled)
             DataAreaMigrationCoordinator.shared.legacyDatabaseExistsProvider = { hasLegacyDB }
             DataAreaMigrationCoordinator.shared.configurationProvider = {
                 var cfg = DataAreaMigrationOrchestrator.Configuration()
@@ -101,9 +90,8 @@ struct MigrationFlowTests {
             DataAreaStorageQuotaTracker.shared.reset()
             DataMaintenance.resetHooksForTesting()
 
-            SyncEngine.setSyncEnabled(origSyncEnabled)
+            SyncSettings.setSyncEnabled(origSyncEnabled)
             ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ConversationManager.prepareDataAreaAtLaunch = origPrepare
             ModelManager.shared.secretStore = origModelSecrets
@@ -111,7 +99,6 @@ struct MigrationFlowTests {
             MCPService.shared.connectionFactory = origMCPFactory
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
 
-            MigrationFlowTests.clearLegacyDBRows()
             ConversationManager.shared.scanAll()
             ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
             MCPService.shared.updateFromDatabase()
@@ -122,21 +109,11 @@ struct MigrationFlowTests {
     // MARK: 1. Trigger Condition Matrix & WelcomeFlow Mutual Exclusion
 
     @Test
-    func `trigger condition matrix covers clean install, already migrated, switch off, read-only, first upgrade, and crash resume`() {
+    func `trigger condition matrix covers clean install, already migrated, read-only, first upgrade, and crash resume`() {
         let areaId = "local-area-v1"
-
-        // Switch OFF -> never present
-        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: false,
-            hasLegacyDatabase: true,
-            isAreaReadOnly: false,
-            areaIdentity: areaId,
-            state: MigrationState(),
-        ) == .notNeeded)
 
         // Clean 6.0 install (no legacy Objects.db) -> never present
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: false,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -145,7 +122,6 @@ struct MigrationFlowTests {
 
         // Read-only newer-format area -> never present
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: true,
             areaIdentity: areaId,
@@ -158,7 +134,6 @@ struct MigrationFlowTests {
         completedState.smallFilesCompleted = true
         completedState.conversationsCompleted = true
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -167,7 +142,6 @@ struct MigrationFlowTests {
 
         // First upgrade (no state yet) -> Page 1 (.intro)
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -178,7 +152,6 @@ struct MigrationFlowTests {
         var otherAreaState = completedState
         otherAreaState.targetAreaIdentity = "different-area-id"
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -191,7 +164,6 @@ struct MigrationFlowTests {
         afterPhase1.smallFilesCompleted = true
         afterPhase1.conversationsCompleted = false
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -203,7 +175,6 @@ struct MigrationFlowTests {
         midPhase1.targetAreaIdentity = areaId
         midPhase1.completedSmallFiles["model:abc"] = 1000
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -216,7 +187,6 @@ struct MigrationFlowTests {
         midPhase2.smallFilesCompleted = true
         midPhase2.completedConversations["conv-1"] = 2000
         #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
-            usesConversationFile: true,
             hasLegacyDatabase: true,
             isAreaReadOnly: false,
             areaIdentity: areaId,
@@ -236,8 +206,26 @@ struct MigrationFlowTests {
     func `first interactive upgrade pauses at intro until Continue, crash resume auto-resumes, and main thread never blocks`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("mig-flow-interactive-gate") { sandbox in
+            let legacyDir = sandbox.folder.appendingPathComponent("LegacyGateDB", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+            do {
+                let seeder = try Storage.makeForTesting(name: "MigFlowGate", databaseDir: legacyDir)
+                defer { seeder.closeForTesting() }
+                let c1 = seeder.conversationMake { $0.update(\.title, to: "Upgrade Chat 1") }
+                let msg = Message(deviceId: Storage.deviceId)
+                msg.update(\.conversationId, to: c1.id)
+                msg.update(\.role, to: .user)
+                msg.update(\.document, to: "Hello upgrade")
+                seeder.messagePut(object: msg)
+            }
+            let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
+            defer {
+                AppEnvironment.restoreForTesting(previousEnv)
+                legacyReader.close()
+            }
+
             let harness = CoordinatorHarness()
-            Self.clearLegacyDBRows()
             do {
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 harness.configure(sandbox, secretStore: secretStore, hasLegacyDB: true)
@@ -245,13 +233,6 @@ struct MigrationFlowTests {
                 let mainThreadAccesses = DataAreaNotes<Bool>()
                 DataAreaQueue.forbidsMainThreadWaits = true
                 DataAreaFiles.threadProbe = { mainThreadAccesses.add($0) }
-
-                let c1 = sdb.conversationMake { $0.update(\.title, to: "Upgrade Chat 1") }
-                let msg = Message(deviceId: Storage.deviceId)
-                msg.update(\.conversationId, to: c1.id)
-                msg.update(\.role, to: .user)
-                msg.update(\.document, to: "Hello upgrade")
-                sdb.messagePut(object: msg)
 
                 // Launch 1: interactive first upgrade -> publishes `.intro` and pauses before Phase 1!
                 DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
@@ -523,18 +504,29 @@ struct MigrationFlowTests {
         #expect(AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .inactive))
 
         try await Sandbox.withAsync("mig-flow-gate-safety") { sandbox in
-            let harness = CoordinatorHarness()
-            Self.clearLegacyDBRows()
+            let legacyDir = sandbox.folder.appendingPathComponent("LegacySafetyDB", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
             do {
-                let secretStore = SecretStore(backend: FakeKeychainBackend())
-                harness.configure(sandbox, secretStore: secretStore, hasLegacyDB: true)
-
-                let c1 = sdb.conversationMake { $0.update(\.title, to: "Background Safe Chat") }
+                let seeder = try Storage.makeForTesting(name: "MigFlowSafety", databaseDir: legacyDir)
+                defer { seeder.closeForTesting() }
+                let c1 = seeder.conversationMake { $0.update(\.title, to: "Background Safe Chat") }
                 let msg = Message(deviceId: Storage.deviceId)
                 msg.update(\.conversationId, to: c1.id)
                 msg.update(\.role, to: .user)
                 msg.update(\.document, to: "Hello background")
-                sdb.messagePut(object: msg)
+                seeder.messagePut(object: msg)
+            }
+            let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
+            defer {
+                AppEnvironment.restoreForTesting(previousEnv)
+                legacyReader.close()
+            }
+
+            let harness = CoordinatorHarness()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configure(sandbox, secretStore: secretStore, hasLegacyDB: true)
 
                 // Background launch passes awaitUserConfirmationOnFirstUpgrade == false -> finishes without pausing!
                 let bgAwait = AppDelegate.shouldAwaitFirstUpgradeConfirmation(isRunningTests: false, applicationState: .background)

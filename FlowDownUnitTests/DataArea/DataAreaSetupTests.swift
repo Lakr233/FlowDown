@@ -173,7 +173,6 @@ struct DataAreaSetupTests {
         #expect(directories.replyDrafts.path == directories.base.path + "/Local/ReplyDrafts")
         #expect(directories.legacyConversationsRoot.path == (try FDConvStore.defaultRoot()).path)
         #expect(DataAreaLayout.iCloudFolderName(isDebug: false) == "FlowDown" && DataAreaLayout.iCloudFolderName(isDebug: true) == "FlowDown-Debug")
-        #expect((try FDConvDataArea.conversationsRoot(switchOn: false)).path == (try FDConvStore.defaultRoot()).path)
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fd-unregistered-\(UUID().uuidString)", isDirectory: true)
         #expect(FDConvStore.localStateFolder(forRoot: root).path == root.path + ".local")

@@ -13,7 +13,6 @@ import UIKit
 /// - On app foreground (`willEnterForegroundNotification` / `didBecomeActiveNotification`), triggers live Keychain
 ///   re-checks in `ModelManager` and `MCPService` so secrets delivered late by iCloud Keychain clear missing-key
 ///   notices automatically with zero user action.
-/// - With `KWWKPathSwitch` off, never starts and leaves the 5.x database path untouched.
 final class SmallFilesCoordinator: @unchecked Sendable {
     static let shared = SmallFilesCoordinator()
 
@@ -42,9 +41,8 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
     private init() {}
 
-    /// Starts off-main loading and live watching at app launch when the 6.0 switch is on (returns immediately).
+    /// Starts off-main loading and live watching at app launch (returns immediately).
     func startAtLaunch() {
-        guard ConversationSessionManager.usesConversationFile() else { return }
         installForegroundObserversIfNeeded()
         let token = state.withLock { s -> Int in
             s.generation += 1
@@ -140,7 +138,6 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
     /// Triggers live Keychain checks and background rescan when returning to the foreground (Ato question 1 item 1).
     func handleForeground() {
-        guard ConversationSessionManager.usesConversationFile() else { return }
         DispatchQueue.main.async {
             ModelManager.shared.refreshSecretsOnForeground()
             MCPService.shared.refreshSecretsOnForeground()

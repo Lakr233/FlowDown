@@ -118,7 +118,6 @@ final class ScriptConversationAPI: @unchecked Sendable {
         let indexedFileIds: Set<String>
         let openFileIds: Set<String>
         if usesDefaultSearchMessages,
-           ConversationSessionManager.usesConversationFile(),
            let index = ConversationManager.shared.files.activeIndex
         {
             candidateIndexMatches = try? index.searchConversationIds(matchingAllTerms: request.terms)
