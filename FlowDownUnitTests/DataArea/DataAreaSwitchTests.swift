@@ -665,19 +665,16 @@ struct DataAreaSwitchTests {
             _ = DataAreaFormat.prepare(area, downloadWait: 0)
             #expect(area.access == .readOnly(formatVersion: 99))
 
-            let origSwitch = ConversationSessionManager.usesConversationFile
             let origRootSource = FDConvSession.packageRootSource
             let origSecrets = ModelManager.shared.secretStore
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
 
             FDConvSession.packageRootSource = .init(resolve: { area.conversationsURL }, state: { .ready(area.conversationsURL) })
-            ConversationSessionManager.usesConversationFile = { true }
             await SmallFilesCoordinator.shared.activate(area: area, secretStore: secretStore)
             let cleanup: @MainActor () async -> Void = {
                 await SmallFilesCoordinator.shared.deactivate()
                 ModelManager.shared.secretStore = origSecrets
-                ConversationSessionManager.usesConversationFile = origSwitch
                 FDConvSession.packageRootSource = origRootSource
                 ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
             }

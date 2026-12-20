@@ -163,7 +163,7 @@ enum DBMigrations {
             // Drops the retired Memory table and all local sync state referencing it.
             SchemaMigration(from: .Version7, to: .Version8, writeVersion: false) { db in
                 let tableName = Memory.tableName
-                let recordNameSuffix = "\(UploadQueue.CKRecordIDSeparator)\(tableName)"
+                let recordNameSuffix = "\(SyncSettings.ckRecordIDSeparator)\(tableName)"
                 try db.run(transaction: { handle in
                     try handle.delete(fromTable: UploadQueue.tableName, where: UploadQueue.Properties.tableName == tableName)
                     try handle.delete(fromTable: SyncMetadata.tableName, where: SyncMetadata.Properties.recordName.like("%\(recordNameSuffix)"))
@@ -232,13 +232,6 @@ struct MigrationV1ToV2: DBMigration {
         try runTimed(db: db, writeVersion: false) {
             if requiresDataMigration { try performDataMigration(db: db) } else { try performSchemaMigration(db: db) }
             try db.exec(StatementPragma().pragma(.userVersion).to(toVersion.rawValue))
-            if requiresDataMigration {
-                let tables: [any Syncable.Type] = [
-                    CloudModel.self, ModelContextServer.self, Conversation.self,
-                    Message.self, Attachment.self, Memory.self, ChatTemplateRecord.self,
-                ]
-                try Storage.enqueueAllRows(for: tables, db: db)
-            }
         }
     }
 

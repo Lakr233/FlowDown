@@ -140,10 +140,9 @@ struct DataAreaCloudKitRemovalTests {
 
     @MainActor
     private final class AppLaunchHarness {
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origPrepare = ConversationManager.prepareDataAreaAtLaunch
-        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origSyncEnabled = SyncSettings.isSyncEnabled
         let origGuide = ConversationManager.shouldShowGuideMessage
         let origModelSecrets = ModelManager.shared.secretStore
         let origMCPSecrets = MCPService.shared.secretStore
@@ -157,7 +156,6 @@ struct DataAreaCloudKitRemovalTests {
 
         func restore() async {
             DataAreaQueue.forbidsMainThreadWaits = origForbids
-            DatabaseShrinkScheduler.resetForTesting()
             await DataAreaMigrationCoordinator.shared.resetForTesting()
             ChatSelection.shared.select(.none)
             ConversationSessionManager.shared.closeAndInvalidateAllSessions()
@@ -169,9 +167,8 @@ struct DataAreaCloudKitRemovalTests {
             DataAreaStorageQuotaTracker.shared.reset()
             DataMaintenance.resetHooksForTesting()
 
-            SyncEngine.setSyncEnabled(origSyncEnabled)
+            SyncSettings.setSyncEnabled(origSyncEnabled)
             ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ConversationManager.prepareDataAreaAtLaunch = origPrepare
             ModelManager.shared.secretStore = origModelSecrets
@@ -245,14 +242,6 @@ struct DataAreaCloudKitRemovalTests {
         let shrinkResult = storage.shrinkIfWorthwhile(policy: aggressivePolicy, defaults: defaults)
         #expect(shrinkResult == .skipped(.readOnly))
         #expect(defaults.object(forKey: Storage.nextShrinkDateKey) == nil)
-
-        let enqueueCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
-        storage.uploadQueueEnqueueHandler = { enqueueCalled.withLock { $0 = true } }
-        if let firstModel = models.first {
-            try storage.pendingUploadEnqueue(sources: [(firstModel, .update)])
-        }
-        try storage.pendingUploadEnqueueAll(tables: [Conversation.tableName])
-        #expect(enqueueCalled.withLock { $0 } == false)
 
         let listedCount = try storage.listFilesOfDeletedConversations([
             Storage.DeletedConversation(id: ids.activeConversationId, creation: Self.baseDate),
@@ -400,7 +389,6 @@ struct DataAreaCloudKitRemovalTests {
             #expect(lookup("mlx-local")?.model == "Local Qwen")
             #expect(try storage.getSummary(forConversation: "missing") == nil)
             #expect(try storage.getRecentSummaries().isEmpty)
-            #expect(storage.pendingUploadList(tables: SyncEngine.syncedTables).isEmpty)
             #expect(try storage.databaseUsage() == Storage.DatabaseUsage(pageSize: 0, pageCount: 0, freePageCount: 0))
 
             // Maintenance & write guards work cleanly.
@@ -461,30 +449,16 @@ struct DataAreaCloudKitRemovalTests {
                 defer { readOnlyStorage.closeForTesting() }
 
                 // Enable file-based iCloud sync BEFORE constructing the 6.0 live container.
-                ConversationSessionManager.usesConversationFile = { true }
-                SyncEngine.setSyncEnabled(true)
+                SyncSettings.setSyncEnabled(true)
 
-                let container = AppEnvironment.Container.makeLive(
-                    storage: readOnlyStorage,
-                    usesConversationFile: true,
+                let container = AppEnvironment.Container.makeLiveForDataArea(
+                    legacyDatabase: readOnlyStorage,
                     isRunningTests: false,
                 )
 
-                // SyncEngine.isSyncEnabled MUST remain `true` (not clobbered by simulator / CloudKit checks).
-                #expect(SyncEngine.isSyncEnabled == true)
-                #expect(await container.syncEngine.mode == .mock)
-                #expect(await container.syncEngine.isAutomaticallySyncing == false)
-                #expect(await container.syncEngine.isEngineInitialized == false)
-                #expect(readOnlyStorage.syncEngine == nil)
-                #expect(readOnlyStorage.uploadQueueEnqueueHandler == nil)
-
-                // Even if legacy control methods are called on the 6.0 container, CKSyncEngine never initializes.
-                try await container.syncEngine.fetchChanges()
-                try await container.syncEngine.sendChanges()
-                await container.syncEngine.migrateSyncScopeIfNeeded()
-                try await container.syncEngine.reloadDataForcefully()
-                try await container.syncEngine.deleteLocalData()
-                #expect(await container.syncEngine.isEngineInitialized == false)
+                // SyncSettings.isSyncEnabled MUST remain `true` (not clobbered by simulator / CloudKit checks).
+                #expect(SyncSettings.isSyncEnabled == true)
+                #expect(container.isLegacyDatabaseReadOnly == true)
 
                 // Remote CloudKit push notifications return `.noData` immediately on 6.0 without fetching.
                 let delegate = AppDelegate()
@@ -498,17 +472,6 @@ struct DataAreaCloudKitRemovalTests {
                     )
                 }
                 #expect(pushResult == .noData)
-
-                // DatabaseShrinkScheduler refuses to install on 6.0.
-                DatabaseShrinkScheduler.resetForTesting()
-                DatabaseShrinkScheduler.install()
-                #expect(DatabaseShrinkScheduler.isInstalled == false)
-
-                // SidebarSyncLabel clears legacy CloudKit status text on 6.0.
-                let syncLabel = SidebarSyncLabel()
-                syncLabel.textLabel.text = "Stale 5.x text"
-                syncLabel.updateSyncStatus()
-                #expect(syncLabel.textLabel.text == "")
 
                 // LegacyCloudKitPuller (read-only pull) + migration still work cleanly against read-only Objects.db.
                 let backend = FakeKeychainBackend()
@@ -527,8 +490,8 @@ struct DataAreaCloudKitRemovalTests {
                     )
                 }
                 FDConvSession.packageRootSource = .init(
-                    resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                    state: { FDConvDataArea.rootState(switchOn: true) },
+                    resolve: { try FDConvDataArea.conversationsRoot() },
+                    state: { FDConvDataArea.rootState() },
                 )
                 ModelManager.shared.secretStore = secretStore
                 MCPService.shared.secretStore = secretStore
@@ -548,7 +511,7 @@ struct DataAreaCloudKitRemovalTests {
 
                 let remoteConv = Conversation(deviceId: "other-device")
                 remoteConv.update(\.title, to: "Pulled From Legacy iCloud")
-                let remoteRecord = try SyncTestEnv.serverRecord(for: remoteConv, tableName: Conversation.tableName)
+                let remoteRecord = try LegacyCloudKitTestRecord.serverRecord(for: remoteConv, tableName: Conversation.tableName)
                 let decodedDelta = LegacyCloudKitRecordDecoder.decode(records: [remoteRecord])
                 #expect(decodedDelta.conversations.map(\.objectId) == [remoteConv.objectId])
 
@@ -567,20 +530,14 @@ struct DataAreaCloudKitRemovalTests {
 
                 // DataMaintenance.deleteICloudData wipes 6.0 file data area + Keychain and NEVER deletes the legacy
                 // 5.x CloudKit zone (`FlowDownSync`) so devices still running 5.x stay 100% untouched.
-                let legacyZoneDeleted = OSAllocatedUnfairLock<Bool>(initialState: false)
                 DataMaintenance.secretStore = secretStore
                 DataMaintenance.iCloudAreaRootProvider = { setupResult.area.rootURL }
-                DataMaintenance.legacyCloudKitDeleteHandler = { _ in
-                    legacyZoneDeleted.withLock { $0 = true }
-                }
-                try await DataMaintenance.deleteICloudData(timeout: .seconds(5))
+                try await DataMaintenance.deleteICloudData()
                 if let activeAfterDelete = FDConvDataArea.activeArea {
                     sandbox.track(activeAfterDelete)
                 }
-                #expect(legacyZoneDeleted.withLock { $0 } == false, "6.0 deleteICloudData must NEVER delete legacy 5.x CloudKit zone")
                 #expect(!F.exists(setupResult.area.rootURL))
                 #expect(secretStore.readModelSecret(for: ids.cloudModelId) == nil)
-                #expect(await container.syncEngine.isEngineInitialized == false)
 
                 // Legacy `Objects.db` remained 100% byte-for-byte unchanged through everything above.
                 let afterHash = try Self.sha256(of: targetFile)
@@ -596,88 +553,7 @@ struct DataAreaCloudKitRemovalTests {
         }
     }
 
-    // MARK: 4. Switch-Off Isolation Preserves 5.x Behavior
-
-    @Test @MainActor
-    func `switch-off isolation preserves 5.x read-write Storage, SyncEngine, 30-day purge, shrink, and shrink scheduler`() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let harness = AppLaunchHarness()
-        let dir = try StorageUnitTestSupport.makeTempDir("SwitchOff5x")
-        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("SwitchOffShrink")
-        defer {
-            try? FileManager.default.removeItem(at: dir)
-            defaults.removePersistentDomain(forName: suite)
-        }
-
-        do {
-            ConversationSessionManager.usesConversationFile = { false }
-            DatabaseShrinkScheduler.resetForTesting()
-
-            let storage = try Storage.makeForTesting(name: "Legacy5xRW", databaseDir: dir, readOnly: false)
-            defer { storage.closeForTesting() }
-            #expect(!storage.isReadOnly)
-
-            // 5.x live container on tests/simulator disables SyncEngine.isSyncEnabled just as in 5.x.
-            SyncEngine.setSyncEnabled(true)
-            let container = AppEnvironment.Container.makeLive(
-                storage: storage,
-                usesConversationFile: false,
-                isRunningTests: true,
-            )
-            #expect(SyncEngine.isSyncEnabled == false)
-            #expect(await container.syncEngine.mode == .mock)
-            #expect(storage.uploadQueueEnqueueHandler != nil)
-
-            // Writable 5.x CRUD enqueues UploadQueue rows.
-            let conv = storage.conversationMake { $0.update(\.title, to: "5.x Chat") }
-            _ = StorageUnitTestSupport.addBlobMessage(to: conv.id, title: "5.x Blob", rich: true, in: storage)
-            #expect(!storage.pendingUploadList(tables: [Conversation.tableName]).isEmpty)
-
-            // 30-day purge physically deletes old soft-deleted rows in 5.x mode.
-            let oldConv = storage.conversationMake { $0.update(\.title, to: "5.x Old Deleted") }
-            _ = StorageUnitTestSupport.addBlobMessage(to: oldConv.id, title: "5.x Old Blob", rich: true, in: storage)
-            storage.conversationRemove(conversationWith: oldConv.id)
-            let fortyDaysAgo = Date.now.addingTimeInterval(-60 * 60 * 24 * 40)
-            try storage.db.update(
-                table: Conversation.tableName,
-                on: [Conversation.Properties.modified],
-                with: [fortyDaysAgo],
-                where: Conversation.Properties.objectId == oldConv.id,
-            )
-            await storage.clearDeletedRecords().value
-            let remainingIds = try storage.legacyConversationIdentifiers()
-            #expect(!remainingIds.contains(oldConv.id))
-            #expect(remainingIds.contains(conv.id))
-
-            // Shrink is NOT skipped as `.readOnly` on writable 5.x storage.
-            var policy = Storage.ShrinkPolicy()
-            policy.minimumReclaimableBytes = 64 * 1024
-            policy.minimumReclaimableFraction = 0.05
-            let shrinkResult = storage.shrinkIfWorthwhile(policy: policy, defaults: defaults)
-            #expect(shrinkResult != .skipped(.readOnly))
-
-            // DatabaseShrinkScheduler installs when switch is OFF (and host `sdb` is read-write).
-            if !sdb.isReadOnly {
-                DatabaseShrinkScheduler.install()
-                #expect(DatabaseShrinkScheduler.isInstalled == true)
-            }
-
-            // 5.x switch OFF `DataMaintenance.deleteICloudData` still invokes legacy CloudKit zone deletion.
-            let legacy5xZoneDeleteCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
-            DataMaintenance.legacyCloudKitDeleteHandler = { _ in
-                legacy5xZoneDeleteCalls.withLock { $0 += 1 }
-            }
-            try await DataMaintenance.deleteICloudData(timeout: .seconds(5))
-            #expect(legacy5xZoneDeleteCalls.withLock { $0 } == 1)
-
-            await harness.restore()
-        } catch {
-            await harness.restore()
-            throw error
-        }
-    }
-
-    // MARK: 5. Ato 5827 Cleanup: Clear Stale LocalSecretFailures When 6.0 File Is Strictly Newer
+    // MARK: 4. Ato 5827 Cleanup: Clear Stale LocalSecretFailures When 6.0 File Is Strictly Newer
 
     @Test
     func `migration clears stale LocalSecretFailures when a strictly newer 6.0 model or MCP file already exists`() async throws {

@@ -7,7 +7,6 @@ enum DataAreaSwitchOutcome: Sendable {
     case switched(area: any DataArea, report: DataAreaMergeReport)
     case stayedLocal(area: (any DataArea)?, status: DataAreaSyncStatus)
     case alreadyActive(area: (any DataArea)?)
-    case ignoredSwitchOff
 }
 
 /// Non-reentrant async FIFO gate serializing data-area switches, live account changes, erase, delete, and reset so
@@ -89,7 +88,6 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     private init() {}
 
     /// True while a serialized data-area switch, live account change, erase, delete, or reset is running.
-    /// Always false when `KWWKPathSwitch` is off.
     var isTransitioning: Bool {
         gate.isLocked
     }
@@ -114,10 +112,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// turning ON, or non-destructive iCloud -> Local copy when turning OFF).
     @discardableResult
     func setSyncEnabled(_ enabled: Bool) async throws -> DataAreaSwitchOutcome {
-        guard ConversationSessionManager.usesConversationFile() else {
-            return .ignoredSwitchOff
-        }
-        return try await gate.withLock {
+        try await gate.withLock {
             await DataAreaSyncStatusMonitor.shared.setSwitching(true)
             do {
                 let outcome: DataAreaSwitchOutcome = if enabled {
@@ -144,7 +139,6 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// `DataAreaState.sameAccount(as:)` (unarchived `isEqual`, preserving index across OS-upgrade token re-archiving),
     /// and switches active root, index, and small-file coordinator live when the account or availability changed.
     func handleAccountIdentityChange() async {
-        guard ConversationSessionManager.usesConversationFile() else { return }
         await gate.withLock {
             guard let current = FDConvDataArea.activeResult else { return }
             let directories: LocalDirectories

@@ -198,21 +198,33 @@ struct FDConvReviewTenNetworkTests {
             context: .medium_64k, capabilities: [], response_format: route.format,
         )
         manager.insertCloudModel(model)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-network-\(UUID().uuidString)", isDirectory: true)
+        let areaRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-network-\(UUID().uuidString)", isDirectory: true)
+        let area = LocalDataArea(rootURL: areaRoot, versions: FakeVersionProvider())
+        let root = area.conversationsURL
+        let localDir = areaRoot.appendingPathComponent("Local", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        DataAreaRegistry.register(area)
+        DataAreaRegistry.registerLocalState(localDir, forConversationsRoot: root)
         let originalRoot = FDConvSession.packageRoot
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         FDConvSession.packageRoot = { root }
-        ConversationSessionManager.usesConversationFile = { true }
-        defer {
-            ConversationSessionManager.usesConversationFile = originalSwitch
+        func cleanUp() async {
+            await DataAreaQueue.drainAllQueues()
             FDConvSession.packageRoot = originalRoot
+            DataAreaRegistry.unregisterLocalState(forConversationsRoot: root)
+            DataAreaRegistry.unregister(area)
             manager.removeCloudModel(identifier: model.id)
-            try? FileManager.default.removeItem(at: root)
-            try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root))
+            try? FileManager.default.removeItem(at: areaRoot)
         }
-        try await ConvTest.withSession(modelID: model.id, shouldAutoRename: false, setChatModel: true) { _, session in
-            _ = try #require(session.engine, "a session made with the switch on runs on the 6.0 path")
-            try await body(session, model.id)
+        do {
+            try await ConvTest.withSession(modelID: model.id, shouldAutoRename: false, setChatModel: true) { _, session in
+                _ = try #require(session.engine, "sessions run on the 6.0 path")
+                try await body(session, model.id)
+            }
+            await cleanUp()
+        } catch {
+            await cleanUp()
+            throw error
         }
     }
 }

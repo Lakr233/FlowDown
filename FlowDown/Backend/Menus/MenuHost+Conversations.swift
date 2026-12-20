@@ -22,9 +22,7 @@ extension MenuConversationRef {
     static func from(conversation conv: Conversation) -> MenuConversationRef {
         let manager = ConversationManager.shared
         let cachedSession = ConversationSessionManager.shared.cachedSession(for: conv.id)
-        let openedSession: ConversationSession? = manager.usesConversationFile(conv.id)
-            ? cachedSession
-            : ConversationSessionManager.shared.session(for: conv.id)
+        let openedSession: ConversationSession? = cachedSession
 
         let isEmpty: Bool = if let openedSession {
             !openedSession.messages.contains { $0.role == .user || $0.role == .assistant }
@@ -73,11 +71,8 @@ extension MenuFacts {
 
     @MainActor
     static func forConversation(_ conv: Conversation) -> MenuFacts {
-        let manager = ConversationManager.shared
         let cachedSession = ConversationSessionManager.shared.cachedSession(for: conv.id)
-        let openedSession: ConversationSession? = manager.usesConversationFile(conv.id)
-            ? cachedSession
-            : ConversationSessionManager.shared.session(for: conv.id)
+        let openedSession: ConversationSession? = cachedSession
         let chatModel: ModelManager.ModelIdentifier? = openedSession.map(\.models.chat) ?? .defaultModelForConversation
         let supportsTools = ChatTemplateManager.modelSupportsToolCalls(chatModel)
         let isFailedReadOnly = MenuConversationRef.isFailedMigrationReadOnlyCheck(conv.id)
@@ -574,9 +569,7 @@ struct ConversationMenuExecutor {
         onConfirm: @escaping @MainActor (ModelManager.ModelIdentifier) -> Void,
     ) {
         let cachedSession = ConversationSessionManager.shared.cachedSession(for: conversationID)
-        let openedSession: ConversationSession? = ConversationManager.shared.usesConversationFile(conversationID)
-            ? cachedSession
-            : ConversationSessionManager.shared.session(for: conversationID)
+        let openedSession: ConversationSession? = cachedSession
         let model: ModelManager.ModelIdentifier? = openedSession.map(\.models.chat) ?? .defaultModelForConversation
         let name = ModelManager.shared.modelName(identifier: model)
         guard let model, !name.isEmpty else {

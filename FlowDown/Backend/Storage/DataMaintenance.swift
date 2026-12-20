@@ -1,11 +1,9 @@
-import CloudKit
 import Digger
 import Foundation
 import Logger
 import os
 import Storage
 import UIKit
-import ZIPFoundation
 
 enum DataMaintenance {
     /// Injectable targets used by unit tests to exercise `reset()` end-to-end inside an isolated sandbox without
@@ -18,7 +16,7 @@ enum DataMaintenance {
         let defaults: UserDefaults
         let domain: String
         let cleanCaches: @Sendable () -> Void
-        let sdbReset: @Sendable () -> Void
+        let legacyDatabaseReset: @Sendable () -> Void
 
         init(
             documents: [URL],
@@ -28,7 +26,7 @@ enum DataMaintenance {
             defaults: UserDefaults,
             domain: String,
             cleanCaches: @escaping @Sendable () -> Void = { DataMaintenance.cleanCaches() },
-            sdbReset: @escaping @Sendable () -> Void,
+            legacyDatabaseReset: @escaping @Sendable () -> Void,
         ) {
             self.documents = documents
             self.library = library
@@ -37,7 +35,7 @@ enum DataMaintenance {
             self.defaults = defaults
             self.domain = domain
             self.cleanCaches = cleanCaches
-            self.sdbReset = sdbReset
+            self.legacyDatabaseReset = legacyDatabaseReset
         }
     }
 
@@ -47,7 +45,6 @@ enum DataMaintenance {
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
         var evaluationDeleteHandler: @Sendable () throws -> Void = { try EvaluationSessionManager.shared.deleteAll() }
         var iCloudAreaRootProvider: (@Sendable () -> URL?)?
-        var legacyCloudKitDeleteHandler: (@Sendable (Duration) async throws -> Void)?
         var resetTargetsProvider: (@Sendable () -> ResetTargets)?
         var terminationHandler: (@MainActor () -> Void)?
     }
@@ -79,11 +76,6 @@ enum DataMaintenance {
         set { hooks.withLock { $0.iCloudAreaRootProvider = newValue } }
     }
 
-    static var legacyCloudKitDeleteHandler: (@Sendable (Duration) async throws -> Void)? {
-        get { hooks.withLock { $0.legacyCloudKitDeleteHandler } }
-        set { hooks.withLock { $0.legacyCloudKitDeleteHandler = newValue } }
-    }
-
     static var resetTargetsProvider: (@Sendable () -> ResetTargets)? {
         get { hooks.withLock { $0.resetTargetsProvider } }
         set { hooks.withLock { $0.resetTargetsProvider = newValue } }
@@ -101,7 +93,7 @@ enum DataMaintenance {
     @MainActor
     static func cleanUp() {
         cleanCaches()
-        removeContents(of: FileManager.default.temporaryDirectory, keeping: [SyncEngine.temporaryDirectory])
+        removeContents(of: FileManager.default.temporaryDirectory)
         ConversationManager.shared.removeAllEditorObjects()
     }
 
@@ -124,25 +116,13 @@ enum DataMaintenance {
     }
 
     static func eraseAllData() async throws {
-        guard ConversationSessionManager.usesConversationFile() else {
-            let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
-            do { try sdb.eraseAllData() } catch {
-                await reloadAfterErase(erasedConversations: erased)
-                throw error
-            }
-            removeContents(of: localModelDirProvider())
-            try? evaluationDeleteHandler()
-            await reloadAfterErase(erasedConversations: erased)
-            return
-        }
-
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaMigrationCoordinator.shared.stopAndWait()
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
-            let sdbConversationIds = legacyDB.conversationList().map(\.id)
-            let sdbCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
-            let sdbMCPServerIds = legacyDB.modelContextServerList().map(\.objectId)
-            let sdbTemplateIds = legacyDB.templateList().map(\.objectId)
+            let legacyConversationIds = legacyDB.conversationList().map(\.id)
+            let legacyCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
+            let legacyMCPServerIds = legacyDB.modelContextServerList().map(\.objectId)
+            let legacyTemplateIds = legacyDB.templateList().map(\.objectId)
             var activeArea = resolveActiveDataArea()
             if activeArea == nil {
                 activeArea = try await DataAreaQueue.shared.perform {
@@ -175,10 +155,10 @@ enum DataMaintenance {
                     try await DataAreaQueue.shared.perform {
                         try eraseDataAreaOnQueue(
                             area,
-                            knownConversationIds: erased + sdbConversationIds,
-                            knownModelIds: sdbCloudModelIds,
-                            knownMCPIds: sdbMCPServerIds,
-                            knownTemplateIds: sdbTemplateIds,
+                            knownConversationIds: erased + legacyConversationIds,
+                            knownModelIds: legacyCloudModelIds,
+                            knownMCPIds: legacyMCPServerIds,
+                            knownTemplateIds: legacyTemplateIds,
                         )
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
@@ -229,12 +209,7 @@ enum DataMaintenance {
         ChatTemplateManager.shared.reloadFromStorage()
     }
 
-    static func deleteICloudData(timeout: Duration = .seconds(60), willReset: Bool = false) async throws {
-        guard ConversationSessionManager.usesConversationFile() else {
-            try await deleteLegacyCloudKitZone(timeout: timeout)
-            return
-        }
-
+    static func deleteICloudData(willReset: Bool = false) async throws {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             let activeArea = resolveActiveDataArea()
             let wasUsingICloud = activeArea?.kind == .iCloud
@@ -328,22 +303,9 @@ enum DataMaintenance {
 
     @MainActor
     static func reset() async {
-        guard ConversationSessionManager.usesConversationFile() else {
-            try? await syncEngine.stopSyncIfNeeded()
-            SyncEngine.resetCachedState()
-            cleanCaches()
-            ConversationManager.shared.clearRichEditorObject()
-            resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
-            removeAppFiles(keeping: [sdb.databaseDir])
-            sdb.reset()
-            terminateOrInvokeHook()
-            return
-        }
-
         await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
             FDConvDataArea.clearActiveArea()
-            SyncEngine.resetCachedState()
             // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
             try? secretStore.clearLocalFallbackSecrets()
@@ -368,7 +330,7 @@ enum DataMaintenance {
                     temporary: targets.temporary,
                     keeping: [targets.databaseDir],
                 )
-                targets.sdbReset()
+                targets.legacyDatabaseReset()
             } else {
                 let legacyDatabaseDir = legacyDB.databaseDir
                 legacyDB.close()
@@ -377,22 +339,6 @@ enum DataMaintenance {
                 try? FileManager.default.removeItem(at: legacyDatabaseDir)
             }
         }
-        terminateOrInvokeHook()
-    }
-
-    @MainActor
-    static func recoverDatabase(
-        from candidate: DatabaseRecovery.Candidate,
-        recovery: DatabaseRecovery = .main,
-        storage: Storage? = nil,
-    ) async {
-        // Legacy `Objects.db` is strictly read-only on 6.0; never schedule a recovery swap or exit (Ato 5846 M1).
-        guard !ConversationSessionManager.usesConversationFile() else { return }
-        let activeStorage = storage ?? sdb
-        guard !activeStorage.isReadOnly else { return }
-        try? await syncEngine.stopSyncIfNeeded()
-        SyncEngine.resetCachedState()
-        recovery.schedule(candidate)
         terminateOrInvokeHook()
     }
 
@@ -546,24 +492,6 @@ enum DataMaintenance {
         }
     }
 
-    private static func deleteLegacyCloudKitZone(timeout: Duration) async throws {
-        if let legacyHook = legacyCloudKitDeleteHandler {
-            try await legacyHook(timeout)
-            return
-        }
-        let confirmation = ZoneDeletionConfirmation()
-        let observer = NotificationCenter.default.addObserver(forName: SyncEngine.ServerDataDeleted, object: nil, queue: nil) { notification in
-            if notification.userInfo?["success"] as? Bool == true {
-                confirmation.finish(.success(()))
-            } else {
-                confirmation.finish(.failure(notification.userInfo?["error"] as? Error ?? CKError(.internalError)))
-            }
-        }
-        defer { NotificationCenter.default.removeObserver(observer) }
-        try await syncEngine.deleteServerData()
-        try await confirmation.wait(timeout: timeout)
-    }
-
     private static func recoverActiveAreaAfterFailedICloudDelete(
         fallbackArea: (any DataArea)?,
         priorEnvironment: DataAreaEnvironment?,
@@ -597,130 +525,12 @@ enum DataMaintenance {
 }
 
 enum DataMaintenanceError: LocalizedError {
-    case iCloudDeletionTimedOut
     case iCloudUnavailable
 
     var errorDescription: String? {
         switch self {
-        case .iCloudDeletionTimedOut:
-            String(localized: "Operation timed out.")
         case .iCloudUnavailable:
             String(localized: "iCloud data cannot be accessed right now. Check your iCloud settings and try again.")
-        }
-    }
-}
-
-private final class ZoneDeletionConfirmation: Sendable {
-    private struct State: Sendable {
-        var result: Result<Void, Error>?
-        var continuation: CheckedContinuation<Void, Error>?
-    }
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    func finish(_ outcome: Result<Void, Error>) {
-        let continuation = state.withLock { state -> CheckedContinuation<Void, Error>? in
-            guard state.result == nil else { return nil }
-            state.result = outcome
-            defer { state.continuation = nil }
-            return state.continuation
-        }
-        continuation?.resume(with: outcome)
-    }
-
-    func wait(timeout: Duration) async throws {
-        let timer = Task { [weak self] in
-            try await Task.sleep(for: timeout)
-            self?.finish(.failure(DataMaintenanceError.iCloudDeletionTimedOut))
-        }
-        defer { timer.cancel() }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let existing = state.withLock { state -> Result<Void, Error>? in
-                if let result = state.result { return result }
-                state.continuation = continuation
-                return nil
-            }
-            if let existing { continuation.resume(with: existing) }
-        }
-    }
-}
-
-@MainActor
-enum DatabaseShrinkScheduler {
-    private static var observers: [NSObjectProtocol] = []
-    private static var current: Run?
-
-    static var isInstalled: Bool { !observers.isEmpty }
-
-    static func install() {
-        // Legacy `Objects.db` is strictly read-only on 6.0; never schedule database shrink.
-        guard !ConversationSessionManager.usesConversationFile(), !sdb.isReadOnly else { return }
-        guard observers.isEmpty else { return }
-        let center = NotificationCenter.default
-        observers = [
-            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { begin() } },
-            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { current?.cancelled.withLock { $0 = true } } },
-        ]
-    }
-
-    static func resetForTesting() {
-        for observer in observers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        observers = []
-        current?.cancelled.withLock { $0 = true }
-        if let run = current {
-            end(run)
-            current = nil
-        }
-    }
-
-    private static func begin() {
-        guard !ConversationSessionManager.usesConversationFile(), !sdb.isReadOnly else { return }
-        guard current == nil, !SyncEngine.isSynchronizing, !ConversationSessionManager.shared.hasExecutingSessions else { return }
-        let run = Run()
-        current = run
-        run.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "DatabaseShrink") {
-            run.cancelled.withLock { $0 = true }
-            end(run)
-        }
-        let storage = sdb
-        Task.detached(priority: .userInitiated) {
-            storage.shrinkIfWorthwhile { !run.cancelled.withLock { $0 } }
-            await MainActor.run {
-                end(run)
-                if current === run { current = nil }
-            }
-        }
-    }
-
-    private static func end(_ run: Run) {
-        guard run.backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(run.backgroundTask)
-        run.backgroundTask = .invalid
-    }
-
-    private final class Run: @unchecked Sendable {
-        @MainActor var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
-    }
-}
-
-nonisolated extension Storage {
-    func exportZipFile() -> Result<URL, Error> {
-        exportDatabase().flatMap { databaseOutput in
-            Result {
-                let fm = FileManager.default
-                let tempURL = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                try? fm.createDirectory(at: tempURL, withIntermediateDirectories: true)
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
-                formatter.locale = Locale(identifier: "en_US_POSIX")
-                let name = String(format: String(localized: "Exported Database %@"), formatter.string(from: Date()))
-                let zipURL = tempURL.appendingPathComponent(name).appendingPathExtension("zip")
-                try fm.zipItem(at: databaseOutput, to: zipURL, shouldKeepParent: false)
-                try? fm.removeItem(at: databaseOutput)
-                return zipURL
-            }
         }
     }
 }

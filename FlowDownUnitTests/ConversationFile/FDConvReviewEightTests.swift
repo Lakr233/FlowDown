@@ -110,184 +110,7 @@ struct FDConvReviewEightTests {
         }
     }
 
-    /// Today's path, the same steps: its Delete never deletes the system prompt, so the request after deleting the only
-    /// turn carries it, as the 6.0 path's now does.
-    @Test @MainActor
-    func `today's path keeps the base system prompt when every message is deleted`() async throws {
-        try await Self.withAdditionalPrompt {
-            try await PromptCacheHarness.run(dynamicInfo: true) { h in
-                #expect(h.session.engine == nil, "today's path")
-                h.session.prepareSystemPrompt()
-                let prompt = try #require(h.session.messages.first { $0.role == .system }?.document).trimmingCharacters(in: .whitespacesAndNewlines)
-                let first = try await h.send("Hello.", tools: false)
-                #expect(P.systemText(try #require(first.last).wire).contains(prompt))
-                let roles: [FDConvSession.Row.Role] = [.assistant, .user]
-                for role in roles {
-                    let row = try #require(h.session.messages.last { $0.role == role })
-                    h.session.delete(messageIdentifier: row.objectId)
-                    try await ConvTest.waitUntil { !h.session.messages.contains { $0.objectId == row.objectId } }
-                }
-                let after = try await h.send("Hello again.", tools: false)
-                #expect(P.systemText(try #require(after.last).wire).contains(prompt))
-            }
-        }
-    }
-
-    // MARK: H2: Files Removed Only When Deleted On Purpose
-
-    /// A root and a database of the test's own.
-    @MainActor
-    static func withRootAndStorage(_ body: (URL, Storage) async throws -> Void) async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-review-eight-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let root = directory.appendingPathComponent("Conversations", isDirectory: true)
-        let storage = try Storage.makeForTesting(name: "FDConvReviewEight", databaseDir: directory)
-        let originalRoot = FDConvSession.packageRoot
-        FDConvSession.packageRoot = { root }
-        defer { FDConvSession.packageRoot = originalRoot }
-        try await body(root, storage)
-    }
-
-    /// An empty database of the test's own: the app's after a sign-out, a restore, or rows purged.
-    static func emptyStorage(in directory: URL) throws -> Storage {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return try Storage.makeForTesting(name: "FDConvReviewEightEmpty", databaseDir: directory)
-    }
-
     static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
-
-    /// A conversation's creation time as the database gives it back, as the app reads it to name the package.
-    static func creation(of conversation: Conversation) -> Date {
-        sdb.conversationWith(identifier: conversation.id)?.creation ?? conversation.creation
-    }
-
-    /// Ato's H2: the launch clean-up removed every file whose conversation had no row, and a sign-out of iCloud or an
-    /// account switch empties the synced tables (`SyncEngine.deleteLocalData`), so every conversation's file went, with
-    /// the messages only it holds. Now a file without a row stays; one whose row is marked deleted (a delete on another
-    /// device, Erase All Data) goes, as before.
-    @Test @MainActor
-    func `signing out keeps every conversation file, and a row marked deleted still loses its file`() async throws {
-        try await Self.withRootAndStorage { root, storage in
-            let conversations = (0 ..< 3).map { index in storage.conversationMake { $0.update(\.title, to: "Conversation \(index)") } }
-            let packages = try conversations.map { try FDConvStore.open(conversationId: $0.id, creation: $0.creation, root: root).packageURL }
-            #expect(packages.allSatisfy(Self.exists))
-
-            storage.conversationRemove(conversationWith: conversations[2].id)
-            let removed = FDConvSession.removeDeletedPackages(storage: storage)
-            #expect(removed.map(\.lastPathComponent) == [packages[2].lastPathComponent], "\(removed)")
-            #expect(Self.exists(packages[0]) && Self.exists(packages[1]))
-
-            // Signing out of iCloud or switching accounts.
-            try storage.clearLocalData(tables: SyncEngine.syncedTables)
-            let rows = try storage.conversationIdentifiersByRemoval()
-            #expect(rows.active.isEmpty && rows.removed.isEmpty)
-            #expect(FDConvSession.removeDeletedPackages(storage: storage).isEmpty)
-            #expect(Self.exists(packages[0]) && Self.exists(packages[1]), "the files of the conversations stay")
-            #expect(FDConvStore.conversationId(ofPackage: packages[0]) == conversations[0].id.lowercased())
-        }
-    }
-
-    /// A delete goes on the list of deletions in progress before it marks the row, and comes off it once the file is gone.
-    /// The app killed after the mark (here, a file that cannot be removed) leaves the file listed; the next launch removes
-    /// exactly it, even once the database has no row of it (rows deleted long ago are purged, a sign-out empties the
-    /// tables): the list says it was deleted on purpose. Another conversation's file, and one without a row, stay.
-    @Test @MainActor
-    func `a delete stopped after the mark is finished at the next launch, even once the row is gone`() async throws {
-        try await S.run(script: Script([])) { h in
-            try await h.sendAndWait("Hello.")
-            let id = h.conversation.id
-            let package = h.store.packageURL
-            let root = try FDConvSession.packageRoot()
-            let list = FDConvSession.pendingDeletionsURL(root: root)
-            let other = sdb.conversationMake { $0.update(\.title, to: "Kept \(UUID().uuidString.prefix(6))") }
-            defer { ConversationManager.shared.deleteConversation(identifier: other.id) }
-            let kept = try FDConvStore.open(conversationId: other.id, creation: Self.creation(of: other), root: root).packageURL
-            let noRow = try FDConvStore.open(conversationId: UUID().uuidString, creation: Date(), root: root).packageURL
-
-            let remove = FDConvSession.removePackage
-            defer { FDConvSession.removePackage = remove }
-            var listedFirst: Bool?
-            FDConvSession.removePackage = { _ in
-                listedFirst = FDConvStore.pendingDeletions(in: list).map(\.conversationId) == [id.lowercased()]
-                throw CocoaError(.fileWriteUnknown)
-            }
-            ConversationManager.shared.deleteConversation(identifier: id)
-            FDConvSession.removePackage = remove
-            #expect(listedFirst == true, "listed before the file was removed")
-            #expect(Self.exists(package) && Self.exists(list))
-            let pending = FDConvStore.pendingDeletions(in: list)
-            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
-            #expect(pending == [FDConvStore.PendingDeletion(conversationId: id, package: path, marked: true)], "listed, and noted marked once the mark went through")
-
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-empty-\(UUID().uuidString)", isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let empty = try Self.emptyStorage(in: directory)
-            let removed = FDConvSession.removeDeletedPackages(storage: empty)
-            #expect(removed.map(\.lastPathComponent) == [package.lastPathComponent], "\(removed)")
-            #expect(!Self.exists(package) && Self.exists(kept) && Self.exists(noRow))
-            #expect(!Self.exists(list), "the list is empty, and its file gone")
-            #expect(FDConvSession.removeDeletedPackages(storage: empty).isEmpty)
-            #expect(FDConvSession.removeDeletedPackages().isEmpty)
-            #expect(Self.exists(kept) && Self.exists(noRow))
-        }
-    }
-
-    /// A delete that goes through leaves nothing listed; a file listed for a conversation that is not deleted (the app
-    /// killed before the mark) stays. Since the review of commit 9 (L-b) its entry stays too, as one written before the
-    /// mark: a delete may be marking the row right now (`FDConvReviewNineFilesTests`).
-    @Test @MainActor
-    func `a listed conversation that is not deleted keeps its file, and a delete leaves nothing listed`() async throws {
-        try await S.run(script: Script([])) { h in
-            try await h.sendAndWait("Hello.")
-            let root = try FDConvSession.packageRoot()
-            let list = FDConvSession.pendingDeletionsURL(root: root)
-            let package = h.store.packageURL
-            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
-            try FDConvStore.addPendingDeletion(.init(conversationId: h.conversation.id, package: path), in: list)
-            #expect(FDConvSession.removeDeletedPackages().isEmpty)
-            #expect(Self.exists(package) && FDConvStore.pendingDeletions(in: list).map(\.conversationId) == [h.conversation.id.lowercased()])
-            try await h.sendAndWait("Still here.")
-            #expect(h.rows.suffix(2) == ["user Still here.", "assistant Done."], "\(h.rows)")
-            try FDConvStore.removePendingDeletion(conversationId: h.conversation.id, in: list)
-
-            let other = sdb.conversationMake { $0.update(\.title, to: "Deleted \(UUID().uuidString.prefix(6))") }
-            let otherPackage = try FDConvStore.open(conversationId: other.id, creation: Self.creation(of: other), root: root).packageURL
-            ConversationManager.shared.deleteConversation(identifier: other.id)
-            #expect(!Self.exists(otherPackage) && !Self.exists(list))
-            #expect(!(try sdb.conversationActiveIdentifiers().contains(other.id)))
-        }
-    }
-
-    // MARK: L4: A Row That Cannot Be Marked Deleted
-
-    /// Ato's L4: the mark's failure was ignored and the file removed, so the next open converted the conversation again
-    /// from its old rows. Now the delete stops there: the conversation stays, with its file and its session, nothing is
-    /// listed, and the next launch keeps it.
-    @Test @MainActor
-    func `a row that cannot be marked deleted keeps the conversation and its file`() async throws {
-        try await S.run(script: Script([])) { h in
-            try await h.sendAndWait("Hello.")
-            let id = h.conversation.id
-            let package = h.store.packageURL
-            let list = FDConvSession.pendingDeletionsURL(root: try FDConvSession.packageRoot())
-            let mark = FDConvSession.markConversationRemoved
-            defer { FDConvSession.markConversationRemoved = mark }
-            FDConvSession.markConversationRemoved = { _ in throw CocoaError(.fileWriteUnknown) }
-            ConversationManager.shared.deleteConversation(identifier: id)
-            FDConvSession.markConversationRemoved = mark
-
-            #expect(Self.exists(package) && !Self.exists(list))
-            #expect(try sdb.conversationActiveIdentifiers().contains(id))
-            #expect(ConversationManager.shared.conversation(identifier: id) != nil)
-            #expect(FDConvSession.removeDeletedPackages().isEmpty && Self.exists(package))
-            try await h.sendAndWait("Still here?")
-            #expect(h.rows == ["user Hello.", "assistant Done.", "user Still here?", "assistant Done."], "\(h.rows)")
-            await h.reopen()
-            #expect(h.rows == ["user Hello.", "assistant Done.", "user Still here?", "assistant Done."], "\(h.rows)")
-            #expect(h.databaseRows.messages == 0)
-        }
-    }
 
     // MARK: M1: Rewrite On The Main Thread
 
@@ -347,20 +170,6 @@ struct FDConvReviewEightTests {
             #expect(body.contains("notes") && !body.contains("data:image"), "the new attachment goes, the old one not")
             try await h.sendAndWait("Thanks.")
             #expect(P.hints(h).isEmpty, "\(h.rows)")
-        }
-        try await PromptCacheHarness.run { h in
-            #expect(h.session.engine == nil, "today's path")
-            try await h.send("Hello.")
-            try await h.send("Look at this.", attachments: [ConvTest.imageAttachment()])
-            let message = try #require(h.session.messages.last { $0.role == .user && $0.document == "Look at this." })
-            h.session.noteResending(message.objectId)
-            let deleted = ConvTest.Flag()
-            h.session.deleteCurrentAndAfter(messageIdentifier: message.objectId) { deleted.value = true }
-            try await ConvTest.waitUntil { deleted.value }
-            try await h.send("Look at this.", attachments: [ConvTest.textAttachment()])
-            #expect(h.hints.isEmpty)
-            try await h.send("Thanks.")
-            #expect(h.hints.isEmpty)
         }
     }
 
@@ -439,25 +248,19 @@ struct FDConvReviewEightTests {
 
     // MARK: L5: Attachments Added At Once
 
-    /// Ato's L5: the attachments of today's path are behind a lock since commit 8, but an attachment added was read whole
-    /// and written back, so two added at once could lose one. Now each change is made in place under the lock: added
-    /// from many threads at once, every one stays.
+    /// Ato's L5: attachment updates on `ConversationSession` are made in place under `attachmentsLock`:
+    /// added from many threads at once, every one stays.
     @Test @MainActor
-    func `attachments added from many threads at once all stay on today's path`() async throws {
-        let originalSwitch = ConversationSessionManager.usesConversationFile
-        ConversationSessionManager.usesConversationFile = { false }
-        defer { ConversationSessionManager.usesConversationFile = originalSwitch }
-        try await ConvTest.withSession { _, session in
-            #expect(session.engine == nil, "today's path")
-            let message = ConvTest.append(session, .user, "Hello.")
-            let objects = (0 ..< 64).map { _ in ConvTest.textAttachment() }
-            try await ConvTest.runOffMain {
-                DispatchQueue.concurrentPerform(iterations: objects.count) { index in session.addAttachments([objects[index]], to: message) }
-            }
-            let attachments = session.attachments(for: message.objectId)
-            #expect(attachments.count == objects.count)
-            #expect(Set(attachments.map(\.objectId)).count == objects.count)
+    func `attachments added from many threads at once all stay`() async throws {
+        let session = ConversationSession.makeInMemoryForTesting()
+        let message = ConvTest.append(session, .user, "Hello.")
+        let objects = (0 ..< 64).map { _ in ConvTest.textAttachment() }
+        try await ConvTest.runOffMain {
+            DispatchQueue.concurrentPerform(iterations: objects.count) { index in session.addAttachments([objects[index]], to: message) }
         }
+        let attachments = session.attachments(for: message.objectId)
+        #expect(attachments.count == objects.count)
+        #expect(Set(attachments.map(\.objectId)).count == objects.count)
     }
 
     // MARK: L6

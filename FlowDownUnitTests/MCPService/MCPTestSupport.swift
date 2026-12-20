@@ -140,12 +140,20 @@ final class MCPServiceFixture: @unchecked Sendable {
         return server
     }
 
+    /// Simulates a server synced from another device by writing its `.fdmcp` file directly into the active 6.0 data
+    /// area without mutating this device's local enabled store, then reloading `MCPService`.
     @discardableResult
-    func insertSyncedServer(name: String, endpoint: String, isEnabled: Bool) -> ModelContextServer {
+    func insertSyncedServer(name: String, endpoint: String, isEnabled: Bool) async throws -> ModelContextServer {
         let server = ModelContextServer(name: name, endpoint: endpoint, isEnabled: isEnabled)
-        sdb.modelContextServerPut(objects: [server], skipSync: true)
+        let area = try #require(SmallFilesCoordinator.shared.activeArea ?? FDConvDataArea.activeArea)
+        let file = MCPServerFile(server: server, stripSecrets: true)
+        let url = SmallFileKind.mcp.fileURL(in: area, id: server.id)
+        try await DataAreaQueue.smallFiles(.mcp).perform {
+            try DataAreaFiles.writeSmallFile(try file.encode(), to: url)
+        }
+        await SmallFilesCoordinator.shared.reloadNow(kinds: [.mcp])
         createdIDs.withLock { $0.append(server.id) }
-        return server
+        return service.server(with: server.id) ?? server
     }
 
     func tearDown() {

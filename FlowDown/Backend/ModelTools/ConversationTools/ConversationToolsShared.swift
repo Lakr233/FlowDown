@@ -61,10 +61,6 @@ enum ConversationToolsShared {
     /// Reads only the describing columns and lets the database count the messages, so it stays quick with many conversations.
     /// Counts only what scripts see: failed replies and assistant turns with nothing to show are left out.
     static func loadDigests() -> [ConversationDigest] {
-        guard ConversationSessionManager.usesConversationFile() else {
-            let activity = ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)
-            return sortedByActivity(sdb.conversationOutlines().map { ConversationDigest(outline: $0, activity: activity[$0.id]) }.filter { $0.messageCount > 0 })
-        }
         let manager = ConversationManager.shared
         let activity = ConversationArchive.chatMessageActivity(hidesEmptyAndFailedReplies: true)
         let activityByLower = Dictionary(uniqueKeysWithValues: activity.map { ($0.key.lowercased(), $0.value) })
@@ -109,13 +105,8 @@ enum ConversationToolsShared {
         }
     }
 
-    static func summary(for conversationID: Conversation.ID, maxLength: Int = 400) -> String? {
-        if ConversationSessionManager.usesConversationFile() {
-            return nil
-        }
-        guard let text = (try? sdb.getSummary(forConversation: conversationID))?.summary.nilIfEmpty else { return nil }
-        let collapsed = text.collapsedWhitespace
-        return collapsed.count > maxLength ? String(collapsed.prefix(maxLength)) + "…" : collapsed
+    static func summary(for _: Conversation.ID, maxLength _: Int = 400) -> String? {
+        nil
     }
 
     static func clippedTitle(_ title: String) -> String {

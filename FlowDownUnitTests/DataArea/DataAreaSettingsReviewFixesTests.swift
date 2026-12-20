@@ -31,15 +31,6 @@ struct DataAreaSettingsReviewFixesTests {
     typealias Sandbox = DataAreaSandbox
 
     @MainActor
-    private static func clearLegacyDBRows() {
-        ChatSelection.shared.select(.none)
-        for conv in sdb.conversationList() { sdb.conversationRemove(conversationWith: conv.id) }
-        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
-        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
-        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
-    }
-
-    @MainActor
     private static func waitForSessionFlushed(_ conversationId: Conversation.ID) async {
         for _ in 0 ..< 100 {
             await DataAreaQueue.drainAllQueues()
@@ -53,11 +44,10 @@ struct DataAreaSettingsReviewFixesTests {
 
     @MainActor
     private final class AppTestHarness {
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origPrepare = ConversationManager.prepareDataAreaAtLaunch
         let origScannerFactory = ConversationManager.makePackageScanner
-        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origSyncEnabled = SyncSettings.isSyncEnabled
         let origGuide = ConversationManager.shouldShowGuideMessage
         let origModelSecrets = ModelManager.shared.secretStore
         let origMCPSecrets = MCPService.shared.secretStore
@@ -69,8 +59,16 @@ struct DataAreaSettingsReviewFixesTests {
         let origThreadProbe = DataAreaFiles.threadProbe
         let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
 
-        init() {
+        private let emptyLegacyReader: LegacySQLiteReader
+        private let previousEnv: AppEnvironment.Container?
+
+        init(sandbox: Sandbox) {
+            ChatSelection.shared.select(.none)
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+            let emptyDir = sandbox.folder.appendingPathComponent("EmptyLegacyDB-\(UUID().uuidString)", isDirectory: true)
+            let reader = LegacySQLiteReader(databaseDir: emptyDir)
+            emptyLegacyReader = reader
+            previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
         }
 
         func restore() async {
@@ -90,9 +88,11 @@ struct DataAreaSettingsReviewFixesTests {
             DataAreaStorageQuotaTracker.shared.reset()
             DataMaintenance.resetHooksForTesting()
 
-            SyncEngine.setSyncEnabled(origSyncEnabled)
+            emptyLegacyReader.close()
+            AppEnvironment.restoreForTesting(previousEnv)
+
+            SyncSettings.setSyncEnabled(origSyncEnabled)
             ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ConversationManager.prepareDataAreaAtLaunch = origPrepare
             ConversationManager.makePackageScanner = origScannerFactory
@@ -162,8 +162,7 @@ struct DataAreaSettingsReviewFixesTests {
     func `high 1 eraseAllData preserves synchronizable Keychain on local area, prepares when nil, and prevents placeholder resurrection`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c61-high1-erase-all") { sandbox in
-            let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
+            let harness = AppTestHarness(sandbox: sandbox)
 
             let fakeAppGroupDir = sandbox.folder.appendingPathComponent("AppGroup/Models/Cloud", isDirectory: true)
             let fakeLocalModelDir = sandbox.folder.appendingPathComponent("LocalModels", isDirectory: true)
@@ -173,7 +172,6 @@ struct DataAreaSettingsReviewFixesTests {
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
 
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
@@ -192,7 +190,7 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { _ in sandbox.environment(iCloud: false, syncEnabled: false) }
                 FDConvSession.packageRootSource = .init(resolve: { localArea.conversationsURL }, state: { .ready(localArea.conversationsURL) })
-                SyncEngine.setSyncEnabled(false)
+                SyncSettings.setSyncEnabled(false)
 
                 await ConversationManager.switchDataArea(to: localArea)
                 await SmallFilesCoordinator.shared.activate(area: localArea, secretStore: secretStore)
@@ -227,10 +225,10 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { _ in sandbox.environment(iCloud: true, syncEnabled: true) }
                 FDConvSession.packageRootSource = .init(
-                    resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                    state: { FDConvDataArea.rootState(switchOn: true) },
+                    resolve: { try FDConvDataArea.conversationsRoot() },
+                    state: { FDConvDataArea.rootState() },
                 )
-                SyncEngine.setSyncEnabled(true)
+                SyncSettings.setSyncEnabled(true)
 
                 // Pre-seed a conversation directly inside the iCloud container before `prepare()` has run!
                 let icloudConvRoot = sandbox.container
@@ -341,13 +339,11 @@ struct DataAreaSettingsReviewFixesTests {
     func `high 2 deleteICloudData throws iCloudUnavailable when root is nil and recovers active area after mid-way failure`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c61-high2-delete-icloud-recovery") { sandbox in
-            let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
+            let harness = AppTestHarness(sandbox: sandbox)
 
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
 
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
@@ -363,7 +359,7 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { _ in DataAreaEnvironment(ubiquityContainer: nil, ubiquityIdentityToken: nil, syncEnabled: true, isDebug: false) }
                 FDConvSession.packageRootSource = .init(resolve: { localArea.conversationsURL }, state: { .ready(localArea.conversationsURL) })
-                SyncEngine.setSyncEnabled(true)
+                SyncSettings.setSyncEnabled(true)
 
                 await ConversationManager.switchDataArea(to: localArea)
                 await SmallFilesCoordinator.shared.activate(area: localArea, secretStore: secretStore)
@@ -397,10 +393,10 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { sync in sandbox.environment(iCloud: true, syncEnabled: sync) }
                 FDConvSession.packageRootSource = .init(
-                    resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                    state: { FDConvDataArea.rootState(switchOn: true) },
+                    resolve: { try FDConvDataArea.conversationsRoot() },
+                    state: { FDConvDataArea.rootState() },
                 )
-                SyncEngine.setSyncEnabled(true)
+                SyncSettings.setSyncEnabled(true)
 
                 let icloudOpened = try await DataAreaQueue.shared.perform {
                     try FDConvDataArea.reopen(post: false)
@@ -409,10 +405,6 @@ struct DataAreaSettingsReviewFixesTests {
                 await ConversationManager.switchDataArea(to: icloudOpened.area)
                 await SmallFilesCoordinator.shared.activate(area: icloudOpened.area, secretStore: secretStore)
 
-                let legacyDeleteCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
-                DataMaintenance.legacyCloudKitDeleteHandler = { _ in
-                    legacyDeleteCalled.withLock { $0 = true }
-                }
                 backend.forcedDeleteError = errSecInteractionNotAllowed
 
                 var keychainFailed = false
@@ -423,7 +415,6 @@ struct DataAreaSettingsReviewFixesTests {
                 }
                 backend.forcedDeleteError = nil
                 #expect(keychainFailed)
-                #expect(legacyDeleteCalled.withLock { $0 } == false)
                 #expect(FDConvDataArea.activeArea?.kind == .iCloud, "active iCloud area must be reopened after mid-way failure")
                 #expect(SmallFilesCoordinator.shared.activeArea?.kind == .iCloud, "SmallFilesCoordinator must be reactivated")
                 #expect(ConversationManager.shared.files.activeReconciler != nil, "reconciler must be restarted")
@@ -507,8 +498,7 @@ struct DataAreaSettingsReviewFixesTests {
     func `high 3 monitor never reports synced on local area and auto-merges and switches to iCloud on foreground return`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c61-high3-auto-switch") { sandbox in
-            let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
+            let harness = AppTestHarness(sandbox: sandbox)
 
             let iCloudAvailable = OSAllocatedUnfairLock<Bool>(initialState: false)
             let container = sandbox.container
@@ -529,15 +519,14 @@ struct DataAreaSettingsReviewFixesTests {
                 )
             }
             FDConvSession.packageRootSource = .init(
-                resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                state: { FDConvDataArea.rootState(switchOn: true) },
+                resolve: { try FDConvDataArea.conversationsRoot() },
+                state: { FDConvDataArea.rootState() },
             )
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
-            SyncEngine.setSyncEnabled(true)
+            SyncSettings.setSyncEnabled(true)
 
             do {
                 // Start with sync ON while iCloud Drive is OFF -> active area is LocalDataArea.
@@ -649,13 +638,11 @@ struct DataAreaSettingsReviewFixesTests {
     func `high 4 stopping reconciler mid-cold-rebuild never deadlocks switchDataArea, WelcomeSyncPage rolls back, and setSyncEnabled waits for prepare`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c61-high4-reconciler-welcome") { sandbox in
-            let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
+            let harness = AppTestHarness(sandbox: sandbox)
 
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
 
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
@@ -725,10 +712,10 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { sync in sandbox.environment(iCloud: true, syncEnabled: sync) }
                 FDConvSession.packageRootSource = .init(
-                    resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                    state: { FDConvDataArea.rootState(switchOn: true) },
+                    resolve: { try FDConvDataArea.conversationsRoot() },
+                    state: { FDConvDataArea.rootState() },
                 )
-                SyncEngine.setSyncEnabled(false)
+                SyncSettings.setSyncEnabled(false)
 
                 let reopenedLocal = try await DataAreaQueue.shared.perform {
                     try FDConvDataArea.reopen(post: false)
@@ -740,7 +727,7 @@ struct DataAreaSettingsReviewFixesTests {
                 // Inject a failing `directoriesProvider` so `setSyncEnabled(true)` fails mid-switch!
                 FDConvDataArea.directoriesProvider = { throw CocoaError(.fileWriteNoPermission) }
                 await WelcomeSyncPage.performEnableSync()
-                #expect(SyncEngine.isSyncEnabled == false, "WelcomeSyncPage must roll back SyncEngine.isSyncEnabled on failure")
+                #expect(SyncSettings.isSyncEnabled == false, "WelcomeSyncPage must roll back SyncSettings.isSyncEnabled on failure")
 
                 // --- Part C: `setSyncEnabled(true)` serializes completion of `FDConvDataArea.prepare()` when `activeResult == nil` ---
                 await ConversationManager.shared.files.resetAndStopReconciler()
@@ -761,10 +748,10 @@ struct DataAreaSettingsReviewFixesTests {
                     DataAreaEnvironment(ubiquityContainer: container, ubiquityIdentityToken: Sandbox.tokenA, syncEnabled: sync, isDebug: false)
                 }
                 FDConvSession.packageRootSource = .init(
-                    resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                    state: { FDConvDataArea.rootState(switchOn: true) },
+                    resolve: { try FDConvDataArea.conversationsRoot() },
+                    state: { FDConvDataArea.rootState() },
                 )
-                SyncEngine.setSyncEnabled(false)
+                SyncSettings.setSyncEnabled(false)
 
                 // Seed a local conversation before concurrent startup `prepare()` + `setSyncEnabled(true)`.
                 let localConvId = F.newId()
@@ -800,13 +787,11 @@ struct DataAreaSettingsReviewFixesTests {
     func `medium 1 to 3 preserve storageFull across reconcileNow, avoid probes on manager updates, warn on incomplete disable copy, and recover on reopen failure`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c61-medium123") { sandbox in
-            let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
+            let harness = AppTestHarness(sandbox: sandbox)
 
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
 
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
@@ -933,10 +918,10 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { sync in sandbox.environment(iCloud: true, syncEnabled: sync) }
                 FDConvSession.packageRootSource = .init(
-                    resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
-                    state: { FDConvDataArea.rootState(switchOn: true) },
+                    resolve: { try FDConvDataArea.conversationsRoot() },
+                    state: { FDConvDataArea.rootState() },
                 )
-                SyncEngine.setSyncEnabled(true)
+                SyncSettings.setSyncEnabled(true)
 
                 let activeICloud = try await DataAreaQueue.shared.perform {
                     try FDConvDataArea.reopen(post: false)
@@ -995,7 +980,7 @@ struct DataAreaSettingsReviewFixesTests {
                 FDConvDataArea.directoriesProvider = { sandbox.directories }
                 FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
                 FDConvDataArea.environmentProvider = { _ in envState.withLock { $0 } }
-                SyncEngine.setSyncEnabled(true)
+                SyncSettings.setSyncEnabled(true)
 
                 let openedA = try await DataAreaQueue.shared.perform {
                     try FDConvDataArea.reopen(post: false)
@@ -1037,13 +1022,11 @@ struct DataAreaSettingsReviewFixesTests {
     func `conversationSelectionView suppresses initialConversation during serialized transitions and refreshes via whenTransitionFinished`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c61-selection-transition-guard") { sandbox in
-            let harness = AppTestHarness()
-            Self.clearLegacyDBRows()
+            let harness = AppTestHarness(sandbox: sandbox)
 
             let backend = FakeKeychainBackend()
             let secretStore = SecretStore(backend: backend)
 
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
@@ -1060,7 +1043,7 @@ struct DataAreaSettingsReviewFixesTests {
                     resolve: { localArea.conversationsURL },
                     state: { .ready(localArea.conversationsURL) },
                 )
-                SyncEngine.setSyncEnabled(false)
+                SyncSettings.setSyncEnabled(false)
 
                 await ConversationManager.switchDataArea(to: localArea)
                 await SmallFilesCoordinator.shared.activate(area: localArea, secretStore: secretStore)

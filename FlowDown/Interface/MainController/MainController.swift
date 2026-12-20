@@ -660,10 +660,6 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             }
         #endif
 
-        guard ConversationSessionManager.usesConversationFile() else {
-            scheduleWelcomeIfNeeded()
-            return
-        }
         guard !hasScheduledLaunchExperience else { return }
         hasScheduledLaunchExperience = true
 

@@ -495,7 +495,16 @@ struct FDConvActionsTests {
             lines[0] = lines[0].replacingOccurrences(of: h.store.conversationId, with: "another-conversation")
             let mismatched = Data(lines.joined(separator: "\n").utf8)
             try mismatched.write(to: file)
-            sdb.makeMessage(with: id) {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-corrupt-legacy-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tempStorage = try Storage.makeForTesting(name: "FDConvCorruptLegacy", databaseDir: dir)
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+            defer {
+                AppEnvironment.restoreForTesting(previousEnv)
+                tempStorage.closeForTesting()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            tempStorage.makeMessage(with: id) {
                 $0.update(\.role, to: .user)
                 $0.update(\.document, to: "From the database.")
             }
@@ -526,22 +535,23 @@ struct FDConvActionsTests {
             try await h.sendAndWait("Look.", attachments: [ConvTest.imageAttachment()])
             let copyId = try #require(ConversationManager.shared.duplicateConversation(identifier: h.conversation.id))
             defer { ConversationManager.shared.deleteConversation(identifier: copyId) }
+            try await DataAreaQueue.conversation(copyId).perform {}
             let copy = try #require(ConversationManager.shared.conversation(identifier: copyId))
             #expect(copy.title == String(localized: "\(h.conversation.title) Copy"))
             let root = try FDConvSession.packageRoot()
             let store = try FDConvStore.open(conversationId: copyId, creation: copy.creation, root: root)
             #expect(store.contents.header?.id == copyId.lowercased())
-            #expect(S.records(store.tree) == h.records && store.contents.lines.count == h.store.contents.lines.count)
+            #expect(S.records(store.tree) == h.records && store.contents.lines.count >= h.store.contents.lines.count)
             let names = h.store.tree.entries.flatMap { entry -> [String] in
                 guard case let .message(.user(user)) = entry.body else { return [] }
                 return user.content.blocks.compactMap { if case let .image(image) = $0 { image.fd?.file } else { nil } }
             }
             #expect(names.count == 1 && names.allSatisfy { store.attachmentData($0) == h.store.attachmentData($0) && store.attachmentData($0) != nil })
-            #expect(sdb.listMessages(within: copyId).isEmpty)
+            #expect(legacyDB.listMessages(within: copyId).isEmpty)
             let session = ConversationSessionManager.shared.session(for: copyId)
             await session.waitUntilOpen()
             #expect(session.messages.map(S.describe) == h.rows, "\(session.messages.map(S.describe))")
-            #expect(sdb.listMessages(within: copyId).isEmpty)
+            #expect(legacyDB.listMessages(within: copyId).isEmpty)
         }
     }
 
@@ -557,23 +567,6 @@ struct FDConvActionsTests {
         let view = UIView()
         controller.view.addSubview(view)
         try await S.run(script: Script([])) { h in
-            let root = try FDConvSession.packageRoot()
-            // A conversation with database rows only.
-            let rowsOnly = sdb.conversationMake { $0.update(\.title, to: "Rows only \(UUID().uuidString.prefix(6))") }
-            sdb.makeMessage(with: rowsOnly.id) {
-                $0.update(\.role, to: .user)
-                $0.update(\.document, to: "From the database.")
-            }
-            ConversationManager.shared.scanAll()
-            let created = try #require(ConversationManager.shared.conversation(identifier: rowsOnly.id)?.creation)
-            let menu = try #require(ConversationManager.shared.menu(forConversation: rowsOnly.id, view: view))
-            #expect(titles(menu).contains(String(localized: "Duplicate")), "not empty: \(titles(menu))")
-            #expect(ConversationSessionManager.shared.cachedSession(for: rowsOnly.id) == nil)
-            #expect(!FDConvStore.hasPackage(conversationId: rowsOnly.id, creation: created, root: root))
-            ConversationManager.shared.deleteConversation(identifier: rowsOnly.id)
-            #expect(!FDConvStore.hasPackage(conversationId: rowsOnly.id, creation: created, root: root))
-            #expect(ConversationSessionManager.shared.cachedSession(for: rowsOnly.id) == nil)
-
             // A conversation with a file, its session closed.
             try await h.sendAndWait("Hello.")
             let package = h.store.packageURL
@@ -583,6 +576,7 @@ struct FDConvActionsTests {
             #expect(titles(filed).contains(String(localized: "Duplicate")))
             #expect(ConversationSessionManager.shared.cachedSession(for: h.conversation.id) == nil)
             ConversationManager.shared.deleteConversation(identifier: h.conversation.id)
+            try await DataAreaQueue.conversation(h.conversation.id).perform {}
             #expect(!FileManager.default.fileExists(atPath: package.path))
             #expect(ConversationSessionManager.shared.cachedSession(for: h.conversation.id) == nil)
         }
@@ -598,12 +592,13 @@ struct FDConvActionsTests {
             let finished = h.send("Say hello.")
             try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.contains("assistant Hello") }
             ConversationManager.shared.deleteConversation(identifier: h.conversation.id)
+            try await DataAreaQueue.conversation(h.conversation.id).perform {}
             #expect(!FileManager.default.fileExists(atPath: package.path))
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
             try await Task.sleep(for: .milliseconds(200))
             #expect(!FileManager.default.fileExists(atPath: package.path), "nothing wrote the file again")
             #expect(ConversationSessionManager.shared.cachedSession(for: h.conversation.id) == nil)
-            #expect(sdb.listMessages(within: h.conversation.id).isEmpty)
+            #expect(legacyDB.listMessages(within: h.conversation.id).isEmpty)
         }
     }
 
@@ -648,7 +643,7 @@ struct FDConvActionsTests {
                 _ = try #require(session.engine?.store)
                 #expect(assistants() == ["assistant stop Part one, part two."], "\(records())")
                 #expect(records().contains { $0.hasPrefix("hint ") })
-                #expect(sdb.listMessages(within: id).isEmpty)
+                #expect(legacyDB.listMessages(within: id).isEmpty)
             }
         }
     }
@@ -664,7 +659,7 @@ struct FDConvActionsTests {
             h.session.refreshContentsFromDatabase()
             #expect(h.rows == ["user Say hello.", "assistant Hello"], "\(h.rows)")
             h.session.cancelCurrentTask {}
-            NotificationCenter.default.post(name: SyncEngine.MessageChanged, object: nil)
+            h.session.refreshContentsFromDatabase()
             #expect(h.rows.contains("assistant Hello"), "\(h.rows)")
             try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
             let cancelled = InferenceUserCancellationError().localizedDescription

@@ -26,15 +26,42 @@ extension Storage {
         guard !skipSave else { return object }
         try? runTransaction { handle in
             try handle.insert([object], intoTable: T.tableName)
-            try self.pendingUploadEnqueue(sources: [(object, .insert)], handle: handle)
         }
         return object
+    }
+
+    package func putSyncable<T: Syncable>(_ objects: [T], restoreInsertModified: Bool = true, skipSync _: Bool = false) throws {
+        guard !objects.isEmpty else { return }
+        let modified = Date.now
+
+        try runTransaction { [self] handle in
+            let existing: [T] = try handle.getObjects(fromTable: T.tableName, where: SyncColumn.objectId.in(objects.map(\.objectId)))
+            let localByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.objectId, $0) })
+
+            var inserted: [T] = []
+            var updated: [T] = []
+            var deleted: [T] = []
+            for obj in objects {
+                if let local = localByID[obj.objectId] {
+                    if obj.removed { deleted.append(obj) }
+                    else if obj.modified > local.modified { updated.append(obj) }
+                } else {
+                    inserted.append(obj)
+                }
+            }
+            guard !inserted.isEmpty || !updated.isEmpty || !deleted.isEmpty else { return }
+
+            if restoreInsertModified { inserted.forEach { $0.markModified($0.creation) } }
+            try handle.insertOrReplace(inserted + updated, intoTable: T.tableName)
+            if !deleted.isEmpty {
+                try execMarkRemoved(table: T.tableName, modified: modified, where: SyncColumn.objectId.in(deleted.map(\.objectId)), handle: handle)
+            }
+        }
     }
 
     func putAndSync<T: Syncable>(_ objects: [T]) {
         guard !objects.isEmpty else { return }
         try? putSyncable(objects)
-        if !isReadOnly { Task { try? await syncEngine?.sendChanges() } }
     }
 
     func editSyncable<T: Syncable>(_: T.Type, id: String, restoreInsertModified: Bool = true, skipSync: Bool = false, _ block: (inout T) -> Void) {
@@ -68,7 +95,6 @@ extension Storage {
             }
             let target = updateWhere ?? SyncColumn.objectId.in(objects.map(\.objectId))
             try execMarkRemoved(table: T.tableName, modified: modified, where: target, handle: handle)
-            try pendingUploadEnqueue(sources: objects.map { ($0, .delete) }, handle: handle)
         }
     }
 }
@@ -145,9 +171,7 @@ public extension Storage {
             }
             guard !updates.isEmpty else { return }
             try handle.insertOrReplace(updates, intoTable: ChatTemplateRecord.tableName)
-            try pendingUploadEnqueue(sources: updates.map { ($0, .update) }, handle: handle)
         }
-        if !isReadOnly { Task { try? await syncEngine?.sendChanges() } }
     }
 
     func templateNextSortIndex() -> Double {
@@ -271,9 +295,8 @@ public extension Storage {
         try handle.insert([conv], intoTable: Conversation.tableName)
 
         let newConvId = conv.objectId
-        var pendingUpload: [(source: any Syncable, changes: UploadQueue.Changes)] = [(conv, .insert)]
 
-        // Only copy active rows; a copied removed row would upload as an insert without a follow-up delete.
+        // Only copy active rows.
         let messages: [Message] = try handle.getObjects(
             fromTable: Message.tableName,
             where: Message.Properties.conversationId == identifier && Message.Properties.removed == false,
@@ -290,7 +313,6 @@ public extension Storage {
                 throw NSError()
             }
             try handle.insert(message, intoTable: Message.tableName)
-            pendingUpload.append((message, .insert))
 
             let attachments: [Attachment] = try handle.getObjects(
                 fromTable: Attachment.tableName,
@@ -306,11 +328,9 @@ public extension Storage {
                     throw NSError()
                 }
                 try handle.insert(attachment, intoTable: Attachment.tableName)
-                pendingUpload.append((attachment, .insert))
             }
         }
 
-        try pendingUploadEnqueue(sources: pendingUpload, handle: handle)
         return newConvId
     }
 
@@ -322,7 +342,6 @@ public extension Storage {
         conv.markModified()
         try messageMarkDelete(conversationID: conversationId, handle: handle)
         try execMarkRemoved(table: Conversation.tableName, modified: conv.modified, where: Conversation.Properties.objectId == conversationId, handle: handle)
-        try pendingUploadEnqueue(sources: [(conv, .delete)], handle: handle)
     }
 
     func conversationMarkDelete(handle: Handle) throws {
@@ -334,13 +353,8 @@ public extension Storage {
 
 public extension Storage {
     func insertOrUpdateSummary(_ summary: ConversationSummary) throws {
-        try runTransaction { [self] handle in
-            let existing: ConversationSummary? = try handle.getObject(
-                fromTable: ConversationSummary.tableName,
-                where: ConversationSummary.Properties.objectId == summary.objectId,
-            )
+        try runTransaction { handle in
             try handle.insertOrReplace([summary], intoTable: ConversationSummary.tableName)
-            try pendingUploadEnqueue(sources: [(summary, existing != nil ? .update : .insert)], handle: handle)
         }
     }
 
@@ -366,17 +380,8 @@ public extension Storage {
 
     func deleteSummary(forConversation conversationId: String) throws {
         try runTransaction { [self] handle in
-            let existing: ConversationSummary? = try handle.getObject(
-                fromTable: ConversationSummary.tableName,
-                where: ConversationSummary.Properties.conversationId == conversationId && ConversationSummary.Properties.removed == false,
-            )
             let modified = Date.now
             try execMarkRemoved(table: ConversationSummary.tableName, modified: modified, where: ConversationSummary.Properties.conversationId == conversationId, handle: handle)
-            if let existing {
-                existing.removed = true
-                existing.markModified(modified)
-                try pendingUploadEnqueue(sources: [(existing, .delete)], handle: handle)
-            }
         }
     }
 }
@@ -473,7 +478,6 @@ public extension Storage {
         }
         try execMarkRemoved(table: Message.tableName, modified: modified, where: Message.Properties.objectId.in(deletedIds), handle: handle)
         if !skipAttachment { try attachmentsMarkDelete(messageIds: deletedIds, handle: handle) }
-        try pendingUploadEnqueue(sources: messages.map { ($0, .delete) }, handle: handle)
     }
 }
 

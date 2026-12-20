@@ -32,12 +32,6 @@ struct DataAreaStep4MigrationTests {
     }
 
     @MainActor
-    private static func clearLegacyDBRows() {
-        ChatSelection.shared.select(.none)
-        for conv in sdb.conversationList() { sdb.conversationRemove(conversationWith: conv.id) }
-    }
-
-    @MainActor
     private static func withAppArea(
         _ label: String,
         _ body: @MainActor (Sandbox, any DataArea) async throws -> Void,
@@ -47,7 +41,6 @@ struct DataAreaStep4MigrationTests {
             let area = try ConvArea.area(sandbox)
             let root = area.conversationsURL
 
-            let origSwitch = ConversationSessionManager.usesConversationFile
             let origRootSource = FDConvSession.packageRootSource
             let origPrepare = ConversationManager.prepareDataAreaAtLaunch
             let origScanner = ConversationManager.makePackageScanner
@@ -56,7 +49,10 @@ struct DataAreaStep4MigrationTests {
             let origDelay = DataAreaFiles.coordinationDelay
             let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
 
-            Self.clearLegacyDBRows()
+            ChatSelection.shared.select(.none)
+            let emptyLegacy = LegacySQLiteReader(databaseDir: sandbox.folder.appendingPathComponent("NoLegacyDB", isDirectory: true))
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: emptyLegacy))
+
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
             ConversationManager.shouldShowGuideMessage = false
             FDConvDataArea.resetForTesting()
@@ -64,7 +60,6 @@ struct DataAreaStep4MigrationTests {
             FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
             FDConvDataArea.environmentProvider = { _ in sandbox.environment(iCloud: false, syncEnabled: false) }
             FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-            ConversationSessionManager.usesConversationFile = { true }
             ConversationManager.prepareDataAreaAtLaunch = {}
             ConversationManager.makePackageScanner = nil
             await DataAreaMigrationCoordinator.shared.resetForTesting()
@@ -87,11 +82,11 @@ struct DataAreaStep4MigrationTests {
                 FDConvDataArea.resetForTesting()
                 ConversationManager.prepareDataAreaAtLaunch = origPrepare
                 ConversationManager.makePackageScanner = origScanner
-                ConversationSessionManager.usesConversationFile = origSwitch
                 FDConvSession.packageRootSource = origRootSource
                 ConversationManager.shouldShowGuideMessage = origGuide
                 ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
-                Self.clearLegacyDBRows()
+                AppEnvironment.restoreForTesting(previousEnv)
+                emptyLegacy.close()
                 ConversationManager.shared.scanAll()
             }
 
@@ -227,7 +222,7 @@ struct DataAreaStep4MigrationTests {
 
             // Confirm ZERO legacy DB rows exist for any of these 6.0 conversations.
             for id in [titleConvId, bodyConvId, cjkConvId, systemOnlyId, deletedConvId] {
-                #expect(sdb.conversationWith(identifier: id) == nil)
+                #expect(legacyDB.conversationWith(identifier: id) == nil)
             }
 
             // Enforce zero main-thread waits while exercising Cmd+K search & recents.
@@ -264,7 +259,7 @@ struct DataAreaStep4MigrationTests {
             liveSession.save()
             try await DataAreaQueue.conversation(liveConv.id).perform {}
 
-            #expect(sdb.conversationWith(identifier: liveConv.id) == nil)
+            #expect(legacyDB.conversationWith(identifier: liveConv.id) == nil)
             let liveMain = manager.searchConversations(query: "nebula-token-991")
             #expect(liveMain.map(\.conversation.id) == [liveConv.id] && liveMain.first?.matchType == .message)
             let liveOffMain = await Task.detached { manager.searchConversations(query: "nebula-token-991") }.value
@@ -293,7 +288,7 @@ struct DataAreaStep4MigrationTests {
             try await ConvTest.waitUntil(timeout: .seconds(5)) {
                 manager.conversations.value.values.first?.id == emptyConvId
             }
-            #expect(sdb.conversationWith(identifier: emptyConvId) == nil)
+            #expect(legacyDB.conversationWith(identifier: emptyConvId) == nil)
             #expect(manager.initialConversation().id == emptyConvId, "reuses closed empty 6.0 conversation via index")
             let emptySession = ConversationSessionManager.shared.session(for: emptyConvId)
             await emptySession.waitUntilOpen()
@@ -452,7 +447,7 @@ struct DataAreaStep4MigrationTests {
             await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
 
             for id in [currentId, richId, emptyId, deletedId] {
-                #expect(sdb.conversationWith(identifier: id) == nil)
+                #expect(legacyDB.conversationWith(identifier: id) == nil)
             }
 
             // Off-main ConversationArchive + ConversationToolsShared checks (matching script thread behavior).
@@ -614,7 +609,7 @@ struct DataAreaStep4MigrationTests {
             await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
 
             for id in [olderId, newerId, deletedId] {
-                #expect(sdb.conversationWith(identifier: id) == nil)
+                #expect(legacyDB.conversationWith(identifier: id) == nil)
             }
 
             // Enforce zero main-thread waits while running all Shortcuts intents and queries!
@@ -721,7 +716,7 @@ struct DataAreaStep4MigrationTests {
 
     @Test @MainActor
     func `6.0 honors Phase 2 overlay retirement so unmigrated legacy rows are searchable before completion and retired after completion`() async throws {
-        try await Self.withAppArea("step4-overlay-retirement") { _, area in
+        try await Self.withAppArea("step4-overlay-retirement") { sandbox, area in
             let root = area.conversationsURL
             let unique = "OV6-\(UUID().uuidString.prefix(8))"
             let baseMs: Int64 = 1_766_300_000_000
@@ -736,20 +731,34 @@ struct DataAreaStep4MigrationTests {
                 root: root,
             )
 
-            // Seed a legacy DB row with a NEWER creation date than the 6.0 file chat!
-            let legacyConv = sdb.conversationMake {
-                $0.update(\.title, to: "Legacy Only Chat \(unique)")
-                $0.update(\.creation, to: Date(timeIntervalSince1970: TimeInterval(baseMs + 50_000) / 1000))
+            // Seed a legacy DB row with a NEWER creation date than the 6.0 file chat into a read-only LegacySQLiteReader.
+            let legacyDir = sandbox.folder.appendingPathComponent("Step4OverlayDB", isDirectory: true)
+            try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+            let legacyConvId: Conversation.ID
+            do {
+                let seeder = try Storage.makeForTesting(name: "Step4Overlay", databaseDir: legacyDir)
+                defer { seeder.closeForTesting() }
+                let legacyConv = seeder.conversationMake {
+                    $0.update(\.title, to: "Legacy Only Chat \(unique)")
+                    $0.update(\.creation, to: Date(timeIntervalSince1970: TimeInterval(baseMs + 50_000) / 1000))
+                }
+                legacyConvId = legacyConv.id
+                let legacyUser = seeder.makeMessage(with: legacyConv.id) {
+                    $0.update(\.role, to: .user)
+                    $0.update(\.document, to: "legacy overlay body \(unique)")
+                }
+                let legacyReply = seeder.makeMessage(with: legacyConv.id) {
+                    $0.update(\.role, to: .assistant)
+                    $0.update(\.document, to: "legacy overlay reply \(unique)")
+                }
+                seeder.messagePut(messages: [legacyUser, legacyReply])
             }
-            let legacyUser = sdb.makeMessage(with: legacyConv.id) {
-                $0.update(\.role, to: .user)
-                $0.update(\.document, to: "legacy overlay body \(unique)")
+            let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
+            let previousOverlay = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
+            defer {
+                AppEnvironment.restoreForTesting(previousOverlay)
+                legacyReader.close()
             }
-            let legacyReply = sdb.makeMessage(with: legacyConv.id) {
-                $0.update(\.role, to: .assistant)
-                $0.update(\.document, to: "legacy overlay reply \(unique)")
-            }
-            sdb.messagePut(messages: [legacyUser, legacyReply])
 
             // Before Phase 2 completes (default overlay active): BOTH 6.0 file and unmigrated legacy DB row are searchable!
             ConversationManager.listConversationFilesAtLaunch()
@@ -757,11 +766,11 @@ struct DataAreaStep4MigrationTests {
             await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
 
             let beforeSearch = ConversationManager.shared.searchConversations(query: "legacy overlay body \(unique)")
-            #expect(beforeSearch.map { $0.conversation.id.lowercased() } == [legacyConv.id.lowercased()])
+            #expect(beforeSearch.map { $0.conversation.id.lowercased() } == [legacyConvId.lowercased()])
             let beforeQuery = await ShortcutsEntities.ConversationQuery().loadEntities()
-            #expect(Set(beforeQuery.map { $0.id.lowercased() }) == Set([fileConvId.lowercased(), legacyConv.id.lowercased()]))
+            #expect(Set(beforeQuery.map { $0.id.lowercased() }) == Set([fileConvId.lowercased(), legacyConvId.lowercased()]))
             let beforeDigests = await Task.detached { ConversationToolsShared.loadDigests() }.value
-            #expect(Set(beforeDigests.map { $0.id.lowercased() }) == Set([fileConvId.lowercased(), legacyConv.id.lowercased()]))
+            #expect(Set(beforeDigests.map { $0.id.lowercased() }) == Set([fileConvId.lowercased(), legacyConvId.lowercased()]))
 
             // Persist a completed Phase 2 MigrationState (with ZERO failed items) and start coordinator so overlay retires!
             var completedState = MigrationState(targetAreaIdentity: area.identity)
@@ -794,16 +803,12 @@ struct DataAreaStep4MigrationTests {
         }
     }
 
-    // MARK: 5. Settings DataControlController (6.0 hides Export Database & empty Database section; 5.x preserves them)
+    // MARK: 5. Settings DataControlController (6.0 has no legacy Database section)
 
     @Test @MainActor
-    func `DataControlController hides Export Database and Database header in 6.0 and keeps them visible in 5.x`() async throws {
+    func `DataControlController shows 6.0 Sync and Maintenance without legacy Database rows`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let origSwitch = ConversationSessionManager.usesConversationFile
-        defer {
-            ConversationSessionManager.usesConversationFile = origSwitch
-            DataAreaSyncStatusMonitor.shared.resetForTesting()
-        }
+        defer { DataAreaSyncStatusMonitor.shared.resetForTesting() }
 
         let monitor = DataAreaSyncStatusMonitor.shared
         monitor.syncEnabledProvider = { false }
@@ -811,90 +816,18 @@ struct DataAreaStep4MigrationTests {
         monitor.downloadingCountProvider = { 0 }
         monitor.unreadableSummaryProvider = { .empty }
 
-        // 6.0 path: Database header, Import Database, Export Database, export footer, and Try Recovering Database are ALL hidden.
-        ConversationSessionManager.usesConversationFile = { true }
         let vc6 = SettingController.SettingContent.DataControlController()
         vc6.loadViewIfNeeded()
         let labels6 = Self.allLabels(in: vc6.view).compactMap(\.text)
 
-        #expect(vc6.importDatabaseRow == nil)
-        #expect(vc6.exportDatabaseRow == nil)
-        #expect(vc6.recoverDatabaseRow == nil)
         #expect(!labels6.contains(String(localized: "Database")))
         #expect(!labels6.contains(String(localized: "Import Database")))
         #expect(!labels6.contains(String(localized: "Export Database")))
-        #expect(!labels6.contains(String(localized: "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).")))
+        #expect(!labels6.contains(String(localized: "Try Recovering Database")))
         #expect(labels6.contains(String(localized: "Maintenance")))
         for text in labels6 {
             #expect(!text.contains(" · "), "forbidden middle dot: \(text)")
             #expect(!text.contains("•"), "forbidden bullet dot: \(text)")
         }
-
-        // 5.x switch OFF: Database section, Import Database, Export Database, and export footer stay intact.
-        ConversationSessionManager.usesConversationFile = { false }
-        let vc5 = SettingController.SettingContent.DataControlController()
-        vc5.loadViewIfNeeded()
-        let labels5 = Self.allLabels(in: vc5.view).compactMap(\.text)
-
-        #expect(vc5.importDatabaseRow != nil)
-        #expect(vc5.exportDatabaseRow != nil)
-        #expect(labels5.contains(String(localized: "Database")))
-        #expect(labels5.contains(String(localized: "Import Database")))
-        #expect(labels5.contains(String(localized: "Export Database")))
-        #expect(labels5.contains(String(localized: "Exported database contains all conversations data and cloud model configurations, but does not include local model data (weights).")))
-        #expect(labels5.contains(String(localized: "Maintenance")))
-    }
-
-    // MARK: 6. 5.x Switch-OFF Regression Matrix Across All 8 Callers
-
-    @Test @MainActor
-    func `5.x switch-off regression keeps Cmd+K, scripts, and Shortcuts working on sdb`() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let origSwitch = ConversationSessionManager.usesConversationFile
-        ConversationSessionManager.usesConversationFile = { false }
-        defer { ConversationSessionManager.usesConversationFile = origSwitch }
-
-        let unique = "Legacy5x-\(UUID().uuidString.prefix(8))"
-        let conv = sdb.conversationMake { $0.update(\.title, to: "Legacy Chat \(unique)") }
-        defer { ConversationManager.shared.deleteConversation(identifier: conv.id) }
-        let u = sdb.makeMessage(with: conv.id) {
-            $0.update(\.role, to: .user)
-            $0.update(\.document, to: "Question in 5.x \(unique)")
-        }
-        let a = sdb.makeMessage(with: conv.id) {
-            $0.update(\.role, to: .assistant)
-            $0.update(\.document, to: "Answer in 5.x \(unique)")
-        }
-        sdb.messagePut(messages: [u, a])
-        _ = sdb.attachmentMake(with: u.id) { $0.update(\.name, to: "legacy.pdf") }
-        ConversationManager.shared.scanAll()
-
-        // Cmd+K search
-        let search = ConversationManager.shared.searchConversations(query: "Question in 5.x \(unique)")
-        #expect(search.map(\.conversation.id) == [conv.id] && search.first?.matchType == .message)
-
-        // ScriptConversationAPI
-        let api = ScriptConversationAPI(currentID: nil)
-        let listed = try api.list([["limit": 50, "includeCurrent": true]])
-        #expect(listed.contains { $0["id"] as? String == conv.id })
-        let read = try api.read([conv.id])
-        #expect((read["text"] as? String)?.contains("legacy.pdf") == true)
-        #expect((read["text"] as? String)?.contains("Answer in 5.x \(unique)") == true)
-
-        // Shortcuts
-        let entities = await ShortcutsEntities.ConversationQuery().loadEntities()
-        #expect(entities.contains { $0.id == conv.id })
-        let found = (try await STTest.make(FindConversationsIntent()) {
-            $0.keyword = unique
-            $0.resultLimit = 10
-        }.perform().value) ?? []
-        #expect(found.map(\.id) == [conv.id])
-        let summaries = (try await STTest.make(SearchConversationsIntent()) {
-            $0.keyword = unique
-            $0.resultLimit = 5
-        }.perform().value) ?? []
-        #expect(summaries.count == 1 && summaries[0].contains("Answer in 5.x \(unique)"))
-        let latest = try #require(try await GetLatestConversationDetailsIntent().perform().value)
-        #expect(latest.contains("Answer in 5.x \(unique)"))
     }
 }

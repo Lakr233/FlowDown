@@ -17,7 +17,7 @@ struct DatabaseUpgradeTests {
                 #expect(storage.conversationList().count == 1 && conv.title == "Legacy Thread" && conv.isFavorite)
                 let msgs = storage.listMessages(within: conv.id)
                 #expect(msgs.map(\.document) == ["Hello", "World"] && msgs.map(\.role) == [.user, .assistant])
-                #expect(try !storage.db.isTableExists(Memory.tableName) && storage.pendingUploadList(tables: [Memory.tableName]).isEmpty && storage.cloudModelList().map(\.model_identifier) == ["legacy-model"])
+                #expect(try !storage.db.isTableExists(Memory.tableName) && storage.cloudModelList().map(\.model_identifier) == ["legacy-model"])
             }
         }
     }

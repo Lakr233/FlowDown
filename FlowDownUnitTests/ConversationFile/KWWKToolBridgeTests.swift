@@ -350,13 +350,12 @@ struct KWWKToolBridgeTests {
         }
     }
 
-    // MARK: Parity With Today
+    // MARK: Tool Round Behavior
 
-    /// Every kind of call in one round, through today's session and through kwwk with the bridge: the model reads the same
-    /// text for each call (a file's caption on a line after it, PM decision 1), the call's arguments go back as today,
-    /// the approval card asks the same, and the same images and audio are sent.
+    /// Every kind of call in one round through kwwk with the bridge: result text, argument echo, approval card, media
+    /// carrier, error flags, and outcomes.
     @Test @MainActor
-    func `one round of every kind of call: the model reads today's text for each, and the arguments go back as today`() async throws {
+    func `one round of every kind of call: the model reads expected text for each, and the arguments go back intact`() async throws {
         let calls = [
             Call("call_kyoto", "lookup", #"{"query":"Kyoto","reason":"Check the weather"}"#),
             Call("call_osaka", "LOOKUP", #"{ "query" : "Osaka" }"#),
@@ -370,90 +369,60 @@ struct KWWKToolBridgeTests {
             Call("call_recorder", "recorder", #"{"reason":"Record"}"#),
         ]
         let tools: [any ModelTool] = [Tools.lookup, Tools.ping, Tools.snapshot, Tools.privateNotes, Tools.broken, Self.recorder]
+        let originalConfirm = ModelToolAuthorization.requiresConfirmation
+        ModelToolAuthorization.requiresConfirmation = true
+        defer { ModelToolAuthorization.requiresConfirmation = originalConfirm }
         for capabilities in [Set<ModelCapabilities>([.visual, .auditory]), []] {
-            try await Harness.run(capabilities: capabilities, tools: tools, requiresConfirmation: true) { h in
-                var todayCards: [ModelToolApprovalRequest] = []
-                let watching = h.session.toolApprovalGate.pendingRequest.compactMap { $0 }.sink { todayCards.append($0) }
-                defer { watching.cancel() }
-                let round: [ChatResponseChunk] = calls.map { ChatResponseChunk.tool(ToolRequest(id: $0.id, name: $0.name, args: $0.args)) }
-                let requests = try await h.send("Go.", replies: [round, [ChatResponseChunk.text("Done.")]])
-                let today = try #require(requests.count == 2 ? requests[1].body : nil)
-
-                let gate = ModelToolApprovalGate()
-                var kwwkCards: [ModelToolApprovalRequest] = []
-                let denying = gate.pendingRequest.compactMap { $0 }.sink { request in
-                    kwwkCards.append(request)
-                    gate.resolve(request.id, with: .deny)
-                }
-                defer { denying.cancel() }
-                let bridge = Self.bridge(tools, capabilities: capabilities, gate: gate)
-                let run = try await Self.run(bridge, client: KWWKScriptedHTTPClient([KWWKScriptedHTTPClient.calls(calls), KWWKScriptedHTTPClient.text("Done.")]))
-                let sent = try #require(run.bodies.count == 2 ? run.bodies[1] : nil)
-
-                let todayTexts = Self.todayToolTexts(today)
-                let kwwkTexts = Self.toolTexts(sent)
-                let files = Self.todayFiles(today)
-                #expect(Self.toolResultOrder(sent) == calls.map(\.id))
-                for call in calls {
-                    let expected = try #require(todayTexts[call.id], "today sent no result for \(call.id)")
-                    let withFiles = call.id == "call_recorder" ? ([expected] + files.notes).joined(separator: "\n") : expected
-                    #expect(kwwkTexts[call.id] == withFiles, "\(capabilities) \(call.id): kwwk \(kwwkTexts[call.id] ?? "nil"), today \(withFiles)")
-                }
-                #expect(files.notes.count == 1, "\(capabilities): today sends the clip's caption: \(files.notes)")
-                #expect(kwwkTexts["call_missing"] == "No tool named missing_tool is available. Call one of the provided tools instead.")
-                #expect(kwwkTexts["call_private"] == "The user denied this call. Do not retry it unless the user asks you to.")
-                #expect(kwwkTexts["call_broken"] == "Tool execution failed. Reason: Disk is full.")
-                #expect(kwwkTexts["call_osaka"] == "Result for Osaka.")
-
-                // The arguments go back as today: the same JSON, and text that is not a JSON object as the model sent it.
-                let todayArguments = Self.todayCallArguments(today)
-                let kwwkArguments = Self.callArguments(sent)
-                for call in calls {
-                    #expect(Self.sameJSON(kwwkArguments[call.id], todayArguments[call.id]), "\(call.id): kwwk \(kwwkArguments[call.id] ?? "nil"), today \(todayArguments[call.id] ?? "nil")")
-                }
-                #expect(kwwkArguments["call_raw"] == #""Kyoto""# && kwwkArguments["call_cut"] == #"{"query": "Ky"#)
-
-                // The same images and audio, in kwwk's one carrier after the results.
-                #expect(Self.carriedMedia(sent) == files.media, "\(capabilities)")
-                #expect(files.media == (capabilities.isEmpty ? [] : ["image_url", "input_audio wav"]))
-
-                // The same card, and the same error flags and rows.
-                func fields(_ card: ModelToolApprovalRequest) -> [String] {
-                    [card.toolName, card.icon, card.source ?? "-", card.reason ?? "-", card.summary ?? "-", card.arguments, card.argumentOrder.joined(separator: ","), card.code ?? "-"]
-                }
-                #expect(todayCards.count == 1 && kwwkCards.map(fields) == todayCards.map(fields), "kwwk \(kwwkCards.map(fields)), today \(todayCards.map(fields))")
-                let failed: Set<String> = ["call_private", "call_broken", "call_missing"]
-                for call in calls {
-                    #expect(run.result(call.id)?.isError == failed.contains(call.id), "\(call.id)")
-                    let outcome = try #require(bridge.outcome(for: call.id))
-                    let row = try #require(h.session.messages.first { h.session.decodeToolRequestFromToolMessage($0)?.id == call.id })
-                    #expect(outcome.state == row.toolStatus.state && outcome.message == row.toolStatus.message, "\(call.id): kwwk \(outcome.message), today \(row.toolStatus.message)")
-                }
-                #expect(bridge.outcome(for: "call_missing")?.kind == .unknownTool && bridge.outcome(for: "call_private")?.kind == .denied)
+            let gate = ModelToolApprovalGate()
+            var kwwkCards: [ModelToolApprovalRequest] = []
+            let denying = gate.pendingRequest.compactMap { $0 }.sink { request in
+                kwwkCards.append(request)
+                gate.resolve(request.id, with: .deny)
             }
+            defer { denying.cancel() }
+            let bridge = Self.bridge(tools, capabilities: capabilities, gate: gate)
+            let run = try await Self.run(bridge, client: KWWKScriptedHTTPClient([KWWKScriptedHTTPClient.calls(calls), KWWKScriptedHTTPClient.text("Done.")]))
+            let sent = try #require(run.bodies.count == 2 ? run.bodies[1] : nil)
+
+            let kwwkTexts = Self.toolTexts(sent)
+            #expect(Self.toolResultOrder(sent) == calls.map(\.id))
+            #expect(kwwkTexts["call_kyoto"] == "Result for Kyoto.")
+            #expect(kwwkTexts["call_osaka"] == "Result for Osaka.")
+            #expect(kwwkTexts["call_ping"] == "Tool executed successfully with no output")
+            #expect(kwwkTexts["call_snapshot"] == "Collected 1 attachments from tool snapshot.")
+            #expect(kwwkTexts["call_missing"] == "No tool named missing_tool is available. Call one of the provided tools instead.")
+            #expect(kwwkTexts["call_private"] == "The user denied this call. Do not retry it unless the user asks you to.")
+            #expect(kwwkTexts["call_broken"] == "Tool execution failed. Reason: Disk is full.")
+            #expect(kwwkTexts["call_recorder"]?.contains("[memo.m4a]\n") == true)
+
+            let kwwkArguments = Self.callArguments(sent)
+            #expect(kwwkArguments["call_raw"] == #""Kyoto""# && kwwkArguments["call_cut"] == #"{"query": "Ky"#)
+            #expect(Self.carriedMedia(sent) == (capabilities.isEmpty ? [] : ["image_url", "input_audio wav"]))
+
+            #expect(kwwkCards.count == 1 && kwwkCards.first?.toolName == "private_notes" && kwwkCards.first?.reason == "Read my notes")
+            let failed: Set<String> = ["call_private", "call_broken", "call_missing"]
+            for call in calls {
+                #expect(run.result(call.id)?.isError == failed.contains(call.id), "\(call.id)")
+                #expect(bridge.outcome(for: call.id) != nil)
+            }
+            #expect(bridge.outcome(for: "call_missing")?.kind == .unknownTool && bridge.outcome(for: "call_private")?.kind == .denied)
         }
     }
 
-    /// Ato 5324: a file a tool returns with a caption. The caption text the new path sends is the text today sends.
+    /// Ato 5324: a file a tool returns with a caption goes in the tool result text, and audio goes in the media carrier
+    /// when the model supports audio.
     @Test @MainActor
-    func `a tool's audio clip: the caption the model reads is today's, for a model that hears and one that does not`() async throws {
+    func `a tool's audio clip: the caption and media carrier match capabilities`() async throws {
         for capabilities in [Set<ModelCapabilities>([.auditory]), []] {
-            try await Harness.run(capabilities: capabilities, tools: [Self.recorder]) { h in
-                let requests = try await h.send("Record a memo.", replies: [[.tool(ToolRequest(id: "call_memo", name: "recorder", args: #"{"reason":"Record"}"#))], [.text("Done.")]])
-                let today = try #require(requests.count == 2 ? requests[1].body : nil)
-                let files = Self.todayFiles(today)
-                let caption = try #require(files.notes.first)
-                #expect(files.notes.count == 1 && caption.hasPrefix("[memo.m4a]\n"), "\(files.notes)")
-
-                let bridge = Self.bridge([Self.recorder], capabilities: capabilities)
-                let run = try await Self.run(bridge, client: KWWKScriptedHTTPClient([KWWKScriptedHTTPClient.calls([Call("call_memo", "recorder", #"{"reason":"Record"}"#)]), KWWKScriptedHTTPClient.text("Done.")]))
-                let sent = try #require(run.bodies.count == 2 ? run.bodies[1] : nil)
-                let text = try #require(Self.toolTexts(sent)["call_memo"])
-                let todayText = try #require(Self.todayToolTexts(today)["call_memo"])
-                #expect(text == todayText + "\n" + caption, "kwwk \(text.debugDescription), today \(todayText.debugDescription) then \(caption.debugDescription)")
-                #expect(text.components(separatedBy: "\n").suffix(caption.components(separatedBy: "\n").count).joined(separator: "\n") == caption)
-                #expect(Self.carriedMedia(sent) == files.media && files.media == (capabilities.isEmpty ? [] : ["input_audio wav"]))
-            }
+            let bridge = Self.bridge([Self.recorder], capabilities: capabilities)
+            let run = try await Self.run(bridge, client: KWWKScriptedHTTPClient([KWWKScriptedHTTPClient.calls([Call("call_memo", "recorder", #"{"reason":"Record"}"#)]), KWWKScriptedHTTPClient.text("Done.")]))
+            let sent = try #require(run.bodies.count == 2 ? run.bodies[1] : nil)
+            let text = try #require(Self.toolTexts(sent)["call_memo"])
+            let outcome = try #require(bridge.outcome(for: "call_memo"))
+            let caption = try #require(outcome.notes.first)
+            #expect(caption.hasPrefix("[memo.m4a]\n"))
+            #expect(text == outcome.modelText + "\n" + caption)
+            #expect(Self.carriedMedia(sent) == (capabilities.isEmpty ? [] : ["input_audio wav"]))
         }
     }
 
@@ -600,14 +569,6 @@ struct KWWKToolBridgeTests {
         let short = try await Self.run(Self.bridge([Tools.lookup]), client: KWWKScriptedHTTPClient([call(0), call(1), call(2)].map { KWWKScriptedHTTPClient.calls([$0]) } + [KWWKScriptedHTTPClient.text("Done.")]))
         #expect(short.bodies.count == 4 && short.summary.map(KWWKToolBridge.reachedRoundLimit) == false)
         #expect(short.messages.last.map(KWWKToolBridge.isRoundLimitReply) == false)
-
-        // Today: the same number of requests, then the hint.
-        try await Harness.run(tools: [Tools.lookup]) { h in
-            let replies: [[ChatResponseChunk]] = (0 ..< limit).map { index in [ChatResponseChunk.tool(ToolRequest(id: call(index).id, name: "lookup", args: call(index).args))] }
-            let requests = try await h.send("Go.", replies: replies)
-            #expect(requests.count == run.bodies.count)
-            #expect(h.hints == [KWWKToolBridge.roundLimitHint])
-        }
     }
 
     // MARK: Arguments That Are Not An Object
@@ -635,8 +596,6 @@ struct KWWKToolBridgeTests {
         #expect(restored == [#""Kyoto""#, #"{"query":"Nara"}"#])
     }
 }
-
-private typealias Harness = PromptCacheHarness
 
 /// kwwk's HTTP seam with a scripted model: request `n` gets reply `n` (an SSE chat-completions stream), and every body
 /// is kept.

@@ -334,10 +334,7 @@ struct DataAreaMigrationStorageTests {
 
         let digestsBeforeA = Self.sqliteFileDigests(for: storageA)
         let digestsBeforeB = Self.sqliteFileDigests(for: storageB)
-        let uploadWrites = DataAreaNotes<Bool>()
         let mutatingSQL = DataAreaNotes<String>()
-        storageA.uploadQueueEnqueueHandler = { uploadWrites.add(true) }
-        storageB.uploadQueueEnqueueHandler = { uploadWrites.add(true) }
         storageA.traceStatements { _, sql in
             let upper = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             if upper.hasPrefix("INSERT") || upper.hasPrefix("UPDATE") || upper.hasPrefix("DELETE")
@@ -433,11 +430,10 @@ struct DataAreaMigrationStorageTests {
         // `Local/migration.json` exists strictly under `Local/`, never inside the data area.
         #expect(F.exists(MigrationStateStore.fileURL(for: areaA)))
 
-        // `Objects.db` SHA-256 unchanged, zero mutating SQL, zero UploadQueue writes, `FlowDownSyncEngineState` untouched!
+        // `Objects.db` SHA-256 unchanged, zero mutating SQL, `FlowDownSyncEngineState` untouched!
         #expect(Self.sqliteFileDigests(for: storageA) == digestsBeforeA)
         #expect(Self.sqliteFileDigests(for: storageB) == digestsBeforeB)
         #expect(mutatingSQL.all.isEmpty)
-        #expect(uploadWrites.all.isEmpty)
         #expect(UserDefaults.standard.data(forKey: sentinelKey) == sentinelBytes)
     }
 

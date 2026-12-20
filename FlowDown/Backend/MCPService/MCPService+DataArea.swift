@@ -252,24 +252,13 @@ final class MCPDataAreaBox: @unchecked Sendable {
 }
 
 extension MCPService {
-    /// Active data area for MCP servers when `KWWKPathSwitch` is on.
+    /// Active data area for MCP servers.
     var dataAreaForMCP: (any DataArea)? {
-        guard ConversationSessionManager.usesConversationFile() else { return nil }
         if let active = SmallFilesCoordinator.shared.activeArea {
             return active
         }
         guard let root = FDConvSession.packageRootWithoutWaiting() else { return nil }
         return DataAreaRegistry.area(containing: root)
-    }
-
-    /// Whether MCP CRUD routes through `MCP/*.fdmcp` + iCloud Keychain instead of `sdb`.
-    /// On 6.0, `.unavailable` or read-only `sdb` also routes here so mutations never fall back to writable `sdb` (Ato 5846 H1).
-    var usesDataAreaForMCP: Bool {
-        dataAreaForMCP != nil
-            || (ConversationSessionManager.usesConversationFile()
-                && (FDConvSession.rootState() == .opening
-                    || FDConvSession.rootState() == .unavailable
-                    || legacyDB.isReadOnly))
     }
 
     /// Keychain secrets store used by `MCPService` (injectable for fake-Keychain testing).
@@ -300,14 +289,12 @@ extension MCPService {
 
     /// Re-reads Keychain live on app foreground so newly synced headers clear missing-secret notices immediately.
     func refreshSecretsOnForeground() {
-        guard usesDataAreaForMCP else { return }
         updateFromDatabase()
         secretStateChangedPublisher.send(())
     }
 
     /// Live Keychain status check for `serverID`. NEVER caches a missing secret.
     func mcpSecretStatus(for serverID: ModelContextServer.ID) -> SmallFileSecretStatus {
-        guard usesDataAreaForMCP else { return .available }
         let area = dataAreaForMCP
         mcpDataArea.syncAreaIfNeeded(area)
         let lookup = mcpDataArea.file(for: serverID, areaRootPath: area?.rootURL.standardizedFileURL.path)
@@ -353,14 +340,13 @@ extension MCPService {
 
     /// Returns a server hydrated with its live Keychain header for explicit user export.
     func hydratedServerForExport(_ server: ModelContextServer) -> ModelContextServer {
-        guard usesDataAreaForMCP else { return server }
         if let live = self.server(with: server.id) {
             if !live.header.isEmpty || server.header.isEmpty { return live }
         }
         return server
     }
 
-    // MARK: Data-Area CRUD (Zero Writes To `sdb`)
+    // MARK: Data-Area CRUD
 
     func allServersInDataArea() -> [ModelContextServer] {
         let area = dataAreaForMCP
@@ -570,7 +556,7 @@ extension MCPService {
     ) {
         if skipSync {
             // Runtime-only state (`connectionStatus`, `lastConnected`, discovered `capabilities`): strictly in memory,
-            // NEVER touches `.fdmcp` on disk or Keychain or `sdb`.
+            // NEVER touches `.fdmcp` on disk or Keychain or legacy database.
             guard let existing = serverInDataArea(with: identifier) else { return }
             var copy = existing.clone()
             block(&copy)

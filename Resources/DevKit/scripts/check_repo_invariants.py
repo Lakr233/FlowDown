@@ -1047,10 +1047,15 @@ def check_boot_sequence_and_hardening(root: Path, _tracked_files: list[str]) -> 
     env_path = root / env_rel
     if env_path.is_file():
         env_code = strip_swift_comments(env_path.read_text(encoding="utf-8"))
-        if "Storage.db()" not in env_code:
+        if "LegacySQLiteReader.main()" not in env_code:
             violations.append(
                 f"{env_rel}:1: [boot_sequence_and_hardening] "
-                "AppEnvironment.Container.live() must initialize Storage.db()"
+                "AppEnvironment.Container.live() must initialize LegacySQLiteReader.main()"
+            )
+        if "Storage.db()" in env_code:
+            violations.append(
+                f"{env_rel}:1: [boot_sequence_and_hardening] "
+                "AppEnvironment.Container.live() must not open legacy read-write Storage.db()"
             )
 
     rec_path = root / rec_rel
@@ -1079,11 +1084,9 @@ def check_boot_sequence_and_hardening(root: Path, _tracked_files: list[str]) -> 
 
     storage_pos = main_code.find("AppEnvironment.bootstrap(")
     if storage_pos < 0:
-        storage_pos = main_code.find("Storage.db()")
-    if storage_pos < 0:
         violations.append(
             f"{main_rel}:1: [boot_sequence_and_hardening] "
-            "main.swift must bootstrap AppEnvironment / Storage.db() before singletons"
+            "main.swift must bootstrap AppEnvironment before singletons"
         )
     else:
         if sandbox_guard and sandbox_guard.start() > storage_pos:

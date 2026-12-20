@@ -28,7 +28,7 @@ A closing paragraph so the document has more than one block to stack.
 @MainActor
 func withTemporarySession(prefix: String = "Interface", _ body: @MainActor (ConversationSession) async throws -> Void) async throws {
     try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-    let conversation = sdb.conversationMake { $0.update(\.title, to: "\(prefix) \(UUID().uuidString.prefix(8))") }
+    let conversation = FlowDownTestContext.makeConversation(title: "\(prefix) \(UUID().uuidString.prefix(8))")
     defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
     let session = ConversationSessionManager.shared.session(for: conversation.id)
     await session.waitUntilOpen()

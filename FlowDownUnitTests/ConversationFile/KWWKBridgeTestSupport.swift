@@ -424,32 +424,37 @@ enum KWWKParity {
     ) async throws -> [Pair] {
         let endpoint = endpoint ?? (responseFormat == .responses ? responsesEndpoint : Self.endpoint)
         var pairs: [Pair] = []
-        try await ConvTest.withSession(title: "KWWK \(name)") { conversation, session in
-            ConversationRequestParityTests.insert(source, into: conversation.id)
-            let snapshot = try #require(try sdb.legacyConversationSnapshot(identifier: conversation.id))
-            let file = try LegacyConversationConverter.convert(snapshot, models: try models ?? sdb.legacyModelLookup())
-            session.refreshContentsFromDatabase(sanitizeInterrupted: true)
-            let projection = ConversationTree(data: file.jsonl).projection()
-            for configuration in configurations {
-                let model = KWWKModelFactory.Configuration(
-                    identifier: identifier, endpoint: endpoint, token: token, headers: headers, bodyFields: bodyFields,
-                    capabilities: configuration.capabilities, contextWindow: 100_000, responseFormat: responseFormat,
+        let tempDir = try StorageUnitTestSupport.makeTempDir("KWWKParity-\(name)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempStorage = try Storage.makeForTesting(databaseDir: tempDir)
+        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "KWWK \(name)") }
+        ConversationRequestParityTests.insert(source, into: conversation.id, storage: tempStorage)
+        let snapshot = try #require(try tempStorage.legacyConversationSnapshot(identifier: conversation.id))
+        let file = try LegacyConversationConverter.convert(snapshot, models: try models ?? tempStorage.legacyModelLookup())
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        defer { _ = AppEnvironment.swapForTesting(previousEnv) }
+        let session = ConversationSession.makeInMemoryForTesting(id: conversation.id)
+        session.refreshContentsFromDatabase(sanitizeInterrupted: true)
+        let projection = ConversationTree(data: file.jsonl).projection()
+        for configuration in configurations {
+            let model = KWWKModelFactory.Configuration(
+                identifier: identifier, endpoint: endpoint, token: token, headers: headers, bodyFields: bodyFields,
+                capabilities: configuration.capabilities, contextWindow: 100_000, responseFormat: responseFormat,
+            )
+            var app: [ChatRequestBody.Message] = []
+            await session.buildInitialRequestMessages(&app, configuration.capabilities, contextPlacement: configuration.placement, includeDynamicSystemInfo: configuration.dynamicInfo)
+            let today = try TodayWire.request(TodayWire.body(app, capabilities: configuration.capabilities, tools: tools), model)
+            let sent = try await KWWKSend.capture(
+                projection, files: file.attachments, configuration: model, placement: configuration.placement,
+                dynamicInfo: configuration.dynamicInfo, tools: tools,
+            )
+            let deepSeek = identifier.lowercased().contains("deepseek") || endpoint.lowercased().contains("deepseek")
+            let comparison = responseFormat == .responses
+                ? KWWKWireComparison.compareResponses(today: today.body, kwwk: sent.captured.body)
+                : KWWKWireComparison.compare(
+                    today: today.body, kwwk: sent.captured.body, deepSeek: deepSeek, developerRole: configuration.capabilities.contains(.developerRole),
                 )
-                var app: [ChatRequestBody.Message] = []
-                await session.buildInitialRequestMessages(&app, configuration.capabilities, contextPlacement: configuration.placement, includeDynamicSystemInfo: configuration.dynamicInfo)
-                let today = try TodayWire.request(TodayWire.body(app, capabilities: configuration.capabilities, tools: tools), model)
-                let sent = try await KWWKSend.capture(
-                    projection, files: file.attachments, configuration: model, placement: configuration.placement,
-                    dynamicInfo: configuration.dynamicInfo, tools: tools,
-                )
-                let deepSeek = identifier.lowercased().contains("deepseek") || endpoint.lowercased().contains("deepseek")
-                let comparison = responseFormat == .responses
-                    ? KWWKWireComparison.compareResponses(today: today.body, kwwk: sent.captured.body)
-                    : KWWKWireComparison.compare(
-                        today: today.body, kwwk: sent.captured.body, deepSeek: deepSeek, developerRole: configuration.capabilities.contains(.developerRole),
-                    )
-                pairs.append(Pair(configuration: configuration, today: today, kwwk: sent.captured, output: sent.output, comparison: comparison))
-            }
+            pairs.append(Pair(configuration: configuration, today: today, kwwk: sent.captured, output: sent.output, comparison: comparison))
         }
         return pairs
     }

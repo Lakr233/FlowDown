@@ -117,8 +117,8 @@ struct ChatViewTests {
     @Test
     func prepareForReuse_executingConversation_keepsListViewInHierarchy() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let first = sdb.conversationMake { $0.update(\.title, to: "Chat View A \(UUID().uuidString.prefix(8))") }
-        let second = sdb.conversationMake { $0.update(\.title, to: "Chat View B \(UUID().uuidString.prefix(8))") }
+        let first = FlowDownTestContext.makeConversation(title: "Chat View A \(UUID().uuidString.prefix(8))")
+        let second = FlowDownTestContext.makeConversation(title: "Chat View B \(UUID().uuidString.prefix(8))")
         ConversationManager.shared.scanAll()
         defer {
             ConversationManager.shared.deleteConversation(identifier: first.id)

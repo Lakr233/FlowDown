@@ -10,17 +10,17 @@ struct ConversationModelAndTextTests {
     func `old conversation resolves to the global default without writing modelId`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         let storedModel = "old-conversation-model-\(UUID().uuidString)"
-        let conversation = sdb.conversationMake {
-            $0.update(\.title, to: "Global Model Tests \(UUID().uuidString.prefix(8))")
+        let conversation = FlowDownTestContext.makeConversation(title: "Global Model Tests \(UUID().uuidString.prefix(8))") {
             $0.update(\.modelId, to: storedModel)
         }
         defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }
-        let before = try #require(sdb.conversationWith(identifier: conversation.id))
+        let before = try #require(ConversationManager.shared.conversation(identifier: conversation.id))
         let session = ConversationSessionManager.shared.session(for: conversation.id)
+        await session.waitUntilOpen()
         session.models.chat = storedModel
         session.updateModels()
         #expect(session.models.chat == ModelManager.ModelIdentifier.defaultModelForConversation)
-        let after = try #require(sdb.conversationWith(identifier: conversation.id))
+        let after = try #require(ConversationManager.shared.conversation(identifier: conversation.id))
         #expect(after.modelId == storedModel && after.modified == before.modified)
     }
 

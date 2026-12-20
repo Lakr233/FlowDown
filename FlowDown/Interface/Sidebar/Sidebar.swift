@@ -21,7 +21,6 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         $0.accessibilityLabel = String(localized: "Select Conversations")
     }
     let conversationSelectionView = ConversationSelectionView()
-    let syncIndicator = SidebarSyncLabel()
 
     let bottomBarContainer = UIView()
     let normalBottomBar = UIView()
@@ -86,7 +85,7 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         #endif
         [brandingLabel, newChatView, bottomBarContainer].forEach(addSubview)
         [normalBottomBar, batchActionBar].forEach(bottomBarContainer.addSubview)
-        [settingButton, syncIndicator, selectButton, searchButton].forEach(normalBottomBar.addSubview)
+        [settingButton, selectButton, searchButton].forEach(normalBottomBar.addSubview)
 
         let batchHeaderRow = UIStackView(arrangedSubviews: [selectionCountLabel, UIView(), selectAllButton, doneSelectingButton]).with {
             $0.axis = .horizontal
@@ -147,12 +146,6 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
             make.right.equalTo(searchButton.snp.left).offset(-8)
             make.bottom.equalToSuperview()
             make.size.equalTo(32)
-        }
-        syncIndicator.snp.makeConstraints { make in
-            make.bottom.equalToSuperview()
-            make.left.equalTo(settingButton.snp.right).offset(8)
-            make.right.equalTo(selectButton.snp.left).offset(-8)
-            make.height.equalTo(32)
         }
         batchActionBar.snp.makeConstraints { make in
             make.edges.equalToSuperview()
@@ -304,52 +297,4 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         }
         parentViewController?.present(controller, animated: !controller.usesFloatingPanel)
     }
-}
-
-class SidebarSyncLabel: UIView {
-    private static let formatter = RelativeDateTimeFormatter().with { $0.unitsStyle = .short }
-    let textLabel = AnimatedTextLabel().with {
-        $0.font = .preferredFont(forTextStyle: .caption1)
-        $0.textColor = .secondaryLabel
-        $0.alpha = 0.5
-        $0.textAlignment = .center
-        $0.clipsToBounds = true
-    }
-    var cancellables = Set<AnyCancellable>()
-
-    init() {
-        super.init(frame: .zero)
-        addSubview(textLabel)
-        textLabel.snp.makeConstraints { $0.edges.equalToSuperview() }
-        for delay in [0.1, 1.0] {
-            NotificationCenter.default.publisher(for: SyncEngine.SyncStatusChanged)
-                .delay(for: .seconds(delay), scheduler: DispatchQueue.main)
-                .sink { [weak self] _ in self?.updateSyncStatus() }
-                .store(in: &cancellables)
-        }
-    }
-    @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
-
-    func updateSyncStatus() {
-        guard !ConversationSessionManager.usesConversationFile() else {
-            textLabel.text = ""
-            return
-        }
-        if SyncEngine.isSynchronizing {
-            textLabel.text = String(localized: "Syncing with iCloud")
-        } else if let date = SyncEngine.LastSyncDate,
-                  // Offset by -1s so RelativeDateTimeFormatter never shows "in 0 sec".
-                  let dateText = Self.formatter.string(for: date.addingTimeInterval(-1))
-        {
-            textLabel.text = String(localized: "Last synced \(dateText)")
-        }
-        scheduleTextDismissal()
-    }
-
-    func scheduleTextDismissal() {
-        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(dismissText), object: nil)
-        perform(#selector(dismissText), with: nil, afterDelay: 3.0)
-    }
-
-    @objc func dismissText() { textLabel.text = "" }
 }

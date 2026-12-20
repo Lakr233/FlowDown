@@ -230,27 +230,27 @@ public enum DataAreaFiles {
     // MARK: Coordinated Access
 
     /// Runs `body` with the item's URL inside a coordinated read, off the main thread.
-    public static func reading<T>(_ url: URL, options: NSFileCoordinator.ReadingOptions = [], _ body: (URL) throws -> T) throws -> T {
+    public static func reading<T>(_ url: URL, options: NSFileCoordinator.ReadingOptions = [], filePresenter: (any NSFilePresenter)? = nil, _ body: (URL) throws -> T) throws -> T {
         try DataAreaQueue.offMain("a coordinated read of \(url.lastPathComponent)") {
-            try coordinate(.read(url, options)) { actual, _, _ in try body(actual) }
+            try coordinate(.read(url, options), filePresenter: filePresenter) { actual, _, _ in try body(actual) }
         }
     }
 
     /// Runs `body` with the item's URL inside a coordinated write, off the main thread. Throws `DataAreaError.readOnly`
     /// for an item of a read-only data area.
-    public static func writing<T>(_ url: URL, options: NSFileCoordinator.WritingOptions = [], _ body: (URL) throws -> T) throws -> T {
+    public static func writing<T>(_ url: URL, options: NSFileCoordinator.WritingOptions = [], filePresenter: (any NSFilePresenter)? = nil, _ body: (URL) throws -> T) throws -> T {
         try DataAreaQueue.offMain("a coordinated write of \(url.lastPathComponent)") {
             try DataAreaRegistry.checkWritable(url)
-            return try coordinate(.write(url, options)) { actual, _, _ in try body(actual) }
+            return try coordinate(.write(url, options), filePresenter: filePresenter) { actual, _, _ in try body(actual) }
         }
     }
 
     /// Runs `body` with both URLs inside one coordinated read of `source` and write of `destination` (a copy into a
     /// data area): one coordination, so the two never nest.
-    public static func reading<T>(_ source: URL, writing destination: URL, _ body: (URL, URL) throws -> T) throws -> T {
+    public static func reading<T>(_ source: URL, writing destination: URL, filePresenter: (any NSFilePresenter)? = nil, _ body: (URL, URL) throws -> T) throws -> T {
         try DataAreaQueue.offMain("a coordinated copy of \(source.lastPathComponent) to \(destination.lastPathComponent)") {
             try DataAreaRegistry.checkWritable(destination)
-            return try coordinate(.readWrite(source, destination)) { read, write, _ in try body(read, write) }
+            return try coordinate(.readWrite(source, destination), filePresenter: filePresenter) { read, write, _ in try body(read, write) }
         }
     }
 
@@ -279,13 +279,13 @@ public enum DataAreaFiles {
 
     /// Runs `body` inside the coordinated access, with the URLs to use (the first and second item; the same URL twice for
     /// one item) and the coordinator. The accessor runs on this thread before `NSFileCoordinator` returns.
-    private static func coordinate<T>(_ request: Coordination, body: (URL, URL, NSFileCoordinator) throws -> T) throws -> T {
+    private static func coordinate<T>(_ request: Coordination, filePresenter: (any NSFilePresenter)? = nil, body: (URL, URL, NSFileCoordinator) throws -> T) throws -> T {
         let thread = Thread.current
         guard thread.threadDictionary[coordinatingKey] == nil else {
             assertionFailure("a coordinated file access inside another one: \(request.path)")
             throw DataAreaError.nestedCoordination(path: request.path)
         }
-        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let coordinator = NSFileCoordinator(filePresenter: filePresenter)
         var result: Result<T, Error>?
         var coordinationError: NSError?
         func access(_ first: URL, _ second: URL) {
@@ -332,26 +332,26 @@ public enum DataAreaFiles {
     // MARK: Files
 
     /// The bytes of a file.
-    public static func read(_ url: URL) throws -> Data {
-        try reading(url) { try Data(contentsOf: $0) }
+    public static func read(_ url: URL, filePresenter: (any NSFilePresenter)? = nil) throws -> Data {
+        try reading(url, filePresenter: filePresenter) { try Data(contentsOf: $0) }
     }
 
     /// The bytes of a file; nil when there is none.
-    public static func readIfPresent(_ url: URL) throws -> Data? {
-        try reading(url) { actual in
+    public static func readIfPresent(_ url: URL, filePresenter: (any NSFilePresenter)? = nil) throws -> Data? {
+        try reading(url, filePresenter: filePresenter) { actual in
             FileManager.default.fileExists(atPath: actual.path) ? try Data(contentsOf: actual) : nil
         }
     }
 
     /// Appends one entry to a jsonl, as `ConversationFileWriter.append` does (a missing newline first), in a coordinated
     /// write. Not flushed: `synchronize` ends a turn.
-    public static func append(_ entry: ConversationEntry, to url: URL) throws {
-        try writing(url) { try ConversationFileWriter.append(entry, toFileAt: $0) }
+    public static func append(_ entry: ConversationEntry, to url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, filePresenter: filePresenter) { try ConversationFileWriter.append(entry, toFileAt: $0) }
     }
 
     /// Flushes a file to the disk (`fsync`; not `F_FULLFSYNC`), in a coordinated write. Nothing when it is not there.
-    public static func synchronize(_ url: URL) throws {
-        try writing(url) { actual in
+    public static func synchronize(_ url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, filePresenter: filePresenter) { actual in
             guard FileManager.default.fileExists(atPath: actual.path) else { return }
             let handle = try FileHandle(forUpdating: actual)
             defer { try? handle.close() }
@@ -360,22 +360,22 @@ public enum DataAreaFiles {
     }
 
     /// Writes a whole file again: temporary file, flushed, renamed over it, in one coordinated write.
-    public static func replace(_ url: URL, with data: Data) throws {
-        try writing(url, options: .forReplacing) { try replaceItem(at: $0, with: data) }
+    public static func replace(_ url: URL, with data: Data, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, options: .forReplacing, filePresenter: filePresenter) { try replaceItem(at: $0, with: data) }
     }
 
     /// A small file of its own (`format.json`, the small files of commit 5), written whole and atomically, its folder
     /// made when it is not there.
-    public static func writeSmallFile(_ data: Data, to url: URL) throws {
-        try writing(url, options: .forReplacing) { actual in
+    public static func writeSmallFile(_ data: Data, to url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, options: .forReplacing, filePresenter: filePresenter) { actual in
             try FileManager.default.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
             try replaceItem(at: actual, with: data)
         }
     }
 
     /// Removes a file or a package; nothing when it is not there.
-    public static func remove(_ url: URL) throws {
-        try writing(url, options: .forDeleting) { actual in
+    public static func remove(_ url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, options: .forDeleting, filePresenter: filePresenter) { actual in
             guard FileManager.default.fileExists(atPath: actual.path) else { return }
             try FileManager.default.removeItem(at: actual)
         }

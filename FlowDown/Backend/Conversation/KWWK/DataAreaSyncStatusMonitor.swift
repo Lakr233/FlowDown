@@ -317,9 +317,7 @@ final class DataAreaSyncStatusMonitor {
     }
 
     private func handleWillEnterForeground() {
-        if ConversationSessionManager.usesConversationFile() {
-            triggerAutoSwitchIfNeeded()
-        }
+        triggerAutoSwitchIfNeeded()
         refresh()
     }
 

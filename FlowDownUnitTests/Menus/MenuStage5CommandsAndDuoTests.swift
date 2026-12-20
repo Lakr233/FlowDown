@@ -86,13 +86,9 @@ struct MenuStage5CommandsAndDuoTests {
     ) -> Conversation {
         let conv = ConversationManager.shared.createNewConversation {
             $0.update(\.title, to: title)
+            if let creation { $0.update(\.creation, to: creation) }
             $0.update(\.isFavorite, to: isFavorite)
             $0.update(\.shouldAutoRename, to: false)
-        }
-        if let creation {
-            ConversationManager.shared.editConversation(identifier: conv.id) {
-                $0.update(\.creation, to: creation)
-            }
         }
         if withMessage {
             let session = ConversationSessionManager.shared.session(for: conv.id)

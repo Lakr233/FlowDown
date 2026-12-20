@@ -641,3 +641,24 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
         try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: data)
     }
 }
+
+// MARK: - Legacy 5.x CKRecord Read-Only Field Accessors
+
+package extension CKRecord.FieldKey {
+    static let payload = "payload"
+    static let payloadAsset = "payloadAsset"
+    static let lastModifiedMilliseconds = "lastModifiedMilliseconds"
+}
+
+package extension CKRecord {
+    var lastModifiedMilliseconds: Int64 {
+        get { self[.lastModifiedMilliseconds] as? Int64 ?? 0 }
+        set { self[.lastModifiedMilliseconds] = newValue }
+    }
+
+    var payloadData: Data? {
+        if let payload = encryptedValues[.payload] as? Data { return payload }
+        if let asset = self[.payloadAsset] as? CKAsset, let url = asset.fileURL { return try? Data(contentsOf: url) }
+        return nil
+    }
+}

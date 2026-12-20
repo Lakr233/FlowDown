@@ -149,44 +149,29 @@ struct FDConvAcceptanceTests {
     // MARK: Criteria 1, 2, 3 and 5
 
     @Test @MainActor
-    func `the same actions on both paths: stable prefixes on the 6.0 path, today's rows and requests, and the bodies and files for the outside checks`() async throws {
+    func `the 6.0 path keeps stable prefixes across turns, retries, edits, deletes, trims, errors and generated images`() async throws {
         try? FileManager.default.removeItem(at: Self.requestOutput)
         try? FileManager.default.removeItem(at: FDConv.outputRoot.appendingPathComponent("acceptance", isDirectory: true))
-        var results: [Path: [String: Scenario]] = [:]
-        var holders: [Path: [String]] = [:]
-        for path in Path.allCases {
-            // Each path starts in a minute of its own: the "Current Time" lines then differ between the paths, so in the
-            // DeepSeek replay one path's requests cannot hit what the other path's left in the cache.
-            if path != Path.allCases.first { try await Self.waitForNextMinute() }
-            let run = try AcceptanceRun(path: path)
-            defer { run.finish() }
-            try await run.runAll()
-            results[path] = run.scenarios
-            holders[path] = run.imageHolders
-            try run.writeOutputs()
-            run.finish()
-        }
-        let today = try #require(results[.today])
-        let kwwk = try #require(results[.kwwk])
-        #expect(Set(today.keys) == Set(AcceptanceRun.scenarioNames) && Set(kwwk.keys) == Set(AcceptanceRun.scenarioNames))
+        let run = try AcceptanceRun(path: .kwwk)
+        defer { run.finish() }
+        try await run.runAll()
+        let kwwk = run.scenarios
+        let holders = run.imageHolders
+        try run.writeOutputs()
+        run.finish()
 
-        // Criterion 1 on the 6.0 path, today's path alongside for the numbers.
-        var totals: [Path: PrefixReport] = [:]
-        for path in Path.allCases {
-            var total = PrefixReport()
-            for name in AcceptanceRun.scenarioNames {
-                guard let scenario = results[path]?[name] else { continue }
-                let report = Self.checkPrefixes(scenario, path: path)
-                FDConv.report("acceptance prefix \(path.rawValue) \(name): \(report.description)")
-                if path == .kwwk {
-                    for problem in report.problems { Issue.record("6.0 path \(name): \(problem)") }
-                }
-                total.add(report)
-            }
-            totals[path] = total
-            FDConv.report("acceptance prefix \(path.rawValue) total: \(total.description)")
+        #expect(Set(kwwk.keys) == Set(AcceptanceRun.scenarioNames))
+
+        // Criterion 1 on the 6.0 path.
+        var prefixes = PrefixReport()
+        for name in AcceptanceRun.scenarioNames {
+            guard let scenario = kwwk[name] else { continue }
+            let report = Self.checkPrefixes(scenario, path: .kwwk)
+            FDConv.report("acceptance prefix kwwk \(name): \(report.description)")
+            for problem in report.problems { Issue.record("6.0 path \(name): \(problem)") }
+            prefixes.add(report)
         }
-        let prefixes = try #require(totals[.kwwk])
+        FDConv.report("acceptance prefix kwwk total: \(prefixes.description)")
         #expect(prefixes.branches == 4 && prefixes.cuts >= 1 && prefixes.relaunches >= 2, "\(prefixes.description)")
         let trim = try #require(kwwk["prompt-cache-trim"])
         #expect(trim.hints.count == Self.checkPrefixes(trim, path: .kwwk).cuts, "one hint per cut: \(trim.hints)")
@@ -198,53 +183,16 @@ struct FDConvAcceptanceTests {
             #expect(try WireJSON.array("messages", in: retry.requests[2].body) == WireJSON.array("messages", in: retry.requests[1].body), "the retry request is the original's")
         }
 
-        // Criterion 2, the decided differences taken out (and checked to be there).
-        // All 7 non-image scenarios remain 100% strictly compared against today's rows and wire requests;
-        // "accept-images" verifies the 6.0 native assistant-image format (zero fake user bubbles or "Received an image"
-        // placeholders, while carrying the exact same 4 generated images on the wire).
-        var compared = 0
-        var allowed: [KWWKWireComparison.Allowance: Int] = [:]
-        var known = KnownDifferences()
-        for name in AcceptanceRun.scenarioNames {
-            guard var old = today[name], var new = kwwk[name] else { continue }
-            known.apply(today: &old, kwwk: &new)
-            if name == "accept-images" {
-                #expect(!new.rows.contains { $0.contains("Received an image") || $0.contains("Received 2 images") }, "accept-images 6.0 rows have no placeholder text: \(new.rows)")
-                #expect(new.rows.filter { $0.hasPrefix("user ") }.count == 4, "only the 4 real user turns, zero holder bubbles: \(new.rows)")
-                #expect(new.rows.filter { $0.hasPrefix("assistant ") }.count == 5, "5 assistant rows (including image-only): \(new.rows)")
-                #expect(new.versions == old.versions, "\(name) versions: 6.0 \(new.versions), today \(old.versions)")
-                #expect(new.hints == old.hints, "\(name) hints: 6.0 \(new.hints), today \(old.hints)")
-            } else {
-                #expect(new.rows == old.rows, "\(name) rows: 6.0 \(new.rows), today \(old.rows)")
-                #expect(new.versions == old.versions, "\(name) versions: 6.0 \(new.versions), today \(old.versions)")
-                #expect(new.hints == old.hints, "\(name) hints: 6.0 \(new.hints), today \(old.hints)")
-            }
-            guard new.requests.count == old.requests.count else {
-                Issue.record("\(name): 6.0 sent \(new.requests.count) requests, today \(old.requests.count): \(new.requests.map(\.label)) vs \(old.requests.map(\.label))")
-                continue
-            }
-            for (index, pair) in zip(old.requests, new.requests).enumerated() {
-                var todayBody = Self.withoutTimes(known.today(pair.0.body))
-                let kwwkBody = Self.withoutTimes(known.kwwk(pair.1.body))
-                if name == "accept-images" {
-                    todayBody = KWWKBridgeTests.strippingLegacyHolderPlaceholders(fromBody: todayBody, itemsKey: "messages")
-                    #expect(!String(decoding: kwwkBody, as: UTF8.self).contains("Received an image"), "accept-images request \(index): no placeholder text")
-                    #expect(KWWKBridgeTests.images(kwwkBody) == KWWKBridgeTests.images(todayBody), "accept-images request \(index): image count matches")
-                }
-                let comparison = KWWKWireComparison.compare(today: todayBody, kwwk: kwwkBody, deepSeek: true)
-                for difference in comparison.differences { Issue.record("\(name) request \(index): \(difference)") }
-                for (allowance, count) in comparison.allowed { allowed[allowance, default: 0] += count }
-                compared += 1
-            }
-        }
-        // The generated images: live 6.0 and 5.x->6.0 migration converge to the exact same 4 native PIImageContent
-        // blocks inside PIAssistantMessage, with zero user attachmentHolder records on either side.
-        #expect(holders[.kwwk]?.count == 4 && holders[.kwwk] == holders[.today], "6.0 \(holders[.kwwk] ?? []), today \(holders[.today] ?? [])")
+        // Native 6.0 generated images: zero placeholder text, zero user attachmentHolder records, 4 native PIImageContent blocks.
+        let imagesScenario = try #require(kwwk["accept-images"])
+        #expect(!imagesScenario.rows.contains { $0.contains("Received an image") || $0.contains("Received 2 images") }, "accept-images 6.0 rows have no placeholder text: \(imagesScenario.rows)")
+        #expect(imagesScenario.rows.filter { $0.hasPrefix("user ") }.count == 4, "only the 4 real user turns, zero holder bubbles: \(imagesScenario.rows)")
+        #expect(imagesScenario.rows.filter { $0.hasPrefix("assistant ") }.count == 5, "5 assistant rows (including image-only): \(imagesScenario.rows)")
+        #expect(holders.count == 4, "4 native PIImageContent blocks: \(holders)")
 
         let rows = kwwk.values.reduce(0) { $0 + $1.rows.count }
         let versions = kwwk.values.reduce(0) { $0 + $1.versions.reduce(0) { $0 + $1.count } }
-        FDConv.report("acceptance parity: \(AcceptanceRun.scenarioNames.count) conversations, \(rows) rows and \(versions) previous versions compared, \(compared) request pairs compared; allowed \(KWWKParity.describe(allowed)); decided differences taken out: \(known.description)")
-        #expect(known.errorCodes >= 1 && known.streamErrorRows == 1 && known.streamErrorBodies >= 1 && known.editedAway == 1 && known.imageFollowUps == 1, "\(known.description)")
+        FDConv.report("acceptance 6.0: \(AcceptanceRun.scenarioNames.count) conversations, \(rows) rows, \(versions) previous versions, \(prefixes.description)")
     }
 
     // MARK: Criterion 1: Prefixes
@@ -470,19 +418,32 @@ struct FDConvAcceptanceTests {
 
     @MainActor
     static func measureOpen(_ snapshot: LegacyConversationSnapshot, label: String) async throws -> String {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-open-\(UUID().uuidString)", isDirectory: true)
+        let areaRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-open-\(UUID().uuidString)", isDirectory: true)
+        let area = LocalDataArea(rootURL: areaRoot, versions: FakeVersionProvider())
+        let root = area.conversationsURL
+        let localDir = areaRoot.appendingPathComponent("Local", isDirectory: true)
+        let dbDir = areaRoot.appendingPathComponent("LegacyDB", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        DataAreaRegistry.register(area)
+        DataAreaRegistry.registerLocalState(localDir, forConversationsRoot: root)
+        let tempStorage = try Storage.makeForTesting(name: "FDConvOpenSpeed", databaseDir: dbDir)
+        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Open speed \(UUID().uuidString.prefix(6))") }
+        ConversationRequestParityTests.insert(snapshot, into: conversation.id, storage: tempStorage)
         let originalRoot = FDConvSession.packageRoot
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         FDConvSession.packageRoot = { root }
-        let conversation = sdb.conversationMake { $0.update(\.title, to: "Open speed \(UUID().uuidString.prefix(6))") }
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
         defer {
             ConversationSessionManager.shared.invalidateSession(for: conversation.id)
             ConversationManager.shared.deleteConversation(identifier: conversation.id)
-            ConversationSessionManager.usesConversationFile = originalSwitch
+            AppEnvironment.restoreForTesting(previousEnv)
             FDConvSession.packageRoot = originalRoot
-            try? FileManager.default.removeItem(at: root)
+            DataAreaRegistry.unregisterLocalState(forConversationsRoot: root)
+            DataAreaRegistry.unregister(area)
+            tempStorage.closeForTesting()
+            try? FileManager.default.removeItem(at: areaRoot)
         }
-        ConversationRequestParityTests.insert(snapshot, into: conversation.id)
 
         struct Opened {
             let session: ConversationSession
@@ -490,7 +451,7 @@ struct FDConvAcceptanceTests {
             let versions: Double
             let versionCount: Int
         }
-        func open() async -> Opened {
+        func openFile() async -> Opened {
             ConversationSessionManager.shared.invalidateSession(for: conversation.id)
             let start = ContinuousClock.now
             let session = ConversationSessionManager.shared.session(for: conversation.id)
@@ -501,21 +462,29 @@ struct FDConvAcceptanceTests {
             for row in session.messages where row.role == .assistant { count += session.previousVersions(of: row).count }
             return Opened(session: session, open: opened, versions: ConversationFixtureTests.seconds(versionStart), versionCount: count)
         }
+        func openLegacy() -> Opened {
+            let start = ContinuousClock.now
+            let session = ConversationSession.makeInMemoryForTesting(id: conversation.id)
+            session.refreshContentsFromDatabase(sanitizeInterrupted: true)
+            let opened = ConversationFixtureTests.seconds(start)
+            let versionStart = ContinuousClock.now
+            var count = 0
+            for row in session.messages where row.role == .assistant { count += session.previousVersions(of: row).count }
+            return Opened(session: session, open: opened, versions: ConversationFixtureTests.seconds(versionStart), versionCount: count)
+        }
         func median(_ values: [Double]) -> String { ConversationFixtureTests.format(values.sorted()[values.count / 2] * 1000) }
         func shown(_ session: ConversationSession) -> Int { session.messages.filter { !($0.role == .assistant && $0.document.isEmpty && $0.reasoningContent.isEmpty) }.count }
 
-        ConversationSessionManager.usesConversationFile = { false }
-        _ = await open()
+        _ = openLegacy()
         var today: [Opened] = []
-        for _ in 0 ..< 5 { today.append(await open()) }
+        for _ in 0 ..< 5 { today.append(openLegacy()) }
         let todayRows = shown(today[0].session)
         #expect(today[0].session.engine == nil)
 
-        ConversationSessionManager.usesConversationFile = { true }
-        let first = await open()
+        let first = await openFile()
         #expect(first.session.engine?.openError == nil, "\(label): \(String(describing: first.session.engine?.openError))")
         var file: [Opened] = []
-        for _ in 0 ..< 5 { file.append(await open()) }
+        for _ in 0 ..< 5 { file.append(await openFile()) }
         let session = try #require(file.last?.session)
         var rebuilds: [Double] = []
         for _ in 0 ..< 5 {
@@ -550,7 +519,7 @@ struct FDConvAcceptanceTests {
             switches.append(ConversationFixtureTests.seconds(start))
         }
         return "\(label): \(snapshot.messages.count) database rows, \(todayRows) rows shown, \(today[0].versionCount) previous versions, \(branches) live records in the file (\(data.count / 1024) KiB); "
-            + "today open median \(median(today.map(\.open))) ms (versions \(median(today.map(\.versions))) ms); "
+            + "legacy open median \(median(today.map(\.open))) ms (versions \(median(today.map(\.versions))) ms); "
             + "6.0 first open with conversion \(ConversationFixtureTests.format(first.open * 1000)) ms, open median \(median(file.map(\.open))) ms (versions \(median(file.map(\.versions))) ms), rebuild median \(median(rebuilds)) ms; "
             + "of which parse \(median(parse)) ms, rows \(median(rows)) ms, switcher \(median(switches)) ms"
     }
@@ -583,6 +552,8 @@ final class AcceptanceRun {
     let small: CloudModel
     /// A model that takes images (`.visual`), for the generated images: their holders send them back.
     let visual: CloudModel
+    let areaRoot: URL
+    let area: LocalDataArea
     let root: URL
     private(set) var scenarios: [String: Scenario] = [:]
     /// The holder records of "accept-images"' generated images, in order (`keepImageHolders`).
@@ -596,7 +567,6 @@ final class AcceptanceRun {
     private var finished = false
 
     private let originalRoot: () throws -> URL
-    private let originalSwitch: () -> Bool
     private let originalDynamicInfo: Bool
     private let originalConfirmation: Bool
 
@@ -614,17 +584,24 @@ final class AcceptanceRun {
         chat = model("Acceptance DeepSeek Chat", .long_100k)
         small = model("Acceptance Small Context", .short_4k)
         visual = model("Acceptance Image Model", .long_100k, capabilities: [.tool, .visual])
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-acceptance-\(path.rawValue)-\(UUID().uuidString)", isDirectory: true)
+        let areaRoot = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-acceptance-\(path.rawValue)-\(UUID().uuidString)", isDirectory: true)
+        let area = LocalDataArea(rootURL: areaRoot, versions: FakeVersionProvider())
+        let root = area.conversationsURL
+        let localDir = areaRoot.appendingPathComponent("Local", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        DataAreaRegistry.register(area)
+        DataAreaRegistry.registerLocalState(localDir, forConversationsRoot: root)
+        self.areaRoot = areaRoot
+        self.area = area
         self.root = root
         originalRoot = FDConvSession.packageRoot
-        originalSwitch = ConversationSessionManager.usesConversationFile
         originalDynamicInfo = ModelManager.shared.includeDynamicSystemInfo
         originalConfirmation = ModelToolAuthorization.requiresConfirmation
         ModelManager.shared.insertCloudModel(chat)
         ModelManager.shared.insertCloudModel(small)
         ModelManager.shared.insertCloudModel(visual)
         FDConvSession.packageRoot = { root }
-        ConversationSessionManager.usesConversationFile = { path == .kwwk }
         ModelManager.shared.includeDynamicSystemInfo = true
         ModelToolAuthorization.requiresConfirmation = true
         ModelToolsManager.shared.toolSetProvider = { ModelToolSet(tools: Self.tools) }
@@ -641,13 +618,14 @@ final class AcceptanceRun {
         ModelToolsManager.shared.toolSetProvider = nil
         ModelToolAuthorization.requiresConfirmation = originalConfirmation
         ModelManager.shared.includeDynamicSystemInfo = originalDynamicInfo
-        ConversationSessionManager.usesConversationFile = originalSwitch
         FDConvSession.packageRoot = originalRoot
+        DataAreaRegistry.unregisterLocalState(forConversationsRoot: root)
+        DataAreaRegistry.unregister(area)
         ModelManager.shared.removeCloudModel(identifier: chat.id)
         ModelManager.shared.removeCloudModel(identifier: small.id)
         ModelManager.shared.removeCloudModel(identifier: visual.id)
         server.stop()
-        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: areaRoot)
     }
 
     // MARK: Steps
@@ -658,8 +636,7 @@ final class AcceptanceRun {
 
     private func open(_ name: String) async -> ConversationSession {
         let model = chat.id
-        let conversation = sdb.conversationMake {
-            $0.update(\.title, to: "Acceptance \(name)")
+        let conversation = FlowDownTestContext.makeConversation(title: "Acceptance \(name)") {
             $0.update(\.modelId, to: model)
             $0.update(\.shouldAutoRename, to: false)
         }
@@ -875,13 +852,8 @@ final class AcceptanceRun {
     /// today's rows through the step-1 converter, on the 6.0 path the file it wrote. Neither side has any user
     /// `attachmentHolder` records; both converge to the exact same 4 image blocks.
     private func keepImageHolders(_ session: ConversationSession) throws {
-        let tree: ConversationTree
-        if let store = session.engine?.store {
-            tree = store.tree
-        } else {
-            let snapshot = try #require(try sdb.legacyConversationSnapshot(identifier: session.id))
-            tree = try ConversationTree(data: LegacyConversationConverter.convert(snapshot, models: sdb.legacyModelLookup()).jsonl)
-        }
+        let store = try #require(session.engine?.store)
+        let tree = store.tree
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let userHolders = tree.activePath.filter { entry in

@@ -206,6 +206,7 @@ struct MCPOAuthTests {
 
             exportEnv.store.setTokens(tokens, for: server.id)
             service.remove(server.id)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
             #expect(exportEnv.store.tokens(for: server.id) == nil && exportEnv.store.client(for: server.id) == nil)
         }
     }

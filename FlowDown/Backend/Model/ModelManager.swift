@@ -109,17 +109,6 @@ class ModelManager: NSObject {
         dumpAdditionalPromptToAppGroup()
         dumpPrivateCloudComputeEnabledToAppGroup()
 
-        Publishers.Merge(
-            NotificationCenter.default.publisher(for: SyncEngine.CloudModelChanged),
-            NotificationCenter.default.publisher(for: SyncEngine.LocalDataDeleted),
-        )
-        .debounce(for: .seconds(2), scheduler: RunLoop.main)
-        .sink { [weak self] _ in
-            guard let self, !ConversationSessionManager.usesConversationFile() else { return }
-            cloudModels.send(scanCloudModels())
-        }
-        .store(in: &cancellables)
-
         Self.defaultPromptConfigurableObject.whenValueChange(type: PromptType.RawValue.self) { [weak self] output -> Void in
             if let output, let value = PromptType(rawValue: output) { self?.defaultPrompt = value }
         }

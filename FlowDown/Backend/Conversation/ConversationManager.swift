@@ -22,51 +22,36 @@ class ConversationManager: NSObject {
         }
     }
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
-    /// The conversations of a data area as their files describe them (step 3, switch on; `ConversationFileList`).
+    /// The conversations of a data area as their files describe them (`ConversationFileList`).
     let files = ConversationFileList()
-    private var cancellables = Set<AnyCancellable>()
 
     override private init() {
         super.init()
         temporaryEditorObjects = _temporaryEditorObjects
         Logger.app.infoFile("\(temporaryEditorObjects.count) temporary editor objects loaded.")
         scanAll()
-        Publishers.Merge(
-            NotificationCenter.default.publisher(for: SyncEngine.ConversationChanged),
-            NotificationCenter.default.publisher(for: SyncEngine.LocalDataDeleted),
-        )
-        .debounce(for: .seconds(2), scheduler: RunLoop.main)
-        .sink { [weak self] _ in
-            guard !ConversationSessionManager.usesConversationFile() else { return }
-            self?.scanAll()
-        }
-        .store(in: &cancellables)
     }
 
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
     func clearRichEditorObject() { temporaryEditorObjects.removeAll() }
     func message(within conv: Conversation.ID) -> [Message] {
-        if ConversationSessionManager.usesConversationFile() {
-            if let rows = ConversationArchive.dataAreaRows(for: conv) {
-                return rows.messages
-            }
-            if activeDataAreaForConversations() != nil {
-                guard let dbId = legacyDatabaseConversationId(for: conv) else { return [] }
-                return legacyDB.listMessages(within: dbId)
-            }
+        if let rows = ConversationArchive.dataAreaRows(for: conv) {
+            return rows.messages
+        }
+        if activeDataAreaForConversations() != nil {
+            guard let dbId = legacyDatabaseConversationId(for: conv) else { return [] }
+            return legacyDB.listMessages(within: dbId)
         }
         return legacyMessages(within: conv)
     }
 
-    /// Reads messages directly from the legacy database (5.x path, or read-only overlay fallback for unmigrated/failed legacy conversations).
+    /// Reads messages directly from the read-only legacy database (overlay fallback for unmigrated/failed legacy conversations).
     func legacyMessages(within conv: Conversation.ID) -> [Message] {
-        let usesFile = ConversationSessionManager.usesConversationFile()
-        let reader: any LegacyDatabaseReading = usesFile ? legacyDB : sdb
-        let exact = reader.listMessages(within: conv)
-        if !exact.isEmpty || !usesFile { return exact }
+        let exact = legacyDB.listMessages(within: conv)
+        if !exact.isEmpty { return exact }
         if let dbId = legacyDatabaseConversationId(for: conv), dbId != conv {
-            return reader.listMessages(within: dbId)
+            return legacyDB.listMessages(within: dbId)
         }
         return exact
     }
@@ -112,7 +97,7 @@ class ConversationManager: NSObject {
                 isEmpty = cached.messages.isEmpty
             } else if let indexed = files.entry(for: firstItem.id) {
                 isEmpty = indexed.isDownloaded && indexed.hasChatMessages == false && indexed.rowCount == 0
-            } else if ConversationSessionManager.usesConversationFile(), activeDataAreaForConversations() != nil {
+            } else if activeDataAreaForConversations() != nil {
                 isEmpty = legacyDatabaseConversationId(for: firstItem.id).map { legacyDB.listMessages(within: $0).isEmpty } ?? false
             } else {
                 isEmpty = legacyMessages(within: firstItem.id).isEmpty
@@ -131,11 +116,10 @@ class ConversationManager: NSObject {
         if let root = dataAreaConversationsRoot() {
             object = makeConversationInDataArea(root: root, block)
         } else if isOpeningDataArea {
-            // The launch is opening the data area (step 3, commit 3.5): its rules, without the main thread waiting.
+            // The launch is opening the data area: its rules, without the main thread waiting.
             object = makeConversationInDataArea(root: nil, block)
-        } else if isDataAreaUnavailableOrReadOnlyDB {
-            // Step 3, commit 8.1 (Ato 5846 H1): NEVER fall back to writable `sdb.conversationMake` (which would
-            // silently fail on read-only DB and hit `preconditionFailure()`). Return a non-persisted placeholder.
+        } else {
+            // Data area unavailable: return a non-persisted placeholder without mutating any legacy database.
             let now = ConversationTimestamp.milliseconds(of: Date())
             let creation = Date(timeIntervalSince1970: TimeInterval(now) / 1000)
             let placeholder = Conversation.inMemory(id: FDConvStore.newId(), creation: creation)
@@ -144,17 +128,8 @@ class ConversationManager: NSObject {
                 placeholder.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation)
             }
             block?(placeholder)
-            Logger.database.errorFile("[KWWK] data area unavailable or legacy DB read-only; returning non-persisted placeholder conversation \(placeholder.id)")
+            Logger.database.errorFile("[KWWK] data area unavailable; returning non-persisted placeholder conversation \(placeholder.id)")
             return placeholder
-        } else {
-            let tempObject = sdb.conversationMake {
-                $0.update(\.title, to: String(localized: "Conversation"))
-                if $0.modelId?.isEmpty ?? true { $0.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation) }
-                block?($0)
-            }
-            scanAll()
-            guard let found = sdb.conversationWith(identifier: tempObject.id) else { preconditionFailure() }
-            object = found
         }
         Logger.database.infoFile("created new conversation id: \(object.id)")
         let session = ConversationSessionManager.shared.session(for: object.id)
@@ -204,39 +179,18 @@ class ConversationManager: NSObject {
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
         if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
         if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, block: block) }
-        if isDataAreaUnavailableOrReadOnlyDB {
-            Logger.database.errorFile("[KWWK] data area unavailable or legacy DB read-only; refusing conversation edit for \(identifier)")
-            return
-        }
-        guard var conv = conversation(identifier: identifier) else { return }
-        block(&conv)
-        sdb.conversationUpdate(object: conv)
-        scanAll()
+        Logger.database.errorFile("[KWWK] data area unavailable; refusing conversation edit for \(identifier)")
     }
 
     func duplicateConversation(identifier: Conversation.ID) -> Conversation.ID? {
         switch duplicateConversationFile(identifier: identifier) {
         case let .copied(copy): return copy
         case .failed: return nil
-        case .noFile: break
         }
-        if isDataAreaUnavailableOrReadOnlyDB {
-            Logger.database.errorFile("[KWWK] data area unavailable or legacy DB read-only; refusing conversation duplicate for \(identifier)")
-            return nil
-        }
-        let ans = sdb.conversationDuplicate(identifier: identifier) { $0.update(\.title, to: String(localized: "\($0.title) Copy")) }
-        scanAll()
-        return ans
     }
 
     func deleteConversation(identifier: Conversation.ID) {
-        if usesConversationFile(identifier) { return deleteConversationAndFile(identifier: identifier) }
-        ConversationSessionManager.shared.session(for: identifier).cancelCurrentTask {}
-        sdb.conversationRemove(conversationWith: identifier)
-        try? Storage.db().deleteSummary(forConversation: identifier.description)
-        setRichEditorObject(identifier: identifier, nil)
-        scanAll()
-        ConversationSessionManager.shared.invalidateSession(for: identifier)
+        deleteConversationAndFile(identifier: identifier)
     }
 
     @MainActor
@@ -280,7 +234,6 @@ class ConversationManager: NSObject {
             return Self.latestNonSystemMessagePreview(in: cached.messages)
         }
         if !Thread.isMainThread,
-           ConversationSessionManager.usesConversationFile(),
            files.known(id) == .described,
            files.entry(for: id)?.isDownloaded != false
         {
@@ -293,7 +246,7 @@ class ConversationManager: NSObject {
         }
         let indexed = files.lastMessagePreview(for: id)
         if indexed.found { return indexed.preview }
-        if ConversationSessionManager.usesConversationFile(), activeDataAreaForConversations() != nil {
+        if activeDataAreaForConversations() != nil {
             guard let dbId = legacyDatabaseConversationId(for: id) else { return nil }
             return Self.latestNonSystemMessagePreview(in: legacyDB.listMessages(within: dbId))
         }
@@ -301,10 +254,7 @@ class ConversationManager: NSObject {
     }
 
     func searchConversations(query: String) -> [ConversationSearchResult] {
-        guard ConversationSessionManager.usesConversationFile() else {
-            return Self.buildSearchResults(query: query, conversations: Array(conversations.value.values)) { self.legacyMessages(within: $0) }
-        }
-        return searchConversationsOnDataAreaPath(query: query)
+        searchConversationsOnDataAreaPath(query: query)
     }
 
     private func searchConversationsOnDataAreaPath(query: String) -> [ConversationSearchResult] {

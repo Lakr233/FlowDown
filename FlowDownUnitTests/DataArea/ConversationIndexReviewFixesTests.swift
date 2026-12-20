@@ -36,7 +36,6 @@ struct ConversationIndexReviewFixesTests {
         let root = area.conversationsURL
 
         let originalSource = FDConvSession.packageRootSource
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         let originalPrepare = ConversationManager.prepareDataAreaAtLaunch
         let originalScanner = ConversationManager.makePackageScanner
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
@@ -46,7 +45,6 @@ struct ConversationIndexReviewFixesTests {
 
         ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
-        ConversationSessionManager.usesConversationFile = { true }
         ConversationManager.prepareDataAreaAtLaunch = {}
         ConversationManager.makePackageScanner = nil
         await ConversationManager.shared.files.resetAndStopReconciler()
@@ -57,7 +55,6 @@ struct ConversationIndexReviewFixesTests {
             DataAreaQueue.forbidsMainThreadWaits = originalForbids
             ConversationManager.prepareDataAreaAtLaunch = originalPrepare
             ConversationManager.makePackageScanner = originalScanner
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRootSource = originalSource
             ConversationManager.shared.files.activeReconciler?.stopAndWait()
             ConversationManager.shared.files.reset()
@@ -663,10 +660,10 @@ struct ConversationIndexReviewFixesTests {
         }
     }
 
-    // MARK: Group 5B — M2: `localInfoGeneration` Clears on Open Failure, `.todaysPath`, and `.notDownloaded` Handoff
+    // MARK: Group 5B — M2: `localInfoGeneration` Clears on Open Failure and `.notDownloaded` Handoff
 
     @Test @MainActor
-    func `localInfoGeneration clears on open failure, todaysPath fallback, and notDownloaded handoff so later remote renames appear`() async throws {
+    func `localInfoGeneration clears on open failure, root error, and notDownloaded handoff so later remote renames appear`() async throws {
         try await Self.withAppArea("c41-m2-local-info-gen", iCloud: true) { _, area, _ in
             let root = area.conversationsURL
             let creationMs = F.creationMs + 50_000
@@ -763,17 +760,15 @@ struct ConversationIndexReviewFixesTests {
             ConversationDataAreaSessionTests.close(idEvicted)
             try FileManager.default.removeItem(at: evictedPlaceholder)
 
-            // Case 3: `.todaysPath` fallback during `isOpening` clears `localInfoGeneration`.
-            let idFallback = F.newId()
+            // Case 3: packageRoot failure during `isOpening` returns `.unavailable` and clears `localInfoGeneration`.
             let convFallback = manager.createNewConversation { $0.update(\.title, to: "Fallback Target") }
             let fallbackId = convFallback.id
-            _ = idFallback
             ConversationDataAreaSessionTests.close(fallbackId)
             try await DataAreaQueue.conversation(fallbackId).perform {}
             let fallbackPkg = FDConvStore.packageURL(conversationId: fallbackId, creation: convFallback.creation, root: root)
             try? FileManager.default.removeItem(at: fallbackPkg)
 
-            // Temporarily fail packageRoot resolution inside openOnQueue (after slight delay) so open falls back to .todaysPath.
+            // Temporarily fail packageRoot resolution inside openOnQueue (after slight delay) so open fails as unavailable.
             let savedRootSource = FDConvSession.packageRootSource
             FDConvSession.packageRootSource = .init(
                 resolve: {
@@ -785,16 +780,13 @@ struct ConversationIndexReviewFixesTests {
             let sessionFallback = ConversationSessionManager.shared.session(for: fallbackId)
             #expect(sessionFallback.engine?.isOpening == true)
             manager.editConversation(identifier: fallbackId) {
-                $0.update(\.title, to: "Edited During TodaysPath Fallback")
+                $0.update(\.title, to: "Edited During Root Failure")
             }
             #expect(manager.files.currentLocalInfoGeneration(fallbackId) != nil)
             await sessionFallback.waitUntilOpen()
             FDConvSession.packageRootSource = savedRootSource
-            #expect(sessionFallback.engine == nil, "fell back to today's path")
-            #expect(manager.files.currentLocalInfoGeneration(fallbackId) == nil, "localInfoGeneration cleared on .todaysPath fallback")
-
-            // Clean up DB row created by .todaysPath fallback so sandbox remains isolated.
-            sdb.conversationRemove(conversationWith: fallbackId)
+            #expect(sessionFallback.engine?.openError != nil, "open failed as unavailable")
+            #expect(manager.files.currentLocalInfoGeneration(fallbackId) == nil, "localInfoGeneration cleared on root failure")
             ConversationSessionManager.shared.invalidateSession(for: fallbackId)
         }
     }

@@ -2,13 +2,12 @@ import Foundation
 import os
 import Storage
 
-/// The data area of the 6.0 path (step 3, commits 2 and 6; `DataArea`): with the development switch on, the
-/// conversation packages and small files are kept in the data area (`<container>/FlowDown/` when iCloud Drive is
-/// available and the sync setting is on, `Application Support/FlowDown/LocalData/` otherwise). With the switch off
-/// nothing here runs and the folder of conversations is step 2's, as before.
+/// The data area of FlowDown 6.0 (`DataArea`): conversation packages and small files are kept in the data area
+/// (`<container>/FlowDown/` when iCloud Drive is available and the sync setting is on,
+/// `Application Support/FlowDown/LocalData/` otherwise).
 ///
-/// The main thread never waits for opening or switching (step 3, commit 3.5; Ato 5711 item 1): opening, container
-/// lookup, and live root switches on `.NSUbiquityIdentityDidChange` all execute off the main thread.
+/// The main thread never waits for opening or switching: opening, container lookup, and live root switches on
+/// `.NSUbiquityIdentityDidChange` all execute off the main thread.
 enum FDConvDataArea {
     private struct State {
         var opened: DataAreaSetup.Result?
@@ -60,29 +59,20 @@ enum FDConvDataArea {
         state.withLock { $0.opened?.area }
     }
 
-    /// The folder of conversations as it is known now, without waiting: step 2's with the switch off, the data area's
-    /// once it is open, `opening` until then, `unavailable` when it could not be opened.
-    static func rootState(switchOn: Bool = KWWKPathSwitch.isEnabled()) -> FDConvSession.RootState {
-        guard switchOn else { return (try? conversationsRoot(switchOn: false)).map { .ready($0) } ?? .unavailable }
-        return state.withLock { s in
+    /// The folder of conversations as it is known now, without waiting: the data area's once it is open, `opening`
+    /// until then, or `unavailable` when it could not be opened.
+    static func rootState() -> FDConvSession.RootState {
+        state.withLock { s in
             if let opened = s.opened { return .ready(opened.area.conversationsURL) }
             return s.failed ? .unavailable : .opening
         }
     }
 
-    /// The folder of conversations: the data area's `Conversations/` with the switch on (the data area opened when it was
-    /// not yet), step 2's `Application Support/Conversations/` with it off. Either way the local state (the reply drafts,
-    /// the list of deletions in progress) is kept in `Application Support/FlowDown/Local/`. The switch is read as stored
-    /// (`KWWKPathSwitch`), not through `ConversationSessionManager.usesConversationFile`, which tests set on the main
-    /// thread while the database's queues ask for this folder.
-    static func conversationsRoot(switchOn: Bool = KWWKPathSwitch.isEnabled()) throws -> URL {
-        guard switchOn else {
-            let directories = try LocalDirectories.standard()
-            DataAreaRegistry.registerLocalState(directories.local, forConversationsRoot: directories.legacyConversationsRoot)
-            return directories.legacyConversationsRoot
-        }
+    /// The folder of conversations: the data area's `Conversations/` (opened when it was not yet). Local state
+    /// (reply drafts, pending deletions) is kept in `Application Support/FlowDown/Local/`.
+    static func conversationsRoot() throws -> URL {
         if FDConvSession.isCheckingRootStateWithoutWaiting {
-            switch rootState(switchOn: true) {
+            switch rootState() {
             case let .ready(url): return url
             case .opening: throw FDConvSession.OpeningWithoutWaiting()
             case .unavailable: throw CocoaError(.fileNoSuchFile)
@@ -235,7 +225,6 @@ enum FDConvDataArea {
                 object: nil,
                 queue: nil,
             ) { _ in
-                guard ConversationSessionManager.usesConversationFile() else { return }
                 Task.detached(priority: .userInitiated) {
                     await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
                 }

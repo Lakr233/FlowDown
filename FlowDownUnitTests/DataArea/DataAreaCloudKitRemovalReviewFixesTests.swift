@@ -38,17 +38,15 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
 
     @MainActor
     private final class AppReviewHarness {
-        let origSwitch = ConversationSessionManager.usesConversationFile
         let origRootSource = FDConvSession.packageRootSource
         let origPrepare = ConversationManager.prepareDataAreaAtLaunch
-        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origSyncEnabled = SyncSettings.isSyncEnabled
         let origGuide = ConversationManager.shouldShowGuideMessage
         let origModelSecrets = ModelManager.shared.secretStore
         let origMCPSecrets = MCPService.shared.secretStore
         let origMCPFactory = MCPService.shared.connectionFactory
         let origForbids = DataAreaQueue.forbidsMainThreadWaits
         let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
-        let origRecoveryProvider = SettingController.SettingContent.DataControlController.databaseRecoveryProvider
 
         init() {
             ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
@@ -57,7 +55,6 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
 
         func restore() async {
             DataAreaQueue.forbidsMainThreadWaits = origForbids
-            DatabaseShrinkScheduler.resetForTesting()
             await DataAreaMigrationCoordinator.shared.resetForTesting()
             ChatSelection.shared.select(.none)
             ConversationSessionManager.shared.closeAndInvalidateAllSessions()
@@ -68,11 +65,9 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             DataAreaSyncStatusMonitor.shared.resetForTesting()
             DataAreaStorageQuotaTracker.shared.reset()
             DataMaintenance.resetHooksForTesting()
-            SettingController.SettingContent.DataControlController.databaseRecoveryProvider = origRecoveryProvider
 
-            SyncEngine.setSyncEnabled(origSyncEnabled)
+            SyncSettings.setSyncEnabled(origSyncEnabled)
             ConversationManager.shouldShowGuideMessage = origGuide
-            ConversationSessionManager.usesConversationFile = origSwitch
             FDConvSession.packageRootSource = origRootSource
             ConversationManager.prepareDataAreaAtLaunch = origPrepare
             ModelManager.shared.secretStore = origModelSecrets
@@ -87,10 +82,10 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
         }
     }
 
-    // MARK: 1. H1 — Read-Only DB & Unavailable Data Area Never Fall Back To Writable `sdb`
+    // MARK: 1. H1 — Read-Only DB & Unavailable Data Area Never Fall Back To Writable Legacy DB
 
     @Test @MainActor
-    func `openOnQueue never returns todaysPath on read-only Storage or registered data area when open or package creation fails`() async throws {
+    func `openOnQueue returns readOnlyMigrationFallback or unavailable on read-only Storage or registered data area when open fails`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("c81-h1-open-on-queue") { sandbox in
             let harness = AppReviewHarness()
@@ -121,9 +116,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 let readOnlyStorage = try Storage.makeForTesting(name: "C81H1RO", databaseDir: roDir, readOnly: true)
                 defer { readOnlyStorage.closeForTesting() }
 
-                ConversationSessionManager.usesConversationFile = { true }
-
-                // Case A: `packageRoot()` throws while `storage.isReadOnly == true` (even if `rootState` is not `.unavailable`).
+                // Case A: `packageRoot()` throws while `storage.isReadOnly == true`.
                 FDConvSession.packageRootSource = .init(
                     resolve: { throw CocoaError(.fileNoSuchFile) },
                     state: { .unavailable },
@@ -136,7 +129,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     localModels: [:],
                 )
                 let isLegacyReadOnlyFallbackA: Bool = if case .readOnlyMigrationFallback = legacyOpenUnavailable { true } else { false }
-                #expect(isLegacyReadOnlyFallbackA, "legacy conversation must open as readOnlyMigrationFallback, never todaysPath")
+                #expect(isLegacyReadOnlyFallbackA, "legacy conversation must open as readOnlyMigrationFallback")
 
                 let brandNewId = F.newId()
                 let newOpenUnavailable = FDConvSession.openOnQueue(
@@ -147,7 +140,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     localModels: [:],
                 )
                 let isNewUnavailableA: Bool = if case .unavailable = newOpenUnavailable { true } else { false }
-                #expect(isNewUnavailableA, "brand-new conversation must open as unavailable, never todaysPath")
+                #expect(isNewUnavailableA, "brand-new conversation must open as unavailable")
 
                 // Case B: Registered data area where creating a new `.fdconv` package fails (e.g., regular file blocks `Conversations/`).
                 let setup = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
@@ -169,7 +162,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     localModels: [:],
                 )
                 let isLegacyReadOnlyFallbackB: Bool = if case .readOnlyMigrationFallback = legacyOpenBlocked { true } else { false }
-                #expect(isLegacyReadOnlyFallbackB, "legacy conversation failing package creation in data area must open read-only, never todaysPath")
+                #expect(isLegacyReadOnlyFallbackB, "legacy conversation failing package creation in data area must open read-only")
 
                 let newOpenBlocked = FDConvSession.openOnQueue(
                     conversationId: F.newId(),
@@ -179,18 +172,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     localModels: [:],
                 )
                 let isNewUnavailableB: Bool = if case .unavailable = newOpenBlocked { true } else { false }
-                #expect(isNewUnavailableB, "new conversation failing package creation in data area must open unavailable, never todaysPath")
-
-                // Even with writable `sdb`, a registered data area MUST NOT fall back to `.todaysPath` on package creation failure.
-                let newOpenWritableInDataArea = FDConvSession.openOnQueue(
-                    conversationId: F.newId(),
-                    creation: Self.baseDate,
-                    packageRelativePath: nil,
-                    storage: sdb,
-                    localModels: [:],
-                )
-                let isNewUnavailableC: Bool = if case .unavailable = newOpenWritableInDataArea { true } else { false }
-                #expect(isNewUnavailableC, "registered data area must refuse todaysPath even if host storage is writable")
+                #expect(isNewUnavailableB, "new conversation failing package creation in data area must open unavailable")
 
                 // Case C: Non-registered folder blocked by a regular file while `storage.isReadOnly == true` directly hits
                 // the `FDConvStore.open` catch guard (legacy -> `.readOnlyMigrationFallback`, new -> `.unavailable`).
@@ -237,39 +219,52 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
     }
 
     @Test @MainActor
-    func `unavailable 6.0 data area never falls back to writable sdb across conversations, models, MCP, or templates`() async throws {
+    func `unavailable 6.0 data area never mutates legacy Objects.db across conversations, models, MCP, or templates`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         let harness = AppReviewHarness()
+        let legacyDir = try StorageUnitTestSupport.makeTempDir("C81H1Unavailable")
+        defer { try? FileManager.default.removeItem(at: legacyDir) }
 
-        // Seed existing legacy rows in host `sdb` so we can prove edit/remove/scan/dirty-repair never mutate them.
-        let seededConv = sdb.conversationMake { $0.update(\.title, to: "Existing Legacy Chat") }
-        let seededModel = CloudModel(
-            deviceId: Storage.deviceId,
-            model_identifier: "legacy-model",
-            endpoint: "https://api.example.invalid/v1/chat/completions",
-            token: "tok",
-            name: "Existing Legacy Model",
-        )
-        try sdb.cloudModelPut(seededModel)
-        let seededMCP = sdb.modelContextServerMake {
-            $0.update(\.name, to: "Existing Legacy MCP")
-            $0.update(\.endpoint, to: "https://mcp.example.invalid")
-        }
+        let seededConvId: String
+        let seededModelId: String
+        let seededMCPId: String
         let seededTemplateId = UUID()
-        let seededTemplate = ChatTemplateRecord(
-            deviceId: Storage.deviceId,
-            objectId: seededTemplateId.uuidString,
-            name: "Existing Legacy Template",
-            prompt: "Be helpful.",
-            sortIndex: 0,
-        )
-        sdb.templateSave(record: seededTemplate)
-
+        do {
+            let seeder = try Storage.makeForTesting(name: "C81H1UnavailSeed", databaseDir: legacyDir)
+            defer { seeder.closeForTesting() }
+            let seededConv = seeder.conversationMake { $0.update(\.title, to: "Existing Legacy Chat") }
+            seededConvId = seededConv.id
+            let seededModel = CloudModel(
+                deviceId: Storage.deviceId,
+                model_identifier: "legacy-model",
+                endpoint: "https://api.example.invalid/v1/chat/completions",
+                token: "tok",
+                name: "Existing Legacy Model",
+            )
+            try seeder.cloudModelPut(seededModel)
+            seededModelId = seededModel.objectId
+            let seededMCP = seeder.modelContextServerMake {
+                $0.update(\.name, to: "Existing Legacy MCP")
+                $0.update(\.endpoint, to: "https://mcp.example.invalid")
+            }
+            seededMCPId = seededMCP.objectId
+            let seededTemplate = ChatTemplateRecord(
+                deviceId: Storage.deviceId,
+                objectId: seededTemplateId.uuidString,
+                name: "Existing Legacy Template",
+                prompt: "Be helpful.",
+                sortIndex: 0,
+            )
+            seeder.templateSave(record: seededTemplate)
+        }
+        try SQLiteProbe.execute(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], in: legacyDir)
+        let dbFile = legacyDir.appendingPathComponent("database.db")
+        let hashBefore = try Self.sha256(of: dbFile)
+        let reader = LegacySQLiteReader(databaseDir: legacyDir)
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
         defer {
-            sdb.conversationRemove(conversationWith: seededConv.id)
-            sdb.cloudModelRemove(identifier: seededModel.objectId)
-            sdb.modelContextServerRemove(identifier: seededMCP.objectId)
-            sdb.templateMarkDelete(identifier: seededTemplateId.uuidString)
+            AppEnvironment.restoreForTesting(previousEnv)
+            reader.close()
         }
 
         do {
@@ -279,45 +274,41 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             MCPService.shared.secretStore = fakeSecrets
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
 
-            // Put 6.0 into `.unavailable` data area state (no active area, switch ON).
+            // Put 6.0 into `.unavailable` data area state (no active area).
             await SmallFilesCoordinator.shared.deactivate()
             FDConvDataArea.resetForTesting()
-            ConversationSessionManager.usesConversationFile = { true }
             FDConvSession.packageRootSource = .init(
                 resolve: { throw CocoaError(.fileNoSuchFile) },
                 state: { .unavailable },
             )
 
-            #expect(ConversationManager.shared.isDataAreaUnavailableOrReadOnlyDB)
-            #expect(ModelManager.shared.usesDataAreaForCloudModels)
-            #expect(MCPService.shared.usesDataAreaForMCP)
-            #expect(ChatTemplateManager.shared.usesDataAreaForTemplates)
+            #expect(ConversationManager.shared.isDataAreaUnavailable)
 
-            let convIdsBefore = Set(sdb.conversationList().map(\.id))
-            let modelIdsBefore = Set(sdb.cloudModelList().map(\.objectId))
-            let mcpIdsBefore = Set(sdb.modelContextServerList().map(\.objectId))
-            let templateIdsBefore = Set(sdb.templateList().map(\.objectId))
+            let convIdsBefore = Set(legacyDB.conversationList().map(\.id))
+            let modelIdsBefore = Set(legacyDB.cloudModelList().map(\.objectId))
+            let mcpIdsBefore = Set(legacyDB.modelContextServerList().map(\.objectId))
+            let templateIdsBefore = Set(legacyDB.templateList().map(\.objectId))
 
-            // 1. ConversationManager: create/edit/duplicate/delete write zero SQL to `sdb` and never crash.
+            // 1. ConversationManager: create/edit/duplicate/delete never mutate legacy DB and never crash.
             let placeholder = ConversationManager.shared.createNewConversation {
                 $0.update(\.title, to: "Should Not Persist To DB")
             }
             #expect(placeholder.title == "Should Not Persist To DB")
-            #expect(sdb.conversationWith(identifier: placeholder.id) == nil)
-            #expect(Set(sdb.conversationList().map(\.id)) == convIdsBefore)
+            #expect(legacyDB.conversationWith(identifier: placeholder.id) == nil)
+            #expect(Set(legacyDB.conversationList().map(\.id)) == convIdsBefore)
 
-            ConversationManager.shared.editConversation(identifier: seededConv.id) {
+            ConversationManager.shared.editConversation(identifier: seededConvId) {
                 $0.update(\.title, to: "Mutated Title")
             }
-            #expect(sdb.conversationWith(identifier: seededConv.id)?.title == "Existing Legacy Chat")
+            #expect(legacyDB.conversationWith(identifier: seededConvId)?.title == "Existing Legacy Chat")
 
-            #expect(ConversationManager.shared.duplicateConversation(identifier: seededConv.id) == nil)
-            #expect(Set(sdb.conversationList().map(\.id)) == convIdsBefore)
+            #expect(ConversationManager.shared.duplicateConversation(identifier: seededConvId) == nil)
+            #expect(Set(legacyDB.conversationList().map(\.id)) == convIdsBefore)
 
-            ConversationManager.shared.deleteConversation(identifier: seededConv.id)
-            #expect(sdb.conversationWith(identifier: seededConv.id) != nil)
+            ConversationManager.shared.deleteConversation(identifier: seededConvId)
+            #expect(legacyDB.conversationWith(identifier: seededConvId) != nil)
 
-            // 2. ModelManager: insert/edit/remove/import write zero SQL to `sdb`.
+            // 2. ModelManager: insert/edit/remove/import never mutate legacy DB.
             let newModel = CloudModel(
                 deviceId: Storage.deviceId,
                 model_identifier: "new-blocked-model",
@@ -325,12 +316,12 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 name: "Blocked Model",
             )
             ModelManager.shared.insertCloudModel(newModel)
-            ModelManager.shared.editCloudModel(identifier: seededModel.objectId) {
+            ModelManager.shared.editCloudModel(identifier: seededModelId) {
                 $0.update(\.name, to: "Mutated Model")
             }
-            ModelManager.shared.removeCloudModel(identifier: seededModel.objectId)
-            #expect(Set(sdb.cloudModelList().map(\.objectId)) == modelIdsBefore)
-            #expect(sdb.cloudModel(with: seededModel.objectId)?.name == "Existing Legacy Model")
+            ModelManager.shared.removeCloudModel(identifier: seededModelId)
+            #expect(Set(legacyDB.cloudModelList().map(\.objectId)) == modelIdsBefore)
+            #expect(legacyDB.cloudModel(with: seededModelId)?.name == "Existing Legacy Model")
 
             let tmpImport = FileManager.default.temporaryDirectory.appendingPathComponent("c81-model-\(UUID().uuidString).fdmodel")
             defer { try? FileManager.default.removeItem(at: tmpImport) }
@@ -342,20 +333,20 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 modelImportThrew = true
             }
             #expect(modelImportThrew)
-            #expect(Set(sdb.cloudModelList().map(\.objectId)) == modelIdsBefore)
+            #expect(Set(legacyDB.cloudModelList().map(\.objectId)) == modelIdsBefore)
 
-            // 3. MCPService: create/insert/edit/remove/import write zero SQL to `sdb`.
+            // 3. MCPService: create/insert/edit/remove/import never mutate legacy DB.
             let createdMCP = MCPService.shared.create {
                 $0.update(\.name, to: "Blocked MCP")
                 $0.update(\.endpoint, to: "https://blocked-mcp.example.invalid")
             }
             MCPService.shared.insert(createdMCP)
-            MCPService.shared.edit(identifier: seededMCP.objectId) {
+            MCPService.shared.edit(identifier: seededMCPId) {
                 $0.update(\.name, to: "Mutated MCP")
             }
-            MCPService.shared.remove(seededMCP.objectId)
-            #expect(Set(sdb.modelContextServerList().map(\.objectId)) == mcpIdsBefore)
-            #expect(sdb.modelContextServerWith(seededMCP.objectId)?.name == "Existing Legacy MCP")
+            MCPService.shared.remove(seededMCPId)
+            #expect(Set(legacyDB.modelContextServerList().map(\.objectId)) == mcpIdsBefore)
+            #expect(legacyDB.modelContextServerWith(seededMCPId)?.name == "Existing Legacy MCP")
 
             let mcpData = try PropertyListEncoder().encode(createdMCP)
             var mcpImportThrew = false
@@ -365,17 +356,18 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 mcpImportThrew = true
             }
             #expect(mcpImportThrew)
-            #expect(Set(sdb.modelContextServerList().map(\.objectId)) == mcpIdsBefore)
+            #expect(Set(legacyDB.modelContextServerList().map(\.objectId)) == mcpIdsBefore)
 
-            // 4. ChatTemplateManager: add/update/remove/reorder write zero SQL to `sdb`.
+            // 4. ChatTemplateManager: add/update/remove/reorder never mutate legacy DB.
             let newTemplate = ChatTemplate(name: "Blocked Template", prompt: "Never saved.")
             ChatTemplateManager.shared.addTemplate(newTemplate)
             let updatedTemplate = ChatTemplate(id: seededTemplateId, name: "Mutated Template", prompt: "Mutated.")
             ChatTemplateManager.shared.update(updatedTemplate)
             ChatTemplateManager.shared.remove(for: seededTemplateId)
             ChatTemplateManager.shared.reorderTemplates([seededTemplateId])
-            #expect(Set(sdb.templateList().map(\.objectId)) == templateIdsBefore)
-            #expect(sdb.template(with: seededTemplateId.uuidString)?.name == "Existing Legacy Template")
+            #expect(Set(legacyDB.templateList().map(\.objectId)) == templateIdsBefore)
+            #expect(legacyDB.template(with: seededTemplateId.uuidString)?.name == "Existing Legacy Template")
+            #expect(try Self.sha256(of: dbFile) == hashBefore)
 
             await harness.restore()
         } catch {
@@ -384,82 +376,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
         }
     }
 
-    // MARK: 2. M1 + L1 — Hide "Try Recovering Database", Guard `recoverDatabase`, and Benign CloudKit Codes
-
-    @Test @MainActor
-    func `6.0 hides Try Recovering Database and blocks recoverDatabase while 5.x preserves recovery and L1 error codes are benign`() async throws {
-        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let harness = AppReviewHarness()
-        let docsDir = try StorageUnitTestSupport.makeTempDir("C81M1Docs")
-        let roDir = try StorageUnitTestSupport.makeTempDir("C81M1RO")
-        let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("C81M1Recovery")
-        defer {
-            try? FileManager.default.removeItem(at: docsDir)
-            try? FileManager.default.removeItem(at: roDir)
-            defaults.removePersistentDomain(forName: suite)
-        }
-
-        do {
-            let recoveryDir = docsDir.appendingPathComponent("Objects+Recovery+1700000000.db", isDirectory: true)
-            try FileManager.default.createDirectory(at: recoveryDir, withIntermediateDirectories: true)
-            try Data("recovery-candidate".utf8).write(to: recoveryDir.appendingPathComponent("database.db"))
-
-            let recovery = DatabaseRecovery(documentsDirectory: docsDir, baseName: "Objects", defaults: defaults)
-            let candidate = try #require(recovery.candidates().first)
-            SettingController.SettingContent.DataControlController.databaseRecoveryProvider = { recovery }
-
-            let terminatedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
-            DataMaintenance.terminationHandler = {
-                terminatedCount.withLock { $0 += 1 }
-            }
-
-            // 6.0 switch ON: DataControlController hides "Try Recovering Database" and `recoverDatabase` is a no-op.
-            ConversationSessionManager.usesConversationFile = { true }
-            let vc6 = SettingController.SettingContent.DataControlController()
-            vc6.loadViewIfNeeded()
-            #expect(vc6.importDatabaseRow == nil)
-            #expect(vc6.exportDatabaseRow == nil)
-            #expect(vc6.recoverDatabaseRow == nil)
-
-            await DataMaintenance.recoverDatabase(from: candidate, recovery: recovery)
-            #expect(recovery.scheduledName == nil)
-            #expect(terminatedCount.withLock { $0 } == 0)
-
-            // Even with switch OFF, a read-only `Storage` still refuses `recoverDatabase`.
-            ConversationSessionManager.usesConversationFile = { false }
-            let roStorage = try Storage.makeForTesting(name: "C81M1RO", databaseDir: roDir, readOnly: true)
-            defer { roStorage.closeForTesting() }
-            await DataMaintenance.recoverDatabase(from: candidate, recovery: recovery, storage: roStorage)
-            #expect(recovery.scheduledName == nil)
-            #expect(terminatedCount.withLock { $0 } == 0)
-
-            // 5.x switch OFF with writable `sdb`: DataControlController shows recovery row and `recoverDatabase` works.
-            let vc5 = SettingController.SettingContent.DataControlController()
-            vc5.loadViewIfNeeded()
-            #expect(vc5.importDatabaseRow != nil)
-            #expect(vc5.exportDatabaseRow != nil)
-            #expect(vc5.recoverDatabaseRow != nil)
-
-            await DataMaintenance.recoverDatabase(from: candidate, recovery: recovery)
-            #expect(recovery.scheduledName == "Objects+Recovery+1700000000.db")
-            #expect(terminatedCount.withLock { $0 } == 1)
-
-            // 5.x switch OFF still routes `deleteICloudData` to legacy CloudKit zone deletion.
-            let legacyDeleteCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
-            DataMaintenance.legacyCloudKitDeleteHandler = { _ in
-                legacyDeleteCalls.withLock { $0 += 1 }
-            }
-            try await DataMaintenance.deleteICloudData(timeout: .seconds(5))
-            #expect(legacyDeleteCalls.withLock { $0 } == 1)
-
-            await harness.restore()
-        } catch {
-            await harness.restore()
-            throw error
-        }
-    }
-
-    // MARK: 3. M2 — Older 5.x (V4) Read-Only Migration Succeeds While Corrupt DB Still Throws
+    // MARK: 2. M2 — Older 5.x (V4) Read-Only Migration Succeeds While Corrupt DB Still Throws
 
     @Test
     func `read-only V4 database missing ChatTemplate and ConversationSummary migrates cleanly while corrupt database still throws`() async throws {
@@ -541,7 +458,6 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 #expect(try v4Storage.legacyAllChatTemplates().isEmpty)
                 #expect(try v4Storage.getSummary(forConversation: convId) == nil)
                 #expect(try v4Storage.getRecentSummaries().isEmpty)
-                #expect(try v4Storage.syncDeferredDeletionList(tables: [Conversation.tableName]).isEmpty)
 
                 // Export also succeeds cleanly on a V4 read-only database.
                 let exportedDir = try v4Storage.exportDatabase().get()

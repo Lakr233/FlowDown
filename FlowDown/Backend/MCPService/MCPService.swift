@@ -79,9 +79,6 @@ class MCPService {
     }
 
     private init() {
-        if !usesDataAreaForMCP {
-            for server in sdb.modelContextServerList() { updateServerStatus(server.id, status: .disconnected) }
-        }
         refreshFromDatabase()
 
         servers.combineLatest(enabledServerIDs)
@@ -89,15 +86,6 @@ class MCPService {
             .removeDuplicates()
             .ensureMainThread()
             .sink { [weak self] _ in Task { @MainActor in self?.syncServerConnections() } }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: SyncEngine.ModelContextServerChanged)
-            .debounce(for: .seconds(2), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                guard !ConversationSessionManager.usesConversationFile() else { return }
-                logger.infoFile("Recived SyncEngine.ModelContextServerChanged")
-                self?.refreshFromDatabase()
-            }
             .store(in: &cancellables)
     }
 
@@ -117,23 +105,17 @@ class MCPService {
         syncEnabledStateFromStore()
     }
     func purgeOrphanedEnabledStates() {
-        if usesDataAreaForMCP {
-            let area = dataAreaForMCP
-            mcpDataArea.syncAreaIfNeeded(area)
-            let readiness = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path)
-            guard readiness.canFullPurge else {
-                enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
-                syncEnabledStateFromStore()
-                return
-            }
-            let keepLower = Set(allServersInDataArea().map { $0.id.lowercased() })
-                .union(readiness.inFlightLocalDeleteLowerIds)
-            enabledStore.purge(keepingLowercasedIDs: keepLower)
+        let area = dataAreaForMCP
+        mcpDataArea.syncAreaIfNeeded(area)
+        let readiness = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path)
+        guard readiness.canFullPurge else {
+            enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
             syncEnabledStateFromStore()
             return
         }
-        let known = Set(sdb.modelContextServerList().map(\.id))
-        enabledStore.purge(keeping: known)
+        let keepLower = Set(allServersInDataArea().map { $0.id.lowercased() })
+            .union(readiness.inFlightLocalDeleteLowerIds)
+        enabledStore.purge(keepingLowercasedIDs: keepLower)
         syncEnabledStateFromStore()
     }
     func syncEnabledStateFromStore() {
@@ -180,25 +162,18 @@ class MCPService {
     }
 
     func insert(_ server: ModelContextServer) {
-        if usesDataAreaForMCP {
-            saveServerInDataArea(server)
-            return
-        }
-        sdb.modelContextServerPut(object: server)
-        updateFromDatabase()
+        saveServerInDataArea(server)
     }
 
     @MainActor
     @discardableResult
     func importServer(from data: Data) throws -> ModelContextServer {
-        if usesDataAreaForMCP {
-            if let area = dataAreaForMCP {
-                if case let .readOnly(version) = area.access {
-                    throw DataAreaError.readOnly(path: area.mcpURL.path, formatVersion: version)
-                }
-            } else if FDConvSession.rootState() != .opening {
-                throw CocoaError(.fileWriteNoPermission)
+        if let area = dataAreaForMCP {
+            if case let .readOnly(version) = area.access {
+                throw DataAreaError.readOnly(path: area.mcpURL.path, formatVersion: version)
             }
+        } else if FDConvSession.rootState() != .opening {
+            throw CocoaError(.fileWriteNoPermission)
         }
         let server = try ModelContextServer.decodeCompatible(from: data)
         try Self.requireEndpoint(of: server, domain: "MCPImport")
@@ -492,85 +467,61 @@ class MCPService {
     }
     func purgeOrphanedAuthorization() {
         let oauth = oauth
-        if usesDataAreaForMCP {
-            let area = dataAreaForMCP
-            mcpDataArea.syncAreaIfNeeded(area)
-            let areaPath = area?.rootURL.standardizedFileURL.path
-            let readiness = mcpDataArea.purgeReadiness(forAreaPath: areaPath)
-            guard readiness.canFullPurge, let areaPath else {
-                let deletedLowerIds = readiness.deletedLowerIds
-                guard !deletedLowerIds.isEmpty else { return }
-                Task.detached(priority: .utility) {
-                    for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
-                        oauth.removeAll(for: storedID)
-                    }
-                }
-                return
-            }
-            let knownLower = Set(allServersInDataArea().map { $0.id.lowercased() })
-            let box = mcpDataArea
+        let area = dataAreaForMCP
+        mcpDataArea.syncAreaIfNeeded(area)
+        let areaPath = area?.rootURL.standardizedFileURL.path
+        let readiness = mcpDataArea.purgeReadiness(forAreaPath: areaPath)
+        guard readiness.canFullPurge, let areaPath else {
+            let deletedLowerIds = readiness.deletedLowerIds
+            guard !deletedLowerIds.isEmpty else { return }
             Task.detached(priority: .utility) {
-                guard let liveProtected = box.liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath: areaPath) else {
-                    return
-                }
-                let keepLower = knownLower.union(liveProtected)
-                for storedID in oauth.store.storedServerIDs() where !keepLower.contains(storedID.lowercased()) {
+                for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
                     oauth.removeAll(for: storedID)
                 }
             }
             return
         }
-        let known = Set(sdb.modelContextServerList().map(\.id))
-        Task.detached(priority: .utility) { oauth.purge(keeping: known) }
+        let knownLower = Set(allServersInDataArea().map { $0.id.lowercased() })
+        let box = mcpDataArea
+        Task.detached(priority: .utility) {
+            guard let liveProtected = box.liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath: areaPath) else {
+                return
+            }
+            let keepLower = knownLower.union(liveProtected)
+            for storedID in oauth.store.storedServerIDs() where !keepLower.contains(storedID.lowercased()) {
+                oauth.removeAll(for: storedID)
+            }
+        }
     }
 
     func updateFromDatabase() {
-        if usesDataAreaForMCP {
-            servers.send(allServersInDataArea())
-            return
-        }
-        servers.send(sdb.modelContextServerList())
+        servers.send(allServersInDataArea())
     }
 
     func server(with identifier: ModelContextServer.ID?) -> ModelContextServer? {
         guard let identifier else { return nil }
-        if usesDataAreaForMCP { return serverInDataArea(with: identifier) }
-        return sdb.modelContextServerWith(identifier)
+        return serverInDataArea(with: identifier)
     }
 
     func create(block: Storage.ModelContextServerMakeInitDataBlock? = nil) -> ModelContextServer {
-        if usesDataAreaForMCP {
-            let server = ModelContextServer()
-            block?(server)
-            server.repairEmptyObjectIdIfNeeded()
-            let now = Date.now
-            server.update(\.creation, to: now)
-            server.markModified(now)
-            guard dataAreaForMCP?.access.isReadOnly != true else { return server }
-            if dataAreaForMCP == nil, FDConvSession.rootState() != .opening {
-                Logger.network.errorFile("[SmallFiles] refusing MCP server create: data area is unavailable")
-                return server
-            }
-            setEnabled(server.isEnabled, for: server.id)
-            saveServerInDataArea(server)
+        let server = ModelContextServer()
+        block?(server)
+        server.repairEmptyObjectIdIfNeeded()
+        let now = Date.now
+        server.update(\.creation, to: now)
+        server.markModified(now)
+        guard dataAreaForMCP?.access.isReadOnly != true else { return server }
+        if dataAreaForMCP == nil, FDConvSession.rootState() != .opening {
+            Logger.network.errorFile("[SmallFiles] refusing MCP server create: data area is unavailable")
             return server
         }
-        let server = sdb.modelContextServerMake(block)
         setEnabled(server.isEnabled, for: server.id)
-        updateFromDatabase()
+        saveServerInDataArea(server)
         return server
     }
 
     func remove(_ identifier: ModelContextServer.ID) {
-        if usesDataAreaForMCP {
-            removeServerInDataArea(identifier)
-            return
-        }
-        defer { updateFromDatabase() }
-        sdb.modelContextServerRemove(identifier: identifier)
-        enabledStore.remove(serverID: identifier)
-        syncEnabledStateFromStore()
-        oauth.removeAll(for: identifier)
+        removeServerInDataArea(identifier)
     }
 
     func edit(
@@ -579,17 +530,6 @@ class MCPService {
         updatesSecrets: Bool = false,
         block: @escaping (inout ModelContextServer) -> Void,
     ) {
-        if usesDataAreaForMCP {
-            editServerInDataArea(identifier: identifier, skipSync: skipSync, updatesSecrets: updatesSecrets, block: block)
-            return
-        }
-        defer { updateFromDatabase() }
-        let previous = sdb.modelContextServerWith(identifier)
-        sdb.modelContextServerEdit(identifier: identifier, skipSync: skipSync, block)
-        let current = sdb.modelContextServerWith(identifier)
-        if let before = previous?.endpoint, let after = current?.endpoint, before != after { oauth.removeAll(for: identifier) }
-        if previous.map(Self.configFingerprint) != current.map(Self.configFingerprint) {
-            Task { @MainActor in self.disconnectAndReset(identifier) }
-        }
+        editServerInDataArea(identifier: identifier, skipSync: skipSync, updatesSecrets: updatesSecrets, block: block)
     }
 }

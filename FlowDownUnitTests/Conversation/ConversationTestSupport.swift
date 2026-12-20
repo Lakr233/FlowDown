@@ -19,14 +19,12 @@ enum ConvTest {
         _ body: @MainActor (Conversation, ConversationSession) async throws -> Void
     ) async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        let conversation = sdb.conversationMake { c in
-            c.update(\.title, to: title)
+        let conversation = FlowDownTestContext.makeConversation(title: title) { c in
             if let modelID { c.update(\.modelId, to: modelID) }
             if let shouldAutoRename { c.update(\.shouldAutoRename, to: shouldAutoRename) }
         }
         if scanAll { ConversationManager.shared.scanAll() }
         let session = ConversationSessionManager.shared.session(for: conversation.id)
-        // The 6.0 path opens the file off the main thread (step 3, commit 3.5): the body starts once it is open.
         await session.waitUntilOpen()
         if setChatModel, let modelID { session.models.chat = modelID }
         defer { ConversationManager.shared.deleteConversation(identifier: conversation.id) }

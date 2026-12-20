@@ -40,11 +40,8 @@ struct ConversationDataAreaSessionTests {
         }
         let root = area.conversationsURL
         let originalRoot = FDConvSession.packageRoot
-        let originalSwitch = ConversationSessionManager.usesConversationFile
         FDConvSession.packageRoot = { root }
-        ConversationSessionManager.usesConversationFile = { true }
         defer {
-            ConversationSessionManager.usesConversationFile = originalSwitch
             FDConvSession.packageRoot = originalRoot
             ConversationManager.shared.files.reset()
             ConversationManager.shared.scanAll()
@@ -84,7 +81,7 @@ struct ConversationDataAreaSessionTests {
                 $0.update(\.icon, to: ConversationIcon.data(emoji: "🦊"))
             }
             let id = conversation.id
-            #expect(sdb.conversationWith(identifier: id) == nil, "no row")
+            #expect(legacyDB.conversationWith(identifier: id) == nil, "no row")
             #expect(Self.listed(id)?.title == "Template", "listed at once")
             #expect(manager.conversationExists(id))
             // Its session (made with it) opens off the main thread, then writes its system prompt.
@@ -112,7 +109,7 @@ struct ConversationDataAreaSessionTests {
             #expect(edited.lines.count == made.lines.count + 2, "a title record and a meta record appended")
             #expect(ConvArea.metas(edited).last == [ConversationInfo.Key.isFavorite: .bool(true)], "only what changed")
             #expect(ConversationInfo(contents: edited) == ConversationInfo(title: "Renamed", icon: .emoji("🦊"), isFavorite: true))
-            #expect(sdb.conversationWith(identifier: id) == nil)
+            #expect(legacyDB.conversationWith(identifier: id) == nil)
 
             // An emoji picked for the icon is written as the emoji.
             manager.editConversation(identifier: id) { $0.update(\.icon, to: ConversationIcon.data(emoji: "🐼")) }
@@ -169,11 +166,11 @@ struct ConversationDataAreaSessionTests {
             #expect(ms != .max && ms > F.creationMs)
             #expect(!F.exists(package))
             #expect(FDConvStore.pendingDeletions(in: list).isEmpty)
-            #expect(sdb.conversationWith(identifier: id) == nil, "no row marked: there was none")
+            #expect(legacyDB.conversationWith(identifier: id) == nil, "no row marked: there was none")
 
             // Opened again (a link to it): it is not made again.
             #expect(throws: FDConvStore.StoreError.conversationDeleted(id.lowercased())) {
-                _ = try FDConvStore.open(conversationId: id, creation: conversation.creation, root: area.root, storage: sdb)
+                _ = try FDConvStore.open(conversationId: id, creation: conversation.creation, root: area.root, storage: legacyDB)
             }
             #expect(!F.exists(package))
         }
@@ -331,7 +328,7 @@ struct ConversationDataAreaSessionTests {
             #expect(shown.title == "From the file" && shown.isFavorite)
             #expect(ConversationIcon.emoji(of: shown.icon) == "🐼")
             #expect(shown.creation == ConvArea.creation(keptMs))
-            #expect(sdb.conversationWith(identifier: kept) == nil)
+            #expect(legacyDB.conversationWith(identifier: kept) == nil)
             #expect(manager.conversationExists(kept) && !manager.conversationExists(gone))
             #expect(Self.listed(gone) == nil)
 
@@ -340,26 +337,6 @@ struct ConversationDataAreaSessionTests {
             await session.waitUntilOpen()
             #expect(session.engine?.store.info.title == "From the file")
             Self.close(kept)
-        }
-    }
-
-    // MARK: Switch Off
-
-    @Test @MainActor
-    func `with the switch off a new conversation is a row as before, and nothing goes into the data area`() async throws {
-        try await Self.withArea("app-switch-off") { area in
-            ConversationSessionManager.usesConversationFile = { false }
-            let manager = ConversationManager.shared
-            #expect(manager.dataAreaConversationsRoot() == nil)
-            let conversation = manager.createNewConversation { $0.update(\.title, to: "Switch off") }
-            #expect(sdb.conversationWith(identifier: conversation.id) != nil)
-            let rows = sdb.conversationList()
-            #expect(manager.files.merging(rows: rows).map(\.id) == rows.map(\.id))
-            manager.editConversation(identifier: conversation.id) { $0.update(\.title, to: "Still a row") }
-            #expect(sdb.conversationWith(identifier: conversation.id)?.title == "Still a row")
-            manager.deleteConversation(identifier: conversation.id)
-            #expect(FDConvStore.packages(root: area.root).isEmpty)
-            #expect(DataAreaItems.list(in: area.area.deletedURL).isEmpty)
         }
     }
 }

@@ -229,7 +229,8 @@ struct ShortcutOverhaulTests {
             }
 
             #expect(recorder.streamedMessages.first?.count == 5)
-            let stored = sdb.listMessages(within: conversation.id)
+            await FlowDownTestContext.flushConversation(conversation.id)
+            let stored = ConversationManager.shared.message(within: conversation.id)
             let assistants = stored.filter { $0.role == .assistant }
             let users = stored.filter { $0.role == .user }
             #expect(assistants.count == 2 && assistants.last?.document == "Second answer" && assistants.last?.reasoningContent == "Step 1")
@@ -332,9 +333,10 @@ struct ShortcutOverhaulTests {
                     $0.title = "Custom Haiku Chat"
                 }.perform().value)
                 defer { ConversationManager.shared.deleteConversation(identifier: created.id) }
-                let stored = try #require(sdb.conversationWith(identifier: created.id))
+                await FlowDownTestContext.flushConversation(created.id)
+                let stored = try #require(ConversationManager.shared.conversation(identifier: created.id))
                 #expect(stored.title == "Custom Haiku Chat" && stored.shouldAutoRename == false && stored.modelId == "template-conv-model")
-                #expect(sdb.listMessages(within: stored.id).contains { $0.role == .system && $0.document == "Always respond with haiku." })
+                #expect(ConversationManager.shared.message(within: stored.id).contains { $0.role == .system && $0.document == "Always respond with haiku." })
             }
         }
     }
