@@ -134,6 +134,8 @@ public struct LegacyConversationSummary: Hashable, Sendable {
     }
 }
 
+extension Storage: LegacyDatabaseReading {}
+
 public extension Storage {
     /// Lists every conversation summary (active and removed) strictly read-only for Phase 2 newest-to-oldest ordering.
     func legacyAllConversationSummaries() throws -> [LegacyConversationSummary] {
@@ -254,7 +256,7 @@ enum DeterministicLegacyID {
 /// Merges read-only `Storage` (`Objects.db`) rows with an optional `LegacyPullDelta` pulled from CloudKit in memory,
 /// leaving `Documents/Objects.db` byte-for-byte untouched.
 public final class LegacyMigrationSource: @unchecked Sendable {
-    private let storage: Storage
+    private let reader: any LegacyDatabaseReading
     private let delta: LegacyPullDelta
     private let localModels: [String: String]
 
@@ -273,8 +275,12 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     private let touchedMCPLowerIds: Set<String>
     private let touchedTemplateLowerIds: Set<String>
 
-    public init(storage: Storage, delta: LegacyPullDelta = LegacyPullDelta(), localModels: [String: String] = [:]) {
-        self.storage = storage
+    public convenience init(storage: Storage, delta: LegacyPullDelta = LegacyPullDelta(), localModels: [String: String] = [:]) {
+        self.init(reader: storage, delta: delta, localModels: localModels)
+    }
+
+    public init(reader: any LegacyDatabaseReading, delta: LegacyPullDelta = LegacyPullDelta(), localModels: [String: String] = [:]) {
+        self.reader = reader
         self.delta = delta
         self.localModels = localModels
 
@@ -356,7 +362,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
             touchedMsgLowerIds.insert(att.messageId.lowercased())
         }
         if !delAtt.isEmpty {
-            touchedMsgLowerIds.formUnion(storage.legacyMessageLowerIds(forAttachmentLowerIds: delAtt))
+            touchedMsgLowerIds.formUnion(reader.legacyMessageLowerIds(forAttachmentLowerIds: delAtt))
             for att in delta.attachments where delAtt.contains(att.objectId.lowercased()) {
                 touchedMsgLowerIds.insert(att.messageId.lowercased())
             }
@@ -365,7 +371,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
             for pulled in delta.messages where touchedMsgLowerIds.contains(pulled.row.objectId.lowercased()) {
                 touchedConvs.insert(pulled.conversationId.lowercased())
             }
-            touchedConvs.formUnion(storage.legacyConversationLowerIds(forMessageLowerIds: touchedMsgLowerIds))
+            touchedConvs.formUnion(reader.legacyConversationLowerIds(forMessageLowerIds: touchedMsgLowerIds))
         }
         touchedConversationLowerIds = touchedConvs
     }
@@ -388,7 +394,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
 
     public func mergedCloudModels() throws -> [LegacyCloudModelRow] {
         var byLowerId: [String: LegacyCloudModelRow] = [:]
-        for var row in try storage.legacyAllCloudModels() {
+        for var row in try reader.legacyAllCloudModels() {
             row.objectId = DeterministicLegacyID.repairedCloudModelId(row)
             let key = row.objectId.lowercased()
             byLowerId[key] = row
@@ -418,7 +424,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
 
     public func mergedMCPServers() throws -> [LegacyMCPServerRow] {
         var byLowerId: [String: LegacyMCPServerRow] = [:]
-        for var row in try storage.legacyAllMCPServers() {
+        for var row in try reader.legacyAllMCPServers() {
             row.objectId = DeterministicLegacyID.repairedMCPServerId(row)
             let key = row.objectId.lowercased()
             byLowerId[key] = row
@@ -448,7 +454,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
 
     public func mergedChatTemplates() throws -> [LegacyChatTemplateRow] {
         var byLowerId: [String: LegacyChatTemplateRow] = [:]
-        for var row in try storage.legacyAllChatTemplates() {
+        for var row in try reader.legacyAllChatTemplates() {
             let repairedUUID = DeterministicLegacyID.repairedChatTemplateUUID(row)
             row.objectId = repairedUUID.uuidString
             let key = row.objectId.lowercased()
@@ -483,7 +489,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     /// Conversation summaries ordered newest-to-oldest (`creation` descending, then `objectId` ascending).
     public func orderedConversationSummaries() throws -> [LegacyConversationSummary] {
         var byLowerId: [String: LegacyConversationSummary] = [:]
-        for summary in try storage.legacyAllConversationSummaries() {
+        for summary in try reader.legacyAllConversationSummaries() {
             guard !summary.objectId.isEmpty else { continue }
             byLowerId[summary.objectId.lowercased()] = summary
         }
@@ -521,7 +527,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     /// Reads one conversation snapshot strictly read-only from `Objects.db` and overlays any pulled CloudKit delta.
     public func conversationSnapshot(for conversationId: String) throws -> LegacyConversationSnapshot? {
         let lower = conversationId.lowercased()
-        let localSnapshot = try storage.legacyConversationSnapshot(identifier: conversationId)
+        let localSnapshot = try reader.legacyConversationSnapshot(identifier: conversationId)
         let remoteConv = remoteConversationsByLowerId[lower]
         let isRemotelyDeleted = deletedConversationsLowerIds.contains(lower)
 
@@ -620,7 +626,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     }
 
     public func modelLookup() throws -> LegacyConversationConverter.ModelLookup {
-        let baseLookup = try storage.legacyModelLookup(localModels: localModels)
+        let baseLookup = try reader.legacyModelLookup(localModels: localModels)
         var remoteTable: [String: LegacyModelInfo] = [:]
         var remoteLowerTable: [String: LegacyModelInfo] = [:]
         for row in delta.cloudModels {
@@ -688,7 +694,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
     }
 
-    public let storage: Storage
+    public let legacyReader: any LegacyDatabaseReading
     public let area: any DataArea
     public let migrationStateURL: URL
     public let secretStore: SecretStore
@@ -705,7 +711,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     /// Optional injectable item-level error hook (simulates a corrupt/unreadable single item that increments `failedItems` without aborting the loop).
     public let itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)?
 
-    public init(
+    public convenience init(
         storage: Storage,
         area: any DataArea,
         migrationStateURL: URL? = nil,
@@ -720,7 +726,39 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
     ) {
-        self.storage = storage
+        self.init(
+            legacyReader: storage,
+            area: area,
+            migrationStateURL: migrationStateURL,
+            secretStore: secretStore,
+            localModels: localModels,
+            cloudPuller: cloudPuller,
+            reconciler: reconciler,
+            currentAreaIdentity: currentAreaIdentity,
+            onPhase1Completed: onPhase1Completed,
+            onProgress: onProgress,
+            onConversationMigrated: onConversationMigrated,
+            beforeItem: beforeItem,
+            itemFailureHook: itemFailureHook,
+        )
+    }
+
+    public init(
+        legacyReader: any LegacyDatabaseReading,
+        area: any DataArea,
+        migrationStateURL: URL? = nil,
+        secretStore: SecretStore = .shared,
+        localModels: [String: String] = [:],
+        cloudPuller: (any LegacyCloudKitPulling)? = nil,
+        reconciler: ConversationIndexReconciler? = nil,
+        currentAreaIdentity: (@Sendable () -> String)? = nil,
+        onPhase1Completed: (@Sendable (MigrationState) async -> Void)? = nil,
+        onProgress: (@Sendable (MigrationProgress) -> Void)? = nil,
+        onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
+        beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
+        itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
+    ) {
+        self.legacyReader = legacyReader
         self.area = area
         self.migrationStateURL = migrationStateURL ?? MigrationStateStore.fileURL(for: area)
         self.secretStore = secretStore
@@ -816,7 +854,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
         }
 
-        let source = LegacyMigrationSource(storage: storage, delta: pulledDelta, localModels: localModels)
+        let source = LegacyMigrationSource(reader: legacyReader, delta: pulledDelta, localModels: localModels)
 
         // Step 2 (Phase 1): Small files FIRST (`Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`).
         var itemIndex = 0
@@ -1074,7 +1112,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     ) async throws -> SingleConversationMigrationOutcome {
         let lower = id.lowercased()
         let area = self.area
-        let storageBox = MigrationStorageBox(storage)
+        let readerBox = MigrationReaderBox(legacyReader)
         let stateURL = self.migrationStateURL
         let localModels = self.localModels
         let reconciler = self.reconciler
@@ -1089,7 +1127,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             return try Self.migrateSingleConversationOnQueue(
                 id: id,
                 area: area,
-                storage: storageBox.storage,
+                legacyReader: readerBox.reader,
                 migrationStateURL: stateURL,
                 localModels: localModels,
                 delta: delta,
@@ -1115,9 +1153,34 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
     ) throws -> SingleConversationMigrationOutcome {
+        try migrateSingleConversationOnQueue(
+            id: id,
+            area: area,
+            legacyReader: storage,
+            migrationStateURL: migrationStateURL,
+            localModels: localModels,
+            delta: delta,
+            reconciler: reconciler,
+            onConversationMigrated: onConversationMigrated,
+            itemFailureHook: itemFailureHook,
+        )
+    }
+
+    @discardableResult
+    public static func migrateSingleConversationOnQueue(
+        id: String,
+        area: any DataArea,
+        legacyReader: any LegacyDatabaseReading,
+        migrationStateURL: URL? = nil,
+        localModels: [String: String] = [:],
+        delta: LegacyPullDelta = LegacyPullDelta(),
+        reconciler: ConversationIndexReconciler? = nil,
+        onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
+        itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
+    ) throws -> SingleConversationMigrationOutcome {
         guard !area.access.isReadOnly else { return .readOnly }
         let stateURL = migrationStateURL ?? MigrationStateStore.fileURL(for: area)
-        let source = LegacyMigrationSource(storage: storage, delta: delta, localModels: localModels)
+        let source = LegacyMigrationSource(reader: legacyReader, delta: delta, localModels: localModels)
         let lower = id.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: id)
 
@@ -1197,7 +1260,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             return .migrated(packageURL: packageURL)
         } catch {
             let nowMs = ConversationTimestamp.milliseconds(of: Date())
-            let fallbackTitle = (try? storage.legacyAllConversationSummaries()
+            let fallbackTitle = (try? legacyReader.legacyAllConversationSummaries()
                 .first(where: { $0.objectId.lowercased() == lower })?.title) ?? ""
             _ = try? MigrationStateStore.update(at: stateURL) { state in
                 if state.targetAreaIdentity == nil { state.targetAreaIdentity = area.identity }
@@ -2121,7 +2184,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     }
 }
 
-private final class MigrationStorageBox: @unchecked Sendable {
-    let storage: Storage
-    init(_ storage: Storage) { self.storage = storage }
+private final class MigrationReaderBox: @unchecked Sendable {
+    let reader: any LegacyDatabaseReading
+    init(_ reader: any LegacyDatabaseReading) { self.reader = reader }
 }

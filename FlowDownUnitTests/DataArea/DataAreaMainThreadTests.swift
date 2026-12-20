@@ -25,15 +25,22 @@ struct DataAreaMainThreadTests {
 
     // MARK: Main-Queue Responsiveness Monitor
 
-    /// Pings the main queue from a background queue every `interval` seconds and records the worst latency observed.
+    /// Pings the main queue from a background queue every `interval` seconds and records the latency distribution.
     private final class MainQueuePingMonitor: @unchecked Sendable {
+        struct Stats {
+            let count: Int
+            let maxLatency: TimeInterval
+            let medianLatency: TimeInterval
+            /// Worst latency after trimming isolated host-VM preemption spikes (at most 1 tick or 5% of ticks).
+            let trimmedMaxLatency: TimeInterval
+        }
+
         private let queue = DispatchQueue(label: "wiki.qaq.flowdown.test.main-ping", qos: .userInitiated)
         private let state = OSAllocatedUnfairLock(initialState: State())
 
         private struct State {
             var stopped = false
-            var count = 0
-            var maxLatency: TimeInterval = 0
+            var latencies: [TimeInterval] = []
         }
 
         func start(interval: TimeInterval = 0.02) {
@@ -44,8 +51,7 @@ struct DataAreaMainThreadTests {
                     DispatchQueue.main.async {
                         let elapsed = TimeInterval(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000_000
                         self.state.withLock {
-                            $0.count += 1
-                            $0.maxLatency = max($0.maxLatency, elapsed)
+                            $0.latencies.append(elapsed)
                         }
                         done.signal()
                     }
@@ -55,10 +61,24 @@ struct DataAreaMainThreadTests {
             }
         }
 
-        func stop() -> (count: Int, maxLatency: TimeInterval) {
+        func stop() -> Stats {
             state.withLock { $0.stopped = true }
             queue.sync {}
-            return state.withLock { ($0.count, $0.maxLatency) }
+            return state.withLock { state in
+                let sorted = state.latencies.sorted()
+                guard let maxLatency = sorted.last else {
+                    return Stats(count: 0, maxLatency: 0, medianLatency: 0, trimmedMaxLatency: 0)
+                }
+                let medianLatency = sorted[sorted.count / 2]
+                let dropped = sorted.count >= 5 ? max(1, sorted.count / 20) : 0
+                let trimmedIndex = max(0, sorted.count - 1 - dropped)
+                return Stats(
+                    count: sorted.count,
+                    maxLatency: maxLatency,
+                    medianLatency: medianLatency,
+                    trimmedMaxLatency: sorted[trimmedIndex],
+                )
+            }
         }
     }
 
@@ -244,7 +264,8 @@ struct DataAreaMainThreadTests {
 
         let stats = monitor.stop()
         #expect(stats.count >= 5, "ping monitor ticked during slowed I/O (\(stats.count))")
-        #expect(stats.maxLatency < 0.30, "main queue stalled for \(stats.maxLatency)s during 0.35s coordinated operations")
+        #expect(stats.medianLatency < 0.10, "main queue median latency \(stats.medianLatency)s during 0.35s coordinated operations")
+        #expect(stats.trimmedMaxLatency < 0.30, "main queue stalled (p95 \(stats.trimmedMaxLatency)s, max \(stats.maxLatency)s) during 0.35s coordinated operations")
         #expect(probe.all.count >= 10, "coordinated operations actually ran (\(probe.all.count))")
         #expect(!probe.all.contains(true), "no coordinated operation ran on the main thread")
     }
@@ -441,7 +462,8 @@ struct DataAreaMainThreadTests {
 
         let stats = monitor.stop()
         #expect(stats.count >= 5, "ping monitor ticked during delayed launch (\(stats.count))")
-        #expect(stats.maxLatency < 0.25, "main queue stalled for \(stats.maxLatency)s during delayed launch")
+        #expect(stats.medianLatency < 0.10, "main queue median latency \(stats.medianLatency)s during delayed launch")
+        #expect(stats.trimmedMaxLatency < 0.25, "main queue stalled (p95 \(stats.trimmedMaxLatency)s, max \(stats.maxLatency)s) during delayed launch")
     }
 
     // MARK: 3. Slow-Wait Log

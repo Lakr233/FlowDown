@@ -36,7 +36,7 @@ public class Storage {
     let db: Database
     let initVersion: DBVersion
     public let isReadOnly: Bool
-    let hasBackingDatabase: Bool
+    public let hasBackingDatabase: Bool
     /// True when the legacy SQLite database file (`Objects.db`) exists on disk (false on a fresh 6.0 install).
     public var hasLegacyDatabase: Bool { hasBackingDatabase }
     public let databaseDir: URL
