@@ -7,7 +7,6 @@ import os
 @testable import Storage
 import Testing
 import UIKit
-import WCDBSwift
 
 /// Step 3, commit 7 (App-level migration orchestrator, launch sequencing, mid-migration actions, & upgrade UX tests):
 /// 1. Phase 1 before Phase 2 (Ato Q4 #1) + retirement of temporary read-only legacy overlays once each phase completes
@@ -77,6 +76,12 @@ struct DataAreaMigrationAppTests {
         private var legacyReader: LegacySQLiteReader?
         private var previousEnv: AppEnvironment.Container?
         private var hasSwappedEnv = false
+        private var trackedChatViews: [ChatView] = []
+
+        func track(_ chatView: ChatView) -> ChatView {
+            trackedChatViews.append(chatView)
+            return chatView
+        }
 
         init() {
             ChatSelection.shared.select(.none)
@@ -84,15 +89,15 @@ struct DataAreaMigrationAppTests {
         }
 
         @discardableResult
-        func seedAndInstallLegacyDB(in sandbox: Sandbox, _ seed: (Storage) throws -> Void) throws -> URL {
+        func seedAndInstallLegacyDB(in sandbox: Sandbox, _ seed: (SQLiteTestSeeder) throws -> Void) throws -> URL {
             let dir = legacyDBDir ?? sandbox.folder.appendingPathComponent("LegacyDB-\(UUID().uuidString)", isDirectory: true)
             legacyDBDir = dir
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             legacyReader?.close()
             do {
-                let seeder = try Storage.makeForTesting(name: "LegacyAppSeed", databaseDir: dir)
-                defer { seeder.closeForTesting() }
+                let seeder = try SQLiteTestSeeder(databaseDir: dir)
                 try seed(seeder)
+                try seeder.checkpointAndClose()
             }
             let reader = LegacySQLiteReader(databaseDir: dir)
             legacyReader = reader
@@ -112,6 +117,8 @@ struct DataAreaMigrationAppTests {
             skipCloudPull: Bool = true,
             puller: (any LegacyCloudKitPulling)? = nil,
         ) {
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            ConversationManager.shared.files.reset()
             let container = sandbox.container
             let directories = sandbox.directories
             if !hasSwappedEnv {
@@ -160,6 +167,13 @@ struct DataAreaMigrationAppTests {
         }
 
         func restore() async {
+            for chatView in trackedChatViews {
+                chatView.prepareForReuse()
+                NSObject.cancelPreviousPerformRequests(withTarget: chatView)
+                chatView.cancellables.removeAll()
+            }
+            trackedChatViews.removeAll()
+
             DataAreaFiles.coordinationDelay = origDelay
             DataAreaFiles.threadProbe = origThreadProbe
             DataAreaQueue.slowMainThreadWaitObserver = origSlowObserver
@@ -193,9 +207,9 @@ struct DataAreaMigrationAppTests {
             MCPService.shared.secretStore = origMCPSecrets
             MCPService.shared.connectionFactory = origMCPFactory
             ModelManager.ModelIdentifier.defaultModelForConversation = origDefaultModel
-            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
 
             ConversationManager.shared.scanAll()
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
             ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
             MCPService.shared.updateFromDatabase()
             ChatTemplateManager.shared.reloadFromStorage()
@@ -237,16 +251,16 @@ struct DataAreaMigrationAppTests {
                 var mcpId = ""
                 var conv1Id = ""
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    try legacy.cloudModelPut(model)
-                    let mcp = legacy.modelContextServerMake {
+                    try legacy.insert(model)
+                    let mcp = try legacy.modelContextServerMake {
                         $0.update(\.objectId, to: "22220000-2222-4222-8222-222222222222")
                         $0.update(\.name, to: "Phase 1 MCP")
                         $0.update(\.endpoint, to: "https://phase1-mcp.example.com/sse")
                     }
                     mcpId = mcp.id
-                    legacy.templateSave(record: tpl)
+                    try legacy.insert(tpl)
 
-                    let conv1 = legacy.conversationMake {
+                    let conv1 = try legacy.conversationMake {
                         $0.update(\.objectId, to: "44440000-4444-4444-8444-444444444444")
                         $0.update(\.title, to: "Legacy Chat One")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
@@ -256,9 +270,9 @@ struct DataAreaMigrationAppTests {
                     msg1.update(\.conversationId, to: conv1.id)
                     msg1.update(\.role, to: .user)
                     msg1.update(\.document, to: "Hello from legacy DB")
-                    legacy.messagePut(object: msg1)
+                    try legacy.insert(msg1)
 
-                    _ = legacy.conversationMake {
+                    _ = try legacy.conversationMake {
                         $0.update(\.objectId, to: "55550000-5555-4555-8555-555555555555")
                         $0.update(\.title, to: "Legacy Chat Two")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
@@ -322,8 +336,8 @@ struct DataAreaMigrationAppTests {
                     name: "Stray DB Model",
                 )
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    strayConvId = legacy.conversationMake { $0.update(\.title, to: "Stray Legacy DB Only Chat") }.id
-                    try legacy.cloudModelPut(strayModel)
+                    strayConvId = try legacy.conversationMake { $0.update(\.title, to: "Stray Legacy DB Only Chat") }.id
+                    try legacy.insert(strayModel)
                 }
 
                 ConversationManager.shared.scanAll()
@@ -357,15 +371,15 @@ struct DataAreaMigrationAppTests {
                 var c2Id = ""
                 var c3Id = ""
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    c1Id = legacy.conversationMake {
+                    c1Id = try legacy.conversationMake {
                         $0.update(\.title, to: "Progress Chat 1")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
                     }.id
-                    c2Id = legacy.conversationMake {
+                    c2Id = try legacy.conversationMake {
                         $0.update(\.title, to: "Progress Chat 2")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
                     }.id
-                    c3Id = legacy.conversationMake {
+                    c3Id = try legacy.conversationMake {
                         $0.update(\.title, to: "Progress Chat 3")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(300))
                     }.id
@@ -461,7 +475,7 @@ struct DataAreaMigrationAppTests {
                         let ts = sameMsBase.addingTimeInterval(spec.subMs)
                         conv.update(\.creation, to: ts)
                         conv.markModified(ts)
-                        try legacy.db.insert(conv, intoTable: Conversation.tableName)
+                        try legacy.insert(conv)
                     }
                 }
                 let expectedOrder = specs.map { $0.id.lowercased() }
@@ -521,10 +535,10 @@ struct DataAreaMigrationAppTests {
                 var convEdit: Conversation!
                 var convDelete: Conversation!
                 let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    try legacy.cloudModelPut(model)
+                    try legacy.insert(model)
 
-                    func seedConv(_ title: String, offset: TimeInterval, text: String) -> Conversation {
-                        let conv = legacy.conversationMake {
+                    func seedConv(_ title: String, offset: TimeInterval, text: String) throws -> Conversation {
+                        let conv = try legacy.conversationMake {
                             $0.update(\.title, to: title)
                             $0.update(\.creation, to: Self.baseDate.addingTimeInterval(offset))
                             $0.update(\.shouldAutoRename, to: false)
@@ -534,14 +548,14 @@ struct DataAreaMigrationAppTests {
                         msg.update(\.role, to: .user)
                         msg.update(\.document, to: text)
                         msg.update(\.creation, to: Self.baseDate.addingTimeInterval(offset + 1))
-                        legacy.messagePut(object: msg)
+                        try legacy.insert(msg)
                         return conv
                     }
 
-                    convOpen = seedConv("Open Mid", offset: 100, text: "Original open message")
-                    convSend = seedConv("Send Mid", offset: 200, text: "Original send prompt")
-                    convEdit = seedConv("Edit Mid", offset: 300, text: "Original edit prompt")
-                    convDelete = seedConv("Delete Mid", offset: 400, text: "Will be deleted mid-migration")
+                    convOpen = try seedConv("Open Mid", offset: 100, text: "Original open message")
+                    convSend = try seedConv("Send Mid", offset: 200, text: "Original send prompt")
+                    convEdit = try seedConv("Edit Mid", offset: 300, text: "Original edit prompt")
+                    convDelete = try seedConv("Delete Mid", offset: 400, text: "Will be deleted mid-migration")
                 }
 
                 // Snapshot the entire legacy DB folder before launch to prove ZERO writes to `Objects.db`.
@@ -669,7 +683,7 @@ struct DataAreaMigrationAppTests {
 
                 var failedConv: Conversation!
                 let legacyDir = try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    failedConv = legacy.conversationMake {
+                    failedConv = try legacy.conversationMake {
                         $0.update(\.title, to: "Corrupt Upgrade Chat")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
                     }
@@ -678,14 +692,14 @@ struct DataAreaMigrationAppTests {
                     uMsg.update(\.role, to: .user)
                     uMsg.update(\.document, to: "Preserved user question")
                     uMsg.update(\.creation, to: Self.baseDate.addingTimeInterval(105))
-                    legacy.messagePut(object: uMsg)
+                    try legacy.insert(uMsg)
 
                     let aMsg = Message(deviceId: Storage.deviceId)
                     aMsg.update(\.conversationId, to: failedConv.id)
                     aMsg.update(\.role, to: .assistant)
                     aMsg.update(\.document, to: "Preserved assistant answer")
                     aMsg.update(\.creation, to: Self.baseDate.addingTimeInterval(110))
-                    legacy.messagePut(object: aMsg)
+                    try legacy.insert(aMsg)
                 }
 
                 struct ForcedMigrationFailure: Error {}
@@ -709,7 +723,7 @@ struct DataAreaMigrationAppTests {
 
                 // Open in `ChatView` using the canonical lowercase list id: banner visible, composer disabled, messages readable!
                 let listId = failedConv.id.lowercased()
-                let chatView = ChatView()
+                let chatView = harness.track(ChatView())
                 chatView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
                 chatView.use(conversation: listId)
                 chatView.layoutIfNeeded()
@@ -827,7 +841,7 @@ struct DataAreaMigrationAppTests {
 
                 var retryConvId = ""
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    let retryConv = legacy.conversationMake {
+                    let retryConv = try legacy.conversationMake {
                         $0.update(\.title, to: "Needs Manual Retry")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
                     }
@@ -836,7 +850,7 @@ struct DataAreaMigrationAppTests {
                     msg.update(\.conversationId, to: retryConv.id)
                     msg.update(\.role, to: .user)
                     msg.update(\.document, to: "Content to recover")
-                    legacy.messagePut(object: msg)
+                    try legacy.insert(msg)
                 }
 
                 struct SecretTechnicalError: LocalizedError {
@@ -998,12 +1012,12 @@ struct DataAreaMigrationAppTests {
                 )
                 var c1Id = ""
                 try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
-                    try legacy.cloudModelPut(model)
-                    c1Id = legacy.conversationMake {
+                    try legacy.insert(model)
+                    c1Id = try legacy.conversationMake {
                         $0.update(\.title, to: "Slow IO Chat 1")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
                     }.id
-                    _ = legacy.conversationMake {
+                    _ = try legacy.conversationMake {
                         $0.update(\.title, to: "Slow IO Chat 2")
                         $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
                     }
@@ -1011,7 +1025,7 @@ struct DataAreaMigrationAppTests {
 
                 let selectionOn = ConversationSelectionView()
                 selectionOn.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
-                let chatOn = ChatView()
+                let chatOn = harness.track(ChatView())
                 chatOn.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
 
                 DataAreaMigrationCoordinator.shared.startAtLaunch()

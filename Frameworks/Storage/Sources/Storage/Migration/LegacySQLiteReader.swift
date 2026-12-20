@@ -7,9 +7,9 @@ import SQLite3
 
 /// Strictly read-only interface over a legacy FlowDown 5.x `Objects.db` database.
 ///
-/// Implemented by both `LegacySQLiteReader` (system `SQLite3`, zero WCDB dependency) and `Storage` so 6.0
-/// migration, temporary pre-migration overlays, failed-item read-only fallbacks, and erase-all-data ID collection
-/// can run identically against either reader without ever mutating `Objects.db`.
+/// Implemented by `LegacySQLiteReader` (system `SQLite3`) so 6.0 migration, temporary pre-migration overlays,
+/// failed-item read-only fallbacks, and erase-all-data ID collection run strictly read-only without ever
+/// mutating `Objects.db`.
 public protocol LegacyDatabaseReading: AnyObject {
     var isReadOnly: Bool { get }
     var hasBackingDatabase: Bool { get }
@@ -123,8 +123,8 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
 
     static let optionalPostV4TableNames: Set<String> = [
         ChatTemplateRecord.tableName,
-        ConversationSummary.tableName,
-        SyncDeferredDeletion.tableName,
+        "ConversationSummary",
+        "SyncDeferredDeletion",
     ]
 
     static let inspectedTableNames: [String] = [
@@ -134,11 +134,11 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         CloudModel.tableName,
         ModelContextServer.tableName,
         ChatTemplateRecord.tableName,
-        ConversationSummary.tableName,
-        SyncDeferredDeletion.tableName,
-        SyncMetadata.tableName,
-        UploadQueue.tableName,
-        Memory.tableName,
+        "ConversationSummary",
+        "SyncDeferredDeletion",
+        "SyncMetadata",
+        "UploadQueue",
+        "Memory",
     ]
 
     struct SchemaInfo {
@@ -181,9 +181,9 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
                 return nil
             }
             if hasTable(ChatTemplateRecord.tableName) {
-                if !hasTable(ConversationSummary.tableName) { return 5 }
-                if !hasTable(SyncDeferredDeletion.tableName) { return 6 }
-                return hasTable(Memory.tableName) ? 7 : 8
+                if !hasTable("ConversationSummary") { return 5 }
+                if !hasTable("SyncDeferredDeletion") { return 6 }
+                return hasTable("Memory") ? 7 : 8
             }
             if hasColumn("bodyFields", in: CloudModel.tableName)
                 || hasColumn("body_fields", in: CloudModel.tableName)
@@ -254,6 +254,19 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
     /// Safe to call multiple times (for example when migration finishes with zero failures or before resetting data).
     public func close() {
         stateLock.withLock { Self.closeLocked(&$0) }
+    }
+
+    // MARK: Active Snapshot Protection (DataMaintenance Clean Up)
+
+    /// Snapshot directory names under `NSTemporaryDirectory()` currently owned by live `LegacySQLiteReader` instances.
+    public static var activeSnapshotDirectoryNames: Set<String> {
+        liveSnapshotNames.withLock { $0 }
+    }
+
+    /// Returns true when `directoryName` belongs to an active `LegacySQLiteReader` private WAL/journal snapshot
+    /// under `NSTemporaryDirectory()` and must be skipped by temporary-file cleanup.
+    public static func isProtectedTemporaryDirectory(_ directoryName: String) -> Bool {
+        liveSnapshotNames.withLock { $0.contains(directoryName) }
     }
 
     // MARK: Package Inspection Helpers (Tests & Diagnostics)
@@ -710,7 +723,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         }
     }
 
-    /// Reads a UTF-8 string using `sqlite3_column_bytes` so embedded NUL bytes match WCDB byte-for-byte.
+    /// Reads a UTF-8 string using `sqlite3_column_bytes` so embedded NUL bytes are preserved byte-for-byte.
     static func columnString(_ stmt: OpaquePointer, _ index: Int32) -> String {
         guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return "" }
         let byteCount = Int(sqlite3_column_bytes(stmt, index))

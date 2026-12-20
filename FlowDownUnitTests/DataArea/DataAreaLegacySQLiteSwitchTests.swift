@@ -11,17 +11,15 @@ import SQLite3
 import class Storage.Attachment
 import Testing
 
-/// WCDB Removal PR 3 end-to-end verification suite:
+/// Pure system-SQLite3 end-to-end verification suite:
 /// Proves that the entire FlowDown 6.0 runtime (startup, `MigrationFlow` detection, Phase 1 + Phase 2 migration on
 /// an uncheckpointed WAL `Objects.db`, Phase 1 & Phase 2 overlays, read-only fallback viewer, Cmd+K search,
 /// `ConversationArchive`, `ScriptConversationAPI`, Shortcuts, `DataMaintenance.eraseAllData`,
 /// `DataMaintenance.deleteICloudData`, and `DataMaintenance.reset`) runs strictly on `LegacySQLiteReader` with:
-/// - **0 WCDB opens** (`Storage.wcdbOpenCount` unchanged throughout),
 /// - **100% SHA-256 preservation** of original `Objects.db` + `-wal` and **0 `-shm` files** created in `Objects.db/`,
 /// - **Automatic `LegacySQLiteReader.close()`** & temporary WAL snapshot cleanup once Phase 1 & Phase 2 succeed with 0 failures,
 /// - **0 `Objects.db` files/folders** created on fresh 6.0 installs,
-/// - **`SyncSettings` / `LegacyCloudKitPuller` decoupling** with preserved `"com.flowdown.storage.sync.manually.enabled"` key,
-/// - **5.x rollback path (`KWWKPathSwitch` OFF)** intact.
+/// - **`SyncSettings` / `LegacyCloudKitPuller` decoupling** with preserved `"com.flowdown.storage.sync.manually.enabled"` key.
 /// Every data-area test ends with `DataAreaSandbox.finish`.
 @Suite(.serialized, .globalAppState)
 struct DataAreaLegacySQLiteSwitchTests {
@@ -85,8 +83,8 @@ struct DataAreaLegacySQLiteSwitchTests {
 
         var latestSeededMessageCreation = baseDate.addingTimeInterval(102)
         do {
-            let seed = try Storage.makeForTesting(name: "PR3Seed", databaseDir: workDir, readOnly: false)
-            defer { seed.closeForTesting() }
+            let seeder = try SQLiteTestSeeder(databaseDir: workDir)
+            defer { seeder.close() }
 
             let model = CloudModel(
                 deviceId: Storage.deviceId,
@@ -99,7 +97,7 @@ struct DataAreaLegacySQLiteSwitchTests {
                 capabilities: [.tool, .visual],
                 name: "PR3 Legacy Model",
             )
-            try seed.cloudModelPut(model)
+            try seeder.insert(model)
 
             let mcp = ModelContextServer(
                 name: "PR3 Legacy MCP",
@@ -109,7 +107,7 @@ struct DataAreaLegacySQLiteSwitchTests {
             mcp.update(\.objectId, to: mcpServerId)
             mcp.update(\.deviceId, to: Storage.deviceId)
             mcp.update(\.creation, to: baseDate.addingTimeInterval(20))
-            seed.modelContextServerPut(object: mcp)
+            try seeder.insert(mcp)
 
             let template = ChatTemplateRecord(
                 deviceId: Storage.deviceId,
@@ -121,27 +119,27 @@ struct DataAreaLegacySQLiteSwitchTests {
                 sortIndex: 0,
                 creation: baseDate.addingTimeInterval(30),
             )
-            seed.templateSave(record: template)
+            try seeder.insert(template)
 
-            _ = seed.conversationMake {
+            _ = try seeder.conversationMake {
                 $0.update(\.objectId, to: convPrimaryId)
                 $0.update(\.title, to: "PR3 Primary WAL Chat")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(100))
                 $0.update(\.isFavorite, to: true)
             }
-            let m1 = seed.makeMessage(with: convPrimaryId) {
+            let m1 = try seeder.makeMessage(with: convPrimaryId) {
                 $0.update(\.objectId, to: primaryUserMsgId)
                 $0.update(\.role, to: .user)
                 $0.update(\.document, to: "Find prism-alpha-keyword in primary chat")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(101))
             }
-            _ = seed.attachmentMake(with: m1.objectId) {
+            _ = try seeder.attachmentMake(with: m1.objectId) {
                 $0.update(\.type, to: "document")
                 $0.update(\.name, to: "wal-brief.txt")
                 $0.update(\.representedDocument, to: "Attached text")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(101.5))
             }
-            let m2 = seed.makeMessage(with: convPrimaryId) {
+            let m2 = try seeder.makeMessage(with: convPrimaryId) {
                 $0.update(\.objectId, to: primaryAssistantMsgId)
                 $0.update(\.role, to: .assistant)
                 $0.update(\.document, to: "Answer mentioning prism-alpha-keyword clearly.")
@@ -149,18 +147,18 @@ struct DataAreaLegacySQLiteSwitchTests {
             }
             latestSeededMessageCreation = m2.creation
 
-            _ = seed.conversationMake {
+            _ = try seeder.conversationMake {
                 $0.update(\.objectId, to: convFallbackId)
                 $0.update(\.title, to: "PR3 Fallback Chat")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(90))
             }
-            let fbMsg = seed.makeMessage(with: convFallbackId) {
+            let fbMsg = try seeder.makeMessage(with: convFallbackId) {
                 $0.update(\.objectId, to: fallbackUserMsgId)
                 $0.update(\.role, to: .user)
                 $0.update(\.document, to: "Fallback message content stays readable")
                 $0.update(\.creation, to: baseDate.addingTimeInterval(91))
             }
-            _ = seed.attachmentMake(with: fbMsg.objectId) {
+            _ = try seeder.attachmentMake(with: fbMsg.objectId) {
                 $0.update(\.type, to: "document")
                 $0.update(\.name, to: "fallback-doc.md")
                 $0.update(\.representedDocument, to: "Fallback attachment")
@@ -315,12 +313,12 @@ struct DataAreaLegacySQLiteSwitchTests {
         }
     }
 
-    // MARK: 1. Full 6.0 Lifecycle on Uncheckpointed WAL with 0 WCDB Opens
+    // MARK: 1. Full 6.0 Lifecycle on Uncheckpointed WAL via System SQLite3
 
     @Test @MainActor
-    func `6.0 startup, migration, overlays, fallback viewer, search, scripts, shortcuts, erase, and reset run with 0 WCDB opens`() async throws {
+    func `6.0 startup, migration, overlays, fallback viewer, search, scripts, shortcuts, erase, and reset run cleanly on system SQLite3`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
-        try await Sandbox.withAsync("pr3-full-60-zero-wcdb") { sandbox in
+        try await Sandbox.withAsync("pr3-full-60-system-sqlite") { sandbox in
             let legacyDir = try StorageUnitTestSupport.makeTempDir("PR3LegacyWAL")
             defer { try? FileManager.default.removeItem(at: legacyDir) }
 
@@ -332,8 +330,6 @@ struct DataAreaLegacySQLiteSwitchTests {
             let entriesBefore = try FileManager.default.contentsOfDirectory(atPath: legacyDir.path).sorted()
             #expect(entriesBefore == ["database.db", "database.db-wal"])
 
-            // Record WCDB open count BEFORE entering the 6.0 lifecycle!
-            let wcdbOpensBefore = Storage.wcdbOpenCount
             let reader = LegacySQLiteReader(databaseDir: legacyDir)
             defer { reader.close() }
 
@@ -346,9 +342,8 @@ struct DataAreaLegacySQLiteSwitchTests {
 
                 #expect(legacyDB.hasLegacyDatabase == true)
                 #expect(legacyDB.isReadOnly == true)
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
-                // Pre-Phase-1 small-file overlays read straight from LegacySQLiteReader (0 WCDB opens).
+                // Pre-Phase-1 small-file overlays read straight from LegacySQLiteReader.
                 ModelManager.shared.resetDataAreaState()
                 MCPService.shared.resetDataAreaState()
                 ChatTemplateManager.shared.resetDataAreaState()
@@ -360,7 +355,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                 #expect(reader.usedSnapshotCopy == true, "uncheckpointed WAL must open via private temporary snapshot copy")
                 let snapshotDirDuringOverlay = try #require(reader.activeSnapshotDirectoryURL)
                 #expect(FileManager.default.fileExists(atPath: snapshotDirDuringOverlay.path))
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 // Start launch with first-upgrade confirmation + pause before Phase 2 + inject failure on fallback chat.
                 let coordinator = DataAreaMigrationCoordinator.shared
@@ -378,7 +372,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                     coordinator.launchDecision.value == .intro && coordinator.isAwaitingFirstUpgradeConfirmation
                 }
                 #expect(reachedIntro, "MigrationFlow must detect legacy DB via LegacySQLiteReader and pause at intro")
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 coordinator.confirmFirstUpgradeMigration()
                 await coordinator.waitForLaunchReady()
@@ -416,7 +409,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                 #expect(scriptReadJSON.contains("wal-brief.txt"))
                 let queryEntities = try await ShortcutsEntities.ConversationQuery().suggestedEntities()
                 #expect(queryEntities.contains { $0.id == primaryLower })
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 // Resume Phase 2: primary migrates cleanly; fallback conversation hits simulated failure.
                 coordinator.resumePausedPhase2ForTesting()
@@ -434,7 +426,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                 #expect(fallbackSession.attachments(for: ids.fallbackUserMsgId).map(\.name) == ["fallback-doc.md"])
                 let ephemeralMsg = fallbackSession.appendNewMessage(role: .hint) { $0.update(\.document, to: "Read-only hint") }
                 #expect(ephemeralMsg.conversationId == ids.convFallbackId.lowercased())
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 // Clear failure hook and retry: Phase 2 finishes with 0 failures -> coordinator closes LegacySQLiteReader
                 // and removes the temporary WAL snapshot directory!
@@ -467,17 +458,15 @@ struct DataAreaLegacySQLiteSwitchTests {
                 #expect(try Self.sha256(of: dbFile) == dbHashBefore)
                 #expect(try Self.sha256(of: walFile) == walHashBefore)
                 #expect(try FileManager.default.contentsOfDirectory(atPath: legacyDir.path).sorted() == ["database.db", "database.db-wal"])
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 // DataMaintenance.eraseAllData collects active legacy IDs via LegacySQLiteReader, writes deletion markers,
-                // closes the reader again, and leaves Objects.db + -wal 100% untouched with 0 WCDB opens.
+                // closes the reader again, and leaves Objects.db + -wal 100% untouched.
                 try await DataMaintenance.eraseAllData()
                 #expect(reader.isOpen == false)
                 #expect(manager.conversations.value.isEmpty)
                 #expect(try Self.sha256(of: dbFile) == dbHashBefore)
                 #expect(try Self.sha256(of: walFile) == walHashBefore)
                 #expect(try FileManager.default.contentsOfDirectory(atPath: legacyDir.path).sorted() == ["database.db", "database.db-wal"])
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 // DataMaintenance.deleteICloudData wipes 6.0 iCloud Drive + Keychain and NEVER touches 5.x CloudKit zone.
                 let fakeICloudRoot = sandbox.container.appendingPathComponent("FlowDown", isDirectory: true)
@@ -485,7 +474,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                 DataMaintenance.iCloudAreaRootProvider = { fakeICloudRoot }
                 try await DataMaintenance.deleteICloudData()
                 #expect(!FileManager.default.fileExists(atPath: fakeICloudRoot.path))
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 // Re-open reader via a quick query so we prove DataMaintenance.reset() closes it and cleans the WAL snapshot!
                 _ = reader.conversationList()
@@ -530,9 +518,6 @@ struct DataAreaLegacySQLiteSwitchTests {
                 #expect(terminated.withLock { $0 } == true)
                 #expect(!FileManager.default.fileExists(atPath: resetDB.path))
 
-                // Final hard invariant: ZERO WCDB opens across the entire 6.0 lifecycle!
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
-
                 await harness.restore()
             } catch {
                 await harness.restore()
@@ -541,10 +526,10 @@ struct DataAreaLegacySQLiteSwitchTests {
         }
     }
 
-    // MARK: 2. Fresh 6.0 Install Creates 0 Objects.db Files & 0 WCDB Opens
+    // MARK: 2. Fresh 6.0 Install Creates 0 Objects.db Files
 
     @Test @MainActor
-    func `fresh 6.0 install creates zero Objects.db files or folders and opens zero WCDB handles`() async throws {
+    func `fresh 6.0 install creates zero Objects.db files or folders`() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         try await Sandbox.withAsync("pr3-fresh-install") { sandbox in
             let absentDir = FileManager.default.temporaryDirectory
@@ -552,7 +537,6 @@ struct DataAreaLegacySQLiteSwitchTests {
             defer { try? FileManager.default.removeItem(at: absentDir) }
             #expect(!FileManager.default.fileExists(atPath: absentDir.path))
 
-            let wcdbOpensBefore = Storage.wcdbOpenCount
             let reader = LegacySQLiteReader(databaseDir: absentDir)
             defer { reader.close() }
 
@@ -578,11 +562,11 @@ struct DataAreaLegacySQLiteSwitchTests {
                 }
                 let session = ConversationSessionManager.shared.session(for: conv.id)
                 await session.waitUntilOpen()
-                session.appendNewMessage(role: .user) { $0.update(\.document, to: "Zero WCDB fresh message") }
+                session.appendNewMessage(role: .user) { $0.update(\.document, to: "Pure SQLite fresh message") }
                 session.save()
                 try await DataAreaQueue.conversation(conv.id).perform {}
 
-                let hits = ConversationManager.shared.searchConversations(query: "Zero WCDB fresh")
+                let hits = ConversationManager.shared.searchConversations(query: "Pure SQLite fresh")
                 #expect(hits.map(\.conversation.id) == [conv.id])
                 let convId = conv.id
                 let scriptReadJSON = try await Task.detached { () throws -> String in
@@ -591,10 +575,9 @@ struct DataAreaLegacySQLiteSwitchTests {
                     let data = try JSONSerialization.data(withJSONObject: payload)
                     return String(decoding: data, as: UTF8.self)
                 }.value
-                #expect(scriptReadJSON.contains("Zero WCDB fresh message"))
+                #expect(scriptReadJSON.contains("Pure SQLite fresh message"))
 
                 #expect(!FileManager.default.fileExists(atPath: absentDir.path))
-                #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
 
                 await harness.restore()
             } catch {
@@ -607,7 +590,7 @@ struct DataAreaLegacySQLiteSwitchTests {
     // MARK: 3. SyncSettings & LegacyCloudKitPuller Decoupling
 
     @Test @MainActor
-    func `SyncSettings and LegacyCloudKitPuller work with exact 5.x key and zero WCDB opens`() throws {
+    func `SyncSettings and LegacyCloudKitPuller work with exact 5.x key`() throws {
         let orig = UserDefaults.standard.object(forKey: SyncSettings.syncEnabledDefaultsKey)
         defer {
             if let orig {
@@ -617,7 +600,6 @@ struct DataAreaLegacySQLiteSwitchTests {
             }
         }
 
-        let wcdbOpensBefore = Storage.wcdbOpenCount
         #expect(SyncSettings.syncEnabledDefaultsKey == "com.flowdown.storage.sync.manually.enabled")
         #expect(SyncSettings.retiredTables == ["Memory"])
 
@@ -636,6 +618,5 @@ struct DataAreaLegacySQLiteSwitchTests {
         )
         #expect(delta.conversations.map(\.objectId) == [remoteConv.objectId])
         #expect(delta.deletedRecordKeys == [LegacyDeletedRecordKey(tableName: "Conversation", objectId: "conv-del")])
-        #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
     }
 }

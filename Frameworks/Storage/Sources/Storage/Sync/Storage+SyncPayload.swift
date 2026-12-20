@@ -94,3 +94,38 @@ extension Storage {
         return try SyncPayloadCoder.decoder.decode(T.self, from: jsonData)
     }
 }
+
+public protocol TableNamed {
+    static var tableName: String { get }
+}
+
+package protocol LegacySyncPayloadObject: AnyObject, Codable, TableNamed {
+    var objectId: String { get }
+    var modified: Date { get set }
+    func encodePayload() throws -> Data
+    static func decodePayload(_ data: Data) throws -> Self
+}
+
+package extension LegacySyncPayloadObject {
+    func encodePayload() throws -> Data { try Storage.encodePayloadSyncable(self) }
+    static func decodePayload(_ data: Data) throws -> Self { try Storage.decodePayloadSyncable(Self.self, data) }
+}
+
+extension CloudModel: LegacySyncPayloadObject {}
+extension ModelContextServer: LegacySyncPayloadObject {}
+extension Conversation: LegacySyncPayloadObject {}
+extension Message: LegacySyncPayloadObject {}
+extension Attachment: LegacySyncPayloadObject {}
+extension ChatTemplateRecord: LegacySyncPayloadObject {}
+
+extension KeyedDecodingContainer {
+    func decodeOrDefault<T: Decodable>(_ key: Key, default defaultValue: @autoclosure () -> T) throws -> T {
+        try decodeIfPresent(T.self, forKey: key) ?? defaultValue()
+    }
+}
+
+extension Hasher {
+    mutating func combineAll(_ values: (any Hashable)...) {
+        for value in values { value.hash(into: &self) }
+    }
+}

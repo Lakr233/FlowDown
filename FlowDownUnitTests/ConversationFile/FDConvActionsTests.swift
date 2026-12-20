@@ -497,16 +497,17 @@ struct FDConvActionsTests {
             try mismatched.write(to: file)
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-corrupt-legacy-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let tempStorage = try Storage.makeForTesting(name: "FDConvCorruptLegacy", databaseDir: dir)
-            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
-            defer {
-                AppEnvironment.restoreForTesting(previousEnv)
-                tempStorage.closeForTesting()
-                try? FileManager.default.removeItem(at: dir)
-            }
-            tempStorage.makeMessage(with: id) {
+            let seeder = try SQLiteTestSeeder(databaseDir: dir)
+            try seeder.makeMessage(with: id) {
                 $0.update(\.role, to: .user)
                 $0.update(\.document, to: "From the database.")
+            }
+            try seeder.checkpointAndClose()
+            let reader = seeder.makeReader()
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
+            defer {
+                AppEnvironment.restoreForTesting(previousEnv)
+                try? FileManager.default.removeItem(at: dir)
             }
 
             await h.reopen()

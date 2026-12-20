@@ -79,7 +79,7 @@ enum FDSeedEnvironment {
 
 // MARK: - SQLite
 
-/// A small SQLite handle for reading and trimming exported copies. It never opens the live database, which WCDB owns.
+/// A small SQLite handle for reading and trimming exported copies. It never opens the live database.
 final class FDSQLite {
     enum Value {
         case null
@@ -204,7 +204,7 @@ final class FDSQLite {
 enum FDSeedDatabaseFiles {
     static let names = ["database.db", "database.db-wal"]
 
-    /// Copies a WCDB database directory (main file and WAL; the shared-memory index is rebuilt on open)
+    /// Copies a legacy SQLite database directory (main file and WAL; the shared-memory index is rebuilt on open)
     /// and folds the WAL into a single rollback-journal file.
     static func copySingleFile(from source: URL, to destination: URL) throws -> URL {
         let fm = FileManager.default

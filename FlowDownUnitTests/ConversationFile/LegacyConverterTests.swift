@@ -1310,20 +1310,22 @@ struct LegacyConverterTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-tied-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let storage = try Storage.makeForTesting(name: "FDConvTied", databaseDir: directory)
+        let seeder = try SQLiteTestSeeder(databaseDir: directory)
         let (factory, ids) = LegacyScenarios.tiedAttachments()
-        let conversation = storage.conversationMake { $0.update(\.title, to: "Tied Attachments") }
-        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: storage, keepingAttachmentIds: true)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "Tied Attachments") }
+        try ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, seeder: seeder, keepingAttachmentIds: true)
+        try seeder.checkpointAndClose()
+        let reader = seeder.makeReader()
 
-        let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        let snapshot = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
         let question = try #require(snapshot.messages.first { $0.role == "user" }).objectId
-        let today = storage.attachment(for: question).map(\.objectId)
+        let today = reader.attachment(for: question).map(\.objectId)
         #expect(today == [ids["image"]!, ids["audio"]!], "today: the image first")
         let image = try #require(snapshot.attachments.first { $0.objectId == ids["image"]! })
         let audio = try #require(snapshot.attachments.first { $0.objectId == ids["audio"]! })
         #expect(image.creation == audio.creation && image.rowId > 0 && image.rowId < audio.rowId, "rowids \(image.rowId), \(audio.rowId)")
 
-        let converted = try LegacyConversationConverter.convert(snapshot, models: storage.legacyModelLookup())
+        let converted = try LegacyConversationConverter.convert(snapshot, models: reader.legacyModelLookup())
         #expect(try Self.attachmentIds(Self.line(converted.jsonl, question)["message"]) == today, "the file: today's order")
     }
 

@@ -1,7 +1,7 @@
 import Foundation
 
-/// WCDB-free sync preferences and legacy CloudKit wire constants shared by FlowDown 6.0 (`DataAreaSetup`,
-/// `LegacyCloudKitPuller`) and 5.x (`SyncEngine`, `UploadQueue`).
+/// Sync preferences and legacy CloudKit wire constants shared by FlowDown 6.0 (`DataAreaSetup`,
+/// `LegacyCloudKitPuller`).
 ///
 /// `syncEnabledDefaultsKey` MUST keep the exact 5.x UserDefaults key (`"com.flowdown.storage.sync.manually.enabled"`)
 /// so users upgrading from 5.x to 6.0 inherit their existing iCloud Sync toggle seamlessly.

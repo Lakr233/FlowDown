@@ -72,14 +72,15 @@ struct FDConvReviewTests {
     static func withConverted(_ factory: LegacyFactory, _ h: Harness, _ body: @MainActor (ConversationSession) async throws -> Void) async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-converted-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tempStorage = try Storage.makeForTesting(name: "FDConvReviewConverted", databaseDir: dir)
-        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Converted \(UUID().uuidString.prefix(6))") }
-        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: tempStorage)
-        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        let seeder = try SQLiteTestSeeder(databaseDir: dir)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "Converted \(UUID().uuidString.prefix(6))") }
+        try ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, seeder: seeder)
+        try seeder.checkpointAndClose()
+        let reader = seeder.makeReader()
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
         defer {
             ConversationManager.shared.deleteConversation(identifier: conversation.id)
             AppEnvironment.restoreForTesting(previousEnv)
-            tempStorage.closeForTesting()
             try? FileManager.default.removeItem(at: dir)
         }
         let session = ConversationSessionManager.shared.session(for: conversation.id)
@@ -568,14 +569,15 @@ struct FDConvReviewTests {
         try await S.run(script: Script([.stream(Script.text("Fourth haiku."))])) { h in
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-versions-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let tempStorage = try Storage.makeForTesting(name: "FDConvReviewVersions", databaseDir: dir)
-            let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Versions \(UUID().uuidString.prefix(6))") }
-            ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: tempStorage)
-            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+            let seeder = try SQLiteTestSeeder(databaseDir: dir)
+            let conversation = try seeder.conversationMake { $0.update(\.title, to: "Versions \(UUID().uuidString.prefix(6))") }
+            try ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, seeder: seeder)
+            try seeder.checkpointAndClose()
+            let reader = seeder.makeReader()
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
             defer {
                 ConversationManager.shared.deleteConversation(identifier: conversation.id)
                 AppEnvironment.restoreForTesting(previousEnv)
-                tempStorage.closeForTesting()
                 try? FileManager.default.removeItem(at: dir)
             }
 
@@ -601,7 +603,7 @@ struct FDConvReviewTests {
             try await ConvTest.waitUntil(timeout: .seconds(30)) { session.currentTask == nil && session.messages.contains { $0.document == "Fourth haiku." } }
             let fourth = try #require(session.messages.first { $0.document == "Fourth haiku." })
             #expect(session.previousVersions(of: fourth).map(\.document) == ["Third haiku."] + todayVersions, "\(session.previousVersions(of: fourth).map(\.document))")
-            #expect(tempStorage.listMessages(within: conversation.id).count == factory.messages.count, "the legacy rows are only read")
+            #expect(reader.listMessages(within: conversation.id).count == factory.messages.count, "the legacy rows are only read")
         }
     }
 }

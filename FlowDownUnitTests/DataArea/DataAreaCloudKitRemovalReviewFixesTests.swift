@@ -9,7 +9,6 @@ import os
 import class Storage.Attachment
 import Testing
 import UIKit
-import WCDBSwift
 
 /// Step 3, commit 8.1 regression tests for Ato 5846 review (`review-c8-ato-5846.md`):
 /// 1. H1: Read-only legacy `Objects.db` / `.unavailable` data area NEVER falls back to writable `sdb`:
@@ -99,10 +98,10 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             do {
                 let legacyConvId: String
                 do {
-                    let seed = try Storage.makeForTesting(name: "C81H1Seed", databaseDir: seedDir)
-                    defer { seed.closeForTesting() }
-                    let conv = seed.conversationMake { $0.update(\.title, to: "Legacy Chat") }
-                    _ = seed.makeMessage(with: conv.id) {
+                    let seeder = try SQLiteTestSeeder(databaseDir: seedDir)
+                    defer { seeder.close() }
+                    let conv = try seeder.conversationMake { $0.update(\.title, to: "Legacy Chat") }
+                    _ = try seeder.makeMessage(with: conv.id) {
                         $0.update(\.role, to: .user)
                         $0.update(\.document, to: "Legacy question")
                     }
@@ -113,10 +112,10 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 try FileManager.default.copyItem(at: seedDir.appendingPathComponent("database.db"), to: targetFile)
                 let beforeHash = try Self.sha256(of: targetFile)
 
-                let readOnlyStorage = try Storage.makeForTesting(name: "C81H1RO", databaseDir: roDir, readOnly: true)
-                defer { readOnlyStorage.closeForTesting() }
+                let readOnlyReader = LegacySQLiteReader(databaseDir: roDir)
+                defer { readOnlyReader.close() }
 
-                // Case A: `packageRoot()` throws while `storage.isReadOnly == true`.
+                // Case A: `packageRoot()` throws while `legacyReader.isReadOnly == true`.
                 FDConvSession.packageRootSource = .init(
                     resolve: { throw CocoaError(.fileNoSuchFile) },
                     state: { .unavailable },
@@ -125,7 +124,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     conversationId: legacyConvId,
                     creation: Self.baseDate,
                     packageRelativePath: nil,
-                    storage: readOnlyStorage,
+                    storage: readOnlyReader,
                     localModels: [:],
                 )
                 let isLegacyReadOnlyFallbackA: Bool = if case .readOnlyMigrationFallback = legacyOpenUnavailable { true } else { false }
@@ -136,7 +135,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     conversationId: brandNewId,
                     creation: Self.baseDate,
                     packageRelativePath: nil,
-                    storage: readOnlyStorage,
+                    storage: readOnlyReader,
                     localModels: [:],
                 )
                 let isNewUnavailableA: Bool = if case .unavailable = newOpenUnavailable { true } else { false }
@@ -158,7 +157,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     conversationId: legacyConvId,
                     creation: Self.baseDate,
                     packageRelativePath: nil,
-                    storage: readOnlyStorage,
+                    storage: readOnlyReader,
                     localModels: [:],
                 )
                 let isLegacyReadOnlyFallbackB: Bool = if case .readOnlyMigrationFallback = legacyOpenBlocked { true } else { false }
@@ -168,7 +167,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     conversationId: F.newId(),
                     creation: Self.baseDate,
                     packageRelativePath: nil,
-                    storage: readOnlyStorage,
+                    storage: readOnlyReader,
                     localModels: [:],
                 )
                 let isNewUnavailableB: Bool = if case .unavailable = newOpenBlocked { true } else { false }
@@ -188,17 +187,17 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     conversationId: legacyConvId,
                     creation: Self.baseDate,
                     packageRelativePath: nil,
-                    storage: readOnlyStorage,
+                    storage: readOnlyReader,
                     localModels: [:],
                 )
                 let isLegacyReadOnlyFallbackC: Bool = if case .readOnlyMigrationFallback = legacyOpenReadOnlyDirect { true } else { false }
-                #expect(isLegacyReadOnlyFallbackC, "read-only Storage failing FDConvStore.open must return readOnlyMigrationFallback for legacy chat")
+                #expect(isLegacyReadOnlyFallbackC, "read-only reader failing FDConvStore.open must return readOnlyMigrationFallback for legacy chat")
 
                 let newOpenReadOnlyDirect = FDConvSession.openOnQueue(
                     conversationId: F.newId(),
                     creation: Self.baseDate,
                     packageRelativePath: nil,
-                    storage: readOnlyStorage,
+                    storage: readOnlyReader,
                     localModels: [:],
                 )
                 let isNewUnavailableD: Bool = if case .unavailable = newOpenReadOnlyDirect { true } else { false }
@@ -230,9 +229,9 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
         let seededMCPId: String
         let seededTemplateId = UUID()
         do {
-            let seeder = try Storage.makeForTesting(name: "C81H1UnavailSeed", databaseDir: legacyDir)
-            defer { seeder.closeForTesting() }
-            let seededConv = seeder.conversationMake { $0.update(\.title, to: "Existing Legacy Chat") }
+            let seeder = try SQLiteTestSeeder(databaseDir: legacyDir)
+            defer { seeder.close() }
+            let seededConv = try seeder.conversationMake { $0.update(\.title, to: "Existing Legacy Chat") }
             seededConvId = seededConv.id
             let seededModel = CloudModel(
                 deviceId: Storage.deviceId,
@@ -241,9 +240,9 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 token: "tok",
                 name: "Existing Legacy Model",
             )
-            try seeder.cloudModelPut(seededModel)
+            try seeder.insert(seededModel)
             seededModelId = seededModel.objectId
-            let seededMCP = seeder.modelContextServerMake {
+            let seededMCP = try seeder.modelContextServerMake {
                 $0.update(\.name, to: "Existing Legacy MCP")
                 $0.update(\.endpoint, to: "https://mcp.example.invalid")
             }
@@ -255,7 +254,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 prompt: "Be helpful.",
                 sortIndex: 0,
             )
-            seeder.templateSave(record: seededTemplate)
+            try seeder.insert(seededTemplate)
         }
         try SQLiteProbe.execute(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], in: legacyDir)
         let dbFile = legacyDir.appendingPathComponent("database.db")
@@ -391,18 +390,13 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             }
 
             // Build a genuine 5.x V4 database (no `ChatTemplate` table from V5 and no `ConversationSummary` table from V6).
-            let migrationError = Storage.runMigrationsFromVersion0ForTesting(databaseDir: v4SeedDir, upTo: 4)
-            #expect(migrationError == nil)
-
             let modelId = UUID().uuidString
             let mcpId = UUID().uuidString
             let convId = UUID().uuidString
             let msgId = UUID().uuidString
             do {
-                let rawDB = Database(at: v4SeedDir.appendingPathComponent("database.db").path)
-                defer { rawDB.close() }
-                #expect(try !rawDB.isTableExists(ChatTemplateRecord.tableName))
-                #expect(try !rawDB.isTableExists(ConversationSummary.tableName))
+                let seeder = try SQLiteTestSeeder(databaseDir: v4SeedDir, version: .v4)
+                defer { seeder.close() }
 
                 let model = CloudModel(
                     deviceId: "v4-dev",
@@ -414,7 +408,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                     name: "V4 Model",
                 )
                 model.markModified(Self.baseDate)
-                try rawDB.insert(model, intoTable: CloudModel.tableName)
+                try seeder.insert(model)
 
                 let mcp = ModelContextServer(
                     name: "V4 MCP",
@@ -424,14 +418,14 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 mcp.update(\.objectId, to: mcpId)
                 mcp.update(\.creation, to: Self.baseDate)
                 mcp.markModified(Self.baseDate)
-                try rawDB.insert(mcp, intoTable: ModelContextServer.tableName)
+                try seeder.insert(mcp)
 
                 let conv = Conversation(deviceId: "v4-dev")
                 conv.update(\.objectId, to: convId)
                 conv.update(\.title, to: "V4 Chat")
                 conv.update(\.creation, to: Self.baseDate)
                 conv.markModified(Self.baseDate)
-                try rawDB.insert(conv, intoTable: Conversation.tableName)
+                try seeder.insert(conv)
 
                 let msg = Message(deviceId: "v4-dev")
                 msg.update(\.objectId, to: msgId)
@@ -440,7 +434,7 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 msg.update(\.document, to: "Hello from V4!")
                 msg.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
                 msg.markModified(Self.baseDate.addingTimeInterval(5))
-                try rawDB.insert(msg, intoTable: Message.tableName)
+                try seeder.insert(msg)
             }
 
             try SQLiteProbe.execute(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], in: v4SeedDir)
@@ -449,26 +443,21 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             let beforeHash = try Self.sha256(of: v4TargetFile)
 
             do {
-                let v4Storage = try Storage.makeForTesting(name: "V4RO", databaseDir: v4RODir, readOnly: true)
-                defer { v4Storage.closeForTesting() }
+                let v4Reader = LegacySQLiteReader(databaseDir: v4RODir)
+                defer { v4Reader.close() }
 
                 // Missing V5/V6/V7 tables return empty / nil cleanly without throwing.
-                #expect(try !v4Storage.db.isTableExists(ChatTemplateRecord.tableName))
-                #expect(try !v4Storage.db.isTableExists(ConversationSummary.tableName))
-                #expect(try v4Storage.legacyAllChatTemplates().isEmpty)
-                #expect(try v4Storage.getSummary(forConversation: convId) == nil)
-                #expect(try v4Storage.getRecentSummaries().isEmpty)
-
-                // Export also succeeds cleanly on a V4 read-only database.
-                let exportedDir = try v4Storage.exportDatabase().get()
-                defer { try? FileManager.default.removeItem(at: exportedDir) }
-                #expect(FileManager.default.fileExists(atPath: exportedDir.appendingPathComponent("database.db").path))
+                let v4Tables = try v4Reader.detectedTableNames()
+                #expect(!v4Tables.contains(ChatTemplateRecord.tableName))
+                #expect(!v4Tables.contains("ConversationSummary"))
+                #expect(try v4Reader.inferredSchemaVersion() == 4)
+                #expect(try v4Reader.legacyAllChatTemplates().isEmpty)
 
                 // Full Phase 1 + Phase 2 migration succeeds cleanly against the read-only V4 database.
                 let setup = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
                 let secretStore = SecretStore(backend: FakeKeychainBackend())
                 let orchestrator = DataAreaMigrationOrchestrator(
-                    storage: v4Storage,
+                    legacyReader: v4Reader,
                     area: setup.area,
                     secretStore: secretStore,
                 )
@@ -496,8 +485,8 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             // Part B: Genuinely corrupt `database.db` MUST throw on read-only queries (never silently return empty).
             let corruptFile = corruptDir.appendingPathComponent("database.db")
             try Data("corrupt-not-a-sqlite-database-header-0123456789".utf8).write(to: corruptFile)
-            let corruptStorage = try Storage.makeForTesting(name: "CorruptRO", databaseDir: corruptDir, readOnly: true)
-            defer { corruptStorage.closeForTesting() }
+            let corruptReader = LegacySQLiteReader(databaseDir: corruptDir)
+            defer { corruptReader.close() }
 
             func expectThrows(_ label: String, _ work: () throws -> Void) {
                 var didThrow = false
@@ -505,17 +494,15 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
                 #expect(didThrow, "\(label) must throw on corrupt database.db")
             }
 
-            expectThrows("legacyAllChatTemplates") { _ = try corruptStorage.legacyAllChatTemplates() }
-            expectThrows("legacyAllConversationSummaries") { _ = try corruptStorage.legacyAllConversationSummaries() }
-            expectThrows("legacyAllCloudModels") { _ = try corruptStorage.legacyAllCloudModels() }
-            expectThrows("legacyAllMCPServers") { _ = try corruptStorage.legacyAllMCPServers() }
-            expectThrows("legacyConversationIdentifiers") { _ = try corruptStorage.legacyConversationIdentifiers() }
-            expectThrows("legacyConversationSnapshot") { _ = try corruptStorage.legacyConversationSnapshot(identifier: convId) }
-            expectThrows("legacyModelLookup") { _ = try corruptStorage.legacyModelLookup() }
-            expectThrows("getSummary") { _ = try corruptStorage.getSummary(forConversation: convId) }
-            expectThrows("getRecentSummaries") { _ = try corruptStorage.getRecentSummaries() }
-            expectThrows("conversationActiveIdentifiers") { _ = try corruptStorage.conversationActiveIdentifiers() }
-            expectThrows("conversationIdentifiersByRemoval") { _ = try corruptStorage.conversationIdentifiersByRemoval() }
+            expectThrows("legacyAllChatTemplates") { _ = try corruptReader.legacyAllChatTemplates() }
+            expectThrows("legacyAllConversationSummaries") { _ = try corruptReader.legacyAllConversationSummaries() }
+            expectThrows("legacyAllCloudModels") { _ = try corruptReader.legacyAllCloudModels() }
+            expectThrows("legacyAllMCPServers") { _ = try corruptReader.legacyAllMCPServers() }
+            expectThrows("legacyConversationIdentifiers") { _ = try corruptReader.legacyConversationIdentifiers() }
+            expectThrows("legacyConversationSnapshot") { _ = try corruptReader.legacyConversationSnapshot(identifier: convId) }
+            expectThrows("legacyModelLookup") { _ = try corruptReader.legacyModelLookup() }
+            expectThrows("conversationActiveIdentifiers") { _ = try corruptReader.conversationActiveIdentifiers() }
+            expectThrows("conversationIdentifiersByRemoval") { _ = try corruptReader.conversationIdentifiersByRemoval() }
 
             // Part C: Dropping a core V1/V2 table (`Attachment` / `Message`) on a read-only database MUST still throw
             // rather than silently returning an empty list and causing partial migration loss.
@@ -523,10 +510,10 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             defer { try? FileManager.default.removeItem(at: missingCoreDir) }
             try FileManager.default.copyItem(at: v4SeedDir.appendingPathComponent("database.db"), to: missingCoreDir.appendingPathComponent("database.db"))
             try SQLiteProbe.execute(["DROP TABLE Attachment"], in: missingCoreDir)
-            let missingAttachmentStorage = try Storage.makeForTesting(name: "MissingAttRO", databaseDir: missingCoreDir, readOnly: true)
-            defer { missingAttachmentStorage.closeForTesting() }
+            let missingAttachmentReader = LegacySQLiteReader(databaseDir: missingCoreDir)
+            defer { missingAttachmentReader.close() }
             expectThrows("legacyConversationSnapshot missing Attachment") {
-                _ = try missingAttachmentStorage.legacyConversationSnapshot(identifier: convId)
+                _ = try missingAttachmentReader.legacyConversationSnapshot(identifier: convId)
             }
         }
     }

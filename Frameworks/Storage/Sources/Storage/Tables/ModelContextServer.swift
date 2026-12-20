@@ -1,26 +1,12 @@
 import Foundation
-import WCDBSwift
 
-public struct StringArrayCodable: ColumnCodable, Equatable, Sendable {
+public struct StringArrayCodable: Codable, Equatable, Sendable {
     public let array: [String]
 
     public init(_ array: [String]) { self.array = array }
-
-    public init?(with value: WCDBSwift.Value) {
-        let data = Data(value.stringValue.utf8)
-        guard let array = try? JSONDecoder().decode([String].self, from: data) else { return nil }
-        self.array = array
-    }
-
-    public func archivedValue() -> WCDBSwift.Value {
-        let data = (try? JSONEncoder().encode(array)) ?? Data()
-        return .init(String(data: data, encoding: .utf8) ?? "[]")
-    }
-
-    public static var columnType: WCDBSwift.ColumnType { .text }
 }
 
-public final class ModelContextServer: Identifiable, Codable, Equatable, Hashable, TableNamed, TableCodable, Updatable {
+public final class ModelContextServer: Identifiable, Codable, Equatable, Hashable, TableNamed, Updatable {
     public static let tableName: String = "ModelContextServer"
     public var id: String { objectId }
 
@@ -43,31 +29,7 @@ public final class ModelContextServer: Identifiable, Codable, Equatable, Hashabl
     public package(set) var creation: Date = .now
     public package(set) var modified: Date = .now
 
-    public enum CodingKeys: String, CodingTableKey {
-        public typealias Root = ModelContextServer
-        public static let objectRelationalMapping = TableBinding(CodingKeys.self) {
-            BindColumnConstraint(objectId, isNotNull: true, isUnique: true)
-            BindColumnConstraint(deviceId, isNotNull: true)
-            BindColumnConstraint(creation, isNotNull: true)
-            BindColumnConstraint(modified, isNotNull: true)
-            BindColumnConstraint(removed, isNotNull: false, defaultTo: false)
-            BindColumnConstraint(name, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(comment, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(type, isNotNull: true, defaultTo: ServerType.http.rawValue)
-            BindColumnConstraint(endpoint, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(header, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(timeout, isNotNull: true, defaultTo: 60)
-            BindColumnConstraint(isEnabled, isNotNull: true, defaultTo: true)
-            BindColumnConstraint(toolsEnabled, isNotNull: true, defaultTo: EnableCodable())
-            BindColumnConstraint(resourcesEnabled, isNotNull: true, defaultTo: EnableCodable())
-            BindColumnConstraint(templateEnabled, isNotNull: true, defaultTo: EnableCodable())
-            BindColumnConstraint(lastConnected, isNotNull: false)
-            BindColumnConstraint(connectionStatus, isNotNull: true, defaultTo: ConnectionStatus.disconnected.rawValue)
-            BindColumnConstraint(capabilities, isNotNull: true, defaultTo: StringArrayCodable([]))
-            BindIndex(creation, namedWith: "_creationIndex")
-            BindIndex(modified, namedWith: "_modifiedIndex")
-        }
-
+    public enum CodingKeys: String, CodingKey {
         case objectId, deviceId, name, comment, type, endpoint, header, timeout, isEnabled
         case toolsEnabled, templateEnabled, resourcesEnabled, lastConnected, connectionStatus
         case capabilities, removed, creation, modified
@@ -103,7 +65,24 @@ public final class ModelContextServer: Identifiable, Codable, Equatable, Hashabl
         self.capabilities = capabilities
     }
 
-    convenience init(fromV1 old: ModelContextServerV1) {
+    private struct LegacyV1Payload: Decodable {
+        var id: String
+        var name: String
+        var comment: String
+        var type: ServerType
+        var endpoint: String
+        var header: String
+        var timeout: Int
+        var isEnabled: Bool
+        var toolsEnabled: EnableCodable
+        var resourcesEnabled: EnableCodable
+        var templateEnabled: EnableCodable
+        var lastConnected: Date?
+        var connectionStatus: ConnectionStatus
+        var capabilities: StringArrayCodable
+    }
+
+    private convenience init(fromV1 old: LegacyV1Payload) {
         self.init(
             name: old.name, comment: old.comment, type: old.type, endpoint: old.endpoint, header: old.header,
             timeout: old.timeout, isEnabled: old.isEnabled, toolsEnabled: old.toolsEnabled,
@@ -180,21 +159,21 @@ public final class ModelContextServer: Identifiable, Codable, Equatable, Hashabl
 
     public static func decodeCompatible(from data: Data) throws -> ModelContextServer {
         let decoder = PropertyListDecoder()
-        if let old = try? decoder.decode(ModelContextServerV1.self, from: data) {
+        if let old = try? decoder.decode(LegacyV1Payload.self, from: data) {
             return ModelContextServer(fromV1: old)
         }
         return try decoder.decode(ModelContextServer.self, from: data)
     }
 
-    public enum ServerType: String, Codable, ColumnCodable, Equatable, Sendable {
+    public enum ServerType: String, Codable, Equatable, Sendable {
         case http
     }
 
-    public enum ConnectionStatus: String, Codable, ColumnCodable, Equatable, Sendable {
+    public enum ConnectionStatus: String, Codable, Equatable, Sendable {
         case disconnected, connecting, connected, failed
     }
 
-    public struct EnableCodable: JSONBlobColumnCodable, Equatable, Sendable {
+    public struct EnableCodable: Codable, Equatable, Sendable {
         public var value: [String: Bool] = [:]
 
         public init() { value = [:] }

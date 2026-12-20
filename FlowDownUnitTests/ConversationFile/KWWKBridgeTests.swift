@@ -42,13 +42,16 @@ struct KWWKBridgeTests {
     static func seed() async throws -> Seed {
         if let cachedSeed { return cachedSeed }
         let fixture = try await ConversationFixtureTests.openSeed()
-        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        defer {
+            fixture.reader.close()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
         var snapshots: [LegacyConversationSnapshot] = []
-        for id in try fixture.storage.legacyConversationIdentifiers() {
-            guard let snapshot = try fixture.storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+        for id in try fixture.reader.legacyConversationIdentifiers() {
+            guard let snapshot = try fixture.reader.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
             snapshots.append(snapshot)
         }
-        let seed = Seed(snapshots: snapshots.sorted { $0.conversation.title < $1.conversation.title }, models: try fixture.storage.legacyModelLookup())
+        let seed = Seed(snapshots: snapshots.sorted { $0.conversation.title < $1.conversation.title }, models: try fixture.reader.legacyModelLookup())
         cachedSeed = seed
         return seed
     }

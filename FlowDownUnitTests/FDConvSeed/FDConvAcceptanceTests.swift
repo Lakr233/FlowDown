@@ -352,10 +352,13 @@ struct FDConvAcceptanceTests {
         lines.append(try await Self.measureOpen(Self.branched(turns: 450, conversationId: UUID().uuidString, base: base).snapshot, label: "branched 450 turns"))
         lines.append(try await Self.measureOpen(LegacyScenarios.long(turns: 450, conversationId: UUID().uuidString, base: base).snapshot, label: "long 450 turns"))
         if let fixture = try ConversationFixtureTests.open("large") {
-            defer { try? FileManager.default.removeItem(at: fixture.directory) }
-            let direct = try ConversationFixtureTests.DirectCounts(fixture.storage)
+            defer {
+                fixture.reader.close()
+                try? FileManager.default.removeItem(at: fixture.directory)
+            }
+            let direct = try ConversationFixtureTests.DirectCounts(fixture.reader)
             let id = try direct.sqlite.scalar("SELECT conversationId FROM Message WHERE conversationId IN (SELECT objectId FROM Conversation WHERE removed = 0) GROUP BY conversationId ORDER BY COUNT(*) DESC LIMIT 1").string
-            let snapshot = try #require(try fixture.storage.legacyConversationSnapshot(identifier: id))
+            let snapshot = try #require(try fixture.reader.legacyConversationSnapshot(identifier: id))
             lines.append(try await Self.measureOpen(snapshot, label: "large library's biggest"))
         } else {
             lines.append("large library: no fixture here, not measured")
@@ -428,12 +431,14 @@ struct FDConvAcceptanceTests {
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         DataAreaRegistry.register(area)
         DataAreaRegistry.registerLocalState(localDir, forConversationsRoot: root)
-        let tempStorage = try Storage.makeForTesting(name: "FDConvOpenSpeed", databaseDir: dbDir)
-        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Open speed \(UUID().uuidString.prefix(6))") }
-        ConversationRequestParityTests.insert(snapshot, into: conversation.id, storage: tempStorage)
+        let seeder = try SQLiteTestSeeder(databaseDir: dbDir)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "Open speed \(UUID().uuidString.prefix(6))") }
+        try ConversationRequestParityTests.insert(snapshot, into: conversation.id, seeder: seeder)
+        try seeder.checkpointAndClose()
+        let reader = seeder.makeReader()
         let originalRoot = FDConvSession.packageRoot
         FDConvSession.packageRoot = { root }
-        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
         defer {
             ConversationSessionManager.shared.invalidateSession(for: conversation.id)
             ConversationManager.shared.deleteConversation(identifier: conversation.id)
@@ -441,7 +446,6 @@ struct FDConvAcceptanceTests {
             FDConvSession.packageRoot = originalRoot
             DataAreaRegistry.unregisterLocalState(forConversationsRoot: root)
             DataAreaRegistry.unregister(area)
-            tempStorage.closeForTesting()
             try? FileManager.default.removeItem(at: areaRoot)
         }
 

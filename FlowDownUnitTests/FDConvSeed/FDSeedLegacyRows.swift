@@ -69,11 +69,13 @@ struct FDSeedRowFactory {
         return attachment
     }
 
-    /// Inserts new rows as they are: dates, `removed` and `modified` stay what the rows say, and nothing is queued for upload.
-    static func insert(into storage: Storage, conversations: [Conversation] = [], messages: [Message] = [], attachments: [Attachment] = []) throws {
-        try storage.putSyncable(conversations, restoreInsertModified: false, skipSync: true)
-        try storage.putSyncable(messages, restoreInsertModified: false, skipSync: true)
-        try storage.putSyncable(attachments, restoreInsertModified: false, skipSync: true)
+    /// Inserts new rows as they are: dates, `removed` and `modified` stay what the rows say.
+    static func insert(into seeder: SQLiteTestSeeder, conversations: [Conversation] = [], messages: [Message] = [], attachments: [Attachment] = []) throws {
+        try seeder.transaction {
+            try seeder.insert(conversations: conversations)
+            try seeder.insert(messages: messages)
+            try seeder.insert(attachments: attachments)
+        }
     }
 
     static func toolRequest(id: String, name: String, args: [String: Any]) -> [String: Any] {
@@ -94,7 +96,7 @@ struct FDSeedStorageConversation {
 
 /// Legacy and Ato-extra rows for the seed database. Each conversation names the commit whose code wrote that shape.
 struct FDSeedLegacyWriter {
-    let storage: Storage
+    let seeder: SQLiteTestSeeder
     let modelID: String
     let factory = FDSeedRowFactory()
 
@@ -145,7 +147,7 @@ struct FDSeedLegacyWriter {
         messages.append(factory.message(conv.id, .user, at: tick(40), document: "[seed:legacy-websearch-preaction] Thanks. What is 2 + 2?"))
         messages.append(factory.message(conv.id, .assistant, at: tick(4), document: "I have determined that no web search is needed for this query."))
         messages.append(factory.message(conv.id, .assistant, at: tick(3), document: "2 + 2 = 4."))
-        try FDSeedRowFactory.insert(into: storage, conversations: [conv], messages: messages)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [conv], messages: messages)
         return .init(
             id: conv.id, scenario: "legacy-websearch-preaction",
             sourceCommits: [
@@ -200,7 +202,7 @@ struct FDSeedLegacyWriter {
         let failedRequest = FDSeedRowFactory.toolRequest(id: FDSeedRowFactory.callID(), name: "web_search", args: ["query": "SQLite 9 release date"])
         messages.append(factory.message(conv.id, .webSearch, at: tick(), metadata: ["tool_request": failedRequest], search: failed))
         messages.append(factory.message(conv.id, .assistant, at: tick(8), document: "I couldn\u{2019}t find anything about SQLite 9; it has not been announced.", metadata: ["model_id": modelID]))
-        try FDSeedRowFactory.insert(into: storage, conversations: [conv], messages: messages)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [conv], messages: messages)
         return .init(
             id: conv.id, scenario: "legacy-websearch-tool",
             sourceCommits: [
@@ -249,7 +251,7 @@ struct FDSeedLegacyWriter {
             document: "example.com is a placeholder page for documentation. The logo is the teal circle shown above.",
             metadata: ["model_id": modelID],
         ))
-        try FDSeedRowFactory.insert(into: storage, conversations: [conv], messages: messages, attachments: attachments)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [conv], messages: messages, attachments: attachments)
         return .init(
             id: conv.id, scenario: "legacy-tool-rows",
             sourceCommits: [
@@ -283,7 +285,7 @@ struct FDSeedLegacyWriter {
             conv.id, .assistant, at: tick(7),
             document: "The notes list three items: ship the storage migration, review sync conflicts, and a release next Monday (\u{4E0B}\u{5468}\u{4E00}\u{53D1}\u{5E03}).",
         ))
-        try FDSeedRowFactory.insert(into: storage, conversations: [conv], messages: messages, attachments: attachments)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [conv], messages: messages, attachments: attachments)
         return .init(
             id: conv.id, scenario: "legacy-attachment-hint",
             sourceCommits: [
@@ -318,7 +320,7 @@ struct FDSeedLegacyWriter {
                 reasoning: question.reasoning, thinking: duration, metadata: ["model_id": modelID],
             ))
         }
-        try FDSeedRowFactory.insert(into: storage, conversations: [conv], messages: messages)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [conv], messages: messages)
         return .init(
             id: conv.id, scenario: "ato-fractional-thinking", sourceCommits: [],
             notes: ["The pipeline counts thinkingDuration with a 1 s timer, so it only writes whole seconds; 3.27, 0.5 and 12.75 are written directly."],
@@ -365,7 +367,7 @@ struct FDSeedLegacyWriter {
         let removedPicture = FDSeedMedia.photoJPEG(seed: 52, width: 320, height: 240, label: "gone")
         attachments.append(factory.attachment(removedUser.id, type: "image", name: "Image", at: removedUser.creation, image: removedPicture, preview: removedPicture, removedAt: gone))
         messages.append(factory.message(removedConv.id, .assistant, at: gtick(), document: "This reply went with its conversation.", metadata: ["model_id": modelID], removedAt: gone))
-        try FDSeedRowFactory.insert(into: storage, conversations: [conv, removedConv], messages: messages, attachments: attachments)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [conv, removedConv], messages: messages, attachments: attachments)
         let commit = "clearDeletedRecords (Storage.swift) and clearRemovedContent (Storage+RemovedContent.swift): at launch, rows removed within 30 days keep identity, dates and removed but lose their content"
         return (
             .init(id: conv.id, scenario: "removed-rows", sourceCommits: [commit], notes: ["Rows removed 9 days ago, emptied by the launch clean-up; rows removed 1 day ago (added at the end of the run) keep their content."]),
@@ -404,7 +406,7 @@ struct FDSeedLegacyWriter {
         messages.append(user)
         attachments.append(factory.attachment(user.id, type: "text", name: "draft.txt", at: user.creation, text: "Draft text that was removed with the conversation.", suffix: "draft.txt", removedAt: gone))
         messages.append(factory.message(removedConv.id, .assistant, at: gtick(), document: "This reply is removed but not emptied yet.", metadata: ["model_id": modelID], removedAt: gone))
-        try FDSeedRowFactory.insert(into: storage, conversations: [removedConv], messages: messages, attachments: attachments)
+        try FDSeedRowFactory.insert(into: seeder, conversations: [removedConv], messages: messages, attachments: attachments)
         return .init(
             id: removedConv.id, scenario: "removed-conversation-kept",
             sourceCommits: ["Storage.conversationRemove / messageMarkDelete shape: removed = 1 and modified = removal time, content kept until the next launch clean-up"],

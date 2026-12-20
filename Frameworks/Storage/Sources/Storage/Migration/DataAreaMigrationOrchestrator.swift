@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import os
-import WCDBSwift
 
 // MARK: - Progress, Result & Errors
 
@@ -115,7 +114,7 @@ public enum MigrationVerificationError: Error, Equatable, Sendable, CustomString
     }
 }
 
-// MARK: - Read-Only Storage Listing Extensions (Zero Writes To Objects.db)
+// MARK: - Read-Only Legacy Conversation Summary
 
 /// Lightweight conversation header read strictly read-only from `Objects.db` for newest-to-oldest ordering.
 public struct LegacyConversationSummary: Hashable, Sendable {
@@ -131,86 +130,6 @@ public struct LegacyConversationSummary: Hashable, Sendable {
         self.creation = creation
         self.modified = modified
         self.removed = removed
-    }
-}
-
-extension Storage: LegacyDatabaseReading {}
-
-public extension Storage {
-    /// Lists every conversation summary (active and removed) strictly read-only for Phase 2 newest-to-oldest ordering.
-    func legacyAllConversationSummaries() throws -> [LegacyConversationSummary] {
-        guard hasBackingDatabase else { return [] }
-        let c = Conversation.Properties.self
-        let select = StatementSelect()
-            .select(c.objectId, c.title, c.creation, c.modified, c.removed)
-            .from(Conversation.tableName)
-        return try db.getRows(from: select).map { row in
-            let objectId = row[0].stringValue
-            let title = row[1].stringValue
-            let creation = Date(with: row[2]) ?? Date(timeIntervalSince1970: 0)
-            let modified = Date(with: row[3]) ?? creation
-            let removed = row[4].int64Value != 0
-            return LegacyConversationSummary(
-                objectId: objectId,
-                title: title,
-                creation: creation,
-                modified: modified,
-                removed: removed,
-            )
-        }
-    }
-
-    /// Lists every `CloudModel` row (active and removed, including dirty empty `objectId` rows) strictly read-only.
-    func legacyAllCloudModels() throws -> [LegacyCloudModelRow] {
-        guard hasBackingDatabase else { return [] }
-        let objects: [CloudModel] = try db.getObjects(fromTable: CloudModel.tableName)
-        return objects.map(LegacyCloudModelRow.init)
-    }
-
-    /// Lists every `ModelContextServer` row (active and removed) strictly read-only.
-    func legacyAllMCPServers() throws -> [LegacyMCPServerRow] {
-        guard hasBackingDatabase else { return [] }
-        let objects: [ModelContextServer] = try db.getObjects(fromTable: ModelContextServer.tableName)
-        return objects.map(LegacyMCPServerRow.init)
-    }
-
-    /// Lists every `ChatTemplateRecord` row (active and removed) strictly read-only.
-    /// `ChatTemplate` was added in DBVersion V5, so older read-only 5.x (V2–V4) databases may lack this table.
-    func legacyAllChatTemplates() throws -> [LegacyChatTemplateRow] {
-        guard hasBackingDatabase else { return [] }
-        if isReadOnly, try !db.isTableExists(ChatTemplateRecord.tableName) { return [] }
-        let objects: [ChatTemplateRecord] = try db.getObjects(fromTable: ChatTemplateRecord.tableName)
-        return objects.map(LegacyChatTemplateRow.init)
-    }
-
-    /// Read-only reverse lookup: parent lowercased `conversationId`s for a set of lowercased `Message.objectId`s.
-    func legacyConversationLowerIds(forMessageLowerIds lowerIds: Set<String>) -> Set<String> {
-        guard hasBackingDatabase, !lowerIds.isEmpty, (try? db.isTableExists(Message.tableName)) == true else { return [] }
-        let m = Message.Properties.self
-        let select = StatementSelect().select(m.objectId, m.conversationId).from(Message.tableName)
-        guard let rows = try? db.getRows(from: select) else { return [] }
-        var result: Set<String> = []
-        for row in rows {
-            if lowerIds.contains(row[0].stringValue.lowercased()) {
-                result.insert(row[1].stringValue.lowercased())
-            }
-        }
-        return result
-    }
-
-    /// Read-only reverse lookup: parent lowercased `messageId`s for a set of lowercased `Attachment.objectId`s.
-    func legacyMessageLowerIds(forAttachmentLowerIds lowerIds: Set<String>) -> Set<String> {
-        guard hasBackingDatabase, !lowerIds.isEmpty, (try? db.isTableExists(Attachment.tableName)) == true else { return [] }
-        let a = Attachment.Properties.self
-        let select = StatementSelect().select(a.objectId, a.messageId).from(Attachment.tableName)
-        guard let rows = try? db.getRows(from: select) else { return [] }
-        var result: Set<String> = []
-        for row in rows {
-            if lowerIds.contains(row[0].stringValue.lowercased()) {
-                result.insert(row[1].stringValue.lowercased())
-            }
-        }
-        return result
     }
 }
 
@@ -253,7 +172,7 @@ enum DeterministicLegacyID {
 
 // MARK: - Read-Only Legacy Snapshot Overlay (Objects.db + LegacyPullDelta)
 
-/// Merges read-only `Storage` (`Objects.db`) rows with an optional `LegacyPullDelta` pulled from CloudKit in memory,
+/// Merges read-only `Objects.db` rows with an optional `LegacyPullDelta` pulled from CloudKit in memory,
 /// leaving `Documents/Objects.db` byte-for-byte untouched.
 public final class LegacyMigrationSource: @unchecked Sendable {
     private let reader: any LegacyDatabaseReading
@@ -274,10 +193,6 @@ public final class LegacyMigrationSource: @unchecked Sendable {
     private let touchedModelLowerIds: Set<String>
     private let touchedMCPLowerIds: Set<String>
     private let touchedTemplateLowerIds: Set<String>
-
-    public convenience init(storage: Storage, delta: LegacyPullDelta = LegacyPullDelta(), localModels: [String: String] = [:]) {
-        self.init(reader: storage, delta: delta, localModels: localModels)
-    }
 
     public init(reader: any LegacyDatabaseReading, delta: LegacyPullDelta = LegacyPullDelta(), localModels: [String: String] = [:]) {
         self.reader = reader
@@ -711,38 +626,6 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     /// Optional injectable item-level error hook (simulates a corrupt/unreadable single item that increments `failedItems` without aborting the loop).
     public let itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)?
 
-    public convenience init(
-        storage: Storage,
-        area: any DataArea,
-        migrationStateURL: URL? = nil,
-        secretStore: SecretStore = .shared,
-        localModels: [String: String] = [:],
-        cloudPuller: (any LegacyCloudKitPulling)? = nil,
-        reconciler: ConversationIndexReconciler? = nil,
-        currentAreaIdentity: (@Sendable () -> String)? = nil,
-        onPhase1Completed: (@Sendable (MigrationState) async -> Void)? = nil,
-        onProgress: (@Sendable (MigrationProgress) -> Void)? = nil,
-        onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
-        beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
-        itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
-    ) {
-        self.init(
-            legacyReader: storage,
-            area: area,
-            migrationStateURL: migrationStateURL,
-            secretStore: secretStore,
-            localModels: localModels,
-            cloudPuller: cloudPuller,
-            reconciler: reconciler,
-            currentAreaIdentity: currentAreaIdentity,
-            onPhase1Completed: onPhase1Completed,
-            onProgress: onProgress,
-            onConversationMigrated: onConversationMigrated,
-            beforeItem: beforeItem,
-            itemFailureHook: itemFailureHook,
-        )
-    }
-
     public init(
         legacyReader: any LegacyDatabaseReading,
         area: any DataArea,
@@ -1141,31 +1024,6 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     /// Synchronous single-conversation migration for callers ALREADY running on `DataAreaQueue.conversation(id)`
     /// (such as `FDConvSession.openOnQueue` and `FDConvStore.describe`). Verifies the written package before recording
     /// completion in `Local/migration.json`. Never modifies `Objects.db`.
-    @discardableResult
-    public static func migrateSingleConversationOnQueue(
-        id: String,
-        area: any DataArea,
-        storage: Storage,
-        migrationStateURL: URL? = nil,
-        localModels: [String: String] = [:],
-        delta: LegacyPullDelta = LegacyPullDelta(),
-        reconciler: ConversationIndexReconciler? = nil,
-        onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
-        itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
-    ) throws -> SingleConversationMigrationOutcome {
-        try migrateSingleConversationOnQueue(
-            id: id,
-            area: area,
-            legacyReader: storage,
-            migrationStateURL: migrationStateURL,
-            localModels: localModels,
-            delta: delta,
-            reconciler: reconciler,
-            onConversationMigrated: onConversationMigrated,
-            itemFailureHook: itemFailureHook,
-        )
-    }
-
     @discardableResult
     public static func migrateSingleConversationOnQueue(
         id: String,

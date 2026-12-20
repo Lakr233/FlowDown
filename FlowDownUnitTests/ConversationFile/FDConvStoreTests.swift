@@ -303,15 +303,17 @@ struct FDConvStoreTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = directory.appendingPathComponent("Conversations", isDirectory: true)
-        let storage = try Storage.makeForTesting(name: "FDConvStore", databaseDir: directory)
-        let conversation = storage.conversationMake { $0.update(\.title, to: "First open") }
-        ConversationRequestParityTests.insert(LegacyScenarios.rich().factory.snapshot, into: conversation.id, storage: storage)
-        let before = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
-        let expected = try LegacyConversationConverter.convert(before, models: storage.legacyModelLookup())
+        let seeder = try SQLiteTestSeeder(databaseDir: directory)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "First open") }
+        try ConversationRequestParityTests.insert(LegacyScenarios.rich().factory.snapshot, into: conversation.id, seeder: seeder)
+        try seeder.checkpointAndClose()
+        let reader = seeder.makeReader()
+        let before = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
+        let expected = try LegacyConversationConverter.convert(before, models: reader.legacyModelLookup())
         // The creation time as the session reads it from the database.
         let creation = before.conversation.creation
 
-        let store = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage)
+        let store = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: reader)
         #expect(store.conversationId == conversation.id.lowercased())
         #expect(store.packageURL == root.appendingPathComponent(expected.relativePath, isDirectory: true))
         #expect(try Data(contentsOf: store.jsonlURL) == expected.jsonl, "the converter's bytes, as converted")
@@ -322,12 +324,12 @@ struct FDConvStoreTests {
 
         let leaf = try #require(store.activeLeafId)
         try store.append(Self.record(M.message("new-user", parent: leaf, ms: 0, text: "a new question")))
-        let after = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        let after = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
         #expect(after.conversation == before.conversation && after.messages == before.messages && after.attachments == before.attachments)
-        #expect(storage.listMessages(within: conversation.id).count == before.messages.filter { !$0.removed }.count)
+        #expect(reader.listMessages(within: conversation.id).count == before.messages.filter { !$0.removed }.count)
 
         // Opened again: the package is read, not converted again.
-        let reopened = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage)
+        let reopened = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: reader)
         #expect(reopened.activeLeafId == "new-user" && reopened.contents.serialized() == store.contents.serialized())
     }
 
@@ -339,28 +341,32 @@ struct FDConvStoreTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = directory.appendingPathComponent("Conversations", isDirectory: true)
-        let storage = try Storage.makeForTesting(name: "FDConvStoreFail", databaseDir: directory)
-        let conversation = storage.conversationMake { $0.update(\.title, to: "First open fails") }
-        ConversationRequestParityTests.insert(LegacyScenarios.rich().factory.snapshot, into: conversation.id, storage: storage)
-        let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        let seeder = try SQLiteTestSeeder(databaseDir: directory)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "First open fails") }
+        try ConversationRequestParityTests.insert(LegacyScenarios.rich().factory.snapshot, into: conversation.id, seeder: seeder)
+        try seeder.checkpointAndClose()
+        var reader = seeder.makeReader()
+        let snapshot = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
         let creation = snapshot.conversation.creation
         let package = FDConvStore.packageURL(conversationId: conversation.id, creation: creation, root: root)
         let web = try #require(snapshot.messages.first { $0.role == "webSearch" }).objectId
-        let direct = try ConversationFixtureTests.DirectCounts(storage)
+        let direct = try ConversationFixtureTests.DirectCounts(reader)
         try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'7B6E6F74' WHERE objectId = '\(web)'")
+        reader = LegacySQLiteReader(databaseDir: directory)
 
-        #expect(throws: (any Error).self) { try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage) }
+        #expect(throws: (any Error).self) { try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: reader) }
         #expect(!FileManager.default.fileExists(atPath: package.path), "no package is left")
 
         let kept = package.appendingPathComponent("attachments/kept.bin", isDirectory: false)
         try FileManager.default.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("kept".utf8).write(to: kept)
-        #expect(throws: (any Error).self) { try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage) }
+        #expect(throws: (any Error).self) { try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: reader) }
         #expect(try Data(contentsOf: kept) == Data("kept".utf8), "the folder that was there stays")
         #expect(!FileManager.default.fileExists(atPath: ConversationPackage.jsonlURL(package: package).path))
 
         try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'' WHERE objectId = '\(web)'")
-        let store = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: storage)
+        reader = LegacySQLiteReader(databaseDir: directory)
+        let store = try FDConvStore.open(conversationId: conversation.id, creation: creation, root: root, storage: reader)
         #expect(store.packageURL == package && FileManager.default.fileExists(atPath: store.jsonlURL.path))
         #expect(FileManager.default.fileExists(atPath: kept.path))
     }

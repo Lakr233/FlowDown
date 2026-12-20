@@ -10,16 +10,16 @@ import Testing
 @Suite(.serialized, .globalAppState)
 struct ConversationFixtureTests {
     struct Fixture {
-        let storage: Storage
+        let reader: LegacySQLiteReader
         let manifest: [String: Any]?
         let directory: URL
     }
 
-    /// Row counts read straight from the database file with SQLite, not through WCDB or the snapshot code.
+    /// Row counts read straight from the database file with SQLite, not through the reader or the snapshot code.
     struct DirectCounts {
         let sqlite: FDSQLite
 
-        init(_ storage: Storage) throws { sqlite = try FDSQLite(path: storage.databaseLocation.path) }
+        init(_ reader: LegacySQLiteReader) throws { sqlite = try FDSQLite(path: reader.databaseLocation.path) }
 
         func messages(conversation id: String) throws -> Int {
             try sqlite.scalar("SELECT COUNT(*) FROM Message WHERE conversationId = ?", [id]).int
@@ -80,7 +80,7 @@ struct ConversationFixtureTests {
         for file in try FileManager.default.contentsOfDirectory(atPath: source.path) where file.hasPrefix("database.db") && !file.hasSuffix("-shm") {
             try FileManager.default.copyItem(at: source.appendingPathComponent(file), to: copy.appendingPathComponent(file))
         }
-        return try Fixture(storage: Storage.makeForTesting(name: "FDConvFixture", databaseDir: copy), manifest: manifest(in: root), directory: copy)
+        return Fixture(reader: LegacySQLiteReader(databaseDir: copy), manifest: manifest(in: root), directory: copy)
     }
 
     static func manifestConversations(_ manifest: [String: Any]?) -> [[String: Any]] {
@@ -170,12 +170,15 @@ struct ConversationFixtureTests {
     @Test @MainActor
     func `seed database: every conversation converts twice to the same bytes and reads back to its rows`() async throws {
         let fixture = try await Self.openSeed()
-        defer { try? FileManager.default.removeItem(at: fixture.directory) }
-        let storage = fixture.storage
-        let lookup = try storage.legacyModelLookup()
-        let ids = try storage.legacyConversationIdentifiers()
+        defer {
+            fixture.reader.close()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        let reader = fixture.reader
+        let lookup = try reader.legacyModelLookup()
+        let ids = try reader.legacyConversationIdentifiers()
         #expect(!ids.isEmpty)
-        let direct = try DirectCounts(storage)
+        let direct = try DirectCounts(reader)
         var legacySteps = 0
         let root = FDConv.outputDirectory("seed-packages")
         try? FileManager.default.removeItem(at: root)
@@ -184,7 +187,7 @@ struct ConversationFixtureTests {
         var safetyNetDrops = 0
         var lines = 0
         for id in ids {
-            let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: id))
+            let snapshot = try #require(try reader.legacyConversationSnapshot(identifier: id))
             // S1: the snapshot holds every row of the conversation, removed ones included.
             #expect(try snapshot.messages.count == direct.messages(conversation: id), "\(snapshot.conversation.title): message rows")
             #expect(try snapshot.attachments.count == direct.attachments(conversation: id), "\(snapshot.conversation.title): attachment rows")
@@ -215,7 +218,10 @@ struct ConversationFixtureTests {
     @Test @MainActor
     func `seed database: requests from the converted files equal today's requests byte for byte`() async throws {
         let fixture = try await Self.openSeed()
-        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        defer {
+            fixture.reader.close()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
         var compared = 0
         var keyOrderOnly = 0
         var skipped: [String] = []
@@ -224,8 +230,8 @@ struct ConversationFixtureTests {
         // ("Received an image", "Collected 1 attachments from tool ...") are intentionally removed in 6.0; all other
         // 27/29 seed conversations (including "Seed parallel-tools") remain 100% strictly byte-for-byte identical.
         let refactoredHolderSeeds: Set<String> = ["Seed generated-image", "Seed legacy-tool-rows"]
-        for id in try fixture.storage.legacyConversationIdentifiers() {
-            guard let snapshot = try fixture.storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+        for id in try fixture.reader.legacyConversationIdentifiers() {
+            guard let snapshot = try fixture.reader.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
             // `buildInitialRequestMessages` asserts on a user row without text that no tool group replays, and on an
             // image it cannot encode for a vision model; a debug host would stop there.
             if let reason = Self.appWouldAssert(snapshot) {
@@ -317,8 +323,11 @@ struct ConversationFixtureTests {
         }
         let copyStart = ContinuousClock.now
         let fixture = try #require(try Self.open("large"))
-        defer { try? FileManager.default.removeItem(at: fixture.directory) }
-        try Self.measureLibrary(fixture.storage, label: "large", setup: "fixture copy \(Self.format(Self.seconds(copyStart))) s")
+        defer {
+            fixture.reader.close()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        try Self.measureLibrary(fixture.reader, label: "large", setup: "fixture copy \(Self.format(Self.seconds(copyStart))) s")
     }
 
     /// S1: a snapshot never comes back with rows or fields missing; a read it cannot do throws.
@@ -327,51 +336,59 @@ struct ConversationFixtureTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-snapshot-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let storage = try Storage.makeForTesting(name: "FDConvSnapshot", databaseDir: directory)
+        let seeder = try SQLiteTestSeeder(databaseDir: directory)
         let factory = LegacyScenarios.rich().factory
-        let conversation = storage.conversationMake { $0.update(\.title, to: "Snapshot") }
-        ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: storage)
-        let direct = try DirectCounts(storage)
-        let snapshot = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "Snapshot") }
+        try ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, seeder: seeder)
+        try seeder.checkpointAndClose()
+        var reader = seeder.makeReader()
+        let direct = try DirectCounts(reader)
+        let snapshot = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
         #expect(snapshot.messages.count == factory.messages.count && snapshot.attachments.count == factory.attachments.count)
         #expect(try snapshot.messages.count == direct.messages(conversation: conversation.id))
         #expect(try snapshot.attachments.count == direct.attachments(conversation: conversation.id))
-        #expect(try storage.legacyConversationSnapshot(identifier: "no-such-conversation") == nil)
+        #expect(try reader.legacyConversationSnapshot(identifier: "no-such-conversation") == nil)
 
         // A status that does not decode: not dropped, not emptied (the search results would be lost), the read throws.
         let web = try #require(snapshot.messages.first { $0.role == "webSearch" }).objectId
         try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'7B6E6F74' WHERE objectId = '\(web)'")
+        reader = LegacySQLiteReader(databaseDir: directory)
         #expect(throws: LegacySnapshotError.undecodableColumn(table: "Message", objectId: web, column: "webSearchStatus")) {
-            try storage.legacyConversationSnapshot(identifier: conversation.id)
+            try reader.legacyConversationSnapshot(identifier: conversation.id)
         }
-        // An empty status column is the column's default, as the table binding says, with a fixed id so every conversion
+        // An empty status column is the column's default, with a fixed id so every conversion
         // of the row writes the same bytes.
         try direct.sqlite.exec("UPDATE Message SET webSearchStatus = X'' WHERE objectId = '\(web)'")
-        let emptied = try #require(try storage.legacyConversationSnapshot(identifier: conversation.id))
+        reader = LegacySQLiteReader(databaseDir: directory)
+        let emptied = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
         #expect(emptied.messages.count == factory.messages.count)
         let emptiedStatus = try #require(emptied.messages.first { $0.objectId == web }).webSearchStatus
         #expect(emptiedStatus.id.uuidString == "00000000-0000-0000-0000-000000000000" && emptiedStatus.searchResults.isEmpty)
 
         // Tables that cannot be read: the query error comes through, no empty list.
         try direct.sqlite.exec("DROP TABLE Attachment")
-        #expect(throws: (any Error).self) { try storage.legacyConversationSnapshot(identifier: conversation.id) }
+        reader = LegacySQLiteReader(databaseDir: directory)
+        #expect(throws: (any Error).self) { try reader.legacyConversationSnapshot(identifier: conversation.id) }
         try direct.sqlite.exec("DROP TABLE CloudModel")
-        #expect(throws: (any Error).self) { try storage.legacyModelLookup() }
+        reader = LegacySQLiteReader(databaseDir: directory)
+        #expect(throws: (any Error).self) { try reader.legacyModelLookup() }
         try direct.sqlite.exec("DROP TABLE Message")
-        #expect(throws: (any Error).self) { try storage.legacyConversationSnapshot(identifier: conversation.id) }
+        reader = LegacySQLiteReader(databaseDir: directory)
+        #expect(throws: (any Error).self) { try reader.legacyConversationSnapshot(identifier: conversation.id) }
         try direct.sqlite.exec("DROP TABLE Conversation")
-        #expect(throws: (any Error).self) { try storage.legacyConversationIdentifiers() }
-        #expect(throws: (any Error).self) { try storage.legacyConversationSnapshot(identifier: conversation.id) }
+        reader = LegacySQLiteReader(databaseDir: directory)
+        #expect(throws: (any Error).self) { try reader.legacyConversationIdentifiers() }
+        #expect(throws: (any Error).self) { try reader.legacyConversationSnapshot(identifier: conversation.id) }
     }
 
-    /// The same timings on a library built here through the Storage APIs, so there are numbers without the fd6-seed
+    /// The same timings on a library built here through `SQLiteTestSeeder`, so there are numbers without the fd6-seed
     /// fixture: one conversation of 1200+ rows and 150 short ones.
     @Test @MainActor
     func `synthetic library: migration time and the time to open a conversation with 1000+ messages`() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-synthetic-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let storage = try Storage.makeForTesting(name: "FDConvSynthetic", databaseDir: directory)
+        let seeder = try SQLiteTestSeeder(databaseDir: directory)
         let buildStart = ContinuousClock.now
         let base = Date(timeIntervalSince1970: 1_700_000_000.25)
         var library = [LegacyScenarios.long(turns: 450, conversationId: UUID().uuidString, base: base)]
@@ -379,10 +396,11 @@ struct ConversationFixtureTests {
             library.append(LegacyScenarios.long(turns: 6, conversationId: UUID().uuidString, base: base.addingTimeInterval(Double(index + 1) * 86400)))
         }
         for factory in library {
-            let conversation = storage.conversationMake { $0.update(\.title, to: factory.conversation.title) }
-            ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, storage: storage)
+            let conversation = try seeder.conversationMake { $0.update(\.title, to: factory.conversation.title) }
+            try ConversationRequestParityTests.insert(factory.snapshot, into: conversation.id, seeder: seeder)
         }
-        try Self.measureLibrary(storage, label: "synthetic", setup: "building the library \(Self.format(Self.seconds(buildStart))) s")
+        try seeder.checkpointAndClose()
+        try Self.measureLibrary(seeder.makeReader(), label: "synthetic", setup: "building the library \(Self.format(Self.seconds(buildStart))) s")
     }
 
     /// Converts every conversation of the library and writes the packages (timed by step), then opens the biggest
@@ -390,13 +408,13 @@ struct ConversationFixtureTests {
     /// the way: the snapshots hold every row (direct COUNT(*)), no file has a tool result without its call or anything
     /// the pairing safety net drops, pi's last line is on the active branch, and on a sample merging gives back the
     /// single conversion (`checkMerges`).
-    static func measureLibrary(_ storage: Storage, label: String, setup: String, sourceLocation: SourceLocation = #_sourceLocation) throws {
+    static func measureLibrary(_ reader: LegacySQLiteReader, label: String, setup: String, sourceLocation: SourceLocation = #_sourceLocation) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-\(label)-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let start = ContinuousClock.now
-        let lookup = try storage.legacyModelLookup()
-        let ids = try storage.legacyConversationIdentifiers()
+        let lookup = try reader.legacyModelLookup()
+        let ids = try reader.legacyConversationIdentifiers()
         var readSeconds = 0.0
         var convertSeconds = 0.0
         var writeSeconds = 0.0
@@ -407,7 +425,7 @@ struct ConversationFixtureTests {
         var sample: [(converted: ConvertedConversation, snapshot: LegacyConversationSnapshot)] = []
         for (index, id) in ids.enumerated() {
             let readStart = ContinuousClock.now
-            guard let snapshot = try storage.legacyConversationSnapshot(identifier: id) else { continue }
+            guard let snapshot = try reader.legacyConversationSnapshot(identifier: id) else { continue }
             readSeconds += seconds(readStart)
             let convertStart = ContinuousClock.now
             let converted = try LegacyConversationConverter.convert(snapshot, models: lookup)
@@ -424,14 +442,14 @@ struct ConversationFixtureTests {
         let totalSeconds = seconds(start)
 
         // Outside the timing: rows read, and what every file holds.
-        let direct = try DirectCounts(storage).totals()
+        let direct = try DirectCounts(reader).totals()
         #expect(messages == direct.messages && attachments == direct.attachments, "snapshots \(messages)/\(attachments) rows, database \(direct.messages)/\(direct.attachments)", sourceLocation: sourceLocation)
         var orphanResults = 0
         var safetyNetDrops = 0
         var legacySteps = 0
         var offBranch: [String] = []
         for id in ids {
-            guard let snapshot = try storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+            guard let snapshot = try reader.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
             let converted = try LegacyConversationConverter.convert(snapshot, models: lookup)
             let tree = ConversationTree(data: converted.jsonl)
             orphanResults += FDConv.orphanToolResults(tree).count

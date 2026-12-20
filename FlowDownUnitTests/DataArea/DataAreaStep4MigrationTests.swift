@@ -9,7 +9,7 @@ import os
 import Testing
 import UIKit
 
-/// WCDB Removal PR 1 (Step 4 closeout) tests covering all 8 migrated 6.0 callers:
+/// Step 4 closeout tests covering all 8 migrated 6.0 callers:
 /// 1. `ConversationManager` Cmd+K content search (`searchConversations`), `recentConversations`, `initialConversation`
 ///    via `ConversationIndex` (FTS5 + CJK/substring/punctuation-safe queries) + open-session freshness, zero main-thread disk waits.
 /// 2. `ConversationArchive`, `ConversationToolsShared`, and `ScriptConversationAPI` (`FlowDown.listConversations`,
@@ -736,22 +736,21 @@ struct DataAreaStep4MigrationTests {
             try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
             let legacyConvId: Conversation.ID
             do {
-                let seeder = try Storage.makeForTesting(name: "Step4Overlay", databaseDir: legacyDir)
-                defer { seeder.closeForTesting() }
-                let legacyConv = seeder.conversationMake {
+                let seeder = try SQLiteTestSeeder(databaseDir: legacyDir)
+                let legacyConv = try seeder.conversationMake {
                     $0.update(\.title, to: "Legacy Only Chat \(unique)")
                     $0.update(\.creation, to: Date(timeIntervalSince1970: TimeInterval(baseMs + 50_000) / 1000))
                 }
                 legacyConvId = legacyConv.id
-                let legacyUser = seeder.makeMessage(with: legacyConv.id) {
+                _ = try seeder.makeMessage(with: legacyConv.id) {
                     $0.update(\.role, to: .user)
                     $0.update(\.document, to: "legacy overlay body \(unique)")
                 }
-                let legacyReply = seeder.makeMessage(with: legacyConv.id) {
+                _ = try seeder.makeMessage(with: legacyConv.id) {
                     $0.update(\.role, to: .assistant)
                     $0.update(\.document, to: "legacy overlay reply \(unique)")
                 }
-                seeder.messagePut(messages: [legacyUser, legacyReply])
+                try seeder.checkpointAndClose()
             }
             let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
             let previousOverlay = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))

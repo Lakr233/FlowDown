@@ -209,14 +209,14 @@ struct MigrationFlowTests {
             let legacyDir = sandbox.folder.appendingPathComponent("LegacyGateDB", isDirectory: true)
             try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
             do {
-                let seeder = try Storage.makeForTesting(name: "MigFlowGate", databaseDir: legacyDir)
-                defer { seeder.closeForTesting() }
-                let c1 = seeder.conversationMake { $0.update(\.title, to: "Upgrade Chat 1") }
+                let seeder = try SQLiteTestSeeder(databaseDir: legacyDir)
+                let c1 = try seeder.conversationMake { $0.update(\.title, to: "Upgrade Chat 1") }
                 let msg = Message(deviceId: Storage.deviceId)
                 msg.update(\.conversationId, to: c1.id)
                 msg.update(\.role, to: .user)
                 msg.update(\.document, to: "Hello upgrade")
-                seeder.messagePut(object: msg)
+                try seeder.insert(msg)
+                try seeder.checkpointAndClose()
             }
             let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
             let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
@@ -507,14 +507,14 @@ struct MigrationFlowTests {
             let legacyDir = sandbox.folder.appendingPathComponent("LegacySafetyDB", isDirectory: true)
             try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
             do {
-                let seeder = try Storage.makeForTesting(name: "MigFlowSafety", databaseDir: legacyDir)
-                defer { seeder.closeForTesting() }
-                let c1 = seeder.conversationMake { $0.update(\.title, to: "Background Safe Chat") }
+                let seeder = try SQLiteTestSeeder(databaseDir: legacyDir)
+                let c1 = try seeder.conversationMake { $0.update(\.title, to: "Background Safe Chat") }
                 let msg = Message(deviceId: Storage.deviceId)
                 msg.update(\.conversationId, to: c1.id)
                 msg.update(\.role, to: .user)
                 msg.update(\.document, to: "Hello background")
-                seeder.messagePut(object: msg)
+                try seeder.insert(msg)
+                try seeder.checkpointAndClose()
             }
             let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)
             let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: legacyReader))
@@ -738,7 +738,7 @@ struct MigrationFlowTests {
         // Exact cognates where a non-English translation legitimately equals the English word.
         let allowedSameAsEnglish: Set<String> = ["fr:Conversations"]
         let forbiddenJargon = [
-            "database", "wcdb", "sqlite", "cloudkit", "keychain", "jsonl", ".fdconv",
+            "database", "sqlite", "cloudkit", "keychain", "jsonl", ".fdconv",
             "migration", "migrate",
             "\u{6570}\u{636E}\u{5E93}", "\u{8CC7}\u{6599}\u{5EAB}",
             "\u{8FC1}\u{79FB}", "\u{9077}\u{79FB}",

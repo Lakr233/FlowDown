@@ -517,11 +517,10 @@ struct DataAreaSettingsMaintenanceTests {
             var dbMCPId = ""
             let dbTemplateId = UUID()
             do {
-                let seeder = try Storage.makeForTesting(name: "EraseOverlay", databaseDir: legacyDir)
-                defer { seeder.closeForTesting() }
-                dbConvId = seeder.conversationMake { $0.update(\.title, to: "Legacy DB Chat") }.id
-                try seeder.cloudModelPut(dbModel)
-                dbMCPId = seeder.modelContextServerMake {
+                let seeder = try SQLiteTestSeeder(databaseDir: legacyDir)
+                dbConvId = try seeder.conversationMake { $0.update(\.title, to: "Legacy DB Chat") }.id
+                try seeder.insert(dbModel)
+                dbMCPId = try seeder.modelContextServerMake {
                     $0.update(\.name, to: "Legacy DB MCP")
                     $0.update(\.endpoint, to: "https://legacy-mcp.invalid")
                 }.id
@@ -534,7 +533,8 @@ struct DataAreaSettingsMaintenanceTests {
                     inheritApplicationPrompt: true,
                     sortIndex: 0,
                 )
-                seeder.templateSave(record: dbTemplateRecord)
+                try seeder.insert(dbTemplateRecord)
+                try seeder.checkpointAndClose()
             }
             let legacySnapshotBefore = Sandbox.snapshot(of: legacyDir)
             let legacyReader = LegacySQLiteReader(databaseDir: legacyDir)

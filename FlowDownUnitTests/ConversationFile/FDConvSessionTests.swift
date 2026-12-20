@@ -760,8 +760,11 @@ struct FDConvSessionTests {
     @Test @MainActor
     func `seed conversations: the rows built from the file are today's rows`() async throws {
         let fixture = try await ConversationFixtureTests.openSeed()
-        defer { try? FileManager.default.removeItem(at: fixture.directory) }
-        let storage = fixture.storage
+        defer {
+            fixture.reader.close()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        let reader = fixture.reader
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-session-seed-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let empty = String(localized: "Empty message.")
@@ -771,11 +774,11 @@ struct FDConvSessionTests {
         var hidden = 0
         var searchNames = 0
         var mismatches: [String] = []
-        for id in try storage.legacyConversationIdentifiers() {
-            guard let snapshot = try storage.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
-            let store = try FDConvStore.open(conversationId: id, creation: snapshot.conversation.creation, root: root, storage: storage)
+        for id in try reader.legacyConversationIdentifiers() {
+            guard let snapshot = try reader.legacyConversationSnapshot(identifier: id), !snapshot.conversation.removed else { continue }
+            let store = try FDConvStore.open(conversationId: id, creation: snapshot.conversation.creation, root: root, storage: reader)
             let built = FDConvDisplayRows.rows(of: store.tree, conversationId: id, emptyMessage: empty, attachmentData: store.attachmentData)
-            var today = Self.todayRows(storage, conversation: id, emptyMessage: empty)
+            var today = Self.todayRows(reader, conversation: id, emptyMessage: empty)
             let shown = today.messages.filter { !($0.role == .assistant && $0.document.isEmpty && $0.reasoningContent.isEmpty) }
             hidden += today.messages.count - shown.count
             today.messages = shown
@@ -859,10 +862,10 @@ struct FDConvSessionTests {
     }
 
     /// Today's rows of a conversation: `refreshContentsFromDatabase(sanitizeInterrupted: true)` on the database rows.
-    static func todayRows(_ storage: Storage, conversation id: String, emptyMessage: String) -> FDConvDisplayRows.Rows {
+    static func todayRows(_ reader: any LegacyDatabaseReading, conversation id: String, emptyMessage: String) -> FDConvDisplayRows.Rows {
         var rows = FDConvDisplayRows.Rows()
-        for message in storage.listMessages(within: id) {
-            let list = storage.attachment(for: message.objectId)
+        for message in reader.listMessages(within: id) {
+            let list = reader.attachment(for: message.objectId)
             if !list.isEmpty { rows.attachments[message.objectId] = list }
             if !message.reasoningContent.isEmpty, message.document.nilIfEmpty == nil { message.update(\.document, to: emptyMessage) }
             if message.role == .toolHint, message.toolStatus.state == 0 {

@@ -42,15 +42,15 @@ struct ConversationRequestParityTests {
         return copy
     }
 
-    /// Inserts the rows into `storage` under `conversationId` with fresh ids (the attachments keep theirs with
+    /// Inserts the rows into `seeder` under `conversationId` with fresh ids (the attachments keep theirs with
     /// `keepingAttachmentIds`, which must then be new to the database); times, roles, payloads, metadata and removed
     /// flags are kept, and the attachments go in in the snapshot's order.
     @MainActor
-    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, storage: Storage, keepingAttachmentIds: Bool = false) {
+    static func insert(_ snapshot: LegacyConversationSnapshot, into conversationId: Conversation.ID, seeder: SQLiteTestSeeder, keepingAttachmentIds: Bool = false) throws {
         var ids: [String: String] = [:]
         var messages: [Message] = []
         for row in snapshot.messages {
-            let message = storage.makeMessage(with: conversationId, skipSave: true, nil)
+            let message = Message(deviceId: Storage.deviceId, conversationId: conversationId)
             message.objectId = UUID().uuidString
             ids[row.objectId] = message.objectId
             message.role = Message.Role(rawValue: row.role) ?? .hint
@@ -66,11 +66,12 @@ struct ConversationRequestParityTests {
             message.modified = row.modified
             messages.append(message)
         }
-        storage.messagePut(messages: messages)
+        try seeder.insert(messages: messages)
         var attachments: [Attachment] = []
         for row in snapshot.attachments {
             guard let messageId = ids[row.messageId] else { continue }
-            let attachment = storage.attachmentMake(with: messageId, skipSave: true)
+            let attachment = Attachment(deviceId: Storage.deviceId)
+            attachment.messageId = messageId
             attachment.objectId = keepingAttachmentIds ? row.objectId : UUID().uuidString
             attachment.type = row.type
             attachment.name = row.name
@@ -83,7 +84,7 @@ struct ConversationRequestParityTests {
             attachment.modified = row.modified
             attachments.append(attachment)
         }
-        storage.attachmentsUpdate(attachments)
+        try seeder.insert(attachments: attachments)
     }
 
     struct Mismatch: CustomStringConvertible {
@@ -141,15 +142,17 @@ struct ConversationRequestParityTests {
         var today: [(configuration: Configuration, bytes: Data)] = []
         let tempDir = try StorageUnitTestSupport.makeTempDir("Parity-\(name)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let tempStorage = try Storage.makeForTesting(databaseDir: tempDir)
-        let conversation = tempStorage.conversationMake { $0.update(\.title, to: "Parity \(name)") }
-        insert(source, into: conversation.id, storage: tempStorage, keepingAttachmentIds: keepingAttachmentIds)
+        let seeder = try SQLiteTestSeeder(databaseDir: tempDir)
+        let conversation = try seeder.conversationMake { $0.update(\.title, to: "Parity \(name)") }
+        try insert(source, into: conversation.id, seeder: seeder, keepingAttachmentIds: keepingAttachmentIds)
+        try seeder.checkpointAndClose()
+        let reader = seeder.makeReader()
         // The snapshot is taken before the session sanitizes interrupted tools, as a migration would see the rows.
-        let snapshot = try #require(try tempStorage.legacyConversationSnapshot(identifier: conversation.id))
+        let snapshot = try #require(try reader.legacyConversationSnapshot(identifier: conversation.id))
         #expect(snapshot.messages.count == source.messages.count && snapshot.attachments.count == source.attachments.count)
-        let file = try LegacyConversationConverter.convert(snapshot, models: try tempStorage.legacyModelLookup())
+        let file = try LegacyConversationConverter.convert(snapshot, models: try reader.legacyModelLookup())
         converted = file
-        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: tempStorage))
+        let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: reader))
         defer { _ = AppEnvironment.swapForTesting(previousEnv) }
         let session = ConversationSession.makeInMemoryForTesting(id: conversation.id)
         session.refreshContentsFromDatabase(sanitizeInterrupted: true)

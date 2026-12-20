@@ -142,6 +142,142 @@ struct TranslationProviderTests {
     }
 
     @Test
+    func `CloudModel and ModelContextServer plist wire formats decode cleanly without database bindings`() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tp-plist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let completionsModel = CloudModel(
+            deviceId: "dev-tp",
+            objectId: "MODEL-COMPLETIONS-1",
+            model_identifier: "deepseek-chat",
+            model_list_endpoint: "https://api.deepseek.com/v1/models",
+            creation: Date(timeIntervalSince1970: 1_765_000_000),
+            endpoint: "https://api.deepseek.com/v1/chat/completions",
+            token: "sk-tp-secret",
+            headers: ["X-Custom": "alpha", "Authorization": "Bearer custom"],
+            bodyFields: #"{"top_p":0.9}"#,
+            context: .long_100k,
+            capabilities: [.tool, .visual, .preservedThinking],
+            comment: "Primary translation model",
+            name: "DeepSeek Chat",
+            response_format: .chatCompletions
+        )
+        let responsesModel = CloudModel(
+            deviceId: "dev-tp",
+            objectId: "MODEL-RESPONSES-2",
+            model_identifier: "gpt-5",
+            endpoint: "https://api.openai.com/v1/responses",
+            token: "sk-resp-secret",
+            headers: ["OpenAI-Beta": "responses=v1"],
+            context: .long_200k,
+            capabilities: [.tool, .developerRole, .auditory],
+            comment: "Responses API model",
+            name: "GPT-5",
+            response_format: .responses
+        )
+
+        let binaryEncoder = PropertyListEncoder()
+        binaryEncoder.outputFormat = .binary
+        try binaryEncoder.encode(completionsModel).write(to: dir.appendingPathComponent("01-completions.plist"))
+
+        let xmlEncoder = PropertyListEncoder()
+        xmlEncoder.outputFormat = .xml
+        try xmlEncoder.encode(responsesModel).write(to: dir.appendingPathComponent("02-responses.plist"))
+
+        // Minimal legacy plist missing newer fields (`bodyFields`, `response_format`, `name`, `temperature_preference`, `removed`, `modified`).
+        let legacyPlistDict: [String: Any] = [
+            "objectId": "MODEL-LEGACY-3",
+            "deviceId": "dev-old",
+            "model_identifier": "gpt-4o-mini",
+            "model_list_endpoint": "$INFERENCE_ENDPOINT$/../../models",
+            "creation": Date(timeIntervalSince1970: 1_750_000_000),
+            "endpoint": "https://api.example.com/v1/chat/completions",
+            "token": "sk-legacy",
+            "headers": ["X-Legacy": "1"],
+            "capabilities": ["tool"],
+            "context": 32000,
+            "comment": "Legacy export",
+        ]
+        let legacyData = try PropertyListSerialization.data(fromPropertyList: legacyPlistDict, format: .xml, options: 0)
+        try legacyData.write(to: dir.appendingPathComponent("03-legacy.plist"))
+
+        let scanned = scanCloudModels(directory: dir)
+        #expect(scanned.count == 3)
+
+        let decodedCompletions = try #require(scanned.first { $0.objectId == "MODEL-COMPLETIONS-1" })
+        #expect(decodedCompletions.model_identifier == "deepseek-chat")
+        #expect(decodedCompletions.endpoint == "https://api.deepseek.com/v1/chat/completions")
+        #expect(decodedCompletions.token == "sk-tp-secret")
+        #expect(decodedCompletions.headers == ["X-Custom": "alpha", "Authorization": "Bearer custom"])
+        #expect(decodedCompletions.bodyFields == #"{"top_p":0.9}"#)
+        #expect(decodedCompletions.capabilities == [.tool, .visual, .preservedThinking])
+        #expect(decodedCompletions.context == .long_100k)
+        #expect(decodedCompletions.name == "DeepSeek Chat")
+        #expect(decodedCompletions.response_format == .chatCompletions)
+
+        let decodedResponses = try #require(scanned.first { $0.objectId == "MODEL-RESPONSES-2" })
+        #expect(decodedResponses.response_format == .responses)
+        #expect(decodedResponses.capabilities == [.tool, .developerRole, .auditory])
+        #expect(decodedResponses.context == .long_200k)
+
+        let decodedLegacy = try #require(scanned.first { $0.objectId == "MODEL-LEGACY-3" })
+        #expect(decodedLegacy.model_identifier == "gpt-4o-mini")
+        #expect(decodedLegacy.bodyFields.isEmpty)
+        #expect(decodedLegacy.name.isEmpty)
+        #expect(decodedLegacy.response_format == .chatCompletions)
+        #expect(decodedLegacy.capabilities == [.tool])
+
+        let options = scanTranslationModels(cloudModels: scanned, privateCloudComputeEnabled: false, privateCloudComputeAvailable: false)
+        #expect(options.count == 3)
+        #expect(options.first { $0.id == "MODEL-COMPLETIONS-1" }?.displayName == "DeepSeek Chat")
+        #expect(options.first { $0.id == "MODEL-RESPONSES-2" }?.usesDeveloperRole == true)
+        #expect(options.first { $0.id == "MODEL-LEGACY-3" }?.displayName == "gpt-4o-mini")
+
+        // Verify ModelContextServer `.fdmcp` V2 & V1 compatibility decoding too.
+        let mcpV2 = ModelContextServer(
+            name: "Docs MCP",
+            comment: "Search docs",
+            type: .http,
+            endpoint: "https://mcp.example.com",
+            header: "Authorization: Bearer mcp-key",
+            timeout: 45,
+            isEnabled: true,
+            toolsEnabled: .init(value: ["search": true, "delete": false]),
+            capabilities: StringArrayCodable(["tools", "resources"])
+        )
+        let encodedV2 = try PropertyListEncoder().encode(mcpV2)
+        let decodedV2 = try ModelContextServer.decodeCompatible(from: encodedV2)
+        #expect(decodedV2.objectId == mcpV2.objectId)
+        #expect(decodedV2.name == "Docs MCP")
+        #expect(decodedV2.toolsEnabled.value == ["search": true, "delete": false])
+        #expect(decodedV2.capabilities.array == ["tools", "resources"])
+
+        let mcpV1Dict: [String: Any] = [
+            "id": "MCP-V1-LEGACY",
+            "name": "Legacy MCP",
+            "comment": "v1 export",
+            "type": "http",
+            "endpoint": "https://legacy.mcp.example.com",
+            "header": "",
+            "timeout": 30,
+            "isEnabled": true,
+            "toolsEnabled": ["value": ["fetch": true]],
+            "templateEnabled": ["value": [:]],
+            "resourcesEnabled": ["value": [:]],
+            "connectionStatus": "connected",
+            "capabilities": ["array": ["tools"]],
+        ]
+        let encodedV1 = try PropertyListSerialization.data(fromPropertyList: mcpV1Dict, format: .xml, options: 0)
+        let decodedV1 = try ModelContextServer.decodeCompatible(from: encodedV1)
+        #expect(decodedV1.objectId == "MCP-V1-LEGACY")
+        #expect(decodedV1.name == "Legacy MCP")
+        #expect(decodedV1.type == .http)
+        #expect(decodedV1.toolsEnabled.value == ["fetch": true])
+        #expect(decodedV1.capabilities.array == ["tools"])
+    }
+
+    @Test
     func `input sync normalizes deduplicates preserves active text and tracks observable context`() async {
         var emptyStart = TranslationInputSyncState(initialRawInputText: "")
         #expect(emptyStart.activeInputText.isEmpty && emptyStart.sync(incomingRawText: "") == nil && emptyStart.sync(incomingRawText: "  Hello\n\n\nWorld  \n") == "Hello\nWorld")

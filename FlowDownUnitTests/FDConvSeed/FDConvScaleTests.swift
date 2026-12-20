@@ -78,7 +78,7 @@ struct FDSeedLargeGenerator {
         let start = now.addingTimeInterval(-730 * Self.day)
 
         mark = Date()
-        let storage = try FDSeedStandardOutput.silenced { try Storage.makeForTesting(name: "FDSeedLarge", databaseDir: directory) }
+        let seeder = try SQLiteTestSeeder(databaseDir: directory)
         var pending = Batch()
         var late = Batch()
         var stats = Stats()
@@ -88,9 +88,7 @@ struct FDSeedLargeGenerator {
         func flush() throws {
             guard pending.count > 0 else { return }
             let batch = pending.take()
-            try FDSeedStandardOutput.silenced {
-                try FDSeedRowFactory.insert(into: storage, conversations: batch.conversations, messages: batch.messages, attachments: batch.attachments)
-            }
+            try FDSeedRowFactory.insert(into: seeder, conversations: batch.conversations, messages: batch.messages, attachments: batch.attachments)
         }
 
         for index in 0 ..< conversationCount {
@@ -279,12 +277,10 @@ struct FDSeedLargeGenerator {
         // The launch clean-up empties rows removed before the last launch; rows removed since keep their content.
         mark = Date()
         let cutoff = now.addingTimeInterval(-Storage.DeleteAfterDuration)
-        try FDSeedStandardOutput.silenced {
-            try storage.runTransaction { _ = try storage.clearRemovedContent(modifiedAfter: cutoff, handle: $0) }
-            try FDSeedRowFactory.insert(into: storage, conversations: late.conversations, messages: late.messages, attachments: late.attachments)
-        }
+        try seeder.clearRemovedContent(modifiedAfter: cutoff)
+        try FDSeedRowFactory.insert(into: seeder, conversations: late.conversations, messages: late.messages, attachments: late.attachments)
         stats.lateRemovedRows = late.count
-        storage.closeForTesting()
+        try seeder.checkpointAndClose()
         timings["clean_up_and_late_removals"] = Date().timeIntervalSince(mark)
 
         mark = Date()
@@ -316,7 +312,7 @@ struct FDSeedLargeGenerator {
         let manifest: [String: Any] = [
             "kind": "fd6-seed-large",
             "generated_at": ISO8601DateFormatter().string(from: Date()),
-            "generator": ["test": "FlowDownUnitTests/FDConvSeed/FDConvScaleTests.swift", "seed": String(seed, radix: 16), "writer": "Storage.putSyncable in batches of \(batchSize) rows"],
+            "generator": ["test": "FlowDownUnitTests/FDConvSeed/FDConvScaleTests.swift", "seed": String(seed, radix: 16), "writer": "SQLiteTestSeeder in batches of \(batchSize) rows"],
             "database": [
                 "file": "database.db", "bytes": FDSeedDatabaseFiles.size(of: target), "integrity": integrity,
                 "user_version": userVersion, "tables": tableCounts,
