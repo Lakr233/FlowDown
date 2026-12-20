@@ -28,7 +28,7 @@ public extension SyncEngine {
 public final actor SyncEngine: Sendable {
     public enum Mode: Equatable, Sendable { case live, mock }
 
-    public nonisolated static let syncEnabledDefaultsKey = "com.flowdown.storage.sync.manually.enabled"
+    public nonisolated static let syncEnabledDefaultsKey = SyncSettings.syncEnabledDefaultsKey
     private static let SyncEngineStateKey = "FlowDownSyncEngineState"
     private static let LastSyncDateKey = "FlowDownSyncEngineLastSyncDate"
     private static let zoneID = CKRecordZone.ID(zoneName: "FlowDownSync", ownerName: CKCurrentUserDefaultName)
@@ -41,26 +41,22 @@ public final actor SyncEngine: Sendable {
     ]
 
     /// Tables synced by earlier versions and removed here; left untouched in iCloud for older clients.
-    package static let retiredTables: Set<String> = [Memory.tableName]
+    package static let retiredTables: Set<String> = SyncSettings.retiredTables
 
     package static let temporaryAssetStorage = FileManager.default.temporaryDirectory
         .appendingPathComponent("wiki.qaq.flowdown.syncengine")
         .appending(component: "Asset")
 
     public nonisolated static var temporaryDirectory: URL { temporaryAssetStorage.deletingLastPathComponent() }
-    public nonisolated static var isSyncEnabled: Bool { UserDefaults.standard.bool(forKey: syncEnabledDefaultsKey) }
-    public nonisolated static func setSyncEnabled(_ value: Bool) { UserDefaults.standard.set(value, forKey: syncEnabledDefaultsKey) }
+    public nonisolated static var isSyncEnabled: Bool { SyncSettings.isSyncEnabled }
+    public nonisolated static func setSyncEnabled(_ value: Bool) { SyncSettings.setSyncEnabled(value) }
     public nonisolated static func resetCachedState() { stateSerializationData = nil }
 
-    public nonisolated static var isCloudSyncSupported: Bool {
-        #if targetEnvironment(simulator)
-            return false
-        #else
-            return true
-        #endif
-    }
+    public nonisolated static var isCloudSyncSupported: Bool { SyncSettings.isCloudSyncSupported }
 
-    public nonisolated static func isCloudSyncSupported(containerIdentifier _: String?) -> Bool { isCloudSyncSupported }
+    public nonisolated static func isCloudSyncSupported(containerIdentifier: String?) -> Bool {
+        SyncSettings.isCloudSyncSupported(containerIdentifier: containerIdentifier)
+    }
 
     public private(set) nonisolated static var LastSyncDate: Date? {
         get { UserDefaults.standard.object(forKey: LastSyncDateKey) as? Date }

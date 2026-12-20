@@ -165,13 +165,11 @@ package extension CKRecord {
 }
 
 package extension UploadQueue {
-    static let CKRecordIDSeparator: String = ":"
+    static let CKRecordIDSeparator: String = SyncSettings.ckRecordIDSeparator
     var ckRecordID: String { "\(objectId)\(Self.CKRecordIDSeparator)\(tableName)" }
 
     static func parseCKRecordID(_ recordID: String) -> (objectId: String, tableName: String)? {
-        let splits = recordID.split(separator: Self.CKRecordIDSeparator)
-        guard splits.count == 2 else { return nil }
-        return (String(splits[0]), String(splits[1]))
+        SyncSettings.parseCKRecordID(recordID)
     }
 }
 

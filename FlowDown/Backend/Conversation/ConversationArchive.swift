@@ -27,7 +27,7 @@ enum ConversationArchive {
                 return rows.messages.filter { chatRoles.contains($0.role) }
             }
             guard let dbId = ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) else { return [] }
-            return sdb.listMessages(within: dbId).filter { chatRoles.contains($0.role) }
+            return legacyDB.listMessages(within: dbId).filter { chatRoles.contains($0.role) }
         }
         return sdb.listMessages(within: conversationID).filter { chatRoles.contains($0.role) }
     }
@@ -45,7 +45,7 @@ enum ConversationArchive {
                 )
             }
             guard let dbId = ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) else { return [] }
-            return sdb.listMessageTexts(
+            return legacyDB.listMessageTexts(
                 within: dbId, roles: chatRoles, includesReasoning: includesReasoning,
                 hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
             )
@@ -76,11 +76,11 @@ enum ConversationArchive {
             guard let dbId = ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) else {
                 return ([], [:])
             }
-            let messages = sdb.listMessageTexts(
+            let messages = legacyDB.listMessageTexts(
                 within: dbId, roles: chatRoles, includesReasoning: includesReasoning,
                 hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil,
             )
-            return (messages, sdb.attachmentNames(forMessages: messages.map(\.id)))
+            return (messages, legacyDB.attachmentNames(forMessages: messages.map(\.id)))
         }
         let messages = sdb.listMessageTexts(
             within: conversationID, roles: chatRoles, includesReasoning: includesReasoning,
@@ -97,7 +97,7 @@ enum ConversationArchive {
                 return extractAttachmentNames(from: rows, forMessages: messageIDs)
             }
             guard ConversationManager.shared.legacyDatabaseConversationId(for: conversationID) != nil else { return [:] }
-            return sdb.attachmentNames(forMessages: messageIDs)
+            return legacyDB.attachmentNames(forMessages: messageIDs)
         }
         return sdb.attachmentNames(forMessages: messageIDs)
     }
@@ -137,7 +137,7 @@ enum ConversationArchive {
             return !coveredLowerIds.contains(lower) && manager.files.known($0.id) != .deleted
         }
         if !overlayRows.isEmpty {
-            let legacyActivity = sdb.messageActivity(roles: chatRoles, hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil)
+            let legacyActivity = legacyDB.messageActivity(roles: chatRoles, hiding: hidesEmptyAndFailedReplies ? hiddenReplies : nil)
             let legacyByLower = Dictionary(uniqueKeysWithValues: legacyActivity.map { ($0.key.lowercased(), $0.value) })
             for row in overlayRows {
                 if let activity = legacyActivity[row.id] ?? legacyByLower[row.id.lowercased()] {

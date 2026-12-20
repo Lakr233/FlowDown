@@ -242,12 +242,12 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     private func enableSyncLocked() async throws -> DataAreaSwitchOutcome {
         await ensureInitialAreaPreparedOffMain()
-        let previousSyncEnabled = SyncEngine.isSyncEnabled
+        let previousSyncEnabled = SyncSettings.isSyncEnabled
         let previousArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea
         let (directories, environment) = try await DataAreaQueue.shared.perform {
             (try FDConvDataArea.directoriesProvider(), FDConvDataArea.currentEnvironment(syncEnabled: true))
         }
-        SyncEngine.setSyncEnabled(true)
+        SyncSettings.setSyncEnabled(true)
 
         guard environment.ubiquityContainer != nil, environment.ubiquityIdentityToken != nil else {
             // Stay on LocalDataArea; clear switching flag and refresh status so UI immediately shows
@@ -259,7 +259,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     }
                     await activateArea(result.area)
                 } catch {
-                    SyncEngine.setSyncEnabled(previousSyncEnabled)
+                    SyncSettings.setSyncEnabled(previousSyncEnabled)
                     throw error
                 }
             }
@@ -287,7 +287,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             await activateArea(next.area, preferredSelection: previousSelection)
             return .switched(area: next.area, report: report)
         } catch {
-            SyncEngine.setSyncEnabled(previousSyncEnabled)
+            SyncSettings.setSyncEnabled(previousSyncEnabled)
             if let previousArea {
                 await activateArea(previousArea, preferredSelection: previousSelection)
             }
@@ -297,11 +297,11 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     private func disableSyncLocked() async throws -> DataAreaSwitchOutcome {
         await ensureInitialAreaPreparedOffMain()
-        let previousSyncEnabled = SyncEngine.isSyncEnabled
+        let previousSyncEnabled = SyncSettings.isSyncEnabled
         let (directories, environment) = try await DataAreaQueue.shared.perform {
             (try FDConvDataArea.directoriesProvider(), FDConvDataArea.currentEnvironment(syncEnabled: false))
         }
-        SyncEngine.setSyncEnabled(false)
+        SyncSettings.setSyncEnabled(false)
 
         let currentArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea
         guard let iCloudArea = currentArea, iCloudArea.kind == .iCloud else {
@@ -333,7 +333,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             await activateArea(next.area, preferredSelection: previousSelection)
             return .switched(area: next.area, report: report)
         } catch {
-            SyncEngine.setSyncEnabled(previousSyncEnabled)
+            SyncSettings.setSyncEnabled(previousSyncEnabled)
             await activateArea(iCloudArea, preferredSelection: previousSelection)
             throw error
         }

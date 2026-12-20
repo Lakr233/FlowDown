@@ -104,7 +104,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var configurationProvider: @Sendable () -> DataAreaMigrationOrchestrator.Configuration = {
             DataAreaMigrationOrchestrator.Configuration()
         }
-        var legacyDatabaseExistsProvider: @Sendable () -> Bool = { sdb.hasLegacyDatabase }
+        var legacyDatabaseExistsProvider: @Sendable () -> Bool = { legacyDB.hasLegacyDatabase }
         var beforeItemHook: (@Sendable (MigrationItemKey, Int) throws -> Void)?
         var itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)?
         var phase1DidCompleteObserver: (@Sendable (MigrationState) -> Void)?
@@ -272,13 +272,19 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Releases the interactive first-upgrade gate after the user taps "Continue" on `MigrationIntroPage`.
     func confirmFirstUpgradeMigration() {
-        let (cont, currentFailed) = state.withLock { s -> (CheckedContinuation<Void, Never>?, Int) in
+        let (cont, shouldPublishStarting, currentFailed) = state.withLock { s -> (CheckedContinuation<Void, Never>?, Bool, Int) in
             s.firstUpgradeConfirmed = true
             s.waitingForFirstUpgradeConfirmation = false
-            defer { s.firstUpgradeConfirmationGate = nil }
-            return (s.firstUpgradeConfirmationGate, s.activeMigrationState?.failedItems.count ?? 0)
+            let gate = s.firstUpgradeConfirmationGate
+            s.firstUpgradeConfirmationGate = nil
+            // Never regress an already in-flight or completed migration back to `.smallFiles`
+            // (for example when a background launch finished migrating before the user tapped Continue).
+            let shouldStart = gate != nil || s.latestProgress.phase == .idle
+            return (gate, shouldStart, s.activeMigrationState?.failedItems.count ?? 0)
         }
-        publishProgress(MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: currentFailed))
+        if shouldPublishStarting {
+            publishProgress(MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: currentFailed))
+        }
         cont?.resume()
     }
 
@@ -431,7 +437,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             state: initialState,
         )
         let showsLegacyCloud = !config.skipLegacyCloudPull
-            && (SyncEngine.isSyncEnabled || initialState.pendingLegacyCloudPull)
+            && (SyncSettings.isSyncEnabled || initialState.pendingLegacyCloudPull)
         state.withLock { s in
             s.showsLegacyCloudStep = showsLegacyCloud
             s.legacyCloudPullDeferred = initialState.pendingLegacyCloudPull
@@ -541,8 +547,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             || hasRetriableConversations
             || hasRetriableSmallFiles
             || diskState.pendingLegacyCloudPull
-            || (SyncEngine.isSyncEnabled && !diskState.legacyPullCompletedOnce)
+            || (SyncSettings.isSyncEnabled && !diskState.legacyPullCompletedOnce)
         guard needsWork else {
+            closeLegacyReaderIfMigrationComplete(diskState, for: area)
             let doneCount = diskState.matchesAreaIdentity(area.identity) ? diskState.completedConversations.count : 0
             state.withLock { $0.updatedConversationCount = doneCount }
             publishProgress(MigrationProgress(
@@ -567,12 +574,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if phase1AlreadyRanThisLaunch {
                 runConfig.skipSmallFilesWhenNoPullChanges = true
             }
-            if !SyncEngine.isSyncEnabled, !diskState.pendingLegacyCloudPull {
+            if !SyncSettings.isSyncEnabled, !diskState.pendingLegacyCloudPull {
                 runConfig.skipLegacyCloudPull = true
             }
             state.withLock { s in
                 s.showsLegacyCloudStep = !runConfig.skipLegacyCloudPull
-                    && (SyncEngine.isSyncEnabled || diskState.pendingLegacyCloudPull)
+                    && (SyncSettings.isSyncEnabled || diskState.pendingLegacyCloudPull)
             }
             let orchestrator = makeOrchestrator(
                 area: area,
@@ -608,6 +615,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
                 }
                 if !result.stoppedEarly {
+                    closeLegacyReaderIfMigrationComplete(result.state, for: area)
                     publishProgress(MigrationProgress(
                         phase: .completed,
                         completed: updatedCount,
@@ -650,7 +658,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             try self.ensureConversationMigratedOnQueue(
                 id: id,
                 area: area,
-                storage: sdb,
+                legacyReader: legacyDB,
                 localModels: localModels,
             )
         }
@@ -663,7 +671,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func ensureConversationMigratedOnQueue(
         id: Conversation.ID,
         area: any DataArea,
-        storage: Storage,
+        legacyReader: any LegacyDatabaseReading,
         localModels: [String: String],
     ) throws -> SingleConversationMigrationOutcome {
         guard ConversationSessionManager.usesConversationFile() else { return .notFoundInLegacyDB }
@@ -674,7 +682,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             let outcome = try DataAreaMigrationOrchestrator.migrateSingleConversationOnQueue(
                 id: id,
                 area: area,
-                storage: storage,
+                legacyReader: legacyReader,
                 migrationStateURL: stateURL,
                 localModels: localModels,
                 reconciler: reconciler,
@@ -760,6 +768,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
             }
             if !result.stoppedEarly {
+                closeLegacyReaderIfMigrationComplete(result.state, for: area)
                 publishProgress(MigrationProgress(
                     phase: .completed,
                     completed: result.conversationsMigrated,
@@ -846,6 +855,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
             }
             if !result.stoppedEarly {
+                closeLegacyReaderIfMigrationComplete(result.state, for: area)
                 let doneCount = state.withLock { $0.updatedConversationCount }
                 publishProgress(MigrationProgress(
                     phase: .completed,
@@ -944,6 +954,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             fallback.conversationsCompleted = true
             applyStateSnapshot(fallback, for: area)
         }
+        legacyDB.close()
         publishProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0))
     }
 
@@ -1019,7 +1030,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onProgress = nil
         }
         return DataAreaMigrationOrchestrator(
-            storage: sdb,
+            legacyReader: legacyDB,
             area: area,
             migrationStateURL: migrationStateURL,
             secretStore: secretStore,
@@ -1032,6 +1043,17 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
         )
+    }
+
+    /// Releases the read-only legacy SQLite handle and any temporary WAL snapshot once Phase 1 & Phase 2 finish
+    /// cleanly with zero remaining failed items.
+    private func closeLegacyReaderIfMigrationComplete(_ migrationState: MigrationState, for area: any DataArea) {
+        guard migrationState.matchesAreaIdentity(area.identity),
+              migrationState.smallFilesCompleted,
+              migrationState.conversationsCompleted,
+              migrationState.failedItems.isEmpty
+        else { return }
+        legacyDB.close()
     }
 
     private func applyStateSnapshot(_ migrationState: MigrationState, for area: any DataArea) {

@@ -176,7 +176,7 @@ public extension FDConvStore {
     static func describe(
         _ change: ConversationInfo, iconPicture: Data? = nil, conversationId: String, creation: Date,
         packagePath: String? = nil, root: @autoclosure @escaping @Sendable () throws -> URL,
-        storage: Storage? = nil, localModels: [String: String] = [:], createIfMissing: Bool = true,
+        storage: (any LegacyDatabaseReading)? = nil, localModels: [String: String] = [:], createIfMissing: Bool = true,
         completion: (@Sendable (Error?) -> Void)? = nil,
     ) {
         guard !change.isEmpty else {
@@ -271,8 +271,8 @@ public extension FDConvStore {
     }
 }
 
-/// The database handed to the conversation's queue with the work that converts its rows (read only there).
+/// The legacy database reader handed to the conversation's queue with the work that converts its rows (read only there).
 private final class UncheckedStorage: @unchecked Sendable {
-    let storage: Storage?
-    init(_ storage: Storage?) { self.storage = storage }
+    let storage: (any LegacyDatabaseReading)?
+    init(_ storage: (any LegacyDatabaseReading)?) { self.storage = storage }
 }

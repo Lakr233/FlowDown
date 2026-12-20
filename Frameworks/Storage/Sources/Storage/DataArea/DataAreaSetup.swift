@@ -162,7 +162,7 @@ public struct DataAreaEnvironment: Equatable, Sendable {
     public var ubiquityContainer: URL?
     /// The iCloud account's identity token, archived; nil when signed out.
     public var ubiquityIdentityToken: Data?
-    /// The user's sync setting (`SyncEngine.syncEnabledDefaultsKey`): on in 5.x → iCloud, off → this device only.
+    /// The user's sync setting (`SyncSettings.syncEnabledDefaultsKey`): on in 5.x → iCloud, off → this device only.
     public var syncEnabled: Bool
     public var isDebug: Bool
 
@@ -184,7 +184,7 @@ public struct DataAreaEnvironment: Equatable, Sendable {
     /// the container lookups.
     public static func current(
         containerIdentifier: String,
-        syncEnabled: Bool = SyncEngine.isSyncEnabled,
+        syncEnabled: Bool = SyncSettings.isSyncEnabled,
         isDebug: Bool = isDebugBuild,
         identityToken: () -> Data? = archivedIdentityToken,
         containerURL: (String) -> URL? = { FileManager.default.url(forUbiquityContainerIdentifier: $0) },

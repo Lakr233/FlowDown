@@ -17,9 +17,15 @@ extension Database: StorageExecutor {}
 public class Storage {
     private static let DeviceIDKey = "FlowdownStorageDeviceId"
     private static let cachedDeviceId = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static let wcdbOpenCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
     // WCDB's C++ BaseBinding index map is not thread-safe during concurrent createTable calls.
     static let schemaSetupLock = OSAllocatedUnfairLock()
     private static var instance: Storage?
+
+    /// Total WCDB `Database` instances opened by `Storage` in this process (6.0 0-WCDB-open verification & diagnostics).
+    public static var wcdbOpenCount: Int {
+        wcdbOpenCounter.withLock { $0 }
+    }
 
     /// Soft-deleted rows are physically purged after 30 days.
     static let DeleteAfterDuration: TimeInterval = 60 * 60 * 24 * 30
@@ -151,6 +157,8 @@ public class Storage {
         migrations = DBMigrations.all(deviceId: Storage.deviceId, includeV0ToV1: existsDatabaseFile, requiresDataMigration: existsDatabaseFile)
         initVersion = existsDatabaseFile ? .Version0 : .Version1
 
+        Self.wcdbOpenCounter.withLock { $0 += 1 }
+
         if readOnly {
             if existsDatabaseFile {
                 db = Database(at: databaseLocation, readOnly: true)
@@ -227,6 +235,12 @@ public class Storage {
     private func currentVersion() throws -> DBVersion {
         guard let result = try db.getValue(from: StatementPragma().pragma(.userVersion)) else { return initVersion }
         return DBVersion(rawValue: result.intValue) ?? initVersion
+    }
+
+    /// Releases read-only WCDB handles when 6.0 migration or reset finishes; no-op for read-write 5.x/test storage.
+    public func close() {
+        guard isReadOnly else { return }
+        db.close()
     }
 
     public func reset() {

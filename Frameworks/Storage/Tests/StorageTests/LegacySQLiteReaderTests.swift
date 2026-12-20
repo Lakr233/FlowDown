@@ -878,6 +878,89 @@ struct LegacySQLiteReaderTests {
     }
 
     @Test
+    func `read-only 0o444 WAL files in 0o555 directory trigger private snapshot recovery fallback without touching originals`() throws {
+        try StorageTestSupport.withTemporaryDirectory { root in
+            let writerDir = root.appendingPathComponent("WALReadOnlyFilesWriter", isDirectory: true)
+            let roDir = root.appendingPathComponent("WALReadOnlyFilesRO", isDirectory: true)
+            try FileManager.default.createDirectory(at: writerDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+
+            let seedIds = try Self.seedRichV8Database(in: writerDir)
+            let writerDB = writerDir.appendingPathComponent("database.db")
+
+            var writeHandle: OpaquePointer?
+            #expect(sqlite3_open_v2(writerDB.path, &writeHandle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            let db = try #require(writeHandle)
+            let walConvId = "eeee1111-eeee-4eee-8eee-eeeeeeeeeeee"
+            let walMsgId = "e1111111-1111-4111-8111-111111111111"
+
+            func execOnOpen(_ sql: String) throws {
+                var err: UnsafeMutablePointer<CChar>?
+                let rc = sqlite3_exec(db, sql, nil, nil, &err)
+                if rc != SQLITE_OK {
+                    let msg = err.map { String(cString: $0) } ?? "rc=\(rc)"
+                    if let err { sqlite3_free(err) }
+                    throw NSError(domain: "WALReadOnlyFilesTest", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
+                }
+            }
+
+            try execOnOpen("PRAGMA journal_mode = WAL")
+            try execOnOpen("PRAGMA wal_autocheckpoint = 0")
+            try execOnOpen("PRAGMA wal_checkpoint(TRUNCATE)")
+            try execOnOpen("INSERT INTO Conversation (objectId, deviceId, title, creation, icon, isFavorite, shouldAutoRename, modelId, removed, modified) VALUES ('\(walConvId)', 'dev-ro-wal', 'Read-Only 0444 WAL Chat', 1765000600.0, X'', 0, 1, NULL, 0, 1765000605.0)")
+            try execOnOpen("INSERT INTO Message (objectId, deviceId, conversationId, creation, role, thinkingDuration, reasoningContent, isThinkingFold, document, documentNodes, webSearchStatus, toolStatus, removed, modified, metadata) VALUES ('\(walMsgId)', 'dev-ro-wal', '\(walConvId)', 1765000601.0, 'assistant', 0, '', 0, 'Recovered from 0444 WAL copy!', X'', X'', X'', 0, 1765000601.0, NULL)")
+
+            let roDB = roDir.appendingPathComponent("database.db")
+            let roWAL = roDir.appendingPathComponent("database.db-wal")
+            try FileManager.default.copyItem(at: writerDB, to: roDB)
+            try FileManager.default.copyItem(atPath: writerDB.path + "-wal", toPath: roWAL.path)
+            sqlite3_close_v2(db)
+
+            let walAttrs = try FileManager.default.attributesOfItem(atPath: roWAL.path)
+            #expect(((walAttrs[.size] as? NSNumber)?.int64Value ?? 0) > 0)
+
+            let beforeDigests = try Self.directoryDigests(of: roDir)
+
+            // Mark BOTH database.db and database.db-wal as 0o444 read-only inside a 0o555 read-only directory.
+            // `FileManager.copyItem` preserves 0o444 on the private snapshot copy, so initial read-only probing
+            // hits SQLite's read-only WAL recovery error and exercises the private snapshot RW recovery fallback.
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: roDB.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: roWAL.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: roDB.path)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: roWAL.path)
+            }
+
+            let reader = LegacySQLiteReader(databaseDir: roDir)
+            let summaries = try reader.legacyAllConversationSummaries()
+            #expect(reader.usedSnapshotCopy)
+            #expect(reader.isOpen)
+            let snapshotDir = try #require(reader.activeSnapshotDirectoryURL)
+            #expect(FileManager.default.fileExists(atPath: snapshotDir.path))
+
+            let summaryIds = Set(summaries.map(\.objectId))
+            #expect(summaryIds.contains(seedIds.convActiveId))
+            #expect(summaryIds.contains(walConvId))
+
+            let walSnap = try #require(try reader.legacyConversationSnapshot(identifier: walConvId))
+            #expect(walSnap.conversation.title == "Read-Only 0444 WAL Chat")
+            #expect(walSnap.messages.map(\.document) == ["Recovered from 0444 WAL copy!"])
+
+            // Original 0o444 files and 0o555 directory stayed 100% untouched (zero -shm created, identical SHA-256).
+            #expect(try FileManager.default.contentsOfDirectory(atPath: roDir.path).sorted() == ["database.db", "database.db-wal"])
+            #expect(try Self.directoryDigests(of: roDir) == beforeDigests)
+
+            // Closing the reader releases the handle and deletes the private temp snapshot directory.
+            reader.close()
+            #expect(!reader.isOpen)
+            #expect(reader.activeSnapshotDirectoryURL == nil)
+            #expect(!FileManager.default.fileExists(atPath: snapshotDir.path))
+        }
+    }
+
+    @Test
     func `hot rollback journal recovers cleanly on private snapshot without touching original directory`() throws {
         try StorageTestSupport.withTemporaryDirectory { root in
             let writerDir = root.appendingPathComponent("JournalWriter", isDirectory: true)
@@ -1080,5 +1163,162 @@ struct LegacySQLiteReaderTests {
             }
             try await group.waitForAll()
         }
+    }
+
+    // MARK: 8. Message Texts, Activity, Attachment Names & SyncSettings Decoupling (PR 3)
+
+    @Test
+    func `listMessageTexts, messageActivity, and attachmentNames match WCDB Storage with HiddenReplyFilter`() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LegacySQLiteTextParity-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let filter = HiddenReplyFilter(
+            failurePrefix: "[FlowDown Error]",
+            placeholders: ["Thinking finished without output any content."],
+        )
+
+        let convId: String
+        let msgUserId: String
+        let msgImageOnlyId: String
+        do {
+            let storage = try Storage.makeForTesting(databaseDir: root)
+            defer { storage.db.close() }
+
+            let conv = storage.conversationMake { $0.update(\.title, to: "Parity Text Chat") }
+            convId = conv.id
+
+            let user = storage.makeMessage(with: conv.id) {
+                $0.update(\.role, to: .user)
+                $0.update(\.document, to: "Question with files")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1))
+            }
+            msgUserId = user.objectId
+            _ = storage.attachmentMake(with: user.objectId) {
+                $0.update(\.type, to: "document")
+                $0.update(\.name, to: "notes.txt")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1.1))
+            }
+            _ = storage.attachmentMake(with: user.objectId) {
+                $0.update(\.type, to: "image")
+                $0.update(\.name, to: "   ")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1.2))
+            }
+            let removedAtt = storage.attachmentMake(with: user.objectId) {
+                $0.update(\.type, to: "document")
+                $0.update(\.name, to: "deleted.txt")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(1.3))
+            }
+            try storage.db.update(
+                table: Attachment.tableName,
+                on: [Attachment.Properties.removed],
+                with: [true],
+                where: Attachment.Properties.objectId == removedAtt.objectId,
+            )
+
+            _ = storage.makeMessage(with: conv.id) {
+                $0.update(\.role, to: .assistant)
+                $0.update(\.document, to: "Thinking finished without output any content.")
+                $0.update(\.reasoningContent, to: "Deep thought process")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(2))
+            }
+            _ = storage.makeMessage(with: conv.id) {
+                $0.update(\.role, to: .assistant)
+                $0.update(\.document, to: "[FlowDown Error] HTTP 503")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(3))
+            }
+            let imageOnly = storage.makeMessage(with: conv.id) {
+                $0.update(\.role, to: .assistant)
+                $0.update(\.document, to: "   ")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(4))
+            }
+            msgImageOnlyId = imageOnly.objectId
+            _ = storage.attachmentMake(with: imageOnly.objectId) {
+                $0.update(\.type, to: "image")
+                $0.update(\.name, to: "chart.png")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(4.1))
+            }
+            _ = storage.makeMessage(with: conv.id) {
+                $0.update(\.role, to: .assistant)
+                $0.update(\.document, to: "Final answer")
+                $0.update(\.reasoningContent, to: "Summary thought")
+                $0.update(\.creation, to: Self.baseDate.addingTimeInterval(5))
+            }
+            _ = storage.makeMessage(with: conv.id) {
+                $0.update(\.role, to: .system)
+                $0.update(\.document, to: "System prompt")
+                $0.update(\.creation, to: Self.baseDate)
+            }
+        }
+        try Self.execSQLite(["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA journal_mode = DELETE"], at: root.appendingPathComponent("database.db"))
+
+        let wcdb = try Storage.makeForTesting(databaseDir: root, readOnly: true)
+        defer { wcdb.closeForTesting() }
+
+        let wcdbOpensBefore = Storage.wcdbOpenCount
+        let reader = LegacySQLiteReader(databaseDir: root)
+        defer { reader.close() }
+
+        let roles: Set<Message.Role> = [.user, .assistant]
+        for includesReasoning in [false, true] {
+            for hiding: HiddenReplyFilter? in [nil, filter] {
+                let expected = wcdb.listMessageTexts(within: convId, roles: roles, includesReasoning: includesReasoning, hiding: hiding)
+                let actual = reader.listMessageTexts(within: convId, roles: roles, includesReasoning: includesReasoning, hiding: hiding)
+                #expect(actual == expected, "listMessageTexts parity (reasoning=\(includesReasoning), filtered=\(hiding != nil))")
+            }
+        }
+        for hiding: HiddenReplyFilter? in [nil, filter] {
+            let expected = wcdb.messageActivity(roles: roles, hiding: hiding)
+            let actual = reader.messageActivity(roles: roles, hiding: hiding)
+            #expect(actual == expected, "messageActivity parity (filtered=\(hiding != nil))")
+        }
+        let expectedNames = wcdb.attachmentNames(forMessages: [msgUserId, msgImageOnlyId])
+        let actualNames = reader.attachmentNames(forMessages: [msgUserId, msgImageOnlyId])
+        #expect(actualNames == expectedNames)
+        #expect(actualNames[msgUserId] == ["notes.txt", "image"])
+        #expect(actualNames[msgImageOnlyId] == ["chart.png"])
+
+        // Zero additional WCDB opens occurred while querying via LegacySQLiteReader.
+        #expect(Storage.wcdbOpenCount == wcdbOpensBefore)
+    }
+
+    @Test
+    func `SyncSettings preserves 5.x UserDefaults key and decouples LegacyCloudKitPuller from SyncEngine and UploadQueue`() {
+        let original = UserDefaults.standard.object(forKey: SyncSettings.syncEnabledDefaultsKey)
+        defer {
+            if let original {
+                UserDefaults.standard.set(original, forKey: SyncSettings.syncEnabledDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: SyncSettings.syncEnabledDefaultsKey)
+            }
+        }
+
+        #expect(SyncSettings.syncEnabledDefaultsKey == "com.flowdown.storage.sync.manually.enabled")
+        #expect(SyncEngine.syncEnabledDefaultsKey == SyncSettings.syncEnabledDefaultsKey)
+        #expect(SyncSettings.retiredTables == ["Memory"])
+        #expect(SyncEngine.retiredTables == SyncSettings.retiredTables)
+        #expect(SyncSettings.isCloudSyncSupported == SyncEngine.isCloudSyncSupported)
+
+        SyncSettings.setSyncEnabled(true)
+        #expect(UserDefaults.standard.bool(forKey: "com.flowdown.storage.sync.manually.enabled") == true)
+        #expect(SyncEngine.isSyncEnabled == true)
+        SyncEngine.setSyncEnabled(false)
+        #expect(SyncSettings.isSyncEnabled == false)
+
+        let parsed = SyncSettings.parseCKRecordID("11111111-1111-4111-8111-111111111111:Conversation")
+        #expect(parsed?.objectId == "11111111-1111-4111-8111-111111111111")
+        #expect(parsed?.tableName == "Conversation")
+        let uploadParsed = UploadQueue.parseCKRecordID("11111111-1111-4111-8111-111111111111:Conversation")
+        #expect(uploadParsed?.objectId == parsed?.objectId && uploadParsed?.tableName == parsed?.tableName)
+        #expect(SyncSettings.parseCKRecordID("invalid-without-separator") == nil)
+        #expect(SyncSettings.parseCKRecordID("too:many:colons") == nil)
+
+        let deletedKey = LegacyDeletedRecordKey(recordName: "obj-1:CloudModel")
+        #expect(deletedKey == LegacyDeletedRecordKey(tableName: "CloudModel", objectId: "obj-1"))
+        let delta = LegacyCloudKitRecordDecoder.decode(
+            records: [],
+            deletedRecordNames: ["obj-1:CloudModel", "mem-1:Memory", "malformed"],
+        )
+        #expect(delta.deletedRecordKeys == [LegacyDeletedRecordKey(tableName: "CloudModel", objectId: "obj-1")])
     }
 }

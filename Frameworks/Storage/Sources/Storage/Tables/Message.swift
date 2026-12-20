@@ -50,6 +50,12 @@ public final class Message: Identifiable, Codable, Equatable, Hashable, TableNam
     }
 
     public init(deviceId: String) { self.deviceId = deviceId }
+
+    public convenience init(deviceId: String, conversationId: Conversation.ID) {
+        self.init(deviceId: deviceId)
+        self.conversationId = conversationId
+    }
+
     public func markModified(_ date: Date = .now) { modified = date }
 
     package func clearContentForExport() {

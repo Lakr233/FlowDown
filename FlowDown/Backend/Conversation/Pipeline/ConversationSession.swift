@@ -343,10 +343,10 @@ final class ConversationSession: Identifiable {
     func appendNewMessage(role: Message.Role, _ block: Storage.MessageMakeInitDataBlock? = nil) -> Message {
         if let engine { return engine.appendRow(role: role, block) }
         if isReadOnlyMigrationFallback {
-            return sdb.makeMessage(with: id, skipSave: true) {
-                block?($0)
-                $0.update(\.role, to: role)
-            }
+            let message = Message(deviceId: Storage.deviceId, conversationId: id)
+            block?(message)
+            message.update(\.role, to: role)
+            return message
         }
         let message = sdb.makeMessage(with: id) {
             block?($0)
@@ -412,11 +412,12 @@ final class ConversationSession: Identifiable {
         assert(Thread.isMainThread, "refreshContentsFromDatabase must be called on main thread for UI coherence")
         if let engine { return engine.reload() }
         changeAttachments { $0.removeAll() }
-        var loadedMessages = sdb.listMessages(within: id)
+        let reader: any LegacyDatabaseReading = isReadOnlyMigrationFallback ? legacyDB : sdb
+        var loadedMessages = reader.listMessages(within: id)
         if isReadOnlyMigrationFallback, loadedMessages.isEmpty {
             let lower = id.lowercased()
-            if let dbId = sdb.conversationList().first(where: { $0.id.lowercased() == lower })?.id, dbId != id {
-                loadedMessages = sdb.listMessages(within: dbId)
+            if let dbId = reader.conversationList().first(where: { $0.id.lowercased() == lower })?.id, dbId != id {
+                loadedMessages = reader.listMessages(within: dbId)
             }
         }
         messages = loadedMessages
@@ -424,7 +425,7 @@ final class ConversationSession: Identifiable {
         var interrupted: [Message] = []
         var loaded: [Message.ID: [Attachment]] = [:]
         for message in messages {
-            let list = sdb.attachment(for: message.objectId)
+            let list = reader.attachment(for: message.objectId)
             if !list.isEmpty { loaded[message.objectId] = list }
             if !message.reasoningContent.isEmpty, message.document.nilIfEmpty == nil {
                 message.update(\.document, to: String(localized: "Empty message."))

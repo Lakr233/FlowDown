@@ -45,7 +45,7 @@ enum FDConvDataArea {
     }
 
     /// Returns the current environment off-main using `environmentProvider`.
-    static func currentEnvironment(syncEnabled: Bool = SyncEngine.isSyncEnabled) -> DataAreaEnvironment {
+    static func currentEnvironment(syncEnabled: Bool = SyncSettings.isSyncEnabled) -> DataAreaEnvironment {
         let provider = state.withLock { $0.environmentProvider }
         return provider(syncEnabled)
     }
@@ -101,7 +101,7 @@ enum FDConvDataArea {
                 let (envProvider, dirProvider, versionsFactory) = state.withLock {
                     ($0.environmentProvider, $0.directoriesProvider, $0.versionProviderFactory)
                 }
-                let environment = envProvider(SyncEngine.isSyncEnabled)
+                let environment = envProvider(SyncSettings.isSyncEnabled)
                 let directories = try dirProvider()
                 let result: DataAreaSetup.Result
                 do {
@@ -139,7 +139,7 @@ enum FDConvDataArea {
                 let (envProvider, dirProvider, versionsFactory, previousArea) = state.withLock {
                     ($0.environmentProvider, $0.directoriesProvider, $0.versionProviderFactory, $0.opened?.area)
                 }
-                let resolvedEnvironment = environment ?? envProvider(SyncEngine.isSyncEnabled)
+                let resolvedEnvironment = environment ?? envProvider(SyncSettings.isSyncEnabled)
                 let resolvedDirectories = try directories ?? dirProvider()
                 let result: DataAreaSetup.Result
                 do {

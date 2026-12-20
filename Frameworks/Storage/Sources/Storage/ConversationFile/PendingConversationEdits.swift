@@ -200,7 +200,7 @@ public enum PendingConversationEdits {
         conversationId: String,
         packagePath: String,
         root: URL,
-        storage: Storage? = nil,
+        storage: (any LegacyDatabaseReading)? = nil,
         localModels: [String: String] = [:],
     ) throws -> Bool {
         let id = conversationId.lowercased()

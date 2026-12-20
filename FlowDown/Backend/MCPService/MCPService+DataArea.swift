@@ -269,7 +269,7 @@ extension MCPService {
             || (ConversationSessionManager.usesConversationFile()
                 && (FDConvSession.rootState() == .opening
                     || FDConvSession.rootState() == .unavailable
-                    || sdb.isReadOnly))
+                    || legacyDB.isReadOnly))
     }
 
     /// Keychain secrets store used by `MCPService` (injectable for fake-Keychain testing).
@@ -371,7 +371,7 @@ extension MCPService {
         var mergedByLowerId: [String: ModelContextServer] = [:]
         // Pre-6.0 DB overlay (retired once Phase 1 small-file migration completes for `area`; Ato 5817 item 2).
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) {
-            for row in sdb.modelContextServerList() {
+            for row in legacyDB.modelContextServerList() {
                 let key = row.objectId.lowercased()
                 guard !key.isEmpty, !snapshot.deletedIds.contains(key) else { continue }
                 if let rt = snapshot.runtimeStatus[key] {
@@ -425,7 +425,7 @@ extension MCPService {
             )
         }
         guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
-              let row = sdb.modelContextServerWith(identifier)
+              let row = legacyDB.modelContextServerWith(identifier)
         else { return nil }
         if let rt = lookup.runtime {
             return row.clone(
@@ -613,7 +613,7 @@ extension MCPService {
             )
         } else {
             guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
-                  let row = sdb.modelContextServerWith(identifier)
+                  let row = legacyDB.modelContextServerWith(identifier)
             else { return }
             liveHeader = nil
             if let rt = lookup.runtime {

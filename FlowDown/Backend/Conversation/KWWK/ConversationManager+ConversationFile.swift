@@ -62,7 +62,7 @@ extension ConversationManager {
         }
         // Step 2's folder (no data area: tests): the original's store, waited for as before (an engine still opening has
         // none yet: the file is opened here, after its opening on the conversation's queue).
-        guard !sdb.isReadOnly else {
+        guard !legacyDB.isReadOnly else {
             Logger.app.errorFile("[KWWK] duplicate: legacy database is read-only without a registered data area; refusing copy of \(identifier)")
             return .failed
         }
