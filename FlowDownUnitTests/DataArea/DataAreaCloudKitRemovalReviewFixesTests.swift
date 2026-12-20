@@ -18,9 +18,9 @@ import WCDBSwift
 ///    - `ConversationManager.createNewConversation` returns a non-persisted placeholder without hitting `preconditionFailure`
 ///      and writes zero SQL to `sdb`; `editConversation`, `duplicateConversation`, `deleteConversation`, and all 3 small-file
 ///      managers (`ModelManager`, `MCPService`, `ChatTemplateManager`) write zero SQL to `sdb` under `.unavailable`.
-/// 2. M1 + L1: 6.0 hides "Try Recovering Database" in `DataControlController`, `DataMaintenance.recoverDatabase` neither
-///    writes the scheduled recovery key nor terminates on 6.0 / read-only `Storage` (preserving 5.x switch-off behavior),
-///    and `isBenignLegacyCloudKitDeleteError` accepts `.badContainer` and `.accountTemporarilyUnavailable`.
+/// 2. M1: 6.0 hides "Try Recovering Database" in `DataControlController`, `DataMaintenance.recoverDatabase` neither
+///    writes the scheduled recovery key nor terminates on 6.0 / read-only `Storage`, and 5.x switch-off preserves
+///    recovery and legacy CloudKit zone deletion (while 6.0 `deleteICloudData` performs zero CloudKit deletions).
 /// 3. M2: Older 5.x (V4, missing `ChatTemplateRecord` and `ConversationSummary` tables) migrates cleanly under read-only
 ///    mode with byte-for-byte unchanged `database.db`, while genuinely corrupt `database.db` files still throw explicit errors.
 /// Every data-area test ends with `DataAreaSandbox.finish`.
@@ -442,19 +442,13 @@ struct DataAreaCloudKitRemovalReviewFixesTests {
             #expect(recovery.scheduledName == "Objects+Recovery+1700000000.db")
             #expect(terminatedCount.withLock { $0 } == 1)
 
-            // L1: `.badContainer` and `.accountTemporarilyUnavailable` (including inside `.partialFailure`) are benign.
-            #expect(DataMaintenance.isBenignLegacyCloudKitDeleteError(CKError(.badContainer)))
-            #expect(DataMaintenance.isBenignLegacyCloudKitDeleteError(CKError(.accountTemporarilyUnavailable)))
-            let partialBenign = CKError(
-                .partialFailure,
-                userInfo: [
-                    CKPartialErrorsByItemIDKey: [
-                        LegacyCloudKitPuller.zoneID: CKError(.accountTemporarilyUnavailable),
-                    ],
-                ],
-            )
-            #expect(DataMaintenance.isBenignLegacyCloudKitDeleteError(partialBenign))
-            #expect(!DataMaintenance.isBenignLegacyCloudKitDeleteError(CKError(.networkFailure)))
+            // 5.x switch OFF still routes `deleteICloudData` to legacy CloudKit zone deletion.
+            let legacyDeleteCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+            DataMaintenance.legacyCloudKitDeleteHandler = { _ in
+                legacyDeleteCalls.withLock { $0 += 1 }
+            }
+            try await DataMaintenance.deleteICloudData(timeout: .seconds(5))
+            #expect(legacyDeleteCalls.withLock { $0 } == 1)
 
             await harness.restore()
         } catch {

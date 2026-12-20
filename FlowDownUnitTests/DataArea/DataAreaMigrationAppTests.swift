@@ -7,6 +7,7 @@ import os
 @testable import Storage
 import Testing
 import UIKit
+import WCDBSwift
 
 /// Step 3, commit 7 (App-level migration orchestrator, launch sequencing, mid-migration actions, & upgrade UX tests):
 /// 1. Phase 1 before Phase 2 (Ato Q4 #1) + retirement of temporary read-only `sdb` overlays once each phase completes
@@ -386,6 +387,64 @@ struct DataAreaMigrationAppTests {
                 }
                 #expect(ConversationManager.shared.conversations.value.count == 3)
                 #expect(Array(ConversationManager.shared.conversations.value.keys) == idsBeforePhase2Complete)
+            } catch {
+                DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    @Test @MainActor
+    func `same-millisecond legacy rows preserve deterministic order across on-demand and Phase 2 migration`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-ms-tie-order") { sandbox in
+            let harness = AppTestHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configureSandbox(sandbox, secretStore: secretStore)
+
+                // Seed 3 rows inside the EXACT same integer millisecond where sub-millisecond creation order
+                // disagrees with lexicographical UUID order (`aaa` < `bbb` < `zzz`, while `zzz` has the largest
+                // sub-ms fraction). Before the millisecond-precision sort fix in `ConversationFileList.merging`,
+                // unmigrated sdb rows sorted `[zzz, bbb, aaa]` and flipped to `[aaa, bbb, zzz]` once migrated to `.fdconv`.
+                let sameMsBase = Date(timeIntervalSince1970: 1_765_500_123.456)
+                let specs: [(id: String, subMs: TimeInterval, title: String)] = [
+                    ("11111111-1111-4111-8111-111111111111", 0.0001, "Tie A"),
+                    ("88888888-8888-4888-8888-888888888888", 0.0002, "Tie B"),
+                    ("FFFFFFFF-FFFF-4FFF-8FFF-FFFFFFFFFFFF", 0.0004, "Tie Z"),
+                ]
+                for spec in specs {
+                    let conv = Conversation(deviceId: Storage.deviceId)
+                    conv.update(\.objectId, to: spec.id)
+                    conv.update(\.title, to: spec.title)
+                    let ts = sameMsBase.addingTimeInterval(spec.subMs)
+                    conv.update(\.creation, to: ts)
+                    conv.markModified(ts)
+                    try sdb.db.insert(conv, intoTable: Conversation.tableName)
+                }
+                let expectedOrder = specs.map { $0.id.lowercased() }
+
+                DataAreaMigrationCoordinator.shared.pausesBeforePhase2ForTesting = true
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+
+                #expect(Array(ConversationManager.shared.conversations.value.keys) == expectedOrder)
+
+                // Migrate only the middle row on-demand -> mixed `.fdconv` + `sdb` list stays identical.
+                _ = try await DataAreaMigrationCoordinator.shared.ensureConversationMigrated(id: specs[1].id)
+                await DataAreaQueue.drainAllQueues()
+                ConversationManager.shared.scanAll()
+                #expect(Array(ConversationManager.shared.conversations.value.keys) == expectedOrder)
+
+                // Complete Phase 2 -> all 3 rows in `.fdconv` + `index.sqlite` keep exact same order.
+                DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                #expect(Array(ConversationManager.shared.conversations.value.keys) == expectedOrder)
             } catch {
                 DataAreaMigrationCoordinator.shared.resumePausedPhase2ForTesting()
                 await harness.restore()

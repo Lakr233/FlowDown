@@ -1,0 +1,155 @@
+import AlertController
+import Storage
+import UIKit
+
+@MainActor
+final class MigrationFlow {
+    enum Entry: Equatable {
+        case intro
+        case progress
+        case reimport
+    }
+
+    private static weak var activeFlow: MigrationFlow?
+
+    private weak var navigation: UINavigationController?
+    private weak var container: UIViewController?
+    private let entry: Entry
+    private var finished = false
+
+    #if DEBUG
+        private let previewSnapshot: MigrationFlowSnapshot?
+        init(entry: Entry, previewSnapshot: MigrationFlowSnapshot? = nil) {
+            self.entry = entry
+            self.previewSnapshot = previewSnapshot
+        }
+    #else
+        init(entry: Entry) {
+            self.entry = entry
+        }
+    #endif
+
+    static var isPresenting: Bool {
+        activeFlow?.container?.presentingViewController != nil
+    }
+
+    @discardableResult
+    static func present(from presenter: UIViewController, entry: Entry) -> MigrationFlow? {
+        guard activeFlow?.container?.presentingViewController == nil else { return activeFlow }
+        if entry == .reimport {
+            DataAreaMigrationCoordinator.shared.prepareForReimport()
+        }
+        let flow = MigrationFlow(entry: entry)
+        flow.presentModally(from: presenter, root: flow.makeRootController())
+        if entry == .reimport {
+            Task {
+                await DataAreaMigrationCoordinator.shared.retryFromFlow(isReimport: true)
+            }
+        }
+        return flow
+    }
+
+    #if DEBUG
+        @discardableResult
+        static func presentPreview(from presenter: UIViewController, scenario: MigrationFlowPreviewScenario) -> MigrationFlow {
+            let entry: Entry = scenario == .intro ? .intro : .progress
+            let flow = MigrationFlow(entry: entry, previewSnapshot: scenario.snapshot)
+            flow.presentModally(from: presenter, root: flow.makeRootController())
+            return flow
+        }
+    #endif
+
+    private func makeRootController() -> UIViewController {
+        switch entry {
+        case .intro:
+            return MigrationIntroPage(flow: self)
+        case .progress, .reimport:
+            #if DEBUG
+                return MigrationProgressPage(flow: self, isReimport: entry == .reimport, previewSnapshot: previewSnapshot)
+            #else
+                return MigrationProgressPage(flow: self, isReimport: entry == .reimport)
+            #endif
+        }
+    }
+
+    private func presentModally(from presenter: UIViewController, root: UIViewController) {
+        let nav = WelcomeNavigationController(rootViewController: root).with {
+            $0.isModalInPresentation = true
+            $0.navigationBar.prefersLargeTitles = false
+            $0.view.backgroundColor = WelcomeFlow.groupedBackground
+            $0.view.tintColor = .accent
+            $0.navigationBar.tintColor = .accent
+        }
+        navigation = nav
+        #if targetEnvironment(macCatalyst)
+            let container = AlertBaseController(
+                rootViewController: nav,
+                preferredWidth: WelcomeFlow.preferredSize.width,
+                preferredHeight: WelcomeFlow.preferredSize.height,
+            ).with {
+                $0.shouldDismissWhenTappedAround = false
+                $0.shouldDismissWhenEscapeKeyPressed = false
+                $0.isModalInPresentation = true
+            }
+        #else
+            let container: UIViewController = nav
+            nav.modalTransitionStyle = .coverVertical
+            nav.modalPresentationStyle = .formSheet
+            nav.preferredContentSize = WelcomeFlow.preferredSize
+        #endif
+        self.container = container
+        Self.activeFlow = self
+        presenter.present(container, animated: !UIAccessibility.isReduceMotionEnabled)
+    }
+
+    func beginMigrationFromIntro() {
+        #if DEBUG
+            if let previewSnapshot {
+                let page = MigrationProgressPage(flow: self, isReimport: false, previewSnapshot: previewSnapshot)
+                pushProgressPage(page)
+                return
+            }
+        #endif
+        let page = MigrationProgressPage(flow: self, isReimport: false)
+        pushProgressPage(page)
+        DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
+    }
+
+    private func pushProgressPage(_ page: MigrationProgressPage) {
+        guard let navigation else { return }
+        let animated = !UIAccessibility.isReduceMotionEnabled
+        navigation.setNavigationBarHidden(false, animated: animated)
+        navigation.pushViewController(page, animated: animated)
+    }
+
+    func dismiss() {
+        guard !finished else { return }
+        finished = true
+        if Self.activeFlow === self { Self.activeFlow = nil }
+        container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+    }
+
+    func performRetryFailedItems() {
+        #if DEBUG
+            if previewSnapshot != nil { return }
+        #endif
+        DataAreaMigrationCoordinator.shared.prepareForRetry(isReimport: false)
+        Task {
+            do {
+                _ = try await DataAreaMigrationCoordinator.shared.retryFailedItems()
+            } catch {
+                Logger.app.errorFile("[MigrationFlow] manual retry failed: \(error)")
+            }
+        }
+    }
+
+    func performTryAgain(isReimport: Bool) {
+        #if DEBUG
+            if previewSnapshot != nil { return }
+        #endif
+        DataAreaMigrationCoordinator.shared.prepareForRetry(isReimport: isReimport)
+        Task {
+            await DataAreaMigrationCoordinator.shared.retryFromFlow(isReimport: isReimport)
+        }
+    }
+}

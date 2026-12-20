@@ -389,7 +389,8 @@ struct DataAreaSettingsReviewFixesTests {
                 #expect(SmallFilesCoordinator.shared.activeArea?.rootURL == localArea.rootURL)
                 #expect(ConversationManager.shared.files.activeReconciler != nil)
 
-                // --- Part B: Mid-way non-benign CloudKit error when `wasUsingICloud == true` recovers active area ---
+                // --- Part B: Mid-way Keychain deletion error when `wasUsingICloud == true` recovers active area
+                //     and NEVER touches legacy 5.x CloudKit ---
                 DataMaintenance.iCloudAreaRootProvider = nil
                 FDConvDataArea.resetForTesting()
                 FDConvDataArea.directoriesProvider = { sandbox.directories }
@@ -408,17 +409,21 @@ struct DataAreaSettingsReviewFixesTests {
                 await ConversationManager.switchDataArea(to: icloudOpened.area)
                 await SmallFilesCoordinator.shared.activate(area: icloudOpened.area, secretStore: secretStore)
 
+                let legacyDeleteCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
                 DataMaintenance.legacyCloudKitDeleteHandler = { _ in
-                    throw CKError(.networkFailure)
+                    legacyDeleteCalled.withLock { $0 = true }
                 }
+                backend.forcedDeleteError = errSecInteractionNotAllowed
 
-                var ckFailed = false
+                var keychainFailed = false
                 do {
                     try await DataMaintenance.deleteICloudData(willReset: true)
-                } catch let ckErr as CKError where ckErr.code == .networkFailure {
-                    ckFailed = true
+                } catch is KeychainError {
+                    keychainFailed = true
                 }
-                #expect(ckFailed)
+                backend.forcedDeleteError = nil
+                #expect(keychainFailed)
+                #expect(legacyDeleteCalled.withLock { $0 } == false)
                 #expect(FDConvDataArea.activeArea?.kind == .iCloud, "active iCloud area must be reopened after mid-way failure")
                 #expect(SmallFilesCoordinator.shared.activeArea?.kind == .iCloud, "SmallFilesCoordinator must be reactivated")
                 #expect(ConversationManager.shared.files.activeReconciler != nil, "reconciler must be restarted")
@@ -432,7 +437,6 @@ struct DataAreaSettingsReviewFixesTests {
                 #expect(ConversationManager.shared.conversations.value[recoveredChat.id]?.title == "After Recovery Chat")
 
                 // --- Part C: Mid-way file deletion error when `wasUsingICloud == true` recovers active area & keeps data ---
-                DataMaintenance.legacyCloudKitDeleteHandler = { _ in }
                 let lockedContainer = sandbox.folder.appendingPathComponent("locked-container", isDirectory: true)
                 try FileManager.default.createDirectory(at: lockedContainer, withIntermediateDirectories: true)
                 defer { _ = chmod(lockedContainer.path, 0o755) }

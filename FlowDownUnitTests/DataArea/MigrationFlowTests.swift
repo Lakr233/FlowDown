@@ -1,0 +1,628 @@
+import Combine
+@preconcurrency @testable import FlowDown
+import Foundation
+import os
+@testable import Storage
+import Testing
+import UIKit
+
+@Suite(.serialized, .globalAppState)
+struct MigrationFlowTests {
+    typealias Sandbox = DataAreaSandbox
+
+    private static func allLabels(in view: UIView) -> [UILabel] {
+        var result: [UILabel] = []
+        if let label = view as? UILabel { result.append(label) }
+        for sub in view.subviews {
+            result.append(contentsOf: allLabels(in: sub))
+        }
+        return result
+    }
+
+    @MainActor
+    private static func clearLegacyDBRows() {
+        ChatSelection.shared.select(.none)
+        for conv in sdb.conversationList() { sdb.conversationRemove(conversationWith: conv.id) }
+        for model in sdb.cloudModelList() { sdb.cloudModelRemove(identifier: model.id) }
+        for server in sdb.modelContextServerList() { sdb.modelContextServerRemove(identifier: server.id) }
+        for template in sdb.templateList() { sdb.templateMarkDelete(identifier: template.objectId) }
+    }
+
+    @MainActor
+    private final class CoordinatorHarness {
+        let origSwitch = ConversationSessionManager.usesConversationFile
+        let origRootSource = FDConvSession.packageRootSource
+        let origPrepare = ConversationManager.prepareDataAreaAtLaunch
+        let origSyncEnabled = SyncEngine.isSyncEnabled
+        let origGuide = ConversationManager.shouldShowGuideMessage
+        let origModelSecrets = ModelManager.shared.secretStore
+        let origMCPSecrets = MCPService.shared.secretStore
+        let origMCPFactory = MCPService.shared.connectionFactory
+        let origForbids = DataAreaQueue.forbidsMainThreadWaits
+        let origDelay = DataAreaFiles.coordinationDelay
+        let origThreadProbe = DataAreaFiles.threadProbe
+        let origAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
+
+        init() {
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+        }
+
+        func configure(
+            _ sandbox: Sandbox,
+            secretStore: SecretStore,
+            hasLegacyDB: Bool,
+            syncEnabled: Bool = false,
+        ) {
+            let directories = sandbox.directories
+            FDConvDataArea.resetForTesting()
+            FDConvDataArea.directoriesProvider = { directories }
+            FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
+            FDConvDataArea.environmentProvider = { enabled in
+                DataAreaEnvironment(
+                    ubiquityContainer: nil,
+                    ubiquityIdentityToken: nil,
+                    syncEnabled: enabled,
+                    isDebug: false,
+                )
+            }
+            FDConvSession.packageRootSource = .init(
+                resolve: { try FDConvDataArea.conversationsRoot(switchOn: true) },
+                state: { FDConvDataArea.rootState(switchOn: true) },
+            )
+            ConversationManager.prepareDataAreaAtLaunch = {
+                _ = try FDConvDataArea.prepare()
+            }
+            ConversationSessionManager.usesConversationFile = { true }
+            ConversationManager.shouldShowGuideMessage = false
+            ModelManager.shared.secretStore = secretStore
+            MCPService.shared.secretStore = secretStore
+            MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
+            SyncEngine.setSyncEnabled(syncEnabled)
+            DataAreaMigrationCoordinator.shared.legacyDatabaseExistsProvider = { hasLegacyDB }
+            DataAreaMigrationCoordinator.shared.configurationProvider = {
+                var cfg = DataAreaMigrationOrchestrator.Configuration()
+                cfg.skipLegacyCloudPull = true
+                return cfg
+            }
+        }
+
+        func restore() async {
+            DataAreaFiles.coordinationDelay = origDelay
+            DataAreaFiles.threadProbe = origThreadProbe
+            DataAreaQueue.forbidsMainThreadWaits = origForbids
+            await DataAreaMigrationCoordinator.shared.resetForTesting()
+            ChatSelection.shared.select(.none)
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            await ConversationManager.shared.files.resetAndStopReconciler()
+            await SmallFilesCoordinator.shared.deactivate()
+            await DataAreaQueue.drainAllQueues()
+            FDConvDataArea.resetForTesting()
+            DataAreaSyncStatusMonitor.shared.resetForTesting()
+            DataAreaStorageQuotaTracker.shared.reset()
+            DataMaintenance.resetHooksForTesting()
+
+            SyncEngine.setSyncEnabled(origSyncEnabled)
+            ConversationManager.shouldShowGuideMessage = origGuide
+            ConversationSessionManager.usesConversationFile = origSwitch
+            FDConvSession.packageRootSource = origRootSource
+            ConversationManager.prepareDataAreaAtLaunch = origPrepare
+            ModelManager.shared.secretStore = origModelSecrets
+            MCPService.shared.secretStore = origMCPSecrets
+            MCPService.shared.connectionFactory = origMCPFactory
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = origAutoCreate
+
+            MigrationFlowTests.clearLegacyDBRows()
+            ConversationManager.shared.scanAll()
+            ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+            MCPService.shared.updateFromDatabase()
+            ChatTemplateManager.shared.reloadFromStorage()
+        }
+    }
+
+    // MARK: 1. Trigger Condition Matrix & WelcomeFlow Mutual Exclusion
+
+    @Test
+    func `trigger condition matrix covers clean install, already migrated, switch off, read-only, first upgrade, and crash resume`() {
+        let areaId = "local-area-v1"
+
+        // Switch OFF -> never present
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: false,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: MigrationState(),
+        ) == .notNeeded)
+
+        // Clean 6.0 install (no legacy Objects.db) -> never present
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: false,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: MigrationState(),
+        ) == .notNeeded)
+
+        // Read-only newer-format area -> never present
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: true,
+            areaIdentity: areaId,
+            state: MigrationState(),
+        ) == .notNeeded)
+
+        // Already migrated for active area -> never present
+        var completedState = MigrationState()
+        completedState.targetAreaIdentity = areaId
+        completedState.smallFilesCompleted = true
+        completedState.conversationsCompleted = true
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: completedState,
+        ) == .notNeeded)
+
+        // First upgrade (no state yet) -> Page 1 (.intro)
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: MigrationState(),
+        ) == .intro)
+
+        // First upgrade for a new area identity -> Page 1 (.intro)
+        var otherAreaState = completedState
+        otherAreaState.targetAreaIdentity = "different-area-id"
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: otherAreaState,
+        ) == .intro)
+
+        // Interrupted after Phase 1 (smallFilesCompleted == true, conversationsCompleted == false) -> Page 2 (.resumeProgress)
+        var afterPhase1 = MigrationState()
+        afterPhase1.targetAreaIdentity = areaId
+        afterPhase1.smallFilesCompleted = true
+        afterPhase1.conversationsCompleted = false
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: afterPhase1,
+        ) == .resumeProgress)
+
+        // Interrupted mid-Phase 1 (partial small files checkpoint) -> Page 2 (.resumeProgress)
+        var midPhase1 = MigrationState()
+        midPhase1.targetAreaIdentity = areaId
+        midPhase1.completedSmallFiles["model:abc"] = 1000
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: midPhase1,
+        ) == .resumeProgress)
+
+        // Interrupted mid-Phase 2 (partial conversations checkpoint) -> Page 2 (.resumeProgress)
+        var midPhase2 = MigrationState()
+        midPhase2.targetAreaIdentity = areaId
+        midPhase2.smallFilesCompleted = true
+        midPhase2.completedConversations["conv-1"] = 2000
+        #expect(DataAreaMigrationCoordinator.evaluateLaunchDecision(
+            usesConversationFile: true,
+            hasLegacyDatabase: true,
+            isAreaReadOnly: false,
+            areaIdentity: areaId,
+            state: midPhase2,
+        ) == .resumeProgress)
+
+        // Mutual exclusion with WelcomeFlow
+        #expect(!MainController.shouldSuppressWelcome(for: .notNeeded))
+        #expect(MainController.shouldSuppressWelcome(for: .pending))
+        #expect(MainController.shouldSuppressWelcome(for: .intro))
+        #expect(MainController.shouldSuppressWelcome(for: .resumeProgress))
+    }
+
+    // MARK: 2. Coordinator Interactive First-Upgrade Gate & Resume Without Main-Thread Waits
+
+    @Test @MainActor
+    func `first interactive upgrade pauses at intro until Continue, crash resume auto-resumes, and main thread never blocks`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-flow-interactive-gate") { sandbox in
+            let harness = CoordinatorHarness()
+            Self.clearLegacyDBRows()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                harness.configure(sandbox, secretStore: secretStore, hasLegacyDB: true)
+
+                let mainThreadAccesses = DataAreaNotes<Bool>()
+                DataAreaQueue.forbidsMainThreadWaits = true
+                DataAreaFiles.threadProbe = { mainThreadAccesses.add($0) }
+
+                let c1 = sdb.conversationMake { $0.update(\.title, to: "Upgrade Chat 1") }
+                let msg = Message(deviceId: Storage.deviceId)
+                msg.update(\.conversationId, to: c1.id)
+                msg.update(\.role, to: .user)
+                msg.update(\.document, to: "Hello upgrade")
+                sdb.messagePut(object: msg)
+
+                // Launch 1: interactive first upgrade -> publishes `.intro` and pauses before Phase 1!
+                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    DataAreaMigrationCoordinator.shared.launchDecision.value == .intro
+                        && DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation
+                }
+                #expect(DataAreaMigrationCoordinator.shared.currentState?.smallFilesCompleted != true)
+
+                // User taps "Continue" -> releases gate and completes Phase 1 + Phase 2!
+                DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                let area = try #require(FDConvDataArea.activeArea)
+                sandbox.track(area)
+
+                #expect(DataAreaMigrationCoordinator.shared.currentState?.smallFilesCompleted == true)
+                #expect(DataAreaMigrationCoordinator.shared.currentState?.conversationsCompleted == true)
+                #expect(DataAreaMigrationCoordinator.shared.uiSnapshot.value.progress.phase == .completed)
+                #expect(DataAreaMigrationCoordinator.shared.uiSnapshot.value.updatedConversationCount >= 1)
+
+                // Launch 2: already completed -> publishes `.notNeeded` immediately!
+                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    DataAreaMigrationCoordinator.shared.launchDecision.value == .notNeeded
+                }
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+
+                // Launch 3: simulate crash after Phase 1 (`conversationsCompleted = false`) -> publishes `.resumeProgress`
+                // and auto-resumes WITHOUT pausing at confirmation gate!
+                try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) {
+                    $0.conversationsCompleted = false
+                }
+                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    DataAreaMigrationCoordinator.shared.launchDecision.value == .resumeProgress
+                }
+                #expect(!DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation)
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                #expect(DataAreaMigrationCoordinator.shared.currentState?.conversationsCompleted == true)
+
+                // Launch 4: clean install (`hasLegacyDB == false`) -> publishes `.notNeeded`, never pauses!
+                try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) {
+                    $0.smallFilesCompleted = false
+                    $0.conversationsCompleted = false
+                    $0.completedSmallFiles = [:]
+                    $0.completedConversations = [:]
+                }
+                DataAreaMigrationCoordinator.shared.legacyDatabaseExistsProvider = { false }
+                DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    DataAreaMigrationCoordinator.shared.launchDecision.value == .notNeeded
+                }
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                #expect(!DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation)
+                #expect(!mainThreadAccesses.all.contains(true))
+            } catch {
+                DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration()
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    // MARK: 3. View-State Mapping Matrix
+
+    @Test
+    func `view state mapping covers Phase 1, cloud pull, Phase 2, sync-off, offline skip, All Set, partial failure, and paused`() {
+        // Phase 1 (.smallFiles): disables primary, NO secondary dismiss button, hides cloud row when sync OFF
+        let phase1 = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .smallFiles, completed: 2, total: 5, failedCount: 0),
+            smallFilesCompleted: false,
+            conversationsCompleted: false,
+            showsLegacyCloudStep: false,
+        ))
+        #expect(phase1.title == String(localized: "Updating Data"))
+        #expect(phase1.subtitle == String(localized: "Updating models, templates, and tools."))
+        #expect(phase1.indicator == .determinate(fraction: 0.4, countText: "2 / 5"))
+        #expect(phase1.steps.map(\.kind) == [.smallFiles, .conversations])
+        #expect(phase1.steps[0].status == .running(detail: nil))
+        #expect(phase1.steps[1].status == .pending)
+        #expect(phase1.actionBar.primaryTitle == String(localized: "Updating…"))
+        #expect(!phase1.actionBar.isPrimaryEnabled)
+        #expect(phase1.actionBar.secondaryTitle == nil)
+
+        // Phase 1 with 0 total uses indeterminate spinner (never fabricates fake percentage)
+        let phase1Zero = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: 0),
+        ))
+        #expect(phase1Zero.indicator == .indeterminate)
+
+        // Legacy Cloud Pull (.pullingLegacyCloud): indeterminate, shows 3 rows, enables Continue in Background
+        let pulling = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .pullingLegacyCloud, completed: 0, total: 0, failedCount: 0),
+            smallFilesCompleted: true,
+            showsLegacyCloudStep: true,
+        ))
+        #expect(pulling.subtitle == String(localized: "Reading history from previous iCloud sync."))
+        #expect(pulling.indicator == .indeterminate)
+        #expect(pulling.steps.map(\.kind) == [.smallFiles, .legacyCloud, .conversations])
+        #expect(pulling.steps[0].status == .completed)
+        #expect(pulling.steps[1].status == .running(detail: nil))
+        #expect(pulling.steps[2].status == .pending)
+        #expect(!pulling.actionBar.isPrimaryEnabled)
+        #expect(pulling.actionBar.secondaryTitle == String(localized: "Continue in Background"))
+        #expect(pulling.actionBar.secondaryAction == .continueInBackground)
+
+        // Phase 2 (.conversations) with offline skipped cloud pull
+        let phase2 = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .conversations, completed: 128, total: 300, failedCount: 0),
+            smallFilesCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullDeferred: true,
+        ))
+        #expect(phase2.subtitle == String(localized: "Updating your conversations. You can wait here or continue in the background."))
+        #expect(phase2.indicator == .determinate(fraction: 128.0 / 300.0, countText: "128 / 300"))
+        #expect(phase2.steps[1].status == .skippedOffline)
+        #expect(phase2.steps[2].status == .running(detail: "128 / 300"))
+        #expect(!phase2.actionBar.isPrimaryEnabled)
+        #expect(phase2.actionBar.secondaryTitle == String(localized: "Continue in Background"))
+
+        // All Set (0 conversations)
+        let completeZero = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: false,
+            updatedConversationCount: 0,
+        ))
+        #expect(completeZero.title == String(localized: "All Set"))
+        #expect(completeZero.subtitle == String(localized: "All your data is ready."))
+        #expect(completeZero.indicator == .determinate(fraction: 1.0, countText: nil))
+        #expect(completeZero.actionBar.primaryTitle == String(localized: "Get Started"))
+        #expect(completeZero.actionBar.isPrimaryEnabled)
+        #expect(completeZero.actionBar.secondaryTitle == nil)
+
+        // All Set (1 conversation -> singular phrasing)
+        let completeOne = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 1, total: 1, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: false,
+            updatedConversationCount: 1,
+        ))
+        #expect(completeOne.title == String(localized: "All Set"))
+        #expect(completeOne.subtitle == String(localized: "Updated 1 conversation. All your data is ready."))
+
+        // All Set (42 conversations)
+        let completeMany = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 42, total: 42, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullCompleted: true,
+            updatedConversationCount: 42,
+        ))
+        #expect(completeMany.title == String(localized: "All Set"))
+        #expect(completeMany.subtitle == String(localized: "Updated \(42) conversations. All your data is ready."))
+        #expect(completeMany.steps.allSatisfy { $0.status == .completed })
+        #expect(completeMany.actionBar.primaryTitle == String(localized: "Get Started"))
+        #expect(completeMany.actionBar.secondaryTitle == nil)
+
+        // Partial Failure (1 item failed -> singular phrasing)
+        let partialOne = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 41, total: 42, failedCount: 1),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullCompleted: true,
+            updatedConversationCount: 41,
+            smallFileFailedCount: 0,
+            conversationFailedCount: 1,
+            totalFailedCount: 1,
+        ))
+        #expect(partialOne.subtitle == String(localized: "Your original data is untouched. 1 item could not be updated and remains readable."))
+
+        // Partial Failure (2 items failed)
+        let partial = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .completed, completed: 40, total: 42, failedCount: 2),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullCompleted: true,
+            updatedConversationCount: 40,
+            smallFileFailedCount: 0,
+            conversationFailedCount: 2,
+            totalFailedCount: 2,
+        ))
+        #expect(partial.title == String(localized: "All Set"))
+        #expect(partial.subtitle == String(localized: "Your original data is untouched. \(2) items could not be updated and remain readable."))
+        #expect(partial.steps[2].status == .warning(count: 2))
+        #expect(partial.actionBar.primaryTitle == String(localized: "Retry Unupdated Items"))
+        #expect(partial.actionBar.isPrimaryEnabled)
+        #expect(partial.actionBar.primaryAction == .retryFailedItems)
+        #expect(partial.actionBar.secondaryTitle == String(localized: "Get Started"))
+        #expect(partial.actionBar.secondaryAction == .getStarted)
+
+        // Stopped BEFORE Phase 1 complete -> Try Again only (no Later dismiss!)
+        let stoppedEarly = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .stopped, completed: 0, total: 0, failedCount: 0),
+            smallFilesCompleted: false,
+        ))
+        #expect(stoppedEarly.title == String(localized: "Update Paused"))
+        #expect(stoppedEarly.subtitle == String(localized: "The update paused before finishing. You can try again now."))
+        #expect(stoppedEarly.actionBar.primaryTitle == String(localized: "Try Again"))
+        #expect(stoppedEarly.actionBar.isPrimaryEnabled)
+        #expect(stoppedEarly.actionBar.secondaryTitle == nil)
+
+        // Stopped AFTER Phase 1 complete -> Try Again + Later
+        let stoppedPhase2 = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .stopped, completed: 10, total: 42, failedCount: 0),
+            smallFilesCompleted: true,
+        ))
+        #expect(stoppedPhase2.actionBar.primaryTitle == String(localized: "Try Again"))
+        #expect(stoppedPhase2.actionBar.secondaryTitle == String(localized: "Later"))
+        #expect(stoppedPhase2.actionBar.secondaryAction == .dismissLater)
+    }
+
+    // MARK: 4. UI Components & Sidebar Banner Tap Smoke Tests
+
+    @Test @MainActor
+    func `intro and progress pages match WelcomeFlow styling with zero leading icons and sidebar banner handles taps`() throws {
+        let introFlow = MigrationFlow(entry: .intro)
+        let intro = MigrationIntroPage(flow: introFlow)
+        intro.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        intro.view.layoutIfNeeded()
+
+        #expect(intro.navigationItem.hidesBackButton)
+        #expect(intro.tableView.style == .insetGrouped)
+        #expect(intro.tableView.numberOfRows(inSection: 0) == 3)
+        #expect(intro.actionBar.primaryButton.configuration?.title == String(localized: "Continue"))
+        #expect(intro.actionBar.primaryButton.isEnabled)
+        #expect(intro.actionBar.secondaryButton.isHidden)
+
+        for row in 0 ..< 3 {
+            let cell = try #require(intro.tableView.cellForRow(at: IndexPath(row: row, section: 0)))
+            let config = cell.contentConfiguration as? UIListContentConfiguration
+            #expect(config?.image == nil, "MigrationIntroPage rows must have zero decorative leading icons")
+        }
+        for text in Self.allLabels(in: intro.view).compactMap(\.text) {
+            #expect(!text.contains("\u{00B7}"))
+            #expect(!text.contains("\u{2022}"))
+        }
+
+        let progressFlow = MigrationFlow(entry: .progress)
+        let progressPage = MigrationProgressPage(flow: progressFlow, isReimport: false)
+        progressPage.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        progressPage.view.layoutIfNeeded()
+        #expect(progressPage.navigationItem.hidesBackButton)
+
+        // Apply Phase 2 state and verify progress bar, rows without leading icons, and Continue in Background button
+        progressPage.apply(snapshot: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .conversations, completed: 15, total: 50, failedCount: 0),
+            smallFilesCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullCompleted: true,
+        ))
+        progressPage.view.layoutIfNeeded()
+
+        #expect(progressPage.tableView.numberOfRows(inSection: 0) == 3)
+        #expect(!progressPage.progressView.isHidden)
+        #expect(progressPage.countLabel.text == "15 / 50")
+        #expect(!progressPage.actionBar.primaryButton.isEnabled)
+        #expect(!progressPage.actionBar.secondaryButton.isHidden)
+        #expect(progressPage.actionBar.secondaryButton.configuration?.title == String(localized: "Continue in Background"))
+
+        for row in 0 ..< 3 {
+            let cell = try #require(progressPage.tableView.cellForRow(at: IndexPath(row: row, section: 0)))
+            let config = cell.contentConfiguration as? UIListContentConfiguration
+            #expect(config?.image == nil, "MigrationProgressPage rows must have zero decorative leading icons")
+        }
+        for text in Self.allLabels(in: progressPage.view).compactMap(\.text) {
+            #expect(!text.contains("\u{00B7}"))
+            #expect(!text.contains("\u{2022}"))
+        }
+
+        // Sidebar progress banner tap triggers callback cleanly
+        let banner = ConversationSelectionView.MigrationProgressBannerView()
+        var tapped = 0
+        banner.onTap = { tapped += 1 }
+        banner.handleTap()
+        #expect(tapped == 1)
+        #expect(banner.accessibilityTraits.contains(.button))
+    }
+
+    // MARK: 5. 8-Language Compiled Localization Audit (Zero Middle Dots, Zero Jargon, Brand Name Rules)
+
+    @Test
+    func `all 29 MigrationFlow strings pass 8-language audit with zero middle dots, zero jargon, and strict brand names`() throws {
+        let bundle = Bundle(for: MainController.self)
+        let languages = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"]
+        let keys = [
+            "Update FlowDown Data",
+            "Your models, templates, and conversations will move to the new file format. Your earlier data stays untouched.",
+            "Models and Services",
+            "Templates and Tools",
+            "Conversations and Attachments",
+            "Syncing on devices running earlier versions is not affected.",
+            "Continue",
+            "Updating Data",
+            "All Set",
+            "Update Paused",
+            "Updating models, templates, and tools.",
+            "Reading history from previous iCloud sync.",
+            "Updating your conversations. You can wait here or continue in the background.",
+            "All your data is ready.",
+            "Updated 1 conversation. All your data is ready.",
+            "Updated %lld conversations. All your data is ready.",
+            "Your original data is untouched. 1 item could not be updated and remains readable.",
+            "Your original data is untouched. %lld items could not be updated and remain readable.",
+            "The update paused before finishing. You can try again now.",
+            "Models, Templates, and Tools",
+            "Previous iCloud History",
+            "Conversations",
+            "Skipped Offline",
+            "Updating…",
+            "Continue in Background",
+            "Retry Unupdated Items",
+            "Try Again",
+            "Later",
+            "Get Started",
+        ]
+        // Exact cognates where a non-English translation legitimately equals the English word.
+        let allowedSameAsEnglish: Set<String> = ["fr:Conversations"]
+        let forbiddenJargon = [
+            "database", "wcdb", "sqlite", "cloudkit", "keychain", "jsonl", ".fdconv",
+            "migration", "migrate",
+            "\u{6570}\u{636E}\u{5E93}", "\u{8CC7}\u{6599}\u{5EAB}",
+            "\u{8FC1}\u{79FB}", "\u{9077}\u{79FB}",
+            "\u{30DE}\u{30A4}\u{30B0}\u{30EC}\u{30FC}\u{30B7}\u{30E7}\u{30F3}",
+            "\u{B9C8}\u{C774}\u{ADF8}\u{B808}\u{C774}\u{C158}",
+            "datenbank", "base de datos", "base de donn\u{00E9}es",
+        ]
+        let zhBrand = "\u{6D6E}\u{671B}"
+
+        for lang in languages {
+            let lprojPath = try #require(bundle.path(forResource: lang, ofType: "lproj"), "Missing \(lang).lproj")
+            let langBundle = try #require(Bundle(path: lprojPath))
+            for key in keys {
+                let translated = langBundle.localizedString(forKey: key, value: "__MISSING__", table: nil)
+                #expect(translated != "__MISSING__", "Missing key '\(key)' in \(lang)")
+                #expect(!translated.isEmpty, "Empty translation for '\(key)' in \(lang)")
+                if lang != "en", !allowedSameAsEnglish.contains("\(lang):\(key)") {
+                    #expect(translated != key, "Untranslated English fallback for '\(key)' in \(lang)")
+                }
+                #expect(!translated.contains("\u{00B7}"), "Forbidden middle dot in \(lang): \(translated)")
+                #expect(!translated.contains("\u{2022}"), "Forbidden bullet dot in \(lang): \(translated)")
+                #expect(!translated.contains("\u{30FB}"), "Forbidden katakana middle dot in \(lang): \(translated)")
+
+                let lowered = translated.lowercased()
+                for jargon in forbiddenJargon {
+                    #expect(!lowered.contains(jargon), "Forbidden jargon '\(jargon)' in \(lang): \(translated)")
+                }
+
+                if lang == "zh-Hans" || lang == "zh-Hant" {
+                    #expect(!lowered.contains("flowdown"), "Chinese localization must use \(zhBrand), not FlowDown: \(translated)")
+                    #expect(
+                        !translated.contains(" \(zhBrand)") && !translated.contains("\(zhBrand) "),
+                        "Spaced Chinese brand name in \(lang): \(translated)",
+                    )
+                    if key == "Update FlowDown Data" {
+                        #expect(translated.contains(zhBrand))
+                    }
+                } else {
+                    #expect(!translated.contains(zhBrand), "Non-Chinese localization must not use \(zhBrand): \(translated)")
+                    if key == "Update FlowDown Data" {
+                        #expect(translated.contains("FlowDown"))
+                    }
+                }
+            }
+        }
+    }
+}

@@ -39,6 +39,9 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
     let sidebar = Sidebar()
 
     var hasScheduledWelcome = false
+    var hasScheduledLaunchExperience = false
+    var hasPresentedLaunchMigration = false
+    private var launchExperienceCancellable: AnyCancellable?
     var appliedSidebarFoldSplit: SidebarFoldSplit?
     var bootAlertMessageQueue: [String] = []
     var cancellables = Set<AnyCancellable>()
@@ -158,7 +161,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        scheduleWelcomeIfNeeded()
+        scheduleLaunchExperienceIfNeeded()
     }
 
     override func updateViewConstraints() {
@@ -600,6 +603,66 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             guard shouldSend else { return }
             try? await Task.sleep(nanoseconds: 500_000_000)
             if self.chatView.conversationIdentifier == conversation.id { self.sendMessageToCurrentConversation(text) }
+        }
+    }
+
+    static func shouldSuppressWelcome(for decision: MigrationLaunchDecision) -> Bool {
+        decision != .notNeeded
+    }
+
+    func scheduleLaunchExperienceIfNeeded() {
+        #if DEBUG
+            if let preview = MigrationFlowPreviewScenario.current {
+                guard !hasScheduledLaunchExperience else { return }
+                hasScheduledLaunchExperience = true
+                hasScheduledWelcome = true
+                if preview == .backgroundBanner {
+                    let snapshot = preview.snapshot
+                    DataAreaMigrationCoordinator.shared.uiSnapshot.send(snapshot)
+                    DataAreaMigrationCoordinator.shared.progress.send(snapshot.progress)
+                    isSidebarCollapsed = false
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self, presentedViewController == nil else { return }
+                    MigrationFlow.presentPreview(from: self, scenario: preview)
+                }
+                return
+            }
+        #endif
+
+        guard ConversationSessionManager.usesConversationFile() else {
+            scheduleWelcomeIfNeeded()
+            return
+        }
+        guard !hasScheduledLaunchExperience else { return }
+        hasScheduledLaunchExperience = true
+
+        launchExperienceCancellable = DataAreaMigrationCoordinator.shared.launchDecision
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] decision in
+                self?.handleLaunchMigrationDecision(decision)
+            }
+    }
+
+    func handleLaunchMigrationDecision(_ decision: MigrationLaunchDecision) {
+        switch decision {
+        case .pending:
+            return
+        case .notNeeded:
+            launchExperienceCancellable = nil
+            scheduleWelcomeIfNeeded()
+        case .intro, .resumeProgress:
+            launchExperienceCancellable = nil
+            // Mutually exclusive with `WelcomeFlow`: suppress onboarding for this launch while `MigrationFlow` runs.
+            hasScheduledWelcome = true
+            guard !hasPresentedLaunchMigration else { return }
+            hasPresentedLaunchMigration = true
+            let entry: MigrationFlow.Entry = decision == .intro ? .intro : .progress
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, presentedViewController == nil else { return }
+                MigrationFlow.present(from: self, entry: entry)
+            }
         }
     }
 

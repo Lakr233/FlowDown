@@ -94,23 +94,41 @@ final class WelcomeNavigationController: UINavigationController {
 }
 
 final class WelcomeActionBar: UIView {
-    init(title: String, secondaryTitle: String? = nil, action: @escaping () -> Void, secondaryAction: @escaping () -> Void = {}) {
+    let primaryButton: UIButton
+    let secondaryButton: UIButton
+
+    private var primaryAction: () -> Void
+    private var secondaryAction: () -> Void
+    private var singleBottomConstraint: Constraint?
+    private var secondaryTopConstraint: Constraint?
+    private var secondaryHeightConstraint: Constraint?
+    private var secondaryBottomConstraint: Constraint?
+
+    init(
+        title: String,
+        isPrimaryEnabled: Bool = true,
+        secondaryTitle: String? = nil,
+        action: @escaping () -> Void,
+        secondaryAction: @escaping () -> Void = {},
+    ) {
+        primaryAction = action
+        self.secondaryAction = secondaryAction
+        primaryButton = UIButton(type: .system)
+        secondaryButton = UIButton(type: .system)
         super.init(frame: .zero)
+
         let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
         let rule = UIView().with { $0.backgroundColor = .separator }
-        var config = UIButton.Configuration.filled()
-        config.cornerStyle = .large
-        config.baseBackgroundColor = .accent
-        config.baseForegroundColor = .white
-        config.title = title
-        let button = UIButton(type: .system).with {
+        primaryButton.with {
             $0.layer.cornerRadius = 12
             $0.clipsToBounds = true
             $0.titleLabel?.font = .preferredFont(forTextStyle: .headline)
-            $0.configuration = config
-            $0.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            $0.addAction(UIAction { [weak self] _ in self?.primaryAction() }, for: .touchUpInside)
         }
-        [blur, rule, button].forEach(addSubview)
+        secondaryButton.with {
+            $0.addAction(UIAction { [weak self] _ in self?.secondaryAction() }, for: .touchUpInside)
+        }
+        [blur, rule, primaryButton, secondaryButton].forEach(addSubview)
         blur.snp.makeConstraints { $0.edges.equalToSuperview() }
         rule.snp.makeConstraints { make in
             make.top.leading.trailing.equalToSuperview()
@@ -123,11 +141,50 @@ final class WelcomeActionBar: UIView {
             let (topOffset, hInset, singleBottom): (CGFloat, CGFloat, CGFloat) = (12, 24, 28)
             let bottomTarget: ConstraintRelatableTarget = safeAreaLayoutGuide
         #endif
-        button.snp.makeConstraints { make in
+        primaryButton.snp.makeConstraints { make in
             make.top.equalTo(rule.snp.bottom).offset(topOffset)
             make.leading.trailing.equalToSuperview().inset(hInset)
             make.height.greaterThanOrEqualTo(48)
+            singleBottomConstraint = make.bottom.equalTo(bottomTarget).inset(singleBottom).constraint
         }
+        secondaryButton.snp.makeConstraints { make in
+            make.leading.trailing.equalToSuperview().inset(hInset)
+            secondaryTopConstraint = make.top.equalTo(primaryButton.snp.bottom).offset(4).constraint
+            secondaryHeightConstraint = make.height.greaterThanOrEqualTo(44).constraint
+            secondaryBottomConstraint = make.bottom.equalTo(bottomTarget).inset(16).constraint
+        }
+        update(
+            title: title,
+            isPrimaryEnabled: isPrimaryEnabled,
+            secondaryTitle: secondaryTitle,
+            action: action,
+            secondaryAction: secondaryAction,
+        )
+    }
+
+    func update(
+        title: String,
+        isPrimaryEnabled: Bool = true,
+        secondaryTitle: String? = nil,
+        action: @escaping () -> Void,
+        secondaryAction: @escaping () -> Void = {},
+    ) {
+        primaryAction = action
+        self.secondaryAction = secondaryAction
+
+        var primaryConfig = UIButton.Configuration.filled()
+        primaryConfig.cornerStyle = .large
+        primaryConfig.baseBackgroundColor = .accent
+        primaryConfig.baseForegroundColor = .white
+        primaryConfig.title = title
+        primaryConfig.titleTextAttributesTransformer = .init {
+            var attrs = $0
+            attrs.font = .preferredFont(forTextStyle: .headline)
+            return attrs
+        }
+        primaryButton.configuration = primaryConfig
+        primaryButton.isEnabled = isPrimaryEnabled
+
         if let secondaryTitle {
             var plain = UIButton.Configuration.plain()
             plain.baseForegroundColor = .accent
@@ -137,15 +194,19 @@ final class WelcomeActionBar: UIView {
                 attrs.font = .preferredFont(forTextStyle: .body)
                 return attrs
             }
-            let secondary = UIButton(configuration: plain).with { $0.addAction(UIAction { _ in secondaryAction() }, for: .touchUpInside) }
-            addSubview(secondary)
-            secondary.snp.makeConstraints { make in
-                make.top.equalTo(button.snp.bottom).offset(4)
-                make.height.greaterThanOrEqualTo(44)
-                make.leading.trailing.equalToSuperview().inset(hInset)
-                make.bottom.equalTo(bottomTarget).inset(16)
-            }
-        } else { button.snp.makeConstraints { $0.bottom.equalTo(bottomTarget).inset(singleBottom) } }
+            secondaryButton.configuration = plain
+            secondaryButton.isHidden = false
+            singleBottomConstraint?.deactivate()
+            secondaryTopConstraint?.activate()
+            secondaryHeightConstraint?.activate()
+            secondaryBottomConstraint?.activate()
+        } else {
+            secondaryButton.isHidden = true
+            secondaryTopConstraint?.deactivate()
+            secondaryHeightConstraint?.deactivate()
+            secondaryBottomConstraint?.deactivate()
+            singleBottomConstraint?.activate()
+        }
     }
 
     @available(*, unavailable)
