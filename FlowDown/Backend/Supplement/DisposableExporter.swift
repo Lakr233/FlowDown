@@ -9,11 +9,15 @@ final class DisposableExporter: NSObject {
     private let items: [URL]
     private let cleanupTargets: [URL]
     private let title: String?
+    /// Whether an export (`.file`) also keeps a copy in the public iCloud Drive folder's Exports (`PublicFolder`). Off for
+    /// local model packages, which are too large to put into the user's iCloud storage unasked.
+    let keepsPublicCopy: Bool
 
-    init(deletableItem: URL, title: String.LocalizationValue? = nil) {
+    init(deletableItem: URL, title: String.LocalizationValue? = nil, keepsPublicCopy: Bool = true) {
         items = [deletableItem]
         cleanupTargets = [deletableItem]
         self.title = title.map { String(localized: $0) }
+        self.keepsPublicCopy = keepsPublicCopy
         super.init()
     }
 
@@ -21,6 +25,7 @@ final class DisposableExporter: NSObject {
         items = deletableItems
         cleanupTargets = cleanupURLs ?? deletableItems
         self.title = title.map { String(localized: $0) }
+        keepsPublicCopy = true
         super.init()
     }
 
@@ -90,6 +95,10 @@ final class DisposableExporter: NSObject {
         guard let presenter, !items.isEmpty else { return cleanup() }
         Self.activeExporters[identifier] = self
 
+        // An export (`.file`) also keeps a copy in the public iCloud Drive folder's Exports; a share (`.text`) does not.
+        // The share sheet below is unchanged.
+        if savesPublicCopy(mode: mode) { PublicFolder.saveExportCopies(of: items) }
+
         #if targetEnvironment(macCatalyst)
             if mode == .file {
                 let picker = UIDocumentPickerViewController(forExporting: items)
@@ -118,6 +127,11 @@ final class DisposableExporter: NSObject {
         if !presenter.presentOnTop(activityVC, animated: true) {
             cleanup()
         }
+    }
+
+    /// Whether running in `mode` keeps a copy in the public folder's Exports: exports only, unless turned off.
+    func savesPublicCopy(mode: RunMode) -> Bool {
+        mode == .file && keepsPublicCopy
     }
 
     @MainActor
