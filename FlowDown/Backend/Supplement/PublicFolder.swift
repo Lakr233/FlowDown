@@ -10,7 +10,8 @@ import UIKit
 /// The app only writes into them, one way, and never reads anything back: deleting or editing what is there changes
 /// nothing in the app. The data area lives beside `Documents`, at
 /// `<container>/FlowDown/` (`DataAreaLayout.iCloudFolderName`), and is never exposed. Without iCloud (signed out, or
-/// iCloud Drive off for the app) nothing happens and nothing is written anywhere else.
+/// iCloud Drive off for the app), or with the app's iCloud sync setting off, nothing happens and nothing is written
+/// anywhere else.
 enum PublicFolder {
     enum Kind: CaseIterable {
         case exports
@@ -149,12 +150,20 @@ enum PublicFolder {
     /// File work for the public folder, in order, off the main thread.
     private static let queue = DispatchQueue(label: "wiki.qaq.flowdown.public-folder", qos: .utility)
 
-    /// Whether iCloud is signed in (cheap; the container itself is looked up on `queue`).
-    static var isICloudSignedIn: Bool { FileManager.default.ubiquityIdentityToken != nil }
+    /// Whether anything goes into the public folder: iCloud is signed in and the user's iCloud sync setting
+    /// (`SyncSettings.isSyncEnabled`) is on. A user who keeps data on this device only gets nothing put into iCloud Drive.
+    static func isEnabled(iCloudSignedIn: Bool, syncEnabled: Bool) -> Bool {
+        iCloudSignedIn && syncEnabled
+    }
+
+    /// `isEnabled` now (cheap; the container itself is looked up on `queue`).
+    static var isEnabled: Bool {
+        isEnabled(iCloudSignedIn: FileManager.default.ubiquityIdentityToken != nil, syncEnabled: SyncSettings.isSyncEnabled)
+    }
 
     /// `<container>/Documents` (on `queue` only: the lookup can take a while), nil without iCloud for the app.
     private static func documentsURL() -> URL? {
-        guard isICloudSignedIn,
+        guard isEnabled,
               let container = FileManager.default.url(forUbiquityContainerIdentifier: CloudKitConfig.containerIdentifier)
         else { return nil }
         return documentsURL(in: container)
@@ -162,7 +171,7 @@ enum PublicFolder {
 
     /// At launch: both folders made, so the public folder shows them.
     static func prepare() {
-        guard isICloudSignedIn else { return }
+        guard isEnabled else { return }
         queue.async {
             guard let documents = documentsURL() else { return }
             for kind in Kind.allCases {
@@ -176,7 +185,7 @@ enum PublicFolder {
     /// A copy of what an export hands to the share sheet, kept in `Exports`. The items are linked (or copied) into a
     /// staging folder first, at once, so the share sheet can move or delete its own files whenever it likes.
     static func saveExportCopies(of items: [URL]) {
-        guard isICloudSignedIn, !items.isEmpty else { return }
+        guard isEnabled, !items.isEmpty else { return }
         let staging = disposableResourcesDir
             .appendingPathComponent("PublicExports", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -208,7 +217,7 @@ enum PublicFolder {
 
     /// A copy of an image a model generated, kept in `Generated Images` under its date and time.
     static func saveGeneratedImage(_ data: Data, date: Date = Date()) {
-        guard isICloudSignedIn, !data.isEmpty else { return }
+        guard isEnabled, !data.isEmpty else { return }
         queue.async {
             guard let documents = documentsURL() else { return }
             var bytes = data

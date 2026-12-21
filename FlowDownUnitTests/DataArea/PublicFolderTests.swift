@@ -60,6 +60,29 @@ struct PublicFolderTests {
         #expect(entry["NSUbiquitousContainerSupportedFolderLevels"] as? String == "Any")
     }
 
+    // MARK: When
+
+    @Test
+    func `nothing goes to the public folder unless iCloud is there and sync is on`() {
+        #expect(PublicFolder.isEnabled(iCloudSignedIn: true, syncEnabled: true))
+        #expect(!PublicFolder.isEnabled(iCloudSignedIn: true, syncEnabled: false))
+        #expect(!PublicFolder.isEnabled(iCloudSignedIn: false, syncEnabled: true))
+        #expect(!PublicFolder.isEnabled(iCloudSignedIn: false, syncEnabled: false))
+    }
+
+    @Test
+    func `exports keep a public copy, shares and local model packages do not`() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("PublicFolderTests-\(UUID().uuidString).txt")
+        let export = DisposableExporter(deletableItem: file)
+        #expect(export.savesPublicCopy(mode: .file))
+        #expect(!export.savesPublicCopy(mode: .text))
+        let several = DisposableExporter(deletableItems: [file])
+        #expect(several.savesPublicCopy(mode: .file))
+        let localModel = DisposableExporter(deletableItem: file, title: "Export Model", keepsPublicCopy: false)
+        #expect(!localModel.savesPublicCopy(mode: .file))
+        #expect(!localModel.savesPublicCopy(mode: .text))
+    }
+
     // MARK: Names
 
     @Test

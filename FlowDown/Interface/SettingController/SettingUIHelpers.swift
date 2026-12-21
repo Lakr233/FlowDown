@@ -371,7 +371,8 @@ enum ModelActions {
             }
             guard let url else { throw NSError() }
             await completion {
-                DisposableExporter(deletableItem: url, title: "Export Model")
+                // A local model package (the MLX weights) is not copied into the public iCloud Drive folder.
+                DisposableExporter(deletableItem: url, title: "Export Model", keepsPublicCopy: false)
                     .run(anchor: barItem, fallback: controller.navigationController?.view ?? controller.view, presenter: controller)
             }
         }
