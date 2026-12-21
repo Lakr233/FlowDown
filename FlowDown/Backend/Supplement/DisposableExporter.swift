@@ -90,6 +90,10 @@ final class DisposableExporter: NSObject {
         guard let presenter, !items.isEmpty else { return cleanup() }
         Self.activeExporters[identifier] = self
 
+        // An export (`.file`) also keeps a copy in the public iCloud Drive folder's Exports; a share (`.text`) does not.
+        // The share sheet below is unchanged.
+        if mode == .file { PublicFolder.saveExportCopies(of: items) }
+
         #if targetEnvironment(macCatalyst)
             if mode == .file {
                 let picker = UIDocumentPickerViewController(forExporting: items)

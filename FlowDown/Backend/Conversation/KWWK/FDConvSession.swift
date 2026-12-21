@@ -299,6 +299,8 @@ final class FDConvSession: @unchecked Sendable {
         var seenImages = 0
         /// When the reply received so far was last kept beside the file (`writeDraft`).
         var draftWrittenAt: Date?
+        /// How many of `images` have had their copy kept in the public iCloud Drive folder (`publishGeneratedImages`).
+        var publishedImages = 0
 
         init(row: Row) { self.row = row }
     }
@@ -2291,6 +2293,7 @@ final class FDConvSession: @unchecked Sendable {
     private func dropGeneratedImages(_ live: Live) {
         live.images = []
         live.seenImages = 0
+        live.publishedImages = 0
         tailAttachments.removeValue(forKey: live.row.objectId)
     }
 
@@ -2341,7 +2344,9 @@ final class FDConvSession: @unchecked Sendable {
             }
             let row = live?.row ?? newRow(.assistant)
             if live == nil { tail.append(row) }
-            writeReply(reply, row: row, interruptedId: live?.interruptedId, hasCalls: hasCalls, imageBlocks: imageBlocks, turn: turn)
+            if writeReply(reply, row: row, interruptedId: live?.interruptedId, hasCalls: hasCalls, imageBlocks: imageBlocks, turn: turn), let live {
+                publishGeneratedImages(live)
+            }
             turn.followsToolResults = false
         }
         show()
@@ -2351,10 +2356,11 @@ final class FDConvSession: @unchecked Sendable {
     /// calls. An image-only reply keeps an empty text document (no `"Received an image"` or `"Empty message."`
     /// placeholder). A thinking-only reply with no text and no images gets `"Thinking finished without output any
     /// content."` (as a placeholder when calls follow). Replaces any interrupted record written on backgrounding.
+    @discardableResult
     private func writeReply(
         _ reply: KWWKAI.AssistantMessage, row: Row, interruptedId: String?, hasCalls: Bool,
         imageBlocks: [PIContentBlock], turn: Turn,
-    ) {
+    ) -> Bool {
         let links = session?.linkedContents.mapValues(\.absoluteString) ?? [:]
         var content: [PIContentBlock] = []
         var callIndex = 0
@@ -2423,6 +2429,17 @@ final class FDConvSession: @unchecked Sendable {
             row.update(\.document, to: shownText)
         }
         if let group { session?.markToolCallGroup(group, on: row) }
+        return wrote
+    }
+
+    /// The generated images of a reply written into the conversation, each copied once (one way) into the public
+    /// iCloud Drive folder's Generated Images (`PublicFolder`). Nothing there is ever read back.
+    private func publishGeneratedImages(_ live: Live) {
+        guard live.publishedImages < live.images.count else { return }
+        for image in live.images.dropFirst(live.publishedImages) {
+            PublicFolder.saveGeneratedImage(image.attachment.imageRepresentation)
+        }
+        live.publishedImages = live.images.count
     }
 
     /// What arrived of a reply that stopped early, as one record with stop reason "aborted" (its text, thinking, and
@@ -2457,6 +2474,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.parentId = live.row.objectId
             turn.written.append(live.row.objectId)
             if !imageBlocks.isEmpty { turn.wroteImages = true }
+            publishGeneratedImages(live)
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the interrupted reply: \(error)")
         }
@@ -2489,6 +2507,7 @@ final class FDConvSession: @unchecked Sendable {
             live.interruptedId = id
             turn.written.append(id)
             if !imageBlocks.isEmpty { turn.wroteImages = true }
+            publishGeneratedImages(live)
             Logger.app.infoFile("[KWWK] wrote the reply received so far as the app went to the background")
         } catch {
             Logger.app.errorFile("[KWWK] cannot write the reply received so far: \(error)")
