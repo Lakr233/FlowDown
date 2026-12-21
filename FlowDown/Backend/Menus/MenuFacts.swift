@@ -69,7 +69,6 @@ struct MenuFacts: Hashable, Sendable {
     var logFilterChoices: [MenuChoice]
     var logCategoryChoices: [MenuChoice]
     var hasLogs: Bool
-    var isAllFavorited: Bool
 
     init(
         loaded: Set<MenuFactKind> = Set(MenuFactKind.allCases),
@@ -83,7 +82,6 @@ struct MenuFacts: Hashable, Sendable {
         logFilterChoices: [MenuChoice] = [],
         logCategoryChoices: [MenuChoice] = [],
         hasLogs: Bool = true,
-        isAllFavorited: Bool = false,
     ) {
         self.loaded = loaded
         self.isFailedMigrationReadOnly = isFailedMigrationReadOnly
@@ -96,7 +94,6 @@ struct MenuFacts: Hashable, Sendable {
         self.logFilterChoices = logFilterChoices
         self.logCategoryChoices = logCategoryChoices
         self.hasLogs = hasLogs
-        self.isAllFavorited = isAllFavorited
     }
 
     static var defaultCapturePresets: [MenuChoice] {

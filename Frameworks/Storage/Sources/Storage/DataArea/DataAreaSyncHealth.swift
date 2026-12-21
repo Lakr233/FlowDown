@@ -148,3 +148,55 @@ public final class DataAreaStorageQuotaTracker: @unchecked Sendable {
         }
     }
 }
+
+/// Number of conversation packages per iCloud data area that `NSMetadataQuery` reports as not yet uploaded
+/// (`NSMetadataUbiquitousItemIsUploadedKey == false`). Display only: the sidebar status row reads it to say
+/// "Uploading N conversations"; nothing in sync or storage logic depends on it.
+public final class DataAreaUploadActivityTracker: @unchecked Sendable {
+    public static let shared = DataAreaUploadActivityTracker()
+    public static let didChangeNotification = Notification.Name("wiki.qaq.flowdown.dataArea.uploadActivityDidChange")
+
+    private let counts = OSAllocatedUnfairLock(initialState: [String: Int]())
+
+    public init() {}
+
+    /// Pending conversation uploads for `area` (always 0 for local areas).
+    public func pendingConversationCount(for area: any DataArea) -> Int {
+        guard area.kind == .iCloud else { return 0 }
+        return pendingConversationCount(atRootPath: area.rootURL.standardizedFileURL.path)
+    }
+
+    public func pendingConversationCount(atRootPath rootPath: String) -> Int {
+        let key = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+        return counts.withLock { $0[key] ?? 0 }
+    }
+
+    /// Records the latest count reported by an `NSMetadataQuery` pass for the data area at `rootURL`.
+    public func update(pendingConversationCount count: Int, forAreaRoot rootURL: URL) {
+        let key = rootURL.standardizedFileURL.path
+        let value = max(0, count)
+        let changed = counts.withLock { s -> Bool in
+            let old = s[key] ?? 0
+            guard old != value else { return false }
+            if value == 0 { s.removeValue(forKey: key) } else { s[key] = value }
+            return true
+        }
+        if changed { postChanged() }
+    }
+
+    /// Clears all counts (tests).
+    public func reset() {
+        let changed = counts.withLock { s -> Bool in
+            let had = !s.isEmpty
+            s.removeAll()
+            return had
+        }
+        if changed { postChanged() }
+    }
+
+    private func postChanged() {
+        DispatchQueue.global(qos: .utility).async {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        }
+    }
+}

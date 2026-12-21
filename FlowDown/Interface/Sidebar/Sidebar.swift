@@ -14,59 +14,11 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
     let newChatButton = NewChatButton()
     let searchButton = SearchControllerOpenButton()
     let settingButton = SettingButton()
-    let selectButton = UIButton(type: .system).with {
-        $0.setImage(UIImage(systemName: "checklist"), for: .normal)
-        $0.tintColor = .label
-        $0.imageView?.contentMode = .scaleAspectFit
-        $0.accessibilityLabel = String(localized: "Select Conversations")
-    }
     let conversationSelectionView = ConversationSelectionView()
-
-    let bottomBarContainer = UIView()
-    let normalBottomBar = UIView()
-    let batchActionBar = UIView().with {
-        $0.isHidden = true
-        $0.alpha = 0
-    }
-    let selectionCountLabel = UILabel().with {
-        $0.font = .systemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize, weight: .semibold)
-        $0.textColor = .secondaryLabel
-        $0.numberOfLines = 1
-        $0.lineBreakMode = .byTruncatingTail
-        $0.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    }
-    let selectAllButton = UIButton(type: .system).with {
-        $0.titleLabel?.font = .preferredFont(forTextStyle: .footnote)
-        $0.tintColor = .label
-        $0.setTitle(String(localized: "Select All"), for: .normal)
-        $0.setContentHuggingPriority(.required, for: .horizontal)
-        $0.setContentCompressionResistancePriority(.required, for: .horizontal)
-    }
-    let doneSelectingButton = UIButton(type: .system).with {
-        $0.titleLabel?.font = .preferredFont(forTextStyle: .footnote).bold
-        $0.tintColor = .accent
-        $0.setTitle(String(localized: "Done"), for: .normal)
-        $0.setContentHuggingPriority(.required, for: .horizontal)
-        $0.setContentCompressionResistancePriority(.required, for: .horizontal)
-    }
-    let batchFavoriteButton = UIButton(type: .system).with {
-        $0.setImage(UIImage(systemName: "star"), for: .normal)
-        $0.tintColor = .label
-        $0.accessibilityLabel = String(localized: "Favorite")
-    }
-    let batchExportButton = UIButton(type: .system).with {
-        $0.setImage(UIImage(systemName: "square.and.arrow.up"), for: .normal)
-        $0.tintColor = .label
-        $0.accessibilityLabel = String(localized: "Export Markdown")
-    }
-    let batchDeleteButton = UIButton(type: .system).with {
-        $0.setImage(UIImage(systemName: "trash"), for: .normal)
-        $0.tintColor = .systemRed
-        $0.accessibilityLabel = String(localized: "Delete Conversations")
-    }
+    /// Migration and iCloud sync status between the settings and search buttons; hidden when idle.
+    let syncStatusView = SidebarSyncStatusView()
 
     private let spacing: CGFloat = 16
-    private var bottomBarHeightConstraint: Constraint?
     #if !targetEnvironment(macCatalyst)
         let topEdgeBlur = ProgressiveBlurView()
         private var listTopConstraint: Constraint?
@@ -83,39 +35,11 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         #if !targetEnvironment(macCatalyst)
             addSubview(topEdgeBlur)
         #endif
-        [brandingLabel, newChatView, bottomBarContainer].forEach(addSubview)
-        [normalBottomBar, batchActionBar].forEach(bottomBarContainer.addSubview)
-        [settingButton, selectButton, searchButton].forEach(normalBottomBar.addSubview)
-
-        let batchHeaderRow = UIStackView(arrangedSubviews: [selectionCountLabel, UIView(), selectAllButton, doneSelectingButton]).with {
-            $0.axis = .horizontal
-            $0.alignment = .center
-            $0.spacing = 12
-        }
-        let batchButtonsRow = UIStackView(arrangedSubviews: [batchFavoriteButton, batchExportButton, batchDeleteButton]).with {
-            $0.axis = .horizontal
-            $0.distribution = .fillEqually
-            $0.alignment = .fill
-            $0.spacing = 8
-        }
-        let batchStack = UIStackView(arrangedSubviews: [batchHeaderRow, batchButtonsRow]).with {
-            $0.axis = .vertical
-            $0.spacing = 8
-        }
-        batchActionBar.addSubview(batchStack)
-
+        [brandingLabel, newChatView, settingButton, searchButton, syncStatusView].forEach(addSubview)
         newChatButton.delegate = self
         searchButton.delegate = self
-        selectButton.addTarget(self, action: #selector(enterSelectionMode), for: .touchUpInside)
-        selectAllButton.addTarget(self, action: #selector(toggleSelectAll), for: .touchUpInside)
-        doneSelectingButton.addTarget(self, action: #selector(exitSelectionMode), for: .touchUpInside)
-        batchFavoriteButton.addTarget(self, action: #selector(batchFavoriteTapped), for: .touchUpInside)
-        batchExportButton.addTarget(self, action: #selector(batchExportTapped), for: .touchUpInside)
-        batchDeleteButton.addTarget(self, action: #selector(batchDeleteTapped), for: .touchUpInside)
-
-        conversationSelectionView.onSelectionStateChanged = { [weak self] isSelecting, selectedIDs in
-            self?.updateSelectionUI(isSelecting: isSelecting, selectedIDs: selectedIDs)
-        }
+        syncStatusView.onTap = { [weak self] action in self?.handleSyncStatusTap(action) }
+        syncStatusView.bindToLiveSources()
 
         brandingLabel.snp.makeConstraints { make in
             make.left.top.equalToSuperview()
@@ -126,14 +50,6 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
             make.size.equalTo(newChatSize)
             make.centerY.equalTo(brandingLabel)
         }
-        bottomBarContainer.snp.makeConstraints { make in
-            make.left.right.bottom.equalToSuperview()
-            bottomBarHeightConstraint = make.height.equalTo(32).constraint
-        }
-        normalBottomBar.snp.makeConstraints { make in
-            make.left.right.bottom.equalToSuperview()
-            make.height.equalTo(32)
-        }
         settingButton.snp.makeConstraints { make in
             make.left.bottom.equalToSuperview()
             make.size.equalTo(32)
@@ -142,22 +58,11 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
             make.right.bottom.equalToSuperview()
             make.size.equalTo(32)
         }
-        selectButton.snp.makeConstraints { make in
-            make.right.equalTo(searchButton.snp.left).offset(-8)
+        syncStatusView.snp.makeConstraints { make in
             make.bottom.equalToSuperview()
-            make.size.equalTo(32)
-        }
-        batchActionBar.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-        batchStack.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-        batchHeaderRow.snp.makeConstraints { make in
-            make.height.equalTo(26)
-        }
-        batchButtonsRow.snp.makeConstraints { make in
-            make.height.equalTo(34)
+            make.left.equalTo(settingButton.snp.right).offset(12)
+            make.right.equalTo(searchButton.snp.left).offset(-12)
+            make.height.equalTo(32)
         }
         #if !targetEnvironment(macCatalyst)
             conversationSelectionView.tableView.contentInsetAdjustmentBehavior = .never
@@ -169,10 +74,9 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
             #else
                 listTopConstraint = make.top.equalToSuperview().constraint
             #endif
-            make.bottom.equalTo(bottomBarContainer.snp.top).offset(-spacing)
+            make.bottom.equalTo(settingButton.snp.top).offset(-spacing)
             make.left.right.equalToSuperview()
         }
-        updateSelectionUI(isSelecting: false, selectedIDs: [])
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
@@ -203,87 +107,21 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
         }
     #endif
 
-    // MARK: - Selection Controls
+    // MARK: - Sync Status
 
-    @objc private func enterSelectionMode() {
+    private func handleSyncStatusTap(_ action: SidebarSyncStatusDisplay.TapAction) {
+        guard let presenter = parentViewController else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        conversationSelectionView.setSelecting(true, animated: true)
-    }
-
-    @objc private func exitSelectionMode() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        conversationSelectionView.setSelecting(false, animated: true)
-    }
-
-    @objc private func toggleSelectAll() {
-        let total = conversationSelectionView.displayedConversationIDs.count
-        if total > 0, conversationSelectionView.selectedConversationIDs.count >= total {
-            conversationSelectionView.deselectAll()
-        } else {
-            conversationSelectionView.selectAll()
-        }
-    }
-
-    @objc private func batchFavoriteTapped() {
-        conversationSelectionView.performBatchFavoriteToggle()
-    }
-
-    @objc private func batchExportTapped() {
-        conversationSelectionView.performBatchExportMarkdown(anchor: batchExportButton)
-    }
-
-    @objc private func batchDeleteTapped() {
-        conversationSelectionView.performBatchDelete()
-    }
-
-    private func updateSelectionUI(isSelecting: Bool, selectedIDs: Set<Conversation.ID>) {
-        let count = selectedIDs.count
-        let total = conversationSelectionView.displayedConversationIDs.count
-        selectionCountLabel.text = String(localized: "\(count) Selected")
-        let allSelected = total > 0 && count >= total
-        selectAllButton.setTitle(allSelected ? String(localized: "Deselect All") : String(localized: "Select All"), for: .normal)
-        selectAllButton.isEnabled = total > 0
-
-        let refs = conversationSelectionView.selectedConversationRefs
-        let writable = refs.filter { !$0.isFailedMigrationReadOnly }
-        let allWritableFavorited = !writable.isEmpty && writable.allSatisfy(\.isFavorite)
-        batchFavoriteButton.isEnabled = !writable.isEmpty
-        batchFavoriteButton.setImage(UIImage(systemName: allWritableFavorited ? "star.slash" : "star"), for: .normal)
-        batchFavoriteButton.accessibilityLabel = allWritableFavorited ? String(localized: "Unfavorite") : String(localized: "Favorite")
-
-        let hasNonEmpty = refs.contains { !$0.isEmpty }
-        batchExportButton.isEnabled = hasNonEmpty
-        batchDeleteButton.isEnabled = count > 0
-
-        let targetHeight: CGFloat = isSelecting ? 68 : 32
-        let needsBarSwap = (batchActionBar.isHidden == isSelecting)
-        bottomBarHeightConstraint?.update(offset: targetHeight)
-
-        guard needsBarSwap else { return }
-        if isSelecting {
-            batchActionBar.isHidden = false
-            batchActionBar.alpha = 0
-        } else {
-            normalBottomBar.isHidden = false
-            normalBottomBar.alpha = 0
-        }
-        UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
-            self.normalBottomBar.alpha = isSelecting ? 0 : 1
-            self.batchActionBar.alpha = isSelecting ? 1 : 0
-            self.layoutIfNeeded()
-        } completion: { _ in
-            let active = self.conversationSelectionView.isSelecting
-            self.normalBottomBar.isHidden = active
-            self.batchActionBar.isHidden = !active
-            self.normalBottomBar.alpha = active ? 0 : 1
-            self.batchActionBar.alpha = active ? 1 : 0
+        switch action {
+        case .showMigrationProgress:
+            MigrationFlow.present(from: presenter, entry: .progress)
+        case .openDataSettings:
+            SettingController.setNextEntryPage(.dataControl)
+            presenter.present(SettingController(), animated: true)
         }
     }
 
     func newChatDidCreated(_ identifier: Conversation.ID) {
-        if conversationSelectionView.isSelecting {
-            conversationSelectionView.setSelecting(false, animated: true)
-        }
         ChatSelection.shared.select(identifier, options: [.collapseSidebar, .focusEditor])
     }
 

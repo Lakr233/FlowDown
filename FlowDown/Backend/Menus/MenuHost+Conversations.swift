@@ -107,16 +107,9 @@ extension MenuFacts {
             capturePresets: capturePresets,
         )
     }
-
-    @MainActor
-    static func forConversations(_ refs: [MenuConversationRef]) -> MenuFacts {
-        let writable = refs.filter { !$0.isFailedMigrationReadOnly }
-        let allFavorited = !writable.isEmpty && writable.allSatisfy(\.isFavorite)
-        return MenuFacts(isAllFavorited: allFavorited)
-    }
 }
 
-/// Shared conversation action executor driving sidebar rows, sidebar multi-select,
+/// Shared conversation action executor driving sidebar rows,
 /// chat title bar, new chat button, and search results through one single code path.
 @MainActor
 struct ConversationMenuExecutor {
@@ -125,7 +118,6 @@ struct ConversationMenuExecutor {
     var activeConversationIDProvider: (@MainActor () -> Conversation.ID?)?
     var onCreateNewChat: (@MainActor () -> Void)?
     var onSelectConversation: (@MainActor (Conversation.ID) -> Void)?
-    var onExitMultiSelect: (@MainActor () -> Void)?
     var onDidMutateConversations: (@MainActor () -> Void)?
 
     static func scaledTemplateAvatar(for templateID: String?) -> UIImage? {
@@ -162,8 +154,6 @@ struct ConversationMenuExecutor {
         switch subject {
         case let .conversation(ref):
             performSingle(item, ref: ref)
-        case let .conversations(refs):
-            performBatch(item, refs: refs)
         case .page:
             performPage(item)
         default:
@@ -421,63 +411,6 @@ struct ConversationMenuExecutor {
         }
     }
 
-    // MARK: - Batch Conversation Actions
-
-    private func performBatch(_ item: MenuPlanItem, refs: [MenuConversationRef]) {
-        guard !refs.isEmpty else { return }
-        switch item.action {
-        case .favoriteConversation, .unfavoriteConversation:
-            let target = item.action == .favoriteConversation
-            let writableIDs = refs
-                .filter { !$0.isFailedMigrationReadOnly && !MenuConversationRef.isFailedMigrationReadOnlyCheck($0.id) }
-                .map(\.id)
-            for id in writableIDs {
-                ConversationManager.shared.editConversation(identifier: id) {
-                    $0.update(\.isFavorite, to: target)
-                }
-            }
-            onDidMutateConversations?()
-
-        case .exportConversationMarkdown:
-            let nonEmptyIDs = refs.filter { !$0.isEmpty }.map(\.id)
-            guard !nonEmptyIDs.isEmpty else { return }
-            let anchor = anchorViewProvider() ?? resolvedController()?.view
-            Task { @MainActor in
-                var sections: [String] = []
-                for id in nonEmptyIDs {
-                    let result: Result<String, Error> = await withCheckedContinuation { cont in
-                        ConversationManager.shared.exportConversation(identifier: id, exportFormat: .markdown) {
-                            cont.resume(returning: $0)
-                        }
-                    }
-                    if case let .success(markdown) = result, !markdown.isEmpty {
-                        sections.append(markdown)
-                    }
-                }
-                guard !sections.isEmpty else {
-                    Indicator.present(title: "Export Failed", preset: .error, referencingView: anchor)
-                    return
-                }
-                let combined = sections.joined(separator: "\n\n---\n\n")
-                if let anchor {
-                    DisposableExporter(
-                        data: Data(combined.utf8),
-                        name: "Exported-\(Int(Date().timeIntervalSince1970))-\(sections.count)",
-                        pathExtension: "md",
-                        title: "Export Markdown",
-                    ).run(anchor: anchor, mode: .file)
-                }
-            }
-
-        case .deleteConversations:
-            onExitMultiSelect?()
-            deleteConversations(ids: refs.map(\.id))
-
-        default:
-            break
-        }
-    }
-
     // MARK: - Page / NewChatButton Actions
 
     private func performPage(_ item: MenuPlanItem) {
@@ -628,7 +561,6 @@ extension MenuHost {
         activeConversationIDProvider: (@MainActor () -> Conversation.ID?)? = nil,
         onCreateNewChat: (@MainActor () -> Void)? = nil,
         onSelectConversation: (@MainActor (Conversation.ID) -> Void)? = nil,
-        onExitMultiSelect: (@MainActor () -> Void)? = nil,
         onDidMutateConversations: (@MainActor () -> Void)? = nil,
     ) -> MenuHost {
         let executor = ConversationMenuExecutor(
@@ -639,7 +571,6 @@ extension MenuHost {
             activeConversationIDProvider: activeConversationIDProvider,
             onCreateNewChat: onCreateNewChat,
             onSelectConversation: onSelectConversation,
-            onExitMultiSelect: onExitMultiSelect,
             onDidMutateConversations: onDidMutateConversations,
         )
         return MenuHost(

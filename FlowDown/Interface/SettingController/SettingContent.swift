@@ -115,6 +115,7 @@ extension SettingController.EntryPage {
         case let .chatTemplateEditor(id): ChatTemplateEditorController(templateIdentifier: id)
         case .modelManagement: SettingController.SettingContent.ModelController()
         case .tools: SettingController.SettingContent.ToolsController()
+        case .dataControl: SettingController.SettingContent.DataControlController()
         }
     }
 }

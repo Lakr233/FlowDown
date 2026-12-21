@@ -34,18 +34,15 @@ struct MenuPlace: Hashable, Sendable {
     }
 
     var screen: Screen
-    var isSelecting: Bool
     var isMacCatalyst: Bool
     var isSidebarCollapsed: Bool
 
     init(
         screen: Screen,
-        isSelecting: Bool = false,
         isMacCatalyst: Bool = false,
         isSidebarCollapsed: Bool = false,
     ) {
         self.screen = screen
-        self.isSelecting = isSelecting
         self.isMacCatalyst = isMacCatalyst
         self.isSidebarCollapsed = isSidebarCollapsed
     }

@@ -171,52 +171,6 @@ struct MenuPlannerOutlineTests {
         #expect(trailing.outline == "[Delete Conversation!⚠]")
     }
 
-    @Test
-    func multiSelectConversationsPlanConfirmsWithCount() {
-        let refs = [
-            MenuConversationRef(id: convID, title: "A", isFavorite: false, isEmpty: false),
-            MenuConversationRef(id: pendingConvID, title: "B", isFavorite: false, isEmpty: false),
-        ]
-        let plan = MenuPlanner.plan(
-            subject: .conversations(refs),
-            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
-            surface: .barButton,
-            facts: MenuFacts(),
-        )
-        #expect(plan.outline == "[Favorite|Export Markdown] [Delete Conversations!⚠]")
-        if case let .item(deleteItem) = plan.sections.last?.first {
-            #expect(deleteItem.confirmation?.message.contains("2") == true)
-        } else {
-            Issue.record("Expected Delete Conversations item in last section")
-        }
-
-        // Mixed selection (1 favorited writable + 1 unfavorited read-only) computes favorite state
-        // solely from writable items, showing Unfavorite rather than Favorite.
-        let mixedFavoritedWritable = [
-            MenuConversationRef(id: convID, title: "Fav Writable", isFavorite: true, isEmpty: false),
-            MenuConversationRef(id: legacyUpperConvID, title: "Unfav ReadOnly", isFavorite: false, isEmpty: false, isFailedMigrationReadOnly: true),
-        ]
-        let mixedPlan = MenuPlanner.plan(
-            subject: .conversations(mixedFavoritedWritable),
-            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
-            surface: .barButton,
-            facts: MenuFacts(),
-        )
-        #expect(mixedPlan.outline == "[Unfavorite|Export Markdown] [Delete Conversations!⚠]")
-
-        // All read-only selection hides Favorite/Unfavorite completely while retaining Export and Delete.
-        let allReadOnly = [
-            MenuConversationRef(id: legacyUpperConvID, title: "ReadOnly", isFavorite: false, isEmpty: false, isFailedMigrationReadOnly: true),
-        ]
-        let readOnlyPlan = MenuPlanner.plan(
-            subject: .conversations(allReadOnly),
-            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
-            surface: .barButton,
-            facts: MenuFacts(),
-        )
-        #expect(readOnlyPlan.outline == "[Export Markdown] [Delete Conversations!⚠]")
-    }
-
     // MARK: - Messages & Attachments
 
     @Test

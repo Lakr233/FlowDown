@@ -733,17 +733,27 @@ struct DataAreaMigrationReviewFixesTests {
                     }
                 }
 
-                // M5: ConversationSelectionView must NOT display conversation progress banner during `.smallFiles`.
-                let selectionView = ConversationSelectionView()
-                selectionView.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
-                selectionView.applyMigrationProgress(MigrationProgress(phase: .smallFiles, completed: 2, total: 5, failedCount: 0))
-                #expect(selectionView.migrationProgressBanner.isHidden)
-                #expect(selectionView.tableView.tableHeaderView == nil)
-                selectionView.applyMigrationProgress(MigrationProgress(phase: .conversations, completed: 1, total: 5, failedCount: 0))
-                #expect(!selectionView.migrationProgressBanner.isHidden)
-                #expect(selectionView.tableView.tableHeaderView === selectionView.migrationProgressBanner)
-                selectionView.applyMigrationProgress(MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0))
-                #expect(selectionView.migrationProgressBanner.isHidden)
+                // M5: the sidebar status row must NOT display conversation progress during `.smallFiles`.
+                let statusView = SidebarSyncStatusView()
+                statusView.update(
+                    migration: MigrationProgress(phase: .smallFiles, completed: 2, total: 5, failedCount: 0),
+                    status: .syncOff,
+                    transfer: .idle,
+                )
+                #expect(statusView.isHidden)
+                statusView.update(
+                    migration: MigrationProgress(phase: .conversations, completed: 1, total: 5, failedCount: 0),
+                    status: .syncOff,
+                    transfer: .idle,
+                )
+                #expect(!statusView.isHidden)
+                #expect(statusView.display?.tapAction == .showMigrationProgress)
+                statusView.update(
+                    migration: MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0),
+                    status: .syncOff,
+                    transfer: .idle,
+                )
+                #expect(statusView.isHidden)
 
                 // M1: Simulate 4 launches through `DataAreaMigrationCoordinator.shared.startAtLaunch()`.
                 // Launch 1, 2, 3 automatically retry failed items; Launch 4 skips automatically!

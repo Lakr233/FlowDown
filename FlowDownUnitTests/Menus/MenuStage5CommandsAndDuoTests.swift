@@ -313,7 +313,7 @@ struct MenuStage5CommandsAndDuoTests {
 
         let allLive = ConversationManager.shared.conversations.value.values
         let expectedOrder = MenuCommands.sidebarOrderedIdentifiers(allLive)
-        #expect(selectionView.displayedConversationIDs == expectedOrder)
+        #expect(selectionView.dataSource.snapshot().itemIdentifiers == expectedOrder)
 
         // Favorites precede all regular conversations, and newer calendar days precede older calendar days.
         let favOldIdx = try #require(expectedOrder.firstIndex(of: c2.id))
@@ -688,7 +688,6 @@ struct MenuStage5CommandsAndDuoTests {
         #expect(sidebar.newChatButton.accessibilityLabel?.isEmpty == false)
         #expect(sidebar.searchButton.accessibilityLabel?.isEmpty == false)
         #expect(sidebar.settingButton.accessibilityLabel?.isEmpty == false)
-        #expect(sidebar.selectButton.accessibilityLabel?.isEmpty == false)
     }
 
     // MARK: - 5. SearchContentController Off-Main Refresh After Menu Mutation

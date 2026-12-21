@@ -44,7 +44,7 @@ struct MenuConfirmation: Hashable, Sendable {
 }
 
 enum MenuActionID: String, CaseIterable, Hashable, Sendable {
-    // Conversation & multi-select conversations
+    // Conversation
     case terminateConversation
     case newChat
     case newChatWithTemplate
@@ -63,7 +63,6 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
     case duplicateConversation
     case removeConversationIcon
     case deleteConversation
-    case deleteConversations
 
     // Message, tool attachments, and single attachment tiles
     case retryMessage
@@ -131,7 +130,6 @@ enum MenuActionID: String, CaseIterable, Hashable, Sendable {
 
     // Page & Mac menu bar commands
     case toggleSidebar
-    case selectSidebarItems
     case searchConversations
     case focusInput
     case toggleTools
@@ -329,21 +327,6 @@ enum MenuCatalogue {
                     isDestructive: true,
                 ),
                 shortcut: MenuShortcut(input: "\u{8}", modifiers: [.command, .shift]),
-            )
-        case .deleteConversations:
-            MenuActionDefinition(
-                id: .deleteConversations,
-                title: String(localized: "Delete Conversations"),
-                shortTitle: String(localized: "Delete"),
-                symbol: "trash",
-                isDestructive: true,
-                confirmation: MenuConfirmation(
-                    title: String(localized: "Delete Conversations"),
-                    message: String(localized: "Are you sure you want to delete this conversation? This action cannot be undone."),
-                    confirmTitle: String(localized: "Delete"),
-                    cancelTitle: String(localized: "Cancel"),
-                    isDestructive: true,
-                ),
             )
 
         // Message & Attachments
@@ -742,12 +725,6 @@ enum MenuCatalogue {
                 title: String(localized: "Toggle Sidebar"),
                 symbol: "sidebar.left",
                 shortcut: MenuShortcut(input: "/", modifiers: [.control, .shift]),
-            )
-        case .selectSidebarItems:
-            MenuActionDefinition(
-                id: .selectSidebarItems,
-                title: String(localized: "Select"),
-                symbol: "checkmark.circle",
             )
         case .searchConversations:
             MenuActionDefinition(

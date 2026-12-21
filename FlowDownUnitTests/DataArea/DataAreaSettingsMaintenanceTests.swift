@@ -462,6 +462,18 @@ struct DataAreaSettingsMaintenanceTests {
                 }
             }
 
+            // While conversations move, the row uses the sidebar wording instead of a generic description.
+            monitor.status.send(.synced)
+            monitor.transfer.send(DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0))
+            try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                vc6.syncStatusRow?.value == String(localized: "On")
+                    && vc6.syncStatusRow?.descriptionLabel.text == String(localized: "Uploading \(3) conversations")
+            }
+            monitor.transfer.send(.idle)
+            try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                vc6.syncStatusRow?.descriptionLabel.text == DataAreaSyncStatus.synced.localizedDescription
+            }
+
             // Verify unreadable files warning row becomes visible when counts > 0 and hides again when 0.
             let warningSummary = DataAreaUnreadableSummary(conversations: 1, models: 2, mcpServers: 1, templates: 1)
             monitor.unreadableSummary.send(warningSummary)

@@ -145,13 +145,13 @@ extension SettingController.SettingContent {
             addSeparator()
             syncFooterView = footer
 
-            applySyncStatus(DataAreaSyncStatusMonitor.shared.status.value)
+            applySyncStatus(DataAreaSyncStatusMonitor.shared.status.value, transfer: DataAreaSyncStatusMonitor.shared.transfer.value)
             applyUnreadableSummary(DataAreaSyncStatusMonitor.shared.unreadableSummary.value)
             applyUpgradeIssues(DataAreaMigrationCoordinator.shared.failedItems.value)
 
-            DataAreaSyncStatusMonitor.shared.status
+            Publishers.CombineLatest(DataAreaSyncStatusMonitor.shared.status, DataAreaSyncStatusMonitor.shared.transfer)
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] status in self?.applySyncStatus(status) }
+                .sink { [weak self] status, transfer in self?.applySyncStatus(status, transfer: transfer) }
                 .store(in: &cancellables)
 
             DataAreaSyncStatusMonitor.shared.unreadableSummary
@@ -165,12 +165,13 @@ extension SettingController.SettingContent {
                 .store(in: &cancellables)
         }
 
-        private func applySyncStatus(_ status: DataAreaSyncStatus) {
+        private func applySyncStatus(_ status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer) {
             guard let statusRow = syncStatusRow else { return }
+            let presentation = status.settingsPresentation(transfer: transfer)
             statusRow.configure(icon: UIImage(systemName: status.iconName))
             statusRow.iconView.tintColor = status.isWarning ? .systemOrange : .accent
-            statusRow.configure(value: status.localizedValue, isDestructive: status.isWarning)
-            statusRow.descriptionLabel.text = status.localizedDescription
+            statusRow.configure(value: presentation.value, isDestructive: status.isWarning)
+            statusRow.descriptionLabel.text = presentation.description
             if status.opensSystemSettingsOnTap {
                 statusRow.setTapBlock { _ in UIApplication.shared.openSettings() }
             } else {
