@@ -10,8 +10,6 @@ enum MenuPlanner {
         switch subject {
         case let .conversation(ref):
             return planConversation(ref, place: place, surface: surface, facts: facts)
-        case let .conversations(refs):
-            return planConversations(refs, facts: facts)
         case let .message(ref):
             return planMessage(ref, facts: facts)
         case let .messageAttachment(ref):
@@ -159,42 +157,6 @@ enum MenuPlanner {
         sections.append(destructiveGroup)
 
         return MenuPlan(header: header, sections: sections)
-    }
-
-    private static func planConversations(
-        _ refs: [MenuConversationRef],
-        facts: MenuFacts,
-    ) -> MenuPlan {
-        guard !refs.isEmpty else { return MenuPlan(sections: []) }
-        let writable = refs.filter { !$0.isFailedMigrationReadOnly && !facts.isFailedMigrationReadOnly }
-        let allFavorited = facts.isAllFavorited || (!writable.isEmpty && writable.allSatisfy(\.isFavorite))
-        var group1: [MenuPlanNode] = []
-        if !writable.isEmpty {
-            group1.append(.item(MenuLayout.item(allFavorited ? .unfavoriteConversation : .favoriteConversation)))
-        }
-        if refs.contains(where: { !$0.isEmpty }) {
-            group1.append(.item(MenuLayout.item(.exportConversationMarkdown)))
-        }
-
-        let count = refs.count
-        let title = count == 1
-            ? String(localized: "Delete Conversation")
-            : String(localized: "Delete \(count) Conversations")
-        let message = count == 1
-            ? String(localized: "Are you sure you want to delete this conversation? This action cannot be undone.")
-            : String(localized: "Are you sure you want to delete \(count) conversations? This action cannot be undone.")
-        let confirmation = MenuConfirmation(
-            title: title,
-            message: message,
-            confirmTitle: String(localized: "Delete"),
-            cancelTitle: String(localized: "Cancel"),
-            isDestructive: true,
-        )
-        let destructiveGroup: [MenuPlanNode] = [
-            .item(MenuLayout.item(.deleteConversations, confirmsOverride: true, confirmationOverride: confirmation)),
-        ]
-
-        return MenuPlan(sections: [group1, destructiveGroup])
     }
 
     // MARK: - Message & Attachments
@@ -577,11 +539,9 @@ enum MenuPlanner {
                 .item(MenuLayout.item(.newChat)),
                 .submenu(MenuLayout.submenu(.newChatWithTemplate, sections: [templateItems], firstPickIsDefault: false)),
             ]
-            var organizeGroup: [MenuPlanNode] = []
-            if !place.isSelecting {
-                organizeGroup.append(.item(MenuLayout.item(.selectSidebarItems)))
-            }
-            organizeGroup.append(.item(MenuLayout.item(.searchConversations)))
+            let organizeGroup: [MenuPlanNode] = [
+                .item(MenuLayout.item(.searchConversations)),
+            ]
             return MenuPlan(sections: [createGroup, organizeGroup])
 
         case .chat:

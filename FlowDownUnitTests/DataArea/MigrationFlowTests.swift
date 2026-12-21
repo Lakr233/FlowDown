@@ -688,13 +688,18 @@ struct MigrationFlowTests {
             #expect(!text.contains("\u{2022}"))
         }
 
-        // Sidebar progress banner tap triggers callback cleanly
-        let banner = ConversationSelectionView.MigrationProgressBannerView()
-        var tapped = 0
-        banner.onTap = { tapped += 1 }
-        banner.handleTap()
-        #expect(tapped == 1)
-        #expect(banner.accessibilityTraits.contains(.button))
+        // Sidebar status row tap (migration in progress) opens the progress page, like the old top banner.
+        let statusRow = SidebarSyncStatusView()
+        statusRow.update(
+            migration: MigrationProgress(phase: .conversations, completed: 137, total: 369, failedCount: 0),
+            status: .synced,
+            transfer: .idle,
+        )
+        var tappedActions: [SidebarSyncStatusDisplay.TapAction] = []
+        statusRow.onTap = { tappedActions.append($0) }
+        statusRow.handleTap()
+        #expect(tappedActions == [.showMigrationProgress])
+        #expect(statusRow.accessibilityTraits.contains(.button))
     }
 
     // MARK: 5. 8-Language Compiled Localization Audit (Zero Middle Dots, Zero Jargon, Brand Name Rules)

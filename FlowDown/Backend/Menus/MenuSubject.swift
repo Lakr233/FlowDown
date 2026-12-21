@@ -260,7 +260,6 @@ enum MenuPage: String, CaseIterable, Hashable, Sendable {
 
 enum MenuSubject: Hashable, Sendable {
     case conversation(MenuConversationRef)
-    case conversations([MenuConversationRef])
     case message(MenuMessageRef)
     case messageAttachment(MenuAttachmentRef)
     case toolAttachments(messageID: String, conversationID: String, imageCount: Int)
@@ -321,15 +320,6 @@ struct MenuItemID: Hashable, Sendable {
 
     static func conversation(_ id: String) -> MenuItemID {
         MenuItemID(rawValue: "conversation:\(id)")
-    }
-
-    static func conversations(_ ids: [String]) -> MenuItemID {
-        let escaped = ids.sorted().map {
-            $0.replacingOccurrences(of: "%", with: "%25")
-                .replacingOccurrences(of: ",", with: "%2C")
-        }
-        let joined = escaped.joined(separator: ",")
-        return MenuItemID(rawValue: "conversations:\(joined.isEmpty ? "empty" : joined)")
     }
 
     static func message(_ id: String) -> MenuItemID {

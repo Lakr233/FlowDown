@@ -78,9 +78,46 @@ enum DataAreaSyncStatus: Equatable, Sendable {
         case .downloading:
             String(localized: "Downloading from iCloud...")
         case .synced:
-            String(localized: "Syncing with iCloud.")
+            String(localized: "Up to date with iCloud.")
         }
     }
+
+    /// Value and description for the settings Sync Status row. While conversations are moving it uses the same
+    /// wording as the sidebar status row ("Uploading 3 conversations") instead of a generic description.
+    func settingsPresentation(transfer: DataAreaSyncTransfer) -> (value: String, description: String) {
+        switch self {
+        case .synced, .downloading:
+            if let text = SidebarSyncStatusModel.transferText(
+                uploading: transfer.uploadingConversations,
+                downloading: transfer.downloadingConversations,
+            ) {
+                return (String(localized: "On"), text)
+            }
+        default:
+            break
+        }
+        return (localizedValue, localizedDescription)
+    }
+}
+
+/// Conversations currently moving between this device and iCloud on the active iCloud data area.
+///
+/// Display only (sidebar status row and the settings Sync Status row). Uploads come from `NSMetadataQuery`
+/// (`NSMetadataUbiquitousItemIsUploadedKey`, via `DataAreaUploadActivityTracker`); downloads are the listed
+/// conversations whose package is not downloaded yet (`ConversationManager.downloadingConversationCount`).
+struct DataAreaSyncTransfer: Equatable, Sendable {
+    var uploadingConversations: Int
+    var downloadingConversations: Int
+
+    static let idle = DataAreaSyncTransfer(uploadingConversations: 0, downloadingConversations: 0)
+
+    init(uploadingConversations: Int, downloadingConversations: Int) {
+        self.uploadingConversations = max(0, uploadingConversations)
+        self.downloadingConversations = max(0, downloadingConversations)
+    }
+
+    var pendingCount: Int { uploadingConversations + downloadingConversations }
+    var isIdle: Bool { pendingCount == 0 }
 }
 
 /// Counts of unreadable files across all four 6.0 file categories (mapping 2.4 item 6; Ato 5795 reminder 4).
@@ -132,6 +169,8 @@ final class DataAreaSyncStatusMonitor {
 
     let status = CurrentValueSubject<DataAreaSyncStatus, Never>(.syncOff)
     let unreadableSummary = CurrentValueSubject<DataAreaUnreadableSummary, Never>(.empty)
+    /// Conversation upload/download counts for the active iCloud data area (`.idle` otherwise).
+    let transfer = CurrentValueSubject<DataAreaSyncTransfer, Never>(.idle)
 
     /// Injectable probes for deterministic unit testing without live iCloud or CloudKit entitlements.
     var syncEnabledProvider: @Sendable () -> Bool = { SyncSettings.isSyncEnabled }
@@ -144,6 +183,8 @@ final class DataAreaSyncStatusMonitor {
     var accountStatusProbe: (@Sendable () async -> CKAccountStatus?)?
     var quotaTracker: DataAreaStorageQuotaTracker = .shared
     var downloadingCountProvider: (@MainActor () -> Int)?
+    var uploadingConversationCountProvider: (@MainActor (any DataArea) -> Int)?
+    var downloadingConversationCountProvider: (@MainActor () -> Int)?
     var unreadableSummaryProvider: (@MainActor () -> DataAreaUnreadableSummary)?
     var autoSwitchHandler: @Sendable () async -> Void = {
         await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange()
@@ -162,6 +203,12 @@ final class DataAreaSyncStatusMonitor {
         guard !isStarted else { return }
         isStarted = true
         let center = NotificationCenter.default
+
+        // Upload counts change as `NSMetadataQuery` reports progress; only the transfer counts need refreshing.
+        center.publisher(for: DataAreaUploadActivityTracker.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateTransfer() }
+            .store(in: &cancellables)
 
         for name in [
             DataAreaStorageQuotaTracker.didChangeNotification,
@@ -201,6 +248,7 @@ final class DataAreaSyncStatusMonitor {
 
     func setSwitching(_ switching: Bool, triggerRefresh: Bool = true) {
         isSwitching = switching
+        updateTransfer()
         if switching {
             refreshGeneration += 1
             if status.value != .switching {
@@ -216,6 +264,7 @@ final class DataAreaSyncStatusMonitor {
     /// `Task.detached` container lookups or `CKContainer.accountStatus()` probes (Ato 5807 Medium 1).
     func refreshCountsOnly() {
         updateUnreadableSummary()
+        updateTransfer()
         guard !isSwitching, syncEnabledProvider() else { return }
         guard let activeArea = activeAreaProvider(), activeArea.kind == .iCloud else {
             return
@@ -232,6 +281,7 @@ final class DataAreaSyncStatusMonitor {
     /// Triggers an asynchronous refresh without blocking the main thread.
     func refresh() {
         updateUnreadableSummary()
+        updateTransfer()
         if isSwitching {
             if status.value != .switching { status.send(.switching) }
             return
@@ -252,6 +302,7 @@ final class DataAreaSyncStatusMonitor {
     @discardableResult
     func refreshNow() async -> DataAreaSyncStatus {
         updateUnreadableSummary()
+        updateTransfer()
         if isSwitching {
             if status.value != .switching { status.send(.switching) }
             return .switching
@@ -279,10 +330,13 @@ final class DataAreaSyncStatusMonitor {
         accountStatusProbe = nil
         quotaTracker = .shared
         downloadingCountProvider = nil
+        uploadingConversationCountProvider = nil
+        downloadingConversationCountProvider = nil
         unreadableSummaryProvider = nil
         autoSwitchHandler = { await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange() }
         status.send(.syncOff)
         unreadableSummary.send(.empty)
+        transfer.send(.idle)
     }
 
     // MARK: Internals
@@ -307,6 +361,27 @@ final class DataAreaSyncStatusMonitor {
             + ModelManager.shared.cloudDataArea.downloadingFiles.count
             + MCPService.shared.mcpDataArea.downloadingFiles.count
             + ChatTemplateManager.shared.templateDataArea.downloadingFiles.count
+    }
+
+    /// Conversation transfer counts for the active iCloud data area; `.idle` when sync is off, switching,
+    /// read-only, or on a local area. Reads cached counts only (no file access, no new polling).
+    func currentTransfer() -> DataAreaSyncTransfer {
+        guard !isSwitching, syncEnabledProvider(),
+              let activeArea = activeAreaProvider(), activeArea.kind == .iCloud
+        else { return .idle }
+        if case .readOnly = activeArea.access { return .idle }
+        let uploading = uploadingConversationCountProvider?(activeArea)
+            ?? DataAreaUploadActivityTracker.shared.pendingConversationCount(for: activeArea)
+        let downloading = downloadingConversationCountProvider?()
+            ?? ConversationManager.shared.downloadingConversationCount
+        return DataAreaSyncTransfer(uploadingConversations: uploading, downloadingConversations: downloading)
+    }
+
+    func updateTransfer() {
+        let latest = currentTransfer()
+        if transfer.value != latest {
+            transfer.send(latest)
+        }
     }
 
     private func updateUnreadableSummary() {

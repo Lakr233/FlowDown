@@ -77,7 +77,6 @@ struct MenuCatalogueInvariantTests {
         {
             let sampleKeys = [
                 "Remove Icon",
-                "Delete Conversations",
                 "Save All Images",
                 "Quick Look",
                 "Copy Image",
@@ -112,10 +111,6 @@ struct MenuCatalogueInvariantTests {
             .conversation(MenuConversationRef(id: convID, title: "Empty", creationDateText: "Today", isEmpty: true)),
             .conversation(MenuConversationRef(id: convID, title: "Active", creationDateText: "Today", isFavorite: true, hasCustomIcon: true, isEmpty: false, isRunning: true)),
             .conversation(MenuConversationRef(id: legacyConvID, title: "ReadOnly", creationDateText: "Today", isEmpty: false, isFailedMigrationReadOnly: true)),
-            .conversations([
-                MenuConversationRef(id: convID, title: "One", isEmpty: false),
-                MenuConversationRef(id: legacyConvID, title: "Two", isEmpty: false),
-            ]),
             .message(MenuMessageRef(id: msgID, conversationID: convID, role: .user, hasText: true, canRetry: true, canRedoEdit: true, followingMessageCount: 2)),
             .message(MenuMessageRef(id: msgID, conversationID: convID, role: .assistant, hasText: false, hasAttachments: true, imageCount: 1, canRetry: true, followingMessageCount: 1)),
             .message(MenuMessageRef(id: msgID, conversationID: convID, role: .assistant, hasText: true, isFailedMigrationReadOnly: true)),

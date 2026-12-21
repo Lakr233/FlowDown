@@ -23,20 +23,12 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         $0.hidesWhenStopped = true
         $0.isUserInteractionEnabled = false
     }
-    /// Subtle top progress banner shown while 6.0 background migration converts legacy conversations (step 3, commit 7).
-    let migrationProgressBanner = MigrationProgressBannerView().with {
-        $0.isHidden = true
-    }
     var cancellables: Set<AnyCancellable> = []
-    private(set) var isSelecting = false
-    private(set) var selectedConversationIDs: Set<Conversation.ID> = []
-    var onSelectionStateChanged: ((_ isSelecting: Bool, _ selectedIDs: Set<Conversation.ID>) -> Void)?
 
     private(set) lazy var menuHost: MenuHost = MenuHost.makeConversationHost(
         viewControllerProvider: { [weak self] in self?.parentViewController },
         place: MenuPlace(screen: .sidebarRow),
-        anchorViewProvider: { [weak self] in self?.pendingExportAnchor ?? self?.tableView },
-        onExitMultiSelect: { [weak self] in self?.setSelecting(false, animated: true) },
+        anchorViewProvider: { [weak self] in self?.tableView },
     )
 
     /// Last selection scrolled to, so list refreshes do not yank the user's scroll position.
@@ -44,15 +36,12 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     private var waitingForListing = false
     private var waitingForTransition = false
     private var hasPendingContextMenuRefresh = false
-    private var multiSelectContextAnchorID: Conversation.ID?
-    private weak var pendingExportAnchor: UIView?
 
     init() {
         tableView = GroundedTableView(frame: .zero, style: .plain).with {
             $0.register(Cell.self, forCellReuseIdentifier: "Cell")
             $0.separatorStyle = .none
             $0.selectionFollowsFocus = true
-            $0.allowsMultipleSelectionDuringEditing = true
             $0.dragInteractionEnabled = true
             $0.tintColor = .accent
             $0.backgroundColor = .clear
@@ -66,10 +55,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             cell.use(ConversationManager.shared.conversation(identifier: id))
             cell.accessibilityActionsProvider = { [weak cell] in
                 guard let owner, let convID = cell?.conversationIdentifier else { return [] }
-                if owner.isSelecting {
-                    guard owner.selectedConversationIDs.contains(convID) else { return [] }
-                    return owner.batchAccessibilityCustomActions()
-                }
                 return owner.accessibilityCustomActions(for: convID)
             }
             return cell
@@ -91,143 +76,11 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             .ensureMainThread()
             .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
             .store(in: &cancellables)
-
-        migrationProgressBanner.onTap = { [weak self] in
-            guard let presenter = self?.parentViewController else { return }
-            MigrationFlow.present(from: presenter, entry: .progress)
-        }
-        applyMigrationProgress(DataAreaMigrationCoordinator.shared.progress.value)
-        DataAreaMigrationCoordinator.shared.progress
-            .ensureMainThread()
-            .sink { [weak self] progress in self?.applyMigrationProgress(progress) }
-            .store(in: &cancellables)
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         menuHost.viewController = parentViewController
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if tableView.tableHeaderView === migrationProgressBanner {
-            layoutMigrationProgressBanner()
-        }
-    }
-
-    // MARK: - Multi-Select State & Batch Actions
-
-    var displayedConversationIDs: [Conversation.ID] {
-        dataSource.snapshot().itemIdentifiers
-    }
-
-    var selectedConversationRefs: [MenuConversationRef] {
-        displayedConversationIDs
-            .filter { selectedConversationIDs.contains($0) }
-            .compactMap { ConversationManager.shared.conversation(identifier: $0) }
-            .map { MenuConversationRef.from(conversation: $0) }
-    }
-
-    func setSelecting(_ selecting: Bool, animated: Bool = true) {
-        let changed = isSelecting != selecting
-        isSelecting = selecting
-        menuHost.place.isSelecting = selecting
-        if !selecting {
-            selectedConversationIDs.removeAll()
-            multiSelectContextAnchorID = nil
-        }
-        if tableView.isEditing != selecting {
-            tableView.setEditing(selecting, animated: animated)
-        }
-        if selecting {
-            for path in tableView.indexPathsForSelectedRows ?? [] {
-                if let id = dataSource.itemIdentifier(for: path), !selectedConversationIDs.contains(id) {
-                    tableView.deselectRow(at: path, animated: false)
-                }
-            }
-        } else {
-            restoreSingleSelection(ChatSelection.shared.latestSelection.identifier)
-        }
-        if changed {
-            onSelectionStateChanged?(isSelecting, selectedConversationIDs)
-        }
-    }
-
-    func selectAll() {
-        guard isSelecting else { return }
-        let allIDs = displayedConversationIDs
-        selectedConversationIDs = Set(allIDs)
-        for id in allIDs {
-            if let path = dataSource.indexPath(for: id) {
-                tableView.selectRow(at: path, animated: false, scrollPosition: .none)
-            }
-        }
-        onSelectionStateChanged?(isSelecting, selectedConversationIDs)
-    }
-
-    func deselectAll() {
-        guard isSelecting else { return }
-        selectedConversationIDs.removeAll()
-        for path in tableView.indexPathsForSelectedRows ?? [] {
-            tableView.deselectRow(at: path, animated: false)
-        }
-        onSelectionStateChanged?(isSelecting, selectedConversationIDs)
-    }
-
-    func performBatchFavoriteToggle() {
-        let refs = selectedConversationRefs
-        guard !refs.isEmpty else { return }
-        let plan = MenuPlanner.plan(
-            subject: .conversations(refs),
-            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
-            surface: .barButton,
-            facts: MenuFacts.forConversations(refs),
-        )
-        guard let item = plan.sections.flatMap({ $0 }).compactMap({ node -> MenuPlanItem? in
-            guard case let .item(planItem) = node,
-                  planItem.action == .favoriteConversation || planItem.action == .unfavoriteConversation
-            else { return nil }
-            return planItem
-        }).first else { return }
-        menuHost.execute(item, subject: .conversations(refs))
-    }
-
-    func performBatchExportMarkdown(anchor: UIView? = nil) {
-        let refs = selectedConversationRefs
-        guard !refs.isEmpty else { return }
-        let plan = MenuPlanner.plan(
-            subject: .conversations(refs),
-            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
-            surface: .barButton,
-            facts: MenuFacts.forConversations(refs),
-        )
-        guard let item = plan.sections.flatMap({ $0 }).compactMap({ node -> MenuPlanItem? in
-            guard case let .item(planItem) = node,
-                  planItem.action == .exportConversationMarkdown
-            else { return nil }
-            return planItem
-        }).first else { return }
-        pendingExportAnchor = anchor
-        menuHost.execute(item, subject: .conversations(refs))
-        pendingExportAnchor = nil
-    }
-
-    func performBatchDelete() {
-        let refs = selectedConversationRefs
-        guard !refs.isEmpty else { return }
-        let plan = MenuPlanner.plan(
-            subject: .conversations(refs),
-            place: MenuPlace(screen: .sidebarBar, isSelecting: true),
-            surface: .barButton,
-            facts: MenuFacts.forConversations(refs),
-        )
-        guard let item = plan.sections.flatMap({ $0 }).compactMap({ node -> MenuPlanItem? in
-            guard case let .item(planItem) = node,
-                  planItem.action == .deleteConversations
-            else { return nil }
-            return planItem
-        }).first else { return }
-        menuHost.execute(item, subject: .conversations(refs))
     }
 
     func accessibilityCustomActions(for id: Conversation.ID) -> [UIAccessibilityCustomAction] {
@@ -239,57 +92,12 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         )
     }
 
-    func batchAccessibilityCustomActions() -> [UIAccessibilityCustomAction] {
-        let refs = selectedConversationRefs
-        guard !refs.isEmpty else { return [] }
-        return menuHost.accessibilityCustomActions(
-            for: .conversations(refs),
-            facts: MenuFacts.forConversations(refs),
-        )
-    }
-
-    // MARK: - Migration Progress & Data Source
-
-    func applyMigrationProgress(_ progress: MigrationProgress) {
-        let shouldShow = progress.phase == .conversations && progress.total > 0
-        guard shouldShow else {
-            migrationProgressBanner.isHidden = true
-            if tableView.tableHeaderView === migrationProgressBanner {
-                tableView.tableHeaderView = nil
-            }
-            return
-        }
-        migrationProgressBanner.apply(progress)
-        migrationProgressBanner.isHidden = false
-        layoutMigrationProgressBanner()
-        if tableView.tableHeaderView !== migrationProgressBanner {
-            tableView.tableHeaderView = migrationProgressBanner
-        }
-    }
-
-    private func layoutMigrationProgressBanner() {
-        let width = max(tableView.bounds.width, bounds.width, 240)
-        let targetSize = CGSize(width: width, height: UIView.layoutFittingCompressedSize.height)
-        let fitted = migrationProgressBanner.systemLayoutSizeFitting(
-            targetSize,
-            withHorizontalFittingPriority: .required,
-            verticalFittingPriority: .fittingSizeLevel,
-        )
-        let newFrame = CGRect(x: 0, y: 0, width: width, height: max(fitted.height, 36))
-        if migrationProgressBanner.frame != newFrame {
-            migrationProgressBanner.frame = newFrame
-            if tableView.tableHeaderView === migrationProgressBanner {
-                tableView.tableHeaderView = migrationProgressBanner
-            }
-        }
-    }
-
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
     private func reconcileSelection(_ identifier: Conversation.ID?) {
         updateDataSource()
-        guard !isSelecting, !menuHost.isShowingContextMenu else { return }
+        guard !menuHost.isShowingContextMenu else { return }
         Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
         restoreSingleSelection(identifier)
     }
@@ -313,34 +121,14 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         }
     }
 
-    private func reapplyMultiSelection(for itemIdentifiers: [Conversation.ID]) {
-        let liveSet = Set(itemIdentifiers)
-        let pruned = selectedConversationIDs.intersection(liveSet)
-        selectedConversationIDs = pruned
-        for path in tableView.indexPathsForSelectedRows ?? [] {
-            if let id = dataSource.itemIdentifier(for: path), !pruned.contains(id) {
-                tableView.deselectRow(at: path, animated: false)
-            }
-        }
-        for id in pruned {
-            if let path = dataSource.indexPath(for: id) {
-                tableView.selectRow(at: path, animated: false, scrollPosition: .none)
-            }
-        }
-        onSelectionStateChanged?(isSelecting, selectedConversationIDs)
-    }
-
     func updateDataSource() {
         // Freeze list updates while a context menu is presented so cells never shift underneath the preview.
         if menuHost.isShowingContextMenu {
             let liveIDs = Set(ConversationManager.shared.conversations.value.keys)
-            menuHost.dismissContextMenu(in: tableView) { [weak self] openID in
+            menuHost.dismissContextMenu(in: tableView) { openID in
                 switch openID.kind {
                 case "conversation":
                     return liveIDs.contains(openID.payload)
-                case "conversations":
-                    guard let self else { return false }
-                    return !selectedConversationIDs.isDisjoint(with: liveIDs)
                 default:
                     return true
                 }
@@ -392,9 +180,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             } else if dataSource.snapshot().numberOfItems > 0 {
                 dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
             }
-            if isSelecting {
-                reapplyMultiSelection(for: [])
-            }
             return
         }
 
@@ -425,9 +210,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             snapshot.reloadSections(dateSections)
         }
         dataSource.apply(snapshot, animatingDifferences: true)
-        if isSelecting {
-            reapplyMultiSelection(for: snapshot.itemIdentifiers)
-        }
 
         Task { @MainActor [weak self] in
             guard let self, !menuHost.isShowingContextMenu else { return }
@@ -436,9 +218,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             guard !visibleIDs.isEmpty else { return }
             current.reconfigureItems(visibleIDs)
             dataSource.apply(current, animatingDifferences: true)
-            if isSelecting {
-                reapplyMultiSelection(for: current.itemIdentifiers)
-            }
         }
     }
 
@@ -460,33 +239,12 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         if !resolved { super.pressesBegan(presses, with: event) }
     }
 
-    // MARK: - UITableViewDelegate (Selection, Multi-Select, Context Menus & Swipes)
-
-    func tableView(_: UITableView, shouldBeginMultipleSelectionInteractionAt _: IndexPath) -> Bool {
-        true
-    }
-
-    func tableView(_: UITableView, didBeginMultipleSelectionInteractionAt _: IndexPath) {
-        if !isSelecting {
-            setSelecting(true, animated: true)
-        }
-    }
+    // MARK: - UITableViewDelegate (Selection, Context Menus & Swipes)
 
     func tableView(_: UITableView, didSelectRowAt indexPath: IndexPath) {
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
-        if isSelecting {
-            selectedConversationIDs.insert(id)
-            onSelectionStateChanged?(isSelecting, selectedConversationIDs)
-            return
-        }
         Logger.ui.debugFile("ConversationSelectionView didSelectRowAt: \(id)")
         ChatSelection.shared.select(id, options: [.collapseSidebar])
-    }
-
-    func tableView(_: UITableView, didDeselectRowAt indexPath: IndexPath) {
-        guard isSelecting, let id = dataSource.itemIdentifier(for: indexPath) else { return }
-        selectedConversationIDs.remove(id)
-        onSelectionStateChanged?(isSelecting, selectedConversationIDs)
     }
 
     func tableView(
@@ -495,17 +253,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
-        if isSelecting {
-            guard selectedConversationIDs.contains(id) else { return nil }
-            let refs = selectedConversationRefs
-            guard !refs.isEmpty else { return nil }
-            multiSelectContextAnchorID = id
-            return menuHost.contextMenuConfiguration(
-                for: .conversations(refs),
-                id: .conversations(refs.map(\.id)),
-                facts: { MenuFacts.forConversations(refs) },
-            )
-        }
         guard let conv = ConversationManager.shared.conversation(identifier: id) else { return nil }
         let ref = MenuConversationRef.from(conversation: conv)
         return menuHost.contextMenuConfiguration(
@@ -559,11 +306,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             switch itemID.kind {
             case "conversation":
                 return dataSource.indexPath(for: itemID.payload)
-            case "conversations":
-                if let anchor = multiSelectContextAnchorID, let path = dataSource.indexPath(for: anchor) {
-                    return path
-                }
-                return selectedConversationIDs.first.flatMap { self.dataSource.indexPath(for: $0) }
             default:
                 return nil
             }
@@ -571,8 +313,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     func tableView(_: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !isSelecting,
-              let id = dataSource.itemIdentifier(for: indexPath),
+        guard let id = dataSource.itemIdentifier(for: indexPath),
               let conv = ConversationManager.shared.conversation(identifier: id)
         else { return nil }
         let ref = MenuConversationRef.from(conversation: conv)
@@ -580,8 +321,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     }
 
     func tableView(_: UITableView, leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !isSelecting,
-              let id = dataSource.itemIdentifier(for: indexPath),
+        guard let id = dataSource.itemIdentifier(for: indexPath),
               let conv = ConversationManager.shared.conversation(identifier: id)
         else { return nil }
         let ref = MenuConversationRef.from(conversation: conv)
@@ -592,10 +332,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
 
     func tableView(_: UITableView, itemsForBeginning _: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return [] }
-        if isSelecting, selectedConversationIDs.contains(id) {
-            let orderedSelected = displayedConversationIDs.filter { selectedConversationIDs.contains($0) }
-            return menuHost.dragItems(for: orderedSelected)
-        }
         return menuHost.dragItems(for: [id])
     }
 
@@ -673,57 +409,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         $0.locale = .current
     }
 
-    final class MigrationProgressBannerView: UIView {
-        var onTap: (() -> Void)?
-        let label = UILabel().with {
-            $0.font = .preferredFont(forTextStyle: .footnote)
-            $0.textColor = .secondaryLabel
-            $0.numberOfLines = 1
-            $0.lineBreakMode = .byTruncatingTail
-        }
-        let progressView = UIProgressView(progressViewStyle: .default).with {
-            $0.tintColor = .accent
-            $0.trackTintColor = .tertiarySystemFill
-        }
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = .clear
-            isUserInteractionEnabled = true
-            isAccessibilityElement = true
-            accessibilityTraits = .button
-            let stack = UIStackView(arrangedSubviews: [label, progressView]).with {
-                $0.axis = .vertical
-                $0.spacing = 6
-            }
-            addSubview(stack)
-            stack.snp.makeConstraints { make in
-                make.edges.equalToSuperview().inset(UIEdgeInsets(top: 8, left: 20, bottom: 8, right: 20))
-            }
-            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
-            addGestureRecognizer(tap)
-        }
-
-        @available(*, unavailable)
-        required init?(coder _: NSCoder) { fatalError() }
-
-        @objc func handleTap() {
-            onTap?()
-        }
-
-        func apply(_ progress: MigrationProgress) {
-            let shownCompleted = min(progress.completed, progress.total)
-            let text = String(
-                format: String(localized: "Updating conversations (%1$d/%2$d)"),
-                shownCompleted,
-                progress.total,
-            )
-            label.text = text
-            accessibilityLabel = text
-            progressView.progress = Float(progress.fractionCompleted)
-        }
-    }
-
     class Cell: UITableViewCell {
         let iconView = UIImageView().with {
             $0.contentMode = .scaleAspectFit
@@ -754,11 +439,6 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             backgroundColor = .clear
             selectedBackgroundView = UIView().with {
                 $0.backgroundColor = .accent.withAlphaComponent(0.15)
-                $0.layer.cornerRadius = 12
-                $0.layer.cornerCurve = .continuous
-            }
-            multipleSelectionBackgroundView = UIView().with {
-                $0.backgroundColor = .accent.withAlphaComponent(0.12)
                 $0.layer.cornerRadius = 12
                 $0.layer.cornerCurve = .continuous
             }

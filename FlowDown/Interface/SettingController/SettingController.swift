@@ -72,6 +72,7 @@ extension SettingController {
         case chatTemplateEditor(templateIdentifier: ChatTemplate.ID)
         case modelManagement
         case tools
+        case dataControl
     }
 
     private static var nextEntryPage: EntryPage?

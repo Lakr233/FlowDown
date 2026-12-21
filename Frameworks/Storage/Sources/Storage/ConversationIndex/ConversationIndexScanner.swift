@@ -341,6 +341,9 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         public let modificationDate: Date?
         /// Whether `NSMetadataUbiquitousItemUploadingErrorKey` indicates an iCloud storage quota error.
         public let isQuotaError: Bool
+        /// True when `NSMetadataUbiquitousItemIsUploadedKey` reports the item has local changes not yet in iCloud.
+        /// Display only: feeds the sidebar "Uploading N conversations" count, never sync decisions.
+        public let isAwaitingUpload: Bool
 
         public init(
             url: URL,
@@ -349,12 +352,14 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             modificationDate: Date? = nil,
             uploadingError: Error? = nil,
             isQuotaError: Bool = false,
+            isUploaded: Bool? = nil,
         ) {
             self.url = url
             self.downloadingStatus = downloadingStatus
             self.fileSize = fileSize
             self.modificationDate = modificationDate
             self.isQuotaError = isQuotaError || DataAreaStorageQuotaError.isQuotaError(uploadingError)
+            isAwaitingUpload = isUploaded == false
         }
     }
 
@@ -448,6 +453,10 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         }
         if let queryBox {
             operationQueue.addOperation { queryBox.query.stop() }
+            DataAreaUploadActivityTracker.shared.update(
+                pendingConversationCount: 0,
+                forAreaRoot: conversationsURL.deletingLastPathComponent(),
+            )
         }
     }
 
@@ -464,22 +473,51 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             let size = (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.int64Value
             let modDate = item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
             let uploadingError = item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error
+            let isUploaded = (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadedKey) as? NSNumber)?.boolValue
             return MetadataItemSnapshot(
                 url: url,
                 downloadingStatus: status,
                 fileSize: size,
                 modificationDate: modDate,
                 uploadingError: uploadingError,
+                isUploaded: isUploaded,
             )
         }
         query.enableUpdates()
         let discovery = Self.discovery(from: snapshots, conversationsURL: conversationsURL, deletedURL: deletedURL)
+        let areaRoot = conversationsURL.deletingLastPathComponent()
         DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
             hasQuotaError: discovery.hasStorageQuotaError,
-            forAreaRoot: conversationsURL.deletingLastPathComponent(),
+            forAreaRoot: areaRoot,
             clearWriteErrors: !discovery.hasStorageQuotaError,
         )
+        DataAreaUploadActivityTracker.shared.update(
+            pendingConversationCount: Self.pendingUploadPackagePaths(from: snapshots, conversationsURL: conversationsURL).count,
+            forAreaRoot: areaRoot,
+        )
         callback(discovery)
+    }
+
+    /// Relative package paths under `conversationsURL` with at least one item still waiting to upload to iCloud.
+    /// Read-only reporting for the sidebar status row; it never changes what gets synced.
+    public static func pendingUploadPackagePaths(
+        from items: [MetadataItemSnapshot],
+        conversationsURL: URL,
+    ) -> Set<String> {
+        let convPrefix = normalizedPrefix(of: conversationsURL)
+        var paths: Set<String> = []
+        for item in items where item.isAwaitingUpload {
+            let resolvedPath = item.url.standardizedFileURL.resolvingSymlinksInPath().path
+            guard resolvedPath.hasPrefix(convPrefix) else { continue }
+            let parts = resolvedPath.dropFirst(convPrefix.count)
+                .split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+            guard parts.count >= 3 else { continue }
+            let pkgPart = DataAreaItems.placeholderTarget(parts[2]) ?? parts[2]
+            guard pkgPart.hasSuffix("." + ConversationFileFormat.packageExtension) else { continue }
+            paths.insert("\(parts[0])/\(parts[1])/\(pkgPart)")
+        }
+        return paths
     }
 
     /// Converts `NSMetadataQuery` items into a `DataAreaDiscovery` scoped strictly to `conversationsURL` and `deletedURL`.

@@ -142,21 +142,17 @@ struct MenuStage2ConversationsTests {
         #expect(a11yActions.contains { $0.name == String(localized: "Delete Conversation") })
     }
 
-    // MARK: - 2. Multi-Select Mode & Sidebar Batch Toolbar
+    // MARK: - 2. Sidebar Has No Multi-Select
 
     @Test
-    func multiSelectTogglesRetainsSelectionGatesContextMenuSwipesAndUpdatesSidebarBar() async throws {
+    func sidebarHasNoMultiSelectAndKeepsSingleRowActions() async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
         let savedGuide = ConversationManager.shouldShowGuideMessage
         ConversationManager.shouldShowGuideMessage = false
         defer { ConversationManager.shouldShowGuideMessage = savedGuide }
 
-        let convA = makeTestConversation(title: "S2 Multi A \(UUID().uuidString.prefix(6))", withMessage: true)
-        let convB = makeTestConversation(title: "S2 Multi B \(UUID().uuidString.prefix(6))", withMessage: false)
-        defer {
-            ConversationManager.shared.deleteConversation(identifier: convA.id)
-            ConversationManager.shared.deleteConversation(identifier: convB.id)
-        }
+        let convA = makeTestConversation(title: "S2 Single A \(UUID().uuidString.prefix(6))", withMessage: true)
+        defer { ConversationManager.shared.deleteConversation(identifier: convA.id) }
 
         let sidebar = Sidebar()
         sidebar.frame = CGRect(x: 0, y: 0, width: 320, height: 700)
@@ -164,78 +160,27 @@ struct MenuStage2ConversationsTests {
         selectionView.updateDataSource()
         sidebar.layoutIfNeeded()
 
-        #expect(sidebar.selectButton.accessibilityLabel == String(localized: "Select Conversations"))
-        #expect(sidebar.batchActionBar.isHidden == true)
-
-        // Enter multi-select mode.
-        selectionView.setSelecting(true, animated: false)
-        #expect(selectionView.isSelecting == true)
-        #expect(selectionView.tableView.isEditing == true)
-        #expect(sidebar.batchActionBar.isHidden == false)
-        #expect(sidebar.batchDeleteButton.isEnabled == false)
-
-        let pathA = try #require(selectionView.dataSource.indexPath(for: convA.id))
-
-        // Select row A only.
-        selectionView.tableView.selectRow(at: pathA, animated: false, scrollPosition: .none)
-        selectionView.tableView(selectionView.tableView, didSelectRowAt: pathA)
-        #expect(selectionView.selectedConversationIDs == [convA.id])
-        #expect(sidebar.batchDeleteButton.isEnabled == true)
-        #expect(sidebar.batchExportButton.isEnabled == true)
-        #expect(sidebar.batchFavoriteButton.isEnabled == true)
-        #expect(sidebar.selectionCountLabel.text?.contains("1") == true)
-
-        // Retains selection across data source refresh.
-        selectionView.updateDataSource()
-        #expect(selectionView.selectedConversationIDs == [convA.id])
-        let refreshedPathA = try #require(selectionView.dataSource.indexPath(for: convA.id))
-        let refreshedPathB = try #require(selectionView.dataSource.indexPath(for: convB.id))
-
-        // Long-pressing selected row returns batch .conversations config; unselected row returns nil.
-        let selectedConfig = try #require(
-            selectionView.tableView(selectionView.tableView, contextMenuConfigurationForRowAt: refreshedPathA, point: .zero),
-        )
-        let selectedItemID = try #require(MenuItemID(identifier: selectedConfig.identifier))
-        #expect(selectedItemID.kind == "conversations")
-        #expect(
-            selectionView.tableView(selectionView.tableView, contextMenuConfigurationForRowAt: refreshedPathB, point: .zero) == nil,
-        )
-
-        // Swipes return nil while selecting.
-        #expect(selectionView.tableView(selectionView.tableView, trailingSwipeActionsConfigurationForRowAt: refreshedPathA) == nil)
-        #expect(selectionView.tableView(selectionView.tableView, leadingSwipeActionsConfigurationForRowAt: refreshedPathA) == nil)
-
-        // VoiceOver actions on selected row expose batch actions; unselected row exposes none.
-        let batchA11y = selectionView.batchAccessibilityCustomActions()
-        #expect(batchA11y.contains { $0.name == String(localized: "Delete Conversations") })
-        let cellA = selectionView.tableView.cellForRow(at: refreshedPathA) as? ConversationSelectionView.Cell
-        let cellB = selectionView.tableView.cellForRow(at: refreshedPathB) as? ConversationSelectionView.Cell
-        if let cellA {
-            #expect(cellA.accessibilityCustomActions?.contains { $0.name == String(localized: "Delete Conversations") } == true)
-        }
-        if let cellB {
-            #expect(cellB.accessibilityCustomActions?.isEmpty == true)
-        }
-
-        // Batch favorite toggle flips Sidebar batchFavoriteButton from Favorite to Unfavorite after refresh.
-        #expect(sidebar.batchFavoriteButton.accessibilityLabel == String(localized: "Favorite"))
-        selectionView.performBatchFavoriteToggle()
-        selectionView.updateDataSource()
-        #expect(sidebar.batchFavoriteButton.accessibilityLabel == String(localized: "Unfavorite"))
-
-        // Select all & deselect all work cleanly.
-        selectionView.selectAll()
-        #expect(selectionView.selectedConversationIDs.contains(convA.id))
-        #expect(selectionView.selectedConversationIDs.contains(convB.id))
-
-        selectionView.deselectAll()
-        #expect(selectionView.selectedConversationIDs.isEmpty)
-        #expect(sidebar.batchDeleteButton.isEnabled == false)
-
-        // Exit multi-select cleanly.
-        selectionView.setSelecting(false, animated: false)
-        #expect(selectionView.isSelecting == false)
+        // No multi-select entry: the bottom bar holds only settings, the status row, and search.
+        let bottomButtons = sidebar.subviews.compactMap { $0 as? UIButton }
+        #expect(!bottomButtons.contains { $0.image(for: .normal) == UIImage(systemName: "checklist") })
+        #expect(!bottomButtons.contains { $0.accessibilityLabel == "Select Conversations" })
+        #expect(selectionView.tableView.allowsMultipleSelectionDuringEditing == false)
         #expect(selectionView.tableView.isEditing == false)
+        #expect(!MenuActionID.allCases.map(\.rawValue).contains("selectSidebarItems"))
+        #expect(!MenuActionID.allCases.map(\.rawValue).contains("deleteConversations"))
+
+        // Status row sits between settings and search without overlapping either.
+        #expect(sidebar.syncStatusView.frame.minX >= sidebar.settingButton.frame.maxX)
+        #expect(sidebar.syncStatusView.frame.maxX <= sidebar.searchButton.frame.minX)
+
+        // Single-row long-press menu and swipes are unchanged.
+        let pathA = try #require(selectionView.dataSource.indexPath(for: convA.id))
+        let config = try #require(
+            selectionView.tableView(selectionView.tableView, contextMenuConfigurationForRowAt: pathA, point: .zero),
+        )
+        #expect(MenuItemID(identifier: config.identifier)?.kind == "conversation")
+        #expect(selectionView.tableView(selectionView.tableView, trailingSwipeActionsConfigurationForRowAt: pathA) != nil)
+        #expect(selectionView.accessibilityCustomActions(for: convA.id).contains { $0.name == String(localized: "Delete Conversation") })
     }
 
     // MARK: - 3. Sidebar Drag & Drop Proposals & Favorite Toggle

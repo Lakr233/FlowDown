@@ -165,9 +165,6 @@ struct MenuHostAndSupportTests {
         #expect(MenuItemID(identifier: mcpItemID.nsStringIdentifier)?.kind == "mcpServer")
         #expect(MenuItemID(identifier: mcpItemID.nsStringIdentifier)?.payload == "mcp:server/Prod-1")
 
-        // Multi-select conversation IDs escape commas so distinct sets never collide.
-        #expect(MenuItemID.conversations(["a,b", "c"]) != MenuItemID.conversations(["a", "b,c"]))
-
         host.contextMenuWillDisplay(identifier: id)
         #expect(host.isShowingContextMenu == true)
         #expect(host.openContextMenuID == id)

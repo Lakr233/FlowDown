@@ -405,22 +405,24 @@ struct DataAreaMigrationAppTests {
                 #expect(listed[c3Id.lowercased()] != nil)
                 let idsBeforePhase2Complete = Array(listed.keys)
 
-                // Verify ConversationSelectionView progress banner behavior.
-                let selectionView = ConversationSelectionView()
-                selectionView.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
-                selectionView.layoutIfNeeded()
-                #expect(selectionView.migrationProgressBanner.isHidden)
-                #expect(selectionView.tableView.tableHeaderView == nil)
+                // Verify the sidebar bottom status row (no banner on top of the list).
+                let sidebar = Sidebar()
+                sidebar.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+                sidebar.layoutIfNeeded()
+                let statusView = sidebar.syncStatusView
+                #expect(statusView.isHidden)
+                #expect(sidebar.conversationSelectionView.tableView.tableHeaderView == nil)
 
-                // Publish mid-migration progress -> banner appears with plain copy, zero middle dots, zero jargon.
+                // Publish mid-migration progress -> row appears with plain copy, zero middle dots, zero jargon.
                 DataAreaMigrationCoordinator.shared.progress.send(
                     MigrationProgress(phase: .conversations, completed: 1, total: 3, failedCount: 0),
                 )
                 try await ConvTest.waitUntil(timeout: .seconds(3)) {
-                    !selectionView.migrationProgressBanner.isHidden
-                        && selectionView.tableView.tableHeaderView === selectionView.migrationProgressBanner
+                    !statusView.isHidden && statusView.display?.tapAction == .showMigrationProgress
                 }
-                let bannerText = selectionView.migrationProgressBanner.label.text ?? ""
+                #expect(sidebar.conversationSelectionView.tableView.tableHeaderView == nil)
+                #expect(statusView.progressView.isHidden == false)
+                let bannerText = statusView.label.text ?? ""
                 #expect(bannerText.contains("1/3"))
                 #expect(!bannerText.contains(" · "))
                 #expect(!bannerText.contains("•"))
@@ -434,8 +436,7 @@ struct DataAreaMigrationAppTests {
                 await DataAreaQueue.drainAllQueues()
 
                 try await ConvTest.waitUntil(timeout: .seconds(3)) {
-                    selectionView.migrationProgressBanner.isHidden
-                        && selectionView.tableView.tableHeaderView == nil
+                    statusView.display?.tapAction != .showMigrationProgress
                 }
                 #expect(ConversationManager.shared.conversations.value.count == 3)
                 #expect(Array(ConversationManager.shared.conversations.value.keys) == idsBeforePhase2Complete)
@@ -928,7 +929,7 @@ struct DataAreaMigrationAppTests {
                 let bundle = Bundle(for: SettingController.SettingContent.DataControlController.self)
                 let languages = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"]
                 let keys = [
-                    "Updating conversations (%1$d/%2$d)",
+                    "Updating conversations %lld/%lld",
                     "This conversation could not be updated. You can view and export it, but cannot send new messages.",
                     "Re-import from Previous iCloud",
                     "Bring in any remaining conversations, models, and templates from an earlier version of FlowDown.",
