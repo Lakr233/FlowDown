@@ -23,7 +23,25 @@ class QuickSettingBar: EditorSectionView {
     private var terminateTransitionID = 0
     private var pendingScroll: PendingScroll?
     var modelIdentifier = ""
-    var modelSupportsToolCall = false { didSet { toolsToggle.strikeThrough = !modelSupportsToolCall } }
+    var modelSupportsToolCall = false { didSet { applyLoadState() } }
+    /// The models are loaded (Ato 6170): until they are at launch, the model button keeps its place and shows nothing,
+    /// never "No Model", which is not known yet.
+    var isModelLoaded = true { didSet { if oldValue != isModelLoaded { applyLoadState(animated: true) } } }
+    /// The tools are loaded: until they are (and the models), the tools button keeps its place and shows nothing, never
+    /// struck through for a model that is not known yet.
+    var areToolsLoaded = true { didSet { if oldValue != areToolsLoaded { applyLoadState(animated: true) } } }
+    private var showsTools: Bool { isModelLoaded && areToolsLoaded }
+
+    private func applyLoadState(animated: Bool = false) {
+        toolsToggle.strikeThrough = showsTools && !modelSupportsToolCall
+        modelPicker.isUserInteractionEnabled = isModelLoaded
+        toolsToggle.isUserInteractionEnabled = showsTools
+        let change = { [self] in
+            modelPicker.alpha = isModelLoaded ? 1 : 0
+            toolsToggle.alpha = showsTools ? 1 : 0
+        }
+        if animated, window != nil { UIView.animate(withDuration: 0.2, animations: change) } else { change() }
+    }
 
     var isOpen = true {
         didSet {

@@ -37,15 +37,19 @@ final class MessageListView: UIView, UIScrollViewDelegate {
                 inlineStepsUpstream.reset()
             }
             let sessionID = session.id
-            Publishers.CombineLatest4(
-                session.messagesDidChange,
-                session.activityText.removeDuplicates(),
-                ConversationSessionManager.shared.executingSessionsPublisher.map { $0.contains(sessionID) }.removeDuplicates(),
-                InlineActivityStepsSetting.publisher,
+            Publishers.CombineLatest(
+                Publishers.CombineLatest4(
+                    session.messagesDidChange,
+                    session.activityText.removeDuplicates(),
+                    ConversationSessionManager.shared.executingSessionsPublisher.map { $0.contains(sessionID) }.removeDuplicates(),
+                    InlineActivityStepsSetting.publisher,
+                ),
+                session.loadState.removeDuplicates(),
             )
             .receive(on: updateQueue)
-            .sink { [weak self] v1, v2, isExecuting, showsSteps in
-                self?.updateFromUpstreamPublisher(v1.0, v1.1, isLoading: v2, isExecuting: isExecuting, showsSteps: showsSteps)
+            .sink { [weak self] values, loadState in
+                let (v1, v2, isExecuting, showsSteps) = values
+                self?.updateFromUpstreamPublisher(v1.0, v1.1, isLoading: v2, isExecuting: isExecuting, showsSteps: showsSteps, loadState: loadState)
             }
             .store(in: &sessionScopedCancellables)
             session.userDidSendMessage.sink { [weak self] _ in
@@ -104,6 +108,19 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     let toolReasons = ToolReasonCache()
     private var inlineStepsUpstream = InlineStepsUpstream()
     private var pendingThoughtFlush: DispatchWorkItem?
+    /// The session's `loadState` as last received (read and written on `updateQueue` only).
+    private var latestLoadState: ConversationSession.LoadState = .loaded
+
+    /// Why the conversation's rows are not shown yet, as a row of its own (Ato 6170): nothing while it opens (never a
+    /// reply's "Thinking…" row), a line while it downloads or opens slowly. A file that cannot be opened shows its reason
+    /// in the session's red error row (`FDConvSession.rebuild`).
+    static func loadNotice(for state: ConversationSession.LoadState) -> Entry? {
+        switch state {
+        case .loading, .loaded, .failed: nil
+        case .loadingSlowly: .hint("Load.slow", String(localized: "Opening this conversation is taking longer than usual. It will appear here when it is ready."))
+        case .downloading: .hint("Load.downloading", String(localized: "This conversation is still downloading from iCloud. It will appear here when the download finishes."))
+        }
+    }
 
     init() {
         super.init(frame: .zero)
@@ -192,11 +209,17 @@ final class MessageListView: UIView, UIScrollViewDelegate {
 
     func updateList(animated: Bool = false) {
         let isExecuting = ConversationSessionManager.shared.isSessionExecuting(session.id)
-        listView.apply(entries(from: session.messages, isExecuting: isExecuting, showsSteps: InlineActivityStepsSetting.isEnabled()), animated: animated)
+        var entries = entries(from: session.messages, isExecuting: isExecuting, showsSteps: InlineActivityStepsSetting.isEnabled())
+        if let notice = Self.loadNotice(for: session.loadState.value) { entries.append(notice) }
+        listView.apply(entries, animated: animated)
     }
 
-    func updateFromUpstreamPublisher(_ messages: [Message], _ scrolling: Bool, isLoading: String?, isExecuting: Bool, showsSteps: Bool = false) {
+    func updateFromUpstreamPublisher(
+        _ messages: [Message], _ scrolling: Bool, isLoading: String?, isExecuting: Bool, showsSteps: Bool = false,
+        loadState: ConversationSession.LoadState = .loaded,
+    ) {
         assert(!Thread.isMainThread)
+        latestLoadState = loadState
         var entries = entries(from: messages, isExecuting: isExecuting, showsSteps: showsSteps)
         if showsSteps {
             let shown = inlineStepsUpstream.receive(.init(entries: entries, scrolling: scrolling, isLoading: isLoading), now: CACurrentMediaTime())
@@ -216,6 +239,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         }
         let endsInRunningSummary = if case let .activity(summary)? = entries.last { summary.isRunning } else { false }
         if let isLoading, !endsInRunningSummary { entries.append(.activityReporting(isLoading)) }
+        if let notice = Self.loadNotice(for: latestLoadState) { entries.append(notice) }
         Task { @MainActor [weak self] in
             guard let self else { return }
             if isFirstLoad || alpha == 0 {

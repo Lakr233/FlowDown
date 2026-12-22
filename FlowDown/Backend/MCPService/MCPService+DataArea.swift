@@ -285,6 +285,7 @@ extension MCPService {
         purgeOrphanedAuthorization()
         purgeOrphanedEnabledStates()
         secretStateChangedPublisher.send(())
+        LaunchLoadCoordinator.shared.finish(.tools)
     }
 
     /// Re-reads Keychain live on app foreground so newly synced headers clear missing-secret notices immediately.

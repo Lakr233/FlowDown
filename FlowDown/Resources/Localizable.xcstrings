@@ -75785,6 +75785,110 @@
           }
         }
       }
+    },
+    "This conversation is still downloading from iCloud. It will appear here when the download finishes." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This conversation is still downloading from iCloud. It will appear here when the download finishes."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Unterhaltung wird noch aus iCloud geladen. Sie erscheint hier, sobald der Download abgeschlossen ist."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta conversación aún se está descargando de iCloud. Aparecerá aquí cuando termine la descarga."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette conversation est encore en cours de téléchargement depuis iCloud. Elle s’affichera ici une fois le téléchargement terminé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この会話はまだ iCloud からダウンロード中です。ダウンロードが完了するとここに表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대화는 아직 iCloud에서 다운로드하는 중입니다. 다운로드가 완료되면 여기에 표시됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此对话还在从 iCloud 下载，下载完成后会显示在这里。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此對話還在從 iCloud 下載，下載完成後會顯示在這裡。"
+          }
+        }
+      }
+    },
+    "Opening this conversation is taking longer than usual. It will appear here when it is ready." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Opening this conversation is taking longer than usual. It will appear here when it is ready."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Öffnen dieser Unterhaltung dauert länger als üblich. Sie erscheint hier, sobald sie bereit ist."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abrir esta conversación está tardando más de lo habitual. Aparecerá aquí cuando esté lista."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’ouverture de cette conversation prend plus de temps que d’habitude. Elle s’affichera ici dès qu’elle sera prête."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この会話を開くのにいつもより時間がかかっています。準備ができるとここに表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대화를 여는 데 평소보다 오래 걸리고 있습니다. 준비되면 여기에 표시됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开此对话的时间比平常长，准备好后会显示在这里。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟此對話的時間比平常長，準備好後會顯示在這裡。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

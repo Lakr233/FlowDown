@@ -148,9 +148,27 @@ final class ConversationSession: Identifiable {
         var auxiliary: ModelManager.ModelIdentifier? { chat }
     }
 
+    /// Where loading the conversation's rows stands (Ato 6170): the list shows nothing while it loads, never a reply's
+    /// "Thinking…" row, and says why when the rows are not there.
+    enum LoadState: Equatable {
+        /// Being opened: nothing is shown yet.
+        case loading
+        /// Opening takes longer than usual: the list says so, and the rows fill in when the file is open.
+        case loadingSlowly
+        /// The rows are shown.
+        case loaded
+        /// The file is still coming from iCloud: the list says so, and the rows fill in when it is here.
+        case downloading
+        /// The file cannot be opened: the list shows the reason (`FDConvSession.unavailableText`).
+        case failed(String)
+
+        var isLoading: Bool { self == .loading || self == .loadingSlowly }
+    }
+
     let id: Conversation.ID
     let models = Models()
     let activityText = CurrentValueSubject<String?, Never>(nil)
+    let loadState = CurrentValueSubject<LoadState, Never>(.loaded)
     let toolApprovalGate = ModelToolApprovalGate()
     var mcpAuthorizationHintsShown: Set<String> = []
     var currentTask: Task<Void, Never>?
@@ -377,6 +395,7 @@ final class ConversationSession: Identifiable {
     func refreshContentsFromDatabase(sanitizeInterrupted: Bool = false) {
         assert(Thread.isMainThread, "refreshContentsFromDatabase must be called on main thread for UI coherence")
         if let engine { return engine.reload() }
+        if loadState.value != .loaded { loadState.send(.loaded) }
         changeAttachments { $0.removeAll() }
         var loadedMessages = legacyDB.listMessages(within: id)
         if loadedMessages.isEmpty {

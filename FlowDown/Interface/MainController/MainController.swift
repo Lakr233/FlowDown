@@ -185,6 +185,26 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             installFoldObserver()
         #endif
         setupViews()
+        installLaunchCover()
+    }
+
+    /// The cold launch (Ato 6170): the launch screen's plain background stays over the first screen until the current
+    /// conversation, the conversation list, the models and the tools are loaded, or `LaunchLoadCoordinator.budget` has
+    /// passed; what is still loading then fills in where it is shown.
+    private func installLaunchCover() {
+        let coordinator = LaunchLoadCoordinator.shared
+        coordinator.observeAppLaunch()
+        guard !coordinator.isPresented.value else { return }
+        let cover = UIView()
+        cover.backgroundColor = .systemBackground
+        cover.accessibilityIdentifier = "LaunchCover"
+        view.addSubview(cover)
+        cover.snp.makeConstraints { $0.edges.equalToSuperview() }
+        coordinator.whenPresented { [weak cover] in
+            guard let cover else { return }
+            cover.superview?.bringSubviewToFront(cover)
+            UIView.animate(withDuration: 0.2, animations: { cover.alpha = 0 }, completion: { _ in cover.removeFromSuperview() })
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {

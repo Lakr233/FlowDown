@@ -270,6 +270,7 @@ extension ModelManager {
         cloudDataArea.adoptLoad(result, areaRootPath: area.rootURL.standardizedFileURL.path)
         cloudModels.send(scanCloudModels())
         secretStateChangedPublisher.send(())
+        LaunchLoadCoordinator.shared.finish(.models)
     }
 
     /// Prevents cold-launch or in-flight iCloud `.fdmodel` downloads from clearing the user's 6.0 default model.
