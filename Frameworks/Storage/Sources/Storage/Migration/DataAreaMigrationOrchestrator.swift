@@ -972,6 +972,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // Step 3 (Phase 2): Conversations newest-to-oldest in background, off main thread.
         let summaries = try source.orderedConversationSummaries()
         let modelLookup = try source.modelLookup()
+        // Listed once for the run: the packages it writes itself are at their computed paths.
+        let packages = FDConvStore.PackageListing(root: area.conversationsURL)
         let totalConversations = summaries.count
         var processedConversations = 0
 
@@ -1015,6 +1017,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 writer: writer,
                 configuration: configuration,
                 startedAreaIdentity: startedAreaIdentity,
+                packages: packages,
             )
             switch outcome {
             case .migrated:
@@ -1171,11 +1174,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
             if snapshot.conversation.removed {
                 let deletedAt = max(ConversationTimestamp.milliseconds(of: snapshot.conversation.modified), 1)
-                let packageURL = ConversationPackage.packageURL(
+                var packageURL = ConversationPackage.packageURL(
                     root: area.conversationsURL,
                     conversationId: lower,
                     creationMilliseconds: ConversationTimestamp.milliseconds(of: snapshot.conversation.creation),
                 )
+                if FDConvStore.packageStatus(of: packageURL) == .missing,
+                   let existing = Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL)
+                {
+                    packageURL = existing
+                }
                 try writeAndVerifyRemovedConversation(
                     lowerId: lower,
                     deletedAt: deletedAt,
@@ -1196,8 +1204,17 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
             let modelLookup = try source.modelLookup()
             let converted = try LegacyConversationConverter.convert(snapshot, models: modelLookup)
-            let packageURL = area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
-            let status = FDConvStore.packageStatus(of: packageURL)
+            var packageURL = area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
+            var status = FDConvStore.packageStatus(of: packageURL)
+            if status == .missing {
+                if let existing = Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL) {
+                    packageURL = existing
+                    status = FDConvStore.packageStatus(of: existing)
+                } else if Self.hasLostPackage(lowerId: lower, maxModifiedMs: maxModifiedMs, state: MigrationStateStore.read(from: stateURL), area: area) {
+                    // Converted before, and its package is gone since: someone removed it, it is not made again.
+                    throw FDConvStore.StoreError.missingPackage(lower)
+                }
+            }
             if status == .notDownloaded {
                 try? area.startDownloading(packageURL)
                 return .notDownloaded
@@ -1219,6 +1236,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             reconciler?.reconcilePackage(at: packageURL)
             onConversationMigrated?(snapshot.conversation.objectId, packageURL)
             return .migrated(packageURL: packageURL)
+        } catch let error as FDConvStore.StoreError where error == .missingPackage(lower) {
+            throw error
         } catch {
             let nowMs = ConversationTimestamp.milliseconds(of: Date())
             let fallbackTitle = (try? legacyReader.legacyAllConversationSummaries()
@@ -1647,6 +1666,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         writer: MigrationCheckpointWriter,
         configuration: Configuration,
         startedAreaIdentity: String,
+        packages: FDConvStore.PackageListing,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: summary.objectId)
@@ -1717,7 +1737,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let originalId = snapshot.conversation.objectId
         // A conversation migrated by an earlier run (for example from local `Objects.db` before the legacy CloudKit pull
         // finished) must be updated in place, never written a second time under another package path.
+        // One found by its id is updated where it is, too: another device converted it and the user renamed it.
         let wasMigratedBefore = state.completedConversations[lower] != nil
+        let hasLostPackage = Self.hasLostPackage(lowerId: lower, maxModifiedMs: maxModifiedMs, state: state, area: area)
 
         do {
             let queueOutcome: ItemOutcome = try await DataAreaQueue.conversation(lower).perform {
@@ -1744,8 +1766,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         conversationId: lower,
                         creationMilliseconds: convCreationMs,
                     )
-                    if wasMigratedBefore, FDConvStore.packageStatus(of: packageURL) == .missing,
-                       let existing = Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL)
+                    if FDConvStore.packageStatus(of: packageURL) == .missing,
+                       let existing = wasMigratedBefore
+                       ? Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL) : packages.package(of: lower)
                     {
                         packageURL = existing
                     }
@@ -1762,11 +1785,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
                 var packageURL = area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
                 var status = FDConvStore.packageStatus(of: packageURL)
-                if status == .missing, wasMigratedBefore,
-                   let existing = Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL)
+                if status == .missing,
+                   let existing = wasMigratedBefore
+                   ? Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL) : packages.package(of: lower)
                 {
                     packageURL = existing
                     status = FDConvStore.packageStatus(of: existing)
+                }
+                if status == .missing, hasLostPackage {
+                    // Converted before from these same rows, and its package is gone since: it is not made again.
+                    return .skipped
                 }
                 if status == .notDownloaded {
                     try? area.startDownloading(packageURL)
@@ -1819,7 +1847,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             if item.status == .notDownloaded { return item.url }
             if FDConvStore.conversationId(ofPackage: item.url) == lower { return item.url }
         }
-        return nil
+        // One the user renamed.
+        return FDConvStore.existingPackage(conversationId: lower, root: root)
+    }
+
+    /// Whether an earlier run here converted the conversation, from rows no older than these: when it has no package
+    /// anywhere now, the package was removed since.
+    private static func hasLostPackage(lowerId: String, maxModifiedMs: Int64, state: MigrationState, area: any DataArea) -> Bool {
+        guard state.matchesAreaIdentity(area.identity), let doneMs = state.completedConversations[lowerId] else { return false }
+        return doneMs >= maxModifiedMs
     }
 
     /// Resolves any conflict versions at `targetURL` and reports whether an existing downloaded small file has a

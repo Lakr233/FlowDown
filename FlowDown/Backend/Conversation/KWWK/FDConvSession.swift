@@ -119,13 +119,25 @@ final class FDConvSession: @unchecked Sendable {
         return String(localized: "This conversation's file cannot be opened: \(String(describing: error))")
     }
 
+    /// Shown in place of the rows when the file vanished while a reply was being generated.
+    static var missingPackageStoppedReplyText: String {
+        String(localized: "This conversation's file is no longer available, so the reply stopped. Any text already received is kept on this device.")
+    }
+
+    private func unavailableText(for error: Error) -> String {
+        if replyStoppedOnMissingPackage, case .missingPackage? = error as? FDConvStore.StoreError {
+            return Self.missingPackageStoppedReplyText
+        }
+        return Self.unavailableText(error)
+    }
+
     /// User-facing message when the conversation's file is still downloading or failed to open (step 3, commit 3.6; Ato
     /// 5757 M3). Nil when the file is open and readable.
     var openFailureMessage: String? {
         if isWaitingForDownload {
             return String(localized: "This conversation is downloading from iCloud. Please try again shortly.")
         }
-        return openError.map(Self.unavailableText)
+        return openError.map(unavailableText(for:))
     }
 
     /// Error describing why the conversation's file cannot be read, or nil when it is open and readable.
@@ -181,6 +193,16 @@ final class FDConvSession: @unchecked Sendable {
         duplicateStates.withLock { $0[id.lowercased()] != nil }
     }
 
+    /// Whether a package may be made for the conversation when it has none: never for a copy still being written, nor for one
+    /// whose package the index has recorded (downloaded or evicted in iCloud). That one was removed or moved out of the
+    /// folder, and is not made again because it is not at its path.
+    static func mayCreatePackage(_ id: Conversation.ID) -> Bool {
+        guard !hasDuplicateState(id) else { return false }
+        guard ConversationIndex.packageProblem(ofRowId: id) == nil else { return false }
+        guard let entry = ConversationManager.shared.files.entry(for: id) else { return true }
+        return !entry.isIndexed && entry.isDownloaded
+    }
+
     static func isFailedDuplicate(_ id: Conversation.ID) -> Bool {
         duplicateStates.withLock { $0[id.lowercased()] == .failed }
     }
@@ -194,6 +216,9 @@ final class FDConvSession: @unchecked Sendable {
     /// Why the conversation's file could not be opened: the session then shows this and writes nothing (`store` is
     /// closed), and is not read from the database either.
     private(set) var openError: Error?
+    /// True when the open package vanished while a reply was being generated, so the unavailable state explains that
+    /// generation stopped and any received text is kept on this device.
+    private var replyStoppedOnMissingPackage = false
     /// The package is being opened on the conversation's queue (step 3, commit 3.5): the activity row shows, rows added
     /// meanwhile are written once it is open (`afterOpening`), and a send starts then (`waitUntilOpen`).
     private(set) var isOpening = false
@@ -370,6 +395,7 @@ final class FDConvSession: @unchecked Sendable {
         let creation: Date
         let packageRelativePath: String?
         let root: URL
+        let mayCreatePackage: Bool
     }
 
     /// The open has taken longer than `slowOpeningInterval` (main thread).
@@ -394,7 +420,7 @@ final class FDConvSession: @unchecked Sendable {
         let models = Self.localModelNames()
         let reader = LegacyReaderBox(legacyDB)
         let started = Date()
-        let allowsCreatingPackage = !Self.hasDuplicateState(id)
+        let allowsCreatingPackage = Self.mayCreatePackage(id)
         let closedState = closedState
         isOpening = true
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.slowOpeningInterval) { [weak self] in
@@ -478,9 +504,10 @@ final class FDConvSession: @unchecked Sendable {
         // path is missing (a creation time that named another path, an index entry not refreshed yet), the package is
         // looked up by id before any on-demand conversion, which could otherwise wait on iCloud for a deletion marker or
         // write a second copy. A package not downloaded yet is waited for at its real path.
-        if FDConvStore.packageStatus(of: package) == .missing,
-           let existing = FDConvStore.existingPackage(conversationId: id, root: root), existing != package
-        {
+        let existing = FDConvStore.locatePackage(
+            conversationId: id, creation: creation, indexedPath: FDConvStore.relativePath(ofPackage: package, root: root), root: root,
+        )
+        if existing.standardizedFileURL != package.standardizedFileURL, FDConvStore.packageStatus(of: existing) != .missing {
             Logger.app.infoFile("[KWWK] conversation \(id) has no package at \(package.lastPathComponent); opening its package \(existing.lastPathComponent)")
             package = existing
         }
@@ -520,6 +547,10 @@ final class FDConvSession: @unchecked Sendable {
                 case .notFoundInLegacyDB:
                     break
                 }
+            } catch let error as FDConvStore.StoreError where error == .missingPackage(id.lowercased()) {
+                let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                Logger.app.infoFile("[Migration] conversation \(id) was converted before and its file is gone; marking unavailable")
+                return .unavailable(unavailable, error)
             } catch {
                 Logger.app.errorFile("[Migration] on-demand migration failed for \(id); falling back to read-only viewer: \(error)")
                 return .readOnlyMigrationFallback
@@ -531,13 +562,7 @@ final class FDConvSession: @unchecked Sendable {
                 storage: storage, localModels: localModels, createIfMissing: allowsCreatingPackage,
             )
             Logger.app.infoFile("[KWWK] conversation \(id) opened from \(store.packageURL.lastPathComponent)")
-            do {
-                if let kept = try store.recoverReplyDraft() {
-                    Logger.app.infoFile("[KWWK] kept the reply that was streaming when the app stopped, as interrupted reply \(kept.id)")
-                }
-            } catch {
-                Logger.app.errorFile("[KWWK] cannot keep the reply that was streaming when the app stopped: \(error)")
-            }
+            recoverReplyDraft(in: store)
             return .opened(store, attachments: shownAttachments(of: store, conversationId: id))
         } catch {
             if let areaError = error as? DataAreaError, case .readOnly = areaError {
@@ -563,6 +588,17 @@ final class FDConvSession: @unchecked Sendable {
             let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
             Logger.app.errorFile("[KWWK] cannot make conversation file for \(id); marking unavailable: \(error)")
             return .unavailable(unavailable, error)
+        }
+    }
+
+    /// The reply a crash, or a package that went away, left in the draft, written into the package just opened.
+    private static func recoverReplyDraft(in store: FDConvStore) {
+        do {
+            if let kept = try store.recoverReplyDraft() {
+                Logger.app.infoFile("[KWWK] kept the reply that was streaming when the app stopped, as interrupted reply \(kept.id)")
+            }
+        } catch {
+            Logger.app.errorFile("[KWWK] cannot keep the reply that was streaming when the app stopped: \(error)")
         }
     }
 
@@ -615,6 +651,10 @@ final class FDConvSession: @unchecked Sendable {
             store = unavailable
             openError = error
             skipDescribeHandoff = true
+            if case .missingPackage? = error as? FDConvStore.StoreError, !conversationId.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) {
+                // Its package is gone, and may come back (put back from the trash, or synced late).
+                waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: unavailable.root, mayCreatePackage: false)
+            }
             if let maxDescribeGen {
                 ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
             }
@@ -727,7 +767,7 @@ final class FDConvSession: @unchecked Sendable {
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
             root: try FDConvSession.packageRoot(), storage: legacyDB, localModels: FDConvSession.localModelNames(),
-            createIfMissing: !hasDuplicateState(conversationId),
+            createIfMissing: mayCreatePackage(conversationId),
         ) { error in
             let clearPending = {
                 if let writeGeneration {
@@ -743,7 +783,7 @@ final class FDConvSession: @unchecked Sendable {
                 ?? ConversationPackage.relativePath(
                     conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
                 )
-            let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
+            let package = FDConvStore.locatePackage(conversationId: conversationId, creation: creation, indexedPath: relPath, root: resolvedRoot)
             if FDConvStore.packageStatus(of: package) == .downloaded {
                 reconciler.reconcilePackage(at: package) {
                     clearPending()
@@ -796,6 +836,11 @@ final class FDConvSession: @unchecked Sendable {
     /// Hooks `store` so a persistent async write failure reloads UI + list from disk (Ato 5738 item 1) and a successful
     /// async write keeps the index row and full-text table fresh.
     private func installStoreCallbacks() {
+        let location = store.location
+        location.onChange = { [weak self] change in
+            DispatchQueue.main.async { self?.packageLocationDidChange(change, at: location) }
+        }
+        if location.isMissing { DispatchQueue.main.async { [weak self] in self?.packageLocationDidChange(.missing, at: location) } }
         store.onReloadedFromFile = { [weak self] in
             guard let self, !isDeleted, !store.isClosed, let session else { return }
             Logger.app.errorFile("[KWWK] reloaded open conversation \(conversationId) from disk after async write failure")
@@ -817,13 +862,60 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
+    /// The package of the open conversation was found elsewhere, or nowhere (main thread). Moved: the store writes at its new
+    /// place already; the index learns of it. Gone: the session becomes unavailable (`openFailureMessage`) and nothing is
+    /// written any more, so the package is not made again. The reply being received is kept beside the folder of
+    /// conversations and its run stopped, the composer keeps its text, and the package is looked for in case it comes back.
+    private func packageLocationDidChange(_ change: ConversationPackageLocation.Change, at location: ConversationPackageLocation) {
+        guard !isDeleted, !isOpening, openError == nil, !store.isClosed, store.location === location, let session else { return }
+        switch change {
+        case let .moved(_, package, byPresenter):
+            if watcher != nil, let area = DataAreaRegistry.area(containing: package),
+               let newPath = FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL),
+               newPath != watchedPath
+            {
+                if let oldPath = watchedPath { ConversationManager.shared.files.setOpen(false, packageAt: oldPath) }
+                watchedPath = newPath
+                ConversationManager.shared.files.setOpen(true, packageAt: newPath)
+            }
+            if !byPresenter { watcher?.check() }
+            ConversationManager.shared.conversationFileWritten(conversationId, packageURL: package)
+        case .missing:
+            // Found again meanwhile.
+            guard location.isMissing else { return }
+            let wasGenerating = turn.map { !$0.ended } ?? false
+            Logger.app.errorFile("[KWWK] the file of open conversation \(conversationId) is gone; it is shown as unavailable and not made again\(wasGenerating ? ", its reply stops" : "")")
+            let creation = ConversationManager.shared.conversation(identifier: conversationId)?.creation
+                ?? store.contents.header?.timestampMilliseconds.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } ?? Date()
+            if let turn, let live = turn.live { writeDraft(live, turn: turn, now: true, launchId: FDConvStore.orphanedLaunchId) }
+            replyStoppedOnMissingPackage = wasGenerating
+            store.ownFilePresenter = nil
+            stopWatching()
+            store.close()
+            incoming = nil
+            pending.removeAll()
+            openError = FDConvStore.StoreError.missingPackage(conversationId.lowercased())
+            session.currentTask?.cancel()
+            rebuild()
+            waitForDownload(
+                creation: creation, packageRelativePath: FDConvStore.relativePath(ofPackage: location.url, root: store.root),
+                root: store.root, mayCreatePackage: false,
+            )
+        }
+    }
+
     /// A conversation of a data area (step 3): what other devices write to its package is shown as it arrives. The
     /// watcher is on a queue of its own and looks at the package on the conversation's queue; only what it read comes to
     /// the main thread (`packageDidChange`).
     private func startWatching() {
         guard watcher == nil, openError == nil, let area = DataAreaRegistry.area(containing: store.packageURL) else { return }
-        let watcher = ConversationPackageWatcher(package: store.packageURL, conversationId: store.conversationId, versions: area.versions) { [weak self] contents in
+        let location = store.location
+        let watcher = ConversationPackageWatcher(location: location, conversationId: store.conversationId, versions: area.versions) { [weak self] contents in
             DispatchQueue.main.async { self?.packageDidChange(contents) }
+        }
+        watcher.onPresenterChanged = { [weak self, weak watcher] in
+            guard let self, let watcher, !store.isClosed, store.location === location else { return }
+            store.ownFilePresenter = watcher.filePresenter
         }
         self.watcher = watcher
         watcher.start()
@@ -852,6 +944,11 @@ final class FDConvSession: @unchecked Sendable {
             ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
         }
         resumeOpenWaiters()
+    }
+
+    /// Whether the package is nowhere in the folder of conversations any more.
+    private var isPackageMissing: Bool {
+        if case .missingPackage? = openError as? FDConvStore.StoreError { true } else { store.location.isMissing }
     }
 
     /// Whether the package is in iCloud and not on this device yet (the session waits for it, `waitForDownload`).
@@ -920,14 +1017,6 @@ final class FDConvSession: @unchecked Sendable {
         case reopened(OpeningBox)
     }
 
-    /// Looks at the package again after `delay` on the conversation's queue, without the main thread waiting, until it is
-    /// downloaded. For a placeholder id (`fdconv-pending:<path>`), hands off to `reconciler.reconcilePackage` instead
-    /// of loading a real `FDConvStore` on the placeholder queue (Ato 5768 H3). For an evicted real-UUID conversation,
-    /// opens it on its own queue and gives the session the new engine (`ConversationSession.replaceEngine`).
-    ///
-    /// Every look ends in a state the list shows (Ato 6170): downloading, opened, or the reason it cannot be opened. A
-    /// package that is not there (a 5.x conversation whose conversion waits for iCloud, a package another device moved)
-    /// is no longer a silent stop that left the session waiting for ever.
     /// Explicitly retries downloading this conversation right now (called when the user taps/re-opens a waiting
     /// conversation in `ChatView` or when network recovers), bypassing backoff and waking `waitForDownload` immediately.
     func retryDownloadOnUserOpen() {
@@ -941,7 +1030,7 @@ final class FDConvSession: @unchecked Sendable {
         let knownPath = isPlaceholder ? ctx.packageRelativePath : (ConversationManager.shared.packageRelativePath(for: id) ?? ctx.packageRelativePath)
         let package = knownPath.map { ctx.root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
         ConversationDownloadRequester.forPackage(package)?.requestOpenedSoon(package, conversationId: id, force: true)
-        waitForDownload(creation: ctx.creation, packageRelativePath: knownPath, root: ctx.root, delay: 0.5)
+        waitForDownload(creation: ctx.creation, packageRelativePath: knownPath, root: ctx.root, delay: 0.5, mayCreatePackage: ctx.mayCreatePackage)
     }
 
     private func installNetworkRecoveryObserverIfNeeded() {
@@ -952,7 +1041,7 @@ final class FDConvSession: @unchecked Sendable {
             queue: .main,
         ) { [weak self] _ in
             guard let self, !isDeleted, session != nil, isWaitingForDownload, let ctx = downloadWaitContext else { return }
-            waitForDownload(creation: ctx.creation, packageRelativePath: ctx.packageRelativePath, root: ctx.root, delay: 0.5)
+            waitForDownload(creation: ctx.creation, packageRelativePath: ctx.packageRelativePath, root: ctx.root, delay: 0.5, mayCreatePackage: ctx.mayCreatePackage)
         }
     }
 
@@ -966,24 +1055,39 @@ final class FDConvSession: @unchecked Sendable {
         }
     }
 
-    private func waitForDownload(creation: Date, packageRelativePath: String?, root: URL, delay: TimeInterval = 1) {
+    /// Looks at the package again after `delay` on the conversation's queue, without the main thread waiting, until it is
+    /// downloaded. For a placeholder id (`fdconv-pending:<path>`), hands off to `reconciler.reconcilePackage` instead
+    /// of loading a real `FDConvStore` on the placeholder queue (Ato 5768 H3). For an evicted real-UUID conversation,
+    /// opens it on its own queue and gives the session the new engine (`ConversationSession.replaceEngine`).
+    ///
+    /// Every look ends in a state the list shows (Ato 6170): downloading, opened, or the reason it cannot be opened. A
+    /// package that is not there (a 5.x conversation whose conversion waits for iCloud, a package another device moved)
+    /// is no longer a silent stop that left the session waiting for ever.
+    /// - Parameter mayCreatePackage: false for a conversation that had its package, which is never converted again.
+    private func waitForDownload(creation: Date, packageRelativePath: String?, root: URL, delay: TimeInterval = 1, mayCreatePackage: Bool = true) {
         let id = conversationId
         let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
         let models = Self.localModelNames()
         let reader = LegacyReaderBox(legacyDB)
         let closedState = closedState
         let baseNextDelay = min(delay * 2, Self.downloadLookMaxInterval)
-        downloadWaitContext = DownloadWaitContext(creation: creation, packageRelativePath: packageRelativePath, root: root)
+        downloadWaitContext = DownloadWaitContext(
+            creation: creation, packageRelativePath: packageRelativePath, root: root, mayCreatePackage: mayCreatePackage,
+        )
         installNetworkRecoveryObserverIfNeeded()
         downloadWaitWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !isDeleted, session != nil else { return }
             // The list may know where the package is by now (it was listed after this session opened, or moved).
             let knownPath = isPlaceholder ? packageRelativePath : (ConversationManager.shared.packageRelativePath(for: id) ?? packageRelativePath)
-            let package = knownPath.map { root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
-            let allowsCreatingPackage = !Self.hasDuplicateState(id)
+            let expected = knownPath.map { root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
+            let allowsCreatingPackage = mayCreatePackage && Self.mayCreatePackage(id)
+            let wasMissing = isPackageMissing
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
+                let package = isPlaceholder ? expected : FDConvStore.locatePackage(
+                    conversationId: id, creation: creation, indexedPath: FDConvStore.relativePath(ofPackage: expected, root: root), root: root,
+                )
                 let status = FDConvStore.packageStatus(of: package)
                 let requester = ConversationDownloadRequester.forPackage(package)
                 if isPlaceholder {
@@ -1022,7 +1126,9 @@ final class FDConvSession: @unchecked Sendable {
                     do {
                         let store = try FDConvStore.open(
                             conversationId: id, creation: creation, root: root, packageOverride: package, localModels: models,
+                            createIfMissing: false,
                         )
+                        Self.recoverReplyDraft(in: store)
                         look = .opened(OpenedStore(store, attachments: Self.shownAttachments(of: store, conversationId: id)))
                     } catch let storeError as FDConvStore.StoreError where storeError == .conversationDeleted(id.lowercased()) {
                         look = .deleted(storeError)
@@ -1037,13 +1143,15 @@ final class FDConvSession: @unchecked Sendable {
                         look = .notReadable(error)
                     }
                 case .missing:
-                    if (try? reader.reader.legacyConversationSnapshot(identifier: id)) != nil {
+                    if allowsCreatingPackage, (try? reader.reader.legacyConversationSnapshot(identifier: id)) != nil {
                         look = .reopened(OpeningBox(Self.openOnQueue(
                             conversationId: id, creation: creation, packageRelativePath: knownPath,
                             storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
                         )))
                     } else {
-                        Logger.app.errorFile("[KWWK] the conversation file of \(id) is not at \(package.lastPathComponent) any more")
+                        if !wasMissing {
+                            Logger.app.errorFile("[KWWK] the conversation file of \(id) is not at \(package.lastPathComponent) any more")
+                        }
                         look = .notReadable(FDConvStore.StoreError.missingPackage(id.lowercased()))
                     }
                 }
@@ -1058,7 +1166,10 @@ final class FDConvSession: @unchecked Sendable {
                 guard !closedState.withLock({ $0 }) else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, session != nil else { return }
-                    applyDownloadLook(look, creation: creation, packageRelativePath: knownPath, root: root, nextDelay: effectiveNextDelay)
+                    applyDownloadLook(
+                        look, creation: creation, packageRelativePath: knownPath, root: root,
+                        nextDelay: effectiveNextDelay, mayCreatePackage: mayCreatePackage,
+                    )
                 }
             }
         }
@@ -1069,10 +1180,10 @@ final class FDConvSession: @unchecked Sendable {
     /// Shows what a look at a package that was not downloaded came to (main thread), and looks again when it may still
     /// come. Only triggers `rebuild()` when the waiting error or failure message actually changed, avoiding redundant
     /// `MessageListView` diffs while idle.
-    private func applyDownloadLook(_ look: DownloadLook, creation: Date, packageRelativePath: String?, root: URL, nextDelay: TimeInterval) {
+    private func applyDownloadLook(_ look: DownloadLook, creation: Date, packageRelativePath: String?, root: URL, nextDelay: TimeInterval, mayCreatePackage: Bool) {
         guard let session else { return }
         let waitAgain = { [weak self] in
-            self?.waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: nextDelay)
+            self?.waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: nextDelay, mayCreatePackage: mayCreatePackage)
         }
         switch look {
         case .stillDownloading:
@@ -1131,8 +1242,12 @@ final class FDConvSession: @unchecked Sendable {
 
     /// The reason the rows are not there yet changed: the list shows it (`rebuild`).
     private func showWaiting(_ error: Error) {
+        let previous = openFailureMessage
+        let wasWaiting = isWaitingForDownload
         openError = error
-        rebuild()
+        if openFailureMessage != previous || wasWaiting || isWaitingForDownload {
+            rebuild()
+        }
     }
 
     /// A store opened on the conversation's queue, handed to the main thread with its preloaded attachment bytes.
@@ -1200,13 +1315,14 @@ final class FDConvSession: @unchecked Sendable {
         }
         if let openError {
             // The file cannot be opened: its error, in today's red error row, and nothing else (review item 8).
+            let message = unavailableText(for: openError)
             let row = newRow(.assistant, id: "\(conversationId).unavailable")
-            row.update(\.document, to: ReplyErrorDocument.document(for: Self.unavailableText(openError)))
+            row.update(\.document, to: ReplyErrorDocument.document(for: message))
             baseRows = [row]
             baseAttachments = [:]
             tail.removeAll()
             show()
-            publishLoadState(.failed(Self.unavailableText(openError)))
+            publishLoadState(.failed(message))
             return
         }
         publishLoadState(.loaded)
@@ -1774,7 +1890,8 @@ final class FDConvSession: @unchecked Sendable {
         if let known = shownMessages.withLock({ $0[id] }) { return known }
         DataAreaQueue.conversation(id).enqueue {
             guard let root = try? packageRoot() else { return }
-            let package = FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
+            let indexedPath = ConversationManager.shared.packageRelativePath(for: id)
+            let package = FDConvStore.locatePackage(conversationId: id, creation: creation, indexedPath: indexedPath, root: root)
             guard FDConvStore.packageStatus(of: package) == .downloaded,
                   let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))
             else { return }
@@ -2138,7 +2255,11 @@ final class FDConvSession: @unchecked Sendable {
         }
         session.stopThinkingForAll()
         rebuild()
-        if !isDeleted, let unsaved { showUnsaved(unsaved, object: object) }
+        if !isDeleted, let unsaved {
+            showUnsaved(unsaved, object: object)
+        } else if !isDeleted, isPackageMissing, turn.written.isEmpty, retrying == nil {
+            restoreComposer(with: object)
+        }
         UIApplication.shared.isIdleTimerDisabled = false
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
@@ -2175,6 +2296,8 @@ final class FDConvSession: @unchecked Sendable {
     /// A message that could not be written, as today shows a send that failed: a red error row (in memory only: the file
     /// cannot take it), and the message back in the composer (`restoreComposer`).
     private func showUnsaved(_ error: UnsavedMessage, object: RichEditorView.Object) {
+        // The whole conversation says why already.
+        guard openError == nil else { return restoreComposer(with: object) }
         let row = newRow(.assistant)
         row.update(\.document, to: ReplyErrorDocument.document(for: error.localizedDescription))
         tail.append(row)
@@ -2188,7 +2311,8 @@ final class FDConvSession: @unchecked Sendable {
         let id = conversationId
         DispatchQueue.main.async { [weak self] in
             // A deleted conversation (its file closed, its row gone) gets nothing back (review item 10 of commit 7).
-            guard self?.isDeleted == false, ConversationManager.shared.conversation(identifier: id) != nil else {
+            // One whose file is gone may be off the list too, and was not deleted here: its message is not lost.
+            guard let self, !isDeleted, ConversationManager.shared.conversation(identifier: id) != nil || isPackageMissing else {
                 return Logger.app.infoFile("[KWWK] the conversation was deleted; the message not sent is not put back")
             }
             let current = ConversationManager.shared.getRichEditorObject(identifier: id)
@@ -2800,7 +2924,7 @@ final class FDConvSession: @unchecked Sendable {
     /// retest, A2). Removed once the reply is written (`endReply`, `interrupt`) or dropped (`streamRewind`).
     /// The draft names the reply's interrupted record (`live.interruptedId`), or the one about to be written and the one
     /// it replaces when they are given (`writeReplyReceivedSoFar`).
-    private func writeDraft(_ live: Live, turn: Turn, now: Bool = false, interruptedId: String? = nil, previousInterruptedId: String? = nil) {
+    private func writeDraft(_ live: Live, turn: Turn, now: Bool = false, interruptedId: String? = nil, previousInterruptedId: String? = nil, launchId: String = FDConvStore.launchId) {
         let imageBlocks = live.images.map(\.block)
         guard !store.isClosed, let partial = live.partial, Self.hasReceived(partial) || !imageBlocks.isEmpty else { return }
         let date = Date()
@@ -2811,7 +2935,7 @@ final class FDConvSession: @unchecked Sendable {
             try store.writeReplyDraft(.init(
                 parentId: turn.parentId, id: live.row.objectId, interruptedId: interruptedId ?? live.interruptedId,
                 previousInterruptedId: interruptedId == nil ? nil : previousInterruptedId, reply: message,
-                holders: nil,
+                holders: nil, launchId: launchId,
             ))
         } catch {
             Logger.app.errorFile("[KWWK] cannot keep the reply received so far beside the file: \(error)")

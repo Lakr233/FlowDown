@@ -836,7 +836,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         switch outcome {
         case let .deleted(id):
             pass.noteReadable(path)
-            try? PendingConversationEdits.remove(conversationId: id, packagePath: path, in: pass.pendingFile)
+            PendingConversationEdits.discardIfDeleted(conversationId: id, packagePath: path, root: area.conversationsURL)
             pass.stats.skippedMarkedCount += 1
             try removeCurrent()
             if try editor.entry(id: id) != nil { try editor.remove(id: id) }

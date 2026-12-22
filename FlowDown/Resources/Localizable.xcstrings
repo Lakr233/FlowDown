@@ -70708,6 +70708,58 @@
         }
       }
     },
+    "This conversation's file is no longer available, so the reply stopped. Any text already received is kept on this device." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Datei dieser Unterhaltung ist nicht mehr verfügbar, daher wurde die Antwort gestoppt. Bereits empfangener Text bleibt auf diesem Gerät gespeichert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This conversation's file is no longer available, so the reply stopped. Any text already received is kept on this device."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El archivo de esta conversación ya no está disponible, por lo que la respuesta se detuvo. El texto ya recibido se conserva en este dispositivo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le fichier de cette conversation n’est plus disponible, la réponse s’est donc arrêtée. Le texte déjà reçu est conservé sur cet appareil."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この会話のファイルが利用できなくなったため、返信を停止しました。これまでに受信した内容は、このデバイスに保存されています。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대화의 파일을 더 이상 사용할 수 없어 응답이 중지되었습니다. 지금까지 받은 내용은 이 기기에 보관됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此对话的文件已不可用，回复已停止。已收到的内容已保留在这台设备上。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此對話的檔案已無法使用，回覆已停止。已收到的內容已保留在這部裝置上。"
+          }
+        }
+      }
+    },
     "Unable to Send" : {
       "localizations" : {
         "en" : {
