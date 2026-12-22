@@ -275,6 +275,8 @@ extension SettingController.SettingContent {
     }
 
     class MaintenanceController: SettingPageController {
+        weak var legacyDataHeaderContainer: UIView?
+        weak var legacyDataHeaderSeparator: UIView?
         weak var reimportICloudRow: ConfigurableActionView?
         weak var reimportICloudContainer: UIView?
         weak var reimportICloudSeparator: UIView?
@@ -301,6 +303,7 @@ extension SettingController.SettingContent {
             super.setupContentViews()
             addSeparator()
             setupLegacyDataRows()
+            addHeader("Clean Up and Reset")
             addRows([
                 ConfigurableObject(icon: "sparkles", title: "Clean Up", explain: "Clear the cache, temporary files, and unsent drafts.", ephemeralAnnotation: .action { controller in
                     controller.presentSettingAlert(
@@ -352,9 +355,16 @@ extension SettingController.SettingContent {
 
         // MARK: Old Data (FlowDown 5.x)
 
-        /// "Migrate Data" and "Delete Old Data" sit at the top of Maintenance; migration normally runs on its own,
-        /// so they are not on the main Data page.
+        /// The "Old Data" section ("Migrate Data" and "Delete Old Data") sits at the top of Maintenance; migration
+        /// normally runs on its own, so they are not on the main Data page. The whole section, header included, is
+        /// hidden when neither row is shown.
         private func setupLegacyDataRows() {
+            legacyDataHeaderContainer = stackView.addArrangedSubviewWithMargin(
+                ConfigurableSectionHeaderView().with(header: "Old Data"),
+            ) { $0.bottom /= 2 }
+            addSeparator()
+            legacyDataHeaderSeparator = stackView.arrangedSubviews.last
+
             let reimportRow = addActionRow(
                 icon: "icloud.and.arrow.down",
                 title: "Migrate Data",
@@ -411,6 +421,8 @@ extension SettingController.SettingContent {
             reimportICloudSeparator?.isHidden = !showMigrate
             deleteLegacyDataContainer?.isHidden = !showDelete
             deleteLegacyDataSeparator?.isHidden = !showDelete
+            legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
+            legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
             deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed
                 ? String(localized: "Some old data could not be deleted. Tap to try again.")
                 : String(localized: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.")

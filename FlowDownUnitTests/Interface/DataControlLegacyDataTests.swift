@@ -110,6 +110,8 @@ struct DataControlLegacyDataTests {
             "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.",
             "Delete",
             "Deleting...",
+            "Old Data",
+            "Clean Up and Reset",
         ]
         for lang in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"] {
             let path = try #require(bundle.path(forResource: lang, ofType: "lproj"), "Missing \(lang).lproj")
@@ -131,6 +133,8 @@ struct DataControlLegacyDataTests {
         #expect(zhBundle.localizedString(forKey: "%@.", value: nil, table: nil) == "%@\u{3002}")
         let synced = zhBundle.localizedString(forKey: "Up to date with iCloud.", value: nil, table: nil)
         #expect(synced == "\u{5DF2}\u{4E0E} iCloud \u{540C}\u{6B65}\u{3002}")
+        #expect(zhBundle.localizedString(forKey: "Old Data", value: nil, table: nil) == "\u{65E7}\u{7248}\u{6570}\u{636E}")
+        #expect(zhBundle.localizedString(forKey: "Clean Up and Reset", value: nil, table: nil) == "\u{6E05}\u{7406}\u{4E0E}\u{91CD}\u{7F6E}")
     }
 
     // MARK: - Eligibility
@@ -403,14 +407,23 @@ struct DataControlLegacyDataTests {
         let deleteIndex = try #require(rows.firstIndex { $0 === maintenance.deleteLegacyDataContainer })
         #expect(maintenance.reimportICloudRow?.titleLabel.text == String(localized: "Migrate Data"))
         #expect(maintenance.deleteLegacyDataRow?.titleLabel.text == String(localized: "Delete Old Data"))
-        // The two old-data rows form their own group at the top, before Clean Up, Erase All Data and Reset.
+        // The two old-data rows form their own "Old Data" section at the top; Clean Up, Erase All Data and Reset
+        // follow under "Clean Up and Reset".
         #expect(migrateIndex < deleteIndex)
+        let headerIndex = try #require(rows.firstIndex { $0 === maintenance.legacyDataHeaderContainer })
+        #expect(headerIndex < migrateIndex)
+        #expect(maintenance.legacyDataHeaderContainer?.isHidden == false)
+        #expect(maintenance.legacyDataHeaderSeparator?.isHidden == false)
         let labels = Self.allLabelTexts(in: maintenance.view)
+        let oldDataHeaderIndex = try #require(labels.firstIndex(of: String(localized: "Old Data")))
+        let cleanUpHeaderIndex = try #require(labels.firstIndex(of: String(localized: "Clean Up and Reset")))
         let cleanUpIndex = try #require(labels.firstIndex(of: String(localized: "Clean Up")))
         let migrateLabelIndex = try #require(labels.firstIndex(of: String(localized: "Migrate Data")))
         let deleteLabelIndex = try #require(labels.firstIndex(of: String(localized: "Delete Old Data")))
+        #expect(oldDataHeaderIndex < migrateLabelIndex)
         #expect(migrateLabelIndex < deleteLabelIndex)
-        #expect(deleteLabelIndex < cleanUpIndex)
+        #expect(deleteLabelIndex < cleanUpHeaderIndex)
+        #expect(cleanUpHeaderIndex < cleanUpIndex)
         #expect(labels.contains(String(localized: "Erase All Data")))
         #expect(labels.contains(String(localized: "Reset")))
         for text in labels {
@@ -418,6 +431,47 @@ struct DataControlLegacyDataTests {
                 #expect(!text.contains(dot), "forbidden dot in Maintenance label: \(text)")
             }
         }
+    }
+
+    @Test
+    func oldDataSectionHidesWithItsHeaderWhenBothRowsAreHidden() async throws {
+        try await prepareMonitor()
+        defer { DataAreaSyncStatusMonitor.shared.resetForTesting() }
+        let fixture = try Fixture.make()
+        defer { fixture.tearDown() }
+        let controller = makeController(fixture: fixture)
+
+        // Only "Migrate Data" visible: the section and its header stay.
+        var incomplete = Self.completedSnapshot
+        incomplete.conversationsCompleted = false
+        controller.applyLegacyDataRows(incomplete)
+        #expect(controller.reimportICloudContainer?.isHidden == false)
+        #expect(controller.deleteLegacyDataContainer?.isHidden == true)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == false)
+        #expect(controller.legacyDataHeaderSeparator?.isHidden == false)
+
+        // Old data deleted: both rows hidden, so the whole "Old Data" section goes, header included.
+        fixture.defaults.set(true, forKey: LegacyDataCleanup.deletedDefaultsKey)
+        controller.applyLegacyDataRows(Self.completedSnapshot)
+        #expect(controller.reimportICloudContainer?.isHidden == true)
+        #expect(controller.deleteLegacyDataContainer?.isHidden == true)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == true)
+        #expect(controller.legacyDataHeaderSeparator?.isHidden == true)
+
+        // "Clean Up and Reset" is always shown with its rows.
+        let rows = controller.stackView.arrangedSubviews
+        let visibleLabels = rows.filter { !$0.isHidden }.flatMap { Self.allLabelTexts(in: $0) }
+        #expect(!visibleLabels.contains(String(localized: "Old Data")))
+        #expect(!visibleLabels.contains(String(localized: "Migrate Data")))
+        #expect(!visibleLabels.contains(String(localized: "Delete Old Data")))
+        for text in ["Clean Up and Reset", "Clean Up", "Erase All Data", "Reset"] {
+            #expect(visibleLabels.contains(String(localized: String.LocalizationValue(text))), "missing \(text)")
+        }
+
+        // A reopened page in this state never shows the section.
+        let reopened = makeController(fixture: fixture)
+        #expect(reopened.legacyDataHeaderContainer?.isHidden == true)
+        #expect(reopened.reimportICloudContainer?.isHidden == true)
     }
 
     @Test
@@ -527,6 +581,8 @@ struct DataControlLegacyDataTests {
         #expect(controller.deleteLegacyDataContainer?.isHidden == true)
         #expect(controller.reimportICloudContainer?.isHidden == true)
         #expect(controller.reimportICloudSeparator?.isHidden == true)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == true)
+        #expect(controller.legacyDataHeaderSeparator?.isHidden == true)
 
         let reopened = makeController(fixture: fixture)
         reopened.applyLegacyDataRows(Self.completedSnapshot)
