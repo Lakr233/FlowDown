@@ -21,6 +21,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         var scanner: (any SmallFileScanner)?
         var generation = 0
         var foregroundObservers: [NSObjectProtocol] = []
+        var lastForegroundRefreshAt: Date?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -137,7 +138,18 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     }
 
     /// Triggers live Keychain checks and background rescan when returning to the foreground (Ato question 1 item 1).
-    func handleForeground() {
+    /// OS notification observers pass `coalesce: true` so back-to-back `willEnterForeground` + `didBecomeActive`
+    /// notifications never trigger duplicate full small-file + Keychain reloads.
+    func handleForeground(coalesce: Bool = false) {
+        let shouldRun = state.withLock { s -> Bool in
+            let now = Date()
+            if coalesce, let last = s.lastForegroundRefreshAt, now.timeIntervalSince(last) < 1.0 {
+                return false
+            }
+            s.lastForegroundRefreshAt = now
+            return true
+        }
+        guard shouldRun else { return }
         DispatchQueue.main.async {
             ModelManager.shared.refreshSecretsOnForeground()
             MCPService.shared.refreshSecretsOnForeground()
@@ -162,7 +174,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             ]
             s.foregroundObservers = names.map { name in
                 center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                    self?.handleForeground()
+                    self?.handleForeground(coalesce: true)
                 }
             }
         }

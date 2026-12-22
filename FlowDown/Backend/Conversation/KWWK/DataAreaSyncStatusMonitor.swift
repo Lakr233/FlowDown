@@ -176,6 +176,7 @@ final class DataAreaSyncStatusMonitor {
     private var isStarted = false
     private var isSwitching = false
     private var refreshGeneration = 0
+    private var lastForegroundRefreshAt: Date?
     private var autoSwitchTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -197,13 +198,18 @@ final class DataAreaSyncStatusMonitor {
             DataAreaStorageQuotaTracker.didChangeNotification,
             DataAreaSetup.rootDidChange,
             DataAreaSetup.readOnly,
-            UIApplication.didBecomeActiveNotification,
         ] {
             center.publisher(for: name)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.refresh() }
                 .store(in: &cancellables)
         }
+
+        // `didBecomeActive` frequently fires milliseconds after `willEnterForeground`; skip duplicate probes.
+        center.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.handleDidBecomeActive() }
+            .store(in: &cancellables)
 
         // Returning to foreground after toggling iCloud Drive in System Settings may not emit
         // `.NSUbiquityIdentityDidChange`: run a serialized check (no-op if unchanged) plus a full refresh
@@ -247,14 +253,16 @@ final class DataAreaSyncStatusMonitor {
     /// `Task.detached` container lookups or `CKContainer.accountStatus()` probes (Ato 5807 Medium 1).
     func refreshCountsOnly() {
         updateUnreadableSummary()
-        updateTransfer()
+        let downloadingConversations = downloadingConversationCountProvider?()
+            ?? ConversationManager.shared.downloadingConversationCount
+        updateTransfer(precomputedDownloadingConversations: downloadingConversations)
         guard !isSwitching, syncEnabledProvider() else { return }
         guard let activeArea = activeAreaProvider(), activeArea.kind == .iCloud else {
             return
         }
         if case .readOnly = activeArea.access { return }
         if quotaTracker.isStorageFull(for: activeArea) { return }
-        let downloadingCount = currentDownloadingCount()
+        let downloadingCount = currentDownloadingCount(precomputedDownloadingConversations: downloadingConversations)
         let next: DataAreaSyncStatus = downloadingCount > 0 ? .downloading(count: downloadingCount) : .synced
         if status.value != next {
             status.send(next)
@@ -307,6 +315,7 @@ final class DataAreaSyncStatusMonitor {
         autoSwitchTask = nil
         isSwitching = false
         refreshGeneration += 1
+        lastForegroundRefreshAt = nil
         syncEnabledProvider = { SyncSettings.isSyncEnabled }
         activeAreaProvider = { SmallFilesCoordinator.shared.activeArea ?? FDConvDataArea.activeArea }
         environmentProvider = { syncEnabled in FDConvDataArea.currentEnvironment(syncEnabled: syncEnabled) }
@@ -336,11 +345,12 @@ final class DataAreaSyncStatusMonitor {
         )
     }
 
-    private func currentDownloadingCount() -> Int {
+    private func currentDownloadingCount(precomputedDownloadingConversations: Int? = nil) -> Int {
         if let custom = downloadingCountProvider {
             return custom()
         }
-        return ConversationManager.shared.downloadingConversationCount
+        let convDownloading = precomputedDownloadingConversations ?? ConversationManager.shared.downloadingConversationCount
+        return convDownloading
             + ModelManager.shared.cloudDataArea.downloadingFiles.count
             + MCPService.shared.mcpDataArea.downloadingFiles.count
             + ChatTemplateManager.shared.templateDataArea.downloadingFiles.count
@@ -348,20 +358,21 @@ final class DataAreaSyncStatusMonitor {
 
     /// Conversation transfer counts for the active iCloud data area; `.idle` when sync is off, switching,
     /// read-only, or on a local area. Reads cached counts only (no file access, no new polling).
-    func currentTransfer() -> DataAreaSyncTransfer {
+    func currentTransfer(precomputedDownloadingConversations: Int? = nil) -> DataAreaSyncTransfer {
         guard !isSwitching, syncEnabledProvider(),
               let activeArea = activeAreaProvider(), activeArea.kind == .iCloud
         else { return .idle }
         if case .readOnly = activeArea.access { return .idle }
         let uploading = uploadingConversationCountProvider?(activeArea)
             ?? DataAreaUploadActivityTracker.shared.pendingConversationCount(for: activeArea)
-        let downloading = downloadingConversationCountProvider?()
+        let downloading = precomputedDownloadingConversations
+            ?? downloadingConversationCountProvider?()
             ?? ConversationManager.shared.downloadingConversationCount
         return DataAreaSyncTransfer(uploadingConversations: uploading, downloadingConversations: downloading)
     }
 
-    func updateTransfer() {
-        let latest = currentTransfer()
+    func updateTransfer(precomputedDownloadingConversations: Int? = nil) {
+        let latest = currentTransfer(precomputedDownloadingConversations: precomputedDownloadingConversations)
         if transfer.value != latest {
             transfer.send(latest)
         }
@@ -375,7 +386,16 @@ final class DataAreaSyncStatusMonitor {
     }
 
     private func handleWillEnterForeground() {
+        lastForegroundRefreshAt = Date()
         triggerAutoSwitchIfNeeded()
+        refresh()
+    }
+
+    private func handleDidBecomeActive() {
+        if let last = lastForegroundRefreshAt, Date().timeIntervalSince(last) < 1.0 {
+            return
+        }
+        lastForegroundRefreshAt = Date()
         refresh()
     }
 

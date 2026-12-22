@@ -332,7 +332,7 @@ final class FDConvSession: @unchecked Sendable {
         // migration writes may hold: a package that is not here is requested at once, off the main thread.
         ConversationDownloadFailures.shared.install()
         if ConversationIndex.packageProblem(ofRowId: id) == nil, packageRootWithoutWaiting() != nil, let requester = ConversationDownloadRequester.forPackage(package) {
-            requester.requestOpenedSoon(package, conversationId: id)
+            requester.requestOpenedSoon(package, conversationId: id, force: true)
         }
         engine.startOpening(creation: creation, packageRelativePath: relPath)
         return engine
@@ -361,8 +361,16 @@ final class FDConvSession: @unchecked Sendable {
 
     /// How long an open may take before the list says it takes longer than usual (`LoadState.loadingSlowly`).
     static let slowOpeningInterval: TimeInterval = 5
-    /// The longest wait between two looks at a package that is not downloaded (`waitForDownload`).
+    /// The longest wait between two looks at a package that is actively downloading (`waitForDownload`).
     static let downloadLookMaxInterval: TimeInterval = 10
+    /// Upper bound between session looks while a failed download is exponentially backed off (well under `openedExpiry`).
+    static let backedOffDownloadLookMaxInterval: TimeInterval = 45
+
+    private struct DownloadWaitContext {
+        let creation: Date
+        let packageRelativePath: String?
+        let root: URL
+    }
 
     /// The open has taken longer than `slowOpeningInterval` (main thread).
     private(set) var isOpeningSlowly = false
@@ -370,6 +378,10 @@ final class FDConvSession: @unchecked Sendable {
     /// Why iCloud cannot download the package the session waits for, as iCloud said (`ubiquitousItemDownloadingErrorKey`)
     /// (main thread). The list shows it (`LoadState.downloadFailed`) while the download is asked for again.
     private(set) var downloadFailure: String?
+    private var downloadWaitWork: DispatchWorkItem?
+    private var downloadWaitContext: DownloadWaitContext?
+    private var networkRecoveryObserver: NSObjectProtocol?
+    private let openedAt = Date()
 
     /// The session's `loadState`, sent when it changes (main thread).
     private func publishLoadState(_ state: ConversationSession.LoadState) {
@@ -830,6 +842,9 @@ final class FDConvSession: @unchecked Sendable {
 
     deinit {
         closedState.withLock { $0 = true }
+        downloadWaitWork?.cancel()
+        downloadWaitWork = nil
+        if let networkRecoveryObserver { NotificationCenter.default.removeObserver(networkRecoveryObserver) }
         store.ownFilePresenter = nil
         stopWatching()
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
@@ -913,14 +928,55 @@ final class FDConvSession: @unchecked Sendable {
     /// Every look ends in a state the list shows (Ato 6170): downloading, opened, or the reason it cannot be opened. A
     /// package that is not there (a 5.x conversation whose conversion waits for iCloud, a package another device moved)
     /// is no longer a silent stop that left the session waiting for ever.
+    /// Explicitly retries downloading this conversation right now (called when the user taps/re-opens a waiting
+    /// conversation in `ChatView` or when network recovers), bypassing backoff and waking `waitForDownload` immediately.
+    func retryDownloadOnUserOpen() {
+        assert(Thread.isMainThread)
+        guard !isDeleted, session != nil, isWaitingForDownload, let ctx = downloadWaitContext else { return }
+        // Avoid double-triggering during the initial open within the same second.
+        guard Date().timeIntervalSince(openedAt) >= 1.0 else { return }
+        let id = conversationId
+        guard ConversationIndex.packageProblem(ofRowId: id) == nil else { return }
+        let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
+        let knownPath = isPlaceholder ? ctx.packageRelativePath : (ConversationManager.shared.packageRelativePath(for: id) ?? ctx.packageRelativePath)
+        let package = knownPath.map { ctx.root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
+        ConversationDownloadRequester.forPackage(package)?.requestOpenedSoon(package, conversationId: id, force: true)
+        waitForDownload(creation: ctx.creation, packageRelativePath: knownPath, root: ctx.root, delay: 0.5)
+    }
+
+    private func installNetworkRecoveryObserverIfNeeded() {
+        guard networkRecoveryObserver == nil else { return }
+        networkRecoveryObserver = NotificationCenter.default.addObserver(
+            forName: ConversationDownloadRequester.networkDidRecoverNotification,
+            object: nil,
+            queue: .main,
+        ) { [weak self] _ in
+            guard let self, !isDeleted, session != nil, isWaitingForDownload, let ctx = downloadWaitContext else { return }
+            waitForDownload(creation: ctx.creation, packageRelativePath: ctx.packageRelativePath, root: ctx.root, delay: 0.5)
+        }
+    }
+
+    private func stopWaitingForDownload() {
+        downloadWaitWork?.cancel()
+        downloadWaitWork = nil
+        downloadWaitContext = nil
+        if let networkRecoveryObserver {
+            NotificationCenter.default.removeObserver(networkRecoveryObserver)
+            self.networkRecoveryObserver = nil
+        }
+    }
+
     private func waitForDownload(creation: Date, packageRelativePath: String?, root: URL, delay: TimeInterval = 1) {
         let id = conversationId
         let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
         let models = Self.localModelNames()
         let reader = LegacyReaderBox(legacyDB)
         let closedState = closedState
-        let nextDelay = min(delay * 2, Self.downloadLookMaxInterval)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        let baseNextDelay = min(delay * 2, Self.downloadLookMaxInterval)
+        downloadWaitContext = DownloadWaitContext(creation: creation, packageRelativePath: packageRelativePath, root: root)
+        installNetworkRecoveryObserverIfNeeded()
+        downloadWaitWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             guard let self, !isDeleted, session != nil else { return }
             // The list may know where the package is by now (it was listed after this session opened, or moved).
             let knownPath = isPlaceholder ? packageRelativePath : (ConversationManager.shared.packageRelativePath(for: id) ?? packageRelativePath)
@@ -931,8 +987,12 @@ final class FDConvSession: @unchecked Sendable {
                 let status = FDConvStore.packageStatus(of: package)
                 let requester = ConversationDownloadRequester.forPackage(package)
                 if isPlaceholder {
-                    // Asked for again while it stays away (every `rerequestInterval`, or soon after a failure).
+                    // Asked for again while it stays away (backed off exponentially).
                     if status == .notDownloaded { requester?.requestOpened(package, conversationId: id) }
+                    let retryDelay = requester?.nextRetryDelay(for: package)
+                    let effectiveNextDelay = retryDelay.map {
+                        min(max(baseNextDelay, $0), Self.backedOffDownloadLookMaxInterval)
+                    } ?? baseNextDelay
                     DispatchQueue.main.async { [weak self] in
                         guard let self, !isDeleted, session != nil else { return }
                         switch status {
@@ -942,12 +1002,12 @@ final class FDConvSession: @unchecked Sendable {
                                 creation: creation,
                                 packageRelativePath: packageRelativePath,
                                 root: root,
-                                retryDelay: nextDelay,
+                                retryDelay: baseNextDelay,
                             )
                         case .missing:
                             closeMissingOrDeletedPlaceholder()
                         case .notDownloaded:
-                            waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: nextDelay)
+                            waitForDownload(creation: creation, packageRelativePath: packageRelativePath, root: root, delay: effectiveNextDelay)
                         }
                     }
                     return
@@ -955,8 +1015,7 @@ final class FDConvSession: @unchecked Sendable {
                 let look: DownloadLook
                 switch status {
                 case .notDownloaded:
-                    // Asked for again while it stays away (every `rerequestInterval`, or soon after iCloud reported a
-                    // failure, which the list then shows).
+                    // Asked for again while it stays away (backed off exponentially when failing or stalled).
                     let download = requester?.requestOpened(package, conversationId: id)
                     look = download?.failure.map { .downloadFailed($0) } ?? .stillDownloading
                 case .downloaded:
@@ -988,17 +1047,28 @@ final class FDConvSession: @unchecked Sendable {
                         look = .notReadable(FDConvStore.StoreError.missingPackage(id.lowercased()))
                     }
                 }
+                // While backed off after a failure, align polling with the requester's retry delay instead of waking
+                // every 10 s; while actively downloading with no failure, keep responsive 1 -> 10 s checks.
+                let effectiveNextDelay: TimeInterval
+                if case .downloadFailed = look, let retryDelay = requester?.nextRetryDelay(for: package), retryDelay > 0 {
+                    effectiveNextDelay = min(max(baseNextDelay, retryDelay), Self.backedOffDownloadLookMaxInterval)
+                } else {
+                    effectiveNextDelay = baseNextDelay
+                }
                 guard !closedState.withLock({ $0 }) else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, session != nil else { return }
-                    applyDownloadLook(look, creation: creation, packageRelativePath: knownPath, root: root, nextDelay: nextDelay)
+                    applyDownloadLook(look, creation: creation, packageRelativePath: knownPath, root: root, nextDelay: effectiveNextDelay)
                 }
             }
         }
+        downloadWaitWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Shows what a look at a package that was not downloaded came to (main thread), and looks again when it may still
-    /// come.
+    /// come. Only triggers `rebuild()` when the waiting error or failure message actually changed, avoiding redundant
+    /// `MessageListView` diffs while idle.
     private func applyDownloadLook(_ look: DownloadLook, creation: Date, packageRelativePath: String?, root: URL, nextDelay: TimeInterval) {
         guard let session else { return }
         let waitAgain = { [weak self] in
@@ -1006,39 +1076,51 @@ final class FDConvSession: @unchecked Sendable {
         }
         switch look {
         case .stillDownloading:
+            let changed = !isWaitingForDownload || downloadFailure != nil
             downloadFailure = nil
-            showWaiting(DataAreaError.notDownloaded(path: packageRelativePath ?? store.packageURL.lastPathComponent))
+            if changed {
+                showWaiting(DataAreaError.notDownloaded(path: packageRelativePath ?? store.packageURL.lastPathComponent))
+            }
             waitAgain()
         case let .downloadFailed(reason):
+            let changed = !isWaitingForDownload || downloadFailure != reason
             if downloadFailure != reason {
-                Logger.app.errorFile("[KWWK] iCloud cannot download the conversation file of \(conversationId): \(reason); asking again")
+                Logger.app.errorFile("[KWWK] iCloud cannot download the conversation file of \(conversationId): \(reason); backing off")
             }
             downloadFailure = reason
-            showWaiting(DataAreaError.notDownloaded(path: packageRelativePath ?? store.packageURL.lastPathComponent))
+            if changed {
+                showWaiting(DataAreaError.notDownloaded(path: packageRelativePath ?? store.packageURL.lastPathComponent))
+            }
             waitAgain()
         case let .opened(opened):
+            stopWaitingForDownload()
             ConversationDownloadRequester.forPackage(opened.store.packageURL)?.openedDidFinish(opened.store.packageURL)
             Logger.app.infoFile("[KWWK] conversation \(conversationId) downloaded, opened from \(opened.store.packageURL.lastPathComponent)")
             ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)
             session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil, attachments: opened.attachments))
         case let .deleted(error):
+            stopWaitingForDownload()
             Logger.app.infoFile("[KWWK] conversation \(conversationId) was deleted while it downloaded")
             showWaiting(error)
         case let .notReadable(error):
-            showWaiting(error)
+            let changed = (openError as NSError?) != (error as NSError)
+            if changed { showWaiting(error) }
             waitAgain()
         case let .reopened(box):
             switch box.opening {
             case let .opened(opened, attachments):
+                stopWaitingForDownload()
                 Logger.app.infoFile("[KWWK] conversation \(conversationId) opened after waiting, from \(opened.packageURL.lastPathComponent)")
                 ConversationManager.shared.conversationFileWritten(opened.conversationId, packageURL: opened.packageURL)
                 session.replaceEngine(FDConvSession(session: session, store: opened, openError: nil, attachments: attachments))
             case let .notDownloaded(_, error, _), let .placeholderDownloaded(_, error, _, _):
-                showWaiting(error)
+                if !isWaitingForDownload { showWaiting(error) }
                 waitAgain()
             case let .unavailable(_, error):
+                stopWaitingForDownload()
                 showWaiting(error)
             case .readOnlyMigrationFallback:
+                stopWaitingForDownload()
                 tail.removeAll()
                 tailAttachments.removeAll()
                 pending.removeAll()
@@ -1564,6 +1646,7 @@ final class FDConvSession: @unchecked Sendable {
     func close() {
         closedState.withLock { $0 = true }
         isDeleted = true
+        stopWaitingForDownload()
         if isOpening {
             isOpening = false
             afterOpening = []
