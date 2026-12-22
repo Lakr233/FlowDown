@@ -27,6 +27,7 @@ extension ModelManager {
         let model = try await downloader.run()
         Logger.model.infoFile("installed \(downloader.repository) as \(model.id)")
         localModels.send(scanLocalModels())
+        signalSharedFilesForLocalModelChange()
         return model
     }
 }

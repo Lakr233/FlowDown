@@ -2,6 +2,7 @@
 
     import FileProvider
     import Foundation
+    import Storage
     import UIKit
 
     /// Registers the FlowDown location of the Files app and keeps Files up to date with the app's own changes.
@@ -47,11 +48,28 @@
             }
         }
 
+        /// The containers signaled whenever mapped FlowDown data changes so Files refreshes immediately
+        /// whether browsing the domain root or inside one of the virtual mapped folders.
+        static let mappedContainerIdentifiers: [NSFileProviderItemIdentifier] = [
+            .rootContainer,
+            .workingSet,
+            NSFileProviderItemIdentifier(FileProviderBridgeContract.conversationsContainerIdentifier),
+            NSFileProviderItemIdentifier(FileProviderBridgeContract.cloudModelsContainerIdentifier),
+            NSFileProviderItemIdentifier(FileProviderBridgeContract.localModelsContainerIdentifier),
+        ]
+
         /// Asks Files to look at the folder again, for example after FlowDown wrote files into it.
         static func signalChanges() {
+            signalMappedChanges()
+        }
+
+        /// Signals `.rootContainer`, `.workingSet`, and the 3 virtual mapped folders (`__fd_conversations__`,
+        /// `__fd_cloud_models__`, `__fd_local_models__`) so Files refreshes immediately regardless of which folder is open.
+        static func signalMappedChanges() {
             guard let manager = NSFileProviderManager(for: domain) else { return }
-            manager.signalEnumerator(for: .rootContainer) { _ in }
-            manager.signalEnumerator(for: .workingSet) { _ in }
+            for identifier in mappedContainerIdentifiers {
+                manager.signalEnumerator(for: identifier) { _ in }
+            }
         }
 
         /// Asks Files to look again at each of `folders`, given as paths inside the shared folder ("" for the folder

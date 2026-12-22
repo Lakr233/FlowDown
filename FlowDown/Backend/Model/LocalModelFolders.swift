@@ -33,7 +33,7 @@ extension LocalModelIssue.Reason: CustomStringConvertible {
 /// The identifier comes from the manifest, so a renamed folder is still the same model.
 /// Nothing here writes to, moves or removes anything in the model directory.
 final class LocalModelFolders: Sendable {
-    struct Snapshot {
+    struct Snapshot: Equatable {
         var models: [LocalModel] = []
         /// Keyed by lowercased identifier, the way models are looked up.
         var folders: [String: URL] = [:]
@@ -60,21 +60,32 @@ final class LocalModelFolders: Sendable {
     static func manifestURL(in folder: URL) -> URL { folder.appendingPathComponent("manifest").appendingPathComponent("info.plist") }
     static func contentURL(in folder: URL) -> URL { folder.appendingPathComponent("content") }
 
-    /// Reads the directory again and logs the issues that appeared or went away since the last read.
+    /// Reads the directory again, logs issue transitions, and reports whether models, folder paths, or issues changed.
     @discardableResult
-    func refresh() -> Snapshot {
+    func refreshWithDelta() -> (snapshot: Snapshot, changed: Bool) {
         let snapshot = read()
         let previous = latest.withLockUnchecked { state in
             defer { state = snapshot }
-            return state.issues
+            return state
         }
-        for issue in snapshot.issues where !previous.contains(issue) {
+        for issue in snapshot.issues where !previous.issues.contains(issue) {
             log(.error, "local model folder not usable, kept on disk: \(issue.folderName): \(issue.reason)")
         }
-        for issue in previous where !snapshot.issues.contains(issue) {
+        for issue in previous.issues where !snapshot.issues.contains(issue) {
             log(.info, "local model folder issue cleared: \(issue.folderName): \(issue.reason)")
         }
-        return snapshot
+        return (snapshot, previous != snapshot)
+    }
+
+    /// Reads the directory again and logs the issues that appeared or went away since the last read.
+    @discardableResult
+    func refresh() -> Snapshot {
+        refreshWithDelta().snapshot
+    }
+
+    /// The folder recorded by the last scan without refreshing from disk.
+    func cachedFolder(for identifier: String) -> URL? {
+        latest.withLockUnchecked { $0.folders[identifier.lowercased()] }
     }
 
     /// The folder that holds the model right now, even if it was renamed after the last read.
