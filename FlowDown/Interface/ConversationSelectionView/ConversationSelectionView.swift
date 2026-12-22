@@ -462,7 +462,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             $0.font = .preferredFont(forTextStyle: .body)
             $0.textColor = .label
         }
-        /// Small round dot right after the title: gray while the package downloads from iCloud, red when it could not
+        /// Small round dot at the row's trailing edge: gray while the package downloads from iCloud, red when it could not
         /// be downloaded or read, hidden for normal rows. Its reason shows on hover (tool tip), as the context menu
         /// title on long-press, and in the row's accessibility value.
         let statusDot = UIView().with {
@@ -472,6 +472,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             $0.isAccessibilityElement = false
         }
         static let statusDotSize: CGFloat = 8
+        static let statusDotSpacing: CGFloat = 8
+        private var titleTrailingToRow: Constraint?
+        private var titleTrailingToDot: Constraint?
         private(set) var conversationIdentifier: Conversation.ID?
         private(set) var rowStatus: SidebarConversationRowStatus?
         private var toolTipInteraction: UIToolTipInteraction?
@@ -490,19 +493,23 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
                 $0.layer.cornerRadius = 12
                 $0.layer.cornerCurve = .continuous
             }
-            // Title and dot share one line: the dot sits right after the title text and the title truncates first.
+            // Title and dot share one line: the dot is pinned to the row's trailing edge (same x on every row,
+            // vertically centered) and the title truncates before it. Without a dot the title uses the full width.
             let titleRow = UIView()
             titleRow.addSubview(titleLabel)
             titleRow.addSubview(statusDot)
+            titleLabel.lineBreakMode = .byTruncatingTail
             titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             titleLabel.snp.makeConstraints { make in
-                make.left.top.bottom.equalToSuperview()
+                make.leading.top.bottom.equalToSuperview()
+                titleTrailingToRow = make.trailing.equalToSuperview().constraint
+                titleTrailingToDot = make.trailing.equalTo(statusDot.snp.leading).offset(-Self.statusDotSpacing).constraint
             }
+            titleTrailingToDot?.deactivate()
             statusDot.snp.makeConstraints { make in
-                make.left.equalTo(titleLabel.snp.right).offset(6)
-                make.centerY.equalTo(titleLabel)
+                make.trailing.equalToSuperview()
+                make.centerY.equalToSuperview()
                 make.size.equalTo(Self.statusDotSize)
-                make.right.lessThanOrEqualToSuperview()
             }
             let stack = UIStackView(arrangedSubviews: [iconView, titleRow]).with {
                 $0.spacing = 12
@@ -546,6 +553,13 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         private func apply(status: SidebarConversationRowStatus?) {
             rowStatus = status
             statusDot.isHidden = status == nil
+            if status == nil {
+                titleTrailingToDot?.deactivate()
+                titleTrailingToRow?.activate()
+            } else {
+                titleTrailingToRow?.deactivate()
+                titleTrailingToDot?.activate()
+            }
             statusDot.backgroundColor = status?.dotColor
             toolTipInteraction?.defaultToolTip = status?.reason
             toolTipInteraction?.isEnabled = status != nil
