@@ -377,7 +377,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             ConversationSessionManager.shared.closeAndInvalidateAllSessions()
             return current
         }
-        await ConversationManager.shared.files.resetAndStopReconciler()
+        await ConversationManager.shared.files.resetAndStopReconciler(holdingList: true)
         await SmallFilesCoordinator.shared.deactivate()
         await DataAreaQueue.drainAllQueues()
         return previousSelection

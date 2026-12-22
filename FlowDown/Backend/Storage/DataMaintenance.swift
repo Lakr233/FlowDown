@@ -302,6 +302,7 @@ enum DataMaintenance {
                 }) {
                     await DataAreaSwitchCoordinator.shared.activateArea(next.area)
                 } else {
+                    ConversationManager.shared.files.stopHoldingList()
                     await MainActor.run {
                         ConversationManager.shared.scanAll()
                         ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())

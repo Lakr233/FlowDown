@@ -7,7 +7,8 @@ import os
 /// - First build processes months newest-first (`yyyy-MM` descending), publishing the newest month first so recent
 ///   conversations appear immediately while older months finish in the background.
 /// - Subsequent updates compare `jsonlSize` + `jsonlMtimeMs` + downloaded status and reparse only changed packages.
-/// - Packages that vanish or gain a deletion marker are dropped; marked packages are never indexed.
+/// - Packages gone from the disk or with a deletion marker are dropped; marked packages are never indexed. A package only
+///   missing from a listing keeps its row (`ConversationListingCheck`): iCloud's listing lags the disk by seconds.
 /// - Not-downloaded packages appear with their creation date (parsed from the package path) or preserved metadata if
 ///   previously indexed and evicted; once downloaded, any pending local edits in `Local/pending-info-edits.json` are
 ///   flushed into the file (and removed locally only after write succeeds), and the index row updates with the title.
@@ -43,6 +44,13 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var downloadRequester: ConversationDownloadRequester?
         var requestedMarkerDownloads: Set<String> = []
         var unreadablePackages: Set<String> = []
+        /// Conversations made on this device which no listing has had yet: package path -> conversation id.
+        var createdHere: [String: String] = [:]
+        /// Whether a listing was already completed with what is on disk (the first one after the start is).
+        var didListDisk = false
+        /// Rows kept although the last listing lacked them, and the pass that kept them.
+        var unlistedPaths: Set<String> = []
+        var passNumber = 0
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void)?
         var onStoppedBeforeInitialBatch: (@Sendable () -> Void)?
@@ -176,6 +184,37 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
+    /// Brings the index up to what is on disk now, without waiting for the scanner's first listing (a switch of data areas,
+    /// off the main thread). In iCloud a row whose package is not on disk stays: the first listing decides.
+    public func reconcileDisk() {
+        queue.sync {
+            let disk = LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL)
+            _ = performReconcile(
+                discovery: disk, progressive: index.needsFullRebuild, allowCorruptionRetry: true, isScannerListing: false,
+                dropsAbsent: area.kind == .local,
+            )
+        }
+    }
+
+    // MARK: Conversations Made Here
+
+    /// A conversation made on this device: its row stays until a listing has had its package (or it is deleted), even
+    /// while the package is not written yet. Callable from any thread; takes effect at once.
+    public func noteCreatedHere(id: String, packagePath: String) {
+        state.withLock { $0.createdHere[packagePath] = id.lowercased() }
+    }
+
+    /// The conversation was deleted, or could not be made: nothing keeps its row any more.
+    public func forgetCreatedHere(id: String) {
+        let id = id.lowercased()
+        state.withLock { s in s.createdHere = s.createdHere.filter { $0.value != id } }
+    }
+
+    /// Whether the package belongs to a conversation made here which no listing has had yet.
+    public func isAwaitingListing(packagePath: String) -> Bool {
+        state.withLock { $0.createdHere[packagePath] != nil }
+    }
+
     /// Outcome of a single-package reconciliation (`reconcilePackage(at:replacingPlaceholderId:onResult:)`).
     public enum PackageReconcileResult: Equatable, Sendable {
         case indexed(id: String, replacedPlaceholder: Bool)
@@ -221,6 +260,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             let status = FDConvStore.packageStatus(of: packageURL)
             switch status {
             case .missing:
+                guard ConversationListingCheck(area: area).presence(of: relPath) == .absent, !isAwaitingListing(packagePath: relPath) else {
+                    // Not written yet, or the disk cannot say: the row stays, and it is looked for again.
+                    finish(.notDownloaded)
+                    return
+                }
                 var removals: [String] = []
                 if let existing { removals.append(existing.id) }
                 if let replacingPlaceholderId {
@@ -408,6 +452,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// Deletes a conversation row (and its FTS rows) from `index.sqlite` and optionally records its deletion marker
     /// id on the reconciler queue (after local delete, or without a marker when rolling back a failed duplicate).
     public func removeOptimistic(id: String, recordDeletedMarker: Bool = true) {
+        forgetCreatedHere(id: id)
         queue.async { [weak self] in
             guard let self, !isStopped else { return }
             do {
@@ -539,16 +584,89 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
-    private func performReconcile(discovery: DataAreaDiscovery, progressive: Bool, allowCorruptionRetry: Bool) -> ReconcileStats {
+    /// The delays between looks at the rows the last listing lacked (`scheduleUnlistedLook`).
+    private static let unlistedLookDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30, 60]
+
+    /// Looks at the disk again for the rows kept although the listing lacked them: a conversation deleted on another
+    /// device can leave the listing before its package leaves the disk, and nothing would say so afterwards.
+    private func scheduleUnlistedLook(pass: Int, attempt: Int = 0) {
+        guard attempt < Self.unlistedLookDelays.count else { return }
+        queue.asyncAfter(deadline: .now() + Self.unlistedLookDelays[attempt]) { [weak self] in
+            guard let self else { return }
+            let paths = state.withLock { !$0.stopped && $0.passNumber == pass ? $0.unlistedPaths : [] }
+            guard !paths.isEmpty else { return }
+            let check = ConversationListingCheck(area: area)
+            var gone: [String] = []
+            for path in paths.sorted() where check.presence(of: path) == .absent {
+                guard let row = try? index.entry(packagePath: path) else { continue }
+                if isAwaitingListing(packagePath: path), !check.hasMarker(row.id) { continue }
+                gone.append(row.id)
+                state.withLock { _ = $0.unlistedPaths.remove(path) }
+            }
+            if !gone.isEmpty {
+                do {
+                    try index.delete(ids: gone)
+                    Logger.database.infoFile("[Index] removed \(gone.count) conversations whose files left the disk after the listing")
+                    notifyChange(replacedPlaceholders: [:])
+                } catch {
+                    Logger.database.errorFile("[Index] cannot remove conversations whose files left the disk: \(error)")
+                }
+            }
+            scheduleUnlistedLook(pass: pass, attempt: attempt + 1)
+        }
+    }
+
+    /// Checks `listed` against the disk (`ConversationListingCheck`) and notes what stays without being listed.
+    private func checkListing(
+        _ listed: DataAreaDiscovery, rows: [ConversationIndexEntry], knownDeletedIds: Set<String>,
+        pendingDeletions: [FDConvStore.PendingDeletion], progressive: Bool, isScannerListing: Bool, dropsAbsent: Bool,
+    ) -> ConversationListingCheck.Result {
+        let (createdHere, isFirst) = state.withLock { s in
+            let isFirst = !s.didListDisk
+            if isScannerListing { s.didListDisk = true }
+            return (Set(s.createdHere.keys), isFirst)
+        }
+        let result = ConversationListingCheck(area: area).check(
+            listed, rows: rows, knownDeletedIds: knownDeletedIds, pendingDeletions: pendingDeletions, createdHere: createdHere,
+            // A local data area's listing is the disk already.
+            listsDisk: isScannerListing && area.kind == .iCloud && (isFirst || progressive), dropsAbsent: dropsAbsent,
+        )
+        guard isScannerListing else { return result }
+        let (pass, isNews) = state.withLock { s in
+            for package in listed.packages { s.createdHere[package.relativePath] = nil }
+            let isNews = s.unlistedPaths != result.unlistedPaths
+            s.unlistedPaths = result.unlistedPaths
+            s.passNumber += 1
+            return (s.passNumber, isNews)
+        }
+        if isNews, !result.unlistedPaths.isEmpty {
+            Logger.database.infoFile("[Index] keeping \(result.unlistedPaths.count) conversations the listing does not have: \(result.onDiskPaths.count) on disk, \(result.keptPaths.count - result.unknown.count) made here, \(result.unknown.count) not checkable")
+        }
+        if isNews, let first = result.unknown.min(by: { $0.key < $1.key }) {
+            Logger.database.errorFile("[Index] cannot check \(result.unknown.count) conversation files, keeping their rows; \(first.key): \(first.value)")
+        }
+        if !result.unlistedPaths.isEmpty { scheduleUnlistedLook(pass: pass) }
+        return result
+    }
+
+    /// - Parameters:
+    ///   - isScannerListing: false for a look at the disk between listings (`reconcileDisk`).
+    ///   - dropsAbsent: whether a row neither listed nor on disk goes.
+    private func performReconcile(
+        discovery listed: DataAreaDiscovery, progressive: Bool, allowCorruptionRetry: Bool, isScannerListing: Bool = true, dropsAbsent: Bool = true,
+    ) -> ReconcileStats {
         guard !isStopped else { return ReconcileStats() }
-        if area.kind == .iCloud, discovery.reportsStorageQuotaStatus {
+        // A rebuild while the list is already shown (a damaged index) is published once whole: its first months alone
+        // would take every older conversation off the list.
+        let publishesMonths = progressive && !state.withLock { $0.initialDelivered }
+        if area.kind == .iCloud, listed.reportsStorageQuotaStatus {
             DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
-                hasQuotaError: discovery.hasStorageQuotaError,
+                hasQuotaError: listed.hasStorageQuotaError,
                 forAreaRoot: area.rootURL,
                 clearWriteErrors: false,
             )
         }
-        if let failures = discovery.downloadFailures {
+        if let failures = listed.downloadFailures {
             downloadRequester.noteMetadataFailures(Dictionary(uniqueKeysWithValues: failures.map {
                 (area.conversationsURL.appendingPathComponent($0.key, isDirectory: true), $0.value)
             }))
@@ -558,6 +676,13 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         do {
             let existing = try index.allEntries()
             let existingDeleted = try index.allDeletedIds()
+            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
+            let pendingDeletions = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
+            let checked = checkListing(
+                listed, rows: existing, knownDeletedIds: existingDeleted, pendingDeletions: pendingDeletions, progressive: progressive,
+                isScannerListing: isScannerListing, dropsAbsent: dropsAbsent,
+            )
+            let discovery = checked.discovery
             var effectiveDeletedIds = discovery.deletedIds
             var persistedDeletedIds = existingDeleted
             var resurrectedIds: Set<String> = []
@@ -570,8 +695,6 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 }
             }
 
-            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
-            let pendingDeletions = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
             var pendingPlaceholderByPath: [String: FDConvStore.PendingDeletion] = [:]
             for entry in pendingDeletions where entry.isPlaceholder && !entry.package.isEmpty {
                 pendingPlaceholderByPath[entry.package] = entry
@@ -580,12 +703,13 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             var byPath: [String: ConversationIndexEntry] = [:]
             for row in existing { byPath[row.packagePath] = row }
 
-            // 1. Drop rows whose packages vanished or are pending placeholder deletions. Rows for downloaded packages
-            //    with downloaded markers are evaluated in step 2 so post-delete reply resurrection can run first.
+            // 1. Drop rows whose packages are gone from the disk (`ConversationListingCheck`) or are pending placeholder
+            //    deletions. Rows for downloaded packages with downloaded markers are evaluated in step 2 so post-delete
+            //    reply resurrection can run first.
             let discoveredPaths = Set(discovery.packages.map(\.relativePath))
             var initialRemovals: [String] = []
             for row in existing {
-                let vanished = !discoveredPaths.contains(row.packagePath)
+                let vanished = !discoveredPaths.contains(row.packagePath) && !checked.keptPaths.contains(row.packagePath)
                 let pendingPlaceholderDelete = pendingPlaceholderByPath[row.packagePath] != nil
                 if vanished || pendingPlaceholderDelete {
                     initialRemovals.append(row.id)
@@ -791,7 +915,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                     stats.changed = true
                 }
 
-                if progressive {
+                if publishesMonths {
                     try syncDeletedIds()
                     if !didDeliverProgressiveInitial {
                         didDeliverProgressiveInitial = true
@@ -824,7 +948,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             if !didDeliverProgressiveInitial {
                 deliverInitialBatchIfNeeded()
             }
-            if !progressive, stats.changed {
+            if !publishesMonths, stats.changed {
                 notifyChange(replacedPlaceholders: stats.replacedPlaceholders)
             }
 
@@ -838,7 +962,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             Logger.database.errorFile("[Index] index corrupted during reconcile (\(error)); deleting and rebuilding")
             do {
                 try index.wipeAndRecreate()
-                return performReconcile(discovery: discovery, progressive: true, allowCorruptionRetry: false)
+                return performReconcile(
+                    discovery: listed, progressive: true, allowCorruptionRetry: false, isScannerListing: isScannerListing, dropsAbsent: dropsAbsent,
+                )
             } catch {
                 Logger.database.errorFile("[Index] cannot recreate index after corruption: \(error)")
                 deliverInitialBatchIfNeeded()

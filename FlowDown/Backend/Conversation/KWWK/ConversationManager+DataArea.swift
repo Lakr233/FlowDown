@@ -213,8 +213,10 @@ final class ConversationFileList: @unchecked Sendable {
     /// Relative package paths of locally deleted placeholder conversations (`fdconv-pending:<path>`) kept hidden
     /// until the package downloads and its real-UUID marker is written (Ato 5768 H1).
     private var localPendingDeletedPaths: Set<String> = []
-    /// Conversations created locally whose package may not be discovered by a concurrent background scan yet.
+    /// Conversations created locally whose package no listing has had yet (`ConversationIndexReconciler.isAwaitingListing`).
     private var optimisticCreatedIds: Set<String> = []
+    /// Those of them an index update already had: once a listing had them too, an update without them means deleted.
+    private var indexedCreatedIds: Set<String> = []
     /// Conversations with an in-flight local metadata write (create/edit) that has not yet been re-indexed from disk,
     /// keyed by lowercased id -> monotonic write generation, so stale background scans never clobber newer local edits.
     private var localInfoGeneration: [String: Int] = [:]
@@ -224,6 +226,8 @@ final class ConversationFileList: @unchecked Sendable {
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
     private var unreadablePackages: [String] = []
     private var inUse = false
+    /// While data areas are switched there is no list to publish: the one published before stays (`scanAll`).
+    private var holdsList = false
     private var launch = LaunchState.none
     private var waiting: [() -> Void] = []
     private var generation = 0
@@ -431,6 +435,8 @@ final class ConversationFileList: @unchecked Sendable {
             localPendingDeletes.removeValue(forKey: key)
             localPendingDeletedPaths.remove(relPath)
             optimisticCreatedIds.insert(key)
+            indexedCreatedIds.remove(key)
+            reconciler?.noteCreatedHere(id: key, packagePath: relPath)
             entries[key] = Described(
                 id: conversation.id,
                 creation: conversation.creation,
@@ -691,6 +697,7 @@ final class ConversationFileList: @unchecked Sendable {
                 localPendingDeletedPaths.insert(path)
             }
             optimisticCreatedIds.remove(key)
+            reconciler?.forgetCreatedHere(id: key)
             localInfoGeneration.removeValue(forKey: key)
             entries[key] = nil
             pendingEdits.removeAll { $0.matches(conversationId: key, packagePath: path) }
@@ -704,6 +711,7 @@ final class ConversationFileList: @unchecked Sendable {
             let key = id.lowercased()
             let path = entries[key]?.packagePath
             optimisticCreatedIds.remove(key)
+            reconciler?.forgetCreatedHere(id: key)
             localInfoGeneration.removeValue(forKey: key)
             entries[key] = nil
             pendingEdits.removeAll { $0.matches(conversationId: key, packagePath: path) }
@@ -712,7 +720,7 @@ final class ConversationFileList: @unchecked Sendable {
 
     /// Stops any active reconciler/index and resets all list state: tests end with it so a test's data area leaves
     /// nothing in the list of the next one. What waited for a listing runs on the main thread.
-    func reset() {
+    func reset(holdingList: Bool = false) {
         let (waiters, oldReconciler, oldIndex): ([() -> Void], ConversationIndexReconciler?, ConversationIndex?) = lock.withLock {
             generation += 1
             entries.removeAll()
@@ -720,10 +728,12 @@ final class ConversationFileList: @unchecked Sendable {
             localPendingDeletes.removeAll()
             localPendingDeletedPaths.removeAll()
             optimisticCreatedIds.removeAll()
+            indexedCreatedIds.removeAll()
             localInfoGeneration.removeAll()
             pendingEdits.removeAll()
             unreadablePackages.removeAll()
             inUse = false
+            holdsList = holdingList
             launch = .none
             let w = waiting
             waiting.removeAll()
@@ -741,7 +751,7 @@ final class ConversationFileList: @unchecked Sendable {
     }
 
     /// Stops the active reconciler and awaits its background queues before clearing state (tests).
-    func resetAndStopReconciler() async {
+    func resetAndStopReconciler(holdingList: Bool = false) async {
         let (oldReconciler, oldIndex): (ConversationIndexReconciler?, ConversationIndex?) = lock.withLock {
             let r = reconciler
             reconciler = nil
@@ -753,8 +763,14 @@ final class ConversationFileList: @unchecked Sendable {
             await oldReconciler.stopAndWaitAsync()
         }
         oldIndex?.close()
-        reset()
+        reset(holdingList: holdingList)
     }
+
+    /// Whether the published list stays as it is until the next data area's list is adopted.
+    var isHoldingList: Bool { lock.withLock { holdsList } }
+
+    /// No data area follows the one that was closed: the list is published again as it is.
+    func stopHoldingList() { lock.withLock { holdsList = false } }
 
     // MARK: The Launch & Index Reconciliation
 
@@ -780,6 +796,10 @@ final class ConversationFileList: @unchecked Sendable {
             let oldI = index
             reconciler = newReconciler
             index = newIndex
+            // Made while there was no reconciler (the data area was being opened).
+            for key in optimisticCreatedIds {
+                if let path = entries[key]?.packagePath { newReconciler.noteCreatedHere(id: key, packagePath: path) }
+            }
             return (true, oldR, oldI)
         }
         if !accepted {
@@ -813,6 +833,7 @@ final class ConversationFileList: @unchecked Sendable {
         ConversationIcon.prewarmEmojis(Self.emojisIn(found, edits))
         let waiters: [() -> Void] = lock.withLock {
             if let token, generation != token { return [] }
+            holdsList = false
             if let found {
                 mergeReconciledLocked(
                     found,
@@ -936,10 +957,24 @@ final class ConversationFileList: @unchecked Sendable {
                 described.iconData = cachedIcon
             }
             next[key] = described
-            optimisticCreatedIds.remove(key)
+            // The index has a row as soon as the conversation is made: only a listing that had its package ends this.
+            guard optimisticCreatedIds.contains(key) else { continue }
+            if reconciler?.isAwaitingListing(packagePath: entry.packagePath) == true {
+                indexedCreatedIds.insert(key)
+            } else {
+                optimisticCreatedIds.remove(key)
+                indexedCreatedIds.remove(key)
+            }
         }
-        // Keep conversations just created on this device whose package write has not yet been picked up by a scan.
-        for key in optimisticCreatedIds where !foundIds.contains(key) && !isDeletedLocked(key) {
+        for key in indexedCreatedIds where !foundIds.contains(key) {
+            if let path = entries[key]?.packagePath, reconciler?.isAwaitingListing(packagePath: path) == true { continue }
+            optimisticCreatedIds.remove(key)
+            indexedCreatedIds.remove(key)
+        }
+        // Keep conversations just created on this device whose package no listing has had yet, and those with a title or
+        // icon being written right now.
+        let writing = localInfoGeneration.keys.filter { !$0.hasPrefix(ConversationIndex.placeholderIdPrefix) }
+        for key in optimisticCreatedIds.union(writing) where !foundIds.contains(key) && !isDeletedLocked(key) {
             if let kept = entries[key] { next[key] = kept }
         }
         entries = next
@@ -1132,14 +1167,15 @@ extension ConversationManager {
 
     /// Switches `ConversationManager` live to `area` (step 3, commit 6): stops any previous reconciler, opens the new
     /// per-root `index.sqlite`, starts background reconciliation, and awaits the initial index adoption without
-    /// blocking the main thread.
+    /// blocking the main thread. The list is adopted whole, with everything on disk (just merged or copied there), so no
+    /// conversation is missing after the switch and the open one can be selected again.
     static func switchDataArea(to area: any DataArea) async {
-        await shared.files.resetAndStopReconciler()
+        await shared.files.resetAndStopReconciler(holdingList: true)
         let token = shared.files.startListing()
         let scannerFactory = makePackageScanner
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                attachDataAreaOnBackground(area: area, token: token, scannerFactory: scannerFactory) {
+                attachDataAreaOnBackground(area: area, token: token, scannerFactory: scannerFactory, listsDiskFirst: true) {
                     continuation.resume()
                 }
             }
@@ -1170,6 +1206,7 @@ extension ConversationManager {
         area: any DataArea,
         token: Int,
         scannerFactory: (@Sendable (any DataArea) -> any DataAreaPackageScanner)?,
+        listsDiskFirst: Bool = false,
         onAdopted: (@Sendable () -> Void)?,
     ) {
         let finish = OneShotAdoptionCallback(onAdopted)
@@ -1199,6 +1236,11 @@ extension ConversationManager {
         guard shared.files.attach(reconciler: reconciler, index: index, generation: token) else {
             finish.invokeOnce()
             return
+        }
+
+        if listsDiskFirst {
+            FDConvSession.removeDeletedPackages()
+            reconciler.reconcileDisk()
         }
 
         let readPendingDeletionState: @Sendable () -> (ids: [String: Int64], paths: Set<String>) = {
@@ -1317,16 +1359,18 @@ extension ConversationManager {
             unreadablePackages: unreadablePackages,
             generation: token,
         ) else { return }
+        // The selection moves to the real id before the list without the placeholder is published, so the open
+        // conversation is never one the list does not have.
+        for (oldId, newId) in replacedPlaceholders where ChatSelection.shared.latestSelection.identifier == oldId {
+            ChatSelection.shared.select(newId)
+        }
         scanAll()
-        for (oldId, newId) in replacedPlaceholders {
+        for oldId in replacedPlaceholders.keys {
             if let oldSession = ConversationSessionManager.shared.cachedSession(for: oldId) {
                 oldSession.engine?.close()
                 oldSession.cancelCurrentTask {}
             }
             ConversationSessionManager.shared.invalidateSession(for: oldId)
-            if ChatSelection.shared.latestSelection.identifier == oldId {
-                ChatSelection.shared.select(newId)
-            }
         }
     }
 
