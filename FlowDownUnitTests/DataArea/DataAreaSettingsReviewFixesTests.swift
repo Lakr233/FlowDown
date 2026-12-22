@@ -1128,4 +1128,111 @@ struct DataAreaSettingsReviewFixesTests {
             await harness.restore()
         }
     }
+
+    // MARK: 7. Sidebar Rows Are Never Cleared While Sync Or Migration Catch-Up Rebuilds The List (砍砍 6195)
+
+    @Test @MainActor
+    func `conversationSelectionView keeps its rows in place during a serialized transition and diffs them afterwards`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("sidebar-hold-rows-transition") { sandbox in
+            let harness = AppTestHarness(sandbox: sandbox)
+
+            let backend = FakeKeychainBackend()
+            let secretStore = SecretStore(backend: backend)
+
+            ConversationManager.shouldShowGuideMessage = false
+            ModelManager.shared.secretStore = secretStore
+            MCPService.shared.secretStore = secretStore
+            MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
+
+            do {
+                let localSetup = try sandbox.setup(sandbox.environment(iCloud: false, syncEnabled: false))
+                let localArea = localSetup.area
+                FDConvDataArea.resetForTesting()
+                FDConvDataArea.directoriesProvider = { sandbox.directories }
+                FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
+                FDConvDataArea.environmentProvider = { _ in sandbox.environment(iCloud: false, syncEnabled: false) }
+                FDConvSession.packageRootSource = .init(
+                    resolve: { localArea.conversationsURL },
+                    state: { .ready(localArea.conversationsURL) },
+                )
+                SyncSettings.setSyncEnabled(false)
+
+                await ConversationManager.switchDataArea(to: localArea)
+                await SmallFilesCoordinator.shared.activate(area: localArea, secretStore: secretStore)
+                await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
+
+                let manager = ConversationManager.shared
+                let made = (0 ..< 3).map { index in
+                    let conv = manager.createNewConversation()
+                    manager.editConversation(identifier: conv.id) { $0.update(\.title, to: "Held \(index)") }
+                    return conv.id
+                }
+                manager.scanAll()
+
+                let selectionView = ConversationSelectionView()
+                selectionView.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+                selectionView.updateDataSource()
+                selectionView.layoutIfNeeded()
+                let before = selectionView.dataSource.snapshot().itemIdentifiers
+                #expect(Set(before).isSuperset(of: made))
+
+                struct GateState: Sendable {
+                    var entered = false
+                    var released = false
+                    var continuation: CheckedContinuation<Void, Never>?
+                }
+                let gate = OSAllocatedUnfairLock(initialState: GateState())
+                let releaseGate: @Sendable () -> Void = {
+                    gate.withLock { s -> CheckedContinuation<Void, Never>? in
+                        s.released = true
+                        defer { s.continuation = nil }
+                        return s.continuation
+                    }?.resume()
+                }
+                // Hold the serialized gate the way a sync switch, re-import or migration retry does.
+                let transitionTask = Task {
+                    await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                        await withCheckedContinuation { cont in
+                            let resumeNow = gate.withLock { s -> Bool in
+                                s.entered = true
+                                if s.released { return true }
+                                s.continuation = cont
+                                return false
+                            }
+                            if resumeNow { cont.resume() }
+                        }
+                    }
+                }
+                defer { releaseGate() }
+                try await ConvTest.waitUntil(timeout: .seconds(5)) { gate.withLock { $0.entered } }
+
+                // The manager publishes an interim empty list while the index is rebuilt.
+                manager.conversations.send([:])
+                selectionView.updateDataSource()
+                try? await Task.sleep(for: .milliseconds(60))
+
+                #expect(selectionView.dataSource.snapshot().itemIdentifiers == before, "rows are neither cleared nor reordered")
+                #expect(selectionView.isHoldingRows)
+                #expect(selectionView.loadingIndicator.isAnimating == false, "no spinner over rows already shown")
+                // Held rows still draw their titles while the manager's list is empty.
+                #expect(selectionView.listedConversations[made[0]]?.title == "Held 0")
+                releaseGate()
+                await transitionTask.value
+                manager.scanAll()
+                try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                    !DataAreaSwitchCoordinator.shared.isTransitioning && !selectionView.isHoldingRows
+                        && Set(selectionView.dataSource.snapshot().itemIdentifiers).isSuperset(of: made)
+                }
+                #expect(selectionView.dataSource.snapshot().itemIdentifiers == before, "same rows, same order after the rebuild")
+                for convId in manager.conversations.value.keys {
+                    await Self.waitForSessionFlushed(convId)
+                }
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
 }

@@ -36,6 +36,27 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     private var waitingForListing = false
     private var waitingForTransition = false
     private var hasPendingContextMenuRefresh = false
+    /// True while a listing or data-area transition runs and the rows shown before it are kept as they are.
+    private(set) var isHoldingRows = false
+    /// The conversations behind the rows last applied, so rows kept during a listing or transition still draw their
+    /// title and icon while the manager's list is being rebuilt.
+    private(set) var listedConversations: [Conversation.ID: Conversation] = [:]
+
+    enum ListRefresh: Equatable {
+        /// Keep the rows on screen untouched (a listing or transition is running and rows are already shown).
+        case holdRows
+        /// Nothing is shown yet and the list is not ready: show the loading indicator.
+        case showLoading
+        /// Apply the live list as a diff (only changed rows move or update).
+        case apply
+    }
+
+    /// What `updateDataSource` does with the list: while it is being rebuilt (`isBusy`), rows already shown are never
+    /// cleared (the sidebar must not go blank during sync or migration catch-up).
+    static func listRefresh(isBusy: Bool, displayedCount: Int) -> ListRefresh {
+        guard isBusy else { return .apply }
+        return displayedCount > 0 ? .holdRows : .showLoading
+    }
 
     init() {
         tableView = GroundedTableView(frame: .zero, style: .plain).with {
@@ -52,7 +73,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         weak var owner: ConversationSelectionView?
         dataSource = .init(tableView: tableView) { tv, indexPath, id in
             let cell = tv.dequeueReusableCell(withIdentifier: "Cell", for: indexPath) as! Cell
-            cell.use(ConversationManager.shared.conversation(identifier: id))
+            cell.use(ConversationManager.shared.conversation(identifier: id) ?? owner?.listedConversations[id])
             cell.accessibilityActionsProvider = { [weak cell] in
                 guard let owner, let convID = cell?.conversationIdentifier else { return [] }
                 return owner.accessibilityCustomActions(for: convID)
@@ -70,6 +91,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         tableView.snp.makeConstraints { $0.edges.equalToSuperview() }
         loadingIndicator.snp.makeConstraints { $0.center.equalToSuperview() }
         updateDataSource()
+        #if DEBUG
+            SidebarRowStatusPreview.seedIfNeeded()
+        #endif
 
         Publishers.CombineLatest(ConversationManager.shared.conversations, ChatSelection.shared.selection)
             .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
@@ -97,7 +121,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
 
     private func reconcileSelection(_ identifier: Conversation.ID?) {
         updateDataSource()
-        guard !menuHost.isShowingContextMenu else { return }
+        // Rows held during a listing or transition keep their selection; it is restored once the list is whole.
+        guard !menuHost.isShowingContextMenu, !isHoldingRows else { return }
         Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
         restoreSingleSelection(identifier)
     }
@@ -145,21 +170,27 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         }
 
         // While the launch opens the data area / lists conversation files (step 3, commit 3.5) OR a serialized
-        // data-area switch / erase / delete / reset is running (step 3, commit 6.1), show the loading indicator
-        // and fill the list once ready without spuriously auto-creating a placeholder conversation.
+        // data-area switch / erase / delete / reset / migration catch-up is running (step 3, commit 6.1), the list
+        // being published is not whole. Rows already shown stay exactly as they are (never cleared, reloaded or
+        // reordered); an empty list shows the loading indicator. Either way it is filled in place once ready,
+        // without spuriously auto-creating a placeholder conversation.
         let isListing = ConversationManager.shared.isListingConversationFiles
         let isTransitioning = DataAreaSwitchCoordinator.shared.isTransitioning
         if isListing || isTransitioning {
-            if dataSource.snapshot().numberOfItems > 0 {
-                dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
+            switch Self.listRefresh(isBusy: true, displayedCount: dataSource.snapshot().numberOfItems) {
+            case .holdRows:
+                isHoldingRows = true
+                loadingIndicator.stopAnimating()
+            default:
+                isHoldingRows = false
+                loadingIndicator.startAnimating()
             }
-            loadingIndicator.startAnimating()
             if isListing, !waitingForListing {
                 waitingForListing = true
                 ConversationManager.shared.whenConversationFilesListed { [weak self] in
                     guard let self else { return }
                     waitingForListing = false
-                    updateDataSource()
+                    reconcileSelection(ChatSelection.shared.latestSelection.identifier)
                 }
             }
             if isTransitioning, !waitingForTransition {
@@ -167,11 +198,12 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
                 DataAreaSwitchCoordinator.shared.whenTransitionFinished { [weak self] in
                     guard let self else { return }
                     waitingForTransition = false
-                    updateDataSource()
+                    reconcileSelection(ChatSelection.shared.latestSelection.identifier)
                 }
             }
             return
         }
+        isHoldingRows = false
         loadingIndicator.stopAnimating()
         let list = ConversationManager.shared.conversations.value.values
         guard !list.isEmpty else {
@@ -185,6 +217,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
 
         let orderedIDs = MenuCommands.sidebarOrderedIdentifiers(list)
         let byID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        listedConversations = byID
         var snapshot = NSDiffableDataSourceSnapshot<Date, Conversation.ID>()
         var sectionEntries: [(Date, [Conversation.ID])] = []
         for id in orderedIDs {
@@ -254,7 +287,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     ) -> UIContextMenuConfiguration? {
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
         guard let conv = ConversationManager.shared.conversation(identifier: id) else { return nil }
-        let ref = MenuConversationRef.from(conversation: conv)
+        var ref = MenuConversationRef.from(conversation: conv)
+        // Long-press shows why the row has a status dot, as the menu header under the title.
+        ref.statusReason = SidebarConversationRowStatus.current(for: id)?.reason
         return menuHost.contextMenuConfiguration(
             for: .conversation(ref),
             id: .conversation(conv.id),
@@ -420,13 +455,19 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             $0.font = .preferredFont(forTextStyle: .body)
             $0.textColor = .label
         }
-        /// Shown beneath `titleLabel` while a conversation's package is downloading from iCloud (step 3, commit 4).
-        let subtitleLabel = UILabel().with {
-            $0.font = .preferredFont(forTextStyle: .caption1)
-            $0.textColor = .secondaryLabel
+        /// Small round dot right after the title: gray while the package downloads from iCloud, red when it could not
+        /// be downloaded or read, hidden for normal rows. Its reason shows on hover (tool tip), as the context menu
+        /// title on long-press, and in the row's accessibility value.
+        let statusDot = UIView().with {
+            $0.layer.cornerRadius = ConversationSelectionView.Cell.statusDotSize / 2
             $0.isHidden = true
+            $0.isUserInteractionEnabled = false
+            $0.isAccessibilityElement = false
         }
+        static let statusDotSize: CGFloat = 8
         private(set) var conversationIdentifier: Conversation.ID?
+        private(set) var rowStatus: SidebarConversationRowStatus?
+        private var toolTipInteraction: UIToolTipInteraction?
         var accessibilityActionsProvider: (() -> [UIAccessibilityCustomAction])?
 
         override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
@@ -442,16 +483,30 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
                 $0.layer.cornerRadius = 12
                 $0.layer.cornerCurve = .continuous
             }
-            let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel]).with {
-                $0.axis = .vertical
-                $0.spacing = 2
+            // Title and dot share one line: the dot sits right after the title text and the title truncates first.
+            let titleRow = UIView()
+            titleRow.addSubview(titleLabel)
+            titleRow.addSubview(statusDot)
+            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            titleLabel.snp.makeConstraints { make in
+                make.left.top.bottom.equalToSuperview()
             }
-            let stack = UIStackView(arrangedSubviews: [iconView, textStack]).with {
+            statusDot.snp.makeConstraints { make in
+                make.left.equalTo(titleLabel.snp.right).offset(6)
+                make.centerY.equalTo(titleLabel)
+                make.size.equalTo(Self.statusDotSize)
+                make.right.lessThanOrEqualToSuperview()
+            }
+            let stack = UIStackView(arrangedSubviews: [iconView, titleRow]).with {
                 $0.spacing = 12
                 $0.alignment = .center
             }
             contentView.addSubview(stack)
             stack.snp.makeConstraints { $0.edges.equalToSuperview().inset(UIEdgeInsets(horizontal: 24, vertical: 16)) }
+            let toolTip = UIToolTipInteraction()
+            toolTip.isEnabled = false
+            contentView.addInteraction(toolTip)
+            toolTipInteraction = toolTip
             #if targetEnvironment(macCatalyst)
                 contentView.backgroundColor = .accent.withAlphaComponent(0.001)
             #endif
@@ -466,16 +521,28 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         }
 
         func use(_ conv: Conversation?) {
+            use(conv, status: conv.flatMap { SidebarConversationRowStatus.current(for: $0.id) })
+        }
+
+        func use(_ conv: Conversation?, status: SidebarConversationRowStatus?) {
             conversationIdentifier = conv?.id
             titleLabel.text = conv?.title
-            let isDownloading = conv.map { ConversationManager.shared.isConversationDownloading($0.id) } ?? false
-            subtitleLabel.text = isDownloading ? String(localized: "Downloading from iCloud") : nil
-            subtitleLabel.isHidden = !isDownloading
-            if isDownloading, conv?.icon.isEmpty ?? true {
+            apply(status: status)
+            if status == .downloading, conv?.icon.isEmpty ?? true {
                 iconView.image = UIImage(systemName: "icloud.and.arrow.down")
             } else {
                 iconView.image = conv?.interfaceImage ?? UIImage(systemName: "doc.text")
             }
+            accessibilityLabel = conv?.title
+        }
+
+        private func apply(status: SidebarConversationRowStatus?) {
+            rowStatus = status
+            statusDot.isHidden = status == nil
+            statusDot.backgroundColor = status?.dotColor
+            toolTipInteraction?.defaultToolTip = status?.reason
+            toolTipInteraction?.isEnabled = status != nil
+            accessibilityValue = status?.reason
         }
     }
 }

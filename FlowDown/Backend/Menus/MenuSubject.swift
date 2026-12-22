@@ -17,6 +17,9 @@ struct MenuConversationRef: Hashable, Sendable {
     var isEmpty: Bool
     var isRunning: Bool
     var isFailedMigrationReadOnly: Bool
+    /// Why the sidebar row shows a status dot (downloading, or could not be opened); the context menu header shows it
+    /// under the title. Nil for normal rows and other surfaces.
+    var statusReason: String?
 
     init(
         id: String,
@@ -27,9 +30,11 @@ struct MenuConversationRef: Hashable, Sendable {
         isEmpty: Bool = false,
         isRunning: Bool = false,
         isFailedMigrationReadOnly: Bool = false,
+        statusReason: String? = nil,
     ) {
         self.id = id
         self.title = title
+        self.statusReason = statusReason
         self.creationDateText = creationDateText
         self.isFavorite = isFavorite
         self.hasCustomIcon = hasCustomIcon
