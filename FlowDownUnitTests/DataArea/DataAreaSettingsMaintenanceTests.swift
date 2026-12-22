@@ -433,20 +433,24 @@ struct DataAreaSettingsMaintenanceTests {
             _ = await monitor.refreshNow()
 
             #expect(vc6.syncToggleRow != nil)
-            #expect(vc6.syncStatusRow != nil)
             #expect(vc6.syncFooterView != nil)
+            #expect(!Self.allLabels(in: vc6.view).compactMap(\.text).contains(String(localized: "Sync Status")))
             #expect(vc6.unreadableWarningContainer?.isHidden == true, "warning hidden when unreadable count is 0")
 
             // Verify Advanced Data Protection footer text is present and legacy Database section is absent.
             let labels6 = Self.allLabels(in: vc6.view).compactMap(\.text)
-            let adpText = String(localized: "To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.")
-            #expect(labels6.contains { $0.contains(adpText) })
+            let footerText = DataSyncFooterModel.footerText(
+                migration: DataAreaMigrationCoordinator.shared.progress.value,
+                status: monitor.status.value,
+                transfer: monitor.transfer.value,
+            )
+            #expect(labels6.contains(footerText))
             #expect(!labels6.contains { $0 == String(localized: "Import Database") })
             #expect(!labels6.contains { $0 == String(localized: "Export Database") })
             #expect(!labels6.contains { $0 == String(localized: "Database") })
             #expect(labels6.contains { $0 == String(localized: "Maintenance") })
 
-            // Verify live status updates propagate to `syncStatusRow`.
+            // Verify live status updates propagate to the footer's first sentence.
             for status: DataAreaSyncStatus in [
                 .notSignedIn,
                 .iCloudDriveDisabled,
@@ -456,22 +460,33 @@ struct DataAreaSettingsMaintenanceTests {
                 .synced,
             ] {
                 monitor.status.send(status)
+                let expected = DataSyncFooterModel.footerText(
+                    migration: DataAreaMigrationCoordinator.shared.progress.value,
+                    status: status,
+                    transfer: monitor.transfer.value,
+                )
                 try await ConvTest.waitUntil(timeout: .seconds(3)) {
-                    vc6.syncStatusRow?.value == status.localizedValue
-                        && vc6.syncStatusRow?.descriptionLabel.text == status.localizedDescription
+                    vc6.syncFooterView?.titleLabel.text == expected
                 }
             }
 
-            // While conversations move, the row uses the sidebar wording instead of a generic description.
+            // While conversations move, the footer uses the sidebar wording.
             monitor.status.send(.synced)
             monitor.transfer.send(DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0))
             try await ConvTest.waitUntil(timeout: .seconds(3)) {
-                vc6.syncStatusRow?.value == String(localized: "On")
-                    && vc6.syncStatusRow?.descriptionLabel.text == String(localized: "Uploading \(3) conversations")
+                vc6.syncFooterView?.titleLabel.text == DataSyncFooterModel.footerText(
+                    migration: DataAreaMigrationCoordinator.shared.progress.value,
+                    status: .synced,
+                    transfer: DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0),
+                )
             }
             monitor.transfer.send(.idle)
             try await ConvTest.waitUntil(timeout: .seconds(3)) {
-                vc6.syncStatusRow?.descriptionLabel.text == DataAreaSyncStatus.synced.localizedDescription
+                vc6.syncFooterView?.titleLabel.text == DataSyncFooterModel.footerText(
+                    migration: DataAreaMigrationCoordinator.shared.progress.value,
+                    status: .synced,
+                    transfer: .idle,
+                )
             }
 
             // Verify unreadable files warning row becomes visible when counts > 0 and hides again when 0.

@@ -81,28 +81,11 @@ enum DataAreaSyncStatus: Equatable, Sendable {
             String(localized: "Up to date with iCloud.")
         }
     }
-
-    /// Value and description for the settings Sync Status row. While conversations are moving it uses the same
-    /// wording as the sidebar status row ("Uploading 3 conversations") instead of a generic description.
-    func settingsPresentation(transfer: DataAreaSyncTransfer) -> (value: String, description: String) {
-        switch self {
-        case .synced, .downloading:
-            if let text = SidebarSyncStatusModel.transferText(
-                uploading: transfer.uploadingConversations,
-                downloading: transfer.downloadingConversations,
-            ) {
-                return (String(localized: "On"), text)
-            }
-        default:
-            break
-        }
-        return (localizedValue, localizedDescription)
-    }
 }
 
 /// Conversations currently moving between this device and iCloud on the active iCloud data area.
 ///
-/// Display only (sidebar status row and the settings Sync Status row). Uploads come from `NSMetadataQuery`
+/// Display only (sidebar status row and the Settings > Data sync footer). Uploads come from `NSMetadataQuery`
 /// (`NSMetadataUbiquitousItemIsUploadedKey`, via `DataAreaUploadActivityTracker`); downloads are the listed
 /// conversations whose package is not downloaded yet (`ConversationManager.downloadingConversationCount`).
 struct DataAreaSyncTransfer: Equatable, Sendable {

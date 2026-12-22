@@ -228,6 +228,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         state.withLock { $0.activeMigrationState }
     }
 
+    /// Cached migration state together with the identity of the data area it was loaded for.
+    var currentStateAndAreaIdentity: (state: MigrationState?, areaIdentity: String?) {
+        state.withLock { ($0.activeMigrationState, $0.activeAreaIdentity) }
+    }
+
     /// True once `startAtLaunch()` or an explicit migration action has initialized the coordinator.
     var hasStarted: Bool {
         state.withLock { $0.isStarted }
