@@ -2548,8 +2548,8 @@ final class FDConvSession: @unchecked Sendable {
         return wrote
     }
 
-    /// The generated images of a reply written into the conversation, each copied once (one way) into the public
-    /// iCloud Drive folder's Generated Images (`PublicFolder`). Nothing there is ever read back.
+    /// The generated images of a reply written into the conversation, each copied once (one way) into Generated Images
+    /// (`PublicFolder`: the local Files folder on iPhone and iPad, and iCloud Drive when on). Nothing there is ever read back.
     private func publishGeneratedImages(_ live: Live) {
         guard live.publishedImages < live.images.count else { return }
         for image in live.images.dropFirst(live.publishedImages) {

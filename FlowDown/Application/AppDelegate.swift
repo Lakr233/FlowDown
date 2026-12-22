@@ -65,11 +65,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             )
         }
         DataAreaSyncStatusMonitor.shared.start()
-        // The public iCloud Drive folder (Exports, Generated Images), made in the background when iCloud is there.
-        if !isRunningTests { PublicFolder.prepare() }
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
         #endif
+        // Exports and Generated Images, made in the background: in the local Files folder on iPhone and iPad, and in
+        // the public iCloud Drive folder when iCloud is there and sync is on.
+        if !isRunningTests {
+            PublicFolder.prepare()
+            #if DEBUG
+                PublicFolder.saveDebugGeneratedImageIfRequested()
+            #endif
+        }
         return true
     }
 
