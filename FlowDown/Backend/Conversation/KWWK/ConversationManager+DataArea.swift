@@ -1,4 +1,5 @@
 import Foundation
+import OrderedCollections
 import os
 import Storage
 import UIKit
@@ -142,6 +143,8 @@ final class ConversationFileList: @unchecked Sendable {
         var isIndexed: Bool = false
         /// The conversation as the list shows it when the database has no row for it (kept stable across refreshes).
         var conversation: Conversation?
+        /// Why the row stands for a package the app does not open, if it does.
+        var problem: ConversationPackageProblem? { ConversationIndex.packageProblem(ofRowId: id) }
 
         init(
             id: String,
@@ -180,7 +183,7 @@ final class ConversationFileList: @unchecked Sendable {
         }
 
         init(indexEntry entry: ConversationIndexEntry, existingConversation: Conversation? = nil) {
-            id = entry.originalId
+            id = entry.problem == nil ? entry.originalId : entry.id
             creation = entry.creationDate
             info = entry.info
             iconData = ConversationIcon.resolvedCachedData(for: entry.icon, cachedAttachmentData: entry.iconData)
@@ -200,6 +203,13 @@ final class ConversationFileList: @unchecked Sendable {
     }
 
     private enum LaunchState { case none, listing, listed }
+
+    /// One conversation of the list, as `merging(rows:)` would give it now.
+    struct Listed {
+        var id: String
+        /// Nil when it is not in the list.
+        var conversation: Conversation?
+    }
 
     private let lock = NSLock()
     /// By lowercased id.
@@ -224,7 +234,9 @@ final class ConversationFileList: @unchecked Sendable {
     /// Cached snapshot of `Local/pending-info-edits.json` overlaid onto not-downloaded conversations.
     private var pendingEdits: [PendingConversationEdit] = []
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
-    private var unreadablePackages: [String] = []
+    private var unreadablePackages: Set<String> = []
+    /// Relative package paths of the conversations open now, with how many sessions have each.
+    private var openPackages: [String: Int] = [:]
     private var inUse = false
     /// While data areas are switched there is no list to publish: the one published before stays (`scanAll`).
     private var holdsList = false
@@ -348,13 +360,42 @@ final class ConversationFileList: @unchecked Sendable {
             // Compare creation timestamps at millisecond precision (matching `.fdconv` and `index.sqlite`) with a
             // case-insensitive ID tie-breaker so moving rows from read-only `Objects.db` to `.fdconv` never flips
             // same-millisecond neighbors.
-            return result.sorted { lhs, rhs in
-                let lhsMs = ConversationTimestamp.milliseconds(of: lhs.creation)
-                let rhsMs = ConversationTimestamp.milliseconds(of: rhs.creation)
-                if lhsMs != rhsMs { return lhsMs > rhsMs }
-                return lhs.id.lowercased() < rhs.id.lowercased()
+            return result.sorted(by: Self.isListedBefore)
+        }
+    }
+
+    /// The rows of `keys` (display or lowercased ids) as `merging(rows:)` would give them with no database rows. Main thread.
+    func listed(_ keys: Set<String>) -> [Listed] {
+        let emojis: Set<String> = lock.withLock {
+            Set(keys.compactMap { rawKey in
+                let key = rawKey.lowercased()
+                guard let described = entries[key], described.iconData == nil, case let .emoji(emoji)? = described.info.icon else { return nil }
+                return emoji
+            }).union(Self.emojisIn(nil, pendingEdits))
+        }
+        ConversationIcon.prewarmEmojis(emojis)
+        return lock.withLock {
+            keys.sorted().map { rawKey in
+                let key = rawKey.lowercased()
+                guard inUse, !isDeletedLocked(key), var described = entries[key] else { return Listed(id: rawKey, conversation: nil) }
+                if described.iconData == nil, case let .emoji(emoji)? = described.info.icon {
+                    described.iconData = ConversationIcon.cachedData(emoji: emoji)
+                }
+                let conversation = described.conversation ?? Conversation.inMemory(id: described.id, creation: described.creation)
+                described.conversation = conversation
+                entries[key] = described
+                Self.apply(Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false), to: conversation, preserveExistingTitleWhenUnset: false)
+                return Listed(id: described.id, conversation: conversation)
             }
         }
+    }
+
+    /// Where the list has a conversation: newest first by creation time in milliseconds, then by id.
+    static func isListedBefore(_ lhs: Conversation, _ rhs: Conversation) -> Bool {
+        let lhsMs = ConversationTimestamp.milliseconds(of: lhs.creation)
+        let rhsMs = ConversationTimestamp.milliseconds(of: rhs.creation)
+        if lhsMs != rhsMs { return lhsMs > rhsMs }
+        return lhs.id.lowercased() < rhs.id.lowercased()
     }
 
     private static func matchingPendingEdit(_ pendingEdits: [PendingConversationEdit], id: String, packagePath: String?) -> PendingConversationEdit? {
@@ -595,7 +636,9 @@ final class ConversationFileList: @unchecked Sendable {
     /// Whether the conversation's package is one the reconciler could not read (shown with a red dot in the list).
     func isUnreadable(_ id: String) -> Bool {
         lock.withLock {
-            guard inUse, !unreadablePackages.isEmpty, let path = entries[id.lowercased()]?.packagePath, !path.isEmpty else { return false }
+            guard inUse, let described = entries[id.lowercased()] else { return false }
+            if described.problem == .unreadable { return true }
+            guard !unreadablePackages.isEmpty, let path = described.packagePath, !path.isEmpty else { return false }
             return unreadablePackages.contains(path)
         }
     }
@@ -621,13 +664,14 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// Thread-safe snapshot of all active (non-deleted) described entries with pending offline edits applied.
+    /// Thread-safe snapshot of all active (non-deleted) described entries with pending offline edits applied, without the
+    /// rows of packages that are not conversations (`ConversationPackageProblem`).
     /// Zero disk I/O and never touches `ConversationIndex.lock` or UIKit.
     func allDescribedEntries() -> [Described] {
         lock.withLock {
             guard inUse else { return [] }
             return entries.values.compactMap { described in
-                guard !isDeletedLocked(described.id.lowercased()) else { return nil }
+                guard !isDeletedLocked(described.id.lowercased()), described.problem == nil else { return nil }
                 return Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false)
             }
         }
@@ -638,7 +682,7 @@ final class ConversationFileList: @unchecked Sendable {
         lock.withLock {
             guard inUse else { return [] }
             var ids: Set<String> = []
-            for (key, described) in entries where !isDeletedLocked(key) && described.isIndexed {
+            for (key, described) in entries where !isDeletedLocked(key) && described.isIndexed && described.problem == nil {
                 ids.insert(key)
             }
             return ids
@@ -652,7 +696,7 @@ final class ConversationFileList: @unchecked Sendable {
             guard inUse else { return [] }
             return entries.values.compactMap { described in
                 let key = described.id.lowercased()
-                guard !isDeletedLocked(key) else { return nil }
+                guard !isDeletedLocked(key), described.problem == nil else { return nil }
                 let pending = Self.matchingPendingEdit(pendingEdits, id: key, packagePath: described.packagePath)
                 return (described, pending)
             }
@@ -814,6 +858,8 @@ final class ConversationFileList: @unchecked Sendable {
         }
         previousReconciler?.stop()
         previousIndex?.close()
+        let open = lock.withLock { Set(openPackages.keys) }
+        if !open.isEmpty { newReconciler.scanner.setOpenPackages(open) }
         return true
     }
 
@@ -847,10 +893,10 @@ final class ConversationFileList: @unchecked Sendable {
                     activePendingDeletionPaths: activePendingDeletionPaths,
                     seedLocalPendingDeletedIds: localPendingDeletedIds,
                 )
-                unreadablePackages = unreadable
+                unreadablePackages = Set(unreadable)
                 inUse = true
             } else {
-                unreadablePackages = []
+                unreadablePackages.removeAll()
             }
             launch = .listed
             defer { waiting.removeAll() }
@@ -881,7 +927,7 @@ final class ConversationFileList: @unchecked Sendable {
                 pendingEdits: edits,
                 activePendingDeletionPaths: activePendingDeletionPaths,
             )
-            unreadablePackages = unreadable
+            unreadablePackages = Set(unreadable)
             inUse = true
             return true
         }
@@ -903,6 +949,45 @@ final class ConversationFileList: @unchecked Sendable {
         }
         localPendingDeletedPaths.formUnion(activePendingDeletionPaths)
 
+        settlePendingDeletesLocked(found, markers: markers, activePendingDeletionPaths: activePendingDeletionPaths)
+
+        var next: [String: Described] = [:]
+        var foundIds: Set<String> = []
+        for entry in found {
+            let key = entry.id.lowercased()
+            foundIds.insert(key)
+            guard !isHiddenLocked(entry) else { continue }
+            next[key] = describedLocked(entry, key: key)
+            noteIndexedLocked(key, packagePath: entry.packagePath)
+        }
+        for key in indexedCreatedIds where !foundIds.contains(key) {
+            if let path = entries[key]?.packagePath, reconciler?.isAwaitingListing(packagePath: path) == true { continue }
+            optimisticCreatedIds.remove(key)
+            indexedCreatedIds.remove(key)
+        }
+        // Keep conversations just created on this device whose package no listing has had yet, and those with a title or
+        // icon being written right now.
+        let writing = localInfoGeneration.keys.filter { !$0.hasPrefix(ConversationIndex.placeholderIdPrefix) }
+        for key in optimisticCreatedIds.union(writing) where !foundIds.contains(key) && !isDeletedLocked(key) {
+            if let kept = entries[key] { next[key] = kept }
+        }
+        entries = next
+    }
+
+    /// The index has a row as soon as the conversation is made: only a listing that had its package ends its protection.
+    private func noteIndexedLocked(_ key: String, packagePath: String) {
+        guard optimisticCreatedIds.contains(key) else { return }
+        if reconciler?.isAwaitingListing(packagePath: packagePath) == true {
+            indexedCreatedIds.insert(key)
+        } else {
+            optimisticCreatedIds.remove(key)
+            indexedCreatedIds.remove(key)
+        }
+    }
+
+    /// Promotes or drops local deletes the reconciler has caught up with. `found` are the rows it told of.
+    private func settlePendingDeletesLocked(_ found: [ConversationIndexEntry], markers: Set<String>, activePendingDeletionPaths: Set<String>) {
+        guard !localPendingDeletes.isEmpty || !localPendingDeletedPaths.isEmpty else { return }
         var foundById: [String: ConversationIndexEntry] = [:]
         var foundByPath: [String: ConversationIndexEntry] = [:]
         var foundPaths: Set<String> = []
@@ -944,45 +1029,92 @@ final class ConversationFileList: @unchecked Sendable {
                 localPendingDeletes.removeValue(forKey: placeholderKey)
             }
         }
+    }
 
-        var next: [String: Described] = [:]
-        var foundIds: Set<String> = []
-        for entry in found {
-            let key = entry.id.lowercased()
-            foundIds.insert(key)
-            guard !isHiddenLocked(entry) else { continue }
-            let existing = entries[key]
-            var described = Described(indexEntry: entry, existingConversation: existing?.conversation)
-            // Keep locally edited metadata while a local create/edit write is still being flushed and re-indexed so an
-            // earlier background scan never clobbers a newer local edit.
-            if localInfoGeneration[key] != nil, let existing {
-                described.info = existing.info
-                described.iconData = existing.iconData
-            } else if described.iconData == nil, described.info.icon == existing?.info.icon, let cachedIcon = existing?.iconData {
-                described.iconData = cachedIcon
-            }
-            next[key] = described
-            // The index has a row as soon as the conversation is made: only a listing that had its package ends this.
-            guard optimisticCreatedIds.contains(key) else { continue }
-            if reconciler?.isAwaitingListing(packagePath: entry.packagePath) == true {
-                indexedCreatedIds.insert(key)
-            } else {
+    private func describedLocked(_ entry: ConversationIndexEntry, key: String) -> Described {
+        let existing = entries[key]
+        var described = Described(indexEntry: entry, existingConversation: existing?.conversation)
+        // Keep locally edited metadata while a local create/edit write is still being flushed and re-indexed so an
+        // earlier background scan never clobbers a newer local edit.
+        if localInfoGeneration[key] != nil, let existing {
+            described.info = existing.info
+            described.iconData = existing.iconData
+        } else if described.iconData == nil, described.info.icon == existing?.info.icon, let cachedIcon = existing?.iconData {
+            described.iconData = cachedIcon
+        }
+        return described
+    }
+
+    /// Applies what the reconciler changed, and nothing else. Returns the rows (display ids when known, otherwise
+    /// lowercased ids) that may show something else now; nil when the update is not for the current data area.
+    func apply(
+        _ changes: ConversationIndexChangeSet,
+        pendingEdits edits: [PendingConversationEdit],
+        activePendingDeletionPaths: Set<String> = [],
+        generation token: Int? = nil,
+    ) -> Set<String>? {
+        lock.withLock {
+            if let token, generation != token { return nil }
+            inUse = true
+            // An edit written to its file, or recorded, shows in its row.
+            var touched = Set((pendingEdits + edits).filter { edit in !(pendingEdits.contains(edit) && edits.contains(edit)) }.compactMap { edit -> String? in
+                let key = edit.conversationId?.lowercased() ?? edit.packagePath.map { ConversationIndex.placeholderId(forPackagePath: $0).lowercased() }
+                return key.map { entries[$0]?.id ?? $0 }
+            })
+            pendingEdits = edits
+            remoteDeletedIds.formUnion(changes.deletedMarkersAdded)
+            remoteDeletedIds.subtract(changes.deletedMarkersRemoved)
+            localPendingDeletedPaths.formUnion(activePendingDeletionPaths)
+            settlePendingDeletesLocked(changes.upserted, markers: changes.deletedMarkersAdded, activePendingDeletionPaths: activePendingDeletionPaths)
+
+            for id in changes.removedIds {
+                let key = id.lowercased()
+                // Just created on this device, and no listing has had its package yet.
+                if optimisticCreatedIds.contains(key), !isDeletedLocked(key), let path = entries[key]?.packagePath,
+                   reconciler?.isAwaitingListing(packagePath: path) == true { continue }
                 optimisticCreatedIds.remove(key)
                 indexedCreatedIds.remove(key)
+                if let removed = entries.removeValue(forKey: key) { touched.insert(removed.id) }
             }
+            for entry in changes.upserted {
+                let key = entry.id.lowercased()
+                if isHiddenLocked(entry) {
+                    if let removed = entries.removeValue(forKey: key) { touched.insert(removed.id) }
+                } else {
+                    let described = describedLocked(entry, key: key)
+                    entries[key] = described
+                    touched.insert(described.id)
+                }
+                noteIndexedLocked(key, packagePath: entry.packagePath)
+            }
+            for id in changes.deletedMarkersAdded {
+                let key = id.lowercased()
+                if let removed = entries.removeValue(forKey: key) {
+                    touched.insert(removed.id)
+                } else {
+                    touched.insert(key)
+                }
+            }
+            unreadablePackages.formUnion(changes.unreadableAdded)
+            unreadablePackages.subtract(changes.unreadableCleared)
+            let redrawn = changes.unreadableAdded.union(changes.unreadableCleared)
+            if !redrawn.isEmpty {
+                for (_, described) in entries where described.packagePath.map(redrawn.contains) == true { touched.insert(described.id) }
+            }
+            return touched
         }
-        for key in indexedCreatedIds where !foundIds.contains(key) {
-            if let path = entries[key]?.packagePath, reconciler?.isAwaitingListing(packagePath: path) == true { continue }
-            optimisticCreatedIds.remove(key)
-            indexedCreatedIds.remove(key)
+    }
+
+    // MARK: Open Conversations
+
+    /// A session has the package open (or closed it): its files are watched while any has.
+    func setOpen(_ isOpen: Bool, packageAt path: String) {
+        let update: (scanner: (any DataAreaPackageScanner)?, paths: Set<String>) = lock.withLock {
+            let count = (openPackages[path] ?? 0) + (isOpen ? 1 : -1)
+            openPackages[path] = count > 0 ? count : nil
+            return (reconciler?.scanner, Set(openPackages.keys))
         }
-        // Keep conversations just created on this device whose package no listing has had yet, and those with a title or
-        // icon being written right now.
-        let writing = localInfoGeneration.keys.filter { !$0.hasPrefix(ConversationIndex.placeholderIdPrefix) }
-        for key in optimisticCreatedIds.union(writing) where !foundIds.contains(key) && !isDeletedLocked(key) {
-            if let kept = entries[key] { next[key] = kept }
-        }
-        entries = next
+        update.scanner?.setOpenPackages(update.paths)
     }
 
     /// Runs `work` on the main thread once the launch has loaded the initial index, or at once when not listing.
@@ -1261,7 +1393,16 @@ extension ConversationManager {
             return (ids, paths)
         }
 
-        let onChange: @Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void = { [weak reconciler] entries, deleted, replaced in
+        let onChange: @Sendable (ConversationIndexChangeSet) -> Void = { changes in
+            let pending = PendingConversationEdits.all(in: pendingFile)
+            let pendingDel = readPendingDeletionState()
+            Logger.app.infoFile("[Index] delta: \(changes.summary)")
+            DispatchQueue.main.async {
+                shared.applyIndexUpdate(changes, pendingEdits: pending, activePendingDeletionPaths: pendingDel.paths, generation: token)
+            }
+        }
+        // The index was made again: the whole list is published.
+        let onReload: @Sendable ([ConversationIndexEntry], Set<String>) -> Void = { [weak reconciler] entries, deleted in
             let pending = PendingConversationEdits.all(in: pendingFile)
             let pendingDel = readPendingDeletionState()
             let unreadable = reconciler?.unreadablePackagePaths ?? []
@@ -1272,7 +1413,6 @@ extension ConversationManager {
                     pendingEdits: pending,
                     activePendingDeletionPaths: pendingDel.paths,
                     unreadablePackages: unreadable,
-                    replacedPlaceholders: replaced,
                     generation: token,
                 )
             }
@@ -1303,6 +1443,7 @@ extension ConversationManager {
                     beforeFirstScan: { FDConvSession.removeDeletedPackages() },
                     onInitialBatch: nil,
                     onChange: onChange,
+                    onReload: onReload,
                 )
                 finish.invokeOnce()
             }
@@ -1329,6 +1470,7 @@ extension ConversationManager {
                     }
                 },
                 onChange: onChange,
+                onReload: onReload,
                 onStoppedBeforeInitialBatch: {
                     // Ensure `switchDataArea(to:)` and `DataAreaSwitchCoordinator`'s serial gate can never deadlock if
                     // this reconciler is stopped before its first cold-rebuild batch completes (Ato 5807 High 4).
@@ -1345,15 +1487,13 @@ extension ConversationManager {
         }
     }
 
-    /// Applies a live reconciler update on the main thread, seamlessly transitioning any selected placeholder id to its
-    /// real conversation id once its package finishes downloading.
+    /// Applies the whole index on the main thread (after it was made again).
     func applyIndexUpdate(
         entries: [ConversationIndexEntry],
         deletedIds: Set<String> = [],
         pendingEdits: [PendingConversationEdit],
         activePendingDeletionPaths: Set<String> = [],
         unreadablePackages: [String] = [],
-        replacedPlaceholders: [String: String],
         generation token: Int? = nil,
     ) {
         guard files.applyReconciled(
@@ -1364,19 +1504,96 @@ extension ConversationManager {
             unreadablePackages: unreadablePackages,
             generation: token,
         ) else { return }
+        scanAll()
+    }
+
+    /// Applies what the reconciler changed on the main thread: only those rows are published. A selected placeholder (or
+    /// damaged package) whose conversation arrived gives way to it.
+    func applyIndexUpdate(
+        _ changes: ConversationIndexChangeSet,
+        pendingEdits: [PendingConversationEdit] = [],
+        activePendingDeletionPaths: Set<String> = [],
+        generation token: Int? = nil,
+    ) {
+        guard let touched = files.apply(
+            changes, pendingEdits: pendingEdits, activePendingDeletionPaths: activePendingDeletionPaths, generation: token,
+        ) else { return }
         // The selection moves to the real id before the list without the placeholder is published, so the open
         // conversation is never one the list does not have.
-        for (oldId, newId) in replacedPlaceholders where ChatSelection.shared.latestSelection.identifier == oldId {
-            ChatSelection.shared.select(newId)
+        let replaced = changes.replacedPlaceholders.filter { $0.key != $0.value }
+        var replacedSelectedIds: [String] = []
+        for (oldId, newId) in replaced where ChatSelection.shared.latestSelection.identifier?.lowercased() == oldId.lowercased() {
+            if let currentSelected = ChatSelection.shared.latestSelection.identifier {
+                replacedSelectedIds.append(currentSelected)
+            }
+            ChatSelection.shared.select(files.entry(for: newId)?.id ?? newId)
         }
-        scanAll()
-        for oldId in replacedPlaceholders.keys {
+        publish(touched)
+        for oldId in Set(replaced.keys).union(replacedSelectedIds) {
             if let oldSession = ConversationSessionManager.shared.cachedSession(for: oldId) {
                 oldSession.engine?.close()
                 oldSession.cancelCurrentTask {}
             }
             ConversationSessionManager.shared.invalidateSession(for: oldId)
         }
+        // An open conversation takes what another process wrote to its file (its own lines are not news to it).
+        for entry in changes.upserted {
+            let displayId = entry.problem == nil ? entry.originalId : entry.id
+            let session = ConversationSessionManager.shared.cachedSession(for: displayId)
+                ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
+            session?.engine?.watcher?.check()
+        }
+    }
+
+    /// Publishes the list with only the rows of `keys` looked at again.
+    private func publish(_ keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        // Between two data areas there is no list: what is shown stays until the next one is adopted.
+        guard !files.isHoldingList else { return }
+        // While database rows lie under the files (a migration), which row shows depends on both.
+        guard legacyConversationRowsForOverlay().isEmpty else { return scanAll() }
+        var list = conversations.value
+        var changed = false
+        for listed in files.listed(keys) {
+            let candidateKey = listed.conversation.map(\.id) ?? listed.id
+            let previousKey: Conversation.ID? = if list[candidateKey] != nil {
+                candidateKey
+            } else if listed.conversation == nil {
+                // Removal fallback when a caller passed a lowercased id for a mixed-case key (5.x UUID or placeholder).
+                list.keys.first { $0.lowercased() == candidateKey.lowercased() }
+            } else {
+                nil
+            }
+            if let previousKey, let previous = list[previousKey] {
+                changed = true
+                if let conversation = listed.conversation, previous.creation == conversation.creation {
+                    list[previousKey] = conversation
+                    continue
+                }
+                list.removeValue(forKey: previousKey)
+            }
+            guard let conversation = listed.conversation else { continue }
+            changed = true
+            var low = 0
+            var high = list.count
+            while low < high {
+                let middle = (low + high) / 2
+                if ConversationFileList.isListedBefore(list.elements[middle].value, conversation) { low = middle + 1 } else { high = middle }
+            }
+            list.updateValue(conversation, forKey: conversation.id, insertingAt: low)
+        }
+        guard changed else { return }
+        conversations.send(list)
+    }
+
+    /// The conversations of the list the app can open, newest first: not the rows of damaged or duplicate packages.
+    var usableConversations: [Conversation] {
+        conversations.value.values.filter { ConversationIndex.packageProblem(ofRowId: $0.id) == nil }
+    }
+
+    /// Looks once, metadata only, for what changed in the data area while the app was not active.
+    func checkForMissedConversationChanges() {
+        files.activeReconciler?.scanner.checkForChanges()
     }
 
     /// Count of unreadable `.fdconv` packages observed in the active data area.
@@ -1513,6 +1730,7 @@ extension ConversationManager {
     /// `Local/pending-info-edits.json` immediately, download is requested off main, and the list shows the new value
     /// across relaunches until the package arrives and the records are written.
     func editConversationInDataArea(identifier: Conversation.ID, root: URL?, block: (inout Conversation) -> Void) {
+        guard ConversationIndex.packageProblem(ofRowId: identifier) == nil else { return }
         if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
             Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
             return

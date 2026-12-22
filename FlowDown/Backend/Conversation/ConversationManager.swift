@@ -30,7 +30,13 @@ class ConversationManager: NSObject {
         temporaryEditorObjects = _temporaryEditorObjects
         Logger.app.infoFile("\(temporaryEditorObjects.count) temporary editor objects loaded.")
         scanAll()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil,
+        )
     }
+
+    /// Nothing tells of files changed while the app was suspended.
+    @objc private func applicationDidBecomeActive() { checkForMissedConversationChanges() }
 
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
@@ -87,7 +93,7 @@ class ConversationManager: NSObject {
     }
 
     func initialConversation() -> Conversation {
-        if let firstItem = conversations.value.values.first {
+        if let firstItem = usableConversations.first {
             let isEmpty: Bool
             if Thread.isMainThread,
                let cached = ConversationSessionManager.shared.cachedSession(for: firstItem.id),
@@ -218,7 +224,7 @@ class ConversationManager: NSObject {
 
     func recentConversations() -> [ConversationSearchResult] {
         Self.buildRecentResults(
-            conversations: Array(conversations.value.values),
+            conversations: usableConversations,
             previewProvider: { id in
                 self.recentMessagePreview(for: id)
             },

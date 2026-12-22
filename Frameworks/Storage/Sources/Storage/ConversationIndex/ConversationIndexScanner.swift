@@ -78,12 +78,22 @@ public struct DataAreaDiscovery: Equatable, Sendable {
 public protocol DataAreaPackageScanner: AnyObject, Sendable {
     /// Performs an on-demand metadata scan of the data area (off the main thread).
     func scan() -> DataAreaDiscovery
-    /// Starts observing live changes and delivers snapshots (including the initial discovery) to `onUpdate` off main.
-    func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void)
+    /// Starts observing live changes, off main: the initial discovery and every full look go to `onUpdate`, what changed
+    /// since to `onDelta`.
+    func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta: @escaping @Sendable (DataAreaDelta) -> Void)
     /// Triggers an asynchronous rescan and delivers the result to the registered `onUpdate` callback.
     func triggerScan()
-    /// Stops observing live changes and releases any presenters or queries.
+    /// Looks once, metadata only, for changes nothing told of (made while the app was suspended).
+    func checkForChanges()
+    /// The packages of open conversations (relative paths), whose files are watched themselves.
+    func setOpenPackages(_ paths: Set<String>)
+    /// Stops observing live changes and releases any presenters, descriptors or queries.
     func stop()
+}
+
+public extension DataAreaPackageScanner {
+    func checkForChanges() { triggerScan() }
+    func setOpenPackages(_: Set<String>) {}
 }
 
 /// Chooses the production scanner for a `DataArea`.
@@ -102,8 +112,9 @@ public enum DataAreaPackageScanners {
 ///
 /// Uses `DataAreaItems.list(in:)` so iOS 17 `.icloud` placeholders are recognized as not downloaded without ever
 /// deleting or modifying them, and stats `conversation.jsonl` via `URLResourceValues` without reading file contents.
-/// Attaches two lightweight `NSFilePresenter` directory watchers on `Conversations/` and `Deleted/` (on a private
-/// serial `OperationQueue`, never the main queue) so foreign coordinated writes trigger live updates without relaunch.
+/// Watches the folders themselves (`LocalPackageTree`) and attaches two lightweight `NSFilePresenter` directory watchers
+/// on `Conversations/` and `Deleted/` (on a private serial `OperationQueue`, never the main queue), which also tell of
+/// coordinated writes in folders beyond the descriptor limit. Either way only the place that changed is looked at.
 public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchecked Sendable {
     public let conversationsURL: URL
     public let deletedURL: URL
@@ -116,11 +127,25 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
         var started = false
         var stopped = false
         var onUpdate: (@Sendable (DataAreaDiscovery) -> Void)?
-        var pendingScan: DispatchWorkItem?
+        var onDelta: (@Sendable (DataAreaDelta) -> Void)?
         var presenters: [DirectoryPresenter] = []
+        /// Places something happened in, looked at together after a moment (a move touches two folders).
+        var places: Set<LocalPackageTree.Place> = []
+        var isLookScheduled = false
     }
 
-    public init(area: any DataArea) {
+    /// Scan queue only, but for `stop()`.
+    private nonisolated(unsafe) var tree: LocalPackageTree!
+    /// Packages that just appeared or changed, looked at again until they stay the same: another process may still be
+    /// writing them, and their folder does not tell (scan queue only).
+    private nonisolated(unsafe) var settling: [String: Int] = [:]
+    private static let settlingDelays: [TimeInterval] = [0.5, 1, 2, 4, 8]
+
+    public convenience init(area: any DataArea) {
+        self.init(area: area, descriptorLimit: LocalPackageTree.defaultDescriptorLimit)
+    }
+
+    init(area: any DataArea, descriptorLimit: Int) {
         conversationsURL = area.conversationsURL.standardizedFileURL
         deletedURL = area.deletedURL.standardizedFileURL
         scanQueue = DispatchQueue(label: "wiki.qaq.flowdown.index-scanner.local.\(area.identity)", qos: .default)
@@ -129,6 +154,9 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
         opQueue.maxConcurrentOperationCount = 1
         opQueue.qualityOfService = .default
         presenterOperationQueue = opQueue
+        tree = LocalPackageTree(conversationsURL: conversationsURL, deletedURL: deletedURL, queue: scanQueue, descriptorLimit: descriptorLimit) { [weak self] place in
+            self?.somethingChanged(in: [place])
+        }
     }
 
     deinit {
@@ -139,74 +167,128 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
         Self.scanDirectories(conversationsURL: conversationsURL, deletedURL: deletedURL)
     }
 
-    public func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void) {
-        let shouldStart = state.withLock { s -> Bool in
-            guard !s.started, !s.stopped else { return false }
+    public func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta: @escaping @Sendable (DataAreaDelta) -> Void) {
+        let presenters = state.withLock { s -> [DirectoryPresenter]? in
+            guard !s.started, !s.stopped else { return nil }
             s.started = true
             s.onUpdate = onUpdate
-            let convPresenter = DirectoryPresenter(url: conversationsURL, queue: presenterOperationQueue) { [weak self] in
-                self?.scheduleDebouncedScan()
+            s.onDelta = onDelta
+            s.presenters = [conversationsURL, deletedURL].map { folder in
+                DirectoryPresenter(url: folder, queue: presenterOperationQueue) { [weak self] url in
+                    guard let self else { return }
+                    somethingChanged(in: [place(of: url)])
+                }
             }
-            let delPresenter = DirectoryPresenter(url: deletedURL, queue: presenterOperationQueue) { [weak self] in
-                self?.scheduleDebouncedScan()
-            }
-            s.presenters = [convPresenter, delPresenter]
-            return true
+            return s.presenters
         }
-        guard shouldStart else { return }
-        let presenters = state.withLock { $0.presenters }
-        for presenter in presenters {
-            DataAreaFilePresenterRegistry.add(presenter)
-        }
-        scanQueue.async { [weak self] in
-            guard let self, !state.withLock({ $0.stopped }) else { return }
-            let discovery = scan()
-            let callback = state.withLock { $0.stopped ? nil : $0.onUpdate }
-            callback?(discovery)
-        }
+        guard let presenters else { return }
+        for presenter in presenters { DataAreaFilePresenterRegistry.add(presenter) }
+        triggerScan()
     }
 
     public func triggerScan() {
         scanQueue.async { [weak self] in
-            guard let self, !state.withLock({ $0.stopped }) else { return }
-            let discovery = scan()
+            guard let self, !isStopped else { return }
+            _ = tree.check([.everything])
             let callback = state.withLock { $0.stopped ? nil : $0.onUpdate }
-            callback?(discovery)
+            callback?(tree.discovery)
+            settleLater(tree.incomplete)
+        }
+    }
+
+    public func checkForChanges() { somethingChanged(in: [.everything]) }
+
+    public func setOpenPackages(_ paths: Set<String>) {
+        scanQueue.async { [weak self] in
+            guard let self, !isStopped else { return }
+            tree.setOpenPackages(paths)
+            // What was written just before the watch began.
+            if !paths.isEmpty { somethingChanged(in: Set(paths.map { .package($0) })) }
         }
     }
 
     public func stop() {
-        let (presenters, pending) = state.withLock { s -> ([DirectoryPresenter], DispatchWorkItem?) in
+        let presenters = state.withLock { s -> [DirectoryPresenter] in
             s.stopped = true
             s.onUpdate = nil
-            let p = s.presenters
-            s.presenters = []
-            let w = s.pendingScan
-            s.pendingScan = nil
-            return (p, w)
+            s.onDelta = nil
+            defer { s.presenters = [] }
+            return s.presenters
         }
-        pending?.cancel()
-        for presenter in presenters {
-            DataAreaFilePresenterRegistry.remove(presenter)
+        tree.stop()
+        for presenter in presenters { DataAreaFilePresenterRegistry.remove(presenter) }
+    }
+
+    private var isStopped: Bool { state.withLock { $0.stopped } }
+
+    private func somethingChanged(in places: Set<LocalPackageTree.Place>) {
+        let schedule = state.withLock { s -> Bool in
+            guard !s.stopped, s.started else { return false }
+            s.places.formUnion(places)
+            guard !s.isLookScheduled else { return false }
+            s.isLookScheduled = true
+            return true
+        }
+        guard schedule else { return }
+        scanQueue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
+            guard let self else { return }
+            let places = state.withLock { s -> Set<LocalPackageTree.Place> in
+                s.isLookScheduled = false
+                defer { s.places = [] }
+                return s.places
+            }
+            look(at: places)
         }
     }
 
-    private func scheduleDebouncedScan() {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !state.withLock({ $0.stopped }) else { return }
-            let discovery = scan()
-            let callback = state.withLock { $0.stopped ? nil : $0.onUpdate }
-            callback?(discovery)
+    private func look(at places: Set<LocalPackageTree.Place>) {
+        guard !isStopped else { return }
+        let delta = tree.check(places)
+        if !delta.isEmpty { state.withLock { $0.stopped ? nil : $0.onDelta }?(delta) }
+        for package in delta.packages where settling[package.relativePath] == Self.settlingDelays.count { settling[package.relativePath] = nil }
+        settleLater(tree.incomplete.union(delta.packages.lazy.filter(\.isDownloaded).map(\.relativePath)))
+    }
+
+    private func settleLater(_ paths: Set<String>) {
+        for path in paths where settling[path] == nil { settle(path, look: 0) }
+    }
+
+    private func settle(_ path: String, look: Int) {
+        guard look < Self.settlingDelays.count else {
+            // A package that stays without its jsonl is not looked at for ever; its folder tells when it changes.
+            settling[path] = tree.incomplete.contains(path) ? look : nil
+            return
         }
-        let previous = state.withLock { s -> DispatchWorkItem? in
-            guard !s.stopped else { return nil }
-            let old = s.pendingScan
-            s.pendingScan = work
-            return old
+        settling[path] = look
+        scanQueue.asyncAfter(deadline: .now() + Self.settlingDelays[look]) { [weak self] in
+            guard let self, !isStopped else { return }
+            let delta = tree.check([.package(path)])
+            if !delta.isEmpty { state.withLock { $0.stopped ? nil : $0.onDelta }?(delta) }
+            if delta.isEmpty, !tree.incomplete.contains(path) { settling[path] = nil } else { settle(path, look: look + 1) }
         }
-        previous?.cancel()
-        guard !state.withLock({ $0.stopped }) else { return }
-        scanQueue.asyncAfter(deadline: .now() + .milliseconds(60), execute: work)
+    }
+
+    /// Where a changed item is; everything when it is not known.
+    private func place(of url: URL) -> LocalPackageTree.Place {
+        func plain(_ url: URL) -> String {
+            let path = url.standardizedFileURL.path
+            return path.hasPrefix("/private/") ? String(path.dropFirst("/private".count)) : path
+        }
+        let path = plain(url)
+        let deleted = plain(deletedURL)
+        if path == deleted || path.hasPrefix(deleted + "/") { return .markers }
+        let root = plain(conversationsURL) + "/"
+        guard path.hasPrefix(root) else { return .everything }
+        let parts = path.dropFirst(root.count).split(separator: "/").map(String.init)
+        switch parts.count {
+        case 0: return .everything
+        case 1: return .month(parts[0])
+        case 2: return .day(parts[0] + "/" + parts[1])
+        default:
+            let name = DataAreaItems.placeholderTarget(parts[2]) ?? parts[2]
+            guard name.hasSuffix("." + ConversationFileFormat.packageExtension) else { return .day(parts[0] + "/" + parts[1]) }
+            return .package("\(parts[0])/\(parts[1])/\(name)")
+        }
     }
 
     /// Scans `conversationsURL` and `deletedURL` using metadata-only resource values (never reads jsonl contents).
@@ -311,23 +393,28 @@ public final class LocalDirectoryPackageScanner: DataAreaPackageScanner, @unchec
 private final class DirectoryPresenter: NSObject, NSFilePresenter, @unchecked Sendable {
     let presentedItemURL: URL?
     let presentedItemOperationQueue: OperationQueue
-    private let onChange: @Sendable () -> Void
+    private let folder: URL
+    private let onChange: @Sendable (URL) -> Void
 
-    init(url: URL, queue: OperationQueue, onChange: @escaping @Sendable () -> Void) {
+    init(url: URL, queue: OperationQueue, onChange: @escaping @Sendable (URL) -> Void) {
+        folder = url
         presentedItemURL = url
         presentedItemOperationQueue = queue
         self.onChange = onChange
         super.init()
     }
 
-    func presentedItemDidChange() { onChange() }
-    func presentedSubitemDidChange(at _: URL) { onChange() }
-    func presentedSubitemDidAppear(at _: URL) { onChange() }
-    func accommodatePresentedSubitemDeletion(at _: URL, completionHandler: @escaping ((any Error)?) -> Void) {
+    func presentedItemDidChange() { onChange(folder) }
+    func presentedSubitemDidChange(at url: URL) { onChange(url) }
+    func presentedSubitemDidAppear(at url: URL) { onChange(url) }
+    func accommodatePresentedSubitemDeletion(at url: URL, completionHandler: @escaping ((any Error)?) -> Void) {
         completionHandler(nil)
-        onChange()
+        onChange(url)
     }
-    func presentedSubitem(at _: URL, didMoveTo _: URL) { onChange() }
+    func presentedSubitem(at oldURL: URL, didMoveTo newURL: URL) {
+        onChange(oldURL)
+        onChange(newURL)
+    }
 }
 
 // MARK: - iCloud NSMetadataQuery Scanner
@@ -392,7 +479,11 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         var query: MetadataQueryBox?
         var observers: [NSObjectProtocol] = []
         var onUpdate: (@Sendable (DataAreaDiscovery) -> Void)?
+        var onDelta: (@Sendable (DataAreaDelta) -> Void)?
     }
+
+    /// The query's items as last told (operation queue only).
+    private nonisolated(unsafe) var listing: UbiquitousPackageListing?
 
     public init(area: any DataArea) {
         conversationsURL = area.conversationsURL.standardizedFileURL
@@ -421,21 +512,22 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         LocalDirectoryPackageScanner.scanDirectories(conversationsURL: conversationsURL, deletedURL: deletedURL)
     }
 
-    public func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void) {
+    public func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta: @escaping @Sendable (DataAreaDelta) -> Void) {
         let queryBox = MetadataQueryBox(makeMetadataQuery())
         let startedAt = Date()
         let shouldStart = state.withLock { s -> Bool in
             guard !s.started, !s.stopped else { return false }
             s.started = true
             s.onUpdate = onUpdate
+            s.onDelta = onDelta
             s.query = queryBox
             let center = NotificationCenter.default
             let gathered = center.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: queryBox.query, queue: operationQueue) { [weak self] _ in
                 self?.noteGathered(since: startedAt)
                 self?.processQueryResults()
             }
-            let updated = center.addObserver(forName: .NSMetadataQueryDidUpdate, object: queryBox.query, queue: operationQueue) { [weak self] _ in
-                self?.processQueryResults()
+            let updated = center.addObserver(forName: .NSMetadataQueryDidUpdate, object: queryBox.query, queue: operationQueue) { [weak self] note in
+                self?.processQueryUpdate(note.userInfo)
             }
             s.observers = [gathered, updated]
             return true
@@ -461,6 +553,12 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         Logger.database.infoFile("[Index] iCloud listing of conversations finished gathering after \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s")
     }
 
+    /// The query keeps telling of changes; its whole answer is looked at again, once there is one.
+    public func checkForChanges() {
+        guard state.withLock({ $0.gathered && !$0.stopped }) else { return }
+        triggerScan()
+    }
+
     public func triggerScan() {
         operationQueue.addOperation { [weak self] in
             self?.processQueryResults()
@@ -471,6 +569,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         let (queryBox, observers) = state.withLock { s -> (MetadataQueryBox?, [NSObjectProtocol]) in
             s.stopped = true
             s.onUpdate = nil
+            s.onDelta = nil
             let q = s.query
             s.query = nil
             let obs = s.observers
@@ -489,6 +588,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         }
     }
 
+    /// Every item of the query: once it finished gathering, and when asked for.
     private func processQueryResults() {
         let (queryBox, callback) = state.withLock { s -> (MetadataQueryBox?, (@Sendable (DataAreaDiscovery) -> Void)?) in
             guard !s.stopped else { return (nil, nil) }
@@ -496,37 +596,69 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         }
         guard let query = queryBox?.query, let callback else { return }
         query.disableUpdates()
-        let snapshots: [MetadataItemSnapshot] = (query.results as? [NSMetadataItem] ?? []).compactMap { item in
-            guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { return nil }
-            let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
-            let size = (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.int64Value
-            let modDate = item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
-            let uploadingError = item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error
-            let isUploaded = (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadedKey) as? NSNumber)?.boolValue
-            let downloadingError = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingErrorKey) as? Error
-            return MetadataItemSnapshot(
-                url: url,
-                downloadingStatus: status,
-                fileSize: size,
-                modificationDate: modDate,
-                uploadingError: uploadingError,
-                isUploaded: isUploaded,
-                downloadingError: downloadingError,
-            )
-        }
+        let snapshots = (query.results as? [NSMetadataItem] ?? []).compactMap(Self.snapshot(of:))
         query.enableUpdates()
-        let discovery = Self.discovery(from: snapshots, conversationsURL: conversationsURL, deletedURL: deletedURL)
+        var listing = UbiquitousPackageListing(conversationsURL: conversationsURL, deletedURL: deletedURL)
+        let discovery = listing.reset(to: snapshots)
+        self.listing = listing
+        noteAreaState(of: listing)
+        callback(discovery)
+    }
+
+    /// Only the items an update names. Every item is looked at when they cannot be told from it.
+    private func processQueryUpdate(_ userInfo: [AnyHashable: Any]?) {
+        guard state.withLock({ $0.gathered && !$0.stopped }) else { return }
+        func items(_ key: String, requireAllURLs: Bool) -> [MetadataItemSnapshot]? {
+            guard let value = userInfo?[key] else { return [] }
+            guard let items = value as? [NSMetadataItem] else { return nil }
+            let snapshots = items.compactMap(Self.snapshot(of:))
+            return (!requireAllURLs || snapshots.count == items.count) ? snapshots : nil
+        }
+        let hasDeltaKey = userInfo?[NSMetadataQueryUpdateAddedItemsKey] != nil
+            || userInfo?[NSMetadataQueryUpdateChangedItemsKey] != nil
+            || userInfo?[NSMetadataQueryUpdateRemovedItemsKey] != nil
+        guard hasDeltaKey,
+              let added = items(NSMetadataQueryUpdateAddedItemsKey, requireAllURLs: false),
+              let changed = items(NSMetadataQueryUpdateChangedItemsKey, requireAllURLs: false),
+              let removed = items(NSMetadataQueryUpdateRemovedItemsKey, requireAllURLs: true),
+              listing != nil
+        else { return processQueryResults() }
+        guard !(added.isEmpty && changed.isEmpty && removed.isEmpty) else { return }
+        let previousQuota = listing?.hasStorageQuotaError
+        let previousFailures = listing?.currentDownloadFailures
+        guard let delta = listing?.apply(added: added, changed: changed, removed: removed.map(\.url)) else {
+            return processQueryResults()
+        }
+        if let listing { noteAreaState(of: listing) }
+        let areaStateChanged = previousQuota != listing?.hasStorageQuotaError || previousFailures != listing?.currentDownloadFailures
+        guard !delta.isEmpty || areaStateChanged else { return }
+        state.withLock { $0.stopped ? nil : $0.onDelta }?(delta)
+    }
+
+    private func noteAreaState(of listing: UbiquitousPackageListing) {
         let areaRoot = conversationsURL.deletingLastPathComponent()
         DataAreaStorageQuotaTracker.shared.updateMetadataQuotaStatus(
-            hasQuotaError: discovery.hasStorageQuotaError,
+            hasQuotaError: listing.hasStorageQuotaError,
             forAreaRoot: areaRoot,
-            clearWriteErrors: !discovery.hasStorageQuotaError,
+            clearWriteErrors: !listing.hasStorageQuotaError,
         )
         DataAreaUploadActivityTracker.shared.update(
-            pendingConversationCount: Self.pendingUploadPackagePaths(from: snapshots, conversationsURL: conversationsURL).count,
+            pendingConversationCount: listing.pendingUploadCount,
             forAreaRoot: areaRoot,
         )
-        callback(discovery)
+    }
+
+    private static func snapshot(of item: NSMetadataItem) -> MetadataItemSnapshot? {
+        guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { return nil }
+        return MetadataItemSnapshot(
+            url: url,
+            downloadingStatus: item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String,
+            fileSize: (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.int64Value,
+            modificationDate: item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date,
+            uploadingError: item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error,
+            isUploaded: (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadedKey) as? NSNumber)?.boolValue,
+            downloadingError: item.value(forAttribute: NSMetadataUbiquitousItemDownloadingErrorKey) as? Error,
+        )
     }
 
     /// Relative package paths under `conversationsURL` with at least one item still waiting to upload to iCloud.
@@ -655,12 +787,12 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         )
     }
 
-    private static func normalizedPrefix(of url: URL) -> String {
+    static func normalizedPrefix(of url: URL) -> String {
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         return path.hasSuffix("/") ? path : path + "/"
     }
 
-    private static func normalizePackage(relativePath: String, conversationsURL: URL) -> (String, URL, Bool)? {
+    static func normalizePackage(relativePath: String, conversationsURL: URL) -> (String, URL, Bool)? {
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard parts.count >= 3 else { return nil }
         let pkgPart = DataAreaItems.placeholderTarget(parts[2]) ?? parts[2]

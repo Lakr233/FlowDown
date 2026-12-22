@@ -36,11 +36,43 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     private var waitingForListing = false
     private var waitingForTransition = false
     private var hasPendingContextMenuRefresh = false
+    private var lastExecutingSessionIDs: Set<Conversation.ID> = []
+    private var pendingExecutingReconfigureIDs: Set<Conversation.ID> = []
+    private var hasPendingExecutingRefreshAfterContextMenu = false
+    /// Number of full snapshot rebuilds (`updateDataSource`), exposed for incremental-update tests.
+    private(set) var fullRebuildCount = 0
+    /// Optional test hook invoked when the diffable data source configures a cell for an identifier.
+    var onCellConfigured: ((Conversation.ID) -> Void)?
     /// True while a listing or data-area transition runs and the rows shown before it are kept as they are.
     private(set) var isHoldingRows = false
     /// The conversations behind the rows last applied, so rows kept during a listing or transition still draw their
     /// title and icon while the manager's list is being rebuilt.
     private(set) var listedConversations: [Conversation.ID: Conversation] = [:]
+    /// What each listed row last showed: only a row that shows something else is configured again.
+    private var shownRows: [Conversation.ID: RowContent] = [:]
+    /// The rows configured again by the last update (tests).
+    private(set) var lastReconfiguredIDs: [Conversation.ID] = []
+
+    struct RowContent: Equatable {
+        let title: String
+        let icon: Data
+        let status: SidebarConversationRowStatus?
+
+        @MainActor
+        init(_ conversation: Conversation) {
+            title = conversation.title
+            icon = conversation.icon
+            status = SidebarConversationRowStatus.current(for: conversation.id)
+        }
+    }
+
+    /// Conversation IDs whose generating state changed (started or stopped) between two executing sets.
+    static func changedExecutingIdentifiers(
+        previous: Set<Conversation.ID>,
+        current: Set<Conversation.ID>,
+    ) -> Set<Conversation.ID> {
+        previous.symmetricDifference(current)
+    }
 
     enum ListRefresh: Equatable {
         /// Keep the rows on screen untouched (a listing or transition is running and rows are already shown).
@@ -78,6 +110,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
                 guard let owner, let convID = cell?.conversationIdentifier else { return [] }
                 return owner.accessibilityCustomActions(for: convID)
             }
+            owner?.onCellConfigured?(id)
             return cell
         }.with { $0.defaultRowAnimation = .fade }
 
@@ -107,6 +140,45 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
             .sink { [weak self] in self?.reconcileSelection(ChatSelection.shared.latestSelection.identifier) }
             .store(in: &cancellables)
+        // Generating conversations show a static blue dot; only rows whose execution state changed are reconfigured.
+        lastExecutingSessionIDs = ConversationSessionManager.shared.executingSessionsPublisher.value
+        ConversationSessionManager.shared.executingSessionsPublisher
+            .removeDuplicates()
+            .ensureMainThread()
+            .sink { [weak self] _ in
+                self?.reconcileExecutingSessions(ConversationSessionManager.shared.executingSessionsPublisher.value)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func reconcileExecutingSessions(_ executingIDs: Set<Conversation.ID>) {
+        let changed = Self.changedExecutingIdentifiers(previous: lastExecutingSessionIDs, current: executingIDs)
+        lastExecutingSessionIDs = executingIDs
+        guard !changed.isEmpty else { return }
+        if menuHost.isShowingContextMenu {
+            pendingExecutingReconfigureIDs.formUnion(changed)
+            if !hasPendingExecutingRefreshAfterContextMenu {
+                hasPendingExecutingRefreshAfterContextMenu = true
+                menuHost.afterContextMenuCloses { [weak self] in
+                    guard let self else { return }
+                    hasPendingExecutingRefreshAfterContextMenu = false
+                    let pending = pendingExecutingReconfigureIDs
+                    pendingExecutingReconfigureIDs.removeAll()
+                    reconfigureExecutingRows(pending)
+                }
+            }
+            return
+        }
+        reconfigureExecutingRows(changed)
+    }
+
+    private func reconfigureExecutingRows(_ changedIDs: Set<Conversation.ID>) {
+        guard !changedIDs.isEmpty else { return }
+        var snapshot = dataSource.snapshot()
+        let affected = changedIDs.filter { snapshot.indexOfItem($0) != nil }
+        guard !affected.isEmpty else { return }
+        snapshot.reconfigureItems(Array(affected))
+        dataSource.apply(snapshot, animatingDifferences: false)
     }
 
     override func didMoveToWindow() {
@@ -217,6 +289,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             if Self.autoCreatesInitialConversationWhenEmpty {
                 _ = ConversationManager.shared.initialConversation()
             } else if dataSource.snapshot().numberOfItems > 0 {
+                shownRows.removeAll()
                 dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
             }
             return
@@ -239,26 +312,32 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             }
         }
         var dateSections: [Date] = []
+        var sectionByID: [Conversation.ID: Date] = [:]
         for (sectionDate, ids) in sectionEntries {
             snapshot.appendSections([sectionDate])
             snapshot.appendItems(ids, toSection: sectionDate)
+            for id in ids { sectionByID[id] = sectionDate }
             if sectionDate != Self.favoriteSectionDate {
                 dateSections.append(sectionDate)
             }
         }
+        var reloadedSections: Set<Date> = []
         if dataSource.snapshot().sectionIdentifiers.count == 1, dateSections.count > 1 {
             snapshot.reloadSections(dateSections)
+            reloadedSections = Set(dateSections)
         }
+        let rows = byID.mapValues(RowContent.init)
+        let changedIDs = orderedIDs.filter { id in shownRows[id].map { $0 != rows[id] } ?? false }
+        shownRows = rows
+        lastReconfiguredIDs = changedIDs
+        let toReconfigure = reloadedSections.isEmpty ? changedIDs : changedIDs.filter { id in
+            sectionByID[id].map { !reloadedSections.contains($0) } ?? true
+        }
+        if !toReconfigure.isEmpty {
+            snapshot.reconfigureItems(toReconfigure)
+        }
+        fullRebuildCount += 1
         dataSource.apply(snapshot, animatingDifferences: true)
-
-        Task { @MainActor [weak self] in
-            guard let self, !menuHost.isShowingContextMenu else { return }
-            var current = dataSource.snapshot()
-            let visibleIDs = (tableView.indexPathsForVisibleRows ?? []).compactMap { self.dataSource.itemIdentifier(for: $0) }
-            guard !visibleIDs.isEmpty else { return }
-            current.reconfigureItems(visibleIDs)
-            dataSource.apply(current, animatingDifferences: true)
-        }
     }
 
     static func replacementSelection(for selected: Conversation.ID?, displayed: [Conversation.ID], isAvailable: (Conversation.ID) -> Bool) -> Conversation.ID? {
@@ -462,9 +541,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             $0.font = .preferredFont(forTextStyle: .body)
             $0.textColor = .label
         }
-        /// Small round dot at the row's trailing edge: gray while the package downloads from iCloud, red when it could not
-        /// be downloaded or read, hidden for normal rows. Its reason shows on hover (tool tip), as the context menu
-        /// title on long-press, and in the row's accessibility value.
+        /// Small round dot at the row's trailing edge: blue while generating a reply or running tools, gray while the
+        /// package downloads from iCloud, red when it could not be downloaded or read, hidden for normal rows. Its
+        /// reason shows on hover (tool tip), as the context menu title on long-press, and in the row's accessibility value.
         let statusDot = UIView().with {
             $0.layer.cornerRadius = ConversationSelectionView.Cell.statusDotSize / 2
             $0.isHidden = true
@@ -534,6 +613,16 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             accessibilityActionsProvider = nil
         }
 
+        override func setSelected(_ selected: Bool, animated: Bool) {
+            super.setSelected(selected, animated: animated)
+            statusDot.backgroundColor = rowStatus?.dotColor
+        }
+
+        override func setHighlighted(_ highlighted: Bool, animated: Bool) {
+            super.setHighlighted(highlighted, animated: animated)
+            statusDot.backgroundColor = rowStatus?.dotColor
+        }
+
         func use(_ conv: Conversation?) {
             use(conv, status: conv.flatMap { SidebarConversationRowStatus.current(for: $0.id) })
         }
@@ -542,7 +631,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             conversationIdentifier = conv?.id
             titleLabel.text = conv?.title
             apply(status: status)
-            if status == .downloading, conv?.icon.isEmpty ?? true {
+            if case .problem = status {
+                iconView.image = UIImage(systemName: "doc.text")
+            } else if status == .downloading, conv?.icon.isEmpty ?? true {
                 iconView.image = UIImage(systemName: "icloud.and.arrow.down")
             } else {
                 iconView.image = conv?.interfaceImage ?? UIImage(systemName: "doc.text")

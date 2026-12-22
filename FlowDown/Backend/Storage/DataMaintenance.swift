@@ -166,6 +166,7 @@ enum DataMaintenance {
             do {
                 if let area = activeArea {
                     try await DataAreaQueue.shared.perform {
+                        try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
                         try eraseDataAreaOnQueue(
                             area,
                             knownConversationIds: erased + legacyConversationIds,

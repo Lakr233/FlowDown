@@ -1080,6 +1080,16 @@ struct DataAreaMigrationAppTests {
 
                 // Launch 2: iCloud answers. No migration page needed (decision stays `.notNeeded`), no tap.
                 puller.goOnline()
+                // Holds the first item the pull brought, so the test can look at the footer before anything is merged.
+                let mergeGate = DispatchSemaphore(value: 0)
+                let mergeHeld = OSAllocatedUnfairLock(initialState: false)
+                DataAreaMigrationCoordinator.shared.beforeItemHook = { _, _ in
+                    let isFirst = mergeHeld.withLock { held -> Bool in
+                        defer { held = true }
+                        return !held
+                    }
+                    if isFirst { _ = mergeGate.wait(timeout: .now() + 20) }
+                }
                 let sidebar = Sidebar()
                 sidebar.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
                 sidebar.layoutIfNeeded()
@@ -1101,8 +1111,22 @@ struct DataAreaMigrationAppTests {
                 }
                 #expect(statusView.display?.tapAction == .showMigrationProgress)
 
-                // The pull ends -> its conversations and deletions are migrated automatically.
+                // The pull ends -> the footer stops saying so right away, before anything it brought is merged and long
+                // before the index is drained.
                 puller.release()
+                do {
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { mergeHeld.withLock { $0 } }
+                    try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                        DataAreaMigrationCoordinator.shared.progress.value.phase != .pullingLegacyCloud
+                            && (statusView.isHidden || statusView.label.text != String(localized: "Reading previous iCloud history"))
+                    }
+                } catch {
+                    mergeGate.signal()
+                    throw error
+                }
+                mergeGate.signal()
+
+                // Its conversations and deletions are migrated automatically.
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
                 await DataAreaQueue.drainAllQueues()
                 ConversationManager.shared.scanAll()
@@ -1137,6 +1161,152 @@ struct DataAreaMigrationAppTests {
                 #expect(ConversationManager.shared.conversation(identifier: deletedRemotelyId) == nil)
                 let packagesAfterLaunch3 = FDConvStore.packages(root: area.conversationsURL).compactMap(FDConvStore.conversationId(ofPackage:))
                 #expect(packagesAfterLaunch3.sorted() == packagesAfterCatchUp.sorted())
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    /// Exhausted retries: launches leave the item alone, "Migrate Data" tries it again.
+    @Test @MainActor
+    func `Migrate Data retries a pulled conversation that used up its automatic retries`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-exhausted-reimport") { sandbox in
+            let harness = AppTestHarness()
+            do {
+                struct Broken: Error {}
+                let pulledId = "88880000-8888-4888-8888-888888888888"
+                var delta = LegacyPullDelta()
+                delta.conversations = [LegacyConversationRow(
+                    objectId: pulledId, title: "Cloud Only", creation: Self.baseDate, shouldAutoRename: false, modified: Self.baseDate,
+                )]
+                let puller = GatedPuller(delta: delta)
+                puller.goOnline()
+                puller.release()
+                harness.configureSandbox(sandbox, secretStore: SecretStore(backend: FakeKeychainBackend()), syncEnabled: true, skipCloudPull: false, puller: puller)
+                let coordinator = DataAreaMigrationCoordinator.shared
+                coordinator.itemFailureHook = { key in if key.id == pulledId { throw Broken() } }
+                for _ in 1 ... 4 {
+                    coordinator.startAtLaunch()
+                    await coordinator.waitForBackgroundMigration()
+                }
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+                let area = try #require(FDConvDataArea.activeArea)
+                #expect(puller.callCount == 3)
+                #expect(coordinator.isFailedConversation(pulledId, for: area))
+                #expect(!MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).legacyPullCompletedOnce)
+
+                coordinator.itemFailureHook = nil
+                let outcome = try await coordinator.reimportFromPreviousICloud()
+                await DataAreaQueue.drainAllQueues()
+                #expect(outcome.result.state.failedItems.isEmpty)
+                #expect(outcome.result.state.legacyPullCompletedOnce)
+                #expect(FDConvStore.packages(root: area.conversationsURL).count == 1)
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    /// Exhausted retries: "Try Again" (`retryFailedItems`) keeps the legacy pull enabled so cloud-only failed
+    /// conversations still merge and complete the pull even after automatic retries are exhausted.
+    @Test @MainActor
+    func `Try Again retries a pulled cloud-only conversation that used up its automatic retries`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-exhausted-try-again") { sandbox in
+            let harness = AppTestHarness()
+            do {
+                struct Broken: Error {}
+                let pulledId = "88881111-8888-4888-8888-888888888888"
+                var delta = LegacyPullDelta()
+                delta.conversations = [LegacyConversationRow(
+                    objectId: pulledId, title: "Cloud Only Retry", creation: Self.baseDate, shouldAutoRename: false, modified: Self.baseDate,
+                )]
+                let puller = GatedPuller(delta: delta)
+                puller.goOnline()
+                puller.release()
+                harness.configureSandbox(sandbox, secretStore: SecretStore(backend: FakeKeychainBackend()), syncEnabled: true, skipCloudPull: false, puller: puller)
+                let coordinator = DataAreaMigrationCoordinator.shared
+                coordinator.itemFailureHook = { key in if key.id == pulledId { throw Broken() } }
+                for _ in 1 ... 4 {
+                    coordinator.startAtLaunch()
+                    await coordinator.waitForBackgroundMigration()
+                }
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+                let area = try #require(FDConvDataArea.activeArea)
+                let stateURL = MigrationStateStore.fileURL(for: area)
+                #expect(puller.callCount == 3)
+                #expect(coordinator.isFailedConversation(pulledId, for: area))
+                #expect(!MigrationStateStore.read(from: stateURL).legacyPullCompletedOnce)
+
+                coordinator.itemFailureHook = nil
+                let retried = try await coordinator.retryFailedItems()
+                await DataAreaQueue.drainAllQueues()
+                #expect(puller.callCount == 4)
+                #expect(retried.state.failedItems.isEmpty)
+                #expect(retried.state.legacyPullCompletedOnce)
+                #expect(retried.state.legacyPullBlockedItems == nil)
+                #expect(!retried.state.pendingLegacyCloudPull)
+                #expect(FDConvStore.packages(root: area.conversationsURL).count == 1)
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
+    /// Conversations that exist only in the previous iCloud history get no deletion marker from the erase, so no launch
+    /// may pull them afterwards.
+    @Test @MainActor
+    func `erasing all data during the legacy pull keeps old conversations away on the next launch`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-erase-mid-pull") { sandbox in
+            let harness = AppTestHarness()
+            do {
+                var delta = LegacyPullDelta()
+                delta.conversations = [LegacyConversationRow(
+                    objectId: "99990000-9999-4999-8999-999999999999", title: "Cloud Only", creation: Self.baseDate,
+                    shouldAutoRename: false, modified: Self.baseDate,
+                )]
+                let puller = GatedPuller(delta: delta)
+                puller.goOnline()
+                harness.configureSandbox(sandbox, secretStore: SecretStore(backend: FakeKeychainBackend()), iCloud: true, syncEnabled: true, skipCloudPull: false, puller: puller)
+                let coordinator = DataAreaMigrationCoordinator.shared
+                // Everything the erase would otherwise touch outside the sandbox.
+                let modelDir = sandbox.folder.appendingPathComponent("LocalModels", isDirectory: true)
+                DataMaintenance.localModelDirProvider = { modelDir }
+                DataMaintenance.appGroupCloudModelsURL = { nil }
+                DataMaintenance.evaluationDeleteHandler = {}
+                coordinator.startAtLaunch()
+                try await ConvTest.waitUntil(timeout: .seconds(10)) { puller.callCount == 1 }
+                let area = try #require(FDConvDataArea.activeArea)
+                sandbox.track(area)
+                let stateURL = MigrationStateStore.fileURL(for: area)
+                let stage = try LegacyPullStage(folder: LegacyPullStage.folder(besideStateFile: stateURL))
+                _ = try stage.bind(account: "user-a")
+
+                try await DataMaintenance.eraseAllData()
+                await DataAreaQueue.drainAllQueues()
+                let erased = MigrationStateStore.read(from: stateURL)
+                #expect(erased.legacyPullCompletedOnce)
+                #expect(!erased.pendingLegacyCloudPull)
+                #expect(erased.completedLegacyPullAccounts == ["user-a"])
+                #expect(!F.exists(stage.folder))
+
+                puller.release()
+                let callsBefore = puller.callCount
+                coordinator.startAtLaunch()
+                await coordinator.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                #expect(puller.callCount == callsBefore)
+                #expect(FDConvStore.packages(root: area.conversationsURL).isEmpty)
             } catch {
                 await harness.restore()
                 throw error

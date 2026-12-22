@@ -400,7 +400,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                       ConversationManager.shared.conversationExists(selected)
             {
                 return
-            } else if let first = ConversationManager.shared.conversations.value.keys.first {
+            } else if let first = ConversationManager.shared.usableConversations.first?.id {
                 ChatSelection.shared.select(first)
             } else {
                 ChatSelection.shared.select(.none)

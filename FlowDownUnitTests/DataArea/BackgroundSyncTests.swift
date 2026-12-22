@@ -1024,10 +1024,155 @@ struct BackgroundSyncTests {
         await requester.waitUntilIdleAsync()
         #expect(requester.hasQueuedWork == false)
 
-        // While auto-tick is paused, no additional periodic retries fire automatically.
+        // While auto-tick is paused, no additional periodic retries fire automatically and nextWakeupDate is nil.
+        #expect(requester.nextWakeupDate() == nil)
         let countAfterInitial = downloads.requests.withLock { $0 }
         try? await Task.sleep(for: .milliseconds(150))
         #expect(downloads.requests.withLock { $0 } == countAfterInitial)
+
+        // Resuming on foreground reschedules due retries cleanly.
+        requester.setBackgroundAutoTickPaused(false)
+        #expect(requester.nextWakeupDate() != nil)
+        for _ in 0 ..< 40 where downloads.requests.withLock({ $0 }) <= countAfterInitial {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let countAfterResume = downloads.requests.withLock { $0 }
+        #expect(countAfterResume > countAfterInitial)
+
+        // Pausing again cancels the already-scheduled deadline timer (zero background wakeups).
+        requester.setBackgroundAutoTickPaused(true)
+        await requester.waitUntilIdleAsync()
+        #expect(requester.nextWakeupDate() == nil)
+        let countAfterSecondPause = downloads.requests.withLock { $0 }
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(downloads.requests.withLock { $0 } == countAfterSecondPause)
+    }
+
+    @Test
+    func `background incremental reconcile never triggers downloads for broken or duplicate packageProblem rows`() async throws {
+        try await DataAreaSandbox.withAsync("bg-no-problem-downloads") { sandbox in
+            let setup = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true))
+            let area = setup.area
+            let baseMs: Int64 = 1_766_000_000_000
+
+            // 1. Healthy conversation + a duplicate package copy of the same conversation.
+            let original = try ConversationIndexTests.writeConversation(
+                id: "conv-dup-1",
+                title: "Original",
+                messages: [("m1", "user", "Hello"), ("m2", "assistant", "Hi")],
+                creationMs: baseMs,
+                root: area.conversationsURL,
+            )
+            let dupCopy = original.deletingLastPathComponent().appendingPathComponent("Copy.fdconv", isDirectory: true)
+            try FileManager.default.copyItem(at: original, to: dupCopy)
+
+            // 2. Broken / unreadable package (corrupt jsonl).
+            let broken = try ConversationIndexTests.writeConversation(
+                id: "conv-broken-1",
+                title: "Broken",
+                messages: [("m1", "user", "Hi")],
+                creationMs: baseMs + 10_000,
+                root: area.conversationsURL,
+            )
+            try Data("not valid jsonl\n".utf8).write(to: ConversationPackage.jsonlURL(package: broken), options: .atomic)
+
+            let index = try ConversationIndex(
+                fileURL: ConversationIndex.defaultFileURL(for: area),
+                rootIdentity: area.identity,
+            )
+            defer { index.close() }
+
+            let reconciler = ConversationIndexReconciler(
+                area: area,
+                index: index,
+                scanner: LocalDirectoryPackageScanner(area: area),
+            )
+            _ = reconciler.reconcileNow(progressive: false)
+            let entries = try index.allEntries()
+            #expect(entries.contains { $0.problem == .unreadable })
+            #expect(entries.contains { $0.problem == .duplicate })
+
+            // Bounded incremental background pass must skip unchanged broken & duplicate rows without requesting downloads.
+            let requestedDownloads = OSAllocatedUnfairLock<[URL]>(initialState: [])
+            let result = await reconciler.reconcileIncrementalBounded(
+                maxPackagesToParse: 5,
+                maxDownloadRequests: 10,
+                requestDownload: { url in requestedDownloads.withLock { $0.append(url) } },
+            )
+            #expect(result.skippedNeedsFullRebuild == false)
+            #expect(result.parsedCount == 0)
+            #expect(result.skippedUnchangedCount == 3)
+            #expect(result.totalUndownloadedCount == 0)
+            #expect(result.downloadRequestsIssued == 0)
+            #expect(result.hasMoreWork == false)
+            #expect(requestedDownloads.withLock { $0.isEmpty })
+        }
+    }
+
+    @Test
+    func `background processing skips legacy history pull while waiting for person on exhausted blocked items`() async throws {
+        final class FakeLegacyPuller: LegacyCloudKitPulling, @unchecked Sendable {
+            let calls = OSAllocatedUnfairLock<Int>(initialState: 0)
+            func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+                calls.withLock { $0 += 1 }
+                return .completed(LegacyPullDelta())
+            }
+        }
+
+        let origSync = SyncSettings.isSyncEnabled
+        let origPullerFactory = DataAreaMigrationCoordinator.shared.cloudPullerFactory
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
+        await ConversationManager.shared.files.resetAndStopReconciler()
+        await SmallFilesCoordinator.shared.deactivate()
+        FDConvDataArea.resetForTesting()
+
+        do {
+            try await DataAreaSandbox.withAsync("bg-legacy-waiting-person") { sandbox in
+                let setup = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true))
+                let area = setup.area
+                SyncSettings.setSyncEnabled(true)
+
+                let stateURL = MigrationStateStore.fileURL(for: area)
+                let blockedKey = MigrationState.failureKey(kind: .conversation, id: "blocked-conv-1")
+                var migrationState = MigrationState()
+                migrationState.targetAreaIdentity = area.identity
+                migrationState.smallFilesCompleted = true
+                migrationState.conversationsCompleted = true
+                migrationState.pendingLegacyCloudPull = true
+                migrationState.legacyPullCompletedOnce = false
+                migrationState.legacyPullBlockedItems = [blockedKey]
+                migrationState.failedItems[blockedKey] = MigrationFailureRecord(
+                    kind: .conversation,
+                    id: "blocked-conv-1",
+                    title: "Blocked",
+                    attempts: DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
+                    lastError: "disk full",
+                    lastAttemptMs: 1_766_000_000_000,
+                )
+                try MigrationStateStore.write(migrationState, to: stateURL)
+
+                let puller = FakeLegacyPuller()
+                DataAreaMigrationCoordinator.shared.cloudPullerFactory = { puller }
+
+                let outcome = await DataAreaMigrationCoordinator.shared.advanceLegacyHistoryPullInBackground(
+                    for: area,
+                    timeout: 10,
+                )
+                #expect(outcome == .notNeeded)
+                #expect(puller.calls.withLock { $0 } == 0)
+            }
+        } catch {
+            await DataAreaMigrationCoordinator.shared.resetForTesting()
+            SyncSettings.setSyncEnabled(origSync)
+            DataAreaMigrationCoordinator.shared.cloudPullerFactory = origPullerFactory
+            FDConvDataArea.resetForTesting()
+            throw error
+        }
+
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
+        SyncSettings.setSyncEnabled(origSync)
+        DataAreaMigrationCoordinator.shared.cloudPullerFactory = origPullerFactory
+        FDConvDataArea.resetForTesting()
     }
 
     @Test
