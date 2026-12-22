@@ -296,6 +296,15 @@ public enum DataAreaItems {
         return items.values.sorted { $0.name < $1.name }
     }
 
+    /// Runs `body` with this thread kept from blocking to materialize dataless iCloud files or folders while
+    /// inspecting directory metadata.
+    public static func withoutMaterializing<T>(_ body: () throws -> T) rethrows -> T {
+        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, max(previous, 0)) }
+        return try body()
+    }
+
     /// The items whose resource values could not be read, so each is logged once and not on every look.
     private static let loggedReadFailures = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 

@@ -127,13 +127,43 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
     /// Forces an off-main reload of `kinds` from the active data area and awaits main-thread adoption.
     func reloadNow(kinds: Set<SmallFileKind> = Set(SmallFileKind.allCases)) async {
-        guard let area = activeArea else { return }
+        guard !kinds.isEmpty, let area = activeArea else { return }
         let token = state.withLock { $0.generation }
         await withCheckedContinuation { continuation in
             reload(kinds: kinds, in: area, generation: token) {
                 continuation.resume()
             }
         }
+    }
+
+    /// Checks whether any previously tracked undownloaded small files have finished downloading and reloads only
+    /// those affected kinds so background wakes avoid unnecessary reloads.
+    @discardableResult
+    func reloadNewlyDownloadedKinds(in area: any DataArea) async -> Set<SmallFileKind> {
+        let trackedByKind: [SmallFileKind: [String]] = await MainActor.run {
+            [
+                .model: ModelManager.shared.cloudDataArea.downloadingFiles,
+                .mcp: MCPService.shared.mcpDataArea.downloadingFiles,
+                .template: ChatTemplateManager.shared.templateDataArea.downloadingFiles,
+            ]
+        }
+        var arrivedKinds: Set<SmallFileKind> = []
+        DataAreaItems.withoutMaterializing {
+            for (kind, fileNames) in trackedByKind where !fileNames.isEmpty {
+                let folder = kind.folderURL(in: area)
+                for fileName in fileNames {
+                    let url = folder.appendingPathComponent(fileName, isDirectory: false)
+                    if area.status(of: url) == .downloaded {
+                        arrivedKinds.insert(kind)
+                        break
+                    }
+                }
+            }
+        }
+        if !arrivedKinds.isEmpty {
+            await reloadNow(kinds: arrivedKinds)
+        }
+        return arrivedKinds
     }
 
     /// Triggers live Keychain checks and background rescan when returning to the foreground (Ato question 1 item 1).

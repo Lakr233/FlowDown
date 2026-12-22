@@ -296,6 +296,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             (try FDConvDataArea.directoriesProvider(), FDConvDataArea.currentEnvironment(syncEnabled: false))
         }
         SyncSettings.setSyncEnabled(false)
+        BackgroundSyncCoordinator.shared.handleSyncStateChanged(isEnabled: false, areaKind: .local)
 
         let currentArea = FDConvDataArea.activeArea ?? SmallFilesCoordinator.shared.activeArea
         guard let iCloudArea = currentArea, iCloudArea.kind == .iCloud else {
@@ -387,6 +388,10 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)
         DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area)
+        BackgroundSyncCoordinator.shared.handleSyncStateChanged(
+            isEnabled: SyncSettings.isSyncEnabled,
+            areaKind: area.kind,
+        )
         await MainActor.run {
             ConversationManager.shared.scanAll()
             if let preferredSelection, ConversationManager.shared.conversationExists(preferredSelection) {

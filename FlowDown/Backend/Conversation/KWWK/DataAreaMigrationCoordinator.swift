@@ -9,6 +9,15 @@ struct DataAreaReimportOutcome: Equatable, Sendable {
     let result: MigrationRunResult
 }
 
+/// Outcome of advancing an unfinished read-only legacy CloudKit catch-up pull during a background processing task.
+enum BackgroundLegacyPullOutcome: String, Equatable, Sendable {
+    case notNeeded
+    case skippedBusy
+    case completed
+    case deferred
+    case stoppedEarly
+}
+
 /// Launch-time decision for presenting `MigrationFlow` (mutually exclusive with `WelcomeFlow`).
 enum MigrationLaunchDecision: Equatable, Sendable {
     case pending
@@ -96,6 +105,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var activeMigrationState: MigrationState?
         var launchTask: Task<Void, Never>?
         var backgroundTask: Task<MigrationRunResult?, Never>?
+        var isBackgroundMigrationRunning = false
+        var isBackgroundLegacyCatchUpRunning = false
         var cloudPullerFactory: @Sendable () -> any LegacyCloudKitPulling = {
             LegacyCloudKitPuller(containerIdentifier: CloudKitConfig.containerIdentifier)
         }
@@ -586,6 +597,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         let task = Task.detached(priority: .utility) { [weak self] () -> MigrationRunResult? in
             guard let self else { return nil }
+            state.withLock { $0.isBackgroundMigrationRunning = true }
+            defer { state.withLock { $0.isBackgroundMigrationRunning = false } }
             // Optionally pause before Phase 2 starts so unit tests can exercise mid-migration actions deterministically
             // after `waitForLaunchReady()` returns.
             await waitIfPausedBeforePhase2ForTesting(generation: generation)
@@ -666,6 +679,79 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     // MARK: On-Demand Mid-Migration Single-Conversation Conversion (Ato Q4 item 3)
+
+    /// Advances an unfinished legacy 5.x CloudKit catch-up pull cleanly during a `BGProcessingTask` wake.
+    ///
+    /// Never runs while waiting for first-upgrade confirmation, while a data-area switch is in progress, or while
+    /// another migration pass is already active. Respects `Task.isCancelled` and `timeout`, flushing its checkpoint
+    /// cleanly on early stop.
+    func advanceLegacyHistoryPullInBackground(
+        for area: any DataArea,
+        timeout: TimeInterval,
+    ) async -> BackgroundLegacyPullOutcome {
+        guard !area.access.isReadOnly, SyncSettings.isSyncEnabled else { return .notNeeded }
+        guard !isAwaitingFirstUpgradeConfirmation, !DataAreaSwitchCoordinator.shared.isTransitioning else {
+            return .skippedBusy
+        }
+        let stateURL = MigrationStateStore.fileURL(for: area)
+        let diskState = MigrationStateStore.read(from: stateURL)
+        guard Self.needsLegacyHistoryCatchUp(
+            state: diskState,
+            areaIdentity: area.identity,
+            syncEnabled: true,
+        ) else {
+            return .notNeeded
+        }
+        guard !Task.isCancelled else { return .stoppedEarly }
+
+        let (acquired, generation) = state.withLock { s -> (Bool, Int) in
+            guard !s.isBackgroundMigrationRunning, !s.isBackgroundLegacyCatchUpRunning else {
+                return (false, s.generation)
+            }
+            s.isBackgroundLegacyCatchUpRunning = true
+            return (true, s.generation)
+        }
+        guard acquired else { return .skippedBusy }
+        defer { state.withLock { $0.isBackgroundLegacyCatchUpRunning = false } }
+
+        let localModels = await MainActor.run { FDConvSession.localModelNames() }
+        let secretStore = ModelManager.shared.secretStore
+        let reconciler = ConversationManager.shared.files.activeReconciler
+        var runConfig = state.withLock { $0.configurationProvider() }
+        runConfig.legacyPullTimeout = max(1, min(runConfig.legacyPullTimeout, timeout))
+        runConfig.skipSmallFilesWhenNoPullChanges = true
+        runConfig.skipLegacyCloudPull = false
+
+        let orchestrator = makeOrchestrator(
+            area: area,
+            secretStore: secretStore,
+            localModels: localModels,
+            reconciler: reconciler,
+            publishProgress: false,
+        )
+        do {
+            let result = try await orchestrator.run(configuration: runConfig)
+            guard isCurrentGeneration(generation) else { return .stoppedEarly }
+            if let reconciler {
+                await reconciler.drain()
+            }
+            applyStateSnapshot(result.state, for: area)
+            if result.legacyPullHadSmallFileChanges || result.smallFilesMigrated > 0 {
+                await SmallFilesCoordinator.shared.reloadNow()
+            }
+            if result.stoppedEarly || Task.isCancelled {
+                return .stoppedEarly
+            }
+            if result.legacyPullDeferred || result.state.pendingLegacyCloudPull {
+                return .deferred
+            }
+            closeLegacyReaderIfMigrationComplete(result.state, for: area)
+            return .completed
+        } catch {
+            Logger.app.errorFile("[BackgroundSync] legacy history catch-up failed: \(error)")
+            return .deferred
+        }
+    }
 
     /// Migrates one not-yet-migrated conversation on-demand asynchronously on `DataAreaQueue.conversation(id)`.
     @discardableResult

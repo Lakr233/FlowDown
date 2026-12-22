@@ -73,6 +73,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             )
         }
         DataAreaSyncStatusMonitor.shared.start()
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+            BackgroundSyncCoordinator.shared.registerTasksAtLaunch(isRunningTests: isRunningTests)
+        #endif
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
         #endif

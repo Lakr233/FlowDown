@@ -28,6 +28,54 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         public var changed = false
     }
 
+    /// Outcome of a bounded incremental background pass (`reconcileIncrementalBounded`).
+    public struct IncrementalBackgroundResult: Equatable, Sendable {
+        public var skippedNeedsFullRebuild = false
+        public var cancelled = false
+        public var parsedCount = 0
+        public var skippedUnchangedCount = 0
+        public var removedCount = 0
+        public var newlyDiscoveredUndownloadedCount = 0
+        public var totalUndownloadedCount = 0
+        public var downloadRequestsIssued = 0
+        public var markerDownloadRequestsIssued = 0
+        public var hasMorePackagesToParse = false
+        public var hasMoreUndownloaded = false
+        public var changed = false
+
+        public var hasMoreWork: Bool {
+            hasMorePackagesToParse || hasMoreUndownloaded || cancelled
+        }
+
+        public init(
+            skippedNeedsFullRebuild: Bool = false,
+            cancelled: Bool = false,
+            parsedCount: Int = 0,
+            skippedUnchangedCount: Int = 0,
+            removedCount: Int = 0,
+            newlyDiscoveredUndownloadedCount: Int = 0,
+            totalUndownloadedCount: Int = 0,
+            downloadRequestsIssued: Int = 0,
+            markerDownloadRequestsIssued: Int = 0,
+            hasMorePackagesToParse: Bool = false,
+            hasMoreUndownloaded: Bool = false,
+            changed: Bool = false,
+        ) {
+            self.skippedNeedsFullRebuild = skippedNeedsFullRebuild
+            self.cancelled = cancelled
+            self.parsedCount = parsedCount
+            self.skippedUnchangedCount = skippedUnchangedCount
+            self.removedCount = removedCount
+            self.newlyDiscoveredUndownloadedCount = newlyDiscoveredUndownloadedCount
+            self.totalUndownloadedCount = totalUndownloadedCount
+            self.downloadRequestsIssued = downloadRequestsIssued
+            self.markerDownloadRequestsIssued = markerDownloadRequestsIssued
+            self.hasMorePackagesToParse = hasMorePackagesToParse
+            self.hasMoreUndownloaded = hasMoreUndownloaded
+            self.changed = changed
+        }
+    }
+
     public let area: any DataArea
     public let index: ConversationIndex
     public let scanner: any DataAreaPackageScanner
@@ -51,9 +99,32 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         /// Rows kept although the last listing lacked them, and the pass that kept them.
         var unlistedPaths: Set<String> = []
         var passNumber = 0
+        var pendingQueueOperations = 0
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable ([ConversationIndexEntry], Set<String>, [String: String]) -> Void)?
         var onStoppedBeforeInitialBatch: (@Sendable () -> Void)?
+    }
+
+    /// Whether explicit reconciliation, index update, or marker-download work is currently queued or executing
+    /// (excludes delayed future unlisted-check timers).
+    public var hasPendingWork: Bool {
+        state.withLock { $0.pendingQueueOperations > 0 }
+    }
+
+    private func enqueueOnQueue(_ work: @escaping @Sendable () -> Void) {
+        state.withLock { $0.pendingQueueOperations += 1 }
+        queue.async { [weak self] in
+            defer { self?.state.withLock { $0.pendingQueueOperations = max(0, $0.pendingQueueOperations - 1) } }
+            work()
+        }
+    }
+
+    private func enqueueOnDownloadQueue(_ work: @escaping @Sendable () -> Void) {
+        state.withLock { $0.pendingQueueOperations += 1 }
+        downloadQueue.async { [weak self] in
+            defer { self?.state.withLock { $0.pendingQueueOperations = max(0, $0.pendingQueueOperations - 1) } }
+            work()
+        }
     }
 
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
@@ -111,7 +182,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             stoppedFallback?()
             return
         }
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             // The first pass may be minutes away (the clean-up, iCloud's listing): the packages the index already knows
             // are not here are asked for now.
@@ -243,7 +314,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         replacingPlaceholderId: String? = nil,
         onResult: @escaping @Sendable (PackageReconcileResult) -> Void,
     ) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             var completed = false
             let finish: (PackageReconcileResult) -> Void = { result in
                 guard !completed else { return }
@@ -439,7 +510,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     /// Writes an optimistic metadata row into `index.sqlite` on the reconciler queue (after local create/edit).
     public func upsertOptimistic(_ entry: ConversationIndexEntry) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             do {
                 try index.upsert(entry, messages: nil, replaceFTS: false)
@@ -453,7 +524,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// id on the reconciler queue (after local delete, or without a marker when rolling back a failed duplicate).
     public func removeOptimistic(id: String, recordDeletedMarker: Bool = true) {
         forgetCreatedHere(id: id)
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             do {
                 try index.delete(ids: [id.lowercased()])
@@ -462,6 +533,40 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 }
             } catch {
                 Logger.database.errorFile("[Index] cannot remove optimistic entry \(id): \(error)")
+            }
+        }
+    }
+
+    /// Performs a strictly bounded incremental background reconciliation and one-shot download-request pass.
+    ///
+    /// Anti-heat / anti-battery guarantees:
+    /// - Never runs a full index rebuild (`skippedNeedsFullRebuild = true` if `index.needsFullRebuild` or corrupt).
+    /// - Never calls `index.wipeAndRecreate()` or starts `ConversationDownloadRequester` background polling loops.
+    /// - Caps package parsing (`maxPackagesToParse`), deletion-marker download requests (`maxMarkerDownloadRequests`),
+    ///   and one-shot package download requests (`maxDownloadRequests`), checking `shouldCancel()` before each item.
+    public func reconcileIncrementalBounded(
+        discovery providedDiscovery: DataAreaDiscovery? = nil,
+        maxPackagesToParse: Int,
+        maxDownloadRequests: Int,
+        maxMarkerDownloadRequests: Int = 16,
+        shouldCancel: @escaping @Sendable () -> Bool = { false },
+        requestDownload: (@Sendable (URL) throws -> Void)? = nil,
+    ) async -> IncrementalBackgroundResult {
+        await withCheckedContinuation { continuation in
+            enqueueOnQueue { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: IncrementalBackgroundResult(cancelled: true))
+                    return
+                }
+                let result = performIncrementalBounded(
+                    providedDiscovery: providedDiscovery,
+                    maxPackagesToParse: max(0, maxPackagesToParse),
+                    maxDownloadRequests: max(0, maxDownloadRequests),
+                    maxMarkerDownloadRequests: max(0, maxMarkerDownloadRequests),
+                    shouldCancel: shouldCancel,
+                    requestDownload: requestDownload,
+                )
+                continuation.resume(returning: result)
             }
         }
     }
@@ -520,7 +625,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             return fresh
         }
         guard !toRequest.isEmpty else { return }
-        downloadQueue.async { [weak self] in
+        enqueueOnDownloadQueue { [weak self] in
             guard let self else { return }
             for id in toRequest {
                 guard !isStopped else { return }
@@ -576,11 +681,329 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     private func enqueueDiscovery(_ discovery: DataAreaDiscovery) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             let progressive = state.withLock { $0.isFullBuildPending }
             _ = performReconcile(discovery: discovery, progressive: progressive, allowCorruptionRetry: true)
             state.withLock { $0.isFullBuildPending = false }
+        }
+    }
+
+    private func performIncrementalBounded(
+        providedDiscovery: DataAreaDiscovery?,
+        maxPackagesToParse: Int,
+        maxDownloadRequests: Int,
+        maxMarkerDownloadRequests: Int,
+        shouldCancel: @Sendable () -> Bool,
+        requestDownload: (@Sendable (URL) throws -> Void)?,
+    ) -> IncrementalBackgroundResult {
+        guard !isStopped, !shouldCancel() else {
+            return IncrementalBackgroundResult(cancelled: true)
+        }
+        guard !index.needsFullRebuild else {
+            Logger.database.infoFile("[Index] background incremental pass skipped: index requires full rebuild")
+            return IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
+        }
+
+        let listed: DataAreaDiscovery = if let providedDiscovery {
+            providedDiscovery
+        } else {
+            DataAreaItems.withoutMaterializing { scanner.scan() }
+        }
+        guard !isStopped, !shouldCancel() else {
+            return IncrementalBackgroundResult(cancelled: true)
+        }
+
+        var result = IncrementalBackgroundResult()
+        do {
+            let existing = try index.allEntries()
+            let existingDeleted = try index.allDeletedIds()
+            let pendingDeletionsFile = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
+            let pendingDeletions = FDConvStore.pendingDeletions(in: pendingDeletionsFile)
+            let checked = checkListing(
+                listed,
+                rows: existing,
+                knownDeletedIds: existingDeleted,
+                pendingDeletions: pendingDeletions,
+                progressive: false,
+                isScannerListing: false,
+                dropsAbsent: area.kind == .local,
+            )
+            let discovery = checked.discovery
+            var effectiveDeletedIds = discovery.deletedIds
+            var resurrectedIds: Set<String> = []
+            var pendingPlaceholderByPath: [String: FDConvStore.PendingDeletion] = [:]
+            for entry in pendingDeletions where entry.isPlaceholder && !entry.package.isEmpty {
+                pendingPlaceholderByPath[entry.package] = entry
+            }
+
+            var byPath: [String: ConversationIndexEntry] = [:]
+            for row in existing { byPath[row.packagePath] = row }
+
+            let discoveredPaths = Set(discovery.packages.map(\.relativePath))
+            var upserts: [ConversationIndex.UpsertItem] = []
+            var removals: [String] = []
+            var replacedPlaceholders: [String: String] = [:]
+
+            for row in existing {
+                let vanished = !discoveredPaths.contains(row.packagePath) && !checked.keptPaths.contains(row.packagePath)
+                let pendingPlaceholderDelete = pendingPlaceholderByPath[row.packagePath] != nil
+                if vanished || pendingPlaceholderDelete {
+                    removals.append(row.id)
+                    byPath[row.packagePath] = nil
+                    result.removedCount += 1
+                }
+            }
+
+            let pendingFile = PendingConversationEdits.fileURL(root: area.conversationsURL)
+            let pendingEdits = PendingConversationEdits.all(in: pendingFile)
+            let sortedPackages = discovery.packages.sorted(by: LocalDirectoryPackageScanner.isNewerPackage)
+
+            var newlyDiscoveredUndownloaded: [URL] = []
+            var existingUndownloaded: [URL] = []
+
+            for pkg in sortedPackages {
+                if isStopped || shouldCancel() {
+                    result.cancelled = true
+                    break
+                }
+                let current = byPath[pkg.relativePath]
+
+                if let pendingPlaceholder = pendingPlaceholderByPath[pkg.relativePath] {
+                    if !pkg.isDownloaded {
+                        if let current {
+                            removals.append(current.id)
+                            byPath[pkg.relativePath] = nil
+                            result.removedCount += 1
+                        }
+                        continue
+                    }
+                    var placeholderResurrected = false
+                    switch ConversationDeletion.completePendingPlaceholderDeletion(pendingPlaceholder, root: area.conversationsURL) {
+                    case let .completed(realId, _):
+                        effectiveDeletedIds.insert(realId)
+                        if let current {
+                            removals.append(current.id)
+                            byPath[pkg.relativePath] = nil
+                            result.removedCount += 1
+                        }
+                        if realId != current?.id { removals.append(realId) }
+                    case let .resurrected(realId):
+                        effectiveDeletedIds.remove(realId)
+                        resurrectedIds.insert(realId)
+                        placeholderResurrected = true
+                    case .missing:
+                        if FDConvStore.packageStatus(of: pkg.packageURL) == .downloaded {
+                            placeholderResurrected = true
+                        } else if let current {
+                            removals.append(current.id)
+                            byPath[pkg.relativePath] = nil
+                            result.removedCount += 1
+                        }
+                    case .waitingForDownload, .failed:
+                        if let current {
+                            removals.append(current.id)
+                            byPath[pkg.relativePath] = nil
+                            result.removedCount += 1
+                        }
+                    }
+                    if !placeholderResurrected { continue }
+                }
+
+                if !pkg.isDownloaded {
+                    if var known = current {
+                        if known.isDownloaded || known.jsonlSize != -1 || known.jsonlMtimeMs != -1 {
+                            known.isDownloaded = false
+                            known.jsonlSize = -1
+                            known.jsonlMtimeMs = -1
+                            upserts.append(.init(entry: known, messages: nil, replaceFTS: false))
+                            byPath[pkg.relativePath] = known
+                        } else {
+                            result.skippedUnchangedCount += 1
+                        }
+                        existingUndownloaded.append(pkg.packageURL)
+                    } else {
+                        let createdMs = pkg.pathCreatedMs ?? ConversationTimestamp.milliseconds(of: Date())
+                        let placeholder = ConversationIndexEntry(
+                            id: ConversationIndex.placeholderId(forPackagePath: pkg.relativePath),
+                            packagePath: pkg.relativePath,
+                            createdMs: createdMs,
+                            isDownloaded: false,
+                        )
+                        upserts.append(.init(entry: placeholder, messages: nil, replaceFTS: false))
+                        byPath[pkg.relativePath] = placeholder
+                        result.newlyDiscoveredUndownloadedCount += 1
+                        newlyDiscoveredUndownloaded.append(pkg.packageURL)
+                    }
+                    continue
+                }
+
+                let hasPendingEdit = !pendingEdits.isEmpty && pendingEdits.contains {
+                    $0.matches(conversationId: current?.isPlaceholderId == false ? current?.id : nil, packagePath: pkg.relativePath)
+                }
+                let missingAttachmentIcon = current?.icon?.isAttachment == true && current?.iconData == nil
+                if let current,
+                   current.isDownloaded,
+                   !current.isPlaceholderId,
+                   current.jsonlSize == pkg.jsonlSize,
+                   current.jsonlMtimeMs == pkg.jsonlMtimeMs,
+                   !effectiveDeletedIds.contains(current.id),
+                   !hasPendingEdit,
+                   !missingAttachmentIcon
+                {
+                    result.skippedUnchangedCount += 1
+                    continue
+                }
+
+                if result.parsedCount >= maxPackagesToParse {
+                    result.hasMorePackagesToParse = true
+                    continue
+                }
+
+                var statSize = pkg.jsonlSize
+                var statMtime = pkg.jsonlMtimeMs
+                let checkDeleted: (String, ConversationFileContents) -> Bool = { id, contents in
+                    self.resolveDeletionMarker(
+                        id: id,
+                        contents: contents,
+                        effectiveDeletedIds: &effectiveDeletedIds,
+                        resurrectedIds: &resurrectedIds,
+                    )
+                }
+                var outcome = ConversationPackageIndexer.parse(
+                    packageURL: pkg.packageURL,
+                    relativePath: pkg.relativePath,
+                    jsonlSize: statSize,
+                    jsonlMtimeMs: statMtime,
+                    isDeleted: checkDeleted,
+                )
+
+                if case let .parsed(parsedEntry, _) = outcome,
+                   PendingConversationEdits.matching(conversationId: parsedEntry.id, packagePath: pkg.relativePath, in: pendingFile) != nil
+                {
+                    do {
+                        if try PendingConversationEdits.flushIfDownloaded(
+                            conversationId: parsedEntry.id,
+                            packagePath: pkg.relativePath,
+                            root: area.conversationsURL,
+                        ) {
+                            let refreshedStat = LocalDirectoryPackageScanner.jsonlStat(of: ConversationPackage.jsonlURL(package: pkg.packageURL))
+                            statSize = refreshedStat.size
+                            statMtime = refreshedStat.mtimeMs
+                            outcome = ConversationPackageIndexer.parse(
+                                packageURL: pkg.packageURL,
+                                relativePath: pkg.relativePath,
+                                jsonlSize: statSize,
+                                jsonlMtimeMs: statMtime,
+                                isDeleted: checkDeleted,
+                            )
+                        }
+                    } catch {
+                        Logger.database.errorFile("[Index] cannot flush pending edit for \(parsedEntry.id) in background pass: \(error)")
+                    }
+                }
+
+                switch outcome {
+                case let .deleted(deletedId):
+                    try? PendingConversationEdits.remove(conversationId: deletedId, packagePath: pkg.relativePath, in: pendingFile)
+                    if let current {
+                        removals.append(current.id)
+                        byPath[pkg.relativePath] = nil
+                        result.removedCount += 1
+                    }
+                    if deletedId != current?.id { removals.append(deletedId) }
+                case .unreadable:
+                    state.withLock { _ = $0.unreadablePackages.insert(pkg.relativePath) }
+                case let .parsed(entry, messages):
+                    state.withLock { _ = $0.unreadablePackages.remove(pkg.relativePath) }
+                    if let current, current == entry, missingAttachmentIcon {
+                        result.skippedUnchangedCount += 1
+                        continue
+                    }
+                    if let current, current.id != entry.id {
+                        removals.append(current.id)
+                        if current.isPlaceholderId {
+                            replacedPlaceholders[current.id] = entry.id
+                        }
+                    }
+                    upserts.append(.init(entry: entry, messages: messages, replaceFTS: true))
+                    byPath[pkg.relativePath] = entry
+                    result.parsedCount += 1
+                }
+            }
+
+            if !upserts.isEmpty || !removals.isEmpty {
+                try index.upsertBatch(upserts, removingIds: removals)
+                result.changed = true
+            }
+            if existingDeleted != effectiveDeletedIds {
+                try index.replaceDeletedIds(effectiveDeletedIds)
+                result.changed = true
+            }
+            if result.changed {
+                notifyChange(replacedPlaceholders: replacedPlaceholders)
+            }
+
+            // Include previously indexed undownloaded rows kept in iCloud when their directory was not materialized.
+            var seenUndownloadedPaths = Set((newlyDiscoveredUndownloaded + existingUndownloaded).map { $0.standardizedFileURL.path })
+            let keptUndownloaded = existing
+                .filter { !$0.isDownloaded && !$0.packagePath.isEmpty && checked.keptPaths.contains($0.packagePath) }
+                .sorted { $0.createdMs != $1.createdMs ? $0.createdMs > $1.createdMs : $0.packagePath > $1.packagePath }
+            for row in keptUndownloaded {
+                let url = area.conversationsURL.appendingPathComponent(row.packagePath, isDirectory: true)
+                if seenUndownloadedPaths.insert(url.standardizedFileURL.path).inserted {
+                    existingUndownloaded.append(url)
+                }
+            }
+
+            // Issue bounded one-shot download requests for undownloaded deletion markers and packages without starting
+            // any background polling timer.
+            if !result.cancelled, !isStopped, !shouldCancel() {
+                for markerId in discovery.undownloadedDeletedIds.sorted().prefix(maxMarkerDownloadRequests) {
+                    if isStopped || shouldCancel() {
+                        result.cancelled = true
+                        break
+                    }
+                    let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: markerId)
+                    do {
+                        try area.startDownloading(markerURL)
+                        result.markerDownloadRequestsIssued += 1
+                    } catch {
+                        Logger.database.errorFile("[Index] background marker download request failed for \(markerId): \(error)")
+                    }
+                }
+            }
+
+            let orderedUndownloaded = newlyDiscoveredUndownloaded + existingUndownloaded
+            result.totalUndownloadedCount = orderedUndownloaded.count
+            let packageDownloads = DataAreaPackageDownloads(area: area)
+            let downloadAction: @Sendable (URL) throws -> Void = requestDownload ?? { url in
+                try packageDownloads.startDownloading(url)
+            }
+            if !result.cancelled, !isStopped, !shouldCancel() {
+                for packageURL in orderedUndownloaded.prefix(maxDownloadRequests) {
+                    if isStopped || shouldCancel() {
+                        result.cancelled = true
+                        break
+                    }
+                    do {
+                        try downloadAction(packageURL)
+                        result.downloadRequestsIssued += 1
+                    } catch {
+                        Logger.database.errorFile("[Index] background package download request failed for \(ConversationDownloadRequester.name(packageURL)): \(error)")
+                    }
+                }
+            }
+            result.hasMoreUndownloaded = orderedUndownloaded.count > result.downloadRequestsIssued
+            return result
+        } catch let error as ConversationIndex.IndexError where error.isCorruption {
+            // Never wipe and trigger a full rebuild inside a background task; defer to foreground launch.
+            Logger.database.errorFile("[Index] background incremental pass aborted on corrupt index (\(error)); deferring rebuild to foreground")
+            result.skippedNeedsFullRebuild = true
+            return result
+        } catch {
+            Logger.database.errorFile("[Index] background incremental pass failed: \(error)")
+            return result
         }
     }
 

@@ -39,7 +39,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_: UIScene) {
-        if !RecoveryMode.isActivated { UIUserInterfaceStyle.reapplyConfiguredStyle() }
+        if !RecoveryMode.isActivated {
+            UIUserInterfaceStyle.reapplyConfiguredStyle()
+            BackgroundSyncCoordinator.shared.handleWillEnterForeground()
+        }
     }
 
     func sceneDidBecomeActive(_: UIScene) {
@@ -52,6 +55,12 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
             if !RecoveryMode.isActivated { LiveActivityService.shared.appWillEnterBackground() }
         #endif
+    }
+
+    func sceneDidEnterBackground(_: UIScene) {
+        if !RecoveryMode.isActivated {
+            BackgroundSyncCoordinator.shared.handleDidEnterBackground()
+        }
     }
 
     func sceneDidDisconnect(_: UIScene) {

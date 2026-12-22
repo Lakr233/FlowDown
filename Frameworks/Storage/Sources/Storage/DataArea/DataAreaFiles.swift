@@ -15,6 +15,7 @@ import os
 /// here waits for every presenter of the item, and a presenter on the main queue would wait for the main thread.
 public final class DataAreaQueue: @unchecked Sendable {
     private let queue: DispatchQueue
+    private let pendingOperations = OSAllocatedUnfairLock<Int>(initialState: 0)
     private static let key = DispatchSpecificKey<ObjectIdentifier>()
     private static let queues = OSAllocatedUnfairLock<[String: DataAreaQueue]>(initialState: [:])
 
@@ -51,6 +52,16 @@ public final class DataAreaQueue: @unchecked Sendable {
 
     /// Whether the current code runs on this queue.
     public var isCurrent: Bool { DispatchQueue.getSpecific(key: Self.key) == ObjectIdentifier(self) }
+
+    /// Whether this queue currently has queued or executing work.
+    public var hasPendingWork: Bool { pendingOperations.withLock { $0 > 0 } }
+
+    /// Whether `shared` or any conversation/small-file queue currently has queued or executing work.
+    public static var hasPendingWork: Bool {
+        if shared.hasPendingWork { return true }
+        let snapshot = queues.withLock { Array($0.values) }
+        return snapshot.contains(where: \.hasPendingWork)
+    }
 
     // MARK: The Main Thread
 
@@ -119,7 +130,9 @@ public final class DataAreaQueue: @unchecked Sendable {
         try withoutActuallyEscaping(work) { work in
             let box = WorkBox(work)
             let done = DispatchSemaphore(value: 0)
+            pendingOperations.withLock { $0 += 1 }
             queue.async(qos: qos, flags: qos == .unspecified ? [] : .enforceQoS) {
+                defer { self.pendingOperations.withLock { $0 = max(0, $0 - 1) } }
                 box.run()
                 done.signal()
             }
@@ -130,8 +143,12 @@ public final class DataAreaQueue: @unchecked Sendable {
 
     /// `run` for code that awaits: the caller's thread is not held while the work runs.
     public func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async { continuation.resume(with: Result { try work() }) }
+        pendingOperations.withLock { $0 += 1 }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                defer { self.pendingOperations.withLock { $0 = max(0, $0 - 1) } }
+                continuation.resume(with: Result { try work() })
+            }
         }
     }
 
@@ -139,7 +156,11 @@ public final class DataAreaQueue: @unchecked Sendable {
     /// Ato 5711). The queue is serial, so the work runs after everything handed to it before (by `run`, `perform` or
     /// this) and before everything handed to it later.
     public func enqueue(_ work: @escaping @Sendable () -> Void) {
-        queue.async(execute: work)
+        pendingOperations.withLock { $0 += 1 }
+        queue.async {
+            defer { self.pendingOperations.withLock { $0 = max(0, $0 - 1) } }
+            work()
+        }
     }
 
     /// Runs `work` where it is when that is not the main thread, otherwise on `shared`, waiting for it (`run`: asserted
