@@ -7,14 +7,116 @@ import Security
 public struct ModelSecret: Codable, Equatable, Sendable {
     public var token: String
     public var headers: [String: String]
+    public var endpointUserinfo: String?
+    public var endpointQuerySecrets: [String: String]?
+    public var modelListEndpointUserinfo: String?
+    public var modelListEndpointQuerySecrets: [String: String]?
+    public var bodyFieldSecrets: [String: String]?
+    /// Lowercased `scheme://host[:port]` recorded when saved/edited in-app or trusted on first use.
+    public var boundEndpointOrigin: String?
 
-    public init(token: String = "", headers: [String: String] = [:]) {
-        self.token = token
-        self.headers = headers
+    public enum CodingKeys: String, CodingKey {
+        case token
+        case headers
+        case endpointUserinfo
+        case endpointQuerySecrets
+        case modelListEndpointUserinfo
+        case modelListEndpointQuerySecrets
+        case bodyFieldSecrets
+        case boundEndpointOrigin
     }
 
-    public var isEmpty: Bool { token.isEmpty && headers.isEmpty }
+    public init(
+        token: String = "",
+        headers: [String: String] = [:],
+        endpointUserinfo: String? = nil,
+        endpointQuerySecrets: [String: String]? = nil,
+        modelListEndpointUserinfo: String? = nil,
+        modelListEndpointQuerySecrets: [String: String]? = nil,
+        bodyFieldSecrets: [String: String]? = nil,
+        boundEndpointOrigin: String? = nil,
+    ) {
+        self.token = token
+        self.headers = headers
+        self.endpointUserinfo = endpointUserinfo?.isEmpty == true ? nil : endpointUserinfo
+        self.endpointQuerySecrets = endpointQuerySecrets?.isEmpty == true ? nil : endpointQuerySecrets
+        self.modelListEndpointUserinfo = modelListEndpointUserinfo?.isEmpty == true ? nil : modelListEndpointUserinfo
+        self.modelListEndpointQuerySecrets = modelListEndpointQuerySecrets?.isEmpty == true ? nil : modelListEndpointQuerySecrets
+        self.bodyFieldSecrets = bodyFieldSecrets?.isEmpty == true ? nil : bodyFieldSecrets
+        self.boundEndpointOrigin = boundEndpointOrigin?.isEmpty == true ? nil : boundEndpointOrigin
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedToken = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        let decodedHeaders = try c.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
+        let decodedEndpointUserinfo = try c.decodeIfPresent(String.self, forKey: .endpointUserinfo)
+        let decodedEndpointQuerySecrets = try c.decodeIfPresent([String: String].self, forKey: .endpointQuerySecrets)
+        let decodedModelListEndpointUserinfo = try c.decodeIfPresent(String.self, forKey: .modelListEndpointUserinfo)
+        let decodedModelListEndpointQuerySecrets = try c.decodeIfPresent([String: String].self, forKey: .modelListEndpointQuerySecrets)
+        let decodedBodyFieldSecrets = try c.decodeIfPresent([String: String].self, forKey: .bodyFieldSecrets)
+        let decodedBoundEndpointOrigin = try c.decodeIfPresent(String.self, forKey: .boundEndpointOrigin)
+        self.init(
+            token: decodedToken,
+            headers: decodedHeaders,
+            endpointUserinfo: decodedEndpointUserinfo,
+            endpointQuerySecrets: decodedEndpointQuerySecrets,
+            modelListEndpointUserinfo: decodedModelListEndpointUserinfo,
+            modelListEndpointQuerySecrets: decodedModelListEndpointQuerySecrets,
+            bodyFieldSecrets: decodedBodyFieldSecrets,
+            boundEndpointOrigin: decodedBoundEndpointOrigin,
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(token, forKey: .token)
+        try c.encode(headers, forKey: .headers)
+        if let endpointUserinfo, !endpointUserinfo.isEmpty {
+            try c.encode(endpointUserinfo, forKey: .endpointUserinfo)
+        }
+        if let endpointQuerySecrets, !endpointQuerySecrets.isEmpty {
+            try c.encode(endpointQuerySecrets, forKey: .endpointQuerySecrets)
+        }
+        if let modelListEndpointUserinfo, !modelListEndpointUserinfo.isEmpty {
+            try c.encode(modelListEndpointUserinfo, forKey: .modelListEndpointUserinfo)
+        }
+        if let modelListEndpointQuerySecrets, !modelListEndpointQuerySecrets.isEmpty {
+            try c.encode(modelListEndpointQuerySecrets, forKey: .modelListEndpointQuerySecrets)
+        }
+        if let bodyFieldSecrets, !bodyFieldSecrets.isEmpty {
+            try c.encode(bodyFieldSecrets, forKey: .bodyFieldSecrets)
+        }
+        if let boundEndpointOrigin, !boundEndpointOrigin.isEmpty {
+            try c.encode(boundEndpointOrigin, forKey: .boundEndpointOrigin)
+        }
+    }
+
+    /// True when no credential data is stored (neither token, headers, URL secrets, nor body-field secrets).
+    public var isEmpty: Bool {
+        token.isEmpty
+            && headers.isEmpty
+            && (endpointUserinfo?.isEmpty ?? true)
+            && (endpointQuerySecrets?.isEmpty ?? true)
+            && (modelListEndpointUserinfo?.isEmpty ?? true)
+            && (modelListEndpointQuerySecrets?.isEmpty ?? true)
+            && (bodyFieldSecrets?.isEmpty ?? true)
+    }
+
+    /// True when the payload contains at least one real credential (excluding FlowDown's built-in default attribution
+    /// headers alone) and therefore requires Keychain presence and endpoint-origin binding.
+    public var expectsSecret: Bool {
+        CloudModel.expectsSecret(token: token, headers: headers)
+            || !(endpointUserinfo?.isEmpty ?? true)
+            || !(endpointQuerySecrets?.isEmpty ?? true)
+            || !(modelListEndpointUserinfo?.isEmpty ?? true)
+            || !(modelListEndpointQuerySecrets?.isEmpty ?? true)
+            || !(bodyFieldSecrets?.isEmpty ?? true)
+    }
 }
+
+/// Alias for `ModelSecret` used by Files-exposure sanitization and endpoint-origin binding APIs.
+public typealias CloudModelSecret = ModelSecret
 
 /// MCP server header payload stored in iCloud Keychain (`wiki.qaq.flow.mcp-header`, account = `<server objectId>`).
 /// Never logged or written into data-area `.fdmcp` files (mapping section 2.6, 3; Ato question 1).

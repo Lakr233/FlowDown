@@ -37,6 +37,7 @@ public enum DataAreaMerger {
     public static func mergeLocalIntoICloud(
         local: any DataArea,
         icloud: any DataArea,
+        secretStore: SecretStore? = nil,
     ) throws -> DataAreaMergeReport {
         try DataAreaQueue.offMain("merge local data area into iCloud") {
             var report = DataAreaMergeReport()
@@ -156,9 +157,9 @@ public enum DataAreaMerger {
             }
 
             // 3. Merge small files (`Models/`, `MCP/`, `Templates/`) from local -> iCloud.
-            mergeSmallFiles(CloudModelFile.self, from: local, into: icloud, report: &report)
-            mergeSmallFiles(MCPServerFile.self, from: local, into: icloud, report: &report)
-            mergeSmallFiles(ChatTemplateFile.self, from: local, into: icloud, report: &report)
+            mergeSmallFiles(CloudModelFile.self, from: local, into: icloud, secretStore: secretStore, report: &report)
+            mergeSmallFiles(MCPServerFile.self, from: local, into: icloud, secretStore: secretStore, report: &report)
+            mergeSmallFiles(ChatTemplateFile.self, from: local, into: icloud, secretStore: secretStore, report: &report)
 
             report.waitingForDownload = Array(Set(report.waitingForDownload)).sorted()
             report.failedItems = Array(Set(report.failedItems)).sorted()
@@ -172,6 +173,7 @@ public enum DataAreaMerger {
     public static func copyICloudToLocal(
         icloud: any DataArea,
         local: any DataArea,
+        secretStore: SecretStore? = nil,
     ) throws -> DataAreaMergeReport {
         try DataAreaQueue.offMain("copy iCloud data area to local") {
             var report = DataAreaMergeReport()
@@ -303,6 +305,7 @@ public enum DataAreaMerger {
                 from: icloud,
                 into: local,
                 deletedLowerIds: smallDeletedByKind[.model] ?? [],
+                secretStore: secretStore,
                 report: &report,
             )
             copySmallFilesReadOnly(
@@ -310,6 +313,7 @@ public enum DataAreaMerger {
                 from: icloud,
                 into: local,
                 deletedLowerIds: smallDeletedByKind[.mcp] ?? [],
+                secretStore: secretStore,
                 report: &report,
             )
             copySmallFilesReadOnly(
@@ -317,6 +321,7 @@ public enum DataAreaMerger {
                 from: icloud,
                 into: local,
                 deletedLowerIds: smallDeletedByKind[.template] ?? [],
+                secretStore: secretStore,
                 report: &report,
             )
 
@@ -435,10 +440,53 @@ public enum DataAreaMerger {
         return deleted
     }
 
+    /// Ensures `.fdmodel` bytes written during a data-area switch/copy NEVER contain plaintext secrets.
+    /// Returns clean bytes to write, or `nil` if sanitization failed (unsanitizable content or Keychain write failure),
+    /// in which case callers must keep the source intact and record a failure rather than copying plaintext.
+    private static func sanitizedDataForSmallFileWrite<T: SmallFilePayload>(
+        rawData: Data,
+        decodedPayload: T?,
+        destinationArea: any DataArea,
+        secretStore: SecretStore?,
+        label: String,
+    ) -> Data? {
+        guard T.kind == .model else { return rawData }
+        guard CloudModelSecretSanitizer.hasPlaintextSecrets(in: rawData) else { return rawData }
+        guard let modelFile = (decodedPayload as? CloudModelFile) ?? (try? CloudModelFile.decode(from: rawData)) else {
+            Logger.database.errorFile("[DataAreaSwitch] refusing to copy unreadable .fdmodel \(label) that failed secret inspection")
+            return nil
+        }
+        let existingSecret = secretStore?.readModelSecret(for: modelFile.objectId)
+        let sanitized = CloudModelSecretSanitizer.sanitize(modelFile, existingSecret: existingSecret, isInAppEdit: false)
+        guard !sanitized.hasUnsanitizableContent else {
+            Logger.database.errorFile("[DataAreaSwitch] refusing to copy .fdmodel \(label) with unsanitizable credentials")
+            return nil
+        }
+        if let secretStore, sanitized.didExtractSecrets || sanitized.secretChanged {
+            let failureFile = LocalSecretFailures.fileURL(for: destinationArea)
+            do {
+                try secretStore.writeModelSecret(sanitized.secret, for: modelFile.objectId)
+                try? LocalSecretFailures.clearFailure(kind: .model, id: modelFile.objectId, in: failureFile)
+            } catch {
+                try? LocalSecretFailures.recordFailure(kind: .model, id: modelFile.objectId, in: failureFile)
+                Logger.database.errorFile("[DataAreaSwitch] Keychain write failed for \(label); refusing to copy plaintext: \(error)")
+                return nil
+            }
+        }
+        guard let cleanData = try? sanitized.file.encode(),
+              !CloudModelSecretSanitizer.hasPlaintextSecrets(in: cleanData)
+        else {
+            Logger.database.errorFile("[DataAreaSwitch] sanitized .fdmodel \(label) still failed secret check; refusing to copy")
+            return nil
+        }
+        return cleanData
+    }
+
     private static func mergeSmallFiles<T: SmallFilePayload>(
         _ type: T.Type,
         from local: any DataArea,
         into icloud: any DataArea,
+        secretStore: SecretStore?,
         report: inout DataAreaMergeReport,
     ) {
         let kind = T.kind
@@ -477,14 +525,25 @@ public enum DataAreaMerger {
                     try? icloud.startDownloading(target.url)
                     report.waitingForDownload.append(label)
                 case .missing:
-                    try DataAreaFiles.writeSmallFile(localData, to: target.url)
+                    let localPayload = try? type.decode(from: localData)
+                    guard let safeData = sanitizedDataForSmallFileWrite(
+                        rawData: localData,
+                        decodedPayload: localPayload,
+                        destinationArea: icloud,
+                        secretStore: secretStore,
+                        label: label,
+                    ) else {
+                        report.failedItems.append(label)
+                        continue
+                    }
+                    try DataAreaFiles.writeSmallFile(safeData, to: target.url)
                     report.smallFilesCopied += 1
                     if !local.access.isReadOnly {
                         try DataAreaFiles.remove(item.url)
                     }
                 case .downloaded:
                     if !icloud.conflictVersions(of: target.url).isEmpty {
-                        _ = try? SmallFileStore.resolveConflicts(at: target.url, as: type, in: icloud)
+                        _ = try? SmallFileStore.resolveConflicts(at: target.url, as: type, in: icloud, secretStore: secretStore)
                     }
                     let targetData = try DataAreaFiles.read(target.url)
                     let localPayload = try? type.decode(from: localData)
@@ -496,8 +555,18 @@ public enum DataAreaMerger {
                         report.failedItems.append(label)
                         continue
                     }
-                    if winner.data != targetData {
-                        try DataAreaFiles.writeSmallFile(winner.data, to: target.url)
+                    guard let safeData = sanitizedDataForSmallFileWrite(
+                        rawData: winner.data,
+                        decodedPayload: winner.payload,
+                        destinationArea: icloud,
+                        secretStore: secretStore,
+                        label: label,
+                    ) else {
+                        report.failedItems.append(label)
+                        continue
+                    }
+                    if safeData != targetData {
+                        try DataAreaFiles.writeSmallFile(safeData, to: target.url)
                     }
                     report.smallFilesMerged += 1
                     if localPayload != nil || localData == targetData {
@@ -521,6 +590,7 @@ public enum DataAreaMerger {
         from icloud: any DataArea,
         into local: any DataArea,
         deletedLowerIds: Set<String>,
+        secretStore: SecretStore?,
         report: inout DataAreaMergeReport,
     ) {
         let kind = T.kind
@@ -572,7 +642,17 @@ public enum DataAreaMerger {
                 case .notDownloaded:
                     report.waitingForDownload.append(label)
                 case .missing:
-                    try DataAreaFiles.writeSmallFile(sourceData, to: target.url)
+                    guard let safeData = sanitizedDataForSmallFileWrite(
+                        rawData: sourceData,
+                        decodedPayload: sourcePayload,
+                        destinationArea: local,
+                        secretStore: secretStore,
+                        label: label,
+                    ) else {
+                        report.failedItems.append(label)
+                        continue
+                    }
+                    try DataAreaFiles.writeSmallFile(safeData, to: target.url)
                     report.smallFilesCopied += 1
                 case .downloaded:
                     let localData = try DataAreaFiles.read(target.url)
@@ -584,8 +664,18 @@ public enum DataAreaMerger {
                         report.failedItems.append(label)
                         continue
                     }
-                    if winner.data != localData {
-                        try DataAreaFiles.writeSmallFile(winner.data, to: target.url)
+                    guard let safeData = sanitizedDataForSmallFileWrite(
+                        rawData: winner.data,
+                        decodedPayload: winner.payload,
+                        destinationArea: local,
+                        secretStore: secretStore,
+                        label: label,
+                    ) else {
+                        report.failedItems.append(label)
+                        continue
+                    }
+                    if safeData != localData {
+                        try DataAreaFiles.writeSmallFile(safeData, to: target.url)
                     }
                     report.smallFilesMerged += 1
                 }

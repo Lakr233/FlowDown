@@ -13,13 +13,23 @@ enum SmallFileSecretStatus: Equatable, Sendable {
     case saveFailed
 }
 
-/// Error thrown when attempting to send a request using a cloud model whose expected API key is absent from Keychain.
+/// Describes an external edit that changed a cloud model's endpoint origin away from its Keychain-bound origin.
+struct CloudModelOriginMismatch: Equatable, Sendable {
+    let modelId: String
+    let expectedOrigin: String
+    let actualOrigin: String?
+}
+
+/// Error thrown when attempting to send a request using a cloud model whose expected API key is absent from Keychain
+/// or whose endpoint origin was modified outside FlowDown without user confirmation.
 enum CloudModelSecretError: Error, LocalizedError, Equatable {
     case missingSecret(String)
+    case endpointOriginChanged(expectedOrigin: String, actualOrigin: String?, message: String)
 
     var errorDescription: String? {
         switch self {
         case let .missingSecret(message): message
+        case let .endpointOriginChanged(_, _, message): message
         }
     }
 }
@@ -51,6 +61,8 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         /// Lowercased objectId -> monotonic generation while an optimistic local write is in flight.
         var pendingWriteGeneration: [String: Int] = [:]
         var nextWriteGeneration = 0
+        /// Lowercased objectIds whose loaded `.fdmodel` endpoint origin differed from the Keychain-bound origin.
+        var endpointOriginMismatchIds: Set<String> = []
         var secretStore: SecretStore = .shared
     }
 
@@ -73,6 +85,25 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         state.withLock { $0.downloadingFiles }
     }
 
+    var trackedEndpointOriginMismatchIds: Set<String> {
+        state.withLock { $0.endpointOriginMismatchIds }
+    }
+
+    func setEndpointOriginMismatchIds(_ ids: Set<String>) {
+        state.withLock { $0.endpointOriginMismatchIds = ids }
+    }
+
+    func updateEndpointOriginMismatch(id: String, isMismatched: Bool) {
+        let key = id.lowercased()
+        state.withLock { s in
+            if isMismatched {
+                s.endpointOriginMismatchIds.insert(key)
+            } else {
+                s.endpointOriginMismatchIds.remove(key)
+            }
+        }
+    }
+
     func reset() {
         state.withLock { s in
             s.areaRootPath = nil
@@ -83,6 +114,7 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
             s.localDeletedIds = []
             s.unreadableFiles = []
             s.pendingWriteGeneration = [:]
+            s.endpointOriginMismatchIds = []
         }
     }
 
@@ -98,6 +130,7 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
             s.localDeletedIds = []
             s.unreadableFiles = []
             s.pendingWriteGeneration = [:]
+            s.endpointOriginMismatchIds = []
         }
     }
 
@@ -267,7 +300,94 @@ extension ModelManager {
     }
 
     func adoptDataAreaLoad(_ result: SmallFileLoadResult<CloudModelFile>, for area: any DataArea) {
-        cloudDataArea.adoptLoad(result, areaRootPath: area.rootURL.standardizedFileURL.path)
+        let store = secretStore
+        let isReadOnly = area.access.isReadOnly
+        let failureFile = LocalSecretFailures.fileURL(for: area)
+        let areaPath = area.rootURL.standardizedFileURL.path
+        let now = dateProvider()
+
+        var adoptedItems: [CloudModelFile] = []
+        adoptedItems.reserveCapacity(result.items.count)
+        var rewriteFiles: [CloudModelFile] = []
+        var mismatchIds: Set<String> = []
+
+        for item in result.items {
+            let key = item.objectId.lowercased()
+            guard !result.deletedIds.contains(key) else { continue }
+
+            let existingSecret = store.readModelSecret(for: item.objectId)
+            let sanitized = CloudModelSecretSanitizer.sanitize(item, existingSecret: existingSecret, isInAppEdit: false)
+
+            if CloudModelSecretSanitizer.hasPlaintextSecrets(in: item) {
+                if isReadOnly || sanitized.hasUnsanitizableContent || !sanitized.didExtractSecrets {
+                    // Read-only area or unsanitizable content: keep intact in memory and on disk.
+                    // Because `hasPlaintextSecrets` stays true, File Provider will not expose this file.
+                    if sanitized.endpointOriginChanged { mismatchIds.insert(key) }
+                    adoptedItems.append(item)
+                    continue
+                }
+
+                // Write extracted secrets to Keychain FIRST; rewrite `.fdmodel` clean ONLY after Keychain succeeds.
+                do {
+                    try store.writeModelSecret(sanitized.secret, for: item.objectId)
+                    try? LocalSecretFailures.clearFailure(kind: .model, id: item.objectId, in: failureFile)
+                    if sanitized.endpointOriginChanged { mismatchIds.insert(key) }
+                    adoptedItems.append(sanitized.file)
+                    rewriteFiles.append(sanitized.file)
+                } catch {
+                    try? LocalSecretFailures.recordFailure(kind: .model, id: item.objectId, in: failureFile, now: now)
+                    Logger.model.errorFile("[SmallFiles] Keychain write failed while sanitizing loaded model \(item.objectId); keeping file intact: \(error)")
+                    if sanitized.endpointOriginChanged { mismatchIds.insert(key) }
+                    adoptedItems.append(item)
+                }
+            } else {
+                // Clean on disk: on first load of a legacy Keychain entry without `boundEndpointOrigin`, trust once and bind.
+                if !isReadOnly,
+                   let existingSecret,
+                   existingSecret.boundEndpointOrigin == nil,
+                   sanitized.secretChanged,
+                   let boundSecret = sanitized.secret,
+                   boundSecret.boundEndpointOrigin != nil
+                {
+                    try? store.writeModelSecret(boundSecret, for: item.objectId)
+                }
+                let restored = CloudModelSecretSanitizer.restore(
+                    file: item,
+                    secret: sanitized.secret ?? existingSecret,
+                    allowUnboundOrigin: false,
+                )
+                if restored.originMismatch {
+                    mismatchIds.insert(key)
+                }
+                adoptedItems.append(item)
+            }
+        }
+
+        var adoptedResult = result
+        adoptedResult.items = adoptedItems
+        cloudDataArea.adoptLoad(adoptedResult, areaRootPath: areaPath)
+        cloudDataArea.setEndpointOriginMismatchIds(mismatchIds)
+
+        // Rewrite sanitized `.fdmodel` files cleanly off-main so coordinated I/O never touches the main thread.
+        if !rewriteFiles.isEmpty, !isReadOnly {
+            let box = cloudDataArea
+            for cleanFile in rewriteFiles {
+                let gen = box.recordOptimisticWrite(cleanFile, areaRootPath: areaPath)
+                let modelId = cleanFile.objectId
+                DataAreaQueue.smallFiles(.model).enqueue {
+                    defer { box.clearPendingWrite(id: modelId, generation: gen) }
+                    guard DataAreaRegistry.area(containing: area.rootURL) === area, !area.access.isReadOnly else {
+                        return
+                    }
+                    do {
+                        try SmallFileStore.save(cleanFile, in: area)
+                    } catch {
+                        Logger.model.errorFile("[SmallFiles] cannot rewrite sanitized \(modelId).fdmodel: \(error)")
+                    }
+                }
+            }
+        }
+
         cloudModels.send(scanCloudModels())
         secretStateChangedPublisher.send(())
         LaunchLoadCoordinator.shared.finish(.models)
@@ -319,25 +439,96 @@ extension ModelManager {
         return .available
     }
 
-    func isMissingSecret(forCloudModel identifier: CloudModelIdentifier) -> Bool {
-        cloudModelSecretStatus(for: identifier) != .available
+    static var endpointOriginMismatchMessage: String {
+        String(localized: "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key.")
     }
 
-    /// Plain localized status shown when a model's expected API key is missing on this device (nil when available or keyless).
+    /// Live set of lowercased cloud model IDs whose `.fdmodel` endpoint origin differs from their Keychain-bound origin.
+    var endpointOriginMismatchModelIds: Set<String> {
+        let area = dataAreaForCloudModels
+        cloudDataArea.syncAreaIfNeeded(area)
+        let snapshot = cloudDataArea.snapshot(forAreaPath: area?.rootURL.standardizedFileURL.path)
+        let store = secretStore
+        var mismatched: Set<String> = []
+        for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {
+            let liveSecret = store.readModelSecret(for: file.objectId)
+            let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
+            if restored.originMismatch {
+                mismatched.insert(key)
+            }
+        }
+        cloudDataArea.setEndpointOriginMismatchIds(mismatched)
+        return mismatched
+    }
+
+    /// Live endpoint-origin mismatch details for `identifier`, or `nil` when bound origin matches or no secret is bound.
+    func endpointOriginMismatch(for identifier: CloudModelIdentifier) -> CloudModelOriginMismatch? {
+        let area = dataAreaForCloudModels
+        cloudDataArea.syncAreaIfNeeded(area)
+        let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
+        guard !lookup.isDeleted, let file = lookup.file else { return nil }
+        let liveSecret = secretStore.readModelSecret(for: file.objectId)
+        let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
+        cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: restored.originMismatch)
+        guard restored.originMismatch, let expected = restored.expectedOrigin else { return nil }
+        return CloudModelOriginMismatch(
+            modelId: file.objectId,
+            expectedOrigin: expected,
+            actualOrigin: restored.actualOrigin,
+        )
+    }
+
+    func hasEndpointOriginMismatch(forCloudModel identifier: CloudModelIdentifier) -> Bool {
+        endpointOriginMismatch(for: identifier) != nil
+    }
+
+    /// Confirms an externally changed endpoint origin and re-binds the model's Keychain secret to the current origin.
+    func confirmEndpointOriginChange(for identifier: CloudModelIdentifier) throws {
+        let area = dataAreaForCloudModels
+        cloudDataArea.syncAreaIfNeeded(area)
+        let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
+        guard !lookup.isDeleted, let file = lookup.file else { return }
+        guard var liveSecret = secretStore.readModelSecret(for: file.objectId), !liveSecret.isEmpty else { return }
+        liveSecret.boundEndpointOrigin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: file.endpoint)
+        try secretStore.writeModelSecret(liveSecret, for: file.objectId)
+        if let area {
+            try? LocalSecretFailures.clearFailure(kind: .model, id: file.objectId, in: LocalSecretFailures.fileURL(for: area))
+        }
+        cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: false)
+        cloudModels.send(scanCloudModels())
+        secretStateChangedPublisher.send(())
+    }
+
+    func isMissingSecret(forCloudModel identifier: CloudModelIdentifier) -> Bool {
+        cloudModelSecretStatus(for: identifier) != .available || hasEndpointOriginMismatch(forCloudModel: identifier)
+    }
+
+    /// Plain localized status shown when a model's expected API key is missing on this device or blocked by an
+    /// unconfirmed external endpoint origin change (nil when available or keyless).
     func missingSecretMessage(forCloudModel identifier: CloudModelIdentifier) -> String? {
+        if hasEndpointOriginMismatch(forCloudModel: identifier) {
+            return Self.endpointOriginMismatchMessage
+        }
         switch cloudModelSecretStatus(for: identifier) {
         case .available:
-            nil
+            return nil
         case .missingOnDevice:
-            String(localized: "API key is not on this device yet.")
+            return String(localized: "API key is not on this device yet.")
         case .saveFailed:
-            String(localized: "Please re-enter the API key.")
+            return String(localized: "Please re-enter the API key.")
         }
     }
 
     /// Live Keychain guard invoked immediately before sending any request for `identifier`.
-    /// Refuses sending with empty credentials when a secret is expected and live Keychain returns nil.
+    /// Refuses sending with empty credentials when a secret is expected or when the endpoint origin changed externally.
     func ensureCloudModelSecretAvailable(for identifier: ModelIdentifier) throws {
+        if let mismatch = endpointOriginMismatch(for: identifier) {
+            throw CloudModelSecretError.endpointOriginChanged(
+                expectedOrigin: mismatch.expectedOrigin,
+                actualOrigin: mismatch.actualOrigin,
+                message: Self.endpointOriginMismatchMessage,
+            )
+        }
         if let message = missingSecretMessage(forCloudModel: identifier) {
             throw CloudModelSecretError.missingSecret(message)
         }
@@ -376,11 +567,15 @@ extension ModelManager {
                 mergedByLowerId[key] = row
             }
         }
-        // Data-area `.fdmodel` files override DB rows by objectId and hydrate live from Keychain.
+        // Data-area `.fdmodel` files override DB rows by objectId and hydrate live from Keychain (enforcing origin binding).
+        var mismatchedIds: Set<String> = []
         for (key, file) in snapshot.files where !snapshot.deletedIds.contains(key) {
             let liveSecret = store.readModelSecret(for: file.objectId)
-            mergedByLowerId[key] = file.makeCloudModel(secret: liveSecret)
+            let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
+            if restored.originMismatch { mismatchedIds.insert(key) }
+            mergedByLowerId[key] = restored.model
         }
+        cloudDataArea.setEndpointOriginMismatchIds(mismatchedIds)
         return mergedByLowerId.values.sorted {
             if $0.model_identifier != $1.model_identifier { return $0.model_identifier < $1.model_identifier }
             return $0.objectId < $1.objectId
@@ -402,7 +597,9 @@ extension ModelManager {
                     }
                 }
             }
-            return file.makeCloudModel(secret: liveSecret)
+            let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
+            cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: restored.originMismatch)
+            return restored.model
         }
         guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area) else { return nil }
         return legacyDB.cloudModel(with: identifier)
@@ -421,6 +618,10 @@ extension ModelManager {
         }
         cloudDataArea.syncAreaIfNeeded(area)
 
+        let areaPath = area?.rootURL.standardizedFileURL.path
+        let existingLookup = cloudDataArea.file(for: model.objectId, areaRootPath: areaPath)
+        let existingFile = existingLookup.isDeleted ? nil : existingLookup.file
+
         let now = dateProvider()
         let nowMs = ConversationTimestamp.milliseconds(of: now)
         let previousMs = cloudDataArea.existingModifiedMs(for: model.objectId)
@@ -428,49 +629,81 @@ extension ModelManager {
         model.markModified(now)
         model.update(\.removed, to: false)
 
+        let rawFile = CloudModelFile(cloudModel: model, modifiedMs: modifiedMs, hasSecret: nil, stripSecrets: false)
+        let store = secretStore
+
+        let file: CloudModelFile
         let expectsSecret: Bool
         let secretPayload: ModelSecret?
         let shouldUpdateKeychain: Bool
+        let hasUnsanitizableContent: Bool
+
         switch secretPolicy {
         case .updateFromModel:
-            expectsSecret = CloudModel.expectsSecret(token: model.token, headers: model.headers)
-            secretPayload = (model.token.isEmpty && model.headers.isEmpty)
-                ? nil
-                : ModelSecret(token: model.token, headers: model.headers)
+            let existingSecret = store.readModelSecret(for: model.objectId)
+            let sanitized = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: existingSecret, isInAppEdit: true)
+            file = sanitized.file
+            secretPayload = sanitized.secret
+            expectsSecret = sanitized.file.hasSecret == true
             shouldUpdateKeychain = true
+            hasUnsanitizableContent = sanitized.hasUnsanitizableContent
         case let .preserveExisting(preservedHasSecret):
-            expectsSecret = preservedHasSecret
-            secretPayload = nil
-            shouldUpdateKeychain = false
+            let sanitized = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: nil, isInAppEdit: false)
+            if sanitized.didExtractSecrets {
+                // Plaintext credentials were introduced during an edit: never write them to disk; move to Keychain.
+                let existingSecret = store.readModelSecret(for: model.objectId)
+                let merged = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: existingSecret, isInAppEdit: false)
+                var mergedSecret = merged.secret
+                if mergedSecret?.expectsSecret == true {
+                    mergedSecret?.boundEndpointOrigin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: merged.file.endpoint)
+                }
+                file = merged.file
+                secretPayload = mergedSecret
+                expectsSecret = merged.file.hasSecret == true || preservedHasSecret
+                shouldUpdateKeychain = true
+                hasUnsanitizableContent = merged.hasUnsanitizableContent
+            } else {
+                var preservedFile = sanitized.file
+                preservedFile.hasSecret = preservedHasSecret
+                file = preservedFile
+                secretPayload = nil
+                expectsSecret = preservedHasSecret
+                shouldUpdateKeychain = false
+                hasUnsanitizableContent = sanitized.hasUnsanitizableContent
+            }
         }
 
-        let store = secretStore
-        // When the data area is already resolved (and confirmed writable above), persist Keychain synchronously so
-        // immediate reads see the updated credentials; while still `.opening`, wait until targetArea is verified writable.
+        // Write Keychain FIRST when the data area is already resolved (and confirmed writable above).
+        // If Keychain write fails on an existing model, NEVER overwrite/destroy the user's existing config!
         if shouldUpdateKeychain, let area {
             var keychainWriteFailed = false
             do {
                 try store.writeModelSecret(secretPayload, for: model.objectId)
             } catch {
-                keychainWriteFailed = expectsSecret
+                keychainWriteFailed = expectsSecret || (secretPayload != nil)
                 Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(model.objectId): \(error)")
             }
 
             let failureFile = LocalSecretFailures.fileURL(for: area)
             if keychainWriteFailed {
                 try? LocalSecretFailures.recordFailure(kind: .model, id: model.objectId, in: failureFile, now: now)
+                if existingFile != nil || hasUnsanitizableContent {
+                    secretStateChangedPublisher.send(())
+                    return
+                }
             } else {
                 try? LocalSecretFailures.clearFailure(kind: .model, id: model.objectId, in: failureFile)
+                cloudDataArea.updateEndpointOriginMismatch(id: model.objectId, isMismatched: false)
             }
         }
 
-        let file = CloudModelFile(cloudModel: model, modifiedMs: modifiedMs, hasSecret: expectsSecret, stripSecrets: true)
-        let writeGen = cloudDataArea.recordOptimisticWrite(file, areaRootPath: area?.rootURL.standardizedFileURL.path)
+        let writeGen = cloudDataArea.recordOptimisticWrite(file, areaRootPath: areaPath)
         cloudModels.send(scanCloudModels())
         secretStateChangedPublisher.send(())
 
         let capturedArea = area
         let modelId = file.objectId
+        let hadExistingFile = existingFile != nil
         let box = cloudDataArea
         final class WeakModelManager: @unchecked Sendable {
             weak var value: ModelManager?
@@ -505,14 +738,23 @@ extension ModelManager {
                 do {
                     try store.writeModelSecret(secretPayload, for: modelId)
                 } catch {
-                    keychainWriteFailed = expectsSecret
+                    keychainWriteFailed = expectsSecret || (secretPayload != nil)
                     Logger.model.errorFile("[SmallFiles] failed to write Keychain secret for model \(modelId): \(error)")
                 }
                 let failureFile = LocalSecretFailures.fileURL(for: targetArea)
                 if keychainWriteFailed {
                     try? LocalSecretFailures.recordFailure(kind: .model, id: modelId, in: failureFile, now: now)
+                    if hadExistingFile || hasUnsanitizableContent {
+                        box.clearPendingWrite(id: modelId, generation: writeGen)
+                        let refreshed = SmallFileStore.loadAll(CloudModelFile.self, in: targetArea)
+                        DispatchQueue.main.async {
+                            weakManager.value?.adoptDataAreaLoad(refreshed, for: targetArea)
+                        }
+                        return
+                    }
                 } else {
                     try? LocalSecretFailures.clearFailure(kind: .model, id: modelId, in: failureFile)
+                    box.updateEndpointOriginMismatch(id: modelId, isMismatched: false)
                 }
             }
             do {
@@ -552,6 +794,7 @@ extension ModelManager {
 
         let existing: CloudModel
         let liveSecret: ModelSecret?
+        let hadOriginMismatch: Bool
         if let file = lookup.file {
             liveSecret = secretStore.readModelSecret(for: file.objectId)
             if let liveSecret, !liveSecret.isEmpty, let area {
@@ -562,32 +805,59 @@ extension ModelManager {
                     }
                 }
             }
-            existing = file.makeCloudModel(secret: liveSecret)
+            let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
+            existing = restored.model
+            hadOriginMismatch = restored.originMismatch
         } else {
             guard DataAreaMigrationCoordinator.shared.shouldOverlayLegacySmallFiles(for: area),
                   let row = legacyDB.cloudModel(with: identifier)
             else { return }
             liveSecret = nil
             existing = row
+            hadOriginMismatch = false
         }
 
         var editable = existing.clone()
         block(&editable)
 
         let sameObjectId = editable.objectId.lowercased() == existing.objectId.lowercased()
-        let secretFieldsChanged = editable.token != existing.token || editable.headers != existing.headers
+        let tokenOrHeadersChanged = editable.token != existing.token || editable.headers != existing.headers
+        let endpointOrBodyChanged = editable.endpoint != existing.endpoint
+            || editable.model_list_endpoint != existing.model_list_endpoint
+            || editable.bodyFields != existing.bodyFields
+        let secretFieldsChanged = tokenOrHeadersChanged || endpointOrBodyChanged
+        let editableHasPlaintext = CloudModelSecretSanitizer.hasPlaintextSecrets(
+            in: CloudModelFile(cloudModel: editable, stripSecrets: false),
+        )
+
         let secretPolicy: SmallFileSecretSavePolicy
-        if sameObjectId, !updatesSecrets, !secretFieldsChanged, let existingFile = lookup.file {
+        if !sameObjectId || updatesSecrets {
+            secretPolicy = .updateFromModel
+        } else if hadOriginMismatch {
+            // Never clobber an existing Keychain secret just because origin mismatch withheld hydration during edit.
+            if editableHasPlaintext {
+                secretPolicy = .updateFromModel
+            } else {
+                secretPolicy = .preserveExisting(hasSecret: lookup.file?.hasSecret == true || liveSecret?.expectsSecret == true)
+            }
+        } else if let existingFile = lookup.file {
             let hasLocalFailure: Bool = if let area {
                 LocalSecretFailures.hasFailure(kind: .model, id: existing.objectId, in: LocalSecretFailures.fileURL(for: area))
             } else {
                 false
             }
             let liveKeychainMissing = liveSecret == nil || liveSecret?.isEmpty == true
-            if liveKeychainMissing {
+            if !secretFieldsChanged {
+                if liveKeychainMissing {
+                    secretPolicy = .preserveExisting(hasSecret: existingFile.hasSecret == true || hasLocalFailure)
+                } else {
+                    secretPolicy = .preserveExisting(hasSecret: liveSecret?.expectsSecret == true)
+                }
+            } else if liveKeychainMissing, !tokenOrHeadersChanged, !editableHasPlaintext {
+                // Editing endpoint/body without pasting secrets on a device before Keychain arrived: keep remote Keychain intact.
                 secretPolicy = .preserveExisting(hasSecret: existingFile.hasSecret == true || hasLocalFailure)
             } else {
-                secretPolicy = .preserveExisting(hasSecret: CloudModel.expectsSecret(token: editable.token, headers: editable.headers))
+                secretPolicy = .updateFromModel
             }
         } else {
             secretPolicy = .updateFromModel

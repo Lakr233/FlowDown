@@ -178,14 +178,26 @@ enum PublicFolder {
         }
     }
 
-    /// Copies each of `items` into the Exports folder of every one of `roots`, under the same name in each.
-    /// Returns what was written.
+    /// Credential-bearing configuration exports (`.fdmodel`, `.fdmcp`) carry plaintext credentials by design and must
+    /// NEVER be duplicated into public `Exports` folders (local Files or iCloud Drive).
+    static func shouldExcludeFromPublicExports(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == SmallFileKind.model.fileExtension || ext == SmallFileKind.mcp.fileExtension {
+            return true
+        }
+        return false
+    }
+
+    /// Copies each eligible item in `items` into the Exports folder of every one of `roots`, under the same name in each.
+    /// Excludes credential-bearing `.fdmodel` and `.fdmcp` exports. Returns what was written.
     @discardableResult
     static func saveExport(_ items: [URL], into roots: [URL], fileManager: FileManager = .default) -> [URL] {
+        let allowedItems = items.filter { !shouldExcludeFromPublicExports($0) }
+        guard !allowedItems.isEmpty else { return [] }
         let exports = folders(.exports, in: roots, fileManager: fileManager)
         guard !exports.isEmpty else { return [] }
         var written: [URL] = []
-        for item in items {
+        for item in allowedItems {
             let name = uniqueName(for: item.lastPathComponent, in: exports) { fileManager.fileExists(atPath: $0.path) }
             for folder in exports {
                 do { try written.append(copy(item, named: name, into: folder, fileManager: fileManager)) } catch {
@@ -309,8 +321,10 @@ enum PublicFolder {
     /// A copy of what an export hands to the share sheet, kept in Exports: always in the local folder (iPhone and
     /// iPad), and in iCloud Drive too when it is on. The items are linked (or copied) into a staging folder first, at
     /// once, so the share sheet can move or delete its own files whenever it likes.
+    /// Excludes credential-bearing `.fdmodel` and `.fdmcp` exports so plaintext API keys never land in public folders.
     static func saveExportCopies(of items: [URL]) {
-        guard savesAnything, !items.isEmpty else { return }
+        let allowedItems = items.filter { !shouldExcludeFromPublicExports($0) }
+        guard savesAnything, !allowedItems.isEmpty else { return }
         let staging = disposableResourcesDir
             .appendingPathComponent("PublicExports", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -318,7 +332,7 @@ enum PublicFolder {
         var staged: [URL] = []
         do {
             try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
-            for item in items {
+            for item in allowedItems {
                 let target = staging.appendingPathComponent(item.lastPathComponent)
                 do { try fileManager.linkItem(at: item, to: target) } catch { try fileManager.copyItem(at: item, to: target) }
                 staged.append(target)
