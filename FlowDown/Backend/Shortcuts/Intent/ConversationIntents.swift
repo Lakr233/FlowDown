@@ -354,7 +354,7 @@ struct GetLatestConversationDetailsIntent: AppIntent {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
         await ConversationManager.shared.conversationFilesListed()
         let latest = try await MainActor.run { () -> Conversation in
-            guard let found = ConversationManager.shared.conversations.value.values.first else {
+            guard let found = ConversationManager.shared.usableConversations.first else {
                 throw ShortcutUtilitiesError.conversationNotFound
             }
             return found

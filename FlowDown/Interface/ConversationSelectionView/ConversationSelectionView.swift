@@ -41,6 +41,23 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
     /// The conversations behind the rows last applied, so rows kept during a listing or transition still draw their
     /// title and icon while the manager's list is being rebuilt.
     private(set) var listedConversations: [Conversation.ID: Conversation] = [:]
+    /// What each listed row last showed: only a row that shows something else is configured again.
+    private var shownRows: [Conversation.ID: RowContent] = [:]
+    /// The rows configured again by the last update (tests).
+    private(set) var lastReconfiguredIDs: [Conversation.ID] = []
+
+    struct RowContent: Equatable {
+        let title: String
+        let icon: Data
+        let status: SidebarConversationRowStatus?
+
+        @MainActor
+        init(_ conversation: Conversation) {
+            title = conversation.title
+            icon = conversation.icon
+            status = SidebarConversationRowStatus.current(for: conversation.id)
+        }
+    }
 
     enum ListRefresh: Equatable {
         /// Keep the rows on screen untouched (a listing or transition is running and rows are already shown).
@@ -217,6 +234,7 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             if Self.autoCreatesInitialConversationWhenEmpty {
                 _ = ConversationManager.shared.initialConversation()
             } else if dataSource.snapshot().numberOfItems > 0 {
+                shownRows.removeAll()
                 dataSource.apply(NSDiffableDataSourceSnapshot(), animatingDifferences: false)
             }
             return
@@ -239,26 +257,31 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             }
         }
         var dateSections: [Date] = []
+        var sectionByID: [Conversation.ID: Date] = [:]
         for (sectionDate, ids) in sectionEntries {
             snapshot.appendSections([sectionDate])
             snapshot.appendItems(ids, toSection: sectionDate)
+            for id in ids { sectionByID[id] = sectionDate }
             if sectionDate != Self.favoriteSectionDate {
                 dateSections.append(sectionDate)
             }
         }
+        var reloadedSections: Set<Date> = []
         if dataSource.snapshot().sectionIdentifiers.count == 1, dateSections.count > 1 {
             snapshot.reloadSections(dateSections)
+            reloadedSections = Set(dateSections)
+        }
+        let rows = byID.mapValues(RowContent.init)
+        let changedIDs = orderedIDs.filter { id in shownRows[id].map { $0 != rows[id] } ?? false }
+        shownRows = rows
+        lastReconfiguredIDs = changedIDs
+        let toReconfigure = reloadedSections.isEmpty ? changedIDs : changedIDs.filter { id in
+            sectionByID[id].map { !reloadedSections.contains($0) } ?? true
+        }
+        if !toReconfigure.isEmpty {
+            snapshot.reconfigureItems(toReconfigure)
         }
         dataSource.apply(snapshot, animatingDifferences: true)
-
-        Task { @MainActor [weak self] in
-            guard let self, !menuHost.isShowingContextMenu else { return }
-            var current = dataSource.snapshot()
-            let visibleIDs = (tableView.indexPathsForVisibleRows ?? []).compactMap { self.dataSource.itemIdentifier(for: $0) }
-            guard !visibleIDs.isEmpty else { return }
-            current.reconfigureItems(visibleIDs)
-            dataSource.apply(current, animatingDifferences: true)
-        }
     }
 
     static func replacementSelection(for selected: Conversation.ID?, displayed: [Conversation.ID], isAvailable: (Conversation.ID) -> Bool) -> Conversation.ID? {
@@ -542,7 +565,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             conversationIdentifier = conv?.id
             titleLabel.text = conv?.title
             apply(status: status)
-            if status == .downloading, conv?.icon.isEmpty ?? true {
+            if case .problem = status {
+                iconView.image = UIImage(systemName: "doc.text")
+            } else if status == .downloading, conv?.icon.isEmpty ?? true {
                 iconView.image = UIImage(systemName: "icloud.and.arrow.down")
             } else {
                 iconView.image = conv?.interfaceImage ?? UIImage(systemName: "doc.text")

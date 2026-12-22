@@ -13,7 +13,7 @@ extension ConversationManager {
     /// Duplicate on the 6.0 data-area path: the copy gets no legacy database row, and is made on the queues without
     /// the main thread waiting (`duplicateConversationInDataArea`).
     func duplicateConversationFile(identifier: Conversation.ID) -> FileDuplicate {
-        guard let source = conversation(identifier: identifier) else { return .failed }
+        guard ConversationIndex.packageProblem(ofRowId: identifier) == nil, let source = conversation(identifier: identifier) else { return .failed }
         let root: URL
         switch FDConvSession.rootState() {
         case let .ready(known): root = known
@@ -55,6 +55,8 @@ extension ConversationManager {
     /// without blocking the main thread (`deleteConversationInDataArea`). A session that is not open is not made for it;
     /// a send still running in it is stopped with its file closed first so it writes nothing more there.
     func deleteConversationAndFile(identifier: Conversation.ID) {
+        // A damaged or duplicate package is never removed by the app: it may hold the only copy of something.
+        guard ConversationIndex.packageProblem(ofRowId: identifier) == nil else { return }
         // Never waits for the data area: capture the creation time before clearing `files`, immediately stop and
         // invalidate any session, and finish deleting the package once the folder is known.
         if isOpeningDataArea {

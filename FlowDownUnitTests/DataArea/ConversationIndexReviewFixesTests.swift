@@ -935,7 +935,7 @@ struct ConversationIndexReviewFixesTests {
             // ConversationIndexReconciler stop cleanly in `deinit` without explicit `stop()`.
             do {
                 let tempLocalScanner = LocalDirectoryPackageScanner(area: area)
-                tempLocalScanner.start { _ in }
+                tempLocalScanner.start(onUpdate: { _ in }, onDelta: { _ in })
                 let tempUbiquitousScanner = UbiquitousMetadataPackageScanner(area: area)
                 _ = tempUbiquitousScanner.makeMetadataQuery()
                 let tempReconciler = ConversationIndexReconciler(area: area, index: index, scanner: ConversationIndexTests.FakeScanner())

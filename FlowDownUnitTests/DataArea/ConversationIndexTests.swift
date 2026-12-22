@@ -19,6 +19,7 @@ struct ConversationIndexTests {
         private let lock = NSLock()
         private var current: DataAreaDiscovery
         private var onUpdate: (@Sendable (DataAreaDiscovery) -> Void)?
+        private var onDelta: (@Sendable (DataAreaDelta) -> Void)?
         private var stopped = false
 
         init(_ initial: DataAreaDiscovery = DataAreaDiscovery()) {
@@ -27,10 +28,11 @@ struct ConversationIndexTests {
 
         func scan() -> DataAreaDiscovery { lock.withLock { current } }
 
-        func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void) {
+        func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta: @escaping @Sendable (DataAreaDelta) -> Void) {
             let discovery = lock.withLock { () -> DataAreaDiscovery? in
                 guard !stopped else { return nil }
                 self.onUpdate = onUpdate
+                self.onDelta = onDelta
                 return current
             }
             if let discovery { onUpdate(discovery) }
@@ -39,6 +41,11 @@ struct ConversationIndexTests {
         func triggerScan() {
             let (cb, discovery) = lock.withLock { (stopped ? nil : onUpdate, current) }
             cb?(discovery)
+        }
+
+        /// One update of the listing; `scan()` keeps answering with the last whole one.
+        func push(_ delta: DataAreaDelta) {
+            lock.withLock { stopped ? nil : onDelta }?(delta)
         }
 
         func push(_ discovery: DataAreaDiscovery) {
@@ -267,7 +274,7 @@ struct ConversationIndexTests {
             reconciler.start(
                 initialFullBuild: true,
                 onInitialBatch: { entries, _ in updates.add(entries) },
-                onChange: { entries, _, _ in updates.add(entries) },
+                onChange: { _ in updates.add((try? index.allEntries()) ?? []) },
             )
             defer {
                 reconciler.stopAndWait()

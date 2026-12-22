@@ -450,7 +450,7 @@ struct ConversationListingLagTests {
         try await Self.withReconciler("lag-rebuild") { area, _, reconciler in
             let items = try (0 ..< 4).map { try Self.write("Month \($0)", ms: F.creationMs - Int64($0) * 40 * 86_400_000, area: area) }
             let published = DataAreaNotes<Set<String>>()
-            reconciler.start(initialFullBuild: false, onChange: { entries, _, _ in published.add(Set(entries.map(\.id))) })
+            reconciler.start(initialFullBuild: false, onChange: { published.add(Set($0.upserted.map(\.id))) })
             await reconciler.drain()
             await reconciler.drain()
             reconciler.reconcile(discovery: Self.disk(area), progressive: true)
