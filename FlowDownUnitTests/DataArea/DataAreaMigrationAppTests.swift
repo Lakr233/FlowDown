@@ -1080,6 +1080,16 @@ struct DataAreaMigrationAppTests {
 
                 // Launch 2: iCloud answers. No migration page needed (decision stays `.notNeeded`), no tap.
                 puller.goOnline()
+                // Holds the first item the pull brought, so the test can look at the footer before anything is merged.
+                let mergeGate = DispatchSemaphore(value: 0)
+                let mergeHeld = OSAllocatedUnfairLock(initialState: false)
+                DataAreaMigrationCoordinator.shared.beforeItemHook = { _, _ in
+                    let isFirst = mergeHeld.withLock { held -> Bool in
+                        defer { held = true }
+                        return !held
+                    }
+                    if isFirst { _ = mergeGate.wait(timeout: .now() + 20) }
+                }
                 let sidebar = Sidebar()
                 sidebar.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
                 sidebar.layoutIfNeeded()
@@ -1101,8 +1111,22 @@ struct DataAreaMigrationAppTests {
                 }
                 #expect(statusView.display?.tapAction == .showMigrationProgress)
 
-                // The pull ends -> its conversations and deletions are migrated automatically.
+                // The pull ends -> the footer stops saying so right away, before anything it brought is merged and long
+                // before the index is drained.
                 puller.release()
+                do {
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { mergeHeld.withLock { $0 } }
+                    try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                        DataAreaMigrationCoordinator.shared.progress.value.phase != .pullingLegacyCloud
+                            && (statusView.isHidden || statusView.label.text != String(localized: "Reading previous iCloud history"))
+                    }
+                } catch {
+                    mergeGate.signal()
+                    throw error
+                }
+                mergeGate.signal()
+
+                // Its conversations and deletions are migrated automatically.
                 await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
                 await DataAreaQueue.drainAllQueues()
                 ConversationManager.shared.scanAll()

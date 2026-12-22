@@ -77,7 +77,10 @@ public struct MigrationState: Codable, Equatable, Sendable {
     public var smallFilesCompleted: Bool
     public var conversationsCompleted: Bool
     public var pendingLegacyCloudPull: Bool
+    /// The legacy CloudKit history was read to its end AND merged. From then on only the person starts a pull.
     public var legacyPullCompletedOnce: Bool
+    /// When that happened; `nil` when it was before this was recorded.
+    public var legacyPullCompletedAtMs: Int64?
     public var legacyPullChangeToken: Data?
     /// `"<kind>:<lowerId>" -> source modifiedMs` for verified small files (and tombstones).
     public var completedSmallFiles: [String: Int64]
@@ -93,6 +96,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         conversationsCompleted: Bool = false,
         pendingLegacyCloudPull: Bool = false,
         legacyPullCompletedOnce: Bool = false,
+        legacyPullCompletedAtMs: Int64? = nil,
         legacyPullChangeToken: Data? = nil,
         completedSmallFiles: [String: Int64] = [:],
         completedConversations: [String: Int64] = [:],
@@ -104,6 +108,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         self.conversationsCompleted = conversationsCompleted
         self.pendingLegacyCloudPull = pendingLegacyCloudPull
         self.legacyPullCompletedOnce = legacyPullCompletedOnce
+        self.legacyPullCompletedAtMs = legacyPullCompletedAtMs
         self.legacyPullChangeToken = legacyPullChangeToken
         self.completedSmallFiles = completedSmallFiles
         self.completedConversations = completedConversations
@@ -139,6 +144,13 @@ public struct MigrationState: Codable, Equatable, Sendable {
         maxAutoRetryAttempts: Int = DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
     ) -> Bool {
         failedItems.values.contains { $0.kind != .conversation && $0.attempts < maxAutoRetryAttempts }
+    }
+
+    /// Log line for a launch that does not read the legacy CloudKit history because that is already done.
+    public var legacyPullSkippedLogLine: String {
+        let date = legacyPullCompletedAtMs
+            .map { Date(millisecondsSince1970: $0).formatted(.iso8601) } ?? "an unrecorded date"
+        return "[MigrationPull] skipped: already completed at \(date)"
     }
 
     /// Returns whether this state's completion flags apply to `areaIdentity`.
@@ -212,6 +224,9 @@ public enum MigrationStateStore {
                 current.conversationsCompleted = current.conversationsCompleted || snapshot.conversationsCompleted
                 current.pendingLegacyCloudPull = snapshot.pendingLegacyCloudPull
                 current.legacyPullCompletedOnce = current.legacyPullCompletedOnce || snapshot.legacyPullCompletedOnce
+                if let completedAt = snapshot.legacyPullCompletedAtMs {
+                    current.legacyPullCompletedAtMs = max(current.legacyPullCompletedAtMs ?? .min, completedAt)
+                }
                 if let token = snapshot.legacyPullChangeToken {
                     current.legacyPullChangeToken = token
                 }

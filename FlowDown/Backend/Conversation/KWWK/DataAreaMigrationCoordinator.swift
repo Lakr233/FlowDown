@@ -269,12 +269,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
     /// Whether `state` shows conversations already migrated for `areaIdentity` while the previous (5.x) iCloud history
     /// has not been pulled and merged yet: a deferred or never-finished legacy CloudKit pull. Launch then runs the
-    /// read-only pull again and migrates the conversations and deletions it brings into the data area. The merge is
-    /// idempotent (packages merge by record id, deletion markers always win, `Objects.db` and CloudKit stay untouched)
-    /// and the flags it clears (`pendingLegacyCloudPull`, `legacyPullCompletedOnce`) make it run only until it succeeds.
+    /// read-only pull, from where the last one stopped, and migrates the conversations and deletions it brings into the
+    /// data area. The merge is idempotent (packages merge by record id, deletion markers always win, `Objects.db` and
+    /// CloudKit stay untouched). Once a pull was merged (`legacyPullCompletedOnce`) it is never due again.
     static func needsLegacyHistoryCatchUp(state: MigrationState, areaIdentity: String, syncEnabled: Bool) -> Bool {
-        guard state.matchesAreaIdentity(areaIdentity), state.conversationsCompleted else { return false }
-        return state.pendingLegacyCloudPull || (syncEnabled && !state.legacyPullCompletedOnce)
+        guard state.matchesAreaIdentity(areaIdentity), state.conversationsCompleted, !state.legacyPullCompletedOnce else {
+            return false
+        }
+        return state.pendingLegacyCloudPull || syncEnabled
     }
 
     /// True while launch is paused at Page 1 (`MigrationIntroPage`) waiting for the user to tap "Continue".
@@ -572,6 +574,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             Logger.app.infoFile("[Migration] previous iCloud history not merged yet; running catch-up pull and migration")
         }
         guard needsWork else {
+            if !config.skipLegacyCloudPull, diskState.legacyPullCompletedOnce {
+                Logger.syncEngine.infoFile(diskState.legacyPullSkippedLogLine)
+            }
             closeLegacyReaderIfMigrationComplete(diskState, for: area)
             let doneCount = diskState.matchesAreaIdentity(area.identity) ? diskState.completedConversations.count : 0
             state.withLock { $0.updatedConversationCount = doneCount }

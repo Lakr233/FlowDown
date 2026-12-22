@@ -185,8 +185,16 @@ struct DataControlLegacyDataTests {
     func catchUpPendingKeepsDeletionUnavailable() {
         var persisted = Self.completedPersisted
 
-        // Pull deferred: catch-up pending on next launch.
+        // A rerun the person started was deferred after an earlier pull completed: only the person runs it again, and
+        // old data stays until then.
         persisted.state?.pendingLegacyCloudPull = true
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+            state: persisted.state!, areaIdentity: Self.areaIdentity, syncEnabled: true,
+        ))
+
+        // First pull deferred: catch-up pending on next launch.
+        persisted.state?.legacyPullCompletedOnce = false
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
         #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
             state: persisted.state!, areaIdentity: Self.areaIdentity, syncEnabled: true,
