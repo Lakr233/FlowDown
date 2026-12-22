@@ -27,8 +27,8 @@ struct ConversationDownloadRequestTests {
         private var requested: [String] = []
         private var requestError: Error?
 
-        func set(_ url: URL, _ item: DataAreaItemStatus, failure: String? = nil) {
-            lock.withLock { statuses[url.lastPathComponent] = UbiquitousDownloadStatus(item: item, failure: failure) }
+        func set(_ url: URL, _ item: DataAreaItemStatus, failure: String? = nil, readError: String? = nil) {
+            lock.withLock { statuses[url.lastPathComponent] = UbiquitousDownloadStatus(item: item, failure: failure, readError: readError) }
         }
 
         func failRequests(with error: Error?) { lock.withLock { requestError = error } }
@@ -254,6 +254,182 @@ struct ConversationDownloadRequestTests {
             downloads.set(snapshots[2].packageURL, .downloaded)
             requester.tick()
             #expect(downloads.count(snapshots[0].packageURL) == 2, "asked for again on a later pass")
+        }
+    }
+
+    // MARK: Stalled Downloads
+
+    /// While an opened conversation is waited for, the background still asks for three packages at a time, and one that
+    /// stays away gives its place to the next after 45 s instead of 120 s.
+    @Test
+    func `three background requests run beside the opened conversation and rotate after 45 s`() {
+        let downloads = FakeDownloads()
+        let clock = Clock()
+        let requester = ConversationDownloadRequester(downloads: downloads, now: { clock.now }, autoTick: false, label: "test.downloads.\(UUID().uuidString)")
+        let packages = Self.packages(8)
+        let opened = URL(fileURLWithPath: "/fake/Conversations/2025-01/2025-01-02/09-00-00-opened.fdconv", isDirectory: true)
+
+        requester.requestOpened(opened, conversationId: "opened")
+        requester.enqueueBackground(packages)
+        requester.waitUntilIdle()
+        #expect(downloads.requests == [opened.lastPathComponent] + packages.prefix(3).map(\.lastPathComponent))
+
+        clock.advance(44)
+        requester.requestOpened(opened)
+        requester.tick()
+        #expect(downloads.count(packages[3]) == 0, "not yet")
+        clock.advance(2)
+        requester.requestOpened(opened)
+        requester.tick()
+        #expect(packages[3 ..< 6].allSatisfy { downloads.count($0) == 1 }, "the next three after 45 s")
+        #expect(requester.backgroundInFlight.count == 3)
+        #expect(requester.backgroundPending == Array(packages[6...]) + requester.backgroundPending.suffix(3), "those still away wait behind the others")
+        #expect(Set(requester.backgroundPending.suffix(3)) == Set(packages.prefix(3)))
+    }
+
+    /// A newer package found later goes before the older ones still in line.
+    @Test
+    func `a newer package goes ahead of older ones in line`() {
+        let downloads = FakeDownloads()
+        let requester = Self.requester(downloads, Clock(), maxBackground: 1)
+        let packages = Self.packages(5)
+        requester.enqueueBackground(Array(packages[2...]))
+        requester.waitUntilIdle()
+        requester.enqueueBackground(packages)
+        requester.waitUntilIdle()
+        #expect(requester.backgroundInFlight == [packages[2]])
+        #expect(requester.backgroundPending == [packages[0], packages[1], packages[3], packages[4]])
+    }
+
+    /// A package whose state cannot be read three times in a row has failed, with the reason; one good read clears it.
+    @Test
+    func `unreadable download state counts as a failure after three looks`() {
+        let downloads = FakeDownloads()
+        let clock = Clock()
+        let requester = Self.requester(downloads, clock)
+        let opened = Self.packages(1)[0]
+        downloads.set(opened, .notDownloaded, readError: "Permission denied.")
+        #expect(requester.requestOpened(opened).failure == nil)
+        #expect(requester.requestOpened(opened).failure == nil)
+        #expect(requester.requestOpened(opened).failure == "Permission denied.")
+        #expect(requester.lastFailure(for: opened) == "Permission denied.")
+        downloads.set(opened, .notDownloaded)
+        clock.advance(11)
+        #expect(requester.requestOpened(opened).failure == nil)
+        #expect(requester.lastFailure(for: opened) == nil)
+    }
+
+    /// The folder of a package can be here without its files: each file that is not here is asked for by its real name,
+    /// beside the package. One with no folder yet is asked for alone.
+    @Test
+    func `a request asks for the package and each file in it that is not here`() throws {
+        try DataAreaSandbox.with("download-children") { sandbox in
+            let notes = DataAreaNotes<String>()
+            let area = try ConvArea.iCloudArea(sandbox, downloads: notes)
+            let downloads = DataAreaPackageDownloads(area: area)
+            let package = try F.package(id: F.newId(), entries: ["m1"], attachments: ["here.png": Data([1])], root: area.conversationsURL)
+            let jsonl = ConversationPackage.jsonlURL(package: package)
+            let attachments = package.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
+            try FileManager.default.removeItem(at: jsonl)
+            try F.placeholder(for: jsonl)
+            try F.placeholder(for: attachments.appendingPathComponent("away.png"))
+
+            #expect(downloads.downloadStatus(of: package).item == .notDownloaded)
+            try downloads.startDownloading(package)
+            #expect(notes.all == [package.lastPathComponent, jsonl.lastPathComponent, "away.png"])
+            #expect(downloads.downloadDetails(of: package).contains("conversation.jsonl [placeholder]"))
+
+            let away = ConversationPackage.packageURL(root: area.conversationsURL, conversationId: F.newId(), creationMilliseconds: F.creationMs + 5000)
+            try F.placeholder(for: away)
+            try downloads.startDownloading(away)
+            #expect(notes.all.count == 4 && notes.all.last == away.lastPathComponent)
+        }
+    }
+
+    /// The folder is here and asking for it goes through, but its jsonl is refused: that is a failure, not "downloading".
+    @Test
+    func `a refused jsonl request is a failure`() throws {
+        try DataAreaSandbox.with("download-jsonl-refused") { sandbox in
+            let area = ICloudDataArea(
+                rootURL: sandbox.container.appendingPathComponent("FlowDown", isDirectory: true), identity: "icloud-refused", versions: FakeVersionProvider(),
+                download: { url in
+                    guard url.lastPathComponent == ConversationFileFormat.jsonlFileName else { return }
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSUbiquitousFileUnavailableError, userInfo: [NSLocalizedDescriptionKey: "Refused."])
+                },
+            )
+            let package = try F.package(id: F.newId(), entries: ["m1"], root: area.conversationsURL)
+            let jsonl = ConversationPackage.jsonlURL(package: package)
+            try FileManager.default.removeItem(at: jsonl)
+            try F.placeholder(for: jsonl)
+            let requester = ConversationDownloadRequester(downloads: DataAreaPackageDownloads(area: area), autoTick: false, label: "test.downloads.\(UUID().uuidString)")
+            #expect(requester.requestOpened(package).failure == "Refused.")
+        }
+    }
+
+    /// The error the metadata query reports for a package or its jsonl reaches the requester as its failure, and clears
+    /// once the query no longer reports it. A directory scan, which does not look, changes nothing.
+    @Test
+    func `metadata download errors are failures until they are no longer reported`() throws {
+        try DataAreaSandbox.with("download-metadata-error") { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let index = try ConversationIndex(fileURL: sandbox.folder.appendingPathComponent("index.sqlite"), rootIdentity: area.identity)
+            let requester = Self.requester(FakeDownloads(), Clock())
+            let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: ConversationIndexTests.FakeScanner(), downloadRequester: requester)
+            defer { reconciler.stopAndWait() }
+            let failing = ConversationPackage.packageURL(root: area.conversationsURL, conversationId: F.newId(), creationMilliseconds: F.creationMs)
+            let here = try F.package(id: F.newId(), entries: ["m1"], root: area.conversationsURL, creationMs: F.creationMs + 5000)
+            let error = NSError(domain: NSCocoaErrorDomain, code: NSUbiquitousFileUnavailableError, userInfo: [NSLocalizedDescriptionKey: "The server is busy."])
+            func discovery(_ error: Error?) -> DataAreaDiscovery {
+                UbiquitousMetadataPackageScanner.discovery(
+                    from: [
+                        .init(url: failing, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded, downloadingError: error),
+                        .init(url: here, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent, downloadingError: error),
+                    ],
+                    conversationsURL: area.conversationsURL, deletedURL: area.deletedURL,
+                )
+            }
+
+            #expect(discovery(error).downloadFailures?.count == 1, "only the package that is not here")
+            reconciler.reconcile(discovery: discovery(error))
+            requester.waitUntilIdle()
+            #expect(requester.lastFailure(for: failing) == "The server is busy.")
+            #expect(requester.lastFailure(for: here) == nil)
+
+            var scan = discovery(nil)
+            scan.downloadFailures = nil
+            reconciler.reconcile(discovery: scan)
+            #expect(requester.lastFailure(for: failing) == "The server is busy.")
+
+            reconciler.reconcile(discovery: discovery(nil))
+            #expect(requester.lastFailure(for: failing) == nil)
+        }
+    }
+
+    /// On a warm launch the packages the cached index lists as not here are asked for before the clean-up and the first
+    /// listing, newest first and a few at a time.
+    @Test
+    func `a warm launch asks for the packages of the cached index before any scan`() throws {
+        try DataAreaSandbox.with("download-warm") { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let index = try ConversationIndex(fileURL: sandbox.folder.appendingPathComponent("index.sqlite"), rootIdentity: area.identity)
+            for (number, isHere) in [false, true, false, false].enumerated() {
+                let path = "2026-12/2026-12-0\(number + 1)/08-00-00-pkg\(number).fdconv"
+                try index.upsert(
+                    ConversationIndexEntry(id: ConversationIndex.placeholderId(forPackagePath: path), packagePath: path, createdMs: F.creationMs + Int64(number), isDownloaded: isHere),
+                    messages: nil, replaceFTS: false,
+                )
+            }
+            let downloads = FakeDownloads()
+            let requester = Self.requester(downloads, Clock(), maxBackground: 2)
+            let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: ConversationIndexTests.FakeScanner(), downloadRequester: requester)
+            let beforeScan = DataAreaNotes<[String]>()
+            reconciler.start(initialFullBuild: false, beforeFirstScan: {
+                requester.waitUntilIdle()
+                beforeScan.add(downloads.requests)
+            })
+            reconciler.reconcile(discovery: DataAreaDiscovery())
+            reconciler.stopAndWait()
+            #expect(beforeScan.all == [["08-00-00-pkg3.fdconv", "08-00-00-pkg2.fdconv"]])
         }
     }
 

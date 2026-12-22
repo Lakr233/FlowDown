@@ -11,8 +11,8 @@ import os
 /// - Not-downloaded packages appear with their creation date (parsed from the package path) or preserved metadata if
 ///   previously indexed and evicted; once downloaded, any pending local edits in `Local/pending-info-edits.json` are
 ///   flushed into the file (and removed locally only after write succeeds), and the index row updates with the title.
-/// - Requests downloads of all not-downloaded packages newest-to-oldest in the background (table 四); never force-keeps
-///   or deletes any package.
+/// - Requests downloads of all not-downloaded packages newest-to-oldest in the background (table 四), on a warm launch
+///   first those the index already lists, before any scan; never force-keeps or deletes any package.
 public final class ConversationIndexReconciler: @unchecked Sendable {
     public struct ReconcileStats: Equatable, Sendable {
         public var parsedCount = 0
@@ -105,6 +105,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
         queue.async { [weak self] in
             guard let self, !isStopped else { return }
+            // The first pass may be minutes away (the clean-up, iCloud's listing): the packages the index already knows
+            // are not here are asked for now.
+            if !initialFullBuild { requestDownloadsFromIndex() }
             beforeFirstScan?()
             guard !isStopped else { return }
             scanner.start { [weak self] discovery in
@@ -435,6 +438,26 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         downloadRequester.enqueueBackground(sorted.map(\.packageURL))
     }
 
+    /// Requests the packages the index of an earlier launch lists as not downloaded, before any scan.
+    private func requestDownloadsFromIndex() {
+        do {
+            let packages = try index.allEntries().filter { !$0.isDownloaded && !$0.packagePath.isEmpty }.map {
+                DataAreaPackageSnapshot(
+                    relativePath: $0.packagePath,
+                    packageURL: area.conversationsURL.appendingPathComponent($0.packagePath, isDirectory: true),
+                    isDownloaded: false,
+                    jsonlSize: -1,
+                    jsonlMtimeMs: -1,
+                )
+            }
+            guard !packages.isEmpty else { return }
+            Logger.database.infoFile("[Index] requesting \(packages.count) not downloaded packages from the cached index")
+            requestDownloadsNewestFirst(from: packages)
+        } catch {
+            Logger.database.errorFile("[Index] cannot read the cached index for downloads: \(error)")
+        }
+    }
+
     /// The data area's download requester (`ConversationDownloadRequester.forArea`), or the one a test gave.
     private var downloadRequester: ConversationDownloadRequester {
         state.withLock { $0.downloadRequester } ?? ConversationDownloadRequester.forArea(area)
@@ -524,6 +547,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 forAreaRoot: area.rootURL,
                 clearWriteErrors: false,
             )
+        }
+        if let failures = discovery.downloadFailures {
+            downloadRequester.noteMetadataFailures(Dictionary(uniqueKeysWithValues: failures.map {
+                (area.conversationsURL.appendingPathComponent($0.key, isDirectory: true), $0.value)
+            }))
         }
         var stats = ReconcileStats()
         var discoveredUnreadable: Set<String> = []
@@ -799,6 +827,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             if !progressive, stats.changed {
                 notifyChange(replacedPlaceholders: stats.replacedPlaceholders)
             }
+
+            Logger.database.infoFile("[Index] reconcile pass completed (\(discovery.packages.count) packages, \(discovery.packages.count { !$0.isDownloaded }) not downloaded)")
 
             // Request downloads of undownloaded deletion markers and all not-downloaded packages newest-to-oldest.
             requestMarkerDownloads(for: discovery.undownloadedDeletedIds)

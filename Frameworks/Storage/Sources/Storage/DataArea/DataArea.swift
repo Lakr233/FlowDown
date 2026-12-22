@@ -245,16 +245,25 @@ public enum DataAreaItems {
     public static func placeholderName(for name: String) -> String { "." + name + placeholderSuffix }
 
     /// Whether the item is here and downloaded, here and not downloaded (an evicted file, or its placeholder beside it),
-    /// or missing. Metadata only: nothing is read or downloaded.
+    /// or missing. Metadata only: nothing is read or downloaded. An item whose resource values cannot be read counts as
+    /// here (reading it tells more), and the reason is logged.
     public static func status(of url: URL) -> DataAreaItemStatus {
+        do { return try readStatus(of: url) } catch {
+            logReadFailure(error, of: url)
+            return .downloaded
+        }
+    }
+
+    /// `status(of:)`, throwing when the item is there but its resource values cannot be read.
+    static func readStatus(of url: URL) throws -> DataAreaItemStatus {
         let manager = FileManager.default
         if manager.fileExists(atPath: url.path) {
             // Read fresh: a URL kept between looks (a session's package) caches its resource values, and a cached
             // "not downloaded" would never change.
             var fresh = url
             fresh.removeAllCachedResourceValues()
-            let values = try? fresh.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-            if values?.isUbiquitousItem == true, values?.ubiquitousItemDownloadingStatus == .notDownloaded { return .notDownloaded }
+            let values = try fresh.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            if values.isUbiquitousItem == true, values.ubiquitousItemDownloadingStatus == .notDownloaded { return .notDownloaded }
             return .downloaded
         }
         let placeholder = url.deletingLastPathComponent().appendingPathComponent(placeholderName(for: url.lastPathComponent), isDirectory: false)
@@ -276,11 +285,24 @@ public enum DataAreaItems {
                 continue
             }
             guard !name.hasPrefix(".") else { continue }
-            let values = try? url.resourceValues(forKeys: Set(keys))
+            let values: URLResourceValues?
+            do { values = try url.resourceValues(forKeys: Set(keys)) } catch {
+                logReadFailure(error, of: url)
+                values = nil
+            }
             let notDownloaded = values?.isUbiquitousItem == true && values?.ubiquitousItemDownloadingStatus == .notDownloaded
             items[name] = DataAreaItem(url: url, isDirectory: values?.isDirectory ?? false, status: notDownloaded ? .notDownloaded : .downloaded, isPlaceholder: false)
         }
         return items.values.sorted { $0.name < $1.name }
+    }
+
+    /// The items whose resource values could not be read, so each is logged once and not on every look.
+    private static let loggedReadFailures = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    private static func logReadFailure(_ error: Error, of url: URL) {
+        let isNew = loggedReadFailures.withLock { $0.count < 500 && $0.insert(url.path).inserted }
+        guard isNew else { return }
+        Logger.database.errorFile("[Downloads] cannot read the iCloud state of \(ConversationDownloadRequester.name(url)), taken as downloaded: \((error as NSError).localizedDescription)")
     }
 }
 
