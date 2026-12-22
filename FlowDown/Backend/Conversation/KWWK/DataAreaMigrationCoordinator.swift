@@ -273,9 +273,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// data area. The merge is idempotent (packages merge by record id, deletion markers always win, `Objects.db` and
     /// CloudKit stay untouched). Once a pull was merged (`legacyPullCompletedOnce`) it is never due again.
     static func needsLegacyHistoryCatchUp(state: MigrationState, areaIdentity: String, syncEnabled: Bool) -> Bool {
-        guard state.matchesAreaIdentity(areaIdentity), state.conversationsCompleted, !state.legacyPullCompletedOnce else {
-            return false
-        }
+        guard state.matchesAreaIdentity(areaIdentity), state.conversationsCompleted,
+              !state.legacyPullCompletedOnce, !state.isLegacyPullWaitingForPerson()
+        else { return false }
         return state.pendingLegacyCloudPull || syncEnabled
     }
 
@@ -758,6 +758,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             let reconciler = ConversationManager.shared.files.activeReconciler
             var config = state.withLock { $0.configurationProvider() }
             config.forceLegacyCloudPull = true
+            config.includeExhaustedRetries = true
             config.skipLegacyCloudPull = false
 
             let orchestrator = makeOrchestrator(
@@ -833,7 +834,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             let reconciler = ConversationManager.shared.files.activeReconciler
             var config = state.withLock { $0.configurationProvider() }
             config.includeExhaustedRetries = true
-            config.skipLegacyCloudPull = !MigrationStateStore.read(from: stateURL).pendingLegacyCloudPull
+            // The pulled part of a failed item is in the saved batches of the pull, not in `Objects.db`.
+            let retryState = MigrationStateStore.read(from: stateURL)
+            config.skipLegacyCloudPull = !retryState.pendingLegacyCloudPull && retryState.legacyPullBlockedItems?.isEmpty != false
 
             let orchestrator = makeOrchestrator(
                 area: area,
@@ -957,6 +960,20 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Ends the legacy pull for good before `DataMaintenance.eraseAllData()` erases anything: conversations that exist only
+    /// in the previous iCloud history are not known here, so they get no deletion marker and a later pull would bring them
+    /// back. Throws when that cannot be saved; nothing is erased then.
+    func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws {
+        let stateURL = MigrationStateStore.fileURL(for: area)
+        let account = LegacyPullStage.account(besideStateFile: stateURL)
+        try MigrationStateStore.update(at: stateURL) { state in
+            state.prepareForAreaIdentity(area.identity)
+            state.completeLegacyPull(account: account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+        }
+        LegacyPullStage.discard(besideStateFile: stateURL)
+        Logger.syncEngine.infoFile("[MigrationPull] ended: all data is being erased")
+    }
+
     /// Marks migration completed and clears all `failedItems` for `area` after `DataMaintenance.eraseAllData()` writes
     /// deletion markers for every legacy DB item, closing temporary read-only overlays immediately (Ato 5824 M4).
     func markMigrationCompletedAfterEraseOnQueue(for area: any DataArea) {
@@ -973,6 +990,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             fallback.targetAreaIdentity = area.identity
             fallback.smallFilesCompleted = true
             fallback.conversationsCompleted = true
+            fallback.legacyPullCompletedOnce = true
             applyStateSnapshot(fallback, for: area)
         }
         legacyDB.close()
@@ -1043,10 +1061,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         // A conversation the migration turns into a deletion marker (for example one deleted on another 5.x device and
         // brought in by the legacy CloudKit pull after it was already migrated) leaves the list right away; the index
-        // reconciler only updates its persisted index.
+        // reconciler only updates its persisted index. Recorded as deleted, not only removed: an index update of the item
+        // before may still be on its way to the main thread with the conversation in it.
         let onConversationMigrated: @Sendable (String, URL?) -> Void = { id, packageURL in
             guard packageURL == nil else { return }
-            ConversationManager.shared.files.removeOptimistic(id)
+            ConversationManager.shared.files.deleted(id)
         }
         let onLegacyPullEnded: @Sendable (LegacyPullEndOutcome) -> Void = { [weak self] outcome in
             guard let self else { return }

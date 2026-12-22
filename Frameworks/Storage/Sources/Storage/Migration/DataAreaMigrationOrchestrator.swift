@@ -319,6 +319,18 @@ public final class LegacyMigrationSource: @unchecked Sendable {
         touchedConversationLowerIds.contains(id.lowercased())
     }
 
+    /// Failure keys in `state` of items the pulled delta adds, changes, or deletes.
+    func failedKeysTouchedByPull(in state: MigrationState) -> Set<String> {
+        Set(state.failedItems.filter { _, failure in
+            switch failure.kind {
+            case .conversation: isConversationTouchedByPull(failure.id)
+            case .model: isCloudModelTouchedByPull(failure.id)
+            case .mcp: isMCPServerTouchedByPull(failure.id)
+            case .template: isChatTemplateTouchedByPull(failure.id)
+            }
+        }.keys)
+    }
+
     /// Number of conversations the pulled delta adds, changes, or deletes.
     public var touchedConversationCount: Int {
         touchedConversationLowerIds.count
@@ -513,7 +525,7 @@ public final class LegacyMigrationSource: @unchecked Sendable {
             for remote in remoteAttachmentsByMessageLowerId[msgKey] ?? [] {
                 let attKey = remote.objectId.lowercased()
                 if let existing = attachmentsByLowerId[attKey], existing.modified > remote.modified { continue }
-                attachmentsByLowerId[attKey] = remote
+                attachmentsByLowerId[attKey] = try delta.complete(remote)
             }
         }
         for attKey in Array(attachmentsByLowerId.keys) where deletedAttachmentsLowerIds.contains(attKey) {
@@ -731,8 +743,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         var legacyPullMerged = false
         if !configuration.skipLegacyCloudPull, let cloudPuller {
             // Once the history was read and merged, only the person reruns the pull (`forceLegacyCloudPull`), even when
-            // such a rerun was deferred.
-            if configuration.forceLegacyCloudPull || !state.legacyPullCompletedOnce {
+            // such a rerun was deferred. The same goes for a pull held up only by items without automatic retries left.
+            let waitsForPerson = !configuration.includeExhaustedRetries
+                && state.isLegacyPullWaitingForPerson(maxAutoRetryAttempts: configuration.maxAutoRetryAttempts)
+            let retriesBlockedItems = configuration.includeExhaustedRetries && state.legacyPullBlockedItems?.isEmpty == false
+            if configuration.forceLegacyCloudPull || retriesBlockedItems || (!state.legacyPullCompletedOnce && !waitsForPerson) {
                 // The pull ends for the UI as soon as nothing is read from iCloud any more: decoding and merging what it
                 // brought report as the step that follows.
                 let nextPhase: MigrationProgress.Phase =
@@ -753,6 +768,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     force: configuration.forceLegacyCloudPull,
                     timeout: configuration.legacyPullTimeout,
                     stageFolder: stageFolder,
+                    completedAccounts: retriesBlockedItems ? [] : state.completedLegacyPullAccounts,
                     onFetching: onFetching,
                 ))
                 // Also when nothing was read: a rerun shows the pull as running from the moment it is tapped.
@@ -770,6 +786,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     cloudPullCompletedThisRun = true
                     result.legacyPullCompleted = true
                     result.legacyPullHadSmallFileChanges = delta.hasSmallFileChanges
+                case let .alreadyCompleted(account):
+                    let atMs = state.legacyPullCompletions?["account:\(account)"] ?? ConversationTimestamp.milliseconds(of: Date())
+                    state.completeLegacyPull(account: account, atMs: atMs)
+                    Logger.syncEngine.infoFile(state.legacyPullSkippedLogLine)
+                    state = (try? writer.flushNow(state: state)) ?? state
                 case .skipped:
                     state.pendingLegacyCloudPull = wasPending
                 case let .deferred(reason):
@@ -778,8 +799,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     result.legacyPullDeferred = true
                     _ = try? writer.flushNow(state: state)
                 }
-            } else {
+            } else if state.legacyPullCompletedOnce {
                 Logger.syncEngine.infoFile(state.legacyPullSkippedLogLine)
+            } else {
+                Logger.syncEngine.infoFile(
+                    "[MigrationPull] skipped: \(state.legacyPullBlockedItems?.count ?? 0) pulled item(s) failed every automatic retry; saved batches are kept for Try Again or Migrate Data",
+                )
             }
         }
 
@@ -1022,19 +1047,26 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
         if result.conversationsDeferredNotDownloaded == 0 {
             state.conversationsCompleted = true
-            // Items that failed or are still in iCloud need the pulled records again: the pull then stays open, and the
-            // next launch merges the saved batches without reading them from iCloud a second time.
-            if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0,
-               result.smallFilesFailed == 0, result.conversationsFailed == 0
-            {
-                if let token = pulledDelta.nextChangeToken {
-                    state.legacyPullChangeToken = token
+            // Items that failed or are still in iCloud need the pulled records again: the pull then stays open and its
+            // saved batches stay on disk, however often the item failed.
+            if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0 {
+                let blocked = source.failedKeysTouchedByPull(in: state)
+                if blocked.isEmpty {
+                    if let token = pulledDelta.nextChangeToken {
+                        state.legacyPullChangeToken = token
+                    }
+                    state.completeLegacyPull(account: pulledDelta.account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+                    legacyPullMerged = true
+                } else {
+                    state.legacyPullBlockedItems = blocked
                 }
-                state.legacyPullCompletedOnce = true
-                state.legacyPullCompletedAtMs = ConversationTimestamp.milliseconds(of: Date())
-                state.pendingLegacyCloudPull = false
-                legacyPullMerged = true
             }
+        }
+        if cloudPullCompletedThisRun, !legacyPullMerged,
+           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0
+        {
+            // Packages still in iCloud arrive by themselves: the next launch merges again.
+            state.legacyPullBlockedItems = nil
         }
         state = try writer.flushNow(state: state)
         if legacyPullMerged {

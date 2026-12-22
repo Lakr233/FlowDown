@@ -36,16 +36,31 @@ struct LegacyPullRunner {
     let stageFolder: URL
     /// The person asked for this pull: zones already read are checked again for changes since.
     var force = false
+    /// CloudKit users whose history was merged before.
+    var completedAccounts: Set<String> = []
     var onFetching: @Sendable (Bool) -> Void = { _ in }
 
     func run() async -> LegacyCloudKitPullResult {
         let startedAt = Date()
+        // The account comes first: saved batches of somebody else must never be merged here, finished ones included. When it
+        // cannot be verified, everything stays as it is for the next launch.
+        let account: String
+        do {
+            account = try await fetcher.prepare(timeout: policy.inactivityTimeout)
+        } catch {
+            Logger.syncEngine.infoFile("[MigrationPull] the iCloud account cannot be verified, nothing read or merged: \(error.localizedDescription)")
+            return .deferred(error.localizedDescription)
+        }
+        if !force, completedAccounts.contains(account) { return .alreadyCompleted(account: account) }
         do {
             let stage = try LegacyPullStage(folder: stageFolder)
+            if try !stage.bind(account: account) {
+                Logger.syncEngine.infoFile("[MigrationPull] saved batches belong to another iCloud account; starting over")
+            }
             if force { try stage.markRequested() }
             if zoneNames.contains(where: { !stage.zone($0).finished }) {
-                if let reason = try await fetchPendingZones(stage, startedAt: startedAt) {
-                    logEnd("stopped (\(reason)), the next launch continues", stage: stage, startedAt: startedAt)
+                if let reason = try await fetchPendingZones(stage, account: account, startedAt: startedAt) {
+                    logEnd("stopped (\(reason))", stage: stage, startedAt: startedAt)
                     return .deferred(reason)
                 }
                 logEnd("finished", stage: stage, startedAt: startedAt)
@@ -60,18 +75,7 @@ struct LegacyPullRunner {
     }
 
     /// Returns why the pull stopped, or `nil` once every zone was read to its end.
-    private func fetchPendingZones(_ stage: LegacyPullStage, startedAt: Date) async throws -> String? {
-        do {
-            let account = try await fetcher.prepare(timeout: policy.inactivityTimeout)
-            if try !stage.bind(account: account) {
-                Logger.syncEngine.infoFile("[MigrationPull] saved batches belong to another iCloud account; starting over")
-            }
-        } catch let error as LegacyPullStage.StageError {
-            throw error
-        } catch {
-            return error.localizedDescription
-        }
-
+    private func fetchPendingZones(_ stage: LegacyPullStage, account: String, startedAt: Date) async throws -> String? {
         let pending = zoneNames.filter { !stage.zone($0).finished }
         Logger.syncEngine.infoFile(
             "[MigrationPull] start (\(stage.isFresh ? "fresh" : "resume")), zones: \(pending.joined(separator: ", ")), saved: \(totals(stage))",
@@ -79,12 +83,12 @@ struct LegacyPullRunner {
         onFetching(true)
         defer { onFetching(false) }
         for name in pending {
-            if let reason = try await fetch(zone: name, into: stage, startedAt: startedAt) { return reason }
+            if let reason = try await fetch(zone: name, into: stage, account: account, startedAt: startedAt) { return reason }
         }
         return nil
     }
 
-    private func fetch(zone name: String, into stage: LegacyPullStage, startedAt: Date) async throws -> String? {
+    private func fetch(zone name: String, into stage: LegacyPullStage, account: String, startedAt: Date) async throws -> String? {
         var lastProgress = Date()
         while !stage.zone(name).finished {
             if Task.isCancelled { return "Cancelled" }
@@ -97,7 +101,17 @@ struct LegacyPullRunner {
             }
 
             let token = stage.zone(name).token
-            switch await fetcher.fetchBatch(zone: name, token: token, policy: policy, startedAt: startedAt) {
+            let outcome = await fetcher.fetchBatch(zone: name, token: token, policy: policy, startedAt: startedAt)
+            // A token only works for its own account. Answers that do not depend on one could come from an account that was
+            // switched to in the meantime.
+            var needsAccountCheck = token == nil
+            if case .zoneMissing = outcome { needsAccountCheck = true }
+            if needsAccountCheck {
+                let current: String
+                do { current = try await fetcher.prepare(timeout: policy.inactivityTimeout) } catch { return error.localizedDescription }
+                guard current == account else { return "The iCloud account changed." }
+            }
+            switch outcome {
             case let .batch(batch, nextToken, moreComing, undelivered):
                 if !undelivered.isEmpty {
                     let attempt = try stage.countIncompleteAttempt(zone: name)

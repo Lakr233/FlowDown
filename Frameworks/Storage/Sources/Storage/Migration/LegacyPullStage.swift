@@ -8,11 +8,15 @@ import os
 public struct LegacyFetchedRecord: Codable, Equatable, Sendable {
     public var recordName: String
     public var payload: Data?
+    /// The payload as a file, for payloads too large to hold in memory with the rest: a path while the record is being
+    /// received, then the name of a file in the stage folder.
+    public var payloadFile: String?
     public var lastModifiedMs: Int64
 
-    public init(recordName: String, payload: Data?, lastModifiedMs: Int64 = 0) {
+    public init(recordName: String, payload: Data?, payloadFile: String? = nil, lastModifiedMs: Int64 = 0) {
         self.recordName = recordName
         self.payload = payload
+        self.payloadFile = payloadFile
         self.lastModifiedMs = lastModifiedMs
     }
 }
@@ -26,6 +30,12 @@ public struct LegacyFetchedBatch: Codable, Equatable, Sendable {
         self.records = records
         self.deletedRecordNames = deletedRecordNames
     }
+}
+
+/// A pulled attachment whose bytes stay in the stage folder until its conversation is migrated.
+public struct LegacyStagedAttachment: Equatable, Sendable {
+    var file: URL
+    var lastModifiedMs: Int64
 }
 
 // MARK: - Checkpoint
@@ -71,6 +81,10 @@ struct LegacyPullCheckpoint: Codable, Equatable {
 public final class LegacyPullStage: @unchecked Sendable {
     public static let folderName = "legacy-pull"
     static let checkpointFileName = "checkpoint.json"
+    /// Payloads being received from iCloud; nothing refers to them until their batch is saved.
+    static let incomingFolderName = "incoming"
+    /// Larger payloads (attachments, mostly) get a file of their own.
+    static let inlinePayloadLimit = 16 * 1024
 
     enum StageError: Error, LocalizedError {
         case superseded
@@ -111,6 +125,14 @@ public final class LegacyPullStage: @unchecked Sendable {
         }
     }
 
+    public static func discard(besideStateFile stateURL: URL) {
+        discard(folder(besideStateFile: stateURL))
+    }
+
+    public static func account(besideStateFile stateURL: URL) -> String? {
+        account(at: folder(besideStateFile: stateURL))
+    }
+
     init(folder: URL) throws {
         self.folder = folder
         try Self.owners.withLockUnchecked { owners in
@@ -120,6 +142,7 @@ public final class LegacyPullStage: @unchecked Sendable {
             values.isExcludedFromBackup = true
             var excluded = folder
             try? excluded.setResourceValues(values)
+            try? FileManager.default.removeItem(at: Self.incomingFolder(in: folder))
         }
         checkpoint = Self.readCheckpoint(at: checkpointURL)
     }
@@ -127,6 +150,15 @@ public final class LegacyPullStage: @unchecked Sendable {
     /// Whether the pull saved at `folder` was started by the person.
     static func wasRequested(at folder: URL) -> Bool {
         readCheckpoint(at: folder.appendingPathComponent(checkpointFileName, isDirectory: false)).requested
+    }
+
+    static func incomingFolder(in folder: URL) -> URL {
+        folder.appendingPathComponent(incomingFolderName, isDirectory: true)
+    }
+
+    /// The iCloud user whose records are saved at `folder`.
+    static func account(at folder: URL) -> String? {
+        readCheckpoint(at: folder.appendingPathComponent(checkpointFileName, isDirectory: false)).account
     }
 
     var isFresh: Bool {
@@ -143,6 +175,19 @@ public final class LegacyPullStage: @unchecked Sendable {
     func append(_ batch: LegacyFetchedBatch, zone name: String, token: Data?, finished: Bool) throws {
         var zone = zone(name)
         if !batch.records.isEmpty || !batch.deletedRecordNames.isEmpty {
+            var batch = batch
+            for index in batch.records.indices {
+                let name = "\(name)-\(zone.batches + 1)-\(index).payload"
+                if let received = batch.records[index].payloadFile {
+                    try install(URL(fileURLWithPath: received), as: folder.appendingPathComponent(name))
+                } else if let payload = batch.records[index].payload, payload.count > Self.inlinePayloadLimit {
+                    try write(payload, to: folder.appendingPathComponent(name))
+                } else {
+                    continue
+                }
+                batch.records[index].payload = nil
+                batch.records[index].payloadFile = name
+            }
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .binary
             try write(encoder.encode(batch), to: batchURL(zone: name, number: zone.batches + 1))
@@ -198,28 +243,33 @@ public final class LegacyPullStage: @unchecked Sendable {
 
     // MARK: Result
 
-    /// Decodes everything staged. A record that appears in several batches (it changed while the pull was interrupted)
-    /// counts once, as the latest batch has it: changed or deleted.
+    /// Decodes everything staged, except the bytes of large attachments: those are read when their conversation is migrated,
+    /// so attachments never sit in memory all at once. A record that appears in several batches (it changed while the pull was
+    /// interrupted) counts once, as the latest batch has it: changed or deleted.
     func loadDelta(zoneNames: [String]) throws -> LegacyPullDelta {
         var delta = LegacyPullDelta(nextChangeToken: zoneNames.first.flatMap { zone($0).token })
+        delta.account = checkpoint.account
         for name in zoneNames {
             var seen: Set<String> = []
             for number in stride(from: zone(name).batches, to: 0, by: -1) {
-                let batch: LegacyFetchedBatch
                 do {
-                    batch = try PropertyListDecoder().decode(
-                        LegacyFetchedBatch.self,
-                        from: Data(contentsOf: batchURL(zone: name, number: number)),
-                    )
+                    try autoreleasepool {
+                        let batch = try PropertyListDecoder().decode(
+                            LegacyFetchedBatch.self,
+                            from: Data(contentsOf: batchURL(zone: name, number: number)),
+                        )
+                        // Within one batch CloudKit reports each record once.
+                        let deleted = batch.deletedRecordNames.filter { seen.insert($0).inserted }
+                        let records = batch.records.filter { seen.insert($0.recordName).inserted }
+                        try delta.append(LegacyCloudKitRecordDecoder.decode(
+                            fetched: records, deletedRecordNames: deleted, payloadFolder: folder,
+                        ))
+                    }
                 } catch {
                     Logger.syncEngine.errorFile("[MigrationPull] saved batch \(number) of \(name) cannot be read, reading the zone again: \(error)")
                     try restart(zone: name)
                     throw StageError.unreadableBatch(zone: name)
                 }
-                // Within one batch CloudKit reports each record once.
-                let deleted = batch.deletedRecordNames.filter { seen.insert($0).inserted }
-                let records = batch.records.filter { seen.insert($0.recordName).inserted }
-                delta.append(LegacyCloudKitRecordDecoder.decode(fetched: records, deletedRecordNames: deleted))
             }
         }
         return delta
@@ -260,17 +310,29 @@ public final class LegacyPullStage: @unchecked Sendable {
             guard owners[folder.standardizedFileURL.path] == owner else { throw StageError.superseded }
             let temporary = url.appendingPathExtension("tmp")
             try data.write(to: temporary)
-            let handle = try FileHandle(forWritingTo: temporary)
-            do {
-                try handle.synchronize()
-                try handle.close()
-            } catch {
-                try? handle.close()
-                throw error
-            }
-            guard rename(temporary.path, url.path) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
+            try Self.syncAndRename(temporary, to: url)
+        }
+    }
+
+    /// Moves a received payload into the stage, after it has reached the disk.
+    private func install(_ received: URL, as url: URL) throws {
+        try Self.owners.withLockUnchecked { owners in
+            guard owners[folder.standardizedFileURL.path] == owner else { throw StageError.superseded }
+            try Self.syncAndRename(received, to: url)
+        }
+    }
+
+    private static func syncAndRename(_ temporary: URL, to url: URL) throws {
+        let handle = try FileHandle(forWritingTo: temporary)
+        do {
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        guard rename(temporary.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 }
@@ -284,5 +346,6 @@ extension LegacyPullDelta {
         mcpServers += other.mcpServers
         chatTemplates += other.chatTemplates
         deletedRecordKeys += other.deletedRecordKeys
+        stagedAttachments.merge(other.stagedAttachments) { current, _ in current }
     }
 }

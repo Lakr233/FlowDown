@@ -18,7 +18,10 @@ struct LegacyPullOnceTests {
     private final class FakeCloud: LegacyZoneFetching, @unchecked Sendable {
         struct State {
             var zones: [String: [LegacyFetchedBatch]]
-            var account = "user-a"
+            /// `nil`: iCloud does not say who is signed in.
+            var account: String? = "user-a"
+            /// Switches to this account while the next batch is read.
+            var accountAfterNextBatch: String?
             /// Fails instead of serving this many batches from now on; `nil` never fails.
             var servesBeforeFailing: Int?
             var expiredTokens: Set<String> = []
@@ -40,11 +43,20 @@ struct LegacyPullOnceTests {
             }
         }
 
-        func prepare(timeout _: TimeInterval) async throws -> String { state.withLock { $0.account } }
+        struct NoAccount: Error {}
+
+        func prepare(timeout _: TimeInterval) async throws -> String {
+            guard let account = state.withLock({ $0.account }) else { throw NoAccount() }
+            return account
+        }
 
         func fetchBatch(zone: String, token: Data?, policy _: LegacyPullTimeoutPolicy, startedAt _: Date) async -> LegacyZoneFetchOutcome {
             state.withLock { s in
                 let name = token.map { String(decoding: $0, as: UTF8.self) }
+                if let next = s.accountAfterNextBatch {
+                    s.account = next
+                    s.accountAfterNextBatch = nil
+                }
                 s.requests.append("\(zone):\(name ?? "nil")")
                 if let left = s.servesBeforeFailing {
                     guard left > 0 else { return .failed("offline") }
@@ -80,6 +92,7 @@ struct LegacyPullOnceTests {
                 policy: LegacyPullTimeoutPolicy(inactivityTimeout: request.timeout),
                 stageFolder: request.stageFolder,
                 force: request.force,
+                completedAccounts: request.completedAccounts,
                 onFetching: request.onFetching,
             ).run()
         }
@@ -101,6 +114,17 @@ struct LegacyPullOnceTests {
 
     private static func history(_ count: Int) throws -> [LegacyFetchedBatch] {
         try (1 ... count).map { try LegacyFetchedBatch(records: [record("Chat \($0)", id: id($0))]) }
+    }
+
+    /// 200 KB that do not compress, like a real picture (payloads are stored compressed).
+    private static func pictureBytes() -> Data {
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        return Data((0 ..< 200_000).map { _ in
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            return UInt8(truncatingIfNeeded: state >> 32)
+        })
     }
 
     private static func withFolder(_ body: (URL) async throws -> Void) async throws {
@@ -279,7 +303,209 @@ struct LegacyPullOnceTests {
         }
     }
 
+    @Test
+    func `finished batches are used only for the verified account they belong to`() async throws {
+        try await Self.withFolder { folder in
+            let cloud = try FakeCloud([Self.zone: Self.history(2)])
+            #expect(await Self.titles(Self.run(cloud, in: folder))?.count == 2)
+            _ = cloud.takeRequests()
+
+            // Cannot be verified: deferred, nothing dropped.
+            cloud.state.withLock { $0.account = nil }
+            #expect(await Self.titles(Self.run(cloud, in: folder)) == nil)
+            cloud.state.withLock { $0.account = "user-a" }
+            #expect(await Self.titles(Self.run(cloud, in: folder)) == ["Chat 1", "Chat 2"])
+            #expect(cloud.takeRequests().isEmpty)
+
+            let other = try FakeCloud([Self.zone: [LegacyFetchedBatch(records: [Self.record("Other account", id: Self.id(8))])]])
+            other.state.withLock { $0.account = "user-b" }
+            #expect(await Self.titles(Self.run(other, in: folder)) == ["Other account"])
+        }
+    }
+
+    @Test
+    func `an account switched while the first batch is read is not saved under the old one`() async throws {
+        try await Self.withFolder { folder in
+            let cloud = try FakeCloud([Self.zone: Self.history(2)])
+            cloud.state.withLock { $0.accountAfterNextBatch = "user-b" }
+            #expect(await Self.run(cloud, in: folder) == .deferred("The iCloud account changed."))
+            #expect(try LegacyPullStage(folder: folder).isFresh)
+        }
+    }
+
+    @Test
+    func `attachment bytes stay on disk until the attachment is needed`() async throws {
+        try await Self.withFolder { folder in
+            let bytes = Self.pictureBytes()
+            let attachment = Attachment(deviceId: "other-device")
+            attachment.update(\.objectId, to: Self.id(7))
+            attachment.update(\.messageId, to: Self.id(6))
+            attachment.update(\.imageRepresentation, to: bytes)
+            attachment.update(\.representedDocument, to: "text")
+            let record = try LegacyCloudKitTestRecord.serverRecord(for: attachment, tableName: Attachment.tableName).legacyFetched
+            // One payload in memory, one received as a file.
+            let received = folder.appendingPathComponent("received")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try #require(record.payload).write(to: received)
+            for incoming in [
+                record,
+                LegacyFetchedRecord(recordName: record.recordName, payload: nil, payloadFile: received.path, lastModifiedMs: record.lastModifiedMs),
+            ] {
+                let stage = try LegacyPullStage(folder: folder)
+                try stage.append(.init(records: [incoming]), zone: Self.zone, token: Data("t1".utf8), finished: true)
+                let batchSize = try Data(contentsOf: stage.batchURL(zone: Self.zone, number: stage.zone(Self.zone).batches)).count
+                #expect(batchSize < 10000)
+                let delta = try stage.loadDelta(zoneNames: [Self.zone])
+                let row = try #require(delta.attachments.first)
+                #expect(delta.attachments.count == 1)
+                #expect(row.messageId == Self.id(6))
+                #expect(row.imageRepresentation.isEmpty && row.representedDocument.isEmpty)
+                let full = try delta.complete(row)
+                #expect(full.imageRepresentation == bytes)
+                #expect(full.representedDocument == "text")
+            }
+        }
+    }
+
+    @Test
+    func `an attachment left on disk reaches its conversation with every byte`() async throws {
+        try await Self.withMigration { area, stateURL, makeOrchestrator in
+            let bytes = Self.pictureBytes()
+            let message = Message(deviceId: "other-device", conversationId: Self.id(1))
+            message.update(\.objectId, to: Self.id(6))
+            message.update(\.role, to: .user)
+            message.update(\.document, to: "Look")
+            message.update(\.creation, to: Self.baseDate)
+            let attachment = Attachment(deviceId: "other-device")
+            attachment.update(\.objectId, to: Self.id(7))
+            attachment.update(\.messageId, to: Self.id(6))
+            attachment.update(\.type, to: "image")
+            attachment.update(\.imageRepresentation, to: bytes)
+            // CloudKit order: the attachment comes before its message and conversation.
+            let cloud = try FakeCloud([Self.zone: [
+                LegacyFetchedBatch(records: [
+                    LegacyCloudKitTestRecord.serverRecord(for: attachment, tableName: Attachment.tableName).legacyFetched,
+                ]),
+                LegacyFetchedBatch(records: [
+                    LegacyCloudKitTestRecord.serverRecord(for: message, tableName: Message.tableName).legacyFetched,
+                    Self.record("With picture", id: Self.id(1)),
+                ]),
+            ]])
+            let result = try await makeOrchestrator(cloud, nil, nil).run()
+            #expect(result.state.legacyPullCompletedOnce)
+            let package = try #require(FDConvStore.packages(root: area.conversationsURL).first)
+            let folder = package.appendingPathComponent("attachments", isDirectory: true)
+            let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            #expect(try files.map { try Data(contentsOf: $0) } == [bytes])
+            #expect(!FileManager.default.fileExists(atPath: LegacyPullStage.folder(besideStateFile: stateURL).path))
+        }
+    }
+
+    // MARK: Accounts And Completion
+
+    @Test
+    func `completion follows the iCloud account across data areas`() {
+        let areaA = "icloud-aaaa"
+        let areaB = "icloud-bbbb"
+        var state = MigrationState()
+        state.prepareForAreaIdentity(areaA)
+        state.completeLegacyPull(account: "user-a", atMs: 1000)
+
+        // Sync off: the data area on this device names no account, nothing new to read.
+        state.prepareForAreaIdentity("local-area")
+        #expect(state.legacyPullCompletedOnce)
+        // Another account has its own history.
+        state.prepareForAreaIdentity(areaB)
+        #expect(!state.legacyPullCompletedOnce)
+        #expect(state.legacyPullCompletedAtMs == nil)
+        #expect(state.completedLegacyPullAccounts == ["user-a"])
+        state.completeLegacyPull(account: "user-b", atMs: 2000)
+        // Back again: done before.
+        state.prepareForAreaIdentity(areaA)
+        #expect(state.legacyPullCompletedOnce)
+        #expect(state.legacyPullCompletedAtMs == 1000)
+
+        // Completed by a build that recorded no account: belongs to the data area used then.
+        var older = MigrationState(targetAreaIdentity: areaA, legacyPullCompletedOnce: true)
+        older.prepareForAreaIdentity(areaB)
+        #expect(!older.legacyPullCompletedOnce)
+        older.prepareForAreaIdentity(areaA)
+        #expect(older.legacyPullCompletedOnce)
+        var olderLocal = MigrationState(targetAreaIdentity: "local-area", legacyPullCompletedOnce: true)
+        olderLocal.prepareForAreaIdentity(areaA)
+        #expect(olderLocal.legacyPullCompletedOnce)
+    }
+
+    @Test
+    func `the pull of an account that was merged in another data area reads nothing`() async throws {
+        try await Self.withMigration { _, stateURL, makeOrchestrator in
+            let cloud = try FakeCloud([Self.zone: Self.history(1)])
+            var before = MigrationState(targetAreaIdentity: "local-area")
+            before.completeLegacyPull(account: "user-a", atMs: 1_766_000_000_000)
+            try MigrationStateStore.write(before, to: stateURL)
+
+            let result = try await makeOrchestrator(cloud, nil, nil).run()
+            #expect(cloud.takeRequests().isEmpty)
+            #expect(result.state.legacyPullCompletedOnce)
+            #expect(result.state.legacyPullCompletedAtMs == 1_766_000_000_000)
+            #expect(!result.state.pendingLegacyCloudPull)
+        }
+    }
+
+    @Test
+    func `an unmerged history never reaches the data area of another account`() async throws {
+        struct Broken: Error {}
+        try await Self.withMigration { area, _, makeOrchestrator in
+            let cloudA = try FakeCloud([Self.zone: Self.history(2)])
+            _ = try await makeOrchestrator(cloudA, nil) { _ in throw Broken() }.run()
+            #expect(FDConvStore.packages(root: area.conversationsURL).isEmpty)
+
+            let cloudB = try FakeCloud([Self.zone: [LegacyFetchedBatch(records: [Self.record("B only", id: Self.id(8))])]])
+            cloudB.state.withLock { $0.account = "user-b" }
+            _ = try await makeOrchestrator(cloudB, nil, nil).run()
+            let ids = FDConvStore.packages(root: area.conversationsURL).compactMap(FDConvStore.conversationId(ofPackage:))
+            #expect(ids == [Self.id(8)])
+        }
+    }
+
     // MARK: Migration Runs
+
+    @Test
+    func `a pulled item that keeps failing holds the pull open with its saved batches`() async throws {
+        struct Broken: Error {}
+        try await Self.withMigration { area, stateURL, makeOrchestrator in
+            let cloud = try FakeCloud([Self.zone: Self.history(2)])
+            let stagePath = LegacyPullStage.folder(besideStateFile: stateURL).path
+            let failing: @Sendable (MigrationItemKey) throws -> Void = { key in
+                if key.id == Self.id(1) { throw Broken() }
+            }
+            for launch in 1 ... 5 {
+                let result = try await makeOrchestrator(cloud, nil, failing).run()
+                #expect(!result.state.legacyPullCompletedOnce, "launch \(launch)")
+                #expect(!result.state.failedItems.isEmpty)
+                #expect(FileManager.default.fileExists(atPath: stagePath))
+                // From the 4th launch on nothing is merged again by itself.
+                #expect(result.legacyPullCompleted == (launch <= 3))
+            }
+            #expect(cloud.takeRequests() == ["FlowDownSync:nil", "FlowDownSync:t1"])
+            let waiting = MigrationStateStore.read(from: stateURL)
+            #expect(waiting.isLegacyPullWaitingForPerson())
+            #expect(waiting.pendingLegacyCloudPull)
+
+            // The failure goes away without the pulled part (deleted, or migrated from `Objects.db` alone): due again.
+            var cleared = waiting
+            cleared.failedItems = [:]
+            #expect(!cleared.isLegacyPullWaitingForPerson())
+
+            // "Try Again": the conversation exists only in the saved batches, which are still there.
+            let retried = try await makeOrchestrator(cloud, nil, nil).run(configuration: .init(includeExhaustedRetries: true))
+            #expect(cloud.takeRequests().isEmpty)
+            #expect(retried.state.failedItems.isEmpty)
+            #expect(retried.state.legacyPullCompletedOnce)
+            #expect(FDConvStore.packages(root: area.conversationsURL).count == 2)
+            #expect(!FileManager.default.fileExists(atPath: stagePath))
+        }
+    }
 
     @Test
     func `a completed pull never runs again by itself and Migrate Data reruns it`() async throws {

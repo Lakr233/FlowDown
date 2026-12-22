@@ -77,10 +77,17 @@ public struct MigrationState: Codable, Equatable, Sendable {
     public var smallFilesCompleted: Bool
     public var conversationsCompleted: Bool
     public var pendingLegacyCloudPull: Bool
-    /// The legacy CloudKit history was read to its end AND merged. From then on only the person starts a pull.
+    /// The legacy CloudKit history of the iCloud account in use was read to its end AND merged. From then on only the
+    /// person starts a pull. Follows the account when the data area changes (`legacyPullCompletions`).
     public var legacyPullCompletedOnce: Bool
     /// When that happened; `nil` when it was before this was recorded.
     public var legacyPullCompletedAtMs: Int64?
+    /// Completed pulls in milliseconds, by `"account:<CloudKit user>"` and by `"area:<iCloud data area identity>"`: this file
+    /// serves every data area of the device, and each iCloud account has its own history.
+    public var legacyPullCompletions: [String: Int64]?
+    /// Failure keys of pulled items that could not be merged. While all of them are out of automatic retries, the pull
+    /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`).
+    public var legacyPullBlockedItems: Set<String>?
     public var legacyPullChangeToken: Data?
     /// `"<kind>:<lowerId>" -> source modifiedMs` for verified small files (and tombstones).
     public var completedSmallFiles: [String: Int64]
@@ -97,6 +104,8 @@ public struct MigrationState: Codable, Equatable, Sendable {
         pendingLegacyCloudPull: Bool = false,
         legacyPullCompletedOnce: Bool = false,
         legacyPullCompletedAtMs: Int64? = nil,
+        legacyPullCompletions: [String: Int64]? = nil,
+        legacyPullBlockedItems: Set<String>? = nil,
         legacyPullChangeToken: Data? = nil,
         completedSmallFiles: [String: Int64] = [:],
         completedConversations: [String: Int64] = [:],
@@ -109,6 +118,8 @@ public struct MigrationState: Codable, Equatable, Sendable {
         self.pendingLegacyCloudPull = pendingLegacyCloudPull
         self.legacyPullCompletedOnce = legacyPullCompletedOnce
         self.legacyPullCompletedAtMs = legacyPullCompletedAtMs
+        self.legacyPullCompletions = legacyPullCompletions
+        self.legacyPullBlockedItems = legacyPullBlockedItems
         self.legacyPullChangeToken = legacyPullChangeToken
         self.completedSmallFiles = completedSmallFiles
         self.completedConversations = completedConversations
@@ -149,6 +160,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// Log line for a launch that does not read the legacy CloudKit history because that is already done.
     public var legacyPullSkippedLogLine: String {
         let date = legacyPullCompletedAtMs
+            .flatMap { $0 > 0 ? $0 : nil }
             .map { Date(millisecondsSince1970: $0).formatted(.iso8601) } ?? "an unrecorded date"
         return "[MigrationPull] skipped: already completed at \(date)"
     }
@@ -158,9 +170,58 @@ public struct MigrationState: Codable, Equatable, Sendable {
         targetAreaIdentity == areaIdentity
     }
 
-    /// Resets per-area progress when targeting a different data area root, preserving legacy CloudKit pull cursor state.
+    // MARK: Legacy Pull Completion
+
+    private static let iCloudAreaPrefix = "icloud-"
+
+    /// CloudKit users whose legacy history was already merged on this device.
+    public var completedLegacyPullAccounts: Set<String> {
+        Set((legacyPullCompletions ?? [:]).keys.compactMap { key in
+            key.hasPrefix("account:") ? String(key.dropFirst("account:".count)) : nil
+        })
+    }
+
+    /// Records that the legacy history of the iCloud account in use needs no further pull.
+    public mutating func completeLegacyPull(account: String?, atMs: Int64) {
+        legacyPullCompletedOnce = true
+        legacyPullCompletedAtMs = atMs
+        pendingLegacyCloudPull = false
+        legacyPullBlockedItems = nil
+        if let account {
+            legacyPullCompletions = (legacyPullCompletions ?? [:]).merging(["account:\(account)": atMs], uniquingKeysWith: max)
+        }
+        if let targetAreaIdentity, targetAreaIdentity.hasPrefix(Self.iCloudAreaPrefix) {
+            legacyPullCompletions = (legacyPullCompletions ?? [:]).merging(["area:\(targetAreaIdentity)": atMs], uniquingKeysWith: max)
+        }
+    }
+
+    /// Whether the pull is only held up by items that used up their automatic retries. Launches then leave it alone;
+    /// "Try Again" and "Migrate Data" continue it. Once one of those items is migrated or deleted, it is due again.
+    public func isLegacyPullWaitingForPerson(
+        maxAutoRetryAttempts: Int = DataAreaMigrationOrchestrator.defaultMaxAutoRetryAttempts,
+    ) -> Bool {
+        guard let blocked = legacyPullBlockedItems, !blocked.isEmpty else { return false }
+        return blocked.allSatisfy { (failedItems[$0]?.attempts ?? 0) >= maxAutoRetryAttempts }
+    }
+
+    /// Resets per-area progress when targeting a different data area root. The legacy pull follows the iCloud account: an
+    /// iCloud data area of another account has its own; the data area on this device names no account and changes nothing.
     public mutating func prepareForAreaIdentity(_ areaIdentity: String) {
         guard targetAreaIdentity != areaIdentity else { return }
+        if areaIdentity.hasPrefix(Self.iCloudAreaPrefix) {
+            // A completion from before accounts were recorded belongs to the data area used until now. When that one names no
+            // account either, it goes on counting for the new one.
+            if legacyPullCompletedOnce, legacyPullCompletions == nil {
+                if targetAreaIdentity?.hasPrefix(Self.iCloudAreaPrefix) != true { targetAreaIdentity = areaIdentity }
+                completeLegacyPull(account: nil, atMs: legacyPullCompletedAtMs ?? 0)
+            }
+            let completedAt = legacyPullCompletions?["area:\(areaIdentity)"]
+            legacyPullCompletedOnce = completedAt != nil
+            legacyPullCompletedAtMs = completedAt
+            pendingLegacyCloudPull = false
+            legacyPullChangeToken = nil
+        }
+        legacyPullBlockedItems = nil
         targetAreaIdentity = areaIdentity
         smallFilesCompleted = false
         conversationsCompleted = false
@@ -226,6 +287,10 @@ public enum MigrationStateStore {
                 current.legacyPullCompletedOnce = current.legacyPullCompletedOnce || snapshot.legacyPullCompletedOnce
                 if let completedAt = snapshot.legacyPullCompletedAtMs {
                     current.legacyPullCompletedAtMs = max(current.legacyPullCompletedAtMs ?? .min, completedAt)
+                }
+                current.legacyPullBlockedItems = snapshot.legacyPullBlockedItems
+                if let completions = snapshot.legacyPullCompletions {
+                    current.legacyPullCompletions = (current.legacyPullCompletions ?? [:]).merging(completions, uniquingKeysWith: max)
                 }
                 if let token = snapshot.legacyPullChangeToken {
                     current.legacyPullChangeToken = token

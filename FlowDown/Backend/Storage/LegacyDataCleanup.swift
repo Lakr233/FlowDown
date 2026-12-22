@@ -90,6 +90,7 @@ enum LegacyDataCleanup {
             && state.conversationsCompleted
             && state.legacyPullCompletedOnce
             && !state.pendingLegacyCloudPull
+            && state.legacyPullBlockedItems?.isEmpty != false
             && state.failedItems.isEmpty
             && !DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
                 state: state,

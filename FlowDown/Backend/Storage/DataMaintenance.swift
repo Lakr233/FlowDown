@@ -166,6 +166,7 @@ enum DataMaintenance {
             do {
                 if let area = activeArea {
                     try await DataAreaQueue.shared.perform {
+                        try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
                         try eraseDataAreaOnQueue(
                             area,
                             knownConversationIds: erased + legacyConversationIds,
@@ -428,7 +429,7 @@ enum DataMaintenance {
         try eraseSmallFiles(kind: .template, in: area, extraIds: knownTemplateIds)
 
         // 3. Clear per-device local state files (`pending-deletions`, `pending-info-edits`, `ReplyDrafts`,
-        //    `secret-failures`, saved batches of an unfinished legacy pull) without touching `state.json` or `Objects.db`.
+        //    `secret-failures`) without touching `state.json` or `Objects.db`.
         let localFolder = DataAreaRegistry.localFolder(for: area)
             ?? FDConvStore.localStateFolder(forRoot: area.conversationsURL)
         let fm = FileManager.default
@@ -441,7 +442,6 @@ enum DataMaintenance {
                     || name.hasPrefix("\(PendingConversationEdits.fileName).corrupt-")
                     || name == LocalSecretFailures.fileName
                     || name.hasPrefix("\(LocalSecretFailures.fileName).corrupt-")
-                    || name == LegacyPullStage.folderName
                 {
                     try? fm.removeItem(at: entry)
                 } else if name == FDConvStore.replyDraftsFolderName {

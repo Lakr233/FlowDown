@@ -259,6 +259,10 @@ public struct LegacyPullDelta: Equatable, Sendable {
     public var chatTemplates: [LegacyChatTemplateRow]
     public var deletedRecordKeys: [LegacyDeletedRecordKey]
     public var nextChangeToken: Data?
+    /// CloudKit user this history belongs to, when the puller knows.
+    public var account: String?
+    /// Attachments (by `objectId`) whose rows in `attachments` come without their bytes; see `complete(_:)`.
+    public var stagedAttachments: [String: LegacyStagedAttachment] = [:]
 
     public init(
         conversations: [LegacyConversationRow] = [],
@@ -285,6 +289,14 @@ public struct LegacyPullDelta: Equatable, Sendable {
             && mcpServers.isEmpty && chatTemplates.isEmpty && deletedRecordKeys.isEmpty
     }
 
+    /// `row` with its bytes, read from the saved batch when they were left there.
+    func complete(_ row: LegacyAttachmentRow) throws -> LegacyAttachmentRow {
+        guard let staged = stagedAttachments[row.objectId] else { return row }
+        return try autoreleasepool {
+            try LegacyCloudKitRecordDecoder.attachment(from: Data(contentsOf: staged.file), serverMs: staged.lastModifiedMs)
+        }
+    }
+
     public var hasSmallFileChanges: Bool {
         if !cloudModels.isEmpty || !mcpServers.isEmpty || !chatTemplates.isEmpty { return true }
         return deletedRecordKeys.contains {
@@ -298,6 +310,8 @@ public struct LegacyPullDelta: Equatable, Sendable {
 /// Outcome of one read-only legacy CloudKit pull attempt (`LegacyCloudKitPulling`).
 public enum LegacyCloudKitPullResult: Equatable, Sendable {
     case completed(LegacyPullDelta)
+    /// The history of this CloudKit user was merged before; nothing was read.
+    case alreadyCompleted(account: String)
     /// Legacy sync is off (and not forced) or CloudKit is not supported on this host.
     case skipped
     /// Offline, unauthenticated, timed out, or transient CloudKit error: caller marks `pendingLegacyCloudPull = true`,
@@ -313,6 +327,8 @@ public struct LegacyPullRequest: Sendable {
     public var timeout: TimeInterval
     /// Folder that keeps the progress of an unfinished pull between launches.
     public var stageFolder: URL
+    /// CloudKit users whose history was merged before: read again only when `force` is set.
+    public var completedAccounts: Set<String>
     /// Called with `true` when records start being read from iCloud and with `false` when that ends, however it ends.
     public var onFetching: @Sendable (Bool) -> Void
 
@@ -321,12 +337,14 @@ public struct LegacyPullRequest: Sendable {
         force: Bool = false,
         timeout: TimeInterval = 60,
         stageFolder: URL,
+        completedAccounts: Set<String> = [],
         onFetching: @escaping @Sendable (Bool) -> Void = { _ in },
     ) {
         self.sinceChangeToken = sinceChangeToken
         self.force = force
         self.timeout = timeout
         self.stageFolder = stageFolder
+        self.completedAccounts = completedAccounts
         self.onFetching = onFetching
     }
 }
@@ -358,80 +376,30 @@ public enum LegacyCloudKitRecordDecoder {
         deletedRecordNames: [String] = [],
         nextChangeToken: Data? = nil,
     ) -> LegacyPullDelta {
-        decode(fetched: records.map(\.legacyFetched), deletedRecordNames: deletedRecordNames, nextChangeToken: nextChangeToken)
+        // Without files there is nothing that can throw.
+        (try? decode(fetched: records.map(\.legacyFetched), deletedRecordNames: deletedRecordNames, nextChangeToken: nextChangeToken))
+            ?? LegacyPullDelta(nextChangeToken: nextChangeToken)
     }
 
+    static func attachment(from payload: Data, serverMs: Int64) throws -> LegacyAttachmentRow {
+        let decoded = try Attachment.decodePayload(payload)
+        if serverMs > decoded.modified.millisecondsSince1970 {
+            decoded.modified = Date(millisecondsSince1970: serverMs)
+        }
+        return LegacyAttachmentRow(decoded, rowId: 0)
+    }
+
+    /// Throws only when a payload file in `payloadFolder` cannot be read; a payload that cannot be decoded is logged.
     static func decode(
         fetched records: [LegacyFetchedRecord],
         deletedRecordNames: [String] = [],
         nextChangeToken: Data? = nil,
-    ) -> LegacyPullDelta {
+        payloadFolder: URL? = nil,
+    ) throws -> LegacyPullDelta {
         var delta = LegacyPullDelta(nextChangeToken: nextChangeToken)
         for record in records {
-            guard let (_, tableName) = SyncSettings.parseCKRecordID(record.recordName) else { continue }
-            guard !SyncSettings.retiredTables.contains(tableName) else { continue }
-            guard let payload = record.payload else {
-                Logger.syncEngine.errorFile("[MigrationPull] missing payload for \(record.recordName)")
-                continue
-            }
-            let serverMs = record.lastModifiedMs
-            switch tableName {
-            case Conversation.tableName:
-                if let decoded = try? Conversation.decodePayload(payload) {
-                    if serverMs > decoded.modified.millisecondsSince1970 {
-                        decoded.modified = Date(millisecondsSince1970: serverMs)
-                    }
-                    delta.conversations.append(LegacyConversationRow(decoded))
-                } else {
-                    Logger.syncEngine.errorFile("[MigrationPull] failed to decode Conversation \(record.recordName)")
-                }
-            case Message.tableName:
-                if let decoded = try? Message.decodePayload(payload) {
-                    if serverMs > decoded.modified.millisecondsSince1970 {
-                        decoded.modified = Date(millisecondsSince1970: serverMs)
-                    }
-                    delta.messages.append(LegacyPulledMessage(conversationId: decoded.conversationId, row: LegacyMessageRow(decoded)))
-                } else {
-                    Logger.syncEngine.errorFile("[MigrationPull] failed to decode Message \(record.recordName)")
-                }
-            case Attachment.tableName:
-                if let decoded = try? Attachment.decodePayload(payload) {
-                    if serverMs > decoded.modified.millisecondsSince1970 {
-                        decoded.modified = Date(millisecondsSince1970: serverMs)
-                    }
-                    delta.attachments.append(LegacyAttachmentRow(decoded, rowId: 0))
-                } else {
-                    Logger.syncEngine.errorFile("[MigrationPull] failed to decode Attachment \(record.recordName)")
-                }
-            case CloudModel.tableName:
-                if let decoded = try? CloudModel.decodePayload(payload) {
-                    if serverMs > decoded.modified.millisecondsSince1970 {
-                        decoded.modified = Date(millisecondsSince1970: serverMs)
-                    }
-                    delta.cloudModels.append(LegacyCloudModelRow(decoded))
-                } else {
-                    Logger.syncEngine.errorFile("[MigrationPull] failed to decode CloudModel \(record.recordName)")
-                }
-            case ModelContextServer.tableName:
-                if let decoded = try? ModelContextServer.decodePayload(payload) {
-                    if serverMs > decoded.modified.millisecondsSince1970 {
-                        decoded.modified = Date(millisecondsSince1970: serverMs)
-                    }
-                    delta.mcpServers.append(LegacyMCPServerRow(decoded))
-                } else {
-                    Logger.syncEngine.errorFile("[MigrationPull] failed to decode ModelContextServer \(record.recordName)")
-                }
-            case ChatTemplateRecord.tableName:
-                if let decoded = try? ChatTemplateRecord.decodePayload(payload) {
-                    if serverMs > decoded.modified.millisecondsSince1970 {
-                        decoded.modified = Date(millisecondsSince1970: serverMs)
-                    }
-                    delta.chatTemplates.append(LegacyChatTemplateRow(decoded))
-                } else {
-                    Logger.syncEngine.errorFile("[MigrationPull] failed to decode ChatTemplateRecord \(record.recordName)")
-                }
-            default:
-                continue
+            try autoreleasepool {
+                try decode(record, payloadFolder: payloadFolder, into: &delta)
             }
         }
         for name in deletedRecordNames {
@@ -440,6 +408,78 @@ public enum LegacyCloudKitRecordDecoder {
             }
         }
         return delta
+    }
+
+    private static func decode(_ record: LegacyFetchedRecord, payloadFolder: URL?, into delta: inout LegacyPullDelta) throws {
+        guard let (_, tableName) = SyncSettings.parseCKRecordID(record.recordName) else { return }
+        guard !SyncSettings.retiredTables.contains(tableName) else { return }
+        let payloadFile = record.payloadFile.flatMap { payloadFolder?.appendingPathComponent($0) }
+        guard let payload = try record.payload ?? payloadFile.map({ try Data(contentsOf: $0) }) else {
+            Logger.syncEngine.errorFile("[MigrationPull] missing payload for \(record.recordName)")
+            return
+        }
+        let serverMs = record.lastModifiedMs
+        switch tableName {
+        case Conversation.tableName:
+            if let decoded = try? Conversation.decodePayload(payload) {
+                if serverMs > decoded.modified.millisecondsSince1970 {
+                    decoded.modified = Date(millisecondsSince1970: serverMs)
+                }
+                delta.conversations.append(LegacyConversationRow(decoded))
+            } else {
+                Logger.syncEngine.errorFile("[MigrationPull] failed to decode Conversation \(record.recordName)")
+            }
+        case Message.tableName:
+            if let decoded = try? Message.decodePayload(payload) {
+                if serverMs > decoded.modified.millisecondsSince1970 {
+                    decoded.modified = Date(millisecondsSince1970: serverMs)
+                }
+                delta.messages.append(LegacyPulledMessage(conversationId: decoded.conversationId, row: LegacyMessageRow(decoded)))
+            } else {
+                Logger.syncEngine.errorFile("[MigrationPull] failed to decode Message \(record.recordName)")
+            }
+        case Attachment.tableName:
+            if var row = try? attachment(from: payload, serverMs: serverMs) {
+                if let payloadFile {
+                    row.previewImageData = Data()
+                    row.imageRepresentation = Data()
+                    row.representedDocument = ""
+                    delta.stagedAttachments[row.objectId] = LegacyStagedAttachment(file: payloadFile, lastModifiedMs: serverMs)
+                }
+                delta.attachments.append(row)
+            } else {
+                Logger.syncEngine.errorFile("[MigrationPull] failed to decode Attachment \(record.recordName)")
+            }
+        case CloudModel.tableName:
+            if let decoded = try? CloudModel.decodePayload(payload) {
+                if serverMs > decoded.modified.millisecondsSince1970 {
+                    decoded.modified = Date(millisecondsSince1970: serverMs)
+                }
+                delta.cloudModels.append(LegacyCloudModelRow(decoded))
+            } else {
+                Logger.syncEngine.errorFile("[MigrationPull] failed to decode CloudModel \(record.recordName)")
+            }
+        case ModelContextServer.tableName:
+            if let decoded = try? ModelContextServer.decodePayload(payload) {
+                if serverMs > decoded.modified.millisecondsSince1970 {
+                    decoded.modified = Date(millisecondsSince1970: serverMs)
+                }
+                delta.mcpServers.append(LegacyMCPServerRow(decoded))
+            } else {
+                Logger.syncEngine.errorFile("[MigrationPull] failed to decode ModelContextServer \(record.recordName)")
+            }
+        case ChatTemplateRecord.tableName:
+            if let decoded = try? ChatTemplateRecord.decodePayload(payload) {
+                if serverMs > decoded.modified.millisecondsSince1970 {
+                    decoded.modified = Date(millisecondsSince1970: serverMs)
+                }
+                delta.chatTemplates.append(LegacyChatTemplateRow(decoded))
+            } else {
+                Logger.syncEngine.errorFile("[MigrationPull] failed to decode ChatTemplateRecord \(record.recordName)")
+            }
+        default:
+            break
+        }
     }
 }
 
@@ -524,10 +564,14 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
         }
         return await LegacyPullRunner(
             zoneNames: [Self.zoneID.zoneName],
-            fetcher: LegacyCloudKitZoneFetcher(container: CKContainer(identifier: containerIdentifier)),
+            fetcher: LegacyCloudKitZoneFetcher(
+                container: CKContainer(identifier: containerIdentifier),
+                incomingFolder: LegacyPullStage.incomingFolder(in: request.stageFolder),
+            ),
             policy: LegacyPullTimeoutPolicy(inactivityTimeout: request.timeout),
             stageFolder: request.stageFolder,
             force: request.force,
+            completedAccounts: request.completedAccounts,
             onFetching: request.onFetching,
         ).run()
     }
@@ -535,7 +579,29 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
 
 /// `LegacyZoneFetching` over CloudKit's private database (`CKFetchRecordZoneChangesOperation` only).
 private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
+    private struct Waiting<T> {
+        var continuation: CheckedContinuation<T, Error>?
+        var result: Result<T, Error>?
+    }
+
     let container: CKContainer
+    /// Where payloads that come as files are kept until their batch is saved.
+    let incomingFolder: URL
+
+    /// `record` for the stage. Its asset is a temporary file of CloudKit's: copied now, without loading it. `nil` when iCloud
+    /// did not deliver the asset; throws when it cannot be kept on this device.
+    private static func received(_ record: CKRecord, incomingFolder: URL) throws -> LegacyFetchedRecord? {
+        guard record.encryptedValues[.payload] as? Data == nil, let asset = record[.payloadAsset] as? CKAsset else {
+            return record.legacyFetched
+        }
+        guard let source = asset.fileURL else { return nil }
+        let copy = incomingFolder.appendingPathComponent(UUID().uuidString, isDirectory: false)
+        try FileManager.default.createDirectory(at: incomingFolder, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: source, to: copy)
+        return LegacyFetchedRecord(
+            recordName: record.recordID.recordName, payload: nil, payloadFile: copy.path, lastModifiedMs: record.lastModifiedMilliseconds,
+        )
+    }
 
     func prepare(timeout: TimeInterval) async throws -> String {
         let container = container
@@ -580,6 +646,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
             var lastActivity = Date()
             var end: (token: Data, moreComing: Bool)?
             var zoneError: Error?
+            var localError: Error?
             var resumed = false
             var continuation: CheckedContinuation<LegacyZoneFetchOutcome, Never>?
         }
@@ -595,11 +662,18 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
             continuation?.resume(returning: outcome)
         }
 
+        let incomingFolder = incomingFolder
         operation.recordWasChangedBlock = { recordID, result in
-            // Payload assets are temporary files: read them now.
-            let fetched: LegacyFetchedRecord? = switch result {
-            case let .success(record): record.hasUnreadablePayloadAsset ? nil : record.legacyFetched
-            case .failure: nil
+            var fetched: LegacyFetchedRecord?
+            if case let .success(record) = result {
+                do {
+                    fetched = try Self.received(record, incomingFolder: incomingFolder)
+                } catch {
+                    // For example no space left: the batch is not complete, but not because of iCloud.
+                    Logger.syncEngine.errorFile("[MigrationPull] cannot keep the payload of \(recordID.recordName): \(error)")
+                    collected.withLockUnchecked { $0.localError = error }
+                    return
+                }
             }
             collected.withLockUnchecked { s in
                 s.lastActivity = Date()
@@ -634,7 +708,9 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
             let snapshot = collected.withLockUnchecked { $0 }
             var error = snapshot.zoneError
             if error == nil, case let .failure(operationError) = result { error = operationError }
-            if let error {
+            if let localError = snapshot.localError {
+                finish(.failed(localError.localizedDescription))
+            } else if let error {
                 finish(Self.outcome(for: error))
             } else if let end = snapshot.end {
                 finish(.batch(snapshot.batch, token: end.token, moreComing: end.moreComing, undelivered: snapshot.undelivered))
@@ -710,17 +786,39 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
         _ timeout: TimeInterval,
         _ operation: @escaping @Sendable () async throws -> T,
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                throw Self.failure("Timed out waiting for iCloud.")
+        // Not a task group: that waits for `operation` even when CloudKit does not react to cancellation, and an area switch
+        // or an erase would wait with it.
+        let waiting = OSAllocatedUnfairLock(uncheckedState: Waiting<T>())
+        let finish: @Sendable (Result<T, Error>) -> Void = { result in
+            let continuation = waiting.withLockUnchecked { w -> CheckedContinuation<T, Error>? in
+                guard w.result == nil else { return nil }
+                w.result = result
+                defer { w.continuation = nil }
+                return w.continuation
             }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw CancellationError()
+            continuation?.resume(with: result)
+        }
+        let work = Task {
+            do { try await finish(.success(operation())) } catch { finish(.failure(error)) }
+        }
+        let timer = Task {
+            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            finish(.failure(Self.failure("Timed out waiting for iCloud.")))
+        }
+        defer {
+            work.cancel()
+            timer.cancel()
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let early = waiting.withLockUnchecked { w -> Result<T, Error>? in
+                    if w.result == nil { w.continuation = continuation }
+                    return w.result
+                }
+                if let early { continuation.resume(with: early) }
             }
-            return first
+        } onCancel: {
+            finish(.failure(CancellationError()))
         }
     }
 }
@@ -743,9 +841,6 @@ package extension CKRecord {
         if let payload = encryptedValues[.payload] as? Data { return payload }
         if let asset = self[.payloadAsset] as? CKAsset, let url = asset.fileURL { return try? Data(contentsOf: url) }
         return nil
-    }
-    var hasUnreadablePayloadAsset: Bool {
-        self[.payloadAsset] is CKAsset && payloadData == nil
     }
 
     var legacyFetched: LegacyFetchedRecord {
