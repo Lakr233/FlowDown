@@ -79,6 +79,8 @@ class ConversationManager: NSObject {
     }
 
     func scanAll() {
+        // Between two data areas there is no list: what is shown stays until the next one is adopted.
+        guard !files.isHoldingList else { return }
         let items = files.merging(rows: legacyConversationRowsForOverlay())
         Logger.database.infoFile("scanned \(items.count) conversations")
         conversations.send(OrderedDictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }))
