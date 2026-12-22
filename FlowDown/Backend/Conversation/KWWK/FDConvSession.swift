@@ -322,6 +322,11 @@ final class FDConvSession: @unchecked Sendable {
                 ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
         } ?? FileManager.default.temporaryDirectory.appendingPathComponent("opening-\(id.lowercased()).fdconv", isDirectory: true)
         let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: id, packageURL: package), openError: nil, opening: true)
+        // The opened conversation's package is asked for first (Ato 6193), before the open waits for its queue, which
+        // migration writes may hold: a package that is not here is requested at once, off the main thread.
+        if packageRootWithoutWaiting() != nil, let requester = ConversationDownloadRequester.forPackage(package) {
+            requester.requestOpenedSoon(package, conversationId: id)
+        }
         engine.startOpening(creation: creation, packageRelativePath: relPath)
         return engine
     }
@@ -354,6 +359,10 @@ final class FDConvSession: @unchecked Sendable {
 
     /// The open has taken longer than `slowOpeningInterval` (main thread).
     private(set) var isOpeningSlowly = false
+
+    /// Why iCloud cannot download the package the session waits for, as iCloud said (`ubiquitousItemDownloadingErrorKey`)
+    /// (main thread). The list shows it (`LoadState.downloadFailed`) while the download is asked for again.
+    private(set) var downloadFailure: String?
 
     /// The session's `loadState`, sent when it changes (main thread).
     private func publishLoadState(_ state: ConversationSession.LoadState) {
@@ -432,7 +441,7 @@ final class FDConvSession: @unchecked Sendable {
             let error = DataAreaError.notDownloaded(path: relPath)
             switch FDConvStore.packageStatus(of: package) {
             case .notDownloaded:
-                try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                ConversationDownloadRequester.forPackage(package)?.requestOpened(package, conversationId: id)
                 Logger.app.infoFile("[KWWK] placeholder conversation \(id) is not downloaded yet, waiting for it")
                 return .notDownloaded(unavailable, error, root: root)
             case .downloaded:
@@ -568,6 +577,7 @@ final class FDConvSession: @unchecked Sendable {
         switch opening {
         case let .opened(opened, attachments):
             store = opened
+            ConversationDownloadRequester.forPackage(opened.packageURL)?.openedDidFinish(opened.packageURL)
             installStoreCallbacks()
             attachmentCache.merge(attachments) { known, _ in known }
             startWatching()
@@ -861,6 +871,9 @@ final class FDConvSession: @unchecked Sendable {
     private enum DownloadLook: @unchecked Sendable {
         /// Still in iCloud: its download was asked for again; the list says it is downloading.
         case stillDownloading
+        /// Still in iCloud, and iCloud said why it could not download it (`ubiquitousItemDownloadingErrorKey`): the list
+        /// shows the reason, and it is asked for again.
+        case downloadFailed(String)
         /// Downloaded and opened: the session takes it.
         case opened(OpenedStore)
         /// The conversation was deleted (its marker): the reason is shown, nothing more is looked for.
@@ -896,7 +909,10 @@ final class FDConvSession: @unchecked Sendable {
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
                 let status = FDConvStore.packageStatus(of: package)
+                let requester = ConversationDownloadRequester.forPackage(package)
                 if isPlaceholder {
+                    // Asked for again while it stays away (every `rerequestInterval`, or soon after a failure).
+                    if status == .notDownloaded { requester?.requestOpened(package, conversationId: id) }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, !isDeleted, session != nil else { return }
                         switch status {
@@ -919,8 +935,10 @@ final class FDConvSession: @unchecked Sendable {
                 let look: DownloadLook
                 switch status {
                 case .notDownloaded:
-                    try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
-                    look = .stillDownloading
+                    // Asked for again while it stays away (every `rerequestInterval`, or soon after iCloud reported a
+                    // failure, which the list then shows).
+                    let download = requester?.requestOpened(package, conversationId: id)
+                    look = download?.failure.map { .downloadFailed($0) } ?? .stillDownloading
                 case .downloaded:
                     do {
                         let store = try FDConvStore.open(
@@ -930,7 +948,11 @@ final class FDConvSession: @unchecked Sendable {
                     } catch let storeError as FDConvStore.StoreError where storeError == .conversationDeleted(id.lowercased()) {
                         look = .deleted(storeError)
                     } catch let areaError as DataAreaError {
-                        if case .notDownloaded = areaError { look = .stillDownloading } else { look = .notReadable(areaError) }
+                        if case .notDownloaded = areaError {
+                            look = requester?.lastFailure(for: package).map { .downloadFailed($0) } ?? .stillDownloading
+                        } else {
+                            look = .notReadable(areaError)
+                        }
                     } catch {
                         Logger.app.errorFile("[KWWK] the downloaded conversation file of \(id) cannot be opened yet: \(error)")
                         look = .notReadable(error)
@@ -964,9 +986,18 @@ final class FDConvSession: @unchecked Sendable {
         }
         switch look {
         case .stillDownloading:
+            downloadFailure = nil
+            showWaiting(DataAreaError.notDownloaded(path: packageRelativePath ?? store.packageURL.lastPathComponent))
+            waitAgain()
+        case let .downloadFailed(reason):
+            if downloadFailure != reason {
+                Logger.app.errorFile("[KWWK] iCloud cannot download the conversation file of \(conversationId): \(reason); asking again")
+            }
+            downloadFailure = reason
             showWaiting(DataAreaError.notDownloaded(path: packageRelativePath ?? store.packageURL.lastPathComponent))
             waitAgain()
         case let .opened(opened):
+            ConversationDownloadRequester.forPackage(opened.store.packageURL)?.openedDidFinish(opened.store.packageURL)
             Logger.app.infoFile("[KWWK] conversation \(conversationId) downloaded, opened from \(opened.store.packageURL.lastPathComponent)")
             ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)
             session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil, attachments: opened.attachments))
@@ -1057,8 +1088,12 @@ final class FDConvSession: @unchecked Sendable {
             baseRows = []
             baseAttachments = [:]
             tail.removeAll()
+            // Never a reply's "Thinking…" row while it downloads (Ato 6193): no reply runs, sends are refused.
+            if let session, session.activityText.value != nil, !ConversationSessionManager.shared.isSessionExecuting(conversationId) {
+                session.endActivity()
+            }
             show()
-            publishLoadState(.downloading)
+            publishLoadState(downloadFailure.map { .downloadFailed($0) } ?? .downloading)
             return
         }
         if let openError {

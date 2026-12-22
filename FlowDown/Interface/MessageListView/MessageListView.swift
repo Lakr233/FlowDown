@@ -119,7 +119,16 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         case .loading, .loaded, .failed: nil
         case .loadingSlowly: .hint("Load.slow", String(localized: "Opening this conversation is taking longer than usual. It will appear here when it is ready."))
         case .downloading: .hint("Load.downloading", String(localized: "This conversation is still downloading from iCloud. It will appear here when the download finishes."))
+        case let .downloadFailed(reason):
+            .hint("Load.downloadFailed", String(localized: "This conversation could not be downloaded from iCloud: \(downloadFailureReason(reason)). FlowDown keeps trying, and it will appear here when the download finishes."))
         }
+    }
+
+    /// iCloud's reason without its closing full stop, so the notice reads as one sentence.
+    static func downloadFailureReason(_ reason: String) -> String {
+        var trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = trimmed.last, ".。".contains(last) { trimmed.removeLast() }
+        return trimmed.isEmpty ? reason : trimmed
     }
 
     init() {

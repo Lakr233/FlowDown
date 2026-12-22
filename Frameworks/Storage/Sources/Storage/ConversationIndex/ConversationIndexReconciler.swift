@@ -40,7 +40,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var stopped = false
         var initialDelivered = false
         var isFullBuildPending = false
-        var requestedDownloads: Set<String> = []
+        var downloadRequester: ConversationDownloadRequester?
         var requestedMarkerDownloads: Set<String> = []
         var unreadablePackages: Set<String> = []
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
@@ -53,8 +53,12 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         state.withLock { $0.unreadablePackages.sorted() }
     }
 
-    public init(area: any DataArea, index: ConversationIndex, scanner: (any DataAreaPackageScanner)? = nil) {
+    public init(
+        area: any DataArea, index: ConversationIndex, scanner: (any DataAreaPackageScanner)? = nil,
+        downloadRequester: ConversationDownloadRequester? = nil,
+    ) {
         self.area = area
+        state.withLock { $0.downloadRequester = downloadRequester }
         self.index = index
         self.scanner = scanner ?? DataAreaPackageScanners.make(for: area)
         queue = DispatchQueue(label: "wiki.qaq.flowdown.index.\(area.identity)", qos: .userInitiated)
@@ -112,15 +116,18 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// Stops live watching and drops callbacks so no further work touches the index or UI.
     /// If an initial cold-rebuild batch was never delivered, invokes `onStoppedBeforeInitialBatch` once outside the lock.
     public func stop() {
-        let stoppedBeforeInitial = state.withLock { s -> (@Sendable () -> Void)? in
+        let (stoppedBeforeInitial, wasRunning) = state.withLock { s -> ((@Sendable () -> Void)?, Bool) in
+            let wasRunning = s.started && !s.stopped
             s.stopped = true
             s.onInitialBatch = nil
             s.onChange = nil
             let fallback = s.initialDelivered ? nil : s.onStoppedBeforeInitialBatch
             s.onStoppedBeforeInitialBatch = nil
-            return fallback
+            return (fallback, wasRunning)
         }
         scanner.stop()
+        // Only the stop of a running index: a later `deinit` of a stopped one must not stop the next one's downloads.
+        if wasRunning { downloadRequester.cancelBackground() }
         stoppedBeforeInitial?()
     }
 
@@ -418,31 +425,19 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
-    /// Requests downloads of all not-downloaded packages newest-to-oldest on a background queue (mapping section 四).
+    /// Requests downloads of all not-downloaded packages newest-to-oldest in the background (mapping section 四), through
+    /// the data area's `ConversationDownloadRequester`: a few at a time, asked for again while they stay away, and asked
+    /// for again on a later pass when they are evicted again (Ato 6193; this used to ask once per launch, all at once).
     /// Never force-keeps or deletes any package.
     public func requestDownloadsNewestFirst(from packages: [DataAreaPackageSnapshot]) {
         let sorted = packages.filter { !$0.isDownloaded }.sorted(by: LocalDirectoryPackageScanner.isNewerPackage)
-        guard !sorted.isEmpty else { return }
-        let toRequest: [DataAreaPackageSnapshot] = state.withLock { s in
-            guard !s.stopped else { return [] }
-            var fresh: [DataAreaPackageSnapshot] = []
-            for pkg in sorted where s.requestedDownloads.insert(pkg.relativePath).inserted {
-                fresh.append(pkg)
-            }
-            return fresh
-        }
-        guard !toRequest.isEmpty else { return }
-        downloadQueue.async { [weak self] in
-            guard let self else { return }
-            for pkg in toRequest {
-                guard !isStopped else { return }
-                do {
-                    try area.startDownloading(pkg.packageURL)
-                } catch {
-                    Logger.database.errorFile("[Index] cannot request download for \(pkg.relativePath): \(error)")
-                }
-            }
-        }
+        guard !sorted.isEmpty, !isStopped else { return }
+        downloadRequester.enqueueBackground(sorted.map(\.packageURL))
+    }
+
+    /// The data area's download requester (`ConversationDownloadRequester.forArea`), or the one a test gave.
+    private var downloadRequester: ConversationDownloadRequester {
+        state.withLock { $0.downloadRequester } ?? ConversationDownloadRequester.forArea(area)
     }
 
     /// Requests downloads of undownloaded deletion markers in `Deleted/` without prematurely hiding conversations.

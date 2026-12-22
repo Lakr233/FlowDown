@@ -159,6 +159,9 @@ final class ConversationSession: Identifiable {
         case loaded
         /// The file is still coming from iCloud: the list says so, and the rows fill in when it is here.
         case downloading
+        /// The file is still in iCloud and iCloud said why it cannot download it (`ubiquitousItemDownloadingErrorKey`):
+        /// the list shows the reason; the download is asked for again and the rows fill in when it is here.
+        case downloadFailed(String)
         /// The file cannot be opened: the list shows the reason (`FDConvSession.unavailableText`).
         case failed(String)
 

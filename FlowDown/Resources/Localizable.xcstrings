@@ -75838,6 +75838,58 @@
         }
       }
     },
+    "This conversation could not be downloaded from iCloud: %@. FlowDown keeps trying, and it will appear here when the download finishes." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This conversation could not be downloaded from iCloud: %@. FlowDown keeps trying, and it will appear here when the download finishes."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Unterhaltung konnte nicht aus iCloud geladen werden: %@. FlowDown versucht es weiter; sie erscheint hier, sobald der Download abgeschlossen ist."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo descargar esta conversación de iCloud: %@. FlowDown lo sigue intentando y aparecerá aquí cuando termine la descarga."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de télécharger cette conversation depuis iCloud : %@. FlowDown continue d’essayer ; elle s’affichera ici une fois le téléchargement terminé."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この会話を iCloud からダウンロードできませんでした：%@。FlowDown は再試行を続け、ダウンロードが完了するとここに表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대화를 iCloud에서 다운로드할 수 없습니다: %@. FlowDown이 계속 다시 시도하며, 다운로드가 완료되면 여기에 표시됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此对话无法从 iCloud 下载：%@。FlowDown 会继续重试，下载完成后会显示在这里。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此對話無法從 iCloud 下載：%@。FlowDown 會繼續重試，下載完成後會顯示在這裡。"
+          }
+        }
+      }
+    },
     "Opening this conversation is taking longer than usual. It will appear here when it is ready." : {
       "localizations" : {
         "en" : {
