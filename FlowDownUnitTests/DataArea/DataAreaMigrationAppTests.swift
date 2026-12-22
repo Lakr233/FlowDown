@@ -18,7 +18,7 @@ import UIKit
 ///    all with zero writes to `Objects.db`.
 /// 4. Failed conversation read-only fallback in `ChatView`: banner shown, composer disabled, send/submit refused with
 ///    zero `Objects.db` writes, while Plain Text and Markdown export both succeed.
-/// 5. Settings `"Re-import from Previous iCloud"` (idempotent, zero duplicates) + `"Items Not Updated"` / `"Try Again"`
+/// 5. Settings `"Migrate Data"` (re-import) (idempotent, zero duplicates) + `"Items Not Updated"` / `"Try Again"`
 ///    (clears failure and restores writable `.fdconv` session) + 8-language compiled `.lproj` string audit.
 /// 6. Zero main-thread waits under slowed I/O (`forbidsMainThreadWaits = true`, `coordinationDelay = 0.05`).
 /// Every data-area test ends with `DataAreaSandbox.finish`.
@@ -778,7 +778,7 @@ struct DataAreaMigrationAppTests {
         }
     }
 
-    // MARK: 5. Settings "Re-import from Previous iCloud", "Items Not Updated" / "Try Again", & 8-Language Audit
+    // MARK: 5. Settings "Migrate Data", "Items Not Updated" / "Try Again", & 8-Language Audit
 
     @Test @MainActor
     func `settings re-import and upgrade issues retry work end-to-end and all 8 localizations pass copy audit`() async throws {
@@ -910,7 +910,7 @@ struct DataAreaMigrationAppTests {
                 #expect(!recoveredSession.isReadOnlyMigrationFallback)
                 #expect(recoveredSession.engine != nil)
 
-                // Invoke "Re-import from Previous iCloud" twice -> pulls remote items and is 100% idempotent.
+                // Invoke "Migrate Data" (re-import) twice -> pulls remote items and is 100% idempotent.
                 let reimport1 = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
                 #expect(!reimport1.deferred)
                 await DataAreaQueue.drainAllQueues()
@@ -925,14 +925,12 @@ struct DataAreaMigrationAppTests {
                 #expect(ConversationManager.shared.conversations.value.count == countAfterFirst)
                 #expect(ModelManager.shared.cloudModels.value.count == modelCountAfterFirst)
 
-                // Audit ALL 13 new Commit 7 localized strings across ALL 8 compiled `.lproj` bundles!
+                // Audit the Commit 7 localized strings still in use across ALL 8 compiled `.lproj` bundles!
                 let bundle = Bundle(for: SettingController.SettingContent.DataControlController.self)
                 let languages = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"]
                 let keys = [
                     "Updating conversations %lld/%lld",
                     "This conversation could not be updated. You can view and export it, but cannot send new messages.",
-                    "Re-import from Previous iCloud",
-                    "Bring in any remaining conversations, models, and templates from an earlier version of FlowDown.",
                     "Import Finished",
                     "Could Not Connect to iCloud",
                     "Check your internet connection and iCloud settings, then try again.",

@@ -5872,6 +5872,12 @@
             "state" : "translated",
             "value" : "取消"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消"
+          }
         }
       }
     },
@@ -12081,6 +12087,12 @@
             "state" : "translated",
             "value" : "删除"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除"
+          }
         }
       }
     },
@@ -12679,6 +12691,12 @@
             "state" : "translated",
             "value" : "已删除"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已刪除"
+          }
         }
       }
     },
@@ -12724,6 +12742,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在删除..."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在刪除..."
           }
         }
       }
@@ -70700,58 +70724,6 @@
         }
       }
     },
-    "Sync Status" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sync Status"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "同步状态"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "同步狀態"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "同期状況"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "동기화 상태"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Synchronisierungsstatus"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Estado de sincronización"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "État de la synchro"
-          }
-        }
-      }
-    },
     "Off" : {
       "localizations" : {
         "en" : {
@@ -71948,58 +71920,6 @@
         }
       }
     },
-    "To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "如需为 iCloud 中的内容开启端到端加密，请在系统设置中打开“iCloud 高级数据保护”。关闭同步后，数据会保留在这台设备上，不会删除 iCloud 中的内容。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "如需為 iCloud 中的內容開啟端對端加密，請在系統設定中開啟「iCloud 進階資料保護」。關閉同步後，資料會保留在這台裝置上，不會刪除 iCloud 中的內容。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud のデータをエンドツーエンドで暗号化するには、システム設定で「iCloud の高度なデータ保護」をオンにしてください。同期をオフにしても、データはこのデバイスに残り、iCloud データは削除されません。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iCloud 데이터를 종단 간 암호화하려면 시스템 설정에서 iCloud 고급 데이터 보호를 켜세요. 동기화를 꺼도 데이터는 이 기기에 유지되며 iCloud 데이터는 삭제되지 않습니다."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aktiviere für Ende-zu-Ende-Verschlüsselung deiner iCloud-Daten den Erweiterten Datenschutz für iCloud in den Systemeinstellungen. Beim Deaktivieren der Synchronisierung bleiben deine Daten auf diesem Gerät erhalten und iCloud-Daten werden nicht gelöscht."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Para mantener tus datos de iCloud cifrados de extremo a extremo, activa la Protección avanzada de datos para iCloud en los ajustes del sistema. Al desactivar la sincronización, tus datos permanecen en este dispositivo y no se eliminan los datos de iCloud."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pour chiffrer de bout en bout vos données iCloud, activez la Protection avancée des données pour iCloud dans les réglages système. La désactivation de la synchronisation conserve vos données sur cet appareil et ne supprime pas les données iCloud."
-          }
-        }
-      }
-    },
     "iCloud data cannot be accessed right now. Check your iCloud settings and try again." : {
       "localizations" : {
         "en" : {
@@ -72204,110 +72124,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cette conversation n’a pas pu être mise à jour. Vous pouvez la consulter et l’exporter, mais pas envoyer de nouveaux messages."
-          }
-        }
-      }
-    },
-    "Re-import from Previous iCloud" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Re-import from Previous iCloud"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从旧版 iCloud 重新导入"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "從舊版 iCloud 重新匯入"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "以前の iCloud から再読み込み"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이전 iCloud에서 다시 가져오기"
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aus vorheriger iCloud erneut importieren"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Volver a importar desde iCloud anterior"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Réimporter depuis l’ancien iCloud"
-          }
-        }
-      }
-    },
-    "Bring in any remaining conversations, models, and templates from an earlier version of FlowDown." : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bring in any remaining conversations, models, and templates from an earlier version of FlowDown."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "将旧版浮望中尚未导入的对话、模型和模板带入当前内容。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "將舊版浮望中尚未匯入的對話、模型與範本帶入目前內容。"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "以前のバージョンの FlowDown に残っている会話、モデル、テンプレートを取り込みます。"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이전 버전의 FlowDown에 남아 있는 대화, 모델 및 템플릿을 가져옵니다."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Übernimmt noch verbleibende Unterhaltungen, Modelle und Vorlagen aus einer früheren Version von FlowDown."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Trae cualquier conversación, modelo o plantilla restante de una versión anterior de FlowDown."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Récupère les conversations, modèles et modèles de discussion restants d’une version antérieure de FlowDown."
           }
         }
       }
@@ -74682,6 +74498,630 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "À jour avec iCloud."
+          }
+        }
+      }
+    },
+    "Migrate Data" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Migrate Data"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "迁移数据"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "遷移資料"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "データを移行"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "데이터 이전"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Daten migrieren"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Migrar datos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Migrer les données"
+          }
+        }
+      }
+    },
+    "Move conversations, models, and templates from an earlier version of FlowDown to this version." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move conversations, models, and templates from an earlier version of FlowDown to this version."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将旧版浮望中的对话、模型和模板迁移到当前版本。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將舊版浮望中的對話、模型與範本遷移到目前版本。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンの FlowDown の会話、モデル、テンプレートを現在のバージョンに移行します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전 FlowDown의 대화, 모델 및 템플릿을 현재 버전으로 이전합니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Überträgt Unterhaltungen, Modelle und Vorlagen aus einer früheren Version von FlowDown in diese Version."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mueve las conversaciones, los modelos y las plantillas de una versión anterior de FlowDown a esta versión."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transfère les conversations, modèles et modèles de discussion d’une version antérieure de FlowDown vers cette version."
+          }
+        }
+      }
+    },
+    "Delete Old Data" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete Old Data"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除旧版数据"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除舊版資料"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータを削除"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터 삭제"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alte Daten löschen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar datos antiguos"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les anciennes données"
+          }
+        }
+      }
+    },
+    "Remove the data an earlier version of FlowDown kept on this device and in iCloud." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove the data an earlier version of FlowDown kept on this device and in iCloud."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除旧版浮望保存在这台设备和 iCloud 中的数据。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除舊版浮望儲存在這台裝置和 iCloud 中的資料。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンの FlowDown がこのデバイスと iCloud に保存したデータを削除します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전 FlowDown이 이 기기와 iCloud에 보관한 데이터를 삭제합니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernt die Daten, die eine frühere Version von FlowDown auf diesem Gerät und in iCloud gespeichert hat."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elimina los datos que una versión anterior de FlowDown guardaba en este dispositivo y en iCloud."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprime les données qu’une version antérieure de FlowDown conservait sur cet appareil et dans iCloud."
+          }
+        }
+      }
+    },
+    "Some old data could not be deleted. Tap to try again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some old data could not be deleted. Tap to try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分旧版数据未能删除，轻点以重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分舊版資料未能刪除，點一下以重試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一部の古いデータを削除できませんでした。タップしてもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부 이전 데이터를 삭제하지 못했습니다. 탭하여 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige alte Daten konnten nicht gelöscht werden. Tippe, um es erneut zu versuchen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron eliminar algunos datos antiguos. Toca para volver a intentarlo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certaines anciennes données n’ont pas pu être supprimées. Touchez pour réessayer."
+          }
+        }
+      }
+    },
+    "Delete Old Data?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete Old Data?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除旧版数据？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除舊版資料？"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータを削除しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터를 삭제하시겠습니까?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alte Daten löschen?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Eliminar datos antiguos?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les anciennes données ?"
+          }
+        }
+      }
+    },
+    "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这会删除旧版浮望保存在这台设备和 iCloud 中的数据，且无法撤销。仍在使用旧版浮望的设备将无法再看到这些数据。当前版本中的数据不受影响。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這會刪除舊版浮望儲存在這台裝置和 iCloud 中的資料，且無法復原。仍在使用舊版浮望的裝置將無法再看到這些資料。目前版本中的資料不受影響。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンの FlowDown がこのデバイスと iCloud に保存したデータを削除します。この操作は取り消せません。以前のバージョンの FlowDown を使用しているデバイスでは、このデータが表示されなくなります。現在のバージョンのデータには影響しません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전 FlowDown이 이 기기와 iCloud에 보관한 데이터를 삭제합니다. 이 작업은 실행 취소할 수 없습니다. 이전 버전 FlowDown을 사용하는 기기에서는 더 이상 이 데이터를 볼 수 없습니다. 현재 버전의 데이터는 영향을 받지 않습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dadurch werden die Daten gelöscht, die eine frühere Version von FlowDown auf diesem Gerät und in iCloud gespeichert hat. Dies kann nicht rückgängig gemacht werden. Geräte, die noch eine frühere Version von FlowDown verwenden, sehen diese Daten nicht mehr. Deine Daten in dieser Version sind nicht betroffen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se eliminarán los datos que una versión anterior de FlowDown guardaba en este dispositivo y en iCloud. Esta acción no se puede deshacer. Los dispositivos que aún usen una versión anterior de FlowDown dejarán de ver estos datos. Tus datos en esta versión no se verán afectados."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les données qu’une version antérieure de FlowDown conservait sur cet appareil et dans iCloud seront supprimées. Cette action est irréversible. Les appareils qui utilisent encore une version antérieure de FlowDown ne verront plus ces données. Vos données dans cette version ne sont pas concernées."
+          }
+        }
+      }
+    },
+    "The old data on this device could not be deleted. Try again later." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data on this device could not be deleted. Try again later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能删除这台设备上的旧版数据，请稍后再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法刪除這台裝置上的舊版資料，請稍後再試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このデバイス上の古いデータを削除できませんでした。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 기기의 이전 데이터를 삭제하지 못했습니다. 나중에 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die alten Daten auf diesem Gerät konnten nicht gelöscht werden. Versuche es später erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron eliminar los datos antiguos de este dispositivo. Inténtalo de nuevo más tarde."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données de cet appareil n’ont pas pu être supprimées. Réessayez plus tard."
+          }
+        }
+      }
+    },
+    "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data in iCloud could not be deleted. Check your internet connection and iCloud settings, then try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能删除 iCloud 中的旧版数据，请检查网络连接和 iCloud 设置，然后重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法刪除 iCloud 中的舊版資料，請檢查網路連線與 iCloud 設定，然後再試一次。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 上の古いデータを削除できませんでした。インターネット接続と iCloud 設定を確認してから、もう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud의 이전 데이터를 삭제하지 못했습니다. 인터넷 연결과 iCloud 설정을 확인한 후 다시 시도하세요."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die alten Daten in iCloud konnten nicht gelöscht werden. Überprüfe deine Internetverbindung und die iCloud-Einstellungen und versuche es erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron eliminar los datos antiguos de iCloud. Comprueba tu conexión a internet y los ajustes de iCloud e inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données dans iCloud n’ont pas pu être supprimées. Vérifiez votre connexion Internet et vos réglages iCloud, puis réessayez."
+          }
+        }
+      }
+    },
+    "Old data can be deleted after everything from the earlier version has been moved to this version." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Old data can be deleted after everything from the earlier version has been moved to this version."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将旧版中的所有内容迁移到当前版本后，才能删除旧版数据。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將舊版中的所有內容遷移到目前版本後，才能刪除舊版資料。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以前のバージョンのすべての内容を現在のバージョンに移行した後に、古いデータを削除できます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 버전의 모든 항목을 현재 버전으로 이전한 후에 이전 데이터를 삭제할 수 있습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alte Daten können gelöscht werden, sobald alles aus der früheren Version in diese Version übertragen wurde."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos antiguos se pueden eliminar cuando todo el contenido de la versión anterior se haya movido a esta versión."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données pourront être supprimées une fois que tout le contenu de la version antérieure aura été transféré vers cette version."
+          }
+        }
+      }
+    },
+    "%@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@."
+          }
+        }
+      }
+    },
+    "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@如需为 iCloud 中的内容开启端到端加密，请在系统设置中打开“iCloud 高级数据保护”。关闭同步后，数据会保留在这台设备上，不会删除 iCloud 中的内容。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@如需為 iCloud 中的內容開啟端對端加密，請在系統設定中開啟「iCloud 進階資料保護」。關閉同步後，資料會保留在這台裝置上，不會刪除 iCloud 中的內容。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@iCloud のデータをエンドツーエンドで暗号化するには、システム設定で「iCloud の高度なデータ保護」をオンにしてください。同期をオフにしても、データはこのデバイスに残り、iCloud データは削除されません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ iCloud 데이터를 종단 간 암호화하려면 시스템 설정에서 iCloud 고급 데이터 보호를 켜세요. 동기화를 꺼도 데이터는 이 기기에 유지되며 iCloud 데이터는 삭제되지 않습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Aktiviere für Ende-zu-Ende-Verschlüsselung deiner iCloud-Daten den Erweiterten Datenschutz für iCloud in den Systemeinstellungen. Beim Deaktivieren der Synchronisierung bleiben deine Daten auf diesem Gerät erhalten und iCloud-Daten werden nicht gelöscht."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Para mantener tus datos de iCloud cifrados de extremo a extremo, activa la Protección avanzada de datos para iCloud en los ajustes del sistema. Al desactivar la sincronización, tus datos permanecen en este dispositivo y no se eliminan los datos de iCloud."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Pour chiffrer de bout en bout vos données iCloud, activez la Protection avancée des données pour iCloud dans les réglages système. La désactivation de la synchronisation conserve vos données sur cet appareil et ne supprime pas les données iCloud."
           }
         }
       }

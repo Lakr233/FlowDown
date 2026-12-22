@@ -1,0 +1,78 @@
+import Foundation
+import Storage
+
+/// Text of the footer under the iCloud Sync group on Settings > Data: the live sync status as its first sentence
+/// (same wording and sources as the sidebar status row), then the Advanced Data Protection note.
+enum DataSyncFooterModel {
+    /// "Uploading 3 conversations.", "iCloud storage is full.", or, when the sidebar row would be hidden, the idle
+    /// status ("Up to date with iCloud.", "Stored only on this device.").
+    static func statusSentence(
+        migration: MigrationProgress,
+        status: DataAreaSyncStatus,
+        transfer: DataAreaSyncTransfer,
+    ) -> String {
+        let input = SidebarSyncStatusInput(
+            migration: migration,
+            uploadingConversations: transfer.uploadingConversations,
+            downloadingConversations: transfer.downloadingConversations,
+            issue: SidebarSyncStatusInput.issue(for: status),
+        )
+        if let display = SidebarSyncStatusModel.display(for: input) {
+            return String(localized: "\(display.text).")
+        }
+        return status.localizedDescription
+    }
+
+    static func footerText(statusSentence: String) -> String {
+        String(localized: "\(statusSentence) To keep your iCloud data end-to-end encrypted, turn on Advanced Data Protection for iCloud in system Settings. Turning off sync keeps your data on this device and does not delete iCloud data.")
+    }
+
+    static func footerText(
+        migration: MigrationProgress,
+        status: DataAreaSyncStatus,
+        transfer: DataAreaSyncTransfer,
+    ) -> String {
+        footerText(statusSentence: statusSentence(migration: migration, status: status, transfer: transfer))
+    }
+}
+
+#if DEBUG
+    /// Debug-only fixed states for simulator screenshots of Settings > Data.
+    /// `FLOWDOWN_DATA_SYNC_PREVIEW=<synced|uploading|storage-full|off>` fixes the footer status;
+    /// `FLOWDOWN_LEGACY_DATA_PREVIEW=<ready|incomplete|failed|deleted>` fixes the old-data rows. With `ready`,
+    /// confirming the deletion runs against fakes that fail in iCloud, so nothing real is deleted.
+    enum DataControlPreview {
+        static let syncKey = "FLOWDOWN_DATA_SYNC_PREVIEW"
+        static let legacyKey = "FLOWDOWN_LEGACY_DATA_PREVIEW"
+
+        static var syncFooter: (migration: MigrationProgress, status: DataAreaSyncStatus, transfer: DataAreaSyncTransfer)? {
+            switch ProcessInfo.processInfo.environment[syncKey] {
+            case "synced": (MigrationProgress(), .synced, .idle)
+            case "uploading": (MigrationProgress(), .synced, DataAreaSyncTransfer(uploadingConversations: 3, downloadingConversations: 0))
+            case "storage-full": (MigrationProgress(), .storageFull, .idle)
+            case "off": (MigrationProgress(), .syncOff, .idle)
+            default: nil
+            }
+        }
+
+        /// `(showMigrate, showDelete)` for the fixed old-data state.
+        static var legacyRows: (showMigrate: Bool, showDelete: Bool)? {
+            switch ProcessInfo.processInfo.environment[legacyKey] {
+            case "ready": (true, true)
+            case "incomplete", "failed": (true, false)
+            case "deleted": (false, false)
+            default: nil
+            }
+        }
+
+        static var cleanupDependencies: LegacyDataCleanup.Dependencies {
+            LegacyDataCleanup.Dependencies(
+                documentsDirectory: { FileManager.default.temporaryDirectory.appendingPathComponent("legacy-cleanup-preview", isDirectory: true) },
+                fileManager: .default,
+                closeLegacyReader: {},
+                deleteCloudZone: { throw LegacyDataCleanupError.cloudDeleteFailed },
+                defaults: UserDefaults(suiteName: "wiki.qaq.flowdown.legacy-cleanup-preview") ?? .standard,
+            )
+        }
+    }
+#endif

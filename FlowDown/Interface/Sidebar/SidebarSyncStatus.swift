@@ -99,7 +99,7 @@ enum SidebarSyncStatusModel {
     }
 
     /// "Uploading 3 conversations", "Downloading 12 conversations", or "Syncing 15 conversations" when both
-    /// directions are active; `nil` when nothing is moving. Shared with the settings Sync Status row.
+    /// directions are active; `nil` when nothing is moving. Shared with the Settings > Data sync footer.
     static func transferText(uploading: Int, downloading: Int) -> String? {
         let up = max(0, uploading)
         let down = max(0, downloading)
