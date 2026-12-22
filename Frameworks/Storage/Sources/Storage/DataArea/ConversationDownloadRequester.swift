@@ -173,10 +173,8 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         let at = now()
         var status = downloads.downloadStatus(of: package)
         guard status.item == .notDownloaded else {
-            let was = state.withLock { s in
-                s.failures.removeValue(forKey: key)
-                return s.opened.removeValue(forKey: key)
-            }
+            clearFailure(for: key)
+            let was = state.withLock { $0.opened.removeValue(forKey: key) }
             if was != nil, status.item == .downloaded {
                 Logger.database.infoFile("[Downloads] opened conversation \(conversationId ?? "-") arrived: \(Self.name(package))")
             }
@@ -213,7 +211,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
             // Not asked again yet: the failure of the last request stands until the next one.
             failure = lastFailure
         }
-        if let failure { _ = noteFailure(failure, for: key) } else { state.withLock { _ = $0.failures.removeValue(forKey: key) } }
+        if let failure { _ = noteFailure(failure, for: key) } else { clearFailure(for: key) }
         status.failure = failure
         scheduleTickIfNeeded()
         return status
@@ -305,10 +303,8 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         let status = downloads.downloadStatus(of: request.url)
         switch status.item {
         case .downloaded, .missing:
-            state.withLock { s in
-                s.inFlight.removeValue(forKey: key)
-                s.failures.removeValue(forKey: key)
-            }
+            state.withLock { _ = $0.inFlight.removeValue(forKey: key) }
+            clearFailure(for: key)
             if status.item == .downloaded {
                 Logger.database.infoFile("[Downloads] \(Self.name(request.url)) arrived from iCloud")
             }
@@ -376,12 +372,27 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
 
     /// Keeps the failure of a package; true when it is new (so it is logged once, not on every look).
     private func noteFailure(_ failure: String, for key: String) -> Bool {
-        state.withLock { s in
+        let changed = state.withLock { s in
             guard s.failures[key] != failure else { return false }
             s.failures[key] = failure
             return true
         }
+        if changed { Self.failureObserver?(key, failure) }
+        return changed
     }
+
+    /// Forgets the failure of a package (it arrived, is gone, or a request went through).
+    private func clearFailure(for key: String) {
+        let had = state.withLock { $0.failures.removeValue(forKey: key) != nil }
+        if had { Self.failureObserver?(key, nil) }
+    }
+
+    /// Told when the failure of a package changes (`packageKey`, the reason or nil once it is cleared), from any
+    /// thread: the conversation list shows it as the row's red dot.
+    public nonisolated(unsafe) static var failureObserver: (@Sendable (String, String?) -> Void)?
+
+    /// The key a package's failure is reported under (`failureObserver`): its standardized path.
+    public static func packageKey(_ url: URL) -> String { key(url) }
 
     private func scheduleTickIfNeeded() {
         guard autoTick else { return }

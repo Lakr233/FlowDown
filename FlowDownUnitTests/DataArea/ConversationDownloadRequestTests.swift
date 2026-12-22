@@ -365,6 +365,60 @@ struct ConversationDownloadRequestTests {
         ConversationManager.shared.deleteConversation(identifier: id)
     }
 
+    // MARK: The Sidebar Dot
+
+    /// A failed download turns the row's dot red with iCloud's reason (tool tip, long-press header, accessibility value);
+    /// it wins over the gray "downloading" dot but not over an unreadable package; once a request goes through the red
+    /// dot goes away again.
+    @Test @MainActor
+    func `a failed download shows the red sidebar dot with its reason, and clears when a request goes through`() async throws {
+        #expect(SidebarConversationRowStatus.resolve(isUnavailable: false, isDownloading: true, downloadFailure: "Offline.") == .downloadFailed("Offline."))
+        #expect(SidebarConversationRowStatus.resolve(isUnavailable: true, isDownloading: true, downloadFailure: "Offline.") == .unavailable)
+        #expect(SidebarConversationRowStatus.resolve(isUnavailable: false, isDownloading: true, downloadFailure: nil) == .downloading)
+        let failed = SidebarConversationRowStatus.downloadFailed("The iCloud server is not reachable.")
+        #expect(failed.reason.contains("The iCloud server is not reachable") && !failed.reason.contains("reachable.."))
+
+        try await Sessions.withArea("download-dot", iCloud: true) { area in
+            ConversationDownloadFailures.shared.install()
+            ConversationDownloadFailures.shared.reset()
+            defer { ConversationDownloadFailures.shared.reset() }
+            let id = F.newId()
+            let conv = Conversation.inMemory(id: id, creation: ConvArea.creation())
+            conv.update(\.title, to: "Refused by iCloud")
+            ConversationManager.shared.files.made(conv, info: ConversationInfo(title: "Refused by iCloud"))
+            ConversationManager.shared.scanAll()
+            let path = try #require(ConversationManager.shared.packageRelativePath(for: id))
+            let package = area.root.appendingPathComponent(path, isDirectory: true)
+            #expect(SidebarConversationRowStatus.current(for: id) == nil)
+
+            let changeNotes = DataAreaNotes<Int>()
+            let observer = ConversationDownloadFailures.shared.changed.sink { changeNotes.add(1) }
+            defer { observer.cancel() }
+
+            let downloads = FakeDownloads()
+            let clock = Clock()
+            let requester = Self.requester(downloads, clock)
+            downloads.set(package, .notDownloaded, failure: "The iCloud server is not reachable.")
+            requester.requestOpened(package, conversationId: id)
+            try await ConvTest.waitUntil(timeout: .seconds(2)) { changeNotes.all.count >= 1 }
+            #expect(SidebarConversationRowStatus.current(for: id) == .downloadFailed("The iCloud server is not reachable."))
+
+            let cell = ConversationSelectionView.Cell(style: .default, reuseIdentifier: "Cell")
+            cell.use(ConversationManager.shared.conversation(identifier: id))
+            #expect(cell.rowStatus == .downloadFailed("The iCloud server is not reachable."))
+            #expect(cell.rowStatus?.dotColor == .systemRed)
+            #expect(cell.accessibilityValue?.contains("The iCloud server is not reachable") == true, "the reason is the accessibility value")
+
+            // iCloud recovers: the next request goes through and the red dot goes.
+            downloads.set(package, .notDownloaded)
+            clock.advance(11)
+            #expect(requester.requestOpened(package).failure == nil)
+            try await ConvTest.waitUntil(timeout: .seconds(2)) { changeNotes.all.count >= 2 }
+            #expect(SidebarConversationRowStatus.current(for: id) == nil)
+            ConversationManager.shared.deleteConversation(identifier: id)
+        }
+    }
+
     /// The notice for a failed download reads as one sentence whatever iCloud's reason ends with.
     @Test
     func `the failed download notice names the reason`() {

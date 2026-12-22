@@ -324,6 +324,7 @@ final class FDConvSession: @unchecked Sendable {
         let engine = FDConvSession(session: session, store: FDConvStore.unavailable(conversationId: id, packageURL: package), openError: nil, opening: true)
         // The opened conversation's package is asked for first (Ato 6193), before the open waits for its queue, which
         // migration writes may hold: a package that is not here is requested at once, off the main thread.
+        ConversationDownloadFailures.shared.install()
         if packageRootWithoutWaiting() != nil, let requester = ConversationDownloadRequester.forPackage(package) {
             requester.requestOpenedSoon(package, conversationId: id)
         }

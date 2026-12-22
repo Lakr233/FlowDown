@@ -100,6 +100,13 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             .ensureMainThread()
             .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
             .store(in: &cancellables)
+        // A download iCloud refused (or that recovered) turns its row's dot red (or back): the visible rows are
+        // reconfigured with it.
+        ConversationDownloadFailures.shared.install()
+        ConversationDownloadFailures.shared.changed
+            .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+            .sink { [weak self] in self?.reconcileSelection(ChatSelection.shared.latestSelection.identifier) }
+            .store(in: &cancellables)
     }
 
     override func didMoveToWindow() {

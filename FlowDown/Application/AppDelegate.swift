@@ -21,6 +21,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
+        // Download failures of conversation packages, for the list's red dots (before the first request can fail).
+        ConversationDownloadFailures.shared.install()
         #if DEBUG
             // Simulator screenshots in another language: launch with `FLOWDOWN_DEBUG_LANGUAGE=zh-Hans`, then relaunch.
             if let language = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_LANGUAGE"], !language.isEmpty {
