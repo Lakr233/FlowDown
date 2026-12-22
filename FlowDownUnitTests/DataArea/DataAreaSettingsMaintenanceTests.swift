@@ -448,6 +448,17 @@ struct DataAreaSettingsMaintenanceTests {
             #expect(!labels6.contains { $0 == String(localized: "Import Database") })
             #expect(!labels6.contains { $0 == String(localized: "Export Database") })
             #expect(!labels6.contains { $0 == String(localized: "Database") })
+            // "Migrate Data" and "Delete Old Data" live on the Maintenance page, not on the Data page.
+            #expect(!labels6.contains(String(localized: "Migrate Data")))
+            #expect(!labels6.contains(String(localized: "Delete Old Data")))
+            #expect(labels6.contains(String(localized: "Maintenance")))
+            let maintenance = SettingController.SettingContent.MaintenanceController()
+            maintenance.loadViewIfNeeded()
+            let maintenanceLabels = Self.allLabels(in: maintenance.view).compactMap(\.text)
+            #expect(maintenanceLabels.contains(String(localized: "Migrate Data")))
+            #expect(maintenanceLabels.contains(String(localized: "Delete Old Data")))
+            #expect(maintenance.reimportICloudRow != nil)
+            #expect(maintenance.deleteLegacyDataRow != nil)
             #expect(labels6.contains { $0 == String(localized: "Maintenance") })
 
             // Verify live status updates propagate to the footer's first sentence.

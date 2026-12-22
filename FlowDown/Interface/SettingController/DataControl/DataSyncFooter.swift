@@ -37,9 +37,9 @@ enum DataSyncFooterModel {
 }
 
 #if DEBUG
-    /// Debug-only fixed states for simulator screenshots of Settings > Data.
+    /// Debug-only fixed states for simulator screenshots of Settings > Data and its Maintenance page.
     /// `FLOWDOWN_DATA_SYNC_PREVIEW=<synced|uploading|storage-full|off>` fixes the footer status;
-    /// `FLOWDOWN_LEGACY_DATA_PREVIEW=<ready|incomplete|failed|deleted>` fixes the old-data rows. With `ready`,
+    /// `FLOWDOWN_LEGACY_DATA_PREVIEW=<ready|incomplete|failed|deleted>` fixes the old-data rows in Maintenance. With `ready`,
     /// confirming the deletion runs against fakes that fail in iCloud, so nothing real is deleted.
     enum DataControlPreview {
         static let syncKey = "FLOWDOWN_DATA_SYNC_PREVIEW"
