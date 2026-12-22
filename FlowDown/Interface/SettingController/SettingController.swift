@@ -11,7 +11,7 @@ import UIKit
 
         override convenience init() {
             let nav = NavigationController()
-            self.init(rootViewController: nav, preferredWidth: 600, preferredHeight: 600)
+            self.init(rootViewController: nav, preferredWidth: Self.preferredSize.width, preferredHeight: Self.preferredSize.height)
             content = nav
             shouldDismissWhenTappedAround = false
             shouldDismissWhenEscapeKeyPressed = true
@@ -57,10 +57,20 @@ import UIKit
         init() {
             super.init(rootViewController: SettingContent())
             navigationBar.prefersLargeTitles = false
-            modalPresentationStyle = .pageSheet
+            modalPresentationStyle = .formSheet
             modalTransitionStyle = .coverVertical
             view.backgroundColor = .background
+            super.preferredContentSize = Self.preferredSize
         }
+
+        /// Pins the modal size once on the outer Settings container so child pages stay at `.zero`
+        /// and pushing pages with stacked search bars (Model, Logs) never resizes the sheet.
+        override var preferredContentSize: CGSize {
+            get { Self.preferredSize }
+            set { _ = newValue }
+        }
+
+        override func preferredContentSizeDidChange(forChildContentContainer _: any UIContentContainer) {}
 
         @available(*, unavailable)
         required init?(coder _: NSCoder) { fatalError() }
@@ -68,6 +78,8 @@ import UIKit
 #endif
 
 extension SettingController {
+    static let preferredSize = CGSize(width: 600, height: 600)
+
     enum EntryPage {
         case chatTemplateEditor(templateIdentifier: ChatTemplate.ID)
         case modelManagement

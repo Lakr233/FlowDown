@@ -179,11 +179,13 @@ struct SettingsAndInterfaceScopeTests {
 
     #if !targetEnvironment(macCatalyst)
         @Test
-        func settingController_usesSystemNavigationControllerAndPageSheet() {
+        func settingController_usesSystemNavigationControllerAndFormSheet() {
             let controller = SettingController()
 
             #expect(!(controller is FadeBarNavigationController))
-            #expect(controller.modalPresentationStyle == .pageSheet)
+            #expect(controller.modalPresentationStyle == .formSheet)
+            #expect(SettingController.preferredSize == CGSize(width: 600, height: 600))
+            #expect(controller.preferredContentSize == SettingController.preferredSize)
             #if compiler(>=6.4.2)
                 if #available(iOS 27.1, *) {
                     #expect(controller.preferredVerticalBarBehavior == .automatic)
@@ -246,7 +248,7 @@ struct PreferredContentSizeAuditTests {
     }
 
     @Test
-    func settingsChildPages_leavePreferredContentSizeZero() throws {
+    func settingsChildPages_leavePreferredContentSizeZero() async throws {
         let transport = SilentHubTransport()
         let model = sampleHubModel()
         let settings = SettingController()
@@ -275,7 +277,9 @@ struct PreferredContentSizeAuditTests {
         ]
 
         #if !targetEnvironment(macCatalyst)
-            #expect(settings.preferredContentSize == .zero)
+            #expect(settings.modalPresentationStyle == .formSheet)
+            #expect(settings.preferredContentSize == SettingController.preferredSize)
+            #expect(settings.viewControllers.first?.preferredContentSize == .zero)
         #endif
 
         for page in childPages {
@@ -284,12 +288,40 @@ struct PreferredContentSizeAuditTests {
                 settings.pushViewController(page, animated: false)
                 page.loadViewIfNeeded()
                 #expect(page.preferredContentSize == .zero, "Child page \(type(of: page)) must keep preferredContentSize == .zero after load")
-                #expect(settings.preferredContentSize == .zero, "SettingController preferredContentSize changed after pushing \(type(of: page))")
+                #expect(
+                    settings.preferredContentSize == SettingController.preferredSize,
+                    "SettingController preferredContentSize changed to \(settings.preferredContentSize) after pushing \(type(of: page))",
+                )
             #else
                 page.loadViewIfNeeded()
                 #expect(page.preferredContentSize == .zero, "Child page \(type(of: page)) must keep preferredContentSize == .zero after load")
             #endif
         }
+
+        #if !targetEnvironment(macCatalyst)
+            try await withAsyncWindow(size: CGSize(width: 1024, height: 768), makeKey: true) { _, presenter in
+                let presentedSettings = SettingController()
+                presenter.present(presentedSettings, animated: false)
+                #expect(presentedSettings.modalPresentationStyle == .formSheet)
+                #expect(presentedSettings.preferredContentSize == SettingController.preferredSize)
+                #expect(presentedSettings.viewControllers.first?.preferredContentSize == .zero)
+
+                let pushedPages: [UIViewController] = [
+                    SettingController.SettingContent.GeneralController(),
+                    SettingController.SettingContent.ModelController(),
+                    LogViewerController(),
+                    CodeEditorController(language: "markdown", text: "# Audit"),
+                ]
+                for page in pushedPages {
+                    presentedSettings.pushViewController(page, animated: false)
+                    presentedSettings.view.layoutIfNeeded()
+                    #expect(page.preferredContentSize == .zero)
+                    #expect(presentedSettings.preferredContentSize == SettingController.preferredSize)
+                }
+
+                presentedSettings.dismiss(animated: false)
+            }
+        #endif
     }
 
     @Test
