@@ -429,7 +429,8 @@ struct IncrementalConversationListTests {
     @Test
     func `a package without its conversation file has a red dot instead of a row that looks fine`() async throws {
         try await DataAreaSandbox.withAsync("delta-incomplete") { sandbox in
-            for area in try [ConvArea.area(sandbox), ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())] {
+            let areas: [any DataArea] = try [ConvArea.area(sandbox), ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())]
+            for area in areas {
                 let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: area), rootIdentity: area.identity)
                 let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: Conv.FakeScanner())
                 defer {
@@ -647,8 +648,8 @@ struct IncrementalConversationListTests {
             window.isHidden = false
             defer { window.isHidden = true }
             sidebar.layoutIfNeeded()
-            func selected() -> String? { sidebar.tableView.indexPathForSelectedRow.flatMap { sidebar.dataSource.itemIdentifier(for: $0) } }
-            func shown() -> [String] { sidebar.dataSource.snapshot().itemIdentifiers }
+            @MainActor func selected() -> String? { sidebar.tableView.indexPathForSelectedRow.flatMap { sidebar.dataSource.itemIdentifier(for: $0) } }
+            @MainActor func shown() -> [String] { sidebar.dataSource.snapshot().itemIdentifiers }
             try await ConvTest.waitUntil(timeout: .seconds(15)) { shown().count == 6 && selected() == ids[4] }
             let published = DataAreaNotes<[String]>()
             let watching = manager.conversations.dropFirst().sink { published.add(Array($0.keys)) }
@@ -725,6 +726,103 @@ struct IncrementalConversationListTests {
             #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: damaged)) == garbage)
             #expect(try FileManager.default.contentsOfDirectory(atPath: damaged.path) == [ConversationFileFormat.jsonlFileName])
             #expect((try? FileManager.default.contentsOfDirectory(atPath: area.deletedURL.path))?.isEmpty ?? true, "no marker")
+        }
+    }
+
+    @Test @MainActor
+    func `external removal of an uppercase migrated conversation id removes it from the published list`() async throws {
+        try await Self.withList("delta-uppercase-remove") { _, area in
+            let manager = ConversationManager.shared
+            let root = area.conversationsURL
+            let keptId = UUID().uuidString.uppercased()
+            let removedId = UUID().uuidString.uppercased()
+            try Self.write(keptId, title: "Kept Upper", ms: F.creationMs, root: root)
+            let removedPackage = try Self.write(removedId, title: "Removed Upper", ms: F.creationMs + Self.day, root: root)
+
+            ConversationManager.listConversationFilesAtLaunch()
+            await manager.conversationFilesListed()
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { manager.conversations.value.count == 2 }
+            #expect(manager.conversations.value[removedId] != nil)
+            #expect(manager.conversations.value[keptId] != nil)
+
+            try FileManager.default.removeItem(at: removedPackage)
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { manager.conversations.value[removedId] == nil }
+            #expect(Array(manager.conversations.value.keys) == [keptId])
+        }
+    }
+
+    @Test
+    func `iCloud metadata updates avoid full rescans on placeholder transitions, progress ticks and unrelated files`() throws {
+        try DataAreaSandbox.with("delta-listing-incremental") { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let root = area.conversationsURL
+            typealias Item = UbiquitousMetadataPackageScanner.MetadataItemSnapshot
+            let package = try Self.write(title: "Downloaded", ms: F.creationMs, root: root)
+            let relPath = try Self.path(package, root)
+            let placeholder = package.deletingLastPathComponent().appendingPathComponent(DataAreaItems.placeholderName(for: package.lastPathComponent))
+            let jsonl = ConversationPackage.jsonlURL(package: package)
+
+            var listing = UbiquitousPackageListing(conversationsURL: root, deletedURL: area.deletedURL)
+            let notDownloadedPlaceholder = Item(
+                url: placeholder,
+                downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded,
+            )
+            _ = listing.reset(to: [notDownloadedPlaceholder])
+
+            // Progress-only update with unchanged tracked metadata produces an empty delta (no disk/index churn).
+            let progressUpdate = listing.apply(added: [], changed: [notDownloadedPlaceholder], removed: [])
+            let progressTick = try #require(progressUpdate)
+            #expect(progressTick.isEmpty)
+
+            // Unrelated file outside Conversations/ and Deleted/ produces an empty delta.
+            let modelURL = area.rootURL.appendingPathComponent("Models/sample.fdmodel")
+            let unrelatedUpdate = listing.apply(
+                added: [],
+                changed: [Item(url: modelURL, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent)],
+                removed: [],
+            )
+            let unrelated = try #require(unrelatedUpdate)
+            #expect(unrelated.isEmpty)
+
+            // Placeholder -> real package transition in `changed` stays incremental (no nil fallback to full walk).
+            let downloadedPackage = Item(url: package, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent)
+            let transitionedUpdate = listing.apply(added: [], changed: [downloadedPackage], removed: [])
+            let transitioned = try #require(transitionedUpdate)
+            #expect(transitioned.packages.map(\.relativePath) == [relPath])
+            #expect(transitioned.packages.first?.isDownloaded == true)
+
+            // `conversation.jsonl` materializing in `changed` inside an already-known package stays incremental.
+            let downloadedJsonl = Item(url: jsonl, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent)
+            let jsonlUpdate = listing.apply(added: [], changed: [downloadedJsonl], removed: [])
+            let jsonlArrived = try #require(jsonlUpdate)
+            #expect(jsonlArrived.packages.map(\.relativePath) == [relPath])
+        }
+    }
+
+    @Test
+    func `a package damaged with the same size and modification date stays unreadable across a full pass`() async throws {
+        try await DataAreaSandbox.withAsync("delta-same-stat-corrupt") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let bench = try Bench(area)
+            defer { bench.close() }
+            let id = F.newId()
+            let package = try Self.write(id, title: "Same Stat", ms: F.creationMs, root: bench.root)
+            let relPath = try Self.path(package, bench.root)
+            await bench.build()
+
+            let jsonl = ConversationPackage.jsonlURL(package: package)
+            let originalData = try Data(contentsOf: jsonl)
+            let originalMtime = try #require(try FileManager.default.attributesOfItem(atPath: jsonl.path)[.modificationDate] as? Date)
+            let sameSizeGarbage = Data(repeating: UInt8(ascii: "X"), count: originalData.count)
+            try sameSizeGarbage.write(to: jsonl, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: originalMtime], ofItemAtPath: jsonl.path)
+
+            bench.look()
+            #expect(bench.reconciler.unreadablePackagePaths == [relPath])
+
+            // A subsequent full reconcile pass must not clear the unreadable state while the file is still damaged.
+            _ = bench.reconciler.reconcile(discovery: LocalDirectoryPackageScanner.scanDirectories(conversationsURL: bench.root, deletedURL: area.deletedURL))
+            #expect(bench.reconciler.unreadablePackagePaths == [relPath])
         }
     }
 }

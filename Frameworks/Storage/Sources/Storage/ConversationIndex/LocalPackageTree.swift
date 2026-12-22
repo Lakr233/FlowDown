@@ -293,7 +293,14 @@ final class LocalPackageTree: @unchecked Sendable {
     private func makeRoom(for item: Watch) -> Bool {
         sources.withLockUnchecked { s in
             let isDay = if case .day = item { true } else { false }
-            guard s.byWatch.count >= (isDay ? max(0, limit - Self.reservedForOpen) : limit) else { return true }
+            let openCount = s.byWatch.keys.count {
+                switch $0 {
+                case .package, .jsonl: true
+                default: false
+                }
+            }
+            let reserved = isDay ? max(0, Self.reservedForOpen - openCount) : 0
+            guard s.byWatch.count + reserved >= limit else { return true }
             let oldest = s.byWatch.keys.compactMap { if case let .day(day) = $0 { day } else { nil } }.min()
             guard let oldest else { return false }
             if case let .day(day) = item, day <= oldest { return false }

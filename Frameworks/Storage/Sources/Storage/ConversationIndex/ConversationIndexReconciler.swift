@@ -286,7 +286,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     private func reconcileSinglePackage(path: String, replacing: String?) throws -> PackageReconcileResult {
         let pass = try makePass()
         let outcome: PackageOutcome
-        switch presence(of: path) {
+        let diskPresence = presence(of: path)
+        switch diskPresence {
         case let .present(package):
             guard package.isDownloaded else { return .notDownloaded }
             pass.forced.insert(path)
@@ -294,7 +295,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         case .incomplete, .absent:
             // Made here and not written yet: the row stays, and the write reports the package again.
             if isAwaitingListing(packagePath: path) { return .notDownloaded }
-            guard presence(of: path) == .incomplete else {
+            guard diskPresence == .incomplete else {
                 try removePackageRow(at: path, in: pass)
                 outcome = .missing
                 break
@@ -794,6 +795,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
            current.isDownloaded,
            !current.isPlaceholderId,
            current.problem != .unreadable,
+           !isUnreadable(path, in: pass),
            current.jsonlSize == pkg.jsonlSize,
            current.jsonlMtimeMs == pkg.jsonlMtimeMs,
            !pass.deletedIds.contains(conversationId),
@@ -841,6 +843,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             return .deleted(id)
 
         case .unreadable:
+            // A package deleted between scanning and reading is gone, not damaged.
+            if presence(of: path) == .absent {
+                try removePackageRow(at: path, in: pass)
+                return .missing
+            }
             pass.noteUnreadable(path)
             if let current, current.problem == nil, !current.isPlaceholderId {
                 // The conversation keeps its row (title, preview) with a red dot, unless another package can stand in.

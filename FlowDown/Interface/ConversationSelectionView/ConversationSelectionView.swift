@@ -257,21 +257,30 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             }
         }
         var dateSections: [Date] = []
+        var sectionByID: [Conversation.ID: Date] = [:]
         for (sectionDate, ids) in sectionEntries {
             snapshot.appendSections([sectionDate])
             snapshot.appendItems(ids, toSection: sectionDate)
+            for id in ids { sectionByID[id] = sectionDate }
             if sectionDate != Self.favoriteSectionDate {
                 dateSections.append(sectionDate)
             }
         }
+        var reloadedSections: Set<Date> = []
         if dataSource.snapshot().sectionIdentifiers.count == 1, dateSections.count > 1 {
             snapshot.reloadSections(dateSections)
+            reloadedSections = Set(dateSections)
         }
         let rows = byID.mapValues(RowContent.init)
         let changedIDs = orderedIDs.filter { id in shownRows[id].map { $0 != rows[id] } ?? false }
         shownRows = rows
         lastReconfiguredIDs = changedIDs
-        snapshot.reconfigureItems(changedIDs)
+        let toReconfigure = reloadedSections.isEmpty ? changedIDs : changedIDs.filter { id in
+            sectionByID[id].map { !reloadedSections.contains($0) } ?? true
+        }
+        if !toReconfigure.isEmpty {
+            snapshot.reconfigureItems(toReconfigure)
+        }
         dataSource.apply(snapshot, animatingDifferences: true)
     }
 

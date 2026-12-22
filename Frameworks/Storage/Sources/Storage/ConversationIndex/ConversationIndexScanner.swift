@@ -607,21 +607,31 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
 
     /// Only the items an update names. Every item is looked at when they cannot be told from it.
     private func processQueryUpdate(_ userInfo: [AnyHashable: Any]?) {
-        guard state.withLock({ !$0.stopped }) else { return }
-        func items(_ key: String) -> [MetadataItemSnapshot]? {
+        guard state.withLock({ $0.gathered && !$0.stopped }) else { return }
+        func items(_ key: String, requireAllURLs: Bool) -> [MetadataItemSnapshot]? {
             guard let value = userInfo?[key] else { return [] }
             guard let items = value as? [NSMetadataItem] else { return nil }
             let snapshots = items.compactMap(Self.snapshot(of:))
-            return snapshots.count == items.count ? snapshots : nil
+            return (!requireAllURLs || snapshots.count == items.count) ? snapshots : nil
         }
-        guard userInfo != nil,
-              let added = items(NSMetadataQueryUpdateAddedItemsKey),
-              let changed = items(NSMetadataQueryUpdateChangedItemsKey),
-              let removed = items(NSMetadataQueryUpdateRemovedItemsKey),
-              !(added.isEmpty && changed.isEmpty && removed.isEmpty),
-              let delta = listing?.apply(added: added, changed: changed, removed: removed.map(\.url))
+        let hasDeltaKey = userInfo?[NSMetadataQueryUpdateAddedItemsKey] != nil
+            || userInfo?[NSMetadataQueryUpdateChangedItemsKey] != nil
+            || userInfo?[NSMetadataQueryUpdateRemovedItemsKey] != nil
+        guard hasDeltaKey,
+              let added = items(NSMetadataQueryUpdateAddedItemsKey, requireAllURLs: false),
+              let changed = items(NSMetadataQueryUpdateChangedItemsKey, requireAllURLs: false),
+              let removed = items(NSMetadataQueryUpdateRemovedItemsKey, requireAllURLs: true),
+              listing != nil
         else { return processQueryResults() }
+        guard !(added.isEmpty && changed.isEmpty && removed.isEmpty) else { return }
+        let previousQuota = listing?.hasStorageQuotaError
+        let previousFailures = listing?.currentDownloadFailures
+        guard let delta = listing?.apply(added: added, changed: changed, removed: removed.map(\.url)) else {
+            return processQueryResults()
+        }
         if let listing { noteAreaState(of: listing) }
+        let areaStateChanged = previousQuota != listing?.hasStorageQuotaError || previousFailures != listing?.currentDownloadFailures
+        guard !delta.isEmpty || areaStateChanged else { return }
         state.withLock { $0.stopped ? nil : $0.onDelta }?(delta)
     }
 

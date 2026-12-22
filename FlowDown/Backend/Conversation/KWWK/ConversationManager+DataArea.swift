@@ -364,18 +364,20 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
-    /// The rows of `keys` (lowercased ids) as `merging(rows:)` would give them with no database rows. Main thread.
+    /// The rows of `keys` (display or lowercased ids) as `merging(rows:)` would give them with no database rows. Main thread.
     func listed(_ keys: Set<String>) -> [Listed] {
         let emojis: Set<String> = lock.withLock {
-            Set(keys.compactMap { key in
+            Set(keys.compactMap { rawKey in
+                let key = rawKey.lowercased()
                 guard let described = entries[key], described.iconData == nil, case let .emoji(emoji)? = described.info.icon else { return nil }
                 return emoji
             }).union(Self.emojisIn(nil, pendingEdits))
         }
         ConversationIcon.prewarmEmojis(emojis)
         return lock.withLock {
-            keys.sorted().map { key in
-                guard inUse, !isDeletedLocked(key), var described = entries[key] else { return Listed(id: key, conversation: nil) }
+            keys.sorted().map { rawKey in
+                let key = rawKey.lowercased()
+                guard inUse, !isDeletedLocked(key), var described = entries[key] else { return Listed(id: rawKey, conversation: nil) }
                 if described.iconData == nil, case let .emoji(emoji)? = described.info.icon {
                     described.iconData = ConversationIcon.cachedData(emoji: emoji)
                 }
@@ -383,7 +385,7 @@ final class ConversationFileList: @unchecked Sendable {
                 described.conversation = conversation
                 entries[key] = described
                 Self.apply(Self.applyingPendingEdit(pendingEdits, to: described, renderEmojiIcon: false), to: conversation, preserveExistingTitleWhenUnset: false)
-                return Listed(id: key, conversation: conversation)
+                return Listed(id: described.id, conversation: conversation)
             }
         }
     }
@@ -1038,8 +1040,8 @@ final class ConversationFileList: @unchecked Sendable {
         return described
     }
 
-    /// Applies what the reconciler changed, and nothing else. Returns the rows (lowercased ids) that may show something
-    /// else now; nil when the update is not for the current data area.
+    /// Applies what the reconciler changed, and nothing else. Returns the rows (display ids when known, otherwise
+    /// lowercased ids) that may show something else now; nil when the update is not for the current data area.
     func apply(
         _ changes: ConversationIndexChangeSet,
         pendingEdits edits: [PendingConversationEdit],
@@ -1050,8 +1052,9 @@ final class ConversationFileList: @unchecked Sendable {
             if let token, generation != token { return nil }
             inUse = true
             // An edit written to its file, or recorded, shows in its row.
-            var touched = Set((pendingEdits + edits).filter { edit in !(pendingEdits.contains(edit) && edits.contains(edit)) }.compactMap { edit in
-                edit.conversationId?.lowercased() ?? edit.packagePath.map { ConversationIndex.placeholderId(forPackagePath: $0).lowercased() }
+            var touched = Set((pendingEdits + edits).filter { edit in !(pendingEdits.contains(edit) && edits.contains(edit)) }.compactMap { edit -> String? in
+                let key = edit.conversationId?.lowercased() ?? edit.packagePath.map { ConversationIndex.placeholderId(forPackagePath: $0).lowercased() }
+                return key.map { entries[$0]?.id ?? $0 }
             })
             pendingEdits = edits
             remoteDeletedIds.formUnion(changes.deletedMarkersAdded)
@@ -1066,23 +1069,32 @@ final class ConversationFileList: @unchecked Sendable {
                    reconciler?.isAwaitingListing(packagePath: path) == true { continue }
                 optimisticCreatedIds.remove(key)
                 indexedCreatedIds.remove(key)
-                if entries.removeValue(forKey: key) != nil { touched.insert(key) }
+                if let removed = entries.removeValue(forKey: key) { touched.insert(removed.id) }
             }
             for entry in changes.upserted {
                 let key = entry.id.lowercased()
-                touched.insert(key)
-                if isHiddenLocked(entry) { entries[key] = nil } else { entries[key] = describedLocked(entry, key: key) }
+                if isHiddenLocked(entry) {
+                    if let removed = entries.removeValue(forKey: key) { touched.insert(removed.id) }
+                } else {
+                    let described = describedLocked(entry, key: key)
+                    entries[key] = described
+                    touched.insert(described.id)
+                }
                 noteIndexedLocked(key, packagePath: entry.packagePath)
             }
             for id in changes.deletedMarkersAdded {
-                entries[id] = nil
-                touched.insert(id)
+                let key = id.lowercased()
+                if let removed = entries.removeValue(forKey: key) {
+                    touched.insert(removed.id)
+                } else {
+                    touched.insert(key)
+                }
             }
             unreadablePackages.formUnion(changes.unreadableAdded)
             unreadablePackages.subtract(changes.unreadableCleared)
             let redrawn = changes.unreadableAdded.union(changes.unreadableCleared)
             if !redrawn.isEmpty {
-                for (key, described) in entries where described.packagePath.map(redrawn.contains) == true { touched.insert(key) }
+                for (_, described) in entries where described.packagePath.map(redrawn.contains) == true { touched.insert(described.id) }
             }
             return touched
         }
@@ -1504,11 +1516,15 @@ extension ConversationManager {
         // The selection moves to the real id before the list without the placeholder is published, so the open
         // conversation is never one the list does not have.
         let replaced = changes.replacedPlaceholders.filter { $0.key != $0.value }
+        var replacedSelectedIds: [String] = []
         for (oldId, newId) in replaced where ChatSelection.shared.latestSelection.identifier?.lowercased() == oldId.lowercased() {
-            ChatSelection.shared.select(newId)
+            if let currentSelected = ChatSelection.shared.latestSelection.identifier {
+                replacedSelectedIds.append(currentSelected)
+            }
+            ChatSelection.shared.select(files.entry(for: newId)?.id ?? newId)
         }
         publish(touched)
-        for oldId in replaced.keys {
+        for oldId in Set(replaced.keys).union(replacedSelectedIds) {
             if let oldSession = ConversationSessionManager.shared.cachedSession(for: oldId) {
                 oldSession.engine?.close()
                 oldSession.cancelCurrentTask {}
@@ -1517,11 +1533,14 @@ extension ConversationManager {
         }
         // An open conversation takes what another process wrote to its file (its own lines are not news to it).
         for entry in changes.upserted {
-            ConversationSessionManager.shared.cachedSession(for: entry.id)?.engine?.watcher?.check()
+            let displayId = entry.problem == nil ? entry.originalId : entry.id
+            let session = ConversationSessionManager.shared.cachedSession(for: displayId)
+                ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
+            session?.engine?.watcher?.check()
         }
     }
 
-    /// Publishes the list with only the rows of `keys` (lowercased ids) looked at again.
+    /// Publishes the list with only the rows of `keys` looked at again.
     private func publish(_ keys: Set<String>) {
         guard !keys.isEmpty else { return }
         // Between two data areas there is no list: what is shown stays until the next one is adopted.
@@ -1531,8 +1550,16 @@ extension ConversationManager {
         var list = conversations.value
         var changed = false
         for listed in files.listed(keys) {
-            let previousKey = listed.conversation.map(\.id) ?? listed.id
-            if let previous = list[previousKey] {
+            let candidateKey = listed.conversation.map(\.id) ?? listed.id
+            let previousKey: Conversation.ID? = if list[candidateKey] != nil {
+                candidateKey
+            } else if listed.conversation == nil {
+                // Removal fallback when a caller passed a lowercased id for a mixed-case key (5.x UUID or placeholder).
+                list.keys.first { $0.lowercased() == candidateKey.lowercased() }
+            } else {
+                nil
+            }
+            if let previousKey, let previous = list[previousKey] {
                 changed = true
                 if let conversation = listed.conversation, previous.creation == conversation.creation {
                     list[previousKey] = conversation

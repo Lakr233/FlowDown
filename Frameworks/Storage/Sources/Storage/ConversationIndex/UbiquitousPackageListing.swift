@@ -25,6 +25,7 @@ struct UbiquitousPackageListing {
 
     var hasStorageQuotaError: Bool { !quotaPaths.isEmpty }
     var pendingUploadCount: Int { awaitingUpload.count }
+    var currentDownloadFailures: [String: String] { downloadFailures }
 
     init(conversationsURL: URL, deletedURL: URL) {
         self.conversationsURL = conversationsURL
@@ -49,9 +50,27 @@ struct UbiquitousPackageListing {
     /// told): then every item has to be looked at.
     mutating func apply(added: [Item], changed: [Item], removed: [URL]) -> DataAreaDelta? {
         var touched: Set<Subject> = []
+        let addedPaths = Set(added.map { Self.path(of: $0.url) })
+        var counterpartsToEvict: [(Subject, String)] = []
         for item in changed {
-            guard let subject = subject(of: Self.path(of: item.url)) else { continue }
-            guard items[subject]?[Self.path(of: item.url)] != nil else { return nil }
+            let path = Self.path(of: item.url)
+            guard let subject = subject(of: path) else { continue }
+            if items[subject]?[path] != nil || addedPaths.contains(path) { continue }
+            // Downloading or evicting an item switches between `<name>` and `.<name>.icloud` within the same subject,
+            // and downloading a package may report `conversation.jsonl` inside an already-known package: neither is a
+            // cross-package rename and must not force a full query rescan.
+            let counterpart = Self.counterpartPath(of: path)
+            if items[subject]?[counterpart] != nil {
+                counterpartsToEvict.append((subject, counterpart))
+                continue
+            }
+            if items[subject] != nil, Self.isJsonlFile(path) { continue }
+            return nil
+        }
+        for (subject, counterpart) in counterpartsToEvict {
+            quotaPaths.remove(counterpart)
+            items[subject]?[counterpart] = nil
+            touched.insert(subject)
         }
         // Removed first: an item that was replaced is in both.
         for url in removed {
@@ -62,13 +81,29 @@ struct UbiquitousPackageListing {
             if items[subject]?.isEmpty == true { items[subject] = nil }
             touched.insert(subject)
         }
-        for item in added + changed {
+        for item in added {
             if let subject = store(item, at: Self.path(of: item.url)) { touched.insert(subject) }
+        }
+        for item in changed {
+            let path = Self.path(of: item.url)
+            if let subject = subject(of: path),
+               let previous = items[subject]?[path],
+               previous == item,
+               item.downloadingStatus == NSMetadataUbiquitousItemDownloadingStatusNotDownloaded
+            {
+                // Download-progress tick with no tracked metadata change: avoid redundant disk/index work.
+                continue
+            }
+            if let subject = store(item, at: path) { touched.insert(subject) }
         }
 
         let affected = touched.flatMap { (items[$0] ?? [:]).sorted { $0.key < $1.key }.map(\.value) }
-        let now = UbiquitousMetadataPackageScanner.discovery(from: affected, conversationsURL: conversationsURL, deletedURL: deletedURL)
-        let uploading = UbiquitousMetadataPackageScanner.pendingUploadPackagePaths(from: affected, conversationsURL: conversationsURL)
+        let now = touched.isEmpty
+            ? DataAreaDiscovery()
+            : UbiquitousMetadataPackageScanner.discovery(from: affected, conversationsURL: conversationsURL, deletedURL: deletedURL)
+        let uploading = touched.isEmpty
+            ? Set<String>()
+            : UbiquitousMetadataPackageScanner.pendingUploadPackagePaths(from: affected, conversationsURL: conversationsURL)
         var delta = DataAreaDelta(packages: now.packages, undownloadedDeletedIds: now.undownloadedDeletedIds)
         let listed = Set(now.packages.map(\.relativePath))
         for subject in touched {
@@ -81,9 +116,9 @@ struct UbiquitousPackageListing {
                 if now.deletedIds.contains(id) {
                     if downloadedMarkers.insert(id).inserted { delta.addedDeletedIds.insert(id) }
                 } else if downloadedMarkers.contains(id), items[subject] == nil {
-                    downloadedMarkers.remove(id)
                     // Not in the listing is not gone: only a marker that left the disk too stops applying.
                     if DataAreaItems.status(of: deletedURL.appendingPathComponent(id, isDirectory: false)) == .missing {
+                        downloadedMarkers.remove(id)
                         delta.removedDeletedIds.insert(id)
                     }
                 }
@@ -92,6 +127,19 @@ struct UbiquitousPackageListing {
         delta.hasStorageQuotaError = hasStorageQuotaError
         delta.downloadFailures = downloadFailures
         return delta
+    }
+
+    private static func counterpartPath(of path: String) -> String {
+        let url = URL(fileURLWithPath: path)
+        let name = url.lastPathComponent
+        let other = DataAreaItems.placeholderTarget(name) ?? DataAreaItems.placeholderName(for: name)
+        return url.deletingLastPathComponent().appendingPathComponent(other).path
+    }
+
+    private static func isJsonlFile(_ path: String) -> Bool {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        let target = DataAreaItems.placeholderTarget(name) ?? name
+        return target == ConversationFileFormat.jsonlFileName
     }
 
     @discardableResult
