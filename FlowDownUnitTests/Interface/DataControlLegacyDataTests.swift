@@ -7,8 +7,8 @@ import Foundation
 import Testing
 import UIKit
 
-/// Settings > Data: sync status footer text, "Migrate Data" / "Delete Old Data" visibility, and deleting the
-/// FlowDown 5.x data with fake file system and CloudKit dependencies.
+/// Settings > Data: sync status footer text. Settings > Data > Maintenance: "Migrate Data" / "Delete Old Data"
+/// visibility, and deleting the FlowDown 5.x data with fake file system and CloudKit dependencies.
 @Suite(.serialized)
 @MainActor
 struct DataControlLegacyDataTests {
@@ -354,8 +354,8 @@ struct DataControlLegacyDataTests {
         fixture: Fixture,
         hasLegacyDatabase: Bool = true,
         persisted: LegacyDataCleanup.PersistedMigration = DataControlLegacyDataTests.completedPersisted,
-    ) -> SettingController.SettingContent.DataControlController {
-        let controller = SettingController.SettingContent.DataControlController()
+    ) -> SettingController.SettingContent.MaintenanceController {
+        let controller = SettingController.SettingContent.MaintenanceController()
         controller.legacyCleanupDependencies = fixture.dependencies()
         controller.hasLegacyDatabaseProvider = { hasLegacyDatabase }
         controller.persistedMigrationProvider = { persisted }
@@ -370,6 +370,54 @@ struct DataControlLegacyDataTests {
         monitor.activeAreaProvider = { nil }
         monitor.downloadingCountProvider = { 0 }
         monitor.unreadableSummaryProvider = { .empty }
+    }
+
+    private static func allLabelTexts(in view: UIView) -> [String] {
+        var result: [String] = []
+        if let label = view as? UILabel, let text = label.text { result.append(text) }
+        for sub in view.subviews {
+            result.append(contentsOf: allLabelTexts(in: sub))
+        }
+        return result
+    }
+
+    @Test
+    func oldDataRowsLiveInMaintenanceNotOnTheDataPage() async throws {
+        try await prepareMonitor()
+        defer { DataAreaSyncStatusMonitor.shared.resetForTesting() }
+        let fixture = try Fixture.make()
+        defer { fixture.tearDown() }
+
+        let dataPage = SettingController.SettingContent.DataControlController()
+        dataPage.loadViewIfNeeded()
+        let dataLabels = Self.allLabelTexts(in: dataPage.view)
+        #expect(!dataLabels.contains(String(localized: "Migrate Data")))
+        #expect(!dataLabels.contains(String(localized: "Delete Old Data")))
+        #expect(dataLabels.contains(String(localized: "Enable iCloud Sync")))
+        #expect(dataLabels.contains(String(localized: "Maintenance")))
+
+        let maintenance = makeController(fixture: fixture)
+        maintenance.applyLegacyDataRows(Self.completedSnapshot)
+        let rows = maintenance.stackView.arrangedSubviews
+        let migrateIndex = try #require(rows.firstIndex { $0 === maintenance.reimportICloudContainer })
+        let deleteIndex = try #require(rows.firstIndex { $0 === maintenance.deleteLegacyDataContainer })
+        #expect(maintenance.reimportICloudRow?.titleLabel.text == String(localized: "Migrate Data"))
+        #expect(maintenance.deleteLegacyDataRow?.titleLabel.text == String(localized: "Delete Old Data"))
+        // The two old-data rows form their own group at the top, before Clean Up, Erase All Data and Reset.
+        #expect(migrateIndex < deleteIndex)
+        let labels = Self.allLabelTexts(in: maintenance.view)
+        let cleanUpIndex = try #require(labels.firstIndex(of: String(localized: "Clean Up")))
+        let migrateLabelIndex = try #require(labels.firstIndex(of: String(localized: "Migrate Data")))
+        let deleteLabelIndex = try #require(labels.firstIndex(of: String(localized: "Delete Old Data")))
+        #expect(migrateLabelIndex < deleteLabelIndex)
+        #expect(deleteLabelIndex < cleanUpIndex)
+        #expect(labels.contains(String(localized: "Erase All Data")))
+        #expect(labels.contains(String(localized: "Reset")))
+        for text in labels {
+            for dot in Self.forbiddenDots {
+                #expect(!text.contains(dot), "forbidden dot in Maintenance label: \(text)")
+            }
+        }
     }
 
     @Test

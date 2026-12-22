@@ -3,7 +3,7 @@ import Foundation
 import Logger
 import Storage
 
-/// Deletes the data FlowDown 5.x left behind once the 6.0 upgrade has fully finished (Settings > Data >
+/// Deletes the data FlowDown 5.x left behind once the 6.0 upgrade has fully finished (Settings > Data > Maintenance >
 /// "Delete Old Data"). Runs only after the person confirms; nothing calls it automatically.
 ///
 /// Exactly two things are removed:

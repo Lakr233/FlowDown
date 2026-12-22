@@ -870,11 +870,14 @@ struct DataAreaMigrationAppTests {
                 await DataAreaQueue.drainAllQueues()
                 if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
 
-                // Open DataControlController & UpgradeIssuesController while failure is active.
+                // Open DataControlController, MaintenanceController & UpgradeIssuesController while failure is active.
                 let dataControl = SettingController.SettingContent.DataControlController()
                 dataControl.loadViewIfNeeded()
                 dataControl.view.layoutIfNeeded()
-                #expect(dataControl.reimportICloudRow != nil)
+                let maintenance = SettingController.SettingContent.MaintenanceController()
+                maintenance.loadViewIfNeeded()
+                maintenance.view.layoutIfNeeded()
+                #expect(maintenance.reimportICloudRow != nil)
                 #expect(dataControl.upgradeIssuesContainer?.isHidden == false)
                 #expect(dataControl.upgradeIssuesRow?.value == "1")
 
@@ -889,6 +892,7 @@ struct DataAreaMigrationAppTests {
                 // Never leak internal error strings into the UI!
                 let renderedTexts = Self.allLabels(in: issuesVC.view).compactMap(\.text)
                     + Self.allLabels(in: dataControl.view).compactMap(\.text)
+                    + Self.allLabels(in: maintenance.view).compactMap(\.text)
                 for text in renderedTexts {
                     #expect(!text.contains("SQLITE_INTERNAL_DIAGNOSTIC_TOKEN"))
                     #expect(!text.contains(" · "))
