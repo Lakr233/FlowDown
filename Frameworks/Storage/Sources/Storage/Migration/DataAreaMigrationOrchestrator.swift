@@ -44,6 +44,16 @@ public enum MigrationStopReason: String, Equatable, Sendable {
     case readOnly
 }
 
+/// How the read-only legacy CloudKit pull of one migration run ended (`DataAreaMigrationOrchestrator.onLegacyPullEnded`).
+public enum LegacyPullEndOutcome: Equatable, Sendable {
+    /// The pull finished; the run now migrates every conversation and deletion it brought (`touchedConversations`).
+    case completed(touchedConversations: Int)
+    /// Offline, signed out, or no progress from iCloud: retried automatically on a later launch.
+    case deferred
+    /// Legacy sync is off or unsupported on this host.
+    case skipped
+}
+
 /// Summary returned by `DataAreaMigrationOrchestrator.run(...)` and `runPhase1SmallFilesOnly(...)`.
 public struct MigrationRunResult: Equatable, Sendable {
     public var stoppedEarly = false
@@ -58,6 +68,8 @@ public struct MigrationRunResult: Equatable, Sendable {
     public var conversationsSkipped = 0
     public var conversationsFailed = 0
     public var conversationsDeferredNotDownloaded = 0
+    /// Whether this run completed a legacy CloudKit pull (its conversations and deletions are migrated in the same run).
+    public var legacyPullCompleted = false
     public var state: MigrationState = .init()
 
     public init() {}
@@ -305,6 +317,11 @@ public final class LegacyMigrationSource: @unchecked Sendable {
 
     public func isConversationTouchedByPull(_ id: String) -> Bool {
         touchedConversationLowerIds.contains(id.lowercased())
+    }
+
+    /// Number of conversations the pulled delta adds, changes, or deletes.
+    public var touchedConversationCount: Int {
+        touchedConversationLowerIds.count
     }
 
     public func mergedCloudModels() throws -> [LegacyCloudModelRow] {
@@ -576,6 +593,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     public static let defaultMaxAutoRetryAttempts = 3
 
     public struct Configuration: Sendable {
+        /// Inactivity timeout for the read-only legacy CloudKit pull: the pull gives up only after this many seconds
+        /// without progress from iCloud (see `LegacyPullTimeoutPolicy`), never in the middle of a large transfer.
         public var legacyPullTimeout: TimeInterval
         public var flushItemThreshold: Int
         public var flushInterval: TimeInterval
@@ -620,6 +639,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     public let onPhase1Completed: (@Sendable (MigrationState) async -> Void)?
     public let onProgress: (@Sendable (MigrationProgress) -> Void)?
     public let onConversationMigrated: (@Sendable (String, URL?) -> Void)?
+    /// Called once per run when the legacy CloudKit pull ends, BEFORE conversations are migrated, so the UI can keep
+    /// the conversation step pending until the pull is over (models/templates/tools -> legacy iCloud -> conversations).
+    public let onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)?
     /// Injectable fault hook invoked before item `index` (0-based across models, MCP, templates, conversations).
     /// Throwing simulates a process crash/abort: checkpoint flushes immediately without marking the item failed, and the error rethrows.
     public let beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)?
@@ -638,6 +660,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onPhase1Completed: (@Sendable (MigrationState) async -> Void)? = nil,
         onProgress: (@Sendable (MigrationProgress) -> Void)? = nil,
         onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
+        onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)? = nil,
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
     ) {
@@ -653,6 +676,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         self.onPhase1Completed = onPhase1Completed
         self.onProgress = onProgress
         self.onConversationMigrated = onConversationMigrated
+        self.onLegacyPullEnded = onLegacyPullEnded
         self.beforeItem = beforeItem
         self.itemFailureHook = itemFailureHook
     }
@@ -725,6 +749,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 case let .completed(delta):
                     pulledDelta = delta
                     cloudPullCompletedThisRun = true
+                    result.legacyPullCompleted = true
                     result.legacyPullHadSmallFileChanges = delta.hasSmallFileChanges
                 case .skipped:
                     break
@@ -738,6 +763,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
 
         let source = LegacyMigrationSource(reader: legacyReader, delta: pulledDelta, localModels: localModels)
+        if result.legacyPullCompleted {
+            Logger.database.infoFile(
+                "[Migration] legacy CloudKit pull finished: \(source.touchedConversationCount) conversation(s) added, changed, or deleted; migrating them now",
+            )
+            onLegacyPullEnded?(.completed(touchedConversations: source.touchedConversationCount))
+        } else if result.legacyPullDeferred {
+            onLegacyPullEnded?(.deferred)
+        } else if !configuration.skipLegacyCloudPull, cloudPuller != nil {
+            onLegacyPullEnded?(.skipped)
+        }
 
         // Step 2 (Phase 1): Small files FIRST (`Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`).
         var itemIndex = 0
@@ -1612,6 +1647,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let convModifiedMs = ConversationTimestamp.milliseconds(of: snapshot.conversation.modified)
         let convCreationMs = ConversationTimestamp.milliseconds(of: snapshot.conversation.creation)
         let originalId = snapshot.conversation.objectId
+        // A conversation migrated by an earlier run (for example from local `Objects.db` before the legacy CloudKit pull
+        // finished) must be updated in place, never written a second time under another package path.
+        let wasMigratedBefore = state.completedConversations[lower] != nil
 
         do {
             let queueOutcome: ItemOutcome = try await DataAreaQueue.conversation(lower).perform {
@@ -1633,11 +1671,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     // Conversation is removed (`removed == true`): write `Deleted/<id>` marker only (and remove any
                     // earlier offline-migrated legacy package that has no post-delete 6.0 records).
                     let deletedAt = max(convModifiedMs, 1)
-                    let packageURL = ConversationPackage.packageURL(
+                    var packageURL = ConversationPackage.packageURL(
                         root: area.conversationsURL,
                         conversationId: lower,
                         creationMilliseconds: convCreationMs,
                     )
+                    if wasMigratedBefore, FDConvStore.packageStatus(of: packageURL) == .missing,
+                       let existing = Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL)
+                    {
+                        packageURL = existing
+                    }
                     try Self.writeAndVerifyRemovedConversation(
                         lowerId: lower,
                         deletedAt: deletedAt,
@@ -1649,8 +1692,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     return .migrated
                 }
 
-                let packageURL = area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
-                let status = FDConvStore.packageStatus(of: packageURL)
+                var packageURL = area.conversationsURL.appendingPathComponent(converted.relativePath, isDirectory: true)
+                var status = FDConvStore.packageStatus(of: packageURL)
+                if status == .missing, wasMigratedBefore,
+                   let existing = Self.existingPackageURL(conversationLowerId: lower, root: area.conversationsURL)
+                {
+                    packageURL = existing
+                    status = FDConvStore.packageStatus(of: existing)
+                }
                 if status == .notDownloaded {
                     try? area.startDownloading(packageURL)
                     return .deferredNotDownloaded
@@ -1690,6 +1739,20 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     }
 
     // MARK: Write & Post-Write Verification Helpers
+
+    /// Finds the package already holding conversation `conversationLowerId` under `root`, whatever creation time its
+    /// path was named after (package names end in `-<first 8 of the id>`; the header confirms the id when downloaded).
+    static func existingPackageURL(conversationLowerId: String, root: URL) -> URL? {
+        let lower = conversationLowerId.lowercased()
+        let suffix = "-" + ConversationPackage.shortId(lower)
+        for item in FDConvStore.packageItems(root: root)
+            where item.url.deletingPathExtension().lastPathComponent.hasSuffix(suffix)
+        {
+            if item.status == .notDownloaded { return item.url }
+            if FDConvStore.conversationId(ofPackage: item.url) == lower { return item.url }
+        }
+        return nil
+    }
 
     /// Resolves any conflict versions at `targetURL` and reports whether an existing downloaded small file has a
     /// strictly newer `effectiveModifiedMs` than `modifiedMs` (Ato 5824 H2).

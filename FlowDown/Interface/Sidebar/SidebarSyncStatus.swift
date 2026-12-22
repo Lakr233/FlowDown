@@ -48,10 +48,19 @@ struct SidebarSyncStatusDisplay: Equatable {
 
 /// Pure decision for the sidebar status row. `nil` means the row is hidden (nothing is happening).
 ///
-/// Priority: conversation migration, then a sync problem, then uploads/downloads.
+/// Priority: migration (previous iCloud history, then conversations), then a sync problem, then uploads/downloads.
 enum SidebarSyncStatusModel {
     static func display(for input: SidebarSyncStatusInput) -> SidebarSyncStatusDisplay? {
         let migration = input.migration
+        if migration.phase == .pullingLegacyCloud {
+            // Reading the previous (5.x) iCloud history; its conversations are migrated right after, with a count.
+            return SidebarSyncStatusDisplay(
+                text: String(localized: "Reading previous iCloud history"),
+                progress: nil,
+                isWarning: false,
+                tapAction: .showMigrationProgress,
+            )
+        }
         if migration.phase == .conversations, migration.total > 0 {
             let total = migration.total
             let completed = min(max(0, migration.completed), total)

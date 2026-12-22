@@ -160,9 +160,13 @@ struct MigrationProgressViewState: Equatable, Sendable {
             steps.append(MigrationStepItem(kind: .legacyCloud, title: MigrationStepKind.legacyCloud.localizedTitle, status: cloudStatus))
         }
 
-        // Step 3: Conversations
+        // Step 3: Conversations. Steps run in order (models, templates, and tools -> previous iCloud history ->
+        // conversations): while the earlier steps are still running, conversations stay pending even when an earlier
+        // run already migrated the local ones, because the pull may bring more conversations and deletions to migrate.
         let conversationsStatus: MigrationStepStatus = if phase == .conversations {
             .running(detail: total > 0 ? "\(completed) / \(total)" : nil)
+        } else if phase == .pullingLegacyCloud || phase == .smallFiles {
+            .pending
         } else if snapshot.conversationsCompleted || phase == .completed {
             snapshot.conversationFailedCount > 0 ? .warning(count: snapshot.conversationFailedCount) : .completed
         } else if phase == .stopped, snapshot.conversationFailedCount > 0 {

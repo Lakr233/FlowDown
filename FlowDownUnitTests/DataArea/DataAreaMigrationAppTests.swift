@@ -985,6 +985,164 @@ struct DataAreaMigrationAppTests {
         }
     }
 
+    // MARK: 5b. Legacy iCloud History Pulled After Conversations Were Migrated (Launch Catch-Up)
+
+    /// Deferred while offline; once online, holds the pull open until `release()` so the test can look at the UI while
+    /// the previous iCloud history is being read.
+    private final class GatedPuller: LegacyCloudKitPulling, @unchecked Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: (online: false, released: false, calls: 0))
+        let delta: LegacyPullDelta
+
+        init(delta: LegacyPullDelta) {
+            self.delta = delta
+        }
+
+        var callCount: Int { state.withLock { $0.calls } }
+        func goOnline() { state.withLock { $0.online = true } }
+        func release() { state.withLock { $0.released = true } }
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            let online = state.withLock { s -> Bool in
+                s.calls += 1
+                return s.online
+            }
+            guard online else { return .deferred("offline") }
+            while !state.withLock({ $0.released }) {
+                if Task.isCancelled { return .deferred("Cancelled") }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return .completed(delta)
+        }
+    }
+
+    @Test @MainActor
+    func `launch catch-up migrates legacy history pulled after conversations, keeps steps in order, and runs once`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-legacy-catchup") { sandbox in
+            let harness = AppTestHarness()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                let pulledConvId = "77770000-7777-4777-8777-777777777777"
+                var keptId = ""
+                var deletedRemotelyId = ""
+                try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    keptId = try legacy.conversationMake {
+                        $0.update(\.title, to: "Kept Local Chat")
+                        $0.update(\.creation, to: Self.baseDate.addingTimeInterval(100))
+                    }.id
+                    deletedRemotelyId = try legacy.conversationMake {
+                        $0.update(\.title, to: "Deleted On Another Device")
+                        $0.update(\.creation, to: Self.baseDate.addingTimeInterval(200))
+                    }.id
+                }
+                var delta = LegacyPullDelta()
+                delta.conversations = [
+                    LegacyConversationRow(
+                        objectId: pulledConvId,
+                        title: "Pulled Later Chat",
+                        creation: Self.baseDate.addingTimeInterval(600),
+                        shouldAutoRename: false,
+                        modified: Self.baseDate.addingTimeInterval(610),
+                    ),
+                ]
+                delta.messages = [
+                    LegacyPulledMessage(conversationId: pulledConvId, row: LegacyMessageRow(
+                        objectId: "77770001-7777-4777-8777-777777777777",
+                        creation: Self.baseDate.addingTimeInterval(605),
+                        modified: Self.baseDate.addingTimeInterval(605),
+                        role: Message.Role.user.rawValue,
+                        document: "Written on another device before upgrading",
+                    )),
+                ]
+                delta.deletedRecordKeys = [LegacyDeletedRecordKey(tableName: Conversation.tableName, objectId: deletedRemotelyId)]
+                delta.nextChangeToken = Data("tok-catchup".utf8)
+                let puller = GatedPuller(delta: delta)
+                harness.configureSandbox(sandbox, secretStore: secretStore, syncEnabled: true, skipCloudPull: false, puller: puller)
+
+                // Launch 1 (what 6.0.0 691/692 left behind): the pull is deferred, conversations migrate from Objects.db.
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+                let area = try #require(FDConvDataArea.activeArea)
+                let stateURL = MigrationStateStore.fileURL(for: area)
+                let launch1 = MigrationStateStore.read(from: stateURL)
+                #expect(launch1.conversationsCompleted)
+                #expect(launch1.pendingLegacyCloudPull)
+                #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+                    state: launch1, areaIdentity: area.identity, syncEnabled: true,
+                ))
+                ConversationManager.shared.scanAll()
+                #expect(ConversationManager.shared.conversation(identifier: pulledConvId) == nil)
+                #expect(ConversationManager.shared.conversation(identifier: deletedRemotelyId) != nil)
+
+                // Launch 2: iCloud answers. No migration page needed (decision stays `.notNeeded`), no tap.
+                puller.goOnline()
+                let sidebar = Sidebar()
+                sidebar.frame = CGRect(x: 0, y: 0, width: 320, height: 600)
+                sidebar.layoutIfNeeded()
+                let statusView = sidebar.syncStatusView
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                try await ConvTest.waitUntil(timeout: .seconds(10)) {
+                    DataAreaMigrationCoordinator.shared.uiSnapshot.value.progress.phase == .pullingLegacyCloud
+                }
+                #expect(DataAreaMigrationCoordinator.shared.launchDecision.value == .notNeeded)
+
+                // While the previous iCloud history is read, conversations are NOT checked off (steps in order).
+                let duringPull = MigrationProgressViewState.make(from: DataAreaMigrationCoordinator.shared.uiSnapshot.value)
+                #expect(duringPull.steps.map(\.kind) == [.smallFiles, .legacyCloud, .conversations])
+                #expect(duringPull.steps[0].status == .completed)
+                #expect(duringPull.steps[1].status == .running(detail: nil))
+                #expect(duringPull.steps[2].status == .pending)
+                try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                    !statusView.isHidden && statusView.label.text == String(localized: "Reading previous iCloud history")
+                }
+                #expect(statusView.display?.tapAction == .showMigrationProgress)
+
+                // The pull ends -> its conversations and deletions are migrated automatically.
+                puller.release()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                ConversationManager.shared.scanAll()
+                #expect(ConversationManager.shared.conversation(identifier: pulledConvId) != nil)
+                #expect(ConversationManager.shared.conversation(identifier: keptId) != nil)
+                #expect(ConversationManager.shared.conversation(identifier: deletedRemotelyId) == nil)
+                #expect(F.exists(ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: deletedRemotelyId.lowercased())))
+                let launch2 = MigrationStateStore.read(from: stateURL)
+                #expect(!launch2.pendingLegacyCloudPull)
+                #expect(launch2.legacyPullCompletedOnce)
+                #expect(launch2.failedItems.isEmpty)
+                #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+                    state: launch2, areaIdentity: area.identity, syncEnabled: true,
+                ))
+                try await ConvTest.waitUntil(timeout: .seconds(3)) {
+                    DataAreaMigrationCoordinator.shared.uiSnapshot.value.progress.phase == .completed
+                }
+                let afterPull = MigrationProgressViewState.make(from: DataAreaMigrationCoordinator.shared.uiSnapshot.value)
+                #expect(afterPull.steps.map(\.status) == [.completed, .completed, .completed])
+                let idsAfterCatchUp = Set(ConversationManager.shared.conversations.value.keys.map { $0.lowercased() })
+                let packagesAfterCatchUp = FDConvStore.packages(root: area.conversationsURL).compactMap(FDConvStore.conversationId(ofPackage:))
+                #expect(packagesAfterCatchUp.count == Set(packagesAfterCatchUp).count)
+
+                // Launch 3: the catch-up already succeeded -> no pull, nothing duplicated or resurrected.
+                let callsBefore = puller.callCount
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                ConversationManager.shared.scanAll()
+                #expect(puller.callCount == callsBefore)
+                #expect(Set(ConversationManager.shared.conversations.value.keys.map { $0.lowercased() }) == idsAfterCatchUp)
+                #expect(ConversationManager.shared.conversation(identifier: deletedRemotelyId) == nil)
+                let packagesAfterLaunch3 = FDConvStore.packages(root: area.conversationsURL).compactMap(FDConvStore.conversationId(ofPackage:))
+                #expect(packagesAfterLaunch3.sorted() == packagesAfterCatchUp.sorted())
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
     // MARK: 6. Zero Main-Thread Waits Under Slowed I/O
 
     @Test @MainActor

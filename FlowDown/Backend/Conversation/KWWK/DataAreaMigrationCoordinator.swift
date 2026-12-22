@@ -114,6 +114,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var latestProgress = MigrationProgress()
         var showsLegacyCloudStep = false
         var legacyCloudPullDeferred = false
+        /// True once the current run's legacy CloudKit pull finished successfully; its conversations and deletions are
+        /// being (or have been) migrated by the same run.
+        var legacyPullSucceededThisRun = false
         var updatedConversationCount = 0
         var isReimportMode = false
     }
@@ -259,6 +262,16 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return hasCheckpointProgress ? .resumeProgress : .intro
     }
 
+    /// Whether `state` shows conversations already migrated for `areaIdentity` while the previous (5.x) iCloud history
+    /// has not been pulled and merged yet: a deferred or never-finished legacy CloudKit pull. Launch then runs the
+    /// read-only pull again and migrates the conversations and deletions it brings into the data area. The merge is
+    /// idempotent (packages merge by record id, deletion markers always win, `Objects.db` and CloudKit stay untouched)
+    /// and the flags it clears (`pendingLegacyCloudPull`, `legacyPullCompletedOnce`) make it run only until it succeeds.
+    static func needsLegacyHistoryCatchUp(state: MigrationState, areaIdentity: String, syncEnabled: Bool) -> Bool {
+        guard state.matchesAreaIdentity(areaIdentity), state.conversationsCompleted else { return false }
+        return state.pendingLegacyCloudPull || (syncEnabled && !state.legacyPullCompletedOnce)
+    }
+
     /// True while launch is paused at Page 1 (`MigrationIntroPage`) waiting for the user to tap "Continue".
     var isAwaitingFirstUpgradeConfirmation: Bool {
         state.withLock { $0.waitingForFirstUpgradeConfirmation }
@@ -290,6 +303,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.isReimportMode = true
             s.showsLegacyCloudStep = true
             s.legacyCloudPullDeferred = false
+            s.legacyPullSucceededThisRun = false
             s.updatedConversationCount = 0
             s.latestProgress = MigrationProgress(phase: .pullingLegacyCloud, completed: 0, total: 0, failedCount: currentFailed)
             return buildFlowSnapshotLocked(s)
@@ -307,6 +321,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 s.showsLegacyCloudStep = true
                 s.legacyCloudPullDeferred = false
             }
+            s.legacyPullSucceededThisRun = false
             s.latestProgress = MigrationProgress(phase: phase, completed: 0, total: 0, failedCount: currentFailed)
             return buildFlowSnapshotLocked(s)
         }
@@ -345,6 +360,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.generation += 1
             s.isReimportMode = false
             s.legacyCloudPullDeferred = false
+            s.legacyPullSucceededThisRun = false
             s.updatedConversationCount = 0
             s.waitingForFirstUpgradeConfirmation = false
             s.firstUpgradeConfirmed = false
@@ -529,13 +545,22 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         let hasRetriableSmallFiles = !phase1AlreadyRanThisLaunch
             && diskState.hasRetriableSmallFileFailures(maxAutoRetryAttempts: config.maxAutoRetryAttempts)
+        let needsCatchUp = Self.needsLegacyHistoryCatchUp(
+            state: diskState,
+            areaIdentity: area.identity,
+            syncEnabled: SyncSettings.isSyncEnabled,
+        )
         let needsWork = !diskState.matchesAreaIdentity(area.identity)
             || !diskState.smallFilesCompleted
             || !diskState.conversationsCompleted
             || hasRetriableConversations
             || hasRetriableSmallFiles
-            || diskState.pendingLegacyCloudPull
-            || (SyncSettings.isSyncEnabled && !diskState.legacyPullCompletedOnce)
+            || needsCatchUp
+        if needsCatchUp {
+            // Conversations were migrated earlier (for example on 6.0.0 builds 691/692) but the previous iCloud history
+            // never finished pulling: pull it now and migrate what it brings, once per launch, automatically.
+            Logger.app.infoFile("[Migration] previous iCloud history not merged yet; running catch-up pull and migration")
+        }
         guard needsWork else {
             closeLegacyReaderIfMigrationComplete(diskState, for: area)
             let doneCount = diskState.matchesAreaIdentity(area.identity) ? diskState.completedConversations.count : 0
@@ -566,6 +591,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 runConfig.skipLegacyCloudPull = true
             }
             state.withLock { s in
+                s.legacyPullSucceededThisRun = false
                 s.showsLegacyCloudStep = !runConfig.skipLegacyCloudPull
                     && (SyncSettings.isSyncEnabled || diskState.pendingLegacyCloudPull)
             }
@@ -707,6 +733,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 s.isReimportMode = true
                 s.showsLegacyCloudStep = true
                 s.legacyCloudPullDeferred = false
+                s.legacyPullSucceededThisRun = false
                 s.updatedConversationCount = 0
                 return s.generation
             }
@@ -782,6 +809,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 s.isStarted = true
                 s.generation += 1
                 s.isReimportMode = false
+                s.legacyPullSucceededThisRun = false
                 return s.generation
             }
 
@@ -998,6 +1026,17 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             guard let self else { return }
             applyStateSnapshot(updatedState, for: area)
         }
+        // A conversation the migration turns into a deletion marker (for example one deleted on another 5.x device and
+        // brought in by the legacy CloudKit pull after it was already migrated) leaves the list right away; the index
+        // reconciler only updates its persisted index.
+        let onConversationMigrated: @Sendable (String, URL?) -> Void = { id, packageURL in
+            guard packageURL == nil else { return }
+            ConversationManager.shared.files.removeOptimistic(id)
+        }
+        let onLegacyPullEnded: @Sendable (LegacyPullEndOutcome) -> Void = { [weak self] outcome in
+            guard let self else { return }
+            handleLegacyPullEnded(outcome)
+        }
         let onProgress: (@Sendable (MigrationProgress) -> Void)?
         if shouldPublishProgress {
             onProgress = { [weak self] update in
@@ -1018,6 +1057,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             currentAreaIdentity: currentAreaIdentity,
             onPhase1Completed: onPhase1Completed,
             onProgress: onProgress,
+            onConversationMigrated: onConversationMigrated,
+            onLegacyPullEnded: onLegacyPullEnded,
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
         )
@@ -1075,6 +1116,25 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Records how the legacy CloudKit pull of the current run ended so the progress page shows the steps in order:
+    /// the conversation step stays pending while the pull runs and turns to running for the pulled conversations next.
+    private func handleLegacyPullEnded(_ outcome: LegacyPullEndOutcome) {
+        let snapshot = state.withLock { s -> MigrationFlowSnapshot in
+            switch outcome {
+            case .completed:
+                s.legacyPullSucceededThisRun = true
+                s.legacyCloudPullDeferred = false
+            case .deferred:
+                s.legacyPullSucceededThisRun = false
+                s.legacyCloudPullDeferred = true
+            case .skipped:
+                break
+            }
+            return buildFlowSnapshotLocked(s)
+        }
+        publishFlowSnapshot(snapshot)
+    }
+
     private func publishStoppedAfterError() {
         let currentFailed = state.withLock { $0.activeMigrationState?.failedItems.count ?? 0 }
         publishProgress(MigrationProgress(phase: .stopped, completed: 0, total: 0, failedCount: currentFailed))
@@ -1107,8 +1167,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let smallFailed = failures.filter { $0.kind != .conversation }.count
         let convFailed = failures.filter { $0.kind == .conversation }.count
         let totalFailed = max(failures.count, s.latestProgress.failedCount)
-        let deferred = s.legacyCloudPullDeferred || (activeState?.pendingLegacyCloudPull ?? false)
-        let pullCompleted = (activeState?.legacyPullCompletedOnce ?? false) && !deferred
+        let deferred = s.legacyCloudPullDeferred
+            || ((activeState?.pendingLegacyCloudPull ?? false) && !s.legacyPullSucceededThisRun)
+        let pullCompleted = s.legacyPullSucceededThisRun
+            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred)
         return MigrationFlowSnapshot(
             progress: s.latestProgress,
             smallFilesCompleted: smallFilesDone,

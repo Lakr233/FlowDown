@@ -28,8 +28,8 @@ struct SidebarSyncStatusTests {
         #expect(SidebarSyncStatusModel.display(for: off) == nil)
         let switching = SidebarSyncStatusInput(issue: SidebarSyncStatusInput.issue(for: .switching))
         #expect(SidebarSyncStatusModel.display(for: switching) == nil)
-        // Finished or non-conversation migration phases do not show.
-        for phase: MigrationProgress.Phase in [.idle, .smallFiles, .pullingLegacyCloud, .completed, .stopped] {
+        // Finished or non-conversation migration phases do not show (reading the previous iCloud history does).
+        for phase: MigrationProgress.Phase in [.idle, .smallFiles, .completed, .stopped] {
             let input = SidebarSyncStatusInput(migration: MigrationProgress(phase: phase, completed: 2, total: 5))
             #expect(SidebarSyncStatusModel.display(for: input) == nil)
         }
@@ -60,6 +60,21 @@ struct SidebarSyncStatusTests {
         )))
         #expect(over.text.contains("5/5"))
         #expect(over.progress == 1)
+    }
+
+    @Test
+    func readingPreviousICloudHistoryShowsWithoutBarAndOpensProgressPage() throws {
+        let input = SidebarSyncStatusInput(
+            migration: MigrationProgress(phase: .pullingLegacyCloud, completed: 0, total: 0),
+            uploadingConversations: 2,
+            issue: .notSignedIn,
+        )
+        let display = try #require(SidebarSyncStatusModel.display(for: input))
+        #expect(display.text == String(localized: "Reading previous iCloud history"))
+        #expect(display.progress == nil)
+        #expect(!display.isWarning)
+        #expect(display.tapAction == .showMigrationProgress)
+        expectPlain(display.text)
     }
 
     @Test
@@ -280,6 +295,7 @@ struct SidebarSyncStatusTests {
             "iCloud Drive is off",
             "Update FlowDown to make changes",
             "Up to date with iCloud.",
+            "Reading previous iCloud history",
         ]
         for lang in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "es", "fr"] {
             let path = try #require(bundle.path(forResource: lang, ofType: "lproj"), "Missing \(lang).lproj")

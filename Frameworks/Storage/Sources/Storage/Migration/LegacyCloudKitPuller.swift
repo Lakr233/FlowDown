@@ -398,6 +398,35 @@ public enum LegacyCloudKitRecordDecoder {
     }
 }
 
+// MARK: - Pull Timeout Policy
+
+/// Timeout policy for the read-only legacy zone fetch: an inactivity timeout (reset by every record, deletion, or change
+/// token CloudKit delivers) plus an overall ceiling. A plain wall-clock deadline used to cancel large 5.x histories
+/// mid-transfer, discard everything fetched, and repeat on every launch, so the pulled history never got migrated.
+public struct LegacyPullTimeoutPolicy: Equatable, Sendable {
+    public static let defaultMaximumDuration: TimeInterval = 30 * 60
+
+    public var inactivityTimeout: TimeInterval
+    public var maximumDuration: TimeInterval
+
+    public init(inactivityTimeout: TimeInterval, maximumDuration: TimeInterval = LegacyPullTimeoutPolicy.defaultMaximumDuration) {
+        self.inactivityTimeout = max(1, inactivityTimeout)
+        self.maximumDuration = max(self.inactivityTimeout, maximumDuration)
+    }
+
+    public func shouldGiveUp(startedAt: Date, lastActivity: Date, now: Date) -> Bool {
+        if now.timeIntervalSince(startedAt) >= maximumDuration { return true }
+        return now.timeIntervalSince(lastActivity) >= inactivityTimeout
+    }
+
+    /// Seconds until the watchdog should check again (never more than 1 s, never less than 50 ms).
+    public func nextCheckInterval(startedAt: Date, lastActivity: Date, now: Date) -> TimeInterval {
+        let idleLeft = inactivityTimeout - now.timeIntervalSince(lastActivity)
+        let totalLeft = maximumDuration - now.timeIntervalSince(startedAt)
+        return min(max(min(idleLeft, totalLeft), 0.05), 1)
+    }
+}
+
 // MARK: - Production Read-Only CloudKit Puller
 
 /// Production read-only CloudKit puller for upgrading 5.x data into FlowDown 6.0 (step 3, commit 7; table 5).
@@ -407,8 +436,11 @@ public enum LegacyCloudKitRecordDecoder {
 ///   `FlowDownSyncEngineState`).
 /// - NEVER uploads records, NEVER creates/modifies/deletes zones, NEVER writes to legacy upload queues, and NEVER
 ///   writes to `Documents/Objects.db`.
-/// - Enforces a hard timeout (default 60 s). On timeout, offline, or unauthenticated state, returns `.deferred` so
-///   migration continues immediately with local `Objects.db` and retries on future launches.
+/// - `timeout` is an INACTIVITY timeout (default 60 s): the zone fetch keeps running as long as CloudKit keeps delivering
+///   records, deletions, or change tokens, so a large 5.x history is never cut off mid-transfer (which used to throw away
+///   everything fetched so far and repeat forever on every launch). A generous overall ceiling
+///   (`LegacyPullTimeoutPolicy.maximumDuration`) still bounds a stuck transfer. On inactivity, offline, or
+///   unauthenticated state, returns `.deferred` so the caller retries on a future launch.
 public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Sendable {
     public static let zoneID = CKRecordZone.ID(zoneName: "FlowDownSync", ownerName: CKCurrentUserDefaultName)
 
@@ -441,8 +473,8 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             return .skipped
         }
 
-        let effectiveTimeout = max(1, timeout)
-        let deadline = Date().addingTimeInterval(effectiveTimeout)
+        let policy = LegacyPullTimeoutPolicy(inactivityTimeout: timeout)
+        let deadline = Date().addingTimeInterval(policy.inactivityTimeout)
         let container = CKContainer(identifier: containerIdentifier)
 
         let accountStatus: CKAccountStatus
@@ -460,15 +492,11 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
         }
 
         let initialToken = sinceChangeToken.flatMap(Self.unarchiveToken)
-        let firstAttempt = await fetchZoneChanges(database: container.privateCloudDatabase, token: initialToken, deadline: deadline)
+        let firstAttempt = await fetchZoneChanges(database: container.privateCloudDatabase, token: initialToken, policy: policy)
         switch firstAttempt {
         case .changeTokenExpired:
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 1 else {
-                return .deferred("Timed out waiting for iCloud.")
-            }
             Logger.syncEngine.infoFile("[MigrationPull] change token expired; retrying full read-only zone fetch")
-            let retry = await fetchZoneChanges(database: container.privateCloudDatabase, token: nil, deadline: deadline)
+            let retry = await fetchZoneChanges(database: container.privateCloudDatabase, token: nil, policy: policy)
             switch retry {
             case let .completed(delta): return .completed(delta)
             case let .deferred(reason): return .deferred(reason)
@@ -490,11 +518,8 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
     private func fetchZoneChanges(
         database: CKDatabase,
         token: CKServerChangeToken?,
-        deadline: Date,
+        policy: LegacyPullTimeoutPolicy,
     ) async -> FetchOutcome {
-        let remaining = deadline.timeIntervalSinceNow
-        guard remaining > 0 else { return .deferred("Timed out waiting for iCloud.") }
-
         let zoneID = Self.zoneID
         let config = CKFetchRecordZoneChangesOperation.ZoneConfiguration()
         config.previousServerChangeToken = token
@@ -511,6 +536,7 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             struct CollectedState {
                 var records: [CKRecord] = []
                 var deletedNames: [String] = []
+                var lastActivity = Date()
                 var nextTokenData: Data?
                 var zoneError: Error?
                 var resumed = false
@@ -531,14 +557,25 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
         }
 
         operation.recordWasChangedBlock = { _, result in
-            if case let .success(record) = result {
-                collector.lock.withLock { $0.records.append(record) }
+            collector.lock.withLock { s in
+                s.lastActivity = Date()
+                if case let .success(record) = result {
+                    s.records.append(record)
+                }
             }
         }
         operation.recordWithIDWasDeletedBlock = { recordID, _ in
-            collector.lock.withLock { $0.deletedNames.append(recordID.recordName) }
+            collector.lock.withLock { s in
+                s.lastActivity = Date()
+                s.deletedNames.append(recordID.recordName)
+            }
+        }
+        operation.recordZoneChangeTokensUpdatedBlock = { _, _, _ in
+            // Intermediate batch boundary: CloudKit is still making progress on a large zone.
+            collector.lock.withLock { $0.lastActivity = Date() }
         }
         operation.recordZoneFetchResultBlock = { fetchedZoneID, result in
+            collector.lock.withLock { $0.lastActivity = Date() }
             guard fetchedZoneID == zoneID else { return }
             switch result {
             case let .success((serverChangeToken, _, _)):
@@ -585,10 +622,25 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             finish(.completed(delta))
         }
 
+        let startedAt = Date()
         let timeoutTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: UInt64(max(0.1, remaining) * 1_000_000_000))
-            operation.cancel()
-            finish(.deferred("Timed out waiting for iCloud."))
+            // Watchdog: give up only after `inactivityTimeout` without any CloudKit progress (or the overall ceiling),
+            // never while a large history is still streaming in.
+            while !Task.isCancelled {
+                let (lastActivity, done) = collector.lock.withLock { ($0.lastActivity, $0.resumed) }
+                if done { return }
+                let now = Date()
+                if policy.shouldGiveUp(startedAt: startedAt, lastActivity: lastActivity, now: now) {
+                    Logger.syncEngine.infoFile(
+                        "[MigrationPull] giving up after \(Int(now.timeIntervalSince(startedAt))) s (idle \(Int(now.timeIntervalSince(lastActivity))) s)",
+                    )
+                    operation.cancel()
+                    finish(.deferred("Timed out waiting for iCloud."))
+                    return
+                }
+                let wait = policy.nextCheckInterval(startedAt: startedAt, lastActivity: lastActivity, now: now)
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
         }
         defer { timeoutTask.cancel() }
 
