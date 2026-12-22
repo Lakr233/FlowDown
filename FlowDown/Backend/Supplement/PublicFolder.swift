@@ -2,16 +2,21 @@ import Foundation
 import Storage
 import UIKit
 
-/// The public FlowDown folder in iCloud Drive: the `Documents` folder of the sync container, made visible by
-/// `NSUbiquitousContainers` (`NSUbiquitousContainerIsDocumentScopePublic`) in the Info plists.
+/// Where exports and model-generated images are kept for the user, in two folders, `Exports` and `Generated Images`:
 ///
-/// It only ever holds two folders, `Exports` and `Generated Images`, named in the language of the app when they are
-/// made; later launches reuse a folder there under any language's name (`Kind.knownNames`), so none is made twice.
-/// The app only writes into them, one way, and never reads anything back: deleting or editing what is there changes
-/// nothing in the app. The data area lives beside `Documents`, at
-/// `<container>/FlowDown/` (`DataAreaLayout.iCloudFolderName`), and is never exposed. Without iCloud (signed out, or
-/// iCloud Drive off for the app), or with the app's iCloud sync setting off, nothing happens and nothing is written
-/// anywhere else.
+/// - **iPhone and iPad: the local folder, always.** The FlowDown location of the Files app (`SharedFiles`, served by
+///   the `FlowDownFileProvider` extension), whatever the iCloud and sync state. This is where people look first.
+/// - **iCloud Drive, too, when it is on.** The `Documents` folder of the sync container, made visible by
+///   `NSUbiquitousContainers` (`NSUbiquitousContainerIsDocumentScopePublic`) in the Info plists, so a Mac sees the
+///   same files. Only with iCloud signed in and the app's iCloud sync setting on.
+/// - **Mac: iCloud Drive only.** A Mac has no local Files location; without iCloud nothing is written.
+///
+/// Both copies are written at the same moment under the same name. They are separate files: deleting or editing one
+/// does not touch the other. The folders are named in the language of the app when they are made; later launches
+/// reuse a folder under any language's name (`Kind.knownNames`), so none is made twice. Nothing else in either place
+/// is touched. The app only writes into them, one way, and never reads anything back: deleting or editing what is
+/// there changes nothing in the app. The data area lives beside `Documents`, at `<container>/FlowDown/`
+/// (`DataAreaLayout.iCloudFolderName`), and is never exposed.
 enum PublicFolder {
     enum Kind: CaseIterable {
         case exports
@@ -145,12 +150,93 @@ enum PublicFolder {
         return destination
     }
 
+    // MARK: Saving into every place at once
+
+    /// A name for `name` that is free in every one of `folders`, so a file gets the same name in each place: `name`,
+    /// or `name 2`, `name 3`, ... (before the extension) when any folder already has something under it.
+    static func uniqueName(for name: String, in folders: [URL], exists: (URL) -> Bool) -> String {
+        func taken(_ candidate: String) -> Bool { folders.contains { exists($0.appendingPathComponent(candidate)) } }
+        guard taken(name) else { return name }
+        let ext = (name as NSString).pathExtension
+        let base = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+        var index = 2
+        while true {
+            let candidate = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+            if !taken(candidate) { return candidate }
+            index += 1
+        }
+    }
+
+    /// The folder of `kind` in each of `roots` that could be made, in order. A root that fails is left out (and
+    /// logged), so one place failing never stops the others.
+    static func folders(_ kind: Kind, in roots: [URL], fileManager: FileManager = .default) -> [URL] {
+        roots.compactMap { root in
+            do { return try folder(kind, in: root, fileManager: fileManager) } catch {
+                Logger.app.errorFile("[PublicFolder] cannot make a folder in \(root.lastPathComponent): \(error)")
+                return nil
+            }
+        }
+    }
+
+    /// Copies each of `items` into the Exports folder of every one of `roots`, under the same name in each.
+    /// Returns what was written.
+    @discardableResult
+    static func saveExport(_ items: [URL], into roots: [URL], fileManager: FileManager = .default) -> [URL] {
+        let exports = folders(.exports, in: roots, fileManager: fileManager)
+        guard !exports.isEmpty else { return [] }
+        var written: [URL] = []
+        for item in items {
+            let name = uniqueName(for: item.lastPathComponent, in: exports) { fileManager.fileExists(atPath: $0.path) }
+            for folder in exports {
+                do { try written.append(copy(item, named: name, into: folder, fileManager: fileManager)) } catch {
+                    Logger.app.errorFile("[PublicFolder] cannot keep a copy of an export in \(folder.path): \(error)")
+                }
+            }
+        }
+        return written
+    }
+
+    /// Writes a generated image into the Generated Images folder of every one of `roots`, under the same name (its
+    /// date and time) in each. Bytes that are not a known image format are converted to PNG; nothing is written when
+    /// they are not an image at all. Returns what was written.
+    @discardableResult
+    static func saveGeneratedImage(_ data: Data, date: Date, into roots: [URL], fileManager: FileManager = .default) -> [URL] {
+        guard !data.isEmpty, !roots.isEmpty else { return [] }
+        var bytes = data
+        var ext = imagePathExtension(of: data)
+        if ext == nil, let png = UIImage(data: data)?.pngData() {
+            bytes = png
+            ext = "png"
+        }
+        guard let ext else { return [] }
+        let images = folders(.generatedImages, in: roots, fileManager: fileManager)
+        let name = uniqueName(for: imageFileName(date: date, pathExtension: ext), in: images) { fileManager.fileExists(atPath: $0.path) }
+        var written: [URL] = []
+        for folder in images {
+            do { try written.append(write(bytes, named: name, into: folder, fileManager: fileManager)) } catch {
+                Logger.app.errorFile("[PublicFolder] cannot keep a copy of a generated image in \(folder.path): \(error)")
+            }
+        }
+        return written
+    }
+
+    /// The places files go, in order: the local folder when the device has one (iPhone and iPad; nil on a Mac), then
+    /// `<container>/Documents` in iCloud Drive, only when iCloud is signed in and sync is on (`isEnabled`).
+    static func roots(local: URL?, iCloudContainer: URL?, iCloudSignedIn: Bool, syncEnabled: Bool) -> [URL] {
+        var roots: [URL] = []
+        if let local { roots.append(local) }
+        if isEnabled(iCloudSignedIn: iCloudSignedIn, syncEnabled: syncEnabled), let iCloudContainer {
+            roots.append(documentsURL(in: iCloudContainer))
+        }
+        return roots
+    }
+
     // MARK: The app
 
-    /// File work for the public folder, in order, off the main thread.
+    /// File work for both places, in order, off the main thread.
     private static let queue = DispatchQueue(label: "wiki.qaq.flowdown.public-folder", qos: .utility)
 
-    /// Whether anything goes into the public folder: iCloud is signed in and the user's iCloud sync setting
+    /// Whether anything goes into iCloud Drive: iCloud is signed in and the user's iCloud sync setting
     /// (`SyncSettings.isSyncEnabled`) is on. A user who keeps data on this device only gets nothing put into iCloud Drive.
     static func isEnabled(iCloudSignedIn: Bool, syncEnabled: Bool) -> Bool {
         iCloudSignedIn && syncEnabled
@@ -161,31 +247,70 @@ enum PublicFolder {
         isEnabled(iCloudSignedIn: FileManager.default.ubiquityIdentityToken != nil, syncEnabled: SyncSettings.isSyncEnabled)
     }
 
-    /// `<container>/Documents` (on `queue` only: the lookup can take a while), nil without iCloud for the app.
-    private static func documentsURL() -> URL? {
-        guard isEnabled,
-              let container = FileManager.default.url(forUbiquityContainerIdentifier: CloudKitConfig.containerIdentifier)
-        else { return nil }
-        return documentsURL(in: container)
+    /// Whether this device has the local folder: iPhone and iPad do, a Mac does not (it only has iCloud Drive).
+    static var hasLocalFolder: Bool {
+        #if targetEnvironment(macCatalyst)
+            return false
+        #else
+            return true
+        #endif
     }
 
-    /// At launch: both folders made, so the public folder shows them.
+    /// Whether anything is saved at all right now.
+    static var savesAnything: Bool { hasLocalFolder || isEnabled }
+
+    /// The local folder: on iPhone and iPad the FlowDown location of the Files app (`SharedFiles`, served by the
+    /// `FlowDownFileProvider` extension from the App Group container), created when missing. Nil on a Mac, and when
+    /// the App Group container is unavailable.
+    static func localRootURL() -> URL? {
+        #if targetEnvironment(macCatalyst)
+            return nil
+        #else
+            return SharedFilesDomain.folderURL
+        #endif
+    }
+
+    /// Both places now (on `queue` only: the iCloud container lookup can take a while).
+    private static func currentRoots() -> (local: URL?, all: [URL]) {
+        let local = localRootURL()
+        let signedIn = FileManager.default.ubiquityIdentityToken != nil
+        let syncEnabled = SyncSettings.isSyncEnabled
+        let container = isEnabled(iCloudSignedIn: signedIn, syncEnabled: syncEnabled)
+            ? FileManager.default.url(forUbiquityContainerIdentifier: CloudKitConfig.containerIdentifier)
+            : nil
+        return (local, roots(local: local, iCloudContainer: container, iCloudSignedIn: signedIn, syncEnabled: syncEnabled))
+    }
+
+    /// Tells the Files app to look again at the local folder and the given folders inside it.
+    private static func signalFiles(local: URL?, folders: [URL]) {
+        #if !targetEnvironment(macCatalyst)
+            guard let local else { return }
+            let base = local.standardizedFileURL.resolvingSymlinksInPath().path
+            let inside = folders
+                .filter { $0.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == base }
+                .map(\.lastPathComponent)
+            SharedFilesDomain.signalChanges(inFolders: [""] + inside)
+        #endif
+    }
+
+    /// At launch: both folders made in every place, so the Files app (and iCloud Drive, when on) shows them.
     static func prepare() {
-        guard isEnabled else { return }
+        guard savesAnything else { return }
         queue.async {
-            guard let documents = documentsURL() else { return }
+            let (local, all) = currentRoots()
+            var made: [URL] = []
             for kind in Kind.allCases {
-                do { _ = try folder(kind, in: documents) } catch {
-                    Logger.app.errorFile("[PublicFolder] cannot make a folder in iCloud Drive: \(error)")
-                }
+                made += folders(kind, in: all)
             }
+            signalFiles(local: local, folders: made)
         }
     }
 
-    /// A copy of what an export hands to the share sheet, kept in `Exports`. The items are linked (or copied) into a
-    /// staging folder first, at once, so the share sheet can move or delete its own files whenever it likes.
+    /// A copy of what an export hands to the share sheet, kept in Exports: always in the local folder (iPhone and
+    /// iPad), and in iCloud Drive too when it is on. The items are linked (or copied) into a staging folder first, at
+    /// once, so the share sheet can move or delete its own files whenever it likes.
     static func saveExportCopies(of items: [URL]) {
-        guard isEnabled, !items.isEmpty else { return }
+        guard savesAnything, !items.isEmpty else { return }
         let staging = disposableResourcesDir
             .appendingPathComponent("PublicExports", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -203,36 +328,44 @@ enum PublicFolder {
         }
         queue.async {
             defer { try? fileManager.removeItem(at: staging) }
-            guard !staged.isEmpty, let documents = documentsURL() else { return }
-            do {
-                let exports = try folder(.exports, in: documents)
-                for item in staged {
-                    try copy(item, named: item.lastPathComponent, into: exports)
-                }
-            } catch {
-                Logger.app.errorFile("[PublicFolder] cannot keep a copy of an export in iCloud Drive: \(error)")
-            }
+            guard !staged.isEmpty else { return }
+            let (local, all) = currentRoots()
+            let written = saveExport(staged, into: all)
+            signalFiles(local: local, folders: written.map { $0.deletingLastPathComponent() })
         }
     }
 
-    /// A copy of an image a model generated, kept in `Generated Images` under its date and time.
+    /// A copy of an image a model generated, kept in Generated Images under its date and time: always in the local
+    /// folder (iPhone and iPad), and in iCloud Drive too when it is on.
     static func saveGeneratedImage(_ data: Data, date: Date = Date()) {
-        guard isEnabled, !data.isEmpty else { return }
+        guard savesAnything, !data.isEmpty else { return }
         queue.async {
-            guard let documents = documentsURL() else { return }
-            var bytes = data
-            var ext = imagePathExtension(of: data)
-            if ext == nil, let png = UIImage(data: data)?.pngData() {
-                bytes = png
-                ext = "png"
-            }
-            guard let ext else { return }
-            do {
-                let images = try folder(.generatedImages, in: documents)
-                try write(bytes, named: imageFileName(date: date, pathExtension: ext), into: images)
-            } catch {
-                Logger.app.errorFile("[PublicFolder] cannot keep a copy of a generated image in iCloud Drive: \(error)")
-            }
+            let (local, all) = currentRoots()
+            let written = saveGeneratedImage(data, date: date, into: all)
+            signalFiles(local: local, folders: written.map { $0.deletingLastPathComponent() })
         }
     }
+
+    #if DEBUG
+        /// `FLOWDOWN_DEBUG_GENERATED_IMAGE=1` (Debug builds only): saves one sample image through `saveGeneratedImage`
+        /// at launch, as if a model had made it, so the Generated Images folder can be checked without a live model.
+        static let debugGeneratedImageEnvironmentKey = "FLOWDOWN_DEBUG_GENERATED_IMAGE"
+
+        static func saveDebugGeneratedImageIfRequested() {
+            guard ProcessInfo.processInfo.environment[debugGeneratedImageEnvironmentKey] == "1" else { return }
+            let size = CGSize(width: 512, height: 512)
+            let image = UIGraphicsImageRenderer(size: size).image { context in
+                let colors = [UIColor.systemIndigo.cgColor, UIColor.systemTeal.cgColor] as CFArray
+                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+                    context.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+                }
+                let text = NSAttributedString(string: "FlowDown", attributes: [
+                    .font: UIFont.systemFont(ofSize: 64, weight: .bold), .foregroundColor: UIColor.white,
+                ])
+                let bounds = text.size()
+                text.draw(at: CGPoint(x: (size.width - bounds.width) / 2, y: (size.height - bounds.height) / 2))
+            }
+            if let png = image.pngData() { saveGeneratedImage(png) }
+        }
+    #endif
 }
