@@ -247,7 +247,7 @@ extension ModelManager {
             case .responses: RemoteResponsesChatClient(model: model.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: model.token, additionalHeaders: model.headers, additionalBodyField: additionalBodyField, dependencies: deps)
             }
         }
-        if let model = localModel(identifier: identifier) { return MLXChatClient(url: modelContent(for: model), preferredKind: model.capabilities.contains(.visual) ? .vlm : .llm) }
+        if let model = localModel(identifier: identifier), let content = modelContent(for: model) { return MLXChatClient(url: content, preferredKind: model.capabilities.contains(.visual) ? .vlm : .llm) }
         throw NSError.localized(String(localized: "Model not found."))
     }
 

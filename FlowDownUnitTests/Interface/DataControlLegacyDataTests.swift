@@ -185,8 +185,16 @@ struct DataControlLegacyDataTests {
     func catchUpPendingKeepsDeletionUnavailable() {
         var persisted = Self.completedPersisted
 
-        // Pull deferred: catch-up pending on next launch.
+        // A rerun the person started was deferred after an earlier pull completed: only the person runs it again, and
+        // old data stays until then.
         persisted.state?.pendingLegacyCloudPull = true
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+            state: persisted.state!, areaIdentity: Self.areaIdentity, syncEnabled: true,
+        ))
+
+        // First pull deferred: catch-up pending on next launch.
+        persisted.state?.legacyPullCompletedOnce = false
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
         #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
             state: persisted.state!, areaIdentity: Self.areaIdentity, syncEnabled: true,
@@ -221,6 +229,18 @@ struct DataControlLegacyDataTests {
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
         persisted = Self.completedPersisted
         persisted.state = nil
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // Undelivered or undecodable legacy CloudKit records keep deletion unavailable until a clean rerun clears them.
+        persisted = Self.completedPersisted
+        persisted.state?.legacyPullSkippedRecords = 1
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        persisted.state?.legacyPullSkippedRecords = nil
+        #expect(Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // Blocked items left over from a pull also keep deletion unavailable.
+        persisted = Self.completedPersisted
+        persisted.state?.legacyPullBlockedItems = ["conversation:a"]
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
 
         // Once the catch-up pulled and merged the history, deletion is offered.

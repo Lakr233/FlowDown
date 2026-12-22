@@ -251,7 +251,10 @@ struct LegacyPullCatchUpTests {
 
         // Run 3: the catch-up runs AGAIN with the same pulled data (for example after a crash before the final
         // checkpoint): zero byte changes, zero duplicates, B stays deleted.
-        try MigrationStateStore.update(at: stateURL) { $0.pendingLegacyCloudPull = true }
+        try MigrationStateStore.update(at: stateURL) {
+            $0.pendingLegacyCloudPull = true
+            $0.legacyPullCompletedOnce = false
+        }
         let run3 = try await makeOrchestrator().run(configuration: config)
         #expect(run3.legacyPullCompleted)
         #expect(run3.state.failedItems.isEmpty)
@@ -324,7 +327,10 @@ struct LegacyPullCatchUpTests {
 
         puller.setOnline(true)
         for _ in 0 ..< 2 {
-            try MigrationStateStore.update(at: stateURL) { $0.pendingLegacyCloudPull = true }
+            try MigrationStateStore.update(at: stateURL) {
+                $0.pendingLegacyCloudPull = true
+                $0.legacyPullCompletedOnce = false
+            }
             _ = try await DataAreaMigrationOrchestrator(
                 legacyReader: reader, area: area, migrationStateURL: stateURL,
                 secretStore: SecretStore(backend: FakeKeychainBackend()), cloudPuller: puller,

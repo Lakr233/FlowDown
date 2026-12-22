@@ -57,10 +57,10 @@ class ChatSelection {
             ConversationManager.shared.whenConversationFilesListed { [weak self] in
                 guard let self, case .none = subject.value else { return }
                 let manager = ConversationManager.shared
-                subject.send(.conversation(id: manager.conversations.value.keys.first ?? manager.createNewConversation(autoSelect: false).id))
+                subject.send(.conversation(id: manager.usableConversations.first?.id ?? manager.createNewConversation(autoSelect: false).id))
             }
         } else {
-            let initialID = ConversationManager.shared.conversations.value.keys.first
+            let initialID = ConversationManager.shared.usableConversations.first?.id
                 ?? legacyDB.conversationList().first?.id
                 ?? ConversationManager.shared.createNewConversation(autoSelect: false).id
             subject.send(.conversation(id: initialID))
