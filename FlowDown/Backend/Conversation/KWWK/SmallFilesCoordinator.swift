@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import os
 import Storage
@@ -22,9 +23,11 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         var generation = 0
         var foregroundObservers: [NSObjectProtocol] = []
         var lastForegroundRefreshAt: Date?
+        var darwinObserver: FileProviderDarwinNotify.Observer?
+        var cloudModelsObserver: AnyCancellable?
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
     private static let scannerFactoryLock = OSAllocatedUnfairLock<(@Sendable (any DataArea) -> any SmallFileScanner)?>(initialState: nil)
 
     /// Optional test factory supplying a custom `SmallFileScanner` (mirroring `ConversationManager.makePackageScanner`).
@@ -35,7 +38,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
     /// Currently attached data area, if any (and still registered in `DataAreaRegistry`).
     var activeArea: (any DataArea)? {
-        let area = state.withLock { $0.activeArea }
+        let area = state.withLockUnchecked { $0.activeArea }
         guard let area, DataAreaRegistry.area(containing: area.rootURL) === area else { return nil }
         return area
     }
@@ -45,7 +48,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     /// Starts off-main loading and live watching at app launch (returns immediately).
     func startAtLaunch() {
         installForegroundObserversIfNeeded()
-        let token = state.withLock { s -> Int in
+        let token = state.withLockUnchecked { s -> Int in
             s.generation += 1
             return s.generation
         }
@@ -70,7 +73,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         scanner customScanner: (any SmallFileScanner)? = nil,
     ) async {
         installForegroundObserversIfNeeded()
-        let previousScanner = state.withLock { s -> (any SmallFileScanner)? in
+        let previousScanner = state.withLockUnchecked { s -> (any SmallFileScanner)? in
             s.generation += 1
             let old = s.scanner
             s.scanner = nil
@@ -84,7 +87,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             MCPService.shared.secretStore = secretStore
         }
 
-        let token = state.withLock { s -> Int in
+        let token = state.withLockUnchecked { s -> Int in
             s.generation += 1
             return s.generation
         }
@@ -103,7 +106,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
 
     /// Stops watching, drains all pending off-main small-file writes, and clears the managers' data-area caches.
     func deactivate() async {
-        let previousScanner = state.withLock { s -> (any SmallFileScanner)? in
+        let previousScanner = state.withLockUnchecked { s -> (any SmallFileScanner)? in
             s.generation += 1
             let old = s.scanner
             s.scanner = nil
@@ -129,7 +132,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     /// Forces an off-main reload of `kinds` from the active data area and awaits main-thread adoption.
     func reloadNow(kinds: Set<SmallFileKind> = Set(SmallFileKind.allCases)) async {
         guard !kinds.isEmpty, let area = activeArea else { return }
-        let token = state.withLock { $0.generation }
+        let token = state.withLockUnchecked { $0.generation }
         await withCheckedContinuation { continuation in
             reload(kinds: kinds, in: area, generation: token) {
                 continuation.resume()
@@ -171,7 +174,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
     /// OS notification observers pass `coalesce: true` so back-to-back `willEnterForeground` + `didBecomeActive`
     /// notifications never trigger duplicate full small-file + Keychain reloads.
     func handleForeground(coalesce: Bool = false) {
-        let shouldRun = state.withLock { s -> Bool in
+        let shouldRun = state.withLockUnchecked { s -> Bool in
             let now = Date()
             if coalesce, let last = s.lastForegroundRefreshAt, now.timeIntervalSince(last) < 1.0 {
                 return false
@@ -184,29 +187,68 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             ModelManager.shared.refreshSecretsOnForeground()
             MCPService.shared.refreshSecretsOnForeground()
         }
-        let scanner = state.withLock { $0.scanner }
+        let scanner = state.withLockUnchecked { $0.scanner }
         scanner?.triggerScan(kinds: Set(SmallFileKind.allCases))
+    }
+
+    /// Triggered when `FlowDownFileProvider` notifies the app of an external change in Files: reloads cloud models
+    /// incrementally without touching MCP servers or templates.
+    func handleFileProviderExternalChange() {
+        let scanner = state.withLockUnchecked { $0.scanner }
+        guard let scanner else { return }
+        Logger.app.infoFile("[SmallFiles] external File Provider change detected; reloading cloud models")
+        scanner.triggerScan(kinds: [.model])
+    }
+
+    /// Replaces the active Darwin notification observer (tests).
+    func reinstallFileProviderDarwinObserverForTesting(name: String) {
+        let old = state.withLockUnchecked { s -> FileProviderDarwinNotify.Observer? in
+            let previous = s.darwinObserver
+            s.darwinObserver = FileProviderDarwinNotify.Observer(name: name) { [weak self] in
+                self?.handleFileProviderExternalChange()
+            }
+            return previous
+        }
+        old?.invalidate()
     }
 
     // MARK: Internal
 
     private func isCurrentGeneration(_ token: Int) -> Bool {
-        state.withLock { $0.generation == token }
+        state.withLockUnchecked { $0.generation == token }
     }
 
     private func installForegroundObserversIfNeeded() {
-        state.withLock { s in
-            guard s.foregroundObservers.isEmpty else { return }
-            let center = NotificationCenter.default
-            let names: [Notification.Name] = [
-                UIApplication.willEnterForegroundNotification,
-                UIApplication.didBecomeActiveNotification,
-            ]
-            s.foregroundObservers = names.map { name in
-                center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                    self?.handleForeground(coalesce: true)
+        state.withLockUnchecked { s in
+            if s.foregroundObservers.isEmpty {
+                let center = NotificationCenter.default
+                let names: [Notification.Name] = [
+                    UIApplication.willEnterForegroundNotification,
+                    UIApplication.didBecomeActiveNotification,
+                ]
+                s.foregroundObservers = names.map { name in
+                    center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                        self?.handleForeground(coalesce: true)
+                    }
                 }
             }
+            if s.darwinObserver == nil {
+                s.darwinObserver = FileProviderDarwinNotify.Observer { [weak self] in
+                    self?.handleFileProviderExternalChange()
+                }
+            }
+            #if !targetEnvironment(macCatalyst)
+                if s.cloudModelsObserver == nil {
+                    s.cloudModelsObserver = ModelManager.shared.cloudModels
+                        .dropFirst()
+                        .debounce(for: .milliseconds(150), scheduler: DispatchQueue.global(qos: .utility))
+                        .sink { _ in
+                            DataAreaQueue.smallFiles(.model).enqueue {
+                                SharedFilesDomain.signalChanges()
+                            }
+                        }
+                }
+            #endif
         }
     }
 
@@ -221,7 +263,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
             return
         }
         let scanner = customScanner ?? Self.makeScanner?(area) ?? SmallFileScanners.make(for: area)
-        let previousScanner = state.withLock { s -> (any SmallFileScanner)? in
+        let previousScanner = state.withLockUnchecked { s -> (any SmallFileScanner)? in
             guard s.generation == token else { return nil }
             let old = s.scanner
             s.activeArea = area

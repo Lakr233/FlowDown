@@ -1342,11 +1342,33 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     return .migrated
                 }
 
-                // Write Keychain secret when `expectsSecret == true` (or when non-empty headers/token exist).
-                // Keyless legacy models get `hasSecret = false` and NEVER trigger missing-key warnings (Ato Q1 item 3).
-                let secretPayload: ModelSecret? = expectsSecret
-                    ? ModelSecret(token: row.token, headers: row.headers)
-                    : nil
+                let rawFile = CloudModelFile(
+                    objectId: row.objectId,
+                    deviceId: row.deviceId,
+                    model_identifier: row.model_identifier,
+                    model_list_endpoint: row.model_list_endpoint,
+                    creation: row.creation,
+                    modified: row.modified,
+                    removed: false,
+                    endpoint: row.endpoint,
+                    token: row.token,
+                    headers: row.headers,
+                    bodyFields: row.bodyFields,
+                    capabilities: row.capabilities,
+                    context: row.context,
+                    temperature_preference: .inherit,
+                    response_format: row.response_format,
+                    comment: row.comment,
+                    name: row.name,
+                    modifiedMs: row.modifiedMs,
+                    hasSecret: nil,
+                )
+                let sanitized = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: nil, isInAppEdit: true)
+                let effectiveExpectsSecret = sanitized.file.hasSecret == true || expectsSecret
+
+                // Write Keychain secret when the model carries real credentials (token, custom headers, URL secrets, or
+                // bodyFields secrets). Keyless legacy models get `hasSecret = false` and NEVER trigger missing-key warnings.
+                let secretPayload: ModelSecret? = effectiveExpectsSecret ? sanitized.secret : nil
                 var keychainWriteFailed = false
                 if let secretPayload {
                     do {
@@ -1361,27 +1383,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
                 }
 
-                let file = CloudModelFile(
-                    objectId: row.objectId,
-                    deviceId: row.deviceId,
-                    model_identifier: row.model_identifier,
-                    model_list_endpoint: row.model_list_endpoint,
-                    creation: row.creation,
-                    modified: row.modified,
-                    removed: false,
-                    endpoint: row.endpoint,
-                    token: "",
-                    headers: [:],
-                    bodyFields: row.bodyFields,
-                    capabilities: row.capabilities,
-                    context: row.context,
-                    temperature_preference: .inherit,
-                    response_format: row.response_format,
-                    comment: row.comment,
-                    name: row.name,
-                    modifiedMs: row.modifiedMs,
-                    hasSecret: expectsSecret,
-                )
+                var file = sanitized.file
+                file.hasSecret = effectiveExpectsSecret
 
                 let existingWasNewer = try Self.writeSmallFileRespectingNewer(file, to: targetURL, in: area)
                 try Self.verifyCloudModel(

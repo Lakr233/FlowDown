@@ -310,6 +310,7 @@ enum MCPServerMenuExecutor {
                 name: "Export-\(server.exportBaseName.sanitizedFileName)",
                 pathExtension: "fdmcp",
                 title: "Export MCP Server",
+                keepsPublicCopy: false,
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch {
             Logger.app.errorFile("failed to export MCP server: \(error)")

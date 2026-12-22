@@ -263,27 +263,1022 @@ public struct CloudModelFile: SmallFilePayload {
     }
 
     /// Direct hydration into a `CloudModel` without resetting `objectId`, `deviceId`, or timestamps.
+    /// Restores Keychain token, headers, URL secrets, and `bodyFields` secrets while enforcing endpoint-origin binding.
     public func makeCloudModel(secret: ModelSecret? = nil) -> CloudModel {
-        let model = CloudModel(
-            deviceId: deviceId,
-            objectId: objectId,
-            model_identifier: model_identifier,
-            model_list_endpoint: model_list_endpoint,
-            creation: creation,
-            endpoint: endpoint,
-            token: secret?.token ?? token,
-            headers: secret?.headers ?? headers,
-            bodyFields: bodyFields,
-            context: context,
-            capabilities: capabilities,
-            comment: comment,
-            name: name,
-            response_format: response_format,
-        )
-        model.modified = modified
-        model.removed = false
-        return model
+        CloudModelSecretSanitizer.restore(file: self, secret: secret, allowUnboundOrigin: false).model
     }
+}
+
+// MARK: - CloudModelSecretSanitizer
+
+/// Sanitizes `.fdmodel` records before they reach disk or Files app, moves credentials (token, headers, URL userinfo,
+/// credential query params, and `bodyFields` credential values) into `ModelSecret` (iCloud Keychain), restores them
+/// transparently at runtime, enforces endpoint-origin binding, and redacts URLs for logging.
+public enum CloudModelSecretSanitizer {
+    /// Sentinel placeholder left in `.fdmodel` query items and `bodyFields` JSON wherever a credential was moved to
+    /// iCloud Keychain, allowing exact round-trip reconstruction on every device.
+    public static let secretPlaceholder = "__FD_KEYCHAIN_SECRET__"
+
+    /// Result of sanitizing a `CloudModelFile`.
+    public struct SanitizedResult: Equatable, Sendable {
+        public var file: CloudModelFile
+        public var secret: CloudModelSecret?
+        public var didExtractSecrets: Bool
+        public var endpointOriginChanged: Bool
+        /// True when `secret` differs from `existingSecret` (e.g. extracted new credentials or recorded `boundEndpointOrigin`).
+        public var secretChanged: Bool
+        public var expectedOrigin: String?
+        public var actualOrigin: String?
+        /// True when `endpoint`, `model_list_endpoint`, or `bodyFields` could not be safely parsed to verify/extract secrets.
+        public var hasUnsanitizableContent: Bool
+
+        public init(
+            file: CloudModelFile,
+            secret: CloudModelSecret?,
+            didExtractSecrets: Bool,
+            endpointOriginChanged: Bool,
+            secretChanged: Bool = false,
+            expectedOrigin: String? = nil,
+            actualOrigin: String? = nil,
+            hasUnsanitizableContent: Bool = false,
+        ) {
+            self.file = file
+            self.secret = secret
+            self.didExtractSecrets = didExtractSecrets
+            self.endpointOriginChanged = endpointOriginChanged
+            self.secretChanged = secretChanged
+            self.expectedOrigin = expectedOrigin
+            self.actualOrigin = actualOrigin
+            self.hasUnsanitizableContent = hasUnsanitizableContent
+        }
+    }
+
+    /// Result of restoring Keychain secrets into a runtime `CloudModel`.
+    public struct RestoredResult: Equatable {
+        public var model: CloudModel
+        public var originMismatch: Bool
+        public var expectedOrigin: String?
+        public var actualOrigin: String?
+
+        public init(
+            model: CloudModel,
+            originMismatch: Bool,
+            expectedOrigin: String?,
+            actualOrigin: String?,
+        ) {
+            self.model = model
+            self.originMismatch = originMismatch
+            self.expectedOrigin = expectedOrigin
+            self.actualOrigin = actualOrigin
+        }
+    }
+
+    private static let nonCredentialCollapsedKeys: Set<String> = [
+        "tokenlimit", "tokenbudget", "tokencount", "tokenspersecond",
+        "apiversion", "promptcachekey", "cachekey", "idempotencykey",
+        "routingkey", "partitionkey", "sortkey", "primarykey",
+        "foreignkey", "groupkey", "shardingkey", "objectkey",
+        "storagekey", "keyname", "keytype", "keyformat",
+    ]
+
+    private static let nonCredentialTokenModifiers: Set<String> = [
+        "limit", "budget", "count", "size", "length", "usage", "rate", "window", "price", "cost",
+    ]
+
+    private static let exactCredentialCollapsedKeys: Set<String> = [
+        "apikey", "xapikey", "xgoogapikey",
+        "token", "accesstoken", "authtoken", "xauthtoken", "refreshtoken", "idtoken",
+        "bearertoken", "apitoken", "sessiontoken", "secrettoken", "oauthtoken",
+        "clienttoken", "personaltoken",
+        "secret", "apisecret", "clientsecret", "sharedsecret", "appsecret",
+        "signingsecret", "webhooksecret",
+        "password", "passwd", "pwd", "passphrase",
+        "authorization", "proxyauthorization", "auth", "authkey", "xauthkey", "authheader",
+        "key", "privatekey", "secretkey", "accesskey", "accesskeyid", "secretaccesskey",
+        "subscriptionkey", "ocpapimsubscriptionkey",
+        "bearer", "credential", "credentials", "cookie", "setcookie", "sessionid",
+    ]
+
+    private static let credentialSegments: Set<String> = [
+        "password", "passwd", "pwd", "passphrase", "secret", "bearer",
+        "authorization", "credential", "credentials", "apikey",
+    ]
+
+    private static let keyCredentialPrefixes: Set<String> = [
+        "api", "auth", "access", "private", "secret", "subscription", "client",
+        "app", "master", "admin", "service", "x", "goog", "google", "openai",
+        "anthropic", "gemini", "azure", "bearer", "signing", "encryption", "decrypt", "token",
+    ]
+
+    private static let validModelCodingKeys: Set<String> = Set([
+        "objectId", "deviceId", "model_identifier", "model_list_endpoint", "creation", "endpoint", "token",
+        "headers", "bodyFields", "capabilities", "context", "response_format", "comment", "name",
+        "temperature_preference", "removed", "modified", "modifiedMs", "hasSecret",
+    ])
+
+    /// Lowercased `scheme://host[:port]` origin (omitting default ports 80 for `http` and 443 for `https`),
+    /// or `nil` when `endpoint` does not have a valid scheme and host.
+    public static func normalizedEndpointOrigin(of endpoint: String) -> String? {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let components = URLComponents(string: trimmed),
+              let rawScheme = components.scheme?.lowercased(), !rawScheme.isEmpty,
+              let rawHost = components.host?.lowercased(), !rawHost.isEmpty
+        else { return nil }
+
+        let host = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
+        if let port = components.port {
+            let isDefaultPort = (rawScheme == "http" && port == 80) || (rawScheme == "https" && port == 443)
+            if !isDefaultPort {
+                return "\(rawScheme)://\(host):\(port)"
+            }
+        }
+        return "\(rawScheme)://\(host)"
+    }
+
+    /// Case-insensitive detector for credential parameter / JSON key names (handles snake_case, kebab-case, camelCase).
+    public static func isCredentialKey(_ key: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let segments = splitKeySegments(trimmed)
+        guard !segments.isEmpty else { return false }
+        let collapsed = segments.joined()
+
+        // Exclude known LLM parameter & non-credential naming patterns (e.g. max_tokens, api-version).
+        if segments.last == "tokens" { return false }
+        if nonCredentialCollapsedKeys.contains(collapsed) { return false }
+        if segments.first == "token", segments.count >= 2, nonCredentialTokenModifiers.contains(segments[1]) {
+            return false
+        }
+
+        if exactCredentialCollapsedKeys.contains(collapsed) { return true }
+        if segments.contains(where: { credentialSegments.contains($0) }) { return true }
+        if segments.last == "token" { return true }
+        if segments.last == "key" {
+            if segments.count == 1 { return true }
+            if segments.dropLast().contains(where: { keyCredentialPrefixes.contains($0) }) { return true }
+        }
+        if segments.first == "auth" { return true }
+        return false
+    }
+
+    /// Extracts all secrets from `file` into an updated `CloudModelSecret` and returns a clean `CloudModelFile`.
+    ///
+    /// - When `isInAppEdit` is `true`, updates `boundEndpointOrigin` to the current endpoint origin and treats `file`'s
+    ///   credential fields as authoritative (removing credentials cleared in-app).
+    /// - When `isInAppEdit` is `false`, preserves existing Keychain secrets not present in `file`, trusts the current
+    ///   endpoint origin once when `boundEndpointOrigin == nil`, and flags `endpointOriginChanged = true` without
+    ///   re-binding if `boundEndpointOrigin` already exists and differs from the file's current endpoint origin.
+    public static func sanitize(
+        _ file: CloudModelFile,
+        existingSecret: CloudModelSecret? = nil,
+        isInAppEdit: Bool,
+    ) -> SanitizedResult {
+        var cleaned = file
+        var didExtractSecrets = false
+        var hasUnsanitizableContent = false
+
+        // 1. Collect known plaintext secret values for value-matching against query params and bodyFields.
+        var knownSecretValues = collectKnownSecretValues(token: file.token, headers: file.headers)
+        if !isInAppEdit, let existingSecret {
+            knownSecretValues.formUnion(collectKnownSecretValues(token: existingSecret.token, headers: existingSecret.headers))
+        }
+
+        // 2. Token & headers.
+        let resolvedToken: String
+        if !file.token.isEmpty {
+            resolvedToken = file.token
+            cleaned.token = ""
+            didExtractSecrets = true
+        } else {
+            resolvedToken = isInAppEdit ? "" : (existingSecret?.token ?? "")
+        }
+
+        let resolvedHeaders: [String: String]
+        if !file.headers.isEmpty {
+            resolvedHeaders = file.headers
+            cleaned.headers = [:]
+            didExtractSecrets = true
+        } else {
+            resolvedHeaders = isInAppEdit ? [:] : (existingSecret?.headers ?? [:])
+        }
+
+        // 3. Endpoint URL userinfo & credential query params.
+        let endpointSanitized = sanitizeURL(
+            file.endpoint,
+            existingUserinfo: existingSecret?.endpointUserinfo,
+            existingQuerySecrets: existingSecret?.endpointQuerySecrets,
+            knownSecretValues: knownSecretValues,
+            isInAppEdit: isInAppEdit,
+        )
+        cleaned.endpoint = endpointSanitized.cleanedURL
+        if endpointSanitized.didExtract { didExtractSecrets = true }
+        if endpointSanitized.unsanitizable { hasUnsanitizableContent = true }
+
+        // 4. Model list endpoint URL userinfo & credential query params.
+        let modelListSanitized = sanitizeURL(
+            file.model_list_endpoint,
+            existingUserinfo: existingSecret?.modelListEndpointUserinfo,
+            existingQuerySecrets: existingSecret?.modelListEndpointQuerySecrets,
+            knownSecretValues: knownSecretValues,
+            isInAppEdit: isInAppEdit,
+        )
+        cleaned.model_list_endpoint = modelListSanitized.cleanedURL
+        if modelListSanitized.didExtract { didExtractSecrets = true }
+        if modelListSanitized.unsanitizable { hasUnsanitizableContent = true }
+
+        // 5. `bodyFields` JSON credentials.
+        let bodySanitized = sanitizeBodyFields(
+            file.bodyFields,
+            existingBodySecrets: existingSecret?.bodyFieldSecrets,
+            knownSecretValues: knownSecretValues,
+            isInAppEdit: isInAppEdit,
+        )
+        cleaned.bodyFields = bodySanitized.cleanedBodyFields
+        if bodySanitized.didExtract { didExtractSecrets = true }
+        if bodySanitized.unsanitizable { hasUnsanitizableContent = true }
+
+        // 6. Endpoint-origin binding.
+        let currentOrigin = normalizedEndpointOrigin(of: cleaned.endpoint)
+        let existingBoundOrigin = existingSecret?.boundEndpointOrigin?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .nilIfEmptyLocal
+
+        var candidateSecret = CloudModelSecret(
+            token: resolvedToken,
+            headers: resolvedHeaders,
+            endpointUserinfo: endpointSanitized.userinfo,
+            endpointQuerySecrets: endpointSanitized.querySecrets,
+            modelListEndpointUserinfo: modelListSanitized.userinfo,
+            modelListEndpointQuerySecrets: modelListSanitized.querySecrets,
+            bodyFieldSecrets: bodySanitized.secrets,
+            boundEndpointOrigin: nil,
+        )
+
+        let endpointOriginChanged: Bool
+        if isInAppEdit {
+            if candidateSecret.expectsSecret {
+                candidateSecret.boundEndpointOrigin = currentOrigin
+            } else {
+                candidateSecret.boundEndpointOrigin = nil
+            }
+            endpointOriginChanged = false
+        } else {
+            if candidateSecret.expectsSecret {
+                if let existingBoundOrigin {
+                    candidateSecret.boundEndpointOrigin = existingBoundOrigin
+                    endpointOriginChanged = (existingBoundOrigin != currentOrigin)
+                } else {
+                    candidateSecret.boundEndpointOrigin = currentOrigin
+                    endpointOriginChanged = false
+                }
+            } else {
+                candidateSecret.boundEndpointOrigin = existingBoundOrigin
+                endpointOriginChanged = false
+            }
+        }
+
+        let finalSecret: CloudModelSecret? = candidateSecret.isEmpty ? nil : candidateSecret
+
+        // Keep `hasSecret` accurate:
+        // - If we have a real secret, `hasSecret = true`.
+        // - On external load when Keychain hasn't arrived yet (`existingSecret == nil` and `finalSecret == nil`),
+        //   preserve `file.hasSecret` (and set `true` if the file already contains secret placeholders).
+        if let finalSecret, finalSecret.expectsSecret {
+            cleaned.hasSecret = true
+        } else if isInAppEdit {
+            cleaned.hasSecret = endpointSanitized.hasPlaceholders
+                || modelListSanitized.hasPlaceholders
+                || bodySanitized.hasPlaceholders
+        } else if file.hasSecret == true
+            || endpointSanitized.hasPlaceholders
+            || modelListSanitized.hasPlaceholders
+            || bodySanitized.hasPlaceholders
+        {
+            cleaned.hasSecret = true
+        } else {
+            cleaned.hasSecret = false
+        }
+
+        let secretChanged = (finalSecret != existingSecret)
+        return SanitizedResult(
+            file: cleaned,
+            secret: finalSecret,
+            didExtractSecrets: didExtractSecrets,
+            endpointOriginChanged: endpointOriginChanged,
+            secretChanged: secretChanged,
+            expectedOrigin: existingBoundOrigin,
+            actualOrigin: currentOrigin,
+            hasUnsanitizableContent: hasUnsanitizableContent,
+        )
+    }
+
+    /// Restores Keychain credentials into a runtime `CloudModel`.
+    /// When `secret?.boundEndpointOrigin` is present and differs from `file.endpoint`'s origin (and `!allowUnboundOrigin`
+    /// and `secret.expectsSecret`), returns `originMismatch == true` WITHOUT attaching Keychain credentials.
+    public static func restore(
+        file: CloudModelFile,
+        secret: CloudModelSecret?,
+        allowUnboundOrigin: Bool = false,
+    ) -> RestoredResult {
+        let actualOrigin = normalizedEndpointOrigin(of: file.endpoint)
+        let expectedOrigin = secret?.boundEndpointOrigin?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .nilIfEmptyLocal
+
+        let hasOriginMismatch: Bool = if !allowUnboundOrigin,
+                                         let secret,
+                                         secret.expectsSecret,
+                                         let expectedOrigin,
+                                         expectedOrigin != actualOrigin
+        {
+            true
+        } else {
+            false
+        }
+
+        if hasOriginMismatch {
+            let unhydrated = CloudModel(
+                deviceId: file.deviceId,
+                objectId: file.objectId,
+                model_identifier: file.model_identifier,
+                model_list_endpoint: file.model_list_endpoint,
+                creation: file.creation,
+                endpoint: file.endpoint,
+                token: "",
+                headers: [:],
+                bodyFields: file.bodyFields,
+                context: file.context,
+                capabilities: file.capabilities,
+                comment: file.comment,
+                name: file.name,
+                response_format: file.response_format,
+            )
+            unhydrated.modified = file.modified
+            unhydrated.removed = false
+            return RestoredResult(
+                model: unhydrated,
+                originMismatch: true,
+                expectedOrigin: expectedOrigin,
+                actualOrigin: actualOrigin,
+            )
+        }
+
+        let restoredEndpoint = restoreURL(
+            file.endpoint,
+            userinfo: secret?.endpointUserinfo,
+            querySecrets: secret?.endpointQuerySecrets,
+        )
+        let restoredModelListEndpoint = restoreURL(
+            file.model_list_endpoint,
+            userinfo: secret?.modelListEndpointUserinfo,
+            querySecrets: secret?.modelListEndpointQuerySecrets,
+        )
+        let restoredBodyFields = restoreBodyFields(
+            file.bodyFields,
+            secrets: secret?.bodyFieldSecrets,
+        )
+        let restoredToken = (secret?.token.isEmpty == false) ? secret!.token : file.token
+        let restoredHeaders = (secret?.headers.isEmpty == false) ? secret!.headers : file.headers
+
+        let model = CloudModel(
+            deviceId: file.deviceId,
+            objectId: file.objectId,
+            model_identifier: file.model_identifier,
+            model_list_endpoint: restoredModelListEndpoint,
+            creation: file.creation,
+            endpoint: restoredEndpoint,
+            token: restoredToken,
+            headers: restoredHeaders,
+            bodyFields: restoredBodyFields,
+            context: file.context,
+            capabilities: file.capabilities,
+            comment: file.comment,
+            name: file.name,
+            response_format: file.response_format,
+        )
+        model.modified = file.modified
+        model.removed = false
+        return RestoredResult(
+            model: model,
+            originMismatch: false,
+            expectedOrigin: expectedOrigin,
+            actualOrigin: actualOrigin,
+        )
+    }
+
+    /// Fail-closed check for raw `.fdmodel` bytes (XML/binary PropertyList or JSON).
+    /// Returns `true` if ANY plaintext secret is present (`token`, `headers`, URL userinfo, non-placeholder
+    /// credential query param, non-placeholder credential `bodyFields` value) OR if the bytes/URL/`bodyFields`
+    /// cannot be parsed cleanly.
+    public static func hasPlaintextSecrets(in data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+
+        // Validate raw top-level structure first so type mismatches cannot hide behind `decodeOrDefault`.
+        let rawDictionary: [String: Any]
+        let decodedFile: CloudModelFile
+
+        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let file = try? CloudModelFile.decode(from: data)
+        {
+            rawDictionary = plist
+            decodedFile = file
+        } else if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let file = try? JSONDecoder().decode(CloudModelFile.self, from: data)
+        {
+            rawDictionary = json
+            decodedFile = file
+        } else {
+            return true
+        }
+
+        // Reject unexpected raw types on security-relevant keys (fail-closed).
+        for stringKey in ["token", "endpoint", "model_list_endpoint", "bodyFields"] {
+            if let value = rawDictionary[stringKey], !(value is String) {
+                return true
+            }
+        }
+        if let rawHeaders = rawDictionary["headers"] {
+            guard let dict = rawHeaders as? [String: Any] else { return true }
+            if !dict.isEmpty { return true }
+        }
+        // Reject stray top-level credential keys hand-added outside the schema.
+        for (key, value) in rawDictionary where !validModelCodingKeys.contains(key) {
+            if isCredentialKey(key), hasNonPlaceholderSecretValue(value) {
+                return true
+            }
+        }
+
+        return hasPlaintextSecrets(in: decodedFile)
+    }
+
+    /// Inspects a decoded `CloudModelFile` for plaintext secrets or unsanitizable URL / `bodyFields` content.
+    public static func hasPlaintextSecrets(in file: CloudModelFile) -> Bool {
+        if !file.token.isEmpty || !file.headers.isEmpty { return true }
+        let knownValues = collectKnownSecretValues(token: file.token, headers: file.headers)
+        if urlHasPlaintextSecrets(file.endpoint, knownSecretValues: knownValues) { return true }
+        if urlHasPlaintextSecrets(file.model_list_endpoint, knownSecretValues: knownValues) { return true }
+        if bodyFieldsHasPlaintextSecrets(file.bodyFields, knownSecretValues: knownValues) { return true }
+        return false
+    }
+
+    /// Strips URL userinfo, credential query params, and credential fragments before logging.
+    /// Fails closed to `"<redacted-url>"` for non-empty unparseable strings.
+    public static func redactURLForLogging(_ urlString: String) -> String {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard var components = URLComponents(string: trimmed) else {
+            return "<redacted-url>"
+        }
+        components.percentEncodedUser = nil
+        components.percentEncodedPassword = nil
+        if let items = components.queryItems {
+            let kept = items.filter { item in
+                let value = item.value ?? ""
+                if value == secretPlaceholder { return false }
+                return !isCredentialKey(item.name)
+            }
+            components.queryItems = kept.isEmpty ? nil : kept
+        }
+        if let fragment = components.fragment, fragmentHasCredentialParams(fragment) {
+            components.fragment = nil
+        }
+        return components.string ?? "<redacted-url>"
+    }
+
+    // MARK: Private Helpers
+
+    private struct URLSanitizeOutput {
+        var cleanedURL: String
+        var userinfo: String?
+        var querySecrets: [String: String]?
+        var didExtract: Bool
+        var hasPlaceholders: Bool
+        var unsanitizable: Bool
+    }
+
+    private struct BodySanitizeOutput {
+        var cleanedBodyFields: String
+        var secrets: [String: String]?
+        var didExtract: Bool
+        var hasPlaceholders: Bool
+        var unsanitizable: Bool
+    }
+
+    private static func splitKeySegments(_ key: String) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        let chars = Array(key)
+        for index in chars.indices {
+            let ch = chars[index]
+            if ch == "_" || ch == "-" || ch == "." || ch == "/" || ch.isWhitespace {
+                if !current.isEmpty {
+                    segments.append(current.lowercased())
+                    current = ""
+                }
+                continue
+            }
+            if ch.isUppercase, !current.isEmpty {
+                let prev = chars[index - 1]
+                let nextIsLower = (index + 1 < chars.count) && chars[index + 1].isLowercase
+                if prev.isLowercase || prev.isNumber || (prev.isUppercase && nextIsLower) {
+                    segments.append(current.lowercased())
+                    current = ""
+                }
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty {
+            segments.append(current.lowercased())
+        }
+        return segments
+    }
+
+    private static func collectKnownSecretValues(token: String, headers: [String: String]) -> Set<String> {
+        var values: Set<String> = []
+        func addValue(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != secretPlaceholder else { return }
+            values.insert(trimmed)
+            if let bearer = stripBearerPrefix(trimmed), !bearer.isEmpty {
+                values.insert(bearer)
+            }
+        }
+        addValue(token)
+        for (key, value) in headers where CloudModel.defaultHeaders[key] != value {
+            addValue(value)
+        }
+        return values
+    }
+
+    private static func stripBearerPrefix(_ value: String) -> String? {
+        guard value.count > 7, value.prefix(7).lowercased() == "bearer " else { return nil }
+        let remainder = value.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? nil : remainder
+    }
+
+    private static func matchesKnownSecretValue(_ value: String, knownSecretValues: Set<String>) -> Bool {
+        guard !knownSecretValues.isEmpty else { return false }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != secretPlaceholder else { return false }
+        if knownSecretValues.contains(trimmed) { return true }
+        if let bearer = stripBearerPrefix(trimmed), knownSecretValues.contains(bearer) { return true }
+        return false
+    }
+
+    private static func hasNonPlaceholderSecretValue(_ value: Any) -> Bool {
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && trimmed != secretPlaceholder
+        }
+        if let dict = value as? [String: Any] {
+            return dict.values.contains { hasNonPlaceholderSecretValue($0) }
+        }
+        if let arr = value as? [Any] {
+            return arr.contains { hasNonPlaceholderSecretValue($0) }
+        }
+        return false
+    }
+
+    private static func fragmentHasCredentialParams(_ fragment: String) -> Bool {
+        for part in fragment.split(separator: "&") {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let name = String(part[..<eq])
+            let rawVal = String(part[part.index(after: eq)...])
+            let val = rawVal.removingPercentEncoding ?? rawVal
+            if !val.isEmpty, val != secretPlaceholder, isCredentialKey(name) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractUserinfo(from components: URLComponents) -> String? {
+        let encUser = components.percentEncodedUser
+        let encPass = components.percentEncodedPassword
+        let hasUser = encUser != nil && !encUser!.isEmpty
+        let hasPass = encPass != nil && !encPass!.isEmpty
+        guard hasUser || hasPass else { return nil }
+        if let u = encUser, let p = encPass {
+            return "\(u):\(p)"
+        }
+        if let u = encUser {
+            return u
+        }
+        return ":\(encPass ?? "")"
+    }
+
+    private static func isValidPercentEncoded(_ value: String, allowed: CharacterSet) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            if scalar == "%" {
+                guard i + 2 < scalars.count,
+                      isHexDigit(scalars[i + 1]),
+                      isHexDigit(scalars[i + 2])
+                else { return false }
+                i += 3
+            } else {
+                guard allowed.contains(scalar) else { return false }
+                i += 1
+            }
+        }
+        return true
+    }
+
+    private static func isHexDigit(_ scalar: UnicodeScalar) -> Bool {
+        (scalar >= "0" && scalar <= "9")
+            || (scalar >= "a" && scalar <= "f")
+            || (scalar >= "A" && scalar <= "F")
+    }
+
+    private static func applyUserinfo(_ userinfo: String, to components: inout URLComponents) {
+        if let colon = userinfo.firstIndex(of: ":") {
+            let userPart = String(userinfo[..<colon])
+            let passPart = String(userinfo[userinfo.index(after: colon)...])
+            if isValidPercentEncoded(userPart, allowed: .urlUserAllowed) {
+                components.percentEncodedUser = userPart
+            } else {
+                components.user = userPart
+            }
+            if isValidPercentEncoded(passPart, allowed: .urlPasswordAllowed) {
+                components.percentEncodedPassword = passPart
+            } else {
+                components.password = passPart
+            }
+        } else {
+            if isValidPercentEncoded(userinfo, allowed: .urlUserAllowed) {
+                components.percentEncodedUser = userinfo
+            } else {
+                components.user = userinfo
+            }
+            components.percentEncodedPassword = nil
+        }
+    }
+
+    private static func sanitizeURL(
+        _ urlString: String,
+        existingUserinfo: String?,
+        existingQuerySecrets: [String: String]?,
+        knownSecretValues: Set<String>,
+        isInAppEdit: Bool,
+    ) -> URLSanitizeOutput {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return URLSanitizeOutput(
+                cleanedURL: urlString,
+                userinfo: isInAppEdit ? nil : existingUserinfo,
+                querySecrets: isInAppEdit ? nil : existingQuerySecrets,
+                didExtract: false,
+                hasPlaceholders: false,
+                unsanitizable: false,
+            )
+        }
+        guard var components = URLComponents(string: trimmed) else {
+            return URLSanitizeOutput(
+                cleanedURL: urlString,
+                userinfo: isInAppEdit ? nil : existingUserinfo,
+                querySecrets: isInAppEdit ? nil : existingQuerySecrets,
+                didExtract: false,
+                hasPlaceholders: false,
+                unsanitizable: true,
+            )
+        }
+
+        var didModify = false
+        var didExtract = false
+        var hasPlaceholders = false
+        var unsanitizable = false
+
+        let resolvedUserinfo: String?
+        if let extracted = extractUserinfo(from: components) {
+            resolvedUserinfo = extracted
+            components.percentEncodedUser = nil
+            components.percentEncodedPassword = nil
+            didModify = true
+            didExtract = true
+        } else {
+            resolvedUserinfo = isInAppEdit ? nil : existingUserinfo
+        }
+
+        var resolvedQuerySecrets: [String: String] = [:]
+        if var items = components.queryItems, !items.isEmpty {
+            for index in items.indices {
+                let name = items[index].name
+                let value = items[index].value ?? ""
+                guard !value.isEmpty else { continue }
+                if value == secretPlaceholder {
+                    hasPlaceholders = true
+                    if let existing = existingQuerySecrets?[name], !existing.isEmpty {
+                        resolvedQuerySecrets[name] = existing
+                    }
+                } else if isCredentialKey(name) || matchesKnownSecretValue(value, knownSecretValues: knownSecretValues) {
+                    resolvedQuerySecrets[name] = value
+                    items[index] = URLQueryItem(name: name, value: secretPlaceholder)
+                    didModify = true
+                    didExtract = true
+                    hasPlaceholders = true
+                }
+            }
+            if didModify {
+                components.queryItems = items
+            }
+        }
+
+        if let fragment = components.fragment, fragmentHasCredentialParams(fragment) {
+            unsanitizable = true
+        }
+
+        let finalURL = didModify ? (components.string ?? urlString) : urlString
+        return URLSanitizeOutput(
+            cleanedURL: finalURL,
+            userinfo: resolvedUserinfo,
+            querySecrets: resolvedQuerySecrets.isEmpty ? nil : resolvedQuerySecrets,
+            didExtract: didExtract,
+            hasPlaceholders: hasPlaceholders,
+            unsanitizable: unsanitizable,
+        )
+    }
+
+    private static func urlHasPlaintextSecrets(_ urlString: String, knownSecretValues: Set<String>) -> Bool {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard let components = URLComponents(string: trimmed) else { return true }
+        if extractUserinfo(from: components) != nil { return true }
+        if let items = components.queryItems {
+            for item in items {
+                let value = item.value ?? ""
+                guard !value.isEmpty, value != secretPlaceholder else { continue }
+                if isCredentialKey(item.name) || matchesKnownSecretValue(value, knownSecretValues: knownSecretValues) {
+                    return true
+                }
+            }
+        }
+        if let fragment = components.fragment, fragmentHasCredentialParams(fragment) {
+            return true
+        }
+        return false
+    }
+
+    private static func restoreURL(
+        _ urlString: String,
+        userinfo: String?,
+        querySecrets: [String: String]?,
+    ) -> String {
+        let hasUserinfo = userinfo?.isEmpty == false
+        let hasQueries = querySecrets?.isEmpty == false
+        guard !urlString.isEmpty, hasUserinfo || hasQueries else { return urlString }
+        guard var components = URLComponents(string: urlString) else { return urlString }
+
+        var didModify = false
+        if let userinfo, !userinfo.isEmpty, extractUserinfo(from: components) == nil {
+            applyUserinfo(userinfo, to: &components)
+            didModify = true
+        }
+        if let querySecrets, !querySecrets.isEmpty, var items = components.queryItems {
+            for index in items.indices {
+                if items[index].value == secretPlaceholder, let secretVal = querySecrets[items[index].name] {
+                    items[index] = URLQueryItem(name: items[index].name, value: secretVal)
+                    didModify = true
+                }
+            }
+            if didModify {
+                components.queryItems = items
+            }
+        }
+        return didModify ? (components.string ?? urlString) : urlString
+    }
+
+    private static func escapePathSegment(_ key: String) -> String {
+        var out = ""
+        out.reserveCapacity(key.count)
+        for ch in key {
+            if ch == "\\" || ch == "." || ch == "[" || ch == "]" {
+                out.append("\\")
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func sanitizeBodyFields(
+        _ bodyFields: String,
+        existingBodySecrets: [String: String]?,
+        knownSecretValues: Set<String>,
+        isInAppEdit: Bool,
+    ) -> BodySanitizeOutput {
+        let trimmed = bodyFields.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return BodySanitizeOutput(
+                cleanedBodyFields: bodyFields,
+                secrets: isInAppEdit ? nil : existingBodySecrets,
+                didExtract: false,
+                hasPlaceholders: false,
+                unsanitizable: false,
+            )
+        }
+        guard let data = bodyFields.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else {
+            return BodySanitizeOutput(
+                cleanedBodyFields: bodyFields,
+                secrets: isInAppEdit ? nil : existingBodySecrets,
+                didExtract: false,
+                hasPlaceholders: false,
+                unsanitizable: true,
+            )
+        }
+
+        var extracted: [String: String] = [:]
+        var didExtract = false
+        var hasPlaceholders = false
+
+        func walk(_ node: Any, path: [String], inCredentialSubtree: Bool) -> Any {
+            if let dict = node as? [String: Any] {
+                var result: [String: Any] = [:]
+                for key in dict.keys.sorted() {
+                    guard let value = dict[key] else { continue }
+                    let childPath = path + [escapePathSegment(key)]
+                    let joinedPath = childPath.joined(separator: ".")
+                    let keyIsCred = inCredentialSubtree || isCredentialKey(key)
+                    if let str = value as? String {
+                        if str == secretPlaceholder {
+                            hasPlaceholders = true
+                            if let existing = existingBodySecrets?[joinedPath], !existing.isEmpty {
+                                extracted[joinedPath] = existing
+                            }
+                            result[key] = str
+                        } else if !str.isEmpty, keyIsCred || matchesKnownSecretValue(str, knownSecretValues: knownSecretValues) {
+                            extracted[joinedPath] = str
+                            result[key] = secretPlaceholder
+                            didExtract = true
+                            hasPlaceholders = true
+                        } else {
+                            result[key] = str
+                        }
+                    } else if value is [String: Any] || value is [Any] {
+                        result[key] = walk(value, path: childPath, inCredentialSubtree: keyIsCred)
+                    } else {
+                        result[key] = value
+                    }
+                }
+                return result
+            }
+            if let array = node as? [Any] {
+                return array.enumerated().map { idx, element -> Any in
+                    let childPath = path + ["[\(idx)]"]
+                    let joinedPath = childPath.joined(separator: ".")
+                    if let str = element as? String {
+                        if str == secretPlaceholder {
+                            hasPlaceholders = true
+                            if let existing = existingBodySecrets?[joinedPath], !existing.isEmpty {
+                                extracted[joinedPath] = existing
+                            }
+                            return str
+                        } else if !str.isEmpty, inCredentialSubtree || matchesKnownSecretValue(str, knownSecretValues: knownSecretValues) {
+                            extracted[joinedPath] = str
+                            didExtract = true
+                            hasPlaceholders = true
+                            return secretPlaceholder
+                        }
+                        return str
+                    } else if element is [String: Any] || element is [Any] {
+                        return walk(element, path: childPath, inCredentialSubtree: inCredentialSubtree)
+                    }
+                    return element
+                }
+            }
+            return node
+        }
+
+        let sanitizedRoot = walk(root, path: [], inCredentialSubtree: false)
+        let finalBody: String
+        if didExtract {
+            if JSONSerialization.isValidJSONObject(sanitizedRoot),
+               let encoded = try? JSONSerialization.data(withJSONObject: sanitizedRoot, options: [.sortedKeys, .withoutEscapingSlashes]),
+               let text = String(data: encoded, encoding: .utf8)
+            {
+                finalBody = text
+            } else {
+                return BodySanitizeOutput(
+                    cleanedBodyFields: bodyFields,
+                    secrets: isInAppEdit ? nil : existingBodySecrets,
+                    didExtract: false,
+                    hasPlaceholders: hasPlaceholders,
+                    unsanitizable: true,
+                )
+            }
+        } else {
+            finalBody = bodyFields
+        }
+
+        return BodySanitizeOutput(
+            cleanedBodyFields: finalBody,
+            secrets: extracted.isEmpty ? nil : extracted,
+            didExtract: didExtract,
+            hasPlaceholders: hasPlaceholders,
+            unsanitizable: false,
+        )
+    }
+
+    private static func bodyFieldsHasPlaintextSecrets(_ bodyFields: String, knownSecretValues: Set<String>) -> Bool {
+        let trimmed = bodyFields.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard let data = bodyFields.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else { return true }
+
+        func inspect(_ node: Any, inCredentialSubtree: Bool) -> Bool {
+            if let dict = node as? [String: Any] {
+                for (key, value) in dict {
+                    let keyIsCred = inCredentialSubtree || isCredentialKey(key)
+                    if let str = value as? String {
+                        guard !str.isEmpty, str != secretPlaceholder else { continue }
+                        if keyIsCred || matchesKnownSecretValue(str, knownSecretValues: knownSecretValues) {
+                            return true
+                        }
+                    } else if value is [String: Any] || value is [Any] {
+                        if inspect(value, inCredentialSubtree: keyIsCred) { return true }
+                    }
+                }
+                return false
+            }
+            if let array = node as? [Any] {
+                for element in array {
+                    if let str = element as? String {
+                        guard !str.isEmpty, str != secretPlaceholder else { continue }
+                        if inCredentialSubtree || matchesKnownSecretValue(str, knownSecretValues: knownSecretValues) {
+                            return true
+                        }
+                    } else if element is [String: Any] || element is [Any] {
+                        if inspect(element, inCredentialSubtree: inCredentialSubtree) { return true }
+                    }
+                }
+                return false
+            }
+            return false
+        }
+
+        return inspect(root, inCredentialSubtree: false)
+    }
+
+    private static func restoreBodyFields(_ bodyFields: String, secrets: [String: String]?) -> String {
+        guard let secrets, !secrets.isEmpty,
+              !bodyFields.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let data = bodyFields.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else { return bodyFields }
+
+        var didModify = false
+
+        func walk(_ node: Any, path: [String]) -> Any {
+            if let dict = node as? [String: Any] {
+                var result: [String: Any] = [:]
+                for (key, value) in dict {
+                    let childPath = path + [escapePathSegment(key)]
+                    let joinedPath = childPath.joined(separator: ".")
+                    if let str = value as? String, str == secretPlaceholder, let secretVal = secrets[joinedPath] {
+                        didModify = true
+                        result[key] = secretVal
+                    } else if value is [String: Any] || value is [Any] {
+                        result[key] = walk(value, path: childPath)
+                    } else {
+                        result[key] = value
+                    }
+                }
+                return result
+            }
+            if let array = node as? [Any] {
+                return array.enumerated().map { idx, element -> Any in
+                    let childPath = path + ["[\(idx)]"]
+                    let joinedPath = childPath.joined(separator: ".")
+                    if let str = element as? String, str == secretPlaceholder, let secretVal = secrets[joinedPath] {
+                        didModify = true
+                        return secretVal
+                    } else if element is [String: Any] || element is [Any] {
+                        return walk(element, path: childPath)
+                    }
+                    return element
+                }
+            }
+            return node
+        }
+
+        let restoredRoot = walk(root, path: [])
+        guard didModify,
+              JSONSerialization.isValidJSONObject(restoredRoot),
+              let encoded = try? JSONSerialization.data(withJSONObject: restoredRoot, options: [.sortedKeys, .withoutEscapingSlashes]),
+              let text = String(data: encoded, encoding: .utf8)
+        else { return bodyFields }
+        return text
+    }
+}
+
+private extension String {
+    var nilIfEmptyLocal: String? { isEmpty ? nil : self }
 }
 
 // MARK: - .fdmcp (Appendix A2)

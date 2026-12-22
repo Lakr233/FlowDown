@@ -30,11 +30,17 @@ final class DisposableExporter: NSObject {
         super.init()
     }
 
-    convenience init(data: Data, name: String = UUID().uuidString, pathExtension: String, title: String.LocalizationValue? = nil) {
+    convenience init(
+        data: Data,
+        name: String = UUID().uuidString,
+        pathExtension: String,
+        title: String.LocalizationValue? = nil,
+        keepsPublicCopy: Bool = true,
+    ) {
         let tempURL = disposableResourcesDir.appendingPathComponent(name).appendingPathExtension(pathExtension)
         try? FileManager.default.createDirectory(at: disposableResourcesDir, withIntermediateDirectories: true)
         try? data.write(to: tempURL)
-        self.init(deletableItem: tempURL, title: title)
+        self.init(deletableItem: tempURL, title: title, keepsPublicCopy: keepsPublicCopy)
     }
 
     static func make(

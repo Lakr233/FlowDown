@@ -289,6 +289,9 @@ final class ConversationFileList: @unchecked Sendable {
     /// The active SQLite index for the current data area, if any.
     var activeIndex: ConversationIndex? { lock.withLock { index } }
 
+    /// Whether a data area is currently attached to the conversation file list.
+    var isDataAreaInUse: Bool { lock.withLock { inUse } }
+
     /// Count of unreadable `.fdconv` packages observed by the active reconciler.
     var unreadablePackageCount: Int { lock.withLock { unreadablePackages.count } }
 
@@ -1375,6 +1378,7 @@ extension ConversationManager {
             finish.invokeOnce()
             return
         }
+        shared.ensureFileProviderDarwinObserverInstalled()
 
         if listsDiskFirst {
             FDConvSession.removeDeletedPackages()
@@ -1438,6 +1442,7 @@ extension ConversationManager {
                     unreadablePackages: reconciler.unreadablePackagePaths,
                     generation: token,
                 ) { shared.scanAll() }
+                shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                 Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
                 reconciler.start(
                     initialFullBuild: false,
@@ -1466,6 +1471,7 @@ extension ConversationManager {
                             unreadablePackages: unreadable,
                             generation: token,
                         ) { shared.scanAll() }
+                        shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                         Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
                         finish.invokeOnce()
                     }
@@ -1506,6 +1512,7 @@ extension ConversationManager {
             generation: token,
         ) else { return }
         scanAll()
+        scheduleFileProviderTitleSnapshot(forceSignal: true)
     }
 
     /// Applies what the reconciler changed on the main thread: only those rows are published. A selected placeholder (or
@@ -1544,6 +1551,7 @@ extension ConversationManager {
                 ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
             session?.engine?.watcher?.check()
         }
+        scheduleFileProviderTitleSnapshot(forceSignal: true)
     }
 
     /// Publishes the list with only the rows of `keys` looked at again.
@@ -1722,6 +1730,7 @@ extension ConversationManager {
             isDownloaded: true,
         ))
         scanAll()
+        scheduleFileProviderTitleSnapshot(forceSignal: true)
         return conversation
     }
 
@@ -1786,6 +1795,7 @@ extension ConversationManager {
                     ))
                 }
                 self.scanAll()
+                self.scheduleFileProviderTitleSnapshot(forceSignal: true)
             }
             let writeGen = files.markLocalInfoPending(identifier)
             if let engine = ConversationSessionManager.shared.cachedSession(for: identifier)?.engine,
@@ -1850,6 +1860,7 @@ extension ConversationManager {
         }
         files.changed(edited, by: change, pendingEdit: pendingEdit)
         scanAll()
+        scheduleFileProviderTitleSnapshot(forceSignal: true)
     }
 
     private static func enqueueStoreDescribe(
@@ -1951,7 +1962,10 @@ extension ConversationManager {
     /// What the file of an open conversation says now, after another device changed it (`FDConvSession.reload`) or
     /// after an async file write failed and reloaded from disk (`replace: true`).
     func conversationFileDescribed(_ identifier: Conversation.ID, info: ConversationInfo, replace: Bool = false) {
-        if files.described(identifier, info: info, replace: replace) { scanAll() }
+        if files.described(identifier, info: info, replace: replace) {
+            scanAll()
+            scheduleFileProviderTitleSnapshot(forceSignal: true)
+        }
     }
 
     /// Notifies the active reconciler that a conversation package was written on disk so its index row and FTS rows stay
@@ -2034,6 +2048,7 @@ extension ConversationManager {
         }
         files.made(copy, info: wanted, packagePath: relPath)
         scanAll()
+        scheduleFileProviderTitleSnapshot(forceSignal: true)
         return .copied(copy.id)
     }
 
@@ -2130,6 +2145,228 @@ extension ConversationManager {
         DataAreaMigrationCoordinator.shared.clearFailedItem(kind: .conversation, id: id)
         setRichEditorObject(identifier: identifier, nil)
         scanAll()
+        scheduleFileProviderTitleSnapshot(forceSignal: true)
         ConversationSessionManager.shared.invalidateSession(for: identifier)
+    }
+
+    // MARK: File Provider Cross-Process Bridge
+
+    /// Injectable App Group container lookup for `titles.json` publication (defaults to `FileProviderBridgeContract.appGroupContainerURL()`).
+    static var fileProviderContainerURLProvider: @Sendable () -> URL? {
+        get { FileProviderConversationBridge.shared.containerURLProvider }
+        set { FileProviderConversationBridge.shared.containerURLProvider = newValue }
+    }
+
+    /// Debounce interval before writing `titles.json` off-main (defaults to 250 ms; adjustable in tests).
+    static var fileProviderTitleDebounceInterval: DispatchTimeInterval {
+        get { FileProviderConversationBridge.shared.debounceInterval }
+        set { FileProviderConversationBridge.shared.debounceInterval = newValue }
+    }
+
+    /// Installs the `FileProviderDarwinNotify` observer once so external edits/renames/deletes/imports performed in
+    /// the Files app immediately trigger an incremental stat-only delta reconciliation pass with zero full rebuild.
+    func ensureFileProviderDarwinObserverInstalled(
+        name: String = FileProviderBridgeContract.darwinDidChangeNotificationName,
+    ) {
+        FileProviderConversationBridge.shared.ensureObserverInstalled(name: name) { [weak self] in
+            self?.handleFileProviderExternalChange()
+        }
+    }
+
+    /// Replaces the active Darwin notification observer (tests).
+    func reinstallFileProviderDarwinObserverForTesting(name: String) {
+        FileProviderConversationBridge.shared.reinstallObserver(name: name) { [weak self] in
+            self?.handleFileProviderExternalChange()
+        }
+    }
+
+    /// Resets bridge test hooks and cancels pending debounced writes (tests).
+    static func resetFileProviderBridgeForTesting() {
+        FileProviderConversationBridge.shared.resetForTesting()
+    }
+
+    /// Waits for any queued off-main `titles.json` write to finish (tests).
+    static func drainFileProviderTitleWritesForTesting() async {
+        await FileProviderConversationBridge.shared.drainForTesting()
+    }
+
+    /// Schedules a debounced (~250 ms) off-main atomic write of `FileProviderTitleSnapshot` (`titles.json`) to the
+    /// shared App Group state directory and signals `SharedFilesDomain` on iOS.
+    func scheduleFileProviderTitleSnapshot(forceSignal: Bool = false) {
+        let areaRootPath = activeDataAreaForConversations()?.rootURL.standardizedFileURL.path
+        FileProviderConversationBridge.shared.scheduleSnapshot(
+            files: files,
+            areaRootPath: areaRootPath,
+            forceSignal: forceSignal,
+        )
+    }
+
+    /// Handles a Darwin notification from `FlowDownFileProvider` by triggering an incremental delta reconciliation
+    /// pass (stat-only scan on local areas; metadata refresh + off-main disk check on iCloud) without a full rebuild.
+    func handleFileProviderExternalChange() {
+        Logger.app.infoFile("[FileProvider] external change notification received; triggering incremental conversation delta")
+        checkForMissedConversationChanges()
+        if let reconciler = files.activeReconciler,
+           reconciler.area.kind == .iCloud,
+           !reconciler.index.needsFullRebuild
+        {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self, files.activeReconciler === reconciler else { return }
+                reconciler.reconcileDisk()
+            }
+        }
+    }
+}
+
+/// Manages debounced off-main publication of `titles.json` and cross-process Darwin notification observation for
+/// `ConversationManager`.
+private final class FileProviderConversationBridge: @unchecked Sendable {
+    static let shared = FileProviderConversationBridge()
+
+    private struct State {
+        var containerURLProvider: @Sendable () -> URL? = { FileProviderBridgeContract.appGroupContainerURL() }
+        var debounceInterval: DispatchTimeInterval = .milliseconds(250)
+        var pendingWork: DispatchWorkItem?
+        var pendingForceSignal = false
+        var lastWrittenAreaPath: String?
+        var lastWrittenEntries: [String: FileProviderConversationTitleEntry]?
+        var darwinObserver: FileProviderDarwinNotify.Observer?
+    }
+
+    private let queue = DispatchQueue(label: "wiki.qaq.flowdown.fileprovider.titles", qos: .utility)
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    private init() {}
+
+    var containerURLProvider: @Sendable () -> URL? {
+        get { state.withLockUnchecked { $0.containerURLProvider } }
+        set {
+            state.withLockUnchecked { s in
+                s.containerURLProvider = newValue
+                s.lastWrittenAreaPath = nil
+                s.lastWrittenEntries = nil
+            }
+        }
+    }
+
+    var debounceInterval: DispatchTimeInterval {
+        get { state.withLockUnchecked { $0.debounceInterval } }
+        set { state.withLockUnchecked { $0.debounceInterval = newValue } }
+    }
+
+    func ensureObserverInstalled(name: String, handler: @escaping @Sendable () -> Void) {
+        state.withLockUnchecked { s in
+            guard s.darwinObserver == nil else { return }
+            s.darwinObserver = FileProviderDarwinNotify.Observer(name: name, handler: handler)
+        }
+    }
+
+    func reinstallObserver(name: String, handler: @escaping @Sendable () -> Void) {
+        let old = state.withLockUnchecked { s -> FileProviderDarwinNotify.Observer? in
+            let previous = s.darwinObserver
+            s.darwinObserver = FileProviderDarwinNotify.Observer(name: name, handler: handler)
+            return previous
+        }
+        old?.invalidate()
+    }
+
+    func resetForTesting() {
+        let (oldWork, oldObserver) = state.withLockUnchecked { s -> (DispatchWorkItem?, FileProviderDarwinNotify.Observer?) in
+            let work = s.pendingWork
+            s.pendingWork = nil
+            s.pendingForceSignal = false
+            s.containerURLProvider = { FileProviderBridgeContract.appGroupContainerURL() }
+            s.debounceInterval = .milliseconds(250)
+            s.lastWrittenAreaPath = nil
+            s.lastWrittenEntries = nil
+            let obs = s.darwinObserver
+            s.darwinObserver = nil
+            return (work, obs)
+        }
+        oldWork?.cancel()
+        oldObserver?.invalidate()
+    }
+
+    func drainForTesting() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    func scheduleSnapshot(files: ConversationFileList, areaRootPath: String?, forceSignal: Bool) {
+        let delay = state.withLockUnchecked { s -> DispatchTimeInterval in
+            if forceSignal { s.pendingForceSignal = true }
+            return s.debounceInterval
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.writeSnapshotOnQueue(files: files, areaRootPath: areaRootPath)
+        }
+        let previous = state.withLockUnchecked { s -> DispatchWorkItem? in
+            let old = s.pendingWork
+            s.pendingWork = work
+            return old
+        }
+        previous?.cancel()
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func writeSnapshotOnQueue(files: ConversationFileList, areaRootPath: String?) {
+        let (provider, forceSignal) = state.withLockUnchecked { s -> (@Sendable () -> URL?, Bool) in
+            s.pendingWork = nil
+            let signal = s.pendingForceSignal
+            s.pendingForceSignal = false
+            return (s.containerURLProvider, signal)
+        }
+        guard files.isDataAreaInUse else { return }
+
+        let describedEntries = files.allDescribedEntries()
+        var entries: [String: FileProviderConversationTitleEntry] = [:]
+        entries.reserveCapacity(describedEntries.count)
+        let fallbackTitle = String(localized: "Conversation")
+        for described in describedEntries {
+            guard let relPath = described.packagePath, !relPath.isEmpty else { continue }
+            let resolvedTitle: String
+            if let explicit = described.info.title, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolvedTitle = explicit
+            } else if described.isDownloaded {
+                resolvedTitle = fallbackTitle
+            } else {
+                continue
+            }
+            entries[relPath] = FileProviderConversationTitleEntry(
+                id: described.id,
+                title: resolvedTitle,
+                creationMs: ConversationTimestamp.milliseconds(of: described.creation),
+                modifiedMs: ConversationTimestamp.milliseconds(of: described.lastActivity),
+            )
+        }
+
+        let changed = state.withLockUnchecked { s -> Bool in
+            s.lastWrittenAreaPath != areaRootPath || s.lastWrittenEntries != entries
+        }
+
+        if changed, let containerURL = provider() {
+            let titlesURL = FileProviderBridgeContract.conversationTitlesURL(containerURL: containerURL)
+            let snapshot = FileProviderTitleSnapshot(
+                version: FileProviderTitleSnapshot.currentVersion,
+                updatedAtMs: ConversationTimestamp.milliseconds(of: Date()),
+                entries: entries,
+            )
+            do {
+                try snapshot.write(to: titlesURL)
+                state.withLockUnchecked { s in
+                    s.lastWrittenAreaPath = areaRootPath
+                    s.lastWrittenEntries = entries
+                }
+            } catch {
+                Logger.app.errorFile("[FileProvider] cannot write titles.json: \(error)")
+            }
+        }
+
+        if changed || forceSignal {
+            #if !targetEnvironment(macCatalyst)
+                SharedFilesDomain.signalChanges()
+            #endif
+        }
     }
 }

@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import os
 
 /// Errors thrown by `SmallFileStore` (never containing secret values).
 public enum SmallFileStoreError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -131,8 +133,25 @@ public enum SmallFileStore {
         if hasDeletionMarker(id: id, kind: T.kind, in: area) {
             throw SmallFileStoreError.deleted(kind: T.kind, id: id)
         }
-        let data = try payload.encode()
+        var data = try payload.encode()
+        var recordedModifiedMs = payload.effectiveModifiedMs
+        if var modelFile = payload as? CloudModelFile {
+            let currentHash = SmallFileContentHashTracker.sha256Hex(of: data)
+            if let previous = SmallFileContentHashTracker.entry(kind: .model, id: id, in: area),
+               previous.sha256 != currentHash,
+               modelFile.effectiveModifiedMs <= previous.modifiedMs
+            {
+                let bumpedMs = max(previous.modifiedMs + 1, ConversationTimestamp.milliseconds(of: Date()))
+                modelFile.modifiedMs = bumpedMs
+                modelFile.modified = Date(timeIntervalSince1970: Double(bumpedMs) / 1000.0)
+                data = try modelFile.encode()
+                recordedModifiedMs = bumpedMs
+            }
+        }
         try DataAreaFiles.writeSmallFile(data, to: targetURL)
+        if T.kind == .model {
+            SmallFileContentHashTracker.record(data: data, modifiedMs: recordedModifiedMs, kind: .model, id: id, in: area)
+        }
     }
 
     // MARK: Deleting
@@ -176,6 +195,9 @@ public enum SmallFileStore {
                 }
             }
             recordAccount(id)
+            if kind == .model {
+                SmallFileContentHashTracker.remove(kind: .model, id: id, in: area)
+            }
 
             if let secretStore {
                 switch kind {
@@ -204,10 +226,14 @@ public enum SmallFileStore {
     /// - Not-downloaded unmarked files have their background download requested immediately.
     /// - Conflict versions are resolved deterministically inside one coordinated `.forMerging` write.
     /// - Corrupt files with no valid conflict version are left untouched and reported in `unreadableFiles`.
-    public static func loadAll<T: SmallFilePayload>(_ type: T.Type, in area: any DataArea) -> SmallFileLoadResult<T> {
+    public static func loadAll<T: SmallFilePayload>(
+        _ type: T.Type,
+        in area: any DataArea,
+        secretStore: SecretStore? = nil,
+    ) -> SmallFileLoadResult<T> {
         do {
             return try DataAreaQueue.smallFiles(T.kind).run("load \(T.kind.folderName)") {
-                loadAllOnQueue(type, in: area)
+                loadAllOnQueue(type, in: area, secretStore: secretStore)
             }
         } catch {
             Logger.database.errorFile("[SmallFiles] cannot load \(T.kind.folderName): \(error)")
@@ -216,7 +242,12 @@ public enum SmallFileStore {
     }
 
     /// Loads a single small file by id if present, not marked deleted, and downloaded (resolving conflicts first).
-    public static func loadOne<T: SmallFilePayload>(_ type: T.Type, id: String, in area: any DataArea) -> T? {
+    public static func loadOne<T: SmallFilePayload>(
+        _ type: T.Type,
+        id: String,
+        in area: any DataArea,
+        secretStore: SecretStore? = nil,
+    ) -> T? {
         guard SmallFileKind.isValidObjectId(id) else { return nil }
         return try? DataAreaQueue.smallFiles(T.kind).run("load \(T.kind.fileName(for: id))") {
             guard !hasDeletionMarker(id: id, kind: T.kind, in: area) else { return nil }
@@ -229,7 +260,7 @@ public enum SmallFileStore {
                 return nil
             case .downloaded:
                 if !area.conflictVersions(of: url).isEmpty {
-                    if let resolved = try? resolveConflictsOnQueue(at: url, as: type, in: area) {
+                    if let resolved = try? resolveConflictsOnQueue(at: url, as: type, in: area, secretStore: secretStore) {
                         switch resolved {
                         case let .resolved(payload): return payload
                         case .unreadable: return nil
@@ -237,8 +268,15 @@ public enum SmallFileStore {
                         }
                     }
                 }
-                guard let data = try? DataAreaFiles.readIfPresent(url) else { return nil }
-                return try? T.decode(from: data)
+                var ignoredUnreadable: [String] = []
+                return readSingleUnconflicted(
+                    type,
+                    at: url,
+                    name: url.lastPathComponent,
+                    in: area,
+                    secretStore: secretStore,
+                    unreadable: &ignoredUnreadable,
+                )
             }
         }
     }
@@ -249,13 +287,18 @@ public enum SmallFileStore {
         at url: URL,
         as type: T.Type,
         in area: any DataArea,
+        secretStore: SecretStore? = nil,
     ) throws -> SmallFileConflictResolution<T> {
         try DataAreaQueue.smallFiles(T.kind).run("resolve conflicts of \(url.lastPathComponent)") {
-            try resolveConflictsOnQueue(at: url, as: type, in: area)
+            try resolveConflictsOnQueue(at: url, as: type, in: area, secretStore: secretStore)
         }
     }
 
-    private static func loadAllOnQueue<T: SmallFilePayload>(_ type: T.Type, in area: any DataArea) -> SmallFileLoadResult<T> {
+    private static func loadAllOnQueue<T: SmallFilePayload>(
+        _ type: T.Type,
+        in area: any DataArea,
+        secretStore: SecretStore?,
+    ) -> SmallFileLoadResult<T> {
         var result = SmallFileLoadResult<T>()
 
         // 1. Collect all deletion markers for this kind (downloaded and not-downloaded).
@@ -278,6 +321,9 @@ public enum SmallFileStore {
                 if item.status == .downloaded, !area.access.isReadOnly {
                     do {
                         try DataAreaFiles.remove(item.url)
+                        if T.kind == .model {
+                            SmallFileContentHashTracker.remove(kind: .model, id: idFromName, in: area)
+                        }
                         Logger.database.infoFile("[SmallFiles] removed late-synced deleted file \(item.name)")
                     } catch {
                         Logger.database.errorFile("[SmallFiles] cannot remove deleted file \(item.name): \(error)")
@@ -301,14 +347,21 @@ public enum SmallFileStore {
             let decoded: T?
             if !area.conflictVersions(of: item.url).isEmpty {
                 do {
-                    switch try resolveConflictsOnQueue(at: item.url, as: type, in: area) {
+                    switch try resolveConflictsOnQueue(at: item.url, as: type, in: area, secretStore: secretStore) {
                     case let .resolved(payload):
                         decoded = payload
                     case .unreadable:
                         result.unreadableFiles.append(item.name)
                         continue
                     case .noConflicts:
-                        decoded = readSingleUnconflicted(type, at: item.url, name: item.name, unreadable: &result.unreadableFiles)
+                        decoded = readSingleUnconflicted(
+                            type,
+                            at: item.url,
+                            name: item.name,
+                            in: area,
+                            secretStore: secretStore,
+                            unreadable: &result.unreadableFiles,
+                        )
                     }
                 } catch DataAreaError.readOnly {
                     // Read-only data area: pick the best valid candidate in memory without writing.
@@ -320,10 +373,24 @@ public enum SmallFileStore {
                     }
                 } catch {
                     Logger.database.errorFile("[SmallFiles] conflict resolution failed for \(item.name): \(error)")
-                    decoded = readSingleUnconflicted(type, at: item.url, name: item.name, unreadable: &result.unreadableFiles)
+                    decoded = readSingleUnconflicted(
+                        type,
+                        at: item.url,
+                        name: item.name,
+                        in: area,
+                        secretStore: secretStore,
+                        unreadable: &result.unreadableFiles,
+                    )
                 }
             } else {
-                decoded = readSingleUnconflicted(type, at: item.url, name: item.name, unreadable: &result.unreadableFiles)
+                decoded = readSingleUnconflicted(
+                    type,
+                    at: item.url,
+                    name: item.name,
+                    in: area,
+                    secretStore: secretStore,
+                    unreadable: &result.unreadableFiles,
+                )
             }
 
             guard let payload = decoded else { continue }
@@ -331,6 +398,9 @@ public enum SmallFileStore {
             if result.deletedIds.contains(payloadLowerId) {
                 if !area.access.isReadOnly {
                     try? DataAreaFiles.remove(item.url)
+                    if T.kind == .model {
+                        SmallFileContentHashTracker.remove(kind: .model, id: payload.fileObjectId, in: area)
+                    }
                 }
                 continue
             }
@@ -355,6 +425,8 @@ public enum SmallFileStore {
         _ type: T.Type,
         at url: URL,
         name: String,
+        in area: any DataArea,
+        secretStore: SecretStore?,
         unreadable: inout [String],
     ) -> T? {
         let data: Data
@@ -366,19 +438,94 @@ public enum SmallFileStore {
             unreadable.append(name)
             return nil
         }
+        let decoded: T
         do {
-            return try type.decode(from: data)
+            decoded = try type.decode(from: data)
         } catch {
             Logger.database.errorFile("[SmallFiles] corrupt \(name), leaving untouched: \(error)")
             unreadable.append(name)
             return nil
         }
+
+        guard var modelFile = decoded as? CloudModelFile else {
+            return decoded
+        }
+
+        let currentHash = SmallFileContentHashTracker.sha256Hex(of: data)
+        let previous = SmallFileContentHashTracker.entry(kind: .model, id: modelFile.objectId, in: area)
+        let handEditedWithoutTimestampBump = previous != nil
+            && previous!.sha256 != currentHash
+            && modelFile.effectiveModifiedMs <= previous!.modifiedMs
+        if handEditedWithoutTimestampBump, let previous {
+            let bumpedMs = max(previous.modifiedMs + 1, ConversationTimestamp.milliseconds(of: Date()))
+            modelFile.modifiedMs = bumpedMs
+            modelFile.modified = Date(timeIntervalSince1970: Double(bumpedMs) / 1000.0)
+        }
+
+        let hasSecrets = CloudModelSecretSanitizer.hasPlaintextSecrets(in: modelFile)
+        if hasSecrets {
+            if let secretStore, !area.access.isReadOnly {
+                let existing = secretStore.readModelSecret(for: modelFile.objectId)
+                let sanitized = CloudModelSecretSanitizer.sanitize(modelFile, existingSecret: existing, isInAppEdit: false)
+                if !sanitized.hasUnsanitizableContent, sanitized.didExtractSecrets {
+                    let failureFile = LocalSecretFailures.fileURL(for: area)
+                    do {
+                        try secretStore.writeModelSecret(sanitized.secret, for: modelFile.objectId)
+                        try? LocalSecretFailures.clearFailure(kind: .model, id: modelFile.objectId, in: failureFile)
+                        let cleanData = try sanitized.file.encode()
+                        try DataAreaFiles.writeSmallFile(cleanData, to: url)
+                        SmallFileContentHashTracker.record(
+                            data: cleanData,
+                            modifiedMs: sanitized.file.effectiveModifiedMs,
+                            kind: .model,
+                            id: sanitized.file.objectId,
+                            in: area,
+                        )
+                        return sanitized.file as? T
+                    } catch {
+                        try? LocalSecretFailures.recordFailure(kind: .model, id: modelFile.objectId, in: failureFile)
+                        Logger.database.errorFile("[SmallFiles] Keychain write failed while sanitizing \(name); keeping original file intact: \(error)")
+                    }
+                }
+            }
+            SmallFileContentHashTracker.record(
+                data: data,
+                modifiedMs: modelFile.effectiveModifiedMs,
+                kind: .model,
+                id: modelFile.objectId,
+                in: area,
+            )
+            return modelFile as? T
+        }
+
+        if handEditedWithoutTimestampBump, !area.access.isReadOnly {
+            if let bumpedData = try? modelFile.encode(), (try? DataAreaFiles.writeSmallFile(bumpedData, to: url)) != nil {
+                SmallFileContentHashTracker.record(
+                    data: bumpedData,
+                    modifiedMs: modelFile.effectiveModifiedMs,
+                    kind: .model,
+                    id: modelFile.objectId,
+                    in: area,
+                )
+                return modelFile as? T
+            }
+        }
+
+        SmallFileContentHashTracker.record(
+            data: data,
+            modifiedMs: modelFile.effectiveModifiedMs,
+            kind: .model,
+            id: modelFile.objectId,
+            in: area,
+        )
+        return modelFile as? T
     }
 
     private static func resolveConflictsOnQueue<T: SmallFilePayload>(
         at url: URL,
         as type: T.Type,
         in area: any DataArea,
+        secretStore: SecretStore?,
     ) throws -> SmallFileConflictResolution<T> {
         guard !area.conflictVersions(of: url).isEmpty else { return .noConflicts }
 
@@ -402,12 +549,50 @@ public enum SmallFileStore {
                 Logger.database.errorFile("[SmallFiles] corrupt \(actual.lastPathComponent) with no valid conflict version; left untouched")
                 return .unreadable
             }
-            if winner.data != currentData {
-                try DataAreaFiles.replaceItem(at: actual, with: winner.data)
+
+            var finalPayload = winner.payload
+            var finalData = winner.data
+
+            // Never propagate unsanitized plaintext `.fdmodel` bytes during conflict resolution.
+            if let winnerModel = winner.payload as? CloudModelFile,
+               CloudModelSecretSanitizer.hasPlaintextSecrets(in: winner.data)
+               || CloudModelSecretSanitizer.hasPlaintextSecrets(in: winnerModel)
+            {
+                let existing = secretStore?.readModelSecret(for: winnerModel.objectId)
+                let sanitized = CloudModelSecretSanitizer.sanitize(winnerModel, existingSecret: existing, isInAppEdit: false)
+                if let secretStore, sanitized.didExtractSecrets || sanitized.secretChanged {
+                    let failureFile = LocalSecretFailures.fileURL(for: area)
+                    do {
+                        try secretStore.writeModelSecret(sanitized.secret, for: winnerModel.objectId)
+                        try? LocalSecretFailures.clearFailure(kind: .model, id: winnerModel.objectId, in: failureFile)
+                    } catch {
+                        try? LocalSecretFailures.recordFailure(kind: .model, id: winnerModel.objectId, in: failureFile)
+                        Logger.database.errorFile("[SmallFiles] Keychain write failed during conflict resolution of \(actual.lastPathComponent); refusing to overwrite or propagate plaintext: \(error)")
+                        throw error
+                    }
+                }
+                let encodedClean = try sanitized.file.encode()
+                if let typed = sanitized.file as? T {
+                    finalPayload = typed
+                    finalData = encodedClean
+                }
+            }
+
+            if finalData != currentData {
+                try DataAreaFiles.replaceItem(at: actual, with: finalData)
             }
             try area.versions.removeConflictVersions(of: actual)
+            if T.kind == .model {
+                SmallFileContentHashTracker.record(
+                    data: finalData,
+                    modifiedMs: finalPayload.effectiveModifiedMs,
+                    kind: .model,
+                    id: finalPayload.fileObjectId,
+                    in: area,
+                )
+            }
             Logger.database.infoFile("[SmallFiles] resolved \(conflicts.count) conflict version(s) of \(actual.lastPathComponent)")
-            return .resolved(winner.payload)
+            return .resolved(finalPayload)
         }
     }
 
@@ -572,5 +757,111 @@ public enum SmallFileStore {
         }
         result.hasMoreUndownloaded = candidates.count > result.downloadRequestsIssued
         return result
+    }
+}
+
+// MARK: - Local Content-Hash Tracking for Manual Small-File Edits
+
+/// Tracks SHA-256 content hashes and `effectiveModifiedMs` per small file so manual external edits (e.g. in Files app)
+/// whose `modifiedMs` did not advance are detected and cleanly bumped. Persisted ONLY inside a registered local-state
+/// folder (`Local/small-file-hashes.json`, never inside any data area).
+enum SmallFileContentHashTracker {
+    struct Entry: Codable, Equatable, Sendable {
+        var sha256: String
+        var modifiedMs: Int64
+    }
+
+    static let fileName = "small-file-hashes.json"
+
+    private struct State {
+        var cache: [String: [String: Entry]] = [:]
+        var loadedAreas: Set<String> = []
+    }
+
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    static func sha256Hex(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func entry(kind: SmallFileKind, id: String, in area: any DataArea) -> Entry? {
+        let areaPath = area.rootURL.standardizedFileURL.path
+        let localFile = localFileURL(for: area)
+        let key = entryKey(kind: kind, id: id)
+        return state.withLock { s in
+            loadIfNeeded(&s, areaPath: areaPath, file: localFile)
+            return s.cache[areaPath]?[key]
+        }
+    }
+
+    static func record(data: Data, modifiedMs: Int64, kind: SmallFileKind, id: String, in area: any DataArea) {
+        let areaPath = area.rootURL.standardizedFileURL.path
+        let localFile = localFileURL(for: area)
+        let key = entryKey(kind: kind, id: id)
+        let entry = Entry(sha256: sha256Hex(of: data), modifiedMs: modifiedMs)
+        let snapshotToPersist: [String: Entry]? = state.withLock { s in
+            loadIfNeeded(&s, areaPath: areaPath, file: localFile)
+            if s.cache[areaPath]?[key] == entry {
+                return nil
+            }
+            s.cache[areaPath, default: [:]][key] = entry
+            return localFile != nil ? s.cache[areaPath] : nil
+        }
+        if let localFile, let snapshotToPersist {
+            persist(snapshotToPersist, to: localFile)
+        }
+    }
+
+    static func remove(kind: SmallFileKind, id: String, in area: any DataArea) {
+        let areaPath = area.rootURL.standardizedFileURL.path
+        let localFile = localFileURL(for: area)
+        let key = entryKey(kind: kind, id: id)
+        let snapshotToPersist: [String: Entry]? = state.withLock { s in
+            loadIfNeeded(&s, areaPath: areaPath, file: localFile)
+            guard s.cache[areaPath]?.removeValue(forKey: key) != nil else { return nil }
+            return localFile != nil ? (s.cache[areaPath] ?? [:]) : nil
+        }
+        if let localFile, let snapshotToPersist {
+            persist(snapshotToPersist, to: localFile)
+        }
+    }
+
+    private static func entryKey(kind: SmallFileKind, id: String) -> String {
+        "\(kind.rawValue):\(id.lowercased())"
+    }
+
+    private static func localFileURL(for area: any DataArea) -> URL? {
+        guard let folder = DataAreaRegistry.localFolder(for: area) else { return nil }
+        return folder.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    private static func loadIfNeeded(_ state: inout State, areaPath: String, file: URL?) {
+        guard !state.loadedAreas.contains(areaPath) else { return }
+        state.loadedAreas.insert(areaPath)
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return }
+        do {
+            let data = try Data(contentsOf: file)
+            state.cache[areaPath] = try JSONDecoder().decode([String: Entry].self, from: data)
+        } catch {
+            let aside = LocalStateFiles.asideURL(for: file)
+            try? FileManager.default.moveItem(at: file, to: aside)
+            Logger.database.errorFile("[SmallFiles] small-file hash cache corrupt (\(error)), moved aside as \(aside.lastPathComponent)")
+        }
+    }
+
+    private static func persist(_ entries: [String: Entry], to file: URL) {
+        let manager = FileManager.default
+        if entries.isEmpty {
+            if manager.fileExists(atPath: file.path) {
+                try? manager.removeItem(at: file)
+            }
+            return
+        }
+        do {
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try LocalStateFiles.encoded(entries).write(to: file, options: .atomic)
+        } catch {
+            Logger.database.errorFile("[SmallFiles] cannot persist small-file hash cache: \(error)")
+        }
     }
 }

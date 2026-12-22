@@ -385,7 +385,9 @@ enum ModelActions {
             DisposableExporter(
                 data: try ModelManager.shared.exportCloudModelData(identifier: identifier),
                 name: "Export-\(model.modelDisplayName.sanitizedFileName)\(suffix)",
-                pathExtension: ModelManager.flowdownModelConfigurationExtension, title: "Export Model",
+                pathExtension: ModelManager.flowdownModelConfigurationExtension,
+                title: "Export Model",
+                keepsPublicCopy: false,
             ).run(anchor: barItem, fallback: controller.view, presenter: controller)
         } catch { Logger.model.errorFile("failed to export model: \(error)") }
     }

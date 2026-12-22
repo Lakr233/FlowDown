@@ -26,6 +26,7 @@ struct SmallFilesManagersTests {
         body: (DataAreaSandbox, any DataArea, FakeKeychainBackend, SecretStore) async throws -> Void,
     ) async throws {
         try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
         let sandbox = try DataAreaSandbox(label)
         defer { sandbox.finish() }
 
@@ -133,7 +134,11 @@ struct SmallFilesManagersTests {
             let rawModelText = String(decoding: rawModelData, as: UTF8.self)
             #expect(!rawModelText.contains("model-secret-bearer-01") && !rawModelText.contains("org-secret-01"))
             #expect(rawModelText.contains("temperature"))
-            #expect(secretStore.readModelSecret(for: createdModel.id) == ModelSecret(token: "model-secret-bearer-01", headers: ["X-Org": "org-secret-01"]))
+            #expect(secretStore.readModelSecret(for: createdModel.id) == ModelSecret(
+                token: "model-secret-bearer-01",
+                headers: ["X-Org": "org-secret-01"],
+                boundEndpointOrigin: "https://provider.invalid",
+            ))
 
             // Explicit user export includes hydrated token + headers.
             let exportedModelData = try ModelManager.shared.exportCloudModelData(identifier: createdModel.id)
