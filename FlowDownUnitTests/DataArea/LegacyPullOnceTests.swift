@@ -272,7 +272,10 @@ struct LegacyPullOnceTests {
                 #expect(await Self.titles(Self.run(cloud, in: folder)) == nil)
                 #expect(cloud.takeRequests() == ["FlowDownSync:nil"])
             }
-            #expect(await Self.titles(Self.run(cloud, in: folder)) == ["Chat 1"])
+            let finalResult = await Self.run(cloud, in: folder)
+            #expect(Self.titles(finalResult) == ["Chat 1"])
+            guard case let .completed(delta) = finalResult else { return }
+            #expect(delta.skippedRecordCount == 1)
         }
     }
 
@@ -281,12 +284,18 @@ struct LegacyPullOnceTests {
         try await Self.withFolder { folder in
             let cloud = try FakeCloud([Self.zone: Self.history(3)])
             cloud.state.withLock { $0.servesBeforeFailing = 2 }
-            _ = await Self.run(cloud, in: folder)
+            _ = await Self.run(cloud, in: folder, force: true)
             _ = cloud.takeRequests()
+            let stageBefore = try LegacyPullStage(folder: folder)
+            #expect(LegacyPullStage.wasRequested(at: folder))
+            #expect(FileManager.default.fileExists(atPath: stageBefore.batchURL(zone: Self.zone, number: 2).path))
+
             let other = try FakeCloud([Self.zone: [LegacyFetchedBatch(records: [Self.record("Other account", id: Self.id(8))])]])
             other.state.withLock { $0.account = "user-b" }
             #expect(await Self.titles(Self.run(other, in: folder)) == ["Other account"])
             #expect(other.takeRequests() == ["FlowDownSync:nil"])
+            #expect(!LegacyPullStage.wasRequested(at: folder))
+            #expect(!FileManager.default.fileExists(atPath: stageBefore.batchURL(zone: Self.zone, number: 2).path))
         }
     }
 
@@ -343,10 +352,11 @@ struct LegacyPullOnceTests {
             attachment.update(\.imageRepresentation, to: bytes)
             attachment.update(\.representedDocument, to: "text")
             let record = try LegacyCloudKitTestRecord.serverRecord(for: attachment, tableName: Attachment.tableName).legacyFetched
-            // One payload in memory, one received as a file.
+            // One payload in memory, one received as a read-only file (simulating CloudKit MMCS CKAsset permissions).
             let received = folder.appendingPathComponent("received")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try #require(record.payload).write(to: received)
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: received.path)
             for incoming in [
                 record,
                 LegacyFetchedRecord(recordName: record.recordName, payload: nil, payloadFile: received.path, lastModifiedMs: record.lastModifiedMs),
@@ -411,9 +421,11 @@ struct LegacyPullOnceTests {
         state.prepareForAreaIdentity(areaA)
         state.completeLegacyPull(account: "user-a", atMs: 1000)
 
-        // Sync off: the data area on this device names no account, nothing new to read.
+        // Sync off: the data area on this device names no account, nothing new to read; stale pending pull clears.
+        state.pendingLegacyCloudPull = true
         state.prepareForAreaIdentity("local-area")
         #expect(state.legacyPullCompletedOnce)
+        #expect(!state.pendingLegacyCloudPull)
         // Another account has its own history.
         state.prepareForAreaIdentity(areaB)
         #expect(!state.legacyPullCompletedOnce)
@@ -465,6 +477,70 @@ struct LegacyPullOnceTests {
             _ = try await makeOrchestrator(cloudB, nil, nil).run()
             let ids = FDConvStore.packages(root: area.conversationsURL).compactMap(FDConvStore.conversationId(ofPackage:))
             #expect(ids == [Self.id(8)])
+        }
+    }
+
+    @Test
+    func `a failed item in a post-completion Migrate Data rerun auto-retries from the stage on next launch`() async throws {
+        struct Broken: Error {}
+        try await Self.withMigration { area, stateURL, makeOrchestrator in
+            let stagePath = LegacyPullStage.folder(besideStateFile: stateURL).path
+            // Initial pull completes cleanly.
+            let cloud = try FakeCloud([Self.zone: Self.history(1)])
+            let initial = try await makeOrchestrator(cloud, nil, nil).run()
+            #expect(initial.state.legacyPullCompletedOnce)
+            #expect(initial.state.legacyPullBlockedItems == nil)
+            _ = cloud.takeRequests()
+
+            // Later a second conversation appears in CloudKit; user runs Migrate Data and that conversation fails once.
+            try cloud.state.withLock { $0.zones[Self.zone] = try Self.history(2) }
+            let rerun = try await makeOrchestrator(cloud, nil) { key in
+                if key.id == Self.id(2) { throw Broken() }
+            }.run(configuration: .init(includeExhaustedRetries: true, forceLegacyCloudPull: true))
+            #expect(rerun.state.legacyPullCompletedOnce)
+            #expect(rerun.state.legacyPullBlockedItems == [MigrationState.failureKey(kind: .conversation, id: Self.id(2))])
+            #expect(FileManager.default.fileExists(atPath: stagePath))
+            _ = cloud.takeRequests()
+
+            // Next launch retries from the saved stage without re-reading CloudKit, clears blocked items, and removes stage.
+            let nextLaunch = try await makeOrchestrator(cloud, nil, nil).run()
+            #expect(cloud.takeRequests().isEmpty)
+            #expect(nextLaunch.state.failedItems.isEmpty)
+            #expect(nextLaunch.state.legacyPullBlockedItems == nil)
+            #expect(FDConvStore.packages(root: area.conversationsURL).count == 2)
+            #expect(!FileManager.default.fileExists(atPath: stagePath))
+        }
+    }
+
+    @Test
+    func `undelivered and undecodable records are counted and cleared after a clean rerun`() async throws {
+        try await Self.withMigration { _, stateURL, makeOrchestrator in
+            let corrupt = LegacyFetchedRecord(
+                recordName: "\(Self.id(9)):\(Conversation.tableName)",
+                payload: Data("not-valid-payload".utf8),
+                lastModifiedMs: 1000,
+            )
+            let batch = try LegacyFetchedBatch(records: [Self.record("Chat 1", id: Self.id(1)), corrupt])
+            let cloud = FakeCloud([Self.zone: [batch]])
+            cloud.state.withLock { $0.undelivered = ["missing:\(Message.tableName)"] }
+
+            for _ in 1 ..< LegacyPullRunner.maxIncompleteAttempts {
+                let deferred = try await makeOrchestrator(cloud, nil, nil).run()
+                #expect(deferred.legacyPullDeferred)
+            }
+            let completed = try await makeOrchestrator(cloud, nil, nil).run()
+            #expect(completed.state.legacyPullCompletedOnce)
+            #expect(completed.state.legacyPullSkippedRecords == 2)
+            #expect(MigrationStateStore.read(from: stateURL).legacyPullSkippedRecords == 2)
+
+            // Clean manual rerun clears the skipped count.
+            try cloud.state.withLock {
+                $0.zones[Self.zone] = try Self.history(1)
+                $0.undelivered = []
+            }
+            let clean = try await makeOrchestrator(cloud, nil, nil).run(configuration: .init(forceLegacyCloudPull: true))
+            #expect(clean.state.legacyPullSkippedRecords == nil)
+            #expect(MigrationStateStore.read(from: stateURL).legacyPullSkippedRecords == nil)
         }
     }
 

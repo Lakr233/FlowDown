@@ -231,6 +231,18 @@ struct DataControlLegacyDataTests {
         persisted.state = nil
         #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
 
+        // Undelivered or undecodable legacy CloudKit records keep deletion unavailable until a clean rerun clears them.
+        persisted = Self.completedPersisted
+        persisted.state?.legacyPullSkippedRecords = 1
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        persisted.state?.legacyPullSkippedRecords = nil
+        #expect(Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // Blocked items left over from a pull also keep deletion unavailable.
+        persisted = Self.completedPersisted
+        persisted.state?.legacyPullBlockedItems = ["conversation:a"]
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
         // Once the catch-up pulled and merged the history, deletion is offered.
         #expect(Self.fullyCompleted())
         #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(

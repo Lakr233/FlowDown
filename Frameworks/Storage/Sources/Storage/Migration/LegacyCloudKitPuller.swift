@@ -263,6 +263,8 @@ public struct LegacyPullDelta: Equatable, Sendable {
     public var account: String?
     /// Attachments (by `objectId`) whose rows in `attachments` come without their bytes; see `complete(_:)`.
     public var stagedAttachments: [String: LegacyStagedAttachment] = [:]
+    /// Non-retired records iCloud failed to deliver or whose payload was missing / could not be decoded.
+    public var skippedRecordCount: Int = 0
 
     public init(
         conversations: [LegacyConversationRow] = [],
@@ -416,6 +418,7 @@ public enum LegacyCloudKitRecordDecoder {
         let payloadFile = record.payloadFile.flatMap { payloadFolder?.appendingPathComponent($0) }
         guard let payload = try record.payload ?? payloadFile.map({ try Data(contentsOf: $0) }) else {
             Logger.syncEngine.errorFile("[MigrationPull] missing payload for \(record.recordName)")
+            delta.skippedRecordCount += 1
             return
         }
         let serverMs = record.lastModifiedMs
@@ -428,6 +431,7 @@ public enum LegacyCloudKitRecordDecoder {
                 delta.conversations.append(LegacyConversationRow(decoded))
             } else {
                 Logger.syncEngine.errorFile("[MigrationPull] failed to decode Conversation \(record.recordName)")
+                delta.skippedRecordCount += 1
             }
         case Message.tableName:
             if let decoded = try? Message.decodePayload(payload) {
@@ -437,6 +441,7 @@ public enum LegacyCloudKitRecordDecoder {
                 delta.messages.append(LegacyPulledMessage(conversationId: decoded.conversationId, row: LegacyMessageRow(decoded)))
             } else {
                 Logger.syncEngine.errorFile("[MigrationPull] failed to decode Message \(record.recordName)")
+                delta.skippedRecordCount += 1
             }
         case Attachment.tableName:
             if var row = try? attachment(from: payload, serverMs: serverMs) {
@@ -449,6 +454,7 @@ public enum LegacyCloudKitRecordDecoder {
                 delta.attachments.append(row)
             } else {
                 Logger.syncEngine.errorFile("[MigrationPull] failed to decode Attachment \(record.recordName)")
+                delta.skippedRecordCount += 1
             }
         case CloudModel.tableName:
             if let decoded = try? CloudModel.decodePayload(payload) {
@@ -458,6 +464,7 @@ public enum LegacyCloudKitRecordDecoder {
                 delta.cloudModels.append(LegacyCloudModelRow(decoded))
             } else {
                 Logger.syncEngine.errorFile("[MigrationPull] failed to decode CloudModel \(record.recordName)")
+                delta.skippedRecordCount += 1
             }
         case ModelContextServer.tableName:
             if let decoded = try? ModelContextServer.decodePayload(payload) {
@@ -467,6 +474,7 @@ public enum LegacyCloudKitRecordDecoder {
                 delta.mcpServers.append(LegacyMCPServerRow(decoded))
             } else {
                 Logger.syncEngine.errorFile("[MigrationPull] failed to decode ModelContextServer \(record.recordName)")
+                delta.skippedRecordCount += 1
             }
         case ChatTemplateRecord.tableName:
             if let decoded = try? ChatTemplateRecord.decodePayload(payload) {
@@ -476,6 +484,7 @@ public enum LegacyCloudKitRecordDecoder {
                 delta.chatTemplates.append(LegacyChatTemplateRow(decoded))
             } else {
                 Logger.syncEngine.errorFile("[MigrationPull] failed to decode ChatTemplateRecord \(record.recordName)")
+                delta.skippedRecordCount += 1
             }
         default:
             break
@@ -588,16 +597,34 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
     /// Where payloads that come as files are kept until their batch is saved.
     let incomingFolder: URL
 
-    /// `record` for the stage. Its asset is a temporary file of CloudKit's: copied now, without loading it. `nil` when iCloud
-    /// did not deliver the asset; throws when it cannot be kept on this device.
+    /// `record` for the stage. Large inline payloads and `CKAsset` files are spilled to `incomingFolder` immediately so
+    /// they do not sit in memory while the rest of the batch is received. `nil` when iCloud did not deliver an asset;
+    /// throws when it cannot be kept on this device.
     private static func received(_ record: CKRecord, incomingFolder: URL) throws -> LegacyFetchedRecord? {
-        guard record.encryptedValues[.payload] as? Data == nil, let asset = record[.payloadAsset] as? CKAsset else {
+        if let payload = record.encryptedValues[.payload] as? Data {
+            guard payload.count > LegacyPullStage.inlinePayloadLimit else {
+                return LegacyFetchedRecord(
+                    recordName: record.recordID.recordName,
+                    payload: payload,
+                    lastModifiedMs: record.lastModifiedMilliseconds,
+                )
+            }
+            let copy = incomingFolder.appendingPathComponent(UUID().uuidString, isDirectory: false)
+            try FileManager.default.createDirectory(at: incomingFolder, withIntermediateDirectories: true)
+            try payload.write(to: copy)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
+            return LegacyFetchedRecord(
+                recordName: record.recordID.recordName, payload: nil, payloadFile: copy.path, lastModifiedMs: record.lastModifiedMilliseconds,
+            )
+        }
+        guard let asset = record[.payloadAsset] as? CKAsset else {
             return record.legacyFetched
         }
         guard let source = asset.fileURL else { return nil }
         let copy = incomingFolder.appendingPathComponent(UUID().uuidString, isDirectory: false)
         try FileManager.default.createDirectory(at: incomingFolder, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: source, to: copy)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
         return LegacyFetchedRecord(
             recordName: record.recordID.recordName, payload: nil, payloadFile: copy.path, lastModifiedMs: record.lastModifiedMilliseconds,
         )
@@ -802,7 +829,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
             do { try await finish(.success(operation())) } catch { finish(.failure(error)) }
         }
         let timer = Task {
-            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            try await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
             finish(.failure(Self.failure("Timed out waiting for iCloud.")))
         }
         defer {

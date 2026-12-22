@@ -744,9 +744,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         if !configuration.skipLegacyCloudPull, let cloudPuller {
             // Once the history was read and merged, only the person reruns the pull (`forceLegacyCloudPull`), even when
             // such a rerun was deferred. The same goes for a pull held up only by items without automatic retries left.
+            // A pull that already staged batches and still has retriable (or cleared) blocked items continues from the
+            // stage so those items can finish merging without re-reading iCloud.
+            let hasBlockedItems = state.legacyPullBlockedItems?.isEmpty == false
             let waitsForPerson = !configuration.includeExhaustedRetries
                 && state.isLegacyPullWaitingForPerson(maxAutoRetryAttempts: configuration.maxAutoRetryAttempts)
-            let retriesBlockedItems = configuration.includeExhaustedRetries && state.legacyPullBlockedItems?.isEmpty == false
+            let retriesBlockedItems = hasBlockedItems && !waitsForPerson
             if configuration.forceLegacyCloudPull || retriesBlockedItems || (!state.legacyPullCompletedOnce && !waitsForPerson) {
                 // The pull ends for the UI as soon as nothing is read from iCloud any more: decoding and merging what it
                 // brought report as the step that follows.
@@ -758,7 +761,6 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     onProgress?(MigrationProgress(phase: fetching ? .pullingLegacyCloud : nextPhase, failedCount: failedCount))
                 }
                 // Recorded before reading so that a pull killed half-way is due on the next launch.
-                let wasPending = state.pendingLegacyCloudPull
                 if !state.legacyPullCompletedOnce {
                     state.pendingLegacyCloudPull = true
                     _ = try? writer.flushNow(state: state)
@@ -792,19 +794,19 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     Logger.syncEngine.infoFile(state.legacyPullSkippedLogLine)
                     state = (try? writer.flushNow(state: state)) ?? state
                 case .skipped:
-                    state.pendingLegacyCloudPull = wasPending
+                    state.pendingLegacyCloudPull = false
                 case let .deferred(reason):
                     Logger.database.infoFile("[Migration] legacy CloudKit pull deferred (\(reason)); continuing with local Objects.db")
                     state.pendingLegacyCloudPull = true
                     result.legacyPullDeferred = true
                     _ = try? writer.flushNow(state: state)
                 }
-            } else if state.legacyPullCompletedOnce {
-                Logger.syncEngine.infoFile(state.legacyPullSkippedLogLine)
-            } else {
+            } else if waitsForPerson {
                 Logger.syncEngine.infoFile(
                     "[MigrationPull] skipped: \(state.legacyPullBlockedItems?.count ?? 0) pulled item(s) failed every automatic retry; saved batches are kept for Try Again or Migrate Data",
                 )
+            } else if state.legacyPullCompletedOnce {
+                Logger.syncEngine.infoFile(state.legacyPullSkippedLogLine)
             }
         }
 
@@ -1055,7 +1057,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     if let token = pulledDelta.nextChangeToken {
                         state.legacyPullChangeToken = token
                     }
-                    state.completeLegacyPull(account: pulledDelta.account, atMs: ConversationTimestamp.milliseconds(of: Date()))
+                    state.completeLegacyPull(
+                        account: pulledDelta.account,
+                        atMs: ConversationTimestamp.milliseconds(of: Date()),
+                        skippedRecords: pulledDelta.skippedRecordCount,
+                    )
                     legacyPullMerged = true
                 } else {
                     state.legacyPullBlockedItems = blocked
@@ -1655,7 +1661,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let snapshot: LegacyConversationSnapshot
         do {
             try itemFailureHook?(MigrationItemKey(kind: .conversation, id: summary.objectId))
-            guard let loaded = try source.conversationSnapshot(for: summary.objectId) else {
+            guard let loaded = try autoreleasepool(invoking: { try source.conversationSnapshot(for: summary.objectId) }) else {
                 return .skipped
             }
             snapshot = loaded
@@ -1687,7 +1693,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let convertedResult: Result<ConvertedConversation?, Error> = if snapshot.conversation.removed {
             .success(nil)
         } else {
-            Result { try LegacyConversationConverter.convert(snapshot, models: modelLookup) }
+            Result { try autoreleasepool { try LegacyConversationConverter.convert(snapshot, models: modelLookup) } }
         }
 
         let converted: ConvertedConversation?

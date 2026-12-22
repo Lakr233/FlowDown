@@ -88,6 +88,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// Failure keys of pulled items that could not be merged. While all of them are out of automatic retries, the pull
     /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`).
     public var legacyPullBlockedItems: Set<String>?
+    /// Non-retired records iCloud could not deliver or that could not be decoded in the last completed legacy pull.
+    /// Kept non-nil when positive so "Delete Old Data" stays unavailable until a clean rerun succeeds.
+    public var legacyPullSkippedRecords: Int?
     public var legacyPullChangeToken: Data?
     /// `"<kind>:<lowerId>" -> source modifiedMs` for verified small files (and tombstones).
     public var completedSmallFiles: [String: Int64]
@@ -106,6 +109,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         legacyPullCompletedAtMs: Int64? = nil,
         legacyPullCompletions: [String: Int64]? = nil,
         legacyPullBlockedItems: Set<String>? = nil,
+        legacyPullSkippedRecords: Int? = nil,
         legacyPullChangeToken: Data? = nil,
         completedSmallFiles: [String: Int64] = [:],
         completedConversations: [String: Int64] = [:],
@@ -120,6 +124,7 @@ public struct MigrationState: Codable, Equatable, Sendable {
         self.legacyPullCompletedAtMs = legacyPullCompletedAtMs
         self.legacyPullCompletions = legacyPullCompletions
         self.legacyPullBlockedItems = legacyPullBlockedItems
+        self.legacyPullSkippedRecords = legacyPullSkippedRecords
         self.legacyPullChangeToken = legacyPullChangeToken
         self.completedSmallFiles = completedSmallFiles
         self.completedConversations = completedConversations
@@ -182,11 +187,12 @@ public struct MigrationState: Codable, Equatable, Sendable {
     }
 
     /// Records that the legacy history of the iCloud account in use needs no further pull.
-    public mutating func completeLegacyPull(account: String?, atMs: Int64) {
+    public mutating func completeLegacyPull(account: String?, atMs: Int64, skippedRecords: Int = 0) {
         legacyPullCompletedOnce = true
         legacyPullCompletedAtMs = atMs
         pendingLegacyCloudPull = false
         legacyPullBlockedItems = nil
+        legacyPullSkippedRecords = skippedRecords > 0 ? skippedRecords : nil
         if let account {
             legacyPullCompletions = (legacyPullCompletions ?? [:]).merging(["account:\(account)": atMs], uniquingKeysWith: max)
         }
@@ -218,9 +224,10 @@ public struct MigrationState: Codable, Equatable, Sendable {
             let completedAt = legacyPullCompletions?["area:\(areaIdentity)"]
             legacyPullCompletedOnce = completedAt != nil
             legacyPullCompletedAtMs = completedAt
-            pendingLegacyCloudPull = false
+            legacyPullSkippedRecords = nil
             legacyPullChangeToken = nil
         }
+        pendingLegacyCloudPull = false
         legacyPullBlockedItems = nil
         targetAreaIdentity = areaIdentity
         smallFilesCompleted = false
@@ -289,6 +296,7 @@ public enum MigrationStateStore {
                     current.legacyPullCompletedAtMs = max(current.legacyPullCompletedAtMs ?? .min, completedAt)
                 }
                 current.legacyPullBlockedItems = snapshot.legacyPullBlockedItems
+                current.legacyPullSkippedRecords = snapshot.legacyPullSkippedRecords
                 if let completions = snapshot.legacyPullCompletions {
                     current.legacyPullCompletions = (current.legacyPullCompletions ?? [:]).merging(completions, uniquingKeysWith: max)
                 }

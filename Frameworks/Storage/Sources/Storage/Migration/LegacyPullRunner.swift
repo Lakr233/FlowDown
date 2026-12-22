@@ -81,7 +81,10 @@ struct LegacyPullRunner {
             "[MigrationPull] start (\(stage.isFresh ? "fresh" : "resume")), zones: \(pending.joined(separator: ", ")), saved: \(totals(stage))",
         )
         onFetching(true)
-        defer { onFetching(false) }
+        defer {
+            onFetching(false)
+            try? FileManager.default.removeItem(at: LegacyPullStage.incomingFolder(in: stage.folder))
+        }
         for name in pending {
             if let reason = try await fetch(zone: name, into: stage, account: account, startedAt: startedAt) { return reason }
         }
@@ -105,7 +108,12 @@ struct LegacyPullRunner {
             // A token only works for its own account. Answers that do not depend on one could come from an account that was
             // switched to in the meantime.
             var needsAccountCheck = token == nil
-            if case .zoneMissing = outcome { needsAccountCheck = true }
+            switch outcome {
+            case .zoneMissing, .tokenExpired:
+                needsAccountCheck = true
+            case .batch, .busy, .failed:
+                break
+            }
             if needsAccountCheck {
                 let current: String
                 do { current = try await fetcher.prepare(timeout: policy.inactivityTimeout) } catch { return error.localizedDescription }
@@ -121,7 +129,7 @@ struct LegacyPullRunner {
                     // Stopping here keeps the token before them, so the next launch asks for them again.
                     if attempt < Self.maxIncompleteAttempts { return "iCloud could not deliver every record." }
                 }
-                try stage.append(batch, zone: name, token: nextToken, finished: !moreComing)
+                try stage.append(batch, zone: name, token: nextToken, finished: !moreComing, skipped: undelivered.count)
                 lastProgress = Date()
                 let zone = stage.zone(name)
                 Logger.syncEngine.infoFile(

@@ -53,6 +53,8 @@ struct LegacyPullCheckpoint: Codable, Equatable {
         var finished = false
         /// Consecutive attempts at the next batch in which iCloud could not deliver every record.
         var incompleteAttempts = 0
+        /// Records iCloud failed to deliver even after exhausting retries, moved past so the pull can finish.
+        var skipped: Int?
     }
 
     static let currentVersion = 1
@@ -172,21 +174,21 @@ public final class LegacyPullStage: @unchecked Sendable {
     // MARK: Changes
 
     /// Stores `batch` durably, then moves the zone's token past it.
-    func append(_ batch: LegacyFetchedBatch, zone name: String, token: Data?, finished: Bool) throws {
+    func append(_ batch: LegacyFetchedBatch, zone name: String, token: Data?, finished: Bool, skipped: Int = 0) throws {
         var zone = zone(name)
         if !batch.records.isEmpty || !batch.deletedRecordNames.isEmpty {
             var batch = batch
             for index in batch.records.indices {
-                let name = "\(name)-\(zone.batches + 1)-\(index).payload"
+                let payloadName = "\(name)-\(zone.batches + 1)-\(index).payload"
                 if let received = batch.records[index].payloadFile {
-                    try install(URL(fileURLWithPath: received), as: folder.appendingPathComponent(name))
+                    try install(URL(fileURLWithPath: received), as: folder.appendingPathComponent(payloadName))
                 } else if let payload = batch.records[index].payload, payload.count > Self.inlinePayloadLimit {
-                    try write(payload, to: folder.appendingPathComponent(name))
+                    try write(payload, to: folder.appendingPathComponent(payloadName))
                 } else {
                     continue
                 }
                 batch.records[index].payload = nil
-                batch.records[index].payloadFile = name
+                batch.records[index].payloadFile = payloadName
             }
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .binary
@@ -198,6 +200,9 @@ public final class LegacyPullStage: @unchecked Sendable {
         zone.token = token
         zone.finished = finished
         zone.incompleteAttempts = 0
+        if skipped > 0 {
+            zone.skipped = (zone.skipped ?? 0) + skipped
+        }
         try update { $0.zones[name] = zone }
     }
 
@@ -226,10 +231,16 @@ public final class LegacyPullStage: @unchecked Sendable {
     /// Ties the stage to one iCloud user; tokens and records of another user are dropped. Returns false when they were.
     func bind(account: String) throws -> Bool {
         guard checkpoint.account != account else { return true }
-        let hadOther = checkpoint.account != nil && !isFresh
+        let hadOther = !isFresh
         try update { checkpoint in
-            if hadOther { checkpoint.zones = [:] }
+            if hadOther {
+                checkpoint.zones = [:]
+                checkpoint.requested = false
+            }
             checkpoint.account = account
+        }
+        if hadOther {
+            removeStagedFiles()
         }
         return !hadOther
     }
@@ -250,6 +261,7 @@ public final class LegacyPullStage: @unchecked Sendable {
         var delta = LegacyPullDelta(nextChangeToken: zoneNames.first.flatMap { zone($0).token })
         delta.account = checkpoint.account
         for name in zoneNames {
+            delta.skippedRecordCount += zone(name).skipped ?? 0
             var seen: Set<String> = []
             for number in stride(from: zone(name).batches, to: 0, by: -1) {
                 do {
@@ -314,10 +326,27 @@ public final class LegacyPullStage: @unchecked Sendable {
         }
     }
 
+    /// Removes staged batch/payload files left behind by a previous iCloud account after the checkpoint was reset.
+    private func removeStagedFiles() {
+        Self.owners.withLockUnchecked { owners in
+            guard owners[folder.standardizedFileURL.path] == owner else { return }
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+            for entry in entries {
+                let name = entry.lastPathComponent
+                if name == Self.checkpointFileName || name == Self.incomingFolderName { continue }
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
     /// Moves a received payload into the stage, after it has reached the disk.
     private func install(_ received: URL, as url: URL) throws {
         try Self.owners.withLockUnchecked { owners in
             guard owners[folder.standardizedFileURL.path] == owner else { throw StageError.superseded }
+            // Files copied from CloudKit's CKAsset cache may carry read-only permissions (0400/0444); ensure owner
+            // write permission before opening for fsync and keep sensitive payloads owner-only.
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: received.path)
             try Self.syncAndRename(received, to: url)
         }
     }
@@ -347,5 +376,6 @@ extension LegacyPullDelta {
         chatTemplates += other.chatTemplates
         deletedRecordKeys += other.deletedRecordKeys
         stagedAttachments.merge(other.stagedAttachments) { current, _ in current }
+        skippedRecordCount += other.skippedRecordCount
     }
 }

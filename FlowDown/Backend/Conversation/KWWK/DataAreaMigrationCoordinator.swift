@@ -274,8 +274,12 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// CloudKit stay untouched). Once a pull was merged (`legacyPullCompletedOnce`) it is never due again.
     static func needsLegacyHistoryCatchUp(state: MigrationState, areaIdentity: String, syncEnabled: Bool) -> Bool {
         guard state.matchesAreaIdentity(areaIdentity), state.conversationsCompleted,
-              !state.legacyPullCompletedOnce, !state.isLegacyPullWaitingForPerson()
+              !state.isLegacyPullWaitingForPerson()
         else { return false }
+        if state.legacyPullBlockedItems?.isEmpty == false {
+            return true
+        }
+        guard !state.legacyPullCompletedOnce else { return false }
         return state.pendingLegacyCloudPull || syncEnabled
     }
 
@@ -602,13 +606,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if phase1AlreadyRanThisLaunch {
                 runConfig.skipSmallFilesWhenNoPullChanges = true
             }
-            if !SyncSettings.isSyncEnabled, !diskState.pendingLegacyCloudPull {
+            let hasBlockedPullItems = diskState.legacyPullBlockedItems?.isEmpty == false
+            if !SyncSettings.isSyncEnabled, !diskState.pendingLegacyCloudPull, !hasBlockedPullItems {
                 runConfig.skipLegacyCloudPull = true
             }
             state.withLock { s in
                 s.legacyPullSucceededThisRun = false
                 s.showsLegacyCloudStep = !runConfig.skipLegacyCloudPull
-                    && (SyncSettings.isSyncEnabled || diskState.pendingLegacyCloudPull)
+                    && (SyncSettings.isSyncEnabled || diskState.pendingLegacyCloudPull || hasBlockedPullItems)
             }
             let orchestrator = makeOrchestrator(
                 area: area,
