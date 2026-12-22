@@ -200,6 +200,33 @@ struct MigrationFlowTests {
         #expect(MainController.shouldSuppressWelcome(for: .resumeProgress))
     }
 
+    @Test
+    func `legacy iCloud catch-up is due only for migrated conversations whose previous history never merged`() {
+        let areaId = "local-area-v1"
+        var migrated = MigrationState(targetAreaIdentity: areaId, smallFilesCompleted: true, conversationsCompleted: true)
+
+        // Pull deferred on 691/692 (offline, or cut off by the old 60 s wall clock) -> catch up.
+        migrated.pendingLegacyCloudPull = true
+        #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: true))
+        #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: false))
+        // Another data area -> its own migration handles it, not a catch-up.
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: "other", syncEnabled: true))
+
+        // Sync on and the history never pulled successfully -> catch up; with sync off there is nothing to read.
+        migrated.pendingLegacyCloudPull = false
+        #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: true))
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: false))
+
+        // History merged once -> never again automatically (Settings re-import stays available).
+        migrated.legacyPullCompletedOnce = true
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: true))
+
+        // Conversations not migrated yet -> the regular migration (pull first, then conversations) runs instead.
+        var unfinished = MigrationState(targetAreaIdentity: areaId, smallFilesCompleted: true, conversationsCompleted: false)
+        unfinished.pendingLegacyCloudPull = true
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: unfinished, areaIdentity: areaId, syncEnabled: true))
+    }
+
     // MARK: 2. Coordinator Interactive First-Upgrade Gate & Resume Without Main-Thread Waits
 
     @Test @MainActor
@@ -340,6 +367,35 @@ struct MigrationFlowTests {
         #expect(!pulling.actionBar.isPrimaryEnabled)
         #expect(pulling.actionBar.secondaryTitle == String(localized: "Continue in Background"))
         #expect(pulling.actionBar.secondaryAction == .continueInBackground)
+
+        // Conversations already migrated by an earlier run (pull deferred, 6.0.0 691/692) stay pending while the
+        // previous iCloud history is read again: steps finish in order, never conversations before the pull.
+        let catchUpPulling = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .pullingLegacyCloud, completed: 0, total: 0, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullDeferred: true,
+        ))
+        #expect(catchUpPulling.steps.map(\.status) == [.completed, .running(detail: nil), .pending])
+        // Pulled small-file changes re-run after the pull: the pull row is done, conversations still wait.
+        let catchUpSmallFiles = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .smallFiles, completed: 1, total: 2, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullCompleted: true,
+        ))
+        #expect(catchUpSmallFiles.steps.map(\.status) == [.running(detail: nil), .completed, .pending])
+        // Then the pulled conversations migrate with a count.
+        let catchUpConversations = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .conversations, completed: 3, total: 9, failedCount: 0),
+            smallFilesCompleted: true,
+            conversationsCompleted: true,
+            showsLegacyCloudStep: true,
+            legacyCloudPullCompleted: true,
+        ))
+        #expect(catchUpConversations.steps.map(\.status) == [.completed, .completed, .running(detail: "3 / 9")])
 
         // Phase 2 (.conversations) with offline skipped cloud pull
         let phase2 = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
