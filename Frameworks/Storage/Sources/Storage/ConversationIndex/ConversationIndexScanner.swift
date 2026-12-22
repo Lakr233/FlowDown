@@ -50,6 +50,9 @@ public struct DataAreaDiscovery: Equatable, Sendable {
     /// authoritatively knows whether storage-quota uploading errors exist. Local directory scans leave this false so
     /// `reconcileNow()` never clears an active quota-full status reported by `NSMetadataQuery`.
     public var reportsStorageQuotaStatus: Bool
+    /// Why iCloud could not download a package not on this device, by relative path, as the metadata query reports it
+    /// (`NSMetadataUbiquitousItemDownloadingErrorKey`); nil when this discovery did not look (a directory scan).
+    public var downloadFailures: [String: String]?
 
     public init(
         packages: [DataAreaPackageSnapshot] = [],
@@ -57,12 +60,14 @@ public struct DataAreaDiscovery: Equatable, Sendable {
         undownloadedDeletedIds: Set<String> = [],
         hasStorageQuotaError: Bool = false,
         reportsStorageQuotaStatus: Bool = false,
+        downloadFailures: [String: String]? = nil,
     ) {
         self.packages = packages
         self.deletedIds = deletedIds
         self.undownloadedDeletedIds = undownloadedDeletedIds
         self.hasStorageQuotaError = hasStorageQuotaError
         self.reportsStorageQuotaStatus = reportsStorageQuotaStatus
+        self.downloadFailures = downloadFailures
     }
 }
 
@@ -344,6 +349,8 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         /// True when `NSMetadataUbiquitousItemIsUploadedKey` reports the item has local changes not yet in iCloud.
         /// Display only: feeds the sidebar "Uploading N conversations" count, never sync decisions.
         public let isAwaitingUpload: Bool
+        /// `NSMetadataUbiquitousItemDownloadingErrorKey`: why iCloud could not download the item.
+        public let downloadingError: String?
 
         public init(
             url: URL,
@@ -353,6 +360,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             uploadingError: Error? = nil,
             isQuotaError: Bool = false,
             isUploaded: Bool? = nil,
+            downloadingError: Error? = nil,
         ) {
             self.url = url
             self.downloadingStatus = downloadingStatus
@@ -360,6 +368,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             self.modificationDate = modificationDate
             self.isQuotaError = isQuotaError || DataAreaStorageQuotaError.isQuotaError(uploadingError)
             isAwaitingUpload = isUploaded == false
+            self.downloadingError = downloadingError?.localizedDescription
         }
     }
 
@@ -368,6 +377,8 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
     public let operationQueue: OperationQueue
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+    /// A query still gathering after this long is logged: no index pass runs before it finishes.
+    private static let gatheringWarningDelay: TimeInterval = 60
 
     private final class MetadataQueryBox: @unchecked Sendable {
         let query: NSMetadataQuery
@@ -377,6 +388,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
     private struct State {
         var started = false
         var stopped = false
+        var gathered = false
         var query: MetadataQueryBox?
         var observers: [NSObjectProtocol] = []
         var onUpdate: (@Sendable (DataAreaDiscovery) -> Void)?
@@ -411,6 +423,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
 
     public func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void) {
         let queryBox = MetadataQueryBox(makeMetadataQuery())
+        let startedAt = Date()
         let shouldStart = state.withLock { s -> Bool in
             guard !s.started, !s.stopped else { return false }
             s.started = true
@@ -418,6 +431,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             s.query = queryBox
             let center = NotificationCenter.default
             let gathered = center.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: queryBox.query, queue: operationQueue) { [weak self] _ in
+                self?.noteGathered(since: startedAt)
                 self?.processQueryResults()
             }
             let updated = center.addObserver(forName: .NSMetadataQueryDidUpdate, object: queryBox.query, queue: operationQueue) { [weak self] _ in
@@ -428,8 +442,23 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         }
         guard shouldStart else { return }
         operationQueue.addOperation {
-            queryBox.query.start()
+            if !queryBox.query.start() {
+                Logger.database.errorFile("[Index] the iCloud listing of conversations could not be started")
+            }
         }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.gatheringWarningDelay) { [weak self] in
+            guard let self, state.withLock({ !$0.stopped && !$0.gathered }) else { return }
+            Logger.database.errorFile("[Index] iCloud listing of conversations has not finished gathering after \(Int(Self.gatheringWarningDelay)) s")
+        }
+    }
+
+    private func noteGathered(since startedAt: Date) {
+        let isFirst = state.withLock { s -> Bool in
+            defer { s.gathered = true }
+            return !s.gathered
+        }
+        guard isFirst else { return }
+        Logger.database.infoFile("[Index] iCloud listing of conversations finished gathering after \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s")
     }
 
     public func triggerScan() {
@@ -474,6 +503,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             let modDate = item.value(forAttribute: NSMetadataItemFSContentChangeDateKey) as? Date
             let uploadingError = item.value(forAttribute: NSMetadataUbiquitousItemUploadingErrorKey) as? Error
             let isUploaded = (item.value(forAttribute: NSMetadataUbiquitousItemIsUploadedKey) as? NSNumber)?.boolValue
+            let downloadingError = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingErrorKey) as? Error
             return MetadataItemSnapshot(
                 url: url,
                 downloadingStatus: status,
@@ -481,6 +511,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
                 modificationDate: modDate,
                 uploadingError: uploadingError,
                 isUploaded: isUploaded,
+                downloadingError: downloadingError,
             )
         }
         query.enableUpdates()
@@ -533,6 +564,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
         var undownloadedDeletedIds: Set<String> = []
         var byPath: [String: DataAreaPackageSnapshot] = [:]
         var hasStorageQuotaError = false
+        var downloadFailures: [String: String] = [:]
 
         for item in items {
             let resolvedPath = item.url.standardizedFileURL.resolvingSymlinksInPath().path
@@ -563,6 +595,9 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             let rel = String(resolvedPath.dropFirst(convPrefix.count))
             guard let (packageRelPath, packageURL, isJsonlItem) = normalizePackage(relativePath: rel, conversationsURL: conversationsURL) else {
                 continue
+            }
+            if let error = item.downloadingError, isJsonlItem || downloadFailures[packageRelPath] == nil {
+                downloadFailures[packageRelPath] = error
             }
             let downloaded = isItemDownloaded(item.downloadingStatus, packageURL: packageURL)
             if downloaded {
@@ -616,6 +651,7 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
             undownloadedDeletedIds: undownloadedDeletedIds,
             hasStorageQuotaError: hasStorageQuotaError,
             reportsStorageQuotaStatus: true,
+            downloadFailures: downloadFailures.filter { byPath[$0.key]?.isDownloaded == false },
         )
     }
 
