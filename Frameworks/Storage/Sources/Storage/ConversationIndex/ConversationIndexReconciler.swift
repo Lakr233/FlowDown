@@ -29,6 +29,54 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         public var changed = false
     }
 
+    /// Outcome of a bounded incremental background pass (`reconcileIncrementalBounded`).
+    public struct IncrementalBackgroundResult: Equatable, Sendable {
+        public var skippedNeedsFullRebuild = false
+        public var cancelled = false
+        public var parsedCount = 0
+        public var skippedUnchangedCount = 0
+        public var removedCount = 0
+        public var newlyDiscoveredUndownloadedCount = 0
+        public var totalUndownloadedCount = 0
+        public var downloadRequestsIssued = 0
+        public var markerDownloadRequestsIssued = 0
+        public var hasMorePackagesToParse = false
+        public var hasMoreUndownloaded = false
+        public var changed = false
+
+        public var hasMoreWork: Bool {
+            hasMorePackagesToParse || hasMoreUndownloaded || cancelled
+        }
+
+        public init(
+            skippedNeedsFullRebuild: Bool = false,
+            cancelled: Bool = false,
+            parsedCount: Int = 0,
+            skippedUnchangedCount: Int = 0,
+            removedCount: Int = 0,
+            newlyDiscoveredUndownloadedCount: Int = 0,
+            totalUndownloadedCount: Int = 0,
+            downloadRequestsIssued: Int = 0,
+            markerDownloadRequestsIssued: Int = 0,
+            hasMorePackagesToParse: Bool = false,
+            hasMoreUndownloaded: Bool = false,
+            changed: Bool = false,
+        ) {
+            self.skippedNeedsFullRebuild = skippedNeedsFullRebuild
+            self.cancelled = cancelled
+            self.parsedCount = parsedCount
+            self.skippedUnchangedCount = skippedUnchangedCount
+            self.removedCount = removedCount
+            self.newlyDiscoveredUndownloadedCount = newlyDiscoveredUndownloadedCount
+            self.totalUndownloadedCount = totalUndownloadedCount
+            self.downloadRequestsIssued = downloadRequestsIssued
+            self.markerDownloadRequestsIssued = markerDownloadRequestsIssued
+            self.hasMorePackagesToParse = hasMorePackagesToParse
+            self.hasMoreUndownloaded = hasMoreUndownloaded
+            self.changed = changed
+        }
+    }
+
     public let area: any DataArea
     public let index: ConversationIndex
     public let scanner: any DataAreaPackageScanner
@@ -57,7 +105,30 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         /// How often a package a listing no longer has was looked for on the disk, and the looks to come.
         var rechecks: [String: Int] = [:]
         var scheduledRechecks: Set<String> = []
+        var pendingQueueOperations = 0
         var onStoppedBeforeInitialBatch: (@Sendable () -> Void)?
+    }
+
+    /// Whether explicit reconciliation, index update, or marker-download work is currently queued or executing
+    /// (excludes delayed future unlisted-check timers).
+    public var hasPendingWork: Bool {
+        state.withLock { $0.pendingQueueOperations > 0 }
+    }
+
+    private func enqueueOnQueue(_ work: @escaping @Sendable () -> Void) {
+        state.withLock { $0.pendingQueueOperations += 1 }
+        queue.async { [weak self] in
+            defer { self?.state.withLock { $0.pendingQueueOperations = max(0, $0.pendingQueueOperations - 1) } }
+            work()
+        }
+    }
+
+    private func enqueueOnDownloadQueue(_ work: @escaping @Sendable () -> Void) {
+        state.withLock { $0.pendingQueueOperations += 1 }
+        downloadQueue.async { [weak self] in
+            defer { self?.state.withLock { $0.pendingQueueOperations = max(0, $0.pendingQueueOperations - 1) } }
+            work()
+        }
     }
 
     /// The deletion markers the list was told about (reconciler queue only). Not what the index has: a delete here is
@@ -122,7 +193,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             stoppedFallback?()
             return
         }
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             // The first pass may be minutes away (the clean-up, iCloud's listing): the packages the index already knows
             // are not here are asked for now.
@@ -267,7 +338,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         replacingPlaceholderId: String? = nil,
         onResult: @escaping @Sendable (PackageReconcileResult) -> Void,
     ) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             var result = PackageReconcileResult.unreadable
             defer { onResult(result) }
             guard let self, !isStopped else { return }
@@ -323,7 +394,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             result = .notDownloaded
         case .placeholder:
             result = .notDownloaded
-        case .unreadable:
+        case .unreadable, .deferred:
             result = .unreadable
         }
         try commit(pass, isLast: true)
@@ -332,7 +403,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     /// Writes an optimistic metadata row into `index.sqlite` on the reconciler queue (after local create/edit).
     public func upsertOptimistic(_ entry: ConversationIndexEntry) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             do {
                 try index.upsert(entry, messages: nil, replaceFTS: false)
@@ -346,7 +417,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// id on the reconciler queue (after local delete, or without a marker when rolling back a failed duplicate).
     public func removeOptimistic(id: String, recordDeletedMarker: Bool = true) {
         forgetCreatedHere(id: id)
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             do {
                 try index.delete(ids: [id.lowercased()])
@@ -355,6 +426,42 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 }
             } catch {
                 Logger.database.errorFile("[Index] cannot remove optimistic entry \(id): \(error)")
+            }
+        }
+    }
+
+    /// Performs a strictly bounded incremental background reconciliation and one-shot download-request pass.
+    ///
+    /// Anti-heat / anti-battery guarantees:
+    /// - Never runs a full index rebuild (`skippedNeedsFullRebuild = true` if `index.needsFullRebuild` or corrupt).
+    /// - Never calls `index.wipeAndRecreate()`, never schedules delayed recheck timers, and never instantiates
+    ///   `ConversationDownloadRequester` background polling loops.
+    /// - Never triggers download requests for broken (`.unreadable`) or duplicate (`.duplicate`) package problem rows.
+    /// - Caps package parsing (`maxPackagesToParse`), deletion-marker download requests (`maxMarkerDownloadRequests`),
+    ///   and one-shot package download requests (`maxDownloadRequests`), checking `shouldCancel()` before each item.
+    public func reconcileIncrementalBounded(
+        discovery providedDiscovery: DataAreaDiscovery? = nil,
+        maxPackagesToParse: Int,
+        maxDownloadRequests: Int,
+        maxMarkerDownloadRequests: Int = 16,
+        shouldCancel: @escaping @Sendable () -> Bool = { false },
+        requestDownload: (@Sendable (URL) throws -> Void)? = nil,
+    ) async -> IncrementalBackgroundResult {
+        await withCheckedContinuation { continuation in
+            enqueueOnQueue { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: IncrementalBackgroundResult(cancelled: true))
+                    return
+                }
+                let result = performIncrementalBounded(
+                    providedDiscovery: providedDiscovery,
+                    maxPackagesToParse: max(0, maxPackagesToParse),
+                    maxDownloadRequests: max(0, maxDownloadRequests),
+                    maxMarkerDownloadRequests: max(0, maxMarkerDownloadRequests),
+                    shouldCancel: shouldCancel,
+                    requestDownload: requestDownload,
+                )
+                continuation.resume(returning: result)
             }
         }
     }
@@ -379,7 +486,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// Requests the packages the index of an earlier launch lists as not downloaded, before any scan.
     private func requestDownloadsFromIndex() {
         do {
-            let packages = try index.allEntries().filter { !$0.isDownloaded && !$0.packagePath.isEmpty }.map {
+            let packages = try index.allEntries().filter { !$0.isDownloaded && $0.problem == nil && !$0.packagePath.isEmpty }.map {
                 DataAreaPackageSnapshot(
                     relativePath: $0.packagePath,
                     packageURL: area.conversationsURL.appendingPathComponent($0.packagePath, isDirectory: true),
@@ -413,7 +520,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             return fresh
         }
         guard !toRequest.isEmpty else { return }
-        downloadQueue.async { [weak self] in
+        enqueueOnDownloadQueue { [weak self] in
             guard let self else { return }
             for id in toRequest {
                 guard !isStopped else { return }
@@ -489,6 +596,12 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         let deletingPaths: Set<String>
         /// False when a package missing from the disk may still be known to iCloud only (`reconcileDisk`).
         var dropsAbsent = true
+        /// False during bounded background passes so no delayed `scheduleRecheck` timers outlive the pass.
+        var schedulesRechecks = true
+        /// Upper bound on package parses in a bounded background pass (`nil` = unbounded foreground pass).
+        var maxPackagesToParse: Int?
+        var parseAttempts = 0
+        var hitParseLimit = false
         /// Rows kept although the listing lacks them: on the disk, made here, or not checkable now.
         var keptOnDisk = 0
         var keptMadeHere = 0
@@ -540,6 +653,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         case waiting
         case missing
         case unreadable
+        /// Skipped because a bounded background pass reached `maxPackagesToParse`.
+        case deferred
     }
 
     private func makePass(discovery: DataAreaDiscovery? = nil) throws -> Pass {
@@ -598,16 +713,16 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         case let .present(package):
             pass.keptOnDisk += 1
             _ = try process(package, in: pass)
-            scheduleRecheck(of: path)
+            if pass.schedulesRechecks { scheduleRecheck(of: path) }
         case .absent where isAwaited || (!pass.dropsAbsent && !isMarked), .incomplete where isAwaited:
             pass.keptMadeHere += 1
         case .incomplete:
-            if try keepIncompletePackage(at: path, in: pass) { scheduleRecheck(of: path) }
+            if try keepIncompletePackage(at: path, in: pass), pass.schedulesRechecks { scheduleRecheck(of: path) }
         case let .unknown(reason):
             if pass.keptUnchecked == 0 { Logger.database.errorFile("[Index] cannot check \(path), keeping its row: \(reason)") }
             pass.keptUnchecked += 1
             if isUnreadable(path, in: pass) { pass.noteUnreadable(path) }
-            scheduleRecheck(of: path)
+            if pass.schedulesRechecks { scheduleRecheck(of: path) }
         case .absent:
             state.withLock { _ = $0.rechecks.removeValue(forKey: path) }
             try removePackageRow(at: path, in: pass)
@@ -791,6 +906,18 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
         let missingAttachmentIcon = current?.icon?.isAttachment == true && current?.iconData == nil
         let isForced = pass.forced.contains(path)
+        if pass.maxPackagesToParse != nil,
+           let current,
+           current.problem == .unreadable,
+           current.isDownloaded,
+           current.jsonlSize == pkg.jsonlSize,
+           current.jsonlMtimeMs == pkg.jsonlMtimeMs,
+           !isForced
+        {
+            pass.stats.skippedUnchangedCount += 1
+            pass.noteUnreadable(path)
+            return .unchanged(current.id)
+        }
         if let current, let conversationId,
            current.isDownloaded,
            !current.isPlaceholderId,
@@ -807,6 +934,14 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             pass.stats.skippedUnchangedCount += 1
             pass.noteReadable(path)
             return .unchanged(current.id)
+        }
+
+        if let limit = pass.maxPackagesToParse {
+            guard pass.parseAttempts < limit else {
+                pass.hitParseLimit = true
+                return .deferred
+            }
+            pass.parseAttempts += 1
         }
 
         // Parse the package off-main via coordinated read, evaluating any downloaded deletion marker.
@@ -1078,7 +1213,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     private func enqueueDiscovery(_ discovery: DataAreaDiscovery) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             let progressive = state.withLock { $0.isFullBuildPending }
             _ = performReconcile(discovery: discovery, progressive: progressive, allowCorruptionRetry: true)
@@ -1087,9 +1222,186 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     private func enqueueDelta(_ delta: DataAreaDelta) {
-        queue.async { [weak self] in
+        enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             _ = performDelta(delta)
+        }
+    }
+
+    private func performIncrementalBounded(
+        providedDiscovery: DataAreaDiscovery?,
+        maxPackagesToParse: Int,
+        maxDownloadRequests: Int,
+        maxMarkerDownloadRequests: Int,
+        shouldCancel: @Sendable () -> Bool,
+        requestDownload: (@Sendable (URL) throws -> Void)?,
+    ) -> IncrementalBackgroundResult {
+        guard !isStopped, !shouldCancel() else {
+            return IncrementalBackgroundResult(cancelled: true)
+        }
+        guard !index.needsFullRebuild else {
+            Logger.database.infoFile("[Index] background incremental pass skipped: index requires full rebuild")
+            return IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
+        }
+
+        let discovery: DataAreaDiscovery = if let providedDiscovery {
+            providedDiscovery
+        } else {
+            DataAreaItems.withoutMaterializing { scanner.scan() }
+        }
+        guard !isStopped, !shouldCancel() else {
+            return IncrementalBackgroundResult(cancelled: true)
+        }
+
+        var result = IncrementalBackgroundResult()
+        do {
+            let pass = try makePass(discovery: discovery)
+            pass.dropsAbsent = (area.kind == .local)
+            pass.schedulesRechecks = false
+            pass.maxPackagesToParse = maxPackagesToParse
+            let discoveredPaths = pass.discoveredPaths ?? []
+
+            // 1. Handle rows absent from this listing without blindly dropping unmaterialized iCloud rows or
+            //    scheduling delayed foreground recheck timers.
+            var unlisted: [String] = []
+            for row in pass.editor.allEntries {
+                if isStopped || shouldCancel() {
+                    result.cancelled = true
+                    break
+                }
+                let isStray = try pass.editor.entry(path: row.packagePath)?.id != row.id
+                if isStray || pass.pendingPlaceholders[row.packagePath] != nil {
+                    try pass.editor.remove(id: row.id)
+                    pass.stats.removedCount += 1
+                } else if !discoveredPaths.contains(row.packagePath) {
+                    unlisted.append(row.packagePath)
+                }
+            }
+            if !result.cancelled {
+                for path in unlisted.sorted() {
+                    if isStopped || shouldCancel() {
+                        result.cancelled = true
+                        break
+                    }
+                    try processUnlisted(path, in: pass)
+                }
+            }
+
+            // 2. Process discovered packages newest-first while respecting `maxPackagesToParse` and `shouldCancel`.
+            let sortedPackages = discovery.packages.sorted(by: LocalDirectoryPackageScanner.isNewerPackage)
+            var newlyDiscoveredUndownloaded: [URL] = []
+            var existingUndownloaded: [URL] = []
+            var seenUndownloadedPaths: Set<String> = []
+
+            if !result.cancelled {
+                for listedPkg in sortedPackages {
+                    if isStopped || shouldCancel() {
+                        result.cancelled = true
+                        break
+                    }
+                    let priorRow = try pass.editor.entry(path: listedPkg.relativePath)
+                    guard let pkg = try current(listedPkg, in: pass) else { continue }
+                    let outcome = try process(pkg, in: pass)
+                    if case .placeholder = outcome {
+                        // Never trigger downloads for broken/duplicate problem rows.
+                        let rowAfter = try pass.editor.entry(path: pkg.relativePath)
+                        if priorRow?.problem == nil, rowAfter?.problem == nil, rowAfter?.isDownloaded == false {
+                            let canonical = pkg.packageURL.standardizedFileURL.path
+                            if seenUndownloadedPaths.insert(canonical).inserted {
+                                if priorRow == nil {
+                                    result.newlyDiscoveredUndownloadedCount += 1
+                                    newlyDiscoveredUndownloaded.append(pkg.packageURL)
+                                } else {
+                                    existingUndownloaded.append(pkg.packageURL)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Remove any pending placeholder deletion whose package is no longer in the data area.
+            if !result.cancelled {
+                for (path, entry) in pass.pendingPlaceholders where !discoveredPaths.contains(path) {
+                    let package = area.conversationsURL.appendingPathComponent(path, isDirectory: true)
+                    if FDConvStore.packageStatus(of: package) == .missing {
+                        try? FDConvStore.removePendingDeletion(entry, in: FDConvStore.pendingDeletionsURL(root: area.conversationsURL))
+                    }
+                }
+            }
+
+            if !result.cancelled {
+                try commit(pass, isLast: true)
+            } else {
+                try commit(pass, isLast: false, publish: true)
+            }
+
+            result.parsedCount = pass.stats.parsedCount
+            result.skippedUnchangedCount = pass.stats.skippedUnchangedCount
+            result.removedCount = pass.stats.removedCount
+            result.hasMorePackagesToParse = pass.hitParseLimit
+            result.changed = pass.stats.changed
+
+            // 3. Include previously indexed undownloaded rows kept in iCloud when their directory was not materialized,
+            //    explicitly excluding broken/duplicate `packageProblem` rows.
+            let keptUndownloaded = pass.editor.allEntries
+                .filter { !$0.isDownloaded && $0.problem == nil && !$0.packagePath.isEmpty }
+                .sorted { $0.createdMs != $1.createdMs ? $0.createdMs > $1.createdMs : $0.packagePath > $1.packagePath }
+            for row in keptUndownloaded {
+                let url = area.conversationsURL.appendingPathComponent(row.packagePath, isDirectory: true)
+                if seenUndownloadedPaths.insert(url.standardizedFileURL.path).inserted {
+                    existingUndownloaded.append(url)
+                }
+            }
+
+            // 4. Issue bounded one-shot download requests for undownloaded deletion markers and packages without
+            //    starting any background polling timer or instantiating `ConversationDownloadRequester`.
+            if !result.cancelled, !isStopped, !shouldCancel() {
+                for markerId in discovery.undownloadedDeletedIds.sorted().prefix(maxMarkerDownloadRequests) {
+                    if isStopped || shouldCancel() {
+                        result.cancelled = true
+                        break
+                    }
+                    let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: markerId)
+                    do {
+                        try area.startDownloading(markerURL)
+                        result.markerDownloadRequestsIssued += 1
+                    } catch {
+                        Logger.database.errorFile("[Index] background marker download request failed for \(markerId): \(error)")
+                    }
+                }
+            }
+
+            let orderedUndownloaded = newlyDiscoveredUndownloaded + existingUndownloaded
+            result.totalUndownloadedCount = orderedUndownloaded.count
+            let packageDownloads = DataAreaPackageDownloads(area: area)
+            let downloadAction: @Sendable (URL) throws -> Void = requestDownload ?? { url in
+                try packageDownloads.startDownloading(url)
+            }
+            if !result.cancelled, !isStopped, !shouldCancel() {
+                for packageURL in orderedUndownloaded.prefix(maxDownloadRequests) {
+                    if isStopped || shouldCancel() {
+                        result.cancelled = true
+                        break
+                    }
+                    do {
+                        try downloadAction(packageURL)
+                        result.downloadRequestsIssued += 1
+                    } catch {
+                        Logger.database.errorFile("[Index] background package download request failed for \(ConversationDownloadRequester.name(packageURL)): \(error)")
+                    }
+                }
+            }
+            result.hasMoreUndownloaded = orderedUndownloaded.count > result.downloadRequestsIssued
+            return result
+        } catch let error as ConversationIndex.IndexError where error.isCorruption {
+            // Never wipe and trigger a full rebuild inside a background task; defer to foreground launch.
+            Logger.database.errorFile("[Index] background incremental pass aborted on corrupt index (\(error)); deferring rebuild to foreground")
+            result.skippedNeedsFullRebuild = true
+            return result
+        } catch {
+            Logger.database.errorFile("[Index] background incremental pass failed: \(error)")
+            return result
         }
     }
 

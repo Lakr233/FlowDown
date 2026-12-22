@@ -552,6 +552,11 @@ final class ConversationFileList: @unchecked Sendable {
         lock.withLock { localInfoGeneration[id.lowercased()] }
     }
 
+    /// Whether any local conversation create/edit metadata write is currently in flight.
+    var hasPendingLocalInfoWrites: Bool {
+        lock.withLock { !localInfoGeneration.isEmpty }
+    }
+
     /// Clears the pending local-info write marker for `id` once its disk write has been re-indexed (or reverted).
     func clearLocalInfoPending(_ id: String, ifAtMost limit: Int? = nil) {
         lock.withLock {

@@ -61,6 +61,26 @@ public struct SmallFileMarkerMerge: Equatable, Sendable {
     }
 }
 
+/// Outcome of a bounded one-shot background download request pass for small files and small-file deletion markers.
+public struct SmallFileBackgroundDownloadResult: Equatable, Sendable {
+    public var totalUndownloadedCount = 0
+    public var downloadRequestsIssued = 0
+    public var hasMoreUndownloaded = false
+    public var cancelled = false
+
+    public init(
+        totalUndownloadedCount: Int = 0,
+        downloadRequestsIssued: Int = 0,
+        hasMoreUndownloaded: Bool = false,
+        cancelled: Bool = false,
+    ) {
+        self.totalUndownloadedCount = totalUndownloadedCount
+        self.downloadRequestsIssued = downloadRequestsIssued
+        self.hasMoreUndownloaded = hasMoreUndownloaded
+        self.cancelled = cancelled
+    }
+}
+
 /// Coordinated small-file storage for FlowDown 6.0 (`Models/*.fdmodel`, `MCP/*.fdmcp`, `Templates/*.fdtemplate`,
 /// and `Deleted/<id>.<ext>`; step 3, commit 5; mapping sections 2.4, 2.6, 2.7, 2.13, 4; Ato review 2.M.1-2).
 ///
@@ -501,5 +521,56 @@ public enum SmallFileStore {
             }
             return result
         }
+    }
+
+    /// Scans `Deleted/` (small-file markers) and `Models/`, `MCP/`, `Templates/` metadata without materializing
+    /// dataless files, issuing at most `limit` one-shot `startDownloading` requests while respecting `shouldCancel`.
+    public static func requestBoundedDownloads(
+        in area: any DataArea,
+        limit: Int,
+        shouldCancel: @Sendable () -> Bool = { false },
+    ) -> SmallFileBackgroundDownloadResult {
+        guard !shouldCancel() else {
+            return SmallFileBackgroundDownloadResult(cancelled: true)
+        }
+        let maxRequests = max(0, limit)
+        var candidates: [URL] = []
+        var seenPaths: Set<String> = []
+
+        func appendCandidate(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seenPaths.insert(key).inserted {
+                candidates.append(url)
+            }
+        }
+
+        DataAreaItems.withoutMaterializing {
+            for item in DataAreaItems.list(in: area.deletedURL) where !item.isDirectory {
+                guard SmallFileKind.parseMarkerName(item.name) != nil, item.status == .notDownloaded else { continue }
+                appendCandidate(item.url)
+            }
+            for kind in SmallFileKind.allCases {
+                for item in DataAreaItems.list(in: kind.folderURL(in: area)) where !item.isDirectory {
+                    guard kind.parseFileName(item.name) != nil, item.status == .notDownloaded else { continue }
+                    appendCandidate(item.url)
+                }
+            }
+        }
+
+        var result = SmallFileBackgroundDownloadResult(totalUndownloadedCount: candidates.count)
+        for url in candidates.prefix(maxRequests) {
+            if shouldCancel() {
+                result.cancelled = true
+                break
+            }
+            do {
+                try area.startDownloading(url)
+                result.downloadRequestsIssued += 1
+            } catch {
+                Logger.database.errorFile("[SmallFiles] background download request failed for \(url.lastPathComponent): \(error)")
+            }
+        }
+        result.hasMoreUndownloaded = candidates.count > result.downloadRequestsIssued
+        return result
     }
 }

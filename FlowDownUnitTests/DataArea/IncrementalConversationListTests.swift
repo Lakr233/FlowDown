@@ -546,6 +546,7 @@ struct IncrementalConversationListTests {
     @Test
     func `a look on becoming active finds what no folder told of`() async throws {
         try await DataAreaSandbox.withAsync("delta-active") { sandbox in
+            let openBefore = LocalPackageTree.openDescriptorCount
             let area = try ConvArea.area(sandbox)
             let package = try Self.write(title: "Edited Elsewhere", ms: F.creationMs, root: area.conversationsURL)
             let scanner = LocalDirectoryPackageScanner(area: area)
@@ -561,6 +562,8 @@ struct IncrementalConversationListTests {
             scanner.checkForChanges()
             try await ConvTest.waitUntil(timeout: .seconds(15)) { !deltas.all.isEmpty }
             #expect(try deltas.all[0].packages.map(\.relativePath) == [Self.path(package, area.conversationsURL)])
+            scanner.stop()
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { LocalPackageTree.openDescriptorCount == openBefore }
         }
     }
 
@@ -611,7 +614,9 @@ struct IncrementalConversationListTests {
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
         ConversationManager.prepareDataAreaAtLaunch = {}
         ConversationManager.makePackageScanner = { LocalDirectoryPackageScanner(area: $0) }
+        ChatSelection.shared.select(.none)
         await ConversationManager.shared.files.resetAndStopReconciler()
+        try? await Task.sleep(for: .milliseconds(20))
         defer {
             ConversationManager.prepareDataAreaAtLaunch = prepare
             ConversationManager.makePackageScanner = scanner

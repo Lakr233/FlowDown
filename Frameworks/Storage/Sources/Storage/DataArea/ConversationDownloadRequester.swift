@@ -198,10 +198,7 @@ public struct DataAreaPackageDownloads: UbiquitousDownloading {
     /// are only in iCloud would otherwise wait for the network, and hold up every request behind it. Such a look fails
     /// at once instead.
     private static func withoutMaterializing<T>(_ body: () throws -> T) rethrows -> T {
-        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
-        defer { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, max(previous, 0)) }
-        return try body()
+        try DataAreaItems.withoutMaterializing(body)
     }
 }
 
@@ -351,6 +348,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
     }
 
     private struct ScheduledTick {
+        let id: UInt64
         let deadline: Date
         let work: DispatchWorkItem
     }
@@ -373,6 +371,9 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         /// Looks in a row that could not read a package's state.
         var readFailures: [String: Int] = [:]
         var scheduledTick: ScheduledTick?
+        var nextScheduledTickId: UInt64 = 0
+        var autoTickPaused = false
+        var pendingQueueOperations = 0
         var cancelled = false
     }
 
@@ -437,6 +438,27 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         DataAreaRegistry.area(containing: package).map(forArea)
     }
 
+    /// The already-created requester of `area`, if any (never instantiates one lazily).
+    public static func existing(for area: any DataArea) -> ConversationDownloadRequester? {
+        let key = area.rootURL.standardizedFileURL.path
+        return registry.withLock { requesters in
+            guard let existing = requesters[key],
+                  let downloads = existing.downloads as? DataAreaPackageDownloads,
+                  downloads.area === area
+            else { return nil }
+            return existing
+        }
+    }
+
+    /// Pauses or resumes deadline-driven auto-tick scheduling across all registered data-area requesters.
+    /// Used while the app is suspended/woken for background tasks so foreground retries never wake in background.
+    public static func setAllBackgroundAutoTickPaused(_ paused: Bool) {
+        let snapshot = registry.withLock { Array($0.values) }
+        for requester in snapshot {
+            requester.setBackgroundAutoTickPaused(paused)
+        }
+    }
+
     /// Resets backoff and immediately retries downloads across every active data-area requester (called by
     /// `DownloadNetworkMonitor` on connectivity recovery, and available to tests).
     public static func notifyAllNetworkAvailable() {
@@ -460,7 +482,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
     /// `requestOpened` without waiting for it (from the main thread when a conversation is opened).
     /// Pass `force: true` for explicit user opens so backoff resets immediately.
     public func requestOpenedSoon(_ package: URL, conversationId: String? = nil, force: Bool = false) {
-        queue.async { [self] in _ = requestOpenedOnQueue(package, conversationId: conversationId, force: force, touch: true) }
+        enqueueOnQueue { [self] in _ = requestOpenedOnQueue(package, conversationId: conversationId, force: force, touch: true) }
     }
 
     /// The opened conversation is open (or its session closed): it no longer holds the background back.
@@ -471,12 +493,13 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
             Self.removeFromWaitingLocked(&s, key: key)
             s.itemBackoff.removeValue(forKey: key)
         }
-        queue.async { [self] in pumpOnQueue() }
+        enqueueOnQueue { [self] in pumpOnQueue() }
     }
 
-    /// Resets global and per-item backoff on connectivity recovery and immediately triggers due retries when work exists.
+    /// Resets global and per-item backoff on connectivity recovery and immediately triggers due retries when work exists
+    /// (unless auto-tick is paused while in background, in which case foreground resume immediately reschedules due work).
     public func notifyNetworkAvailable() {
-        let hasWork = state.withLock { s -> Bool in
+        let shouldTick = state.withLock { s -> Bool in
             s.globalBackoff = GlobalBackoff()
             s.itemBackoff.removeAll()
             s.metadataFailures.removeAll()
@@ -487,10 +510,11 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
             for key in s.inFlight.keys {
                 s.inFlight[key]?.nextRetryAt = at
             }
+            guard !s.autoTickPaused else { return false }
             return !s.opened.isEmpty || !s.inFlight.isEmpty || (!s.waitingKeys.isEmpty && !s.cancelled)
         }
-        guard hasWork else { return }
-        queue.async { [self] in tickOnQueue() }
+        guard shouldTick else { return }
+        enqueueOnQueue { [self] in tickOnQueue() }
     }
 
     /// Seconds until the next scheduled retry for `package`, or `nil` when none is backed off (used by `FDConvSession`
@@ -705,7 +729,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
             return added
         }
         guard added > 0 else { return }
-        queue.async { [self] in pumpOnQueue() }
+        enqueueOnQueue { [self] in pumpOnQueue() }
     }
 
     /// Stops asking for packages in the background (the index stopped); the opened conversation is still asked for.
@@ -734,6 +758,46 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
     /// Waits for the work handed over so far (tests).
     public func waitUntilIdle() {
         queue.sync {}
+    }
+
+    /// Awaits all currently queued download-request operations without blocking the caller's thread.
+    public func waitUntilIdleAsync() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    /// Whether explicit download-request work is currently queued or executing on the requester queue
+    /// (excludes delayed future auto-tick timers).
+    public var hasQueuedWork: Bool {
+        state.withLock { $0.pendingQueueOperations > 0 }
+    }
+
+    /// Pauses or resumes deadline-driven auto-tick scheduling. Pausing immediately cancels any scheduled future
+    /// timer so backgrounded apps incur zero idle wakeups; resuming reschedules any due work cleanly.
+    public func setBackgroundAutoTickPaused(_ paused: Bool) {
+        let (cancelWork, shouldReschedule) = state.withLock { s -> (DispatchWorkItem?, Bool) in
+            guard s.autoTickPaused != paused else { return (nil, false) }
+            s.autoTickPaused = paused
+            if paused {
+                let old = s.scheduledTick?.work
+                s.scheduledTick = nil
+                return (old, false)
+            }
+            return (nil, true)
+        }
+        cancelWork?.cancel()
+        if shouldReschedule {
+            scheduleTickIfNeeded()
+        }
+    }
+
+    private func enqueueOnQueue(_ work: @escaping @Sendable () -> Void) {
+        state.withLock { $0.pendingQueueOperations += 1 }
+        queue.async { [self] in
+            defer { state.withLock { $0.pendingQueueOperations = max(0, $0.pendingQueueOperations - 1) } }
+            work()
+        }
     }
 
     // MARK: Failures of the Metadata Query
@@ -853,12 +917,22 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         Logger.database.infoFile("[Downloads] request \(accepted ? "accepted" : "refused") for \(Self.name(package)), attempt \(attempt): \(downloads.downloadDetails(of: package))")
     }
 
-    private func tickOnQueue() {
+    private func tickOnQueue(scheduledTickId: UInt64? = nil) {
         let at = now()
-        let (opened, inFlight) = state.withLock { s -> ([Request], [Request]) in
+        let (shouldSkip, cancelWork, opened, inFlight) = state.withLock { s -> (Bool, DispatchWorkItem?, [Request], [Request]) in
+            if let scheduledTickId {
+                guard !s.autoTickPaused, s.scheduledTick?.id == scheduledTickId else {
+                    return (true, nil, [], [])
+                }
+                s.scheduledTick = nil
+                return (false, nil, Array(s.opened.values), Array(s.inFlight.values))
+            }
+            let old = s.scheduledTick?.work
             s.scheduledTick = nil
-            return (Array(s.opened.values), Array(s.inFlight.values))
+            return (false, old, Array(s.opened.values), Array(s.inFlight.values))
         }
+        cancelWork?.cancel()
+        guard !shouldSkip else { return }
         for request in opened {
             let key = Self.key(request.url)
             if at.timeIntervalSince(request.lastTouchedAt) >= configuration.openedExpiry {
@@ -1171,6 +1245,7 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
     }
 
     private static func computeNextWakeupDate(state s: State, configuration: Configuration, at: Date) -> Date? {
+        guard !s.autoTickPaused else { return nil }
         let hasWaiting = !s.cancelled && !s.waitingKeys.isEmpty
         guard !s.opened.isEmpty || !s.inFlight.isEmpty || hasWaiting else { return nil }
 
@@ -1252,10 +1327,12 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                 return (nil, nil)
             }
             let old = s.scheduledTick?.work
+            s.nextScheduledTickId &+= 1
+            let tickId = s.nextScheduledTickId
             let work = DispatchWorkItem { [weak self] in
-                self?.tickOnQueue()
+                self?.tickOnQueue(scheduledTickId: tickId)
             }
-            s.scheduledTick = ScheduledTick(deadline: desired, work: work)
+            s.scheduledTick = ScheduledTick(id: tickId, deadline: desired, work: work)
             let delay = max(0.05, desired.timeIntervalSince(currentNow))
             return (old, (delay, work))
         }

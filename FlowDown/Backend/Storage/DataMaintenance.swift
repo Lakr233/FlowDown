@@ -296,6 +296,7 @@ enum DataMaintenance {
                 // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
                 // operational without immediately recreating `<container>/FlowDown/`.
                 SyncSettings.setSyncEnabled(false)
+                BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "iCloud data deleted")
                 if let next = try? await DataAreaQueue.shared.perform({
                     let directories = try FDConvDataArea.directoriesProvider()
                     let environment = FDConvDataArea.currentEnvironment(syncEnabled: false)
@@ -320,6 +321,7 @@ enum DataMaintenance {
     static func reset() async {
         await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "app reset")
             FDConvDataArea.clearActiveArea()
             // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
