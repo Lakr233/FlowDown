@@ -249,7 +249,11 @@ public enum DataAreaItems {
     public static func status(of url: URL) -> DataAreaItemStatus {
         let manager = FileManager.default
         if manager.fileExists(atPath: url.path) {
-            let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            // Read fresh: a URL kept between looks (a session's package) caches its resource values, and a cached
+            // "not downloaded" would never change.
+            var fresh = url
+            fresh.removeAllCachedResourceValues()
+            let values = try? fresh.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
             if values?.isUbiquitousItem == true, values?.ubiquitousItemDownloadingStatus == .notDownloaded { return .notDownloaded }
             return .downloaded
         }

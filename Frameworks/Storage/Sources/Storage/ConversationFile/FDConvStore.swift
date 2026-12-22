@@ -276,7 +276,7 @@ public final class FDConvStore {
         // placeholder's queue (Ato 5768 H3): the reconciler reads the real UUID and runs on the real conversation queue.
         if id.hasPrefix(ConversationIndex.placeholderIdPrefix) {
             if packageStatus(of: package) == .notDownloaded {
-                try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                ConversationDownloadRequester.forPackage(package)?.requestOpened(package, conversationId: id)
                 throw DataAreaError.notDownloaded(path: relativePath(ofPackage: package, root: root) ?? package.lastPathComponent)
             }
             throw StoreError.sessionMismatch(existing: nil, expected: id)
@@ -287,7 +287,8 @@ public final class FDConvStore {
         do {
             switch packageStatus(of: package) {
             case .notDownloaded:
-                try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
+                // The opened conversation's package comes first (Ato 6193): asked for now, and again while it is waited for.
+                ConversationDownloadRequester.forPackage(package)?.requestOpened(package, conversationId: id)
                 throw DataAreaError.notDownloaded(path: relativePath(ofPackage: package, root: root) ?? package.lastPathComponent)
             case .downloaded:
                 break

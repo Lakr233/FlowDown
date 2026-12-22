@@ -8,25 +8,32 @@ enum SidebarConversationRowStatus: Equatable {
     case downloading
     /// The package could not be downloaded or read: red dot.
     case unavailable
+    /// iCloud could not download the package, with the reason it gave (`ConversationDownloadFailures`): red dot. It is
+    /// still asked for, and the dot goes back to gray (or away) once a request goes through.
+    case downloadFailed(String)
 
     /// Why the dot is there: the hover tool tip, the context menu title and part of the row's accessibility value.
     var reason: String {
         switch self {
         case .downloading: String(localized: "Downloading from iCloud")
         case .unavailable: String(localized: "Unable to Open Conversation")
+        case let .downloadFailed(reason):
+            String(localized: "Could not download from iCloud: \(MessageListView.downloadFailureReason(reason))")
         }
     }
 
     var dotColor: UIColor {
         switch self {
         case .downloading: .systemGray
-        case .unavailable: .systemRed
+        case .unavailable, .downloadFailed: .systemRed
         }
     }
 
-    /// An unreadable (or failed) package wins over "not downloaded": downloading again will not fix what is there.
-    static func resolve(isUnavailable: Bool, isDownloading: Bool) -> SidebarConversationRowStatus? {
+    /// An unreadable (or failed) package wins over "not downloaded": downloading again will not fix what is there. A
+    /// download iCloud refused wins over "downloading": the gray dot would hide why it does not arrive.
+    static func resolve(isUnavailable: Bool, isDownloading: Bool, downloadFailure: String? = nil) -> SidebarConversationRowStatus? {
         if isUnavailable { return .unavailable }
+        if let downloadFailure { return .downloadFailed(downloadFailure) }
         if isDownloading { return .downloading }
         return nil
     }
@@ -41,6 +48,7 @@ enum SidebarConversationRowStatus: Equatable {
         return resolve(
             isUnavailable: manager.isConversationUnreadable(id),
             isDownloading: manager.isConversationDownloading(id),
+            downloadFailure: ConversationDownloadFailures.shared.failure(for: id),
         )
     }
 }
