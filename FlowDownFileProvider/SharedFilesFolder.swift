@@ -18,6 +18,11 @@
         static let documentStorageFolderName = "File Provider Storage"
         static let domainIdentifier = "FlowDown"
         static let domainPath = "FlowDown"
+        static let mirrorDirectoryName = ".fp-mirror"
+
+        static func mirrorURL(folderURL: URL) -> URL {
+            folderURL.appendingPathComponent(mirrorDirectoryName, isDirectory: true)
+        }
 
         static func documentStorageURL(containerURL: URL) -> URL {
             containerURL.appendingPathComponent(documentStorageFolderName, isDirectory: true)
@@ -126,6 +131,9 @@
             guard components.count >= base.count, Array(components.prefix(base.count)) == base else { return nil }
             let relative = components.dropFirst(base.count)
             guard !relative.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+            if let first = relative.first, first.caseInsensitiveCompare(SharedFiles.mirrorDirectoryName) == .orderedSame {
+                return nil
+            }
             return relative.isEmpty ? Self.rootIdentifier : "/" + relative.joined(separator: "/")
         }
 
@@ -133,6 +141,9 @@
             guard identifier.hasPrefix("/") else { return nil }
             let parts = identifier.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             guard !parts.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+            if let first = parts.first, first.caseInsensitiveCompare(SharedFiles.mirrorDirectoryName) == .orderedSame {
+                return nil
+            }
             return parts.reduce(root) { $0.appendingPathComponent($1) }
         }
 
@@ -219,14 +230,18 @@
 
         func createDirectory(named name: String, in parent: String) throws -> SharedFilesEntry {
             let destination = try destinationURL(named: name, in: parent, replacing: nil)
-            try fileManager.createDirectory(at: destination.url, withIntermediateDirectories: false)
+            try coordinateWriting(destination.url, options: []) { coordinatedURL in
+                try fileManager.createDirectory(at: coordinatedURL, withIntermediateDirectories: false)
+            }
             return try entry(for: destination.identifier)
         }
 
         /// Copies a file or package into a folder under its own name.
         func importItem(at source: URL, into parent: String) throws -> SharedFilesEntry {
             let destination = try destinationURL(named: source.lastPathComponent, in: parent, replacing: nil)
-            try fileManager.copyItem(at: source, to: destination.url)
+            try coordinateReading(source, writing: destination.url) { coordinatedSource, coordinatedDestination in
+                try fileManager.copyItem(at: coordinatedSource, to: coordinatedDestination)
+            }
             return try entry(for: destination.identifier)
         }
 
@@ -243,12 +258,21 @@
             let destination = try destinationURL(named: name, in: parent, replacing: identifier)
             guard destination.identifier != identifier else { return try entry(for: identifier) }
             if destination.identifier.caseInsensitiveCompare(identifier) == .orderedSame {
-                // A case-only rename: go through a temporary name so it also works on case-insensitive volumes.
-                let temporary = source.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
-                try fileManager.moveItem(at: source, to: temporary)
-                try fileManager.moveItem(at: temporary, to: destination.url)
+                // A case-only rename: coordinate the item and go through a temporary name so it also works on case-insensitive volumes.
+                try coordinateWriting(source, options: .forMoving) { coordinatedSource, coordinator in
+                    let target = coordinatedSource.deletingLastPathComponent().appendingPathComponent(name)
+                    let temporary = coordinatedSource.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
+                    coordinator.item(at: coordinatedSource, willMoveTo: target)
+                    try fileManager.moveItem(at: coordinatedSource, to: temporary)
+                    try fileManager.moveItem(at: temporary, to: target)
+                    coordinator.item(at: coordinatedSource, didMoveTo: target)
+                }
             } else {
-                try fileManager.moveItem(at: source, to: destination.url)
+                try coordinateMoving(source, to: destination.url) { coordinatedSource, coordinatedDestination, coordinator in
+                    coordinator.item(at: coordinatedSource, willMoveTo: coordinatedDestination)
+                    try fileManager.moveItem(at: coordinatedSource, to: coordinatedDestination)
+                    coordinator.item(at: coordinatedSource, didMoveTo: coordinatedDestination)
+                }
             }
             return try entry(for: destination.identifier)
         }
@@ -257,12 +281,96 @@
             guard identifier != Self.rootIdentifier, let url = url(for: identifier), fileManager.fileExists(atPath: url.path) else {
                 throw SharedFilesError.noSuchItem(identifier)
             }
-            try fileManager.removeItem(at: url)
+            try coordinateWriting(url, options: .forDeleting) { coordinatedURL in
+                try fileManager.removeItem(at: coordinatedURL)
+            }
+        }
+
+        private func coordinateWriting(
+            _ url: URL,
+            options: NSFileCoordinator.WritingOptions,
+            _ body: (URL) throws -> Void,
+        ) throws {
+            try coordinateWriting(url, options: options) { coordinatedURL, _ in
+                try body(coordinatedURL)
+            }
+        }
+
+        private func coordinateWriting(
+            _ url: URL,
+            options: NSFileCoordinator.WritingOptions,
+            _ body: (URL, NSFileCoordinator) throws -> Void,
+        ) throws {
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            var coordinationError: NSError?
+            var operationError: Error?
+            coordinator.coordinate(writingItemAt: url, options: options, error: &coordinationError) { coordinatedURL in
+                do {
+                    try body(coordinatedURL, coordinator)
+                } catch {
+                    operationError = error
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            if let operationError { throw operationError }
+        }
+
+        private func coordinateReading(
+            _ source: URL,
+            writing destination: URL,
+            _ body: (URL, URL) throws -> Void,
+        ) throws {
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            var coordinationError: NSError?
+            var operationError: Error?
+            coordinator.coordinate(
+                readingItemAt: source,
+                options: [],
+                writingItemAt: destination,
+                options: .forReplacing,
+                error: &coordinationError,
+            ) { coordinatedSource, coordinatedDestination in
+                do {
+                    try body(coordinatedSource, coordinatedDestination)
+                } catch {
+                    operationError = error
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            if let operationError { throw operationError }
+        }
+
+        private func coordinateMoving(
+            _ source: URL,
+            to destination: URL,
+            _ body: (URL, URL, NSFileCoordinator) throws -> Void,
+        ) throws {
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            var coordinationError: NSError?
+            var operationError: Error?
+            coordinator.coordinate(
+                writingItemAt: source,
+                options: .forMoving,
+                writingItemAt: destination,
+                options: .forReplacing,
+                error: &coordinationError,
+            ) { coordinatedSource, coordinatedDestination in
+                do {
+                    try body(coordinatedSource, coordinatedDestination, coordinator)
+                } catch {
+                    operationError = error
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            if let operationError { throw operationError }
         }
 
         /// Validates a new name inside a folder. Collisions compare names case-insensitively, as Files expects.
         func destinationURL(named name: String, in parent: String, replacing existing: String?) throws -> (url: URL, identifier: String) {
             guard Self.isValidName(name) else { throw SharedFilesError.invalidName(name) }
+            if parent == Self.rootIdentifier, name.caseInsensitiveCompare(SharedFiles.mirrorDirectoryName) == .orderedSame {
+                throw SharedFilesError.invalidName(name)
+            }
             guard let parentURL = url(for: parent) else { throw SharedFilesError.noSuchItem(parent) }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: parentURL.path, isDirectory: &isDirectory) else { throw SharedFilesError.noSuchItem(parent) }

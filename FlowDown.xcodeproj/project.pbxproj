@@ -16,6 +16,7 @@
 		50433EC32F0D6A8200445939 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 50433EC22F0D6A8200445939 /* SwiftUI.framework */; };
 		50433ED12F0D6A8300445939 /* FlowDownWidgetsExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 50433EBF2F0D6A8200445939 /* FlowDownWidgetsExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F5440A012F10000000000008 /* FlowDownFileProvider.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F5440A012F10000000000002 /* FlowDownFileProvider.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F5440A012F1000000000000F /* Storage in Frameworks */ = {isa = PBXBuildFile; productRef = F5440A012F1000000000000E /* Storage */; };
 		5053972E2EED55AF00655FF7 /* ChatClientKit in Frameworks */ = {isa = PBXBuildFile; productRef = 5053972D2EED55AF00655FF7 /* ChatClientKit */; };
 		505535BC2D72F38900F54B28 /* AlignedCollectionViewFlowLayout in Frameworks */ = {isa = PBXBuildFile; productRef = 505535BB2D72F38900F54B28 /* AlignedCollectionViewFlowLayout */; };
 		505742472E1B8B8100A26090 /* DpkgVersion in Frameworks */ = {isa = PBXBuildFile; productRef = 505742462E1B8B8100A26090 /* DpkgVersion */; };
@@ -312,6 +313,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F5440A012F1000000000000F /* Storage in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -506,6 +508,9 @@
 				F5440A012F10000000000006 /* FlowDownFileProvider */,
 			);
 			name = FlowDownFileProvider;
+			packageProductDependencies = (
+				F5440A012F1000000000000E /* Storage */,
+			);
 			productName = FlowDownFileProvider;
 			productReference = F5440A012F10000000000002 /* FlowDownFileProvider.appex */;
 			productType = "com.apple.product-type.app-extension";
@@ -1139,6 +1144,7 @@
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) FLOWDOWN_UNIT_TESTS";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -1166,6 +1172,7 @@
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) FLOWDOWN_UNIT_TESTS";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
@@ -1678,6 +1685,10 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 5FD6A0012FE1000000000001 /* XCRemoteSwiftPackageReference "kwwk" */;
 			productName = KWWKAgent;
+		};
+		F5440A012F1000000000000E /* Storage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Storage;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

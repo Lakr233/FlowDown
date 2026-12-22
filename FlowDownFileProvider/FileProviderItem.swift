@@ -1,38 +1,90 @@
-import FileProvider
-import UniformTypeIdentifiers
+#if !targetEnvironment(macCatalyst)
 
-/// A file or folder of the shared folder as Files sees it.
-///
-/// Everything is local, so the item leaves out `isDownloaded`, `isMostRecentVersionDownloaded` and `isUploaded`.
-/// Files treats an item without them as fully local. Implementing them, even returning true, makes Files show a
-/// download badge on every folder.
-final class FileProviderItem: NSObject, NSFileProviderItemProtocol {
-    let entry: SharedFilesEntry
-    private let rootName: String
+    import FileProvider
+    #if FLOWDOWN_UNIT_TESTS
+        @preconcurrency @testable import FlowDown
+    #endif
+    import Foundation
+    import UniformTypeIdentifiers
 
-    init(entry: SharedFilesEntry, rootName: String) {
-        self.entry = entry
-        self.rootName = rootName
+    /// A local file, folder, or virtual root as Files sees it.
+    ///
+    /// Local items and folders deliberately do NOT implement `isDownloaded`, `isMostRecentVersionDownloaded`,
+    /// `isDownloading`, or `isUploaded`. Files treats an item without those optional Objective-C selectors as fully
+    /// local; implementing them (even returning `true`) makes Files show a bogus cloud download badge on folders and
+    /// local-only items.
+    ///
+    /// Ubiquitous iCloud file/package items use the `UbiquitousFileProviderItem` subclass below, which DOES implement
+    /// those selectors accurately.
+    class FileProviderItem: NSObject, NSFileProviderItemProtocol {
+        let mappedEntry: MappedFileProviderEntry
+        private let rootName: String
+
+        init(mappedEntry: MappedFileProviderEntry, rootName: String) {
+            self.mappedEntry = mappedEntry
+            self.rootName = rootName
+        }
+
+        convenience init(entry: SharedFilesEntry, rootName: String) {
+            self.init(mappedEntry: MappedFileProviderEntry(sharedEntry: entry), rootName: rootName)
+        }
+
+        /// Returns a `UbiquitousFileProviderItem` when the entry carries an iCloud download state (`isDownloaded != nil`),
+        /// or a plain `FileProviderItem` (no cloud selectors) for local items and folders.
+        static func make(entry: MappedFileProviderEntry, rootName: String) -> FileProviderItem {
+            if let downloaded = entry.isDownloaded {
+                return UbiquitousFileProviderItem(
+                    mappedEntry: entry,
+                    rootName: rootName,
+                    downloaded: downloaded,
+                    downloading: entry.isDownloading ?? false,
+                )
+            }
+            return FileProviderItem(mappedEntry: entry, rootName: rootName)
+        }
+
+        var itemIdentifier: NSFileProviderItemIdentifier { mappedEntry.itemIdentifier }
+        var parentItemIdentifier: NSFileProviderItemIdentifier { mappedEntry.parentItemIdentifier }
+        var filename: String { mappedEntry.isRoot ? rootName : mappedEntry.name }
+
+        var contentType: UTType {
+            if mappedEntry.typeIdentifier == MappedFileProviderContract.conversationUTTypeIdentifier {
+                return UTType(MappedFileProviderContract.conversationUTTypeIdentifier) ?? .package
+            }
+            if mappedEntry.typeIdentifier == MappedFileProviderContract.cloudModelUTTypeIdentifier {
+                return UTType(MappedFileProviderContract.cloudModelUTTypeIdentifier) ?? .data
+            }
+            return UTType(mappedEntry.typeIdentifier) ?? (mappedEntry.isDirectory ? .folder : .data)
+        }
+
+        var capabilities: NSFileProviderItemCapabilities { mappedEntry.capabilities }
+
+        var documentSize: NSNumber? { mappedEntry.isDirectory ? nil : NSNumber(value: mappedEntry.size) }
+        var childItemCount: NSNumber? { mappedEntry.childCount.map { NSNumber(value: $0) } }
+        var creationDate: Date? { mappedEntry.creationDate }
+        var contentModificationDate: Date? { mappedEntry.modificationDate }
+
+        var versionIdentifier: Data? { mappedEntry.contentVersion }
+        var itemVersion: NSFileProviderItemVersion {
+            NSFileProviderItemVersion(contentVersion: mappedEntry.contentVersion, metadataVersion: mappedEntry.metadataVersion)
+        }
     }
 
-    var itemIdentifier: NSFileProviderItemIdentifier { SharedFilesIdentifiers.itemIdentifier(for: entry.identifier) }
-    var parentItemIdentifier: NSFileProviderItemIdentifier { SharedFilesIdentifiers.itemIdentifier(for: entry.parentIdentifier) }
-    var filename: String { entry.isRoot ? rootName : entry.name }
-    var contentType: UTType { UTType(entry.typeIdentifier) ?? (entry.isDirectory ? .folder : .data) }
+    /// Subclass used exclusively for iCloud-backed file/package items so Files displays accurate download state without
+    /// adding cloud selectors to local folders or `LocalData` items.
+    final class UbiquitousFileProviderItem: FileProviderItem {
+        private let downloadedValue: Bool
+        private let downloadingValue: Bool
 
-    var capabilities: NSFileProviderItemCapabilities {
-        if entry.isRoot { return [.allowsContentEnumerating, .allowsAddingSubItems] }
-        if entry.isDirectory { return [.allowsContentEnumerating, .allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting] }
-        return [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+        init(mappedEntry: MappedFileProviderEntry, rootName: String, downloaded: Bool, downloading: Bool) {
+            downloadedValue = downloaded
+            downloadingValue = downloading
+            super.init(mappedEntry: mappedEntry, rootName: rootName)
+        }
+
+        var isDownloaded: Bool { downloadedValue }
+        var isMostRecentVersionDownloaded: Bool { downloadedValue }
+        var isDownloading: Bool { downloadingValue }
     }
 
-    var documentSize: NSNumber? { entry.isDirectory ? nil : NSNumber(value: entry.size) }
-    var childItemCount: NSNumber? { entry.childCount.map { NSNumber(value: $0) } }
-    var creationDate: Date? { entry.creationDate }
-    var contentModificationDate: Date? { entry.modificationDate }
-
-    var versionIdentifier: Data? { entry.contentVersion }
-    var itemVersion: NSFileProviderItemVersion {
-        NSFileProviderItemVersion(contentVersion: entry.contentVersion, metadataVersion: entry.metadataVersion)
-    }
-}
+#endif

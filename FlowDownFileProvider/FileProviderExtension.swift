@@ -1,22 +1,23 @@
+import Dispatch
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
 
-/// Shows FlowDown's shared folder as a location in the Files app.
+/// Shows FlowDown's shared folder plus mapped Conversations, Cloud Models, and Local Models in the Files app.
 ///
-/// This is a non-replicated provider on purpose: the files are ordinary local files in the App Group container
-/// that the app reads and writes directly, so there is nothing to download, upload or keep in a second copy.
-/// Every item is a real file at `urlForItem(withPersistentIdentifier:)`, and identifiers are paths inside the
-/// folder, so they never need a database of their own.
+/// Existing shared folder items (`导出`, `生成的图片`, user files) continue to live directly at
+/// `<documentStorageURL>/FlowDown/`. Mapped items are served through `<documentStorageURL>/FlowDown/.fp-mirror/`
+/// using coordinated I/O against the active data area (`iCloud` or `LocalData`) and `Models.Local/`.
 final class FileProviderExtension: NSFileProviderExtension {
-    private let folder: SharedFilesFolder
+    private let store: MappedFileProviderStore
     private let rootName: String
+    private let operationQueue = DispatchQueue(label: "wiki.qaq.flowdown.fileprovider.ops", qos: .userInitiated, attributes: .concurrent)
 
     override init() {
         let storage = NSFileProviderManager.default.documentStorageURL
         let root = storage.appendingPathComponent(SharedFiles.domainPath, isDirectory: true)
         _ = try? SharedFiles.prepareFolder(at: root)
-        folder = SharedFilesFolder(root: root)
+        store = MappedFileProviderStore(config: .live(sharedFolderURL: root))
         rootName = SharedFiles.displayName(bundle: .main)
         super.init()
     }
@@ -28,63 +29,89 @@ final class FileProviderExtension: NSFileProviderExtension {
     // MARK: Items and URLs
 
     override func item(for identifier: NSFileProviderItemIdentifier) throws -> NSFileProviderItem {
-        guard let path = SharedFilesIdentifiers.path(for: identifier), let entry = try? folder.entry(for: path) else {
+        do {
+            let entry = try store.entry(for: identifier)
+            return FileProviderItem.make(entry: entry, rootName: rootName)
+        } catch {
             throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: identifier)
         }
-        return FileProviderItem(entry: entry, rootName: rootName)
     }
 
     override func urlForItem(withPersistentIdentifier identifier: NSFileProviderItemIdentifier) -> URL? {
-        SharedFilesIdentifiers.path(for: identifier).flatMap { folder.url(for: $0) }
+        store.urlForItem(withPersistentIdentifier: identifier)
     }
 
     override func persistentIdentifierForItem(at url: URL) -> NSFileProviderItemIdentifier? {
-        folder.identifier(for: url).map { SharedFilesIdentifiers.itemIdentifier(for: $0) }
+        store.persistentIdentifierForItem(at: url)
     }
 
     override func providePlaceholder(at url: URL, completionHandler: @escaping @Sendable ((any Error)?) -> Void) {
-        guard let identifier = persistentIdentifierForItem(at: url) else {
-            completionHandler(NSFileProviderError(.noSuchItem))
-            return
-        }
-        do {
-            let item = try item(for: identifier)
-            let placeholderURL = NSFileProviderManager.placeholderURL(for: url)
-            try FileManager.default.createDirectory(at: placeholderURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try NSFileProviderManager.writePlaceholder(at: placeholderURL, withMetadata: item)
-            completionHandler(nil)
-        } catch {
-            completionHandler(error)
+        let store = store
+        let rootName = rootName
+        operationQueue.async {
+            guard let identifier = store.persistentIdentifierForItem(at: url) else {
+                completionHandler(NSFileProviderError(.noSuchItem))
+                return
+            }
+            do {
+                let entry = try store.entry(for: identifier)
+                let item = FileProviderItem.make(entry: entry, rootName: rootName)
+                try store.preparePlaceholderDirectory(at: url, identifier: identifier)
+                let placeholderURL = NSFileProviderManager.placeholderURL(for: url)
+                try FileManager.default.createDirectory(at: placeholderURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try NSFileProviderManager.writePlaceholder(at: placeholderURL, withMetadata: item)
+                completionHandler(nil)
+            } catch {
+                completionHandler(Self.mapError(error, item: identifier, store: store, rootName: rootName))
+            }
         }
     }
 
-    /// The file is always on disk already, so there is nothing to fetch.
     override func startProvidingItem(at url: URL, completionHandler: @escaping @Sendable ((any Error)?) -> Void) {
-        completionHandler(FileManager.default.fileExists(atPath: url.path) ? nil : NSFileProviderError(.noSuchItem))
+        let store = store
+        let rootName = rootName
+        operationQueue.async {
+            do {
+                try store.startProvidingItem(at: url)
+                completionHandler(nil)
+            } catch {
+                completionHandler(Self.mapError(error, item: nil, store: store, rootName: rootName))
+            }
+        }
     }
 
-    /// The file on disk is the user's only copy, so it stays where it is.
-    override func stopProvidingItem(at _: URL) {}
+    /// Removes only cached mirror copies inside `.fp-mirror/`; real user files and data areas are never touched.
+    override func stopProvidingItem(at url: URL) {
+        store.stopProvidingItem(at: url)
+    }
 
-    /// Another app saved changes to a file in place: refresh its folder in Files.
+    /// Another app saved changes to a file in place: merge/write back mapped items and refresh Files.
     override func itemChanged(at url: URL) {
-        guard let identifier = folder.identifier(for: url) else { return }
-        signalChanges(in: [SharedFilesFolder.parentIdentifier(of: identifier)])
+        let store = store
+        let manager = manager
+        operationQueue.async {
+            do {
+                let changed = try store.itemChanged(at: url)
+                Self.signalChanges(in: changed, manager: manager)
+            } catch {
+                // Corrupt or secret-bearing edits are refused without overwriting real source data.
+            }
+        }
     }
 
     // MARK: Enumeration
 
     override func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .workingSet {
-            return FileProviderEnumerator(scope: .workingSet, folder: folder, rootName: rootName)
+            return FileProviderEnumerator(scope: .workingSet, store: store, rootName: rootName)
         }
-        guard let path = SharedFilesIdentifiers.path(for: containerItemIdentifier), let entry = try? folder.entry(for: path) else {
+        guard let entry = try? store.entry(for: containerItemIdentifier) else {
             throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: containerItemIdentifier)
         }
-        let manager = self.manager
+        let manager = manager
         return FileProviderEnumerator(
-            scope: entry.isDirectory ? .container(path) : .document(path),
-            folder: folder,
+            scope: entry.isDirectory ? .container(containerItemIdentifier) : .document(containerItemIdentifier),
+            store: store,
             rootName: rootName,
             onChange: { manager.signalEnumerator(for: containerItemIdentifier) { _ in } },
         )
@@ -97,11 +124,17 @@ final class FileProviderExtension: NSFileProviderExtension {
         toParentItemIdentifier parentItemIdentifier: NSFileProviderItemIdentifier,
         completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void,
     ) {
-        apply(changing: [parentItemIdentifier], completionHandler: completionHandler) { folder in
-            guard let parent = SharedFilesIdentifiers.path(for: parentItemIdentifier) else { throw SharedFilesError.noSuchItem(parentItemIdentifier.rawValue) }
-            let accessing = fileURL.startAccessingSecurityScopedResource()
-            defer { if accessing { fileURL.stopAccessingSecurityScopedResource() } }
-            return try folder.importItem(at: fileURL, into: parent)
+        let store = store
+        let rootName = rootName
+        let manager = manager
+        operationQueue.async {
+            do {
+                let result = try store.importDocument(at: fileURL, toParentItemIdentifier: parentItemIdentifier)
+                completionHandler(FileProviderItem.make(entry: result.entry, rootName: rootName), nil)
+                Self.signalChanges(in: result.changedContainers, manager: manager)
+            } catch {
+                completionHandler(nil, Self.mapError(error, item: nil, store: store, rootName: rootName))
+            }
         }
     }
 
@@ -110,9 +143,17 @@ final class FileProviderExtension: NSFileProviderExtension {
         inParentItemIdentifier parentItemIdentifier: NSFileProviderItemIdentifier,
         completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void,
     ) {
-        apply(changing: [parentItemIdentifier], completionHandler: completionHandler) { folder in
-            guard let parent = SharedFilesIdentifiers.path(for: parentItemIdentifier) else { throw SharedFilesError.noSuchItem(parentItemIdentifier.rawValue) }
-            return try folder.createDirectory(named: directoryName, in: parent)
+        let store = store
+        let rootName = rootName
+        let manager = manager
+        operationQueue.async {
+            do {
+                let result = try store.createDirectory(withName: directoryName, inParentItemIdentifier: parentItemIdentifier)
+                completionHandler(FileProviderItem.make(entry: result.entry, rootName: rootName), nil)
+                Self.signalChanges(in: result.changedContainers, manager: manager)
+            } catch {
+                completionHandler(nil, Self.mapError(error, item: nil, store: store, rootName: rootName))
+            }
         }
     }
 
@@ -121,13 +162,17 @@ final class FileProviderExtension: NSFileProviderExtension {
         toName itemName: String,
         completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void,
     ) {
-        let path = SharedFilesIdentifiers.path(for: itemIdentifier)
-        let parent = path.map { SharedFilesIdentifiers.itemIdentifier(for: SharedFilesFolder.parentIdentifier(of: $0)) } ?? .rootContainer
-        apply(changing: [parent], completionHandler: completionHandler) { folder in
-            guard let path else { throw SharedFilesError.noSuchItem(itemIdentifier.rawValue) }
-            let entry = try folder.rename(path, to: itemName)
-            self.removePlaceholder(for: path)
-            return entry
+        let store = store
+        let rootName = rootName
+        let manager = manager
+        operationQueue.async {
+            do {
+                let result = try store.renameItem(withIdentifier: itemIdentifier, toName: itemName)
+                completionHandler(FileProviderItem.make(entry: result.entry, rootName: rootName), nil)
+                Self.signalChanges(in: result.changedContainers, manager: manager)
+            } catch {
+                completionHandler(nil, Self.mapError(error, item: itemIdentifier, store: store, rootName: rootName))
+            }
         }
     }
 
@@ -137,30 +182,55 @@ final class FileProviderExtension: NSFileProviderExtension {
         newName: String?,
         completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void,
     ) {
-        let path = SharedFilesIdentifiers.path(for: itemIdentifier)
-        let oldParent = path.map { SharedFilesIdentifiers.itemIdentifier(for: SharedFilesFolder.parentIdentifier(of: $0)) } ?? .rootContainer
-        apply(changing: [oldParent, parentItemIdentifier], completionHandler: completionHandler) { folder in
-            guard let path, let parent = SharedFilesIdentifiers.path(for: parentItemIdentifier) else {
-                throw SharedFilesError.noSuchItem(itemIdentifier.rawValue)
+        let store = store
+        let rootName = rootName
+        let manager = manager
+        operationQueue.async {
+            do {
+                let result = try store.reparentItem(
+                    withIdentifier: itemIdentifier,
+                    toParentItemWithIdentifier: parentItemIdentifier,
+                    newName: newName,
+                )
+                completionHandler(FileProviderItem.make(entry: result.entry, rootName: rootName), nil)
+                Self.signalChanges(in: result.changedContainers, manager: manager)
+            } catch {
+                completionHandler(nil, Self.mapError(error, item: itemIdentifier, store: store, rootName: rootName))
             }
-            let entry = try folder.move(path, to: parent, newName: newName)
-            self.removePlaceholder(for: path)
-            return entry
         }
     }
 
     override func deleteItem(withIdentifier itemIdentifier: NSFileProviderItemIdentifier, completionHandler: @escaping @Sendable ((any Error)?) -> Void) {
-        guard let path = SharedFilesIdentifiers.path(for: itemIdentifier) else {
-            completionHandler(NSError.fileProviderErrorForNonExistentItem(withIdentifier: itemIdentifier))
-            return
+        let store = store
+        let rootName = rootName
+        let manager = manager
+        operationQueue.async {
+            do {
+                let changed = try store.deleteItem(withIdentifier: itemIdentifier)
+                completionHandler(nil)
+                Self.signalChanges(in: changed, manager: manager)
+            } catch {
+                completionHandler(Self.mapError(error, item: itemIdentifier, store: store, rootName: rootName))
+            }
         }
-        do {
-            try folder.delete(path)
-            removePlaceholder(for: path)
-            completionHandler(nil)
-            signalChanges(in: [SharedFilesFolder.parentIdentifier(of: path)])
-        } catch {
-            completionHandler(mapError(error, item: itemIdentifier))
+    }
+
+    override func trashItem(
+        withIdentifier itemIdentifier: NSFileProviderItemIdentifier,
+        completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void,
+    ) {
+        let store = store
+        let rootName = rootName
+        let manager = manager
+        operationQueue.async {
+            do {
+                let result = try store.trashItem(withIdentifier: itemIdentifier)
+                let item = result.entry.map { FileProviderItem.make(entry: $0, rootName: rootName) }
+                completionHandler(item, nil)
+                Self.signalChanges(in: result.changedContainers, manager: manager)
+            } catch {
+                completionHandler(nil, Self.mapError(error, item: itemIdentifier, store: store, rootName: rootName))
+            }
         }
     }
 
@@ -192,32 +262,29 @@ final class FileProviderExtension: NSFileProviderExtension {
     // MARK: Helpers
 
     private func returnItem(_ identifier: NSFileProviderItemIdentifier, completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void) {
-        do {
-            try completionHandler(item(for: identifier), nil)
-        } catch {
-            completionHandler(nil, error)
+        let store = store
+        let rootName = rootName
+        operationQueue.async {
+            do {
+                let entry = try store.entry(for: identifier)
+                completionHandler(FileProviderItem.make(entry: entry, rootName: rootName), nil)
+            } catch {
+                completionHandler(nil, Self.mapError(error, item: identifier, store: store, rootName: rootName))
+            }
         }
     }
 
-    private func apply(
-        changing containers: [NSFileProviderItemIdentifier],
-        completionHandler: @escaping @Sendable (NSFileProviderItem?, (any Error)?) -> Void,
-        _ operation: (SharedFilesFolder) throws -> SharedFilesEntry,
-    ) {
-        do {
-            let entry = try operation(folder)
-            completionHandler(FileProviderItem(entry: entry, rootName: rootName), nil)
-            signalChanges(in: containers.compactMap { SharedFilesIdentifiers.path(for: $0) })
-        } catch {
-            completionHandler(nil, mapError(error, item: nil))
-        }
-    }
-
-    private func mapError(_ error: Error, item: NSFileProviderItemIdentifier?) -> Error {
+    private static func mapError(
+        _ error: Error,
+        item: NSFileProviderItemIdentifier?,
+        store: MappedFileProviderStore,
+        rootName: String,
+    ) -> Error {
         switch error {
         case let SharedFilesError.collision(existing):
-            if let existingItem = try? self.item(for: SharedFilesIdentifiers.itemIdentifier(for: existing)) {
-                return NSError.fileProviderErrorForCollision(with: existingItem)
+            let existingID = SharedFilesIdentifiers.itemIdentifier(for: existing)
+            if let existingEntry = try? store.entry(for: existingID) {
+                return NSError.fileProviderErrorForCollision(with: FileProviderItem.make(entry: existingEntry, rootName: rootName))
             }
             return NSFileProviderError(.filenameCollision)
         case let SharedFilesError.noSuchItem(identifier):
@@ -226,21 +293,28 @@ final class FileProviderExtension: NSFileProviderExtension {
             return NSFileProviderError(.noSuchItem)
         case SharedFilesError.invalidName, SharedFilesError.invalidDestination:
             return CocoaError(.fileWriteInvalidFileName)
+        case MappedFileProviderError.protectedItem:
+            return CocoaError(.fileWriteNoPermission)
+        case MappedFileProviderError.unsupportedOperation:
+            return NSFileProviderError(.cannotSynchronize)
+        case MappedFileProviderError.invalidDocument:
+            return CocoaError(.fileReadCorruptFile)
+        case MappedFileProviderError.plaintextSecretsRejected:
+            return NSError(
+                domain: NSFileProviderErrorDomain,
+                code: NSFileProviderError.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: MappedFileProviderError.plaintextSecretsRejected.description],
+            )
+        case MappedFileProviderError.serverUnreachable:
+            return NSFileProviderError(.serverUnreachable)
         default:
             return error
         }
     }
 
-    private func removePlaceholder(for path: String) {
-        guard let url = folder.url(for: path) else { return }
-        try? FileManager.default.removeItem(at: NSFileProviderManager.placeholderURL(for: url))
-    }
-
-    /// Tells Files to refresh the given folders and the working set.
-    private func signalChanges(in paths: [String]) {
-        let manager = self.manager
-        for path in Set(paths) {
-            manager.signalEnumerator(for: SharedFilesIdentifiers.itemIdentifier(for: path)) { _ in }
+    private static func signalChanges(in identifiers: [NSFileProviderItemIdentifier], manager: NSFileProviderManager) {
+        for identifier in Set(identifiers) {
+            manager.signalEnumerator(for: identifier) { _ in }
         }
         manager.signalEnumerator(for: .workingSet) { _ in }
     }
