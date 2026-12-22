@@ -13,7 +13,8 @@ extension MenuConversationRef {
     /// Production check for 6.0 failed-migration read-only conversations (overridable in unit tests).
     @MainActor
     static var isFailedMigrationReadOnlyCheck: @MainActor (Conversation.ID) -> Bool = {
-        DataAreaMigrationCoordinator.shared.isFailedConversation($0)
+        // A damaged or duplicate package is left as it is, too.
+        ConversationIndex.packageProblem(ofRowId: $0) != nil || DataAreaMigrationCoordinator.shared.isFailedConversation($0)
     }
 
     /// Builds a pure value reference for `conversation` while preserving the 6.0 non-opening invariant:
@@ -452,10 +453,11 @@ struct ConversationMenuExecutor {
         }
     }
 
-    private func deleteConversations(ids: [Conversation.ID]) {
+    private func deleteConversations(ids allIds: [Conversation.ID]) {
+        let ids = allIds.filter { ConversationIndex.packageProblem(ofRowId: $0) == nil }
         guard !ids.isEmpty else { return }
         let deleteSet = Set(ids)
-        let orderedBefore = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values)
+        let orderedBefore = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.usableConversations)
         let activeID = activeConversationIDProvider?() ?? ChatSelection.shared.latestSelection.identifier
         let wasActiveDeleted = activeID.map { deleteSet.contains($0) } ?? false
 
@@ -481,7 +483,7 @@ struct ConversationMenuExecutor {
         if wasActiveDeleted {
             if let nextCandidate, ConversationManager.shared.conversation(identifier: nextCandidate) != nil {
                 ChatSelection.shared.select(nextCandidate)
-            } else if let fallback = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values).first {
+            } else if let fallback = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.usableConversations).first {
                 ChatSelection.shared.select(fallback)
             }
         }

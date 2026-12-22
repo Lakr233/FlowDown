@@ -75,7 +75,7 @@ enum ShortcutsEntities {
             guard AppEnvironment.isBootstrapped else { return [] }
             await ConversationManager.shared.conversationFilesListed()
             return await MainActor.run {
-                Array(ConversationManager.shared.conversations.value.values).map { ConversationEntity(conversation: $0) }
+                ConversationManager.shared.usableConversations.map { ConversationEntity(conversation: $0) }
             }
         }
     }

@@ -111,8 +111,12 @@ final class FDConvSession: @unchecked Sendable {
     static var runAgent: @MainActor (Agent) async throws -> Void = { try await $0.continue() }
 
     /// Shown in place of the rows of a conversation whose file cannot be opened.
+    /// The row is a damaged package, or a second copy of a conversation (`ConversationPackageProblem`): never opened.
+    struct PackageProblemError: Error { let problem: ConversationPackageProblem }
+
     static func unavailableText(_ error: Error) -> String {
-        String(localized: "This conversation's file cannot be opened: \(String(describing: error))")
+        if let problem = error as? PackageProblemError { return problem.problem.reason }
+        return String(localized: "This conversation's file cannot be opened: \(String(describing: error))")
     }
 
     /// User-facing message when the conversation's file is still downloading or failed to open (step 3, commit 3.6; Ato
@@ -223,6 +227,8 @@ final class FDConvSession: @unchecked Sendable {
     private var backgroundObserver: NSObjectProtocol?
     /// Watches the package for what other devices write to it (a conversation of a data area, step 3).
     private(set) var watcher: ConversationPackageWatcher?
+    /// The package told to the list as open (`ConversationFileList.setOpen`).
+    private var watchedPath: String?
     /// The package as another device left it, read by the watcher, to take at the next reload (`packageDidChange`).
     private var incoming: ConversationFileContents?
     /// How many times the rows were built again from what another device wrote (tests: own writes never count).
@@ -325,7 +331,7 @@ final class FDConvSession: @unchecked Sendable {
         // The opened conversation's package is asked for first (Ato 6193), before the open waits for its queue, which
         // migration writes may hold: a package that is not here is requested at once, off the main thread.
         ConversationDownloadFailures.shared.install()
-        if packageRootWithoutWaiting() != nil, let requester = ConversationDownloadRequester.forPackage(package) {
+        if ConversationIndex.packageProblem(ofRowId: id) == nil, packageRootWithoutWaiting() != nil, let requester = ConversationDownloadRequester.forPackage(package) {
             requester.requestOpenedSoon(package, conversationId: id)
         }
         engine.startOpening(creation: creation, packageRelativePath: relPath)
@@ -430,6 +436,9 @@ final class FDConvSession: @unchecked Sendable {
         }
         var package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
             ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
+        if let problem = ConversationIndex.packageProblem(ofRowId: id) {
+            return .unavailable(FDConvStore.unavailable(conversationId: id, packageURL: package, root: root), PackageProblemError(problem: problem))
+        }
         // A placeholder session (`fdconv-pending:<path>`) must never load a real `FDConvStore` or run
         // `applyPendingEdits` on the placeholder queue (Ato 5768 H3): wait while `.notDownloaded`, and hand off to
         // `reconciler.reconcilePackage(at:)` once `.downloaded` so the real UUID queue flushes pending edits and
@@ -806,13 +815,23 @@ final class FDConvSession: @unchecked Sendable {
         }
         self.watcher = watcher
         watcher.start()
+        if let path = FDConvStore.relativePath(ofPackage: store.packageURL, root: area.conversationsURL) {
+            watchedPath = path
+            ConversationManager.shared.files.setOpen(true, packageAt: path)
+        }
         store.ownFilePresenter = watcher.filePresenter
+    }
+
+    private func stopWatching() {
+        watcher?.stop()
+        if let watchedPath { ConversationManager.shared.files.setOpen(false, packageAt: watchedPath) }
+        watchedPath = nil
     }
 
     deinit {
         closedState.withLock { $0 = true }
         store.ownFilePresenter = nil
-        watcher?.stop()
+        stopWatching()
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
         if let maxDescribeGen = Self.maxQueuedDescribeGeneration(in: afterOpening) {
             ConversationManager.shared.files.clearLocalInfoPending(conversationId, ifAtMost: maxDescribeGen)
@@ -1551,7 +1570,7 @@ final class FDConvSession: @unchecked Sendable {
             resumeOpenWaiters()
         }
         store.ownFilePresenter = nil
-        watcher?.stop()
+        stopWatching()
         store.close()
         ConversationManager.shared.files.clearLocalInfoPending(conversationId)
         Logger.app.infoFile("[KWWK] closed the file of conversation \(conversationId)")

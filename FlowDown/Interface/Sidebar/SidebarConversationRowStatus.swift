@@ -11,12 +11,15 @@ enum SidebarConversationRowStatus: Equatable {
     /// iCloud could not download the package, with the reason it gave (`ConversationDownloadFailures`): red dot. It is
     /// still asked for, and the dot goes back to gray (or away) once a request goes through.
     case downloadFailed(String)
+    /// The package is damaged, or a second copy of a conversation: red dot. The app never changes such a file.
+    case problem(ConversationPackageProblem)
 
     /// Why the dot is there: the hover tool tip, the context menu title and part of the row's accessibility value.
     var reason: String {
         switch self {
         case .downloading: String(localized: "Downloading from iCloud")
         case .unavailable: String(localized: "Unable to Open Conversation")
+        case let .problem(problem): problem.reason
         case let .downloadFailed(reason):
             String(localized: "Could not download from iCloud: \(MessageListView.downloadFailureReason(reason))")
         }
@@ -25,7 +28,7 @@ enum SidebarConversationRowStatus: Equatable {
     var dotColor: UIColor {
         switch self {
         case .downloading: .systemGray
-        case .unavailable, .downloadFailed: .systemRed
+        case .unavailable, .downloadFailed, .problem: .systemRed
         }
     }
 
@@ -44,12 +47,25 @@ enum SidebarConversationRowStatus: Equatable {
         #if DEBUG
             if let preview = SidebarRowStatusPreview.status(for: id) { return preview }
         #endif
+        if let problem = ConversationIndex.packageProblem(ofRowId: id) { return .problem(problem) }
         let manager = ConversationManager.shared
         return resolve(
             isUnavailable: manager.isConversationUnreadable(id),
             isDownloading: manager.isConversationDownloading(id),
             downloadFailure: ConversationDownloadFailures.shared.failure(for: id),
         )
+    }
+}
+
+extension ConversationPackageProblem {
+    /// Why the file has a row of its own, for the row and the chat view.
+    var reason: String {
+        switch self {
+        case .unreadable:
+            String(localized: "This conversation file is damaged and cannot be read. FlowDown leaves it unchanged.")
+        case .duplicate:
+            String(localized: "Another file contains the same conversation. FlowDown uses the newer one and leaves this file unchanged.")
+        }
     }
 }
 

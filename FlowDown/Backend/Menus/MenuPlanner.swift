@@ -1,4 +1,5 @@
 import Foundation
+import Storage
 
 enum MenuPlanner {
     static func plan(
@@ -43,6 +44,8 @@ enum MenuPlanner {
         surface: MenuSurface,
         facts: MenuFacts,
     ) -> MenuPlan {
+        // The row of a damaged or duplicate package: the app changes nothing about it.
+        guard ConversationIndex.packageProblem(ofRowId: ref.id) == nil else { return MenuPlan(sections: []) }
         let readOnly = ref.isFailedMigrationReadOnly || facts.isFailedMigrationReadOnly
         let deleteConfirmation: MenuConfirmation? = if ref.isEmpty {
             nil
