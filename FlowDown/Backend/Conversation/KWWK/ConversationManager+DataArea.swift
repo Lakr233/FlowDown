@@ -1189,7 +1189,12 @@ extension ConversationManager {
             return
         }
 
-        let scanner = scannerFactory?(area) ?? DataAreaPackageScanners.make(for: area)
+        #if DEBUG
+            let debugScanner = scannerFactory == nil ? StaleListingScanner.fromEnvironment(for: area) : nil
+        #else
+            let debugScanner: (any DataAreaPackageScanner)? = nil
+        #endif
+        let scanner = scannerFactory?(area) ?? debugScanner ?? DataAreaPackageScanners.make(for: area)
         let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
         guard shared.files.attach(reconciler: reconciler, index: index, generation: token) else {
             finish.invokeOnce()
