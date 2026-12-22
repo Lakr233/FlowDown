@@ -53,21 +53,20 @@ final class ModelExchangeSelectionController: UIViewController, UITableViewDataS
         let controller = ModelExchangeSelectionController(appName: appName, capabilities: capabilities, multipleSelection: multipleSelection).with {
             $0.onCancel = onCancel
             $0.onConfirm = onConfirm
-            $0.preferredContentSize = size
         }
         let nav = FadeBarNavigationController(rootViewController: controller).with {
             $0.navigationBar.prefersLargeTitles = false
             $0.view.backgroundColor = .systemGroupedBackground
             $0.view.tintColor = .accent
             $0.navigationBar.tintColor = .accent
-            $0.modalTransitionStyle = .coverVertical
-            $0.modalPresentationStyle = .formSheet
-            $0.preferredContentSize = size
-            $0.isModalInPresentation = true
         }
         #if targetEnvironment(macCatalyst)
             return AlertBaseController(rootViewController: nav, preferredWidth: size.width, preferredHeight: size.height)
         #else
+            nav.modalTransitionStyle = .coverVertical
+            nav.modalPresentationStyle = .formSheet
+            nav.pinnedPreferredContentSize = size
+            nav.isModalInPresentation = true
             return nav
         #endif
     }

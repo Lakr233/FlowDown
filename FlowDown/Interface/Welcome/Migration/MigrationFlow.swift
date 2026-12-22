@@ -96,7 +96,7 @@ final class MigrationFlow {
             let container: UIViewController = nav
             nav.modalTransitionStyle = .coverVertical
             nav.modalPresentationStyle = .formSheet
-            nav.preferredContentSize = WelcomeFlow.preferredSize
+            nav.pinnedPreferredContentSize = WelcomeFlow.preferredSize
         #endif
         self.container = container
         Self.activeFlow = self

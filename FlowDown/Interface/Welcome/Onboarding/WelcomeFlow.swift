@@ -46,7 +46,7 @@ final class WelcomeFlow {
             let container: UIViewController = nav
             nav.modalTransitionStyle = .coverVertical
             nav.modalPresentationStyle = .formSheet
-            nav.preferredContentSize = preferredSize
+            nav.pinnedPreferredContentSize = preferredSize
         #endif
         flow.container = container
         presenter.present(container, animated: true)
@@ -84,6 +84,30 @@ final class WelcomeFlow {
 
 /// Keeps the title row horizontal on iPhone Duo's outer display, as Settings does.
 final class WelcomeNavigationController: UINavigationController {
+    #if !targetEnvironment(macCatalyst)
+        /// Pins the outer sheet size so navigation bar visibility changes, stacked search bars,
+        /// or large titles on pushed pages never resize the sheet mid-transition.
+        var pinnedPreferredContentSize: CGSize? {
+            didSet {
+                super.preferredContentSize = pinnedPreferredContentSize ?? .zero
+            }
+        }
+
+        override var preferredContentSize: CGSize {
+            get { pinnedPreferredContentSize ?? super.preferredContentSize }
+            set {
+                if pinnedPreferredContentSize == nil {
+                    super.preferredContentSize = newValue
+                }
+            }
+        }
+
+        override func preferredContentSizeDidChange(forChildContentContainer container: any UIContentContainer) {
+            guard pinnedPreferredContentSize == nil else { return }
+            super.preferredContentSizeDidChange(forChildContentContainer: container)
+        }
+    #endif
+
     #if compiler(>=6.4.2) && !targetEnvironment(macCatalyst)
         @available(iOS 27.1, *)
         override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }

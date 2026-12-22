@@ -264,7 +264,7 @@ class TextEditorController: ContentHolderController {
             super.init(rootViewController: rootController)
             modalTransitionStyle = .coverVertical
             modalPresentationStyle = .formSheet
-            preferredContentSize = CGSize(width: 555, height: 555 - navigationBar.frame.height)
+            pinnedPreferredContentSize = CGSize(width: 555, height: 555)
             isModalInPresentation = true
         #endif
         rootController.text = text

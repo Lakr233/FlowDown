@@ -29,7 +29,6 @@ final class WelcomePageViewController: UIViewController {
         self.onNext = onNext
         super.init(nibName: nil, bundle: nil)
         isModalInPresentation = true
-        preferredContentSize = WelcomeFlow.preferredSize
     }
 
     @available(*, unavailable)

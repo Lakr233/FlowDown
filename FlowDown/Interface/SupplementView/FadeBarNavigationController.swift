@@ -9,6 +9,28 @@ class FadeBarNavigationController: UINavigationController {
         private var styledItems: [ObjectIdentifier: [ObjectIdentifier]] = [:]
         private var replacedItems: [ObjectIdentifier: (item: UIBarButtonItem, observations: [NSKeyValueObservation])] = [:]
 
+        /// Pins the outer sheet size when presented as a fixed-size modal so bar height or
+        /// child transitions never alter the sheet dimensions.
+        var pinnedPreferredContentSize: CGSize? {
+            didSet {
+                super.preferredContentSize = pinnedPreferredContentSize ?? .zero
+            }
+        }
+
+        override var preferredContentSize: CGSize {
+            get { pinnedPreferredContentSize ?? super.preferredContentSize }
+            set {
+                if pinnedPreferredContentSize == nil {
+                    super.preferredContentSize = newValue
+                }
+            }
+        }
+
+        override func preferredContentSizeDidChange(forChildContentContainer container: any UIContentContainer) {
+            guard pinnedPreferredContentSize == nil else { return }
+            super.preferredContentSizeDidChange(forChildContentContainer: container)
+        }
+
         override func viewDidLoad() {
             super.viewDidLoad()
             let appearance = UINavigationBarAppearance()

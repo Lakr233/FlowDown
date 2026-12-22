@@ -356,7 +356,7 @@ extension MessageListView {
         #else
             let holder = FadeBarNavigationController(rootViewController: controller)
             if fixedSize {
-                holder.preferredContentSize = CGSize(width: 555, height: 555 - holder.navigationBar.frame.height)
+                holder.pinnedPreferredContentSize = CGSize(width: 555, height: 555)
                 holder.modalTransitionStyle = .coverVertical
                 holder.view.backgroundColor = .background
             }
