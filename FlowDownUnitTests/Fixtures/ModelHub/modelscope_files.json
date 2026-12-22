@@ -1,0 +1,83 @@
+{
+ "Code": 200,
+ "Data": {
+  "Files": [
+   {
+    "CommitMessage": "",
+    "CommittedDate": 0,
+    "CommitterName": "",
+    "InCheck": false,
+    "IsLFS": false,
+    "Mode": "16384",
+    "Name": "feature_extractor",
+    "Path": "feature_extractor",
+    "Revision": "",
+    "Sha256": "",
+    "Size": 0,
+    "Type": "tree"
+   },
+   {
+    "CommitMessage": "Upload folder using huggingface_hub (#1)",
+    "CommittedDate": 1734694755,
+    "CommitterName": "ai-modelscope",
+    "InCheck": false,
+    "IsLFS": false,
+    "Mode": "33188",
+    "Name": "config.json",
+    "Path": "config.json",
+    "Revision": "7b36975ed2397d6eb8fb55cb5a58437bd7ca5b10",
+    "Sha256": "b045e57ea90b8f1b35f89f954b176a5c1faa02bd0af2c89bcec191239d66cef4",
+    "Size": 783,
+    "Type": "blob"
+   },
+   {
+    "CommitMessage": "Upload folder using huggingface_hub (#1)",
+    "CommittedDate": 1734694755,
+    "CommitterName": "ai-modelscope",
+    "InCheck": false,
+    "IsLFS": true,
+    "Mode": "33188",
+    "Name": "model.safetensors",
+    "Path": "model.safetensors",
+    "Revision": "7b36975ed2397d6eb8fb55cb5a58437bd7ca5b10",
+    "Sha256": "ddffab9cbc7bf6dde941c6724841eeca8981fcfa81ca20ff8efff1396326d153",
+    "Size": 278064920,
+    "Type": "blob"
+   },
+   {
+    "CommitMessage": "Upload folder using huggingface_hub (#1)",
+    "CommittedDate": 1734694755,
+    "CommitterName": "ai-modelscope",
+    "InCheck": false,
+    "IsLFS": false,
+    "Mode": "33188",
+    "Name": "tokenizer_config.json",
+    "Path": "tokenizer_config.json",
+    "Revision": "7b36975ed2397d6eb8fb55cb5a58437bd7ca5b10",
+    "Sha256": "f7c61e32b7a17d19bf8e7037dcb74079a833e53ea9801f24008cac68458f03b7",
+    "Size": 7308,
+    "Type": "blob"
+   }
+  ],
+  "IsVisual": 0,
+  "LatestCommitter": {
+   "AuthorEmail": "",
+   "AuthorName": "ai-modelscope",
+   "AuthoredDate": 0,
+   "CommittedDate": 1734694755,
+   "CommitterEmail": "",
+   "CommitterName": "ai-modelscope",
+   "CreatedAt": 1734694755,
+   "Id": "",
+   "Message": "Upload folder using huggingface_hub (#1)",
+   "ParentIds": [
+    "a16cdac9d3f6afa0af719727ea63f231a844a9a7"
+   ],
+   "ShortId": "7b36975e",
+   "Title": "Upload folder using huggingface_hub (#1)"
+  }
+ },
+ "Message": "success",
+ "RequestId": "edc5a464-eda8-495a-997d-a85a02d2a4af",
+ "Success": true
+}

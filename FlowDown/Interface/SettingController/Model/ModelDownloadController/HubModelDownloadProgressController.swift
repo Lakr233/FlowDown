@@ -1,12 +1,12 @@
-import Combine
 import UIKit
 
 class HubModelDownloadProgressController: UIViewController {
-    let model: HubModelDownloadController.RemoteModel
-    private let progress = ModelManager.HubDownloadProgress()
+    let model: HubModelSummary
+    let downloader: HubModelDownloader
+    private var snapshot = HubDownloadSnapshot()
     private var modelIsDownloaded = false
     private var task: Task<Void, Never>?
-    private var cancellables = Set<AnyCancellable>()
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var progressBarFillWidthConstraint: NSLayoutConstraint?
 
     var onDismiss: () -> Void = {}
@@ -25,6 +25,7 @@ class HubModelDownloadProgressController: UIViewController {
 
     private let percentageLabel = makeLabel()
     private let speedLabel = makeLabel(alignment: .right)
+    private let bytesLabel = makeLabel(color: .secondaryLabel)
     private let currentFileLabel = makeLabel(lines: 0)
     private let errorMessageLabel = makeLabel(color: .systemRed, lines: 0, alignment: .center)
     private let modelIdLabel = makeLabel(font: .monospacedSystemFont(ofSize: 13, weight: .regular), color: .secondaryLabel, lines: 0, alignment: .center)
@@ -39,8 +40,9 @@ class HubModelDownloadProgressController: UIViewController {
     private let cancelButton = UIButton(type: .system).with { $0.setTitle(String(localized: "Cancel"), for: .normal) }
     private let closeButton = UIButton(type: .system).with { $0.setTitle(String(localized: "Close"), for: .normal) }
 
-    init(model: HubModelDownloadController.RemoteModel) {
+    init(model: HubModelSummary, transport: HubTransport = URLSessionHubTransport.shared) {
         self.model = model
+        downloader = ModelManager.shared.makeHubDownloader(source: model.source, repository: model.id, transport: transport)
         super.init(nibName: nil, bundle: nil)
         title = String(localized: "Downloading Model")
         modalTransitionStyle = .coverVertical
@@ -56,13 +58,30 @@ class HubModelDownloadProgressController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .background
         setupUI()
-        progress.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.updateProgress() }.store(in: &cancellables)
+        downloader.onUpdate = { [weak self] snapshot in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.apply(snapshot) } }
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        guard task == nil else { return }
         UIApplication.shared.isIdleTimerDisabled = true
-        task = Task.detached { [weak self] in await self?.execute() }
+        // Ask for extra time when the app moves to the background; anything not finished by
+        // then stays staged and resumes on the next attempt.
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ModelDownload") { [weak self] in self?.endBackgroundTask() }
+        let downloader = downloader
+        task = Task.detached { [weak self] in
+            var downloadError: Error?
+            do { try await ModelManager.shared.downloadHubModel(with: downloader) } catch { downloadError = error }
+            await self?.finish(error: downloadError)
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -75,9 +94,7 @@ class HubModelDownloadProgressController: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         UIApplication.shared.isIdleTimerDisabled = false
-        progress.onInterfaceDisappear()
-        task?.cancel()
-        task = nil
+        endBackgroundTask()
     }
 
     private func setupUI() {
@@ -91,7 +108,7 @@ class HubModelDownloadProgressController: UIViewController {
         let headerStack = Self.makeStack(.horizontal, distribution: .equalSpacing)
         [percentageLabel, speedLabel].forEach(headerStack.addArrangedSubview)
         let keepRunning = Self.makeLabel(text: String(localized: "Download in progress, please keep app running in foreground."), lines: 0)
-        [headerStack, progressBarContainer, currentFileLabel, keepRunning].forEach(progressContentStackView.addArrangedSubview)
+        [headerStack, progressBarContainer, bytesLabel, currentFileLabel, keepRunning].forEach(progressContentStackView.addArrangedSubview)
         [cancelButton, modelIdLabel].forEach(bottomStackView.addArrangedSubview)
 
         view.addSubviews([contentStackView, bottomStackView, oversizeWarningLabel])
@@ -115,7 +132,8 @@ class HubModelDownloadProgressController: UIViewController {
     }
 
     @objc private func cancelTapped() {
-        progress.isCancelled = true
+        // Cancelling the task makes the downloader delete its staged files.
+        task?.cancel()
         dismiss(animated: true)
     }
 
@@ -128,8 +146,8 @@ class HubModelDownloadProgressController: UIViewController {
         }
 
         let symbolConfig = UIImage.SymbolConfiguration(pointSize: 48, weight: .regular)
-        let finished = progress.error != nil || modelIsDownloaded
-        if let errorText = progress.error?.localizedDescription {
+        let finished = snapshot.error != nil || modelIsDownloaded
+        if let errorText = snapshot.error?.localizedDescription {
             statusImageView.image = UIImage(systemName: modelIsDownloaded ? "checkmark.circle.badge.xmark" : "xmark.circle.fill", withConfiguration: symbolConfig)
             statusImageView.tintColor = .systemRed
             contentStackView.addArrangedSubview(statusImageView)
@@ -153,47 +171,65 @@ class HubModelDownloadProgressController: UIViewController {
             activityIndicator.startAnimating()
             [activityIndicator, progressContentStackView].forEach(contentStackView.addArrangedSubview)
             progressContentStackView.snp.remakeConstraints { $0.width.equalTo(contentStackView) }
-            cancelButton.isEnabled = progress.cancellable
-            cancelButton.alpha = progress.cancellable ? 1 : 0
+            cancelButton.isEnabled = isCancellable
+            cancelButton.alpha = isCancellable ? 1 : 0
         }
         if finished { activityIndicator.stopAnimating() }
         cancelButton.isHidden = finished
         updateOversizeWarning()
     }
 
+    private var isCancellable: Bool { snapshot.phase == .preparing || snapshot.phase == .downloading || snapshot.phase == .verifying }
+
+    private func apply(_ value: HubDownloadSnapshot) {
+        guard !modelIsDownloaded, snapshot.error == nil else { return }
+        snapshot = value
+        updateProgress()
+    }
+
     private func updateProgress() {
-        percentageLabel.text = "\(Int(progress.overall.fractionCompleted * 100))% " + String(localized: "Finished")
-        speedLabel.text = progress.speed
+        let fraction = snapshot.fractionCompleted
+        percentageLabel.text = "\(Int(fraction * 100))% " + String(localized: "Finished")
+        speedLabel.text = snapshot.bytesPerSecond > 0 ? ByteCountFormatter.string(fromByteCount: snapshot.bytesPerSecond, countStyle: .file) + "/s" : ""
+        bytesLabel.text = snapshot.totalBytes > 0
+            ? String(localized: "\(HubDownloadError.bytes(snapshot.completedBytes)) of \(HubDownloadError.bytes(snapshot.totalBytes))")
+            : nil
         progressBarFillWidthConstraint?.isActive = false
-        progressBarFillWidthConstraint = progressBarFill.widthAnchor.constraint(equalTo: progressBarContainer.widthAnchor, multiplier: progress.overall.fractionCompleted)
+        progressBarFillWidthConstraint = progressBarFill.widthAnchor.constraint(equalTo: progressBarContainer.widthAnchor, multiplier: fraction)
         progressBarFillWidthConstraint?.isActive = true
-        currentFileLabel.text = String(format: String(localized: "Process %@..."), progress.currentFilename)
-        cancelButton.isEnabled = progress.cancellable
+        switch snapshot.phase {
+        case .preparing: currentFileLabel.text = String(localized: "Sending Hello...")
+        case .installing: currentFileLabel.text = String(localized: "Installing Model...")
+        case .verifying: currentFileLabel.text = String(format: String(localized: "Verifying %@..."), snapshot.currentFile)
+        default: currentFileLabel.text = snapshot.currentFile.isEmpty ? nil : String(format: String(localized: "Process %@..."), snapshot.currentFile)
+        }
+        cancelButton.isEnabled = isCancellable
         UIView.animate(withDuration: 0.2) {
             self.view.layoutIfNeeded()
-            self.cancelButton.alpha = self.progress.cancellable ? 1 : 0
+            self.cancelButton.alpha = self.isCancellable ? 1 : 0
         }
         updateOversizeWarning()
     }
 
     private func updateOversizeWarning() {
-        let isOversize = Double(progress.overall.totalUnitCount) > Double(ProcessInfo.processInfo.physicalMemory) * 0.8
+        let isOversize = Double(snapshot.totalBytes) > Double(ProcessInfo.processInfo.physicalMemory) * 0.8
         UIView.animate(withDuration: 0.5, delay: 0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0.5, options: [.curveEaseInOut]) {
             self.oversizeWarningLabel.alpha = isOversize ? 1 : 0
         }
     }
 
-    private func execute() async {
-        var downloadError: Error?
-        do { _ = try await ModelManager.shared.downloadModelFromHuggingFace(identifier: model.id, populateProgressTo: progress) }
-        catch { downloadError = error }
-        await MainActor.run {
-            UIView.animate(withDuration: 0.3) {
-                if let downloadError { self.progress.error = downloadError } else { self.modelIsDownloaded = true }
-                self.progress.cancellable = false
-                self.updateContent()
-            }
+    @MainActor
+    private func finish(error: Error?) {
+        endBackgroundTask()
+        UIApplication.shared.isIdleTimerDisabled = false
+        if let error {
+            if (error as? HubDownloadError) == .cancelled { return }
+            snapshot.error = (error as? HubDownloadError) ?? HubModelDownloader.map(error, cancelled: false)
+        } else {
+            snapshot = downloader.snapshot
+            modelIsDownloaded = true
         }
+        UIView.animate(withDuration: 0.3) { self.updateContent() }
     }
 
     private static func makeStack(_ axis: NSLayoutConstraint.Axis, spacing: CGFloat = 0, alignment: UIStackView.Alignment = .fill, distribution: UIStackView.Distribution = .fill) -> UIStackView {

@@ -653,10 +653,10 @@ struct MenuStage5CommandsAndDuoTests {
         try assertDuoBarItem(exchangeController.navigationItem.rightBarButtonItem, expectedPriority: .high, expectedSymbol: "checkmark")
 
         // HubModelDownloadController & HubModelDetailController (no network call triggered)
-        let hubDownload = HubModelDownloadController()
+        let hubDownload = HubModelDownloadController(source: .huggingFace)
         try assertDuoBarItem(hubDownload.filterBarItem, expectedPriority: .low, expectedSymbol: "line.3.horizontal.decrease")
 
-        let remoteModel = HubModelDownloadController.RemoteModel(id: "mlx-community/duo-audit", author: "mlx-community", downloads: 100, pipeline_tag: "text-generation")
+        let remoteModel = HubModelSummary(source: .modelScope, id: "mlx-community/duo-audit", author: "mlx-community", downloads: 100, task: "text-generation")
         let hubDetail = HubModelDetailController(model: remoteModel)
         hubDetail.downloadSize = 1024 * 1024
         try assertDuoBarItem(hubDetail.navigationItem.rightBarButtonItem, expectedPriority: .high)

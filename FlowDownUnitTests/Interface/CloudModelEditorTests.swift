@@ -246,7 +246,24 @@ struct CloudModelProviderPresetTests {
             for field in [preset.id, preset.name, preset.endpoint, preset.modelListEndpoint] { checkCopy(field) }
         }
 
-        let cloudMenu = try #require(SettingController.SettingContent.ModelController().createAddModelMenuItems().first as? UIMenu)
+        let addMenuItems = SettingController.SettingContent.ModelController().createAddModelMenuItems()
+        let cloudMenu = try #require(addMenuItems.first as? UIMenu)
+        // Local models offer one download entry (Hugging Face or ModelScope inside); Ollama and LM Studio shortcuts are gone.
+        #expect(addMenuItems.count == 3)
+        let localMenu = try #require(addMenuItems[1] as? UIMenu)
+        #expect(localMenu.title == String(localized: "Local Model") && localMenu.options.contains(.displayInline))
+        let localActions = try localMenu.children.map { try #require($0 as? UIAction) }
+        #expect(localActions.map(\.title) == [String(localized: "Download Model")] && localActions.first?.image == UIImage(systemName: "icloud.and.arrow.down"))
+        func allTitles(_ elements: [UIMenuElement]) -> [String] {
+            elements.flatMap { element -> [String] in
+                if let menu = element as? UIMenu { return [menu.title.lowercased()] + allTitles(menu.children) }
+                return [(element as? UIAction)?.title.lowercased() ?? ""]
+            }
+        }
+        let everyTitle = allTitles(addMenuItems)
+        #expect(!everyTitle.contains { $0.contains("ollama") || $0.contains("lm studio") || $0.contains("hugging face") })
+        let importMenu = try #require(addMenuItems[2] as? UIMenu)
+        #expect(importMenu.title == String(localized: "Import Model") && importMenu.children.count == 1)
         #expect(cloudMenu.options.contains(.displayInline) && cloudMenu.children.count == 2)
         let emptyAction = try #require(cloudMenu.children.first as? UIAction)
         #expect(emptyAction.title == String(localized: "Empty Model") && emptyAction.image == UIImage(systemName: "square.dashed"))

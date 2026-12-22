@@ -1,0 +1,92 @@
+{
+ "success": true,
+ "request_id": "b4154770-17f6-43b4-adda-851ac4ad0ddf",
+ "data": {
+  "models": [
+   {
+    "id": "mlx-community/Qwen3-235B-A22B-Instruct-2507-5bit",
+    "display_name": "Qwen3-235B-A22B-Instruct-2507-5bit",
+    "description": "",
+    "downloads": 85616,
+    "likes": 0,
+    "license": "apache-2.0",
+    "tasks": [
+     "text-generation"
+    ],
+    "created_at": "2025-07-22T06:04:04Z",
+    "last_modified": "2025-07-22T06:24:28Z",
+    "file_size": 161644353947,
+    "params": 44080705024,
+    "tags": [
+     "license:apache-2.0",
+     "model_type:qwen3_moe",
+     "library:mlx",
+     "library:safetensors",
+     "library:pytorch",
+     "task:text-generation",
+     "custom_tag:mlx",
+     "deploy:swingdeploy"
+    ],
+    "private": false,
+    "gated": false
+   },
+   {
+    "id": "mlx-community/Qwen3-14B-4bit",
+    "display_name": "Qwen3-14B-4bit",
+    "description": "",
+    "downloads": 21050,
+    "likes": 1,
+    "license": "apache-2.0",
+    "tasks": [
+     "text-generation"
+    ],
+    "created_at": "2025-04-29T05:32:18Z",
+    "last_modified": "2025-04-29T05:35:23Z",
+    "file_size": 8323871150,
+    "params": 2307906560,
+    "tags": [
+     "license:apache-2.0",
+     "model_type:qwen3",
+     "library:mlx",
+     "library:safetensors",
+     "library:pytorch",
+     "task:text-generation",
+     "custom_tag:mlx",
+     "deploy:swingdeploy"
+    ],
+    "private": false,
+    "gated": false
+   },
+   {
+    "id": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+    "display_name": "Qwen3-4B-Instruct-2507-4bit",
+    "description": "",
+    "downloads": 8324,
+    "likes": 0,
+    "license": "apache-2.0",
+    "tasks": [
+     "text-generation"
+    ],
+    "created_at": "2025-08-07T05:26:10Z",
+    "last_modified": "2026-01-02T22:45:55Z",
+    "file_size": 2278972924,
+    "params": 628676096,
+    "tags": [
+     "license:apache-2.0",
+     "model_type:qwen3",
+     "library:mlx",
+     "library:safetensors",
+     "library:pytorch",
+     "task:text-generation",
+     "custom_tag:mlx",
+     "deploy:swingdeploy"
+    ],
+    "private": false,
+    "gated": false
+   }
+  ],
+  "total_count": 460,
+  "page_number": 1,
+  "page_size": 3
+ }
+}

@@ -188,7 +188,7 @@ extension SettingController.SettingContent {
                     providersMenu,
                 ]),
                 inlineMenu("Local Model", [
-                    menuAction("Download @ Hugging Face", icon: "icloud.and.arrow.down") { [weak self] in
+                    menuAction("Download Model", icon: "icloud.and.arrow.down") { [weak self] in
                         guard let self else { return }
                         guard MLX.GPU.isSupported else {
                             presentSettingAlert(title: "Unsupported", message: "Your device does not support MLX.", allowSimpleDispose: true)
@@ -196,8 +196,6 @@ extension SettingController.SettingContent {
                         }
                         navigationController?.pushViewController(HubModelDownloadController(), animated: true)
                     },
-                    menuAction("Connect @ OLLAMA", icon: "cable.connector.horizontal") { [weak self] in self?.openNewCloudModelEditor() },
-                    menuAction("Connect @ LM Studio", icon: "cable.connector.horizontal") { [weak self] in self?.openNewCloudModelEditor() },
                 ]),
                 inlineMenu("Import Model", [menuAction("Import from File", icon: "arrow.down.doc") { [weak self] in
                     if let self { presentFilePicker(types: [.zip, .propertyList, UTType(filenameExtension: "fdmodel") ?? .data], delegate: self, asCopy: true, title: "Import Model") }

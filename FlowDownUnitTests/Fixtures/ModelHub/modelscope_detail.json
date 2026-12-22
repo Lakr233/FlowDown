@@ -1,0 +1,36 @@
+{
+ "success": true,
+ "request_id": "67e65e86-805b-47fc-a61e-1dbdaa5a9cf9",
+ "data": {
+  "created_at": "2024-12-20T11:38:46Z",
+  "description": "",
+  "display_name": "Qwen2.5-0.5B-Instruct-4bit",
+  "downloads": 2992,
+  "file_size": 289601191,
+  "gated": false,
+  "id": "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+  "last_modified": "2024-12-20T11:39:15Z",
+  "license": "apache-2.0",
+  "likes": 0,
+  "model_category": "base",
+  "owner": "mlx-community",
+  "params": 77252992,
+  "private": false,
+  "readme": "\n# mlx-community/Qwen2.5-0.5B-Instruct-4bit\n\nThe Model [mlx-community/Qwen2.5-0.5B-Instruct-4bit](https://huggingface.co/mlx-community/Qwen2.5-0.5B-Instruct-4bit) was converted to MLX format from [Qwen/Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) using mlx-lm version **0.18.1**.\n\n## Use with mlx\n\n```bash\npip install mlx-lm\n```\n\n```python\nfrom mlx_lm import load, generate\n\nmodel, tokenizer = load(\"mlx-community/Qwen2.5-0.5B-Instruct-4bit\")\nresponse = generate(model, tokenizer, prompt=\"hello\", verbose=True)\n```\n\n",
+  "repo_name": "Qwen2.5-0.5B-Instruct-4bit",
+  "tags": [
+   "license:apache-2.0",
+   "model_type:qwen2",
+   "library:mlx",
+   "library:safetensors",
+   "library:pytorch",
+   "task:text-generation",
+   "custom_tag:chat",
+   "custom_tag:mlx"
+  ],
+  "tasks": [
+   "text-generation"
+  ],
+  "visibility": "public"
+ }
+}

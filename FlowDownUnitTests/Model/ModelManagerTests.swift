@@ -201,7 +201,7 @@ struct ModelManagerTests {
     }
 
     @Test
-    func `app group prompts, shared toggles, TranslationSettings, BalancedEmitter, HuggingFaceAPI, endpoints, and download progress`() async throws {
+    func `app group prompts, shared toggles, TranslationSettings, BalancedEmitter, and endpoints`() async throws {
         try ModelTest.withTempDir("AppGroupPrompt") { root in
             let promptURL = root.appendingPathComponent("a/b/Additional.txt")
             try ModelManager.writeSharedAdditionalPrompt("  Always end with ZZTEST.\n", to: promptURL)
@@ -242,25 +242,11 @@ struct ModelManagerTests {
         #expect(await ModelTest.eventually(deadline: .seconds(1), interval: .milliseconds(5)) { chunks.value.count >= 2 })
         #expect(chunks.value == ["ABC", "DE"] && chunks.value.joined() == "ABCDE")
 
-        let hfData = Data(#"[{"type":"directory","path":"weights"},{"type":"file","size":1519,"path":".gitattributes"},{"type":"file","size":278064920,"path":"model.safetensors"},{"type":"file","path":"tokenizer.json"}]"#.utf8)
-        let api = HuggingFaceAPI()
-        let files = try api.decodeFiles(from: hfData)
-        #expect(files.map(\.path) == [".gitattributes", "model.safetensors", "tokenizer.json"] && files.map(\.size) == [1519, 278_064_920, nil] && api.totalSize(of: files) == 278_066_439)
-
         let missingFormat: CloudModel.ResponseFormat? = nil
         #expect(CloudModel.ResponseFormat.inferredFormat(fromEndpoint: " HTTPS://api.example.com/v1/chat/completions/?query=1#fragment ") == .chatCompletions)
         #expect(CloudModel.ResponseFormat.inferredFormat(fromEndpoint: "https://api.example.com/responses/") == .responses)
         #expect(CloudModel.ResponseFormat.inferredFormat(fromEndpoint: "") == missingFormat)
         #expect(CloudModel.ResponseFormat.chatCompletions.defaultModelListEndpoint == "$INFERENCE_ENDPOINT$/../../models" && CloudModel.ResponseFormat.responses.defaultModelListEndpoint == "$INFERENCE_ENDPOINT$/../models")
-
-        let progress = ModelManager.HubDownloadProgress()
-        progress.acquiredFileList(["a.bin", "b.bin"])
-        #expect(progress.progressMap.keys.sorted() == ["a.bin", "b.bin"] && progress.progressMap["a.bin"]?.completedUnitCount == 0 && progress.progressMap["a.bin"]?.totalUnitCount == 100)
-        progress.completeFile("a.bin", size: 64)
-        progress.finalizeDownload()
-        #expect(progress.progressMap["a.bin"]?.completedUnitCount == 64 && progress.progressMap["b.bin"]?.completedUnitCount == progress.progressMap["b.bin"]?.totalUnitCount)
-        progress.isCancelled = true
-        #expect(throws: (any Error).self) { try progress.checkContinue() }
     }
 
     private func captureRequest(bodyFields: String) async throws -> (body: ChatRequestBody, fields: [String: Any]) {

@@ -1,0 +1,32 @@
+[
+ {
+  "type": "directory",
+  "oid": "0000000000000000000000000000000000000000",
+  "size": 0,
+  "path": "weights"
+ },
+ {
+  "type": "file",
+  "oid": "e3c0e76e4e54c951f36d49e3042347b58382136e",
+  "size": 783,
+  "path": "config.json"
+ },
+ {
+  "type": "file",
+  "oid": "164a5bbd11dd8f76b78c39cb31acf27cbb8ad61f",
+  "size": 278064920,
+  "lfs": {
+   "oid": "ddffab9cbc7bf6dde941c6724841eeca8981fcfa81ca20ff8efff1396326d153",
+   "size": 278064920,
+   "pointerSize": 134
+  },
+  "xetHash": "628616d7b789ef523595c5568227e9898e37859f4bed73c0eaebc9e4a7cf3068",
+  "path": "model.safetensors"
+ },
+ {
+  "type": "file",
+  "oid": "482ccbc1096b0e9400e86e33f189681c2aebdab9",
+  "size": 7308,
+  "path": "tokenizer_config.json"
+ }
+]

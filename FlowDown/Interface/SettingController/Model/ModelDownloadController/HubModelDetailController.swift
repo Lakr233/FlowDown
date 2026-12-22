@@ -5,7 +5,9 @@ import UIEffectKit
 import UIKit
 
 class HubModelDetailController: SettingPageController {
-    let model: HubModelDownloadController.RemoteModel
+    let model: HubModelSummary
+    let hub: any ModelHub
+    let transport: HubTransport
     let card = ModelCardView()
     let markdownContainerView = UIView()
     let indicator = UIActivityIndicatorView(style: .medium)
@@ -15,21 +17,34 @@ class HubModelDetailController: SettingPageController {
     private var requiresUpdateHeight = false
     private var requiresMatchingWidth: CGFloat = 0
     var downloadSize: UInt64? { didSet { updateBarItems() } }
+    private var sizeTask: Task<Void, Never>?
 
-    init(model: HubModelDownloadController.RemoteModel) {
+    init(model: HubModelSummary, transport: HubTransport = URLSessionHubTransport.shared) {
         self.model = model
+        hub = model.source.hub
+        self.transport = transport
         super.init(title: "Model Detail")
+    }
+
+    deinit {
+        task?.cancel()
+        sizeTask?.cancel()
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         markdownContainerView.clipsToBounds = true
-        let url = URL(string: "https://huggingface.co/")!.appendingPathComponent(model.id).appendingPathComponent("resolve/main/README.md")
-        task = Task.detached { [weak self] in
-            let data = try await URLSession.shared.data(from: url).0
-            guard let markdown = String(data: data, encoding: .utf8) else { return }
-            let sanitized = markdown.replacingOccurrences(of: #"(?m)(?s)^(?:---)(.*?)(?:---|\.\.\.)"#, with: "", options: .regularExpression)
-            await MainActor.run { [weak self] in self?.setMarkdownContent(sanitized) }
+        let hub = hub
+        let transport = transport
+        let repository = model.id
+        task = Task { [weak self] in
+            let markdown = try? await hub.modelCard(repository: repository, transport: transport)
+            guard !Task.isCancelled else { return }
+            if let markdown, !markdown.isEmpty {
+                self?.setMarkdownContent(markdown)
+            } else {
+                self?.indicator.stopAnimating()
+            }
         }
     }
 
@@ -86,8 +101,10 @@ class HubModelDetailController: SettingPageController {
         addRow(markdownContainerView)
 
         let modelID = model.id
-        addActionRow(icon: "safari", title: "Open in Hugging Face", description: "\(modelID)") { _ in
-            if let url = URL(string: "https://huggingface.co/\(modelID)") { UIApplication.shared.open(url) }
+        let webPage = hub.webPageURL(repository: modelID)
+        let openTitle: String.LocalizationValue = model.source == .modelScope ? "Open in ModelScope" : "Open in Hugging Face"
+        addActionRow(icon: "safari", title: openTitle, description: "\(modelID)") { _ in
+            if let webPage { UIApplication.shared.open(webPage) }
         }
         indicator.snp.makeConstraints { $0.center.equalTo(markdownContainerView) }
         markdownContainerView.snp.makeConstraints { $0.height.greaterThanOrEqualTo(200).priority(.high) }
@@ -110,7 +127,10 @@ class HubModelDetailController: SettingPageController {
             item.action = #selector(download)
             navigationItem.rightBarButtonItem = item
         } else if let downloadSize {
-            let title = downloadSize > 0
+            let staged = ModelManager.shared.stagedHubDownloadBytes(source: model.source, repository: model.id)
+            let title = staged != nil
+                ? String(localized: "Resume Download")
+                : downloadSize > 0
                 ? String(localized: "Download (\(ByteCountFormatter.string(fromByteCount: Int64(downloadSize), countStyle: .file)))")
                 : String(localized: "Download (Unknown Size)")
             let item = UIBarButtonItem.duoItem(
@@ -129,17 +149,19 @@ class HubModelDetailController: SettingPageController {
             spinnerItem.accessibilityLabel = String(localized: "Download")
             spinnerItem.applyDuoPriority(.standard)
             navigationItem.rightBarButtonItem = spinnerItem
-            Task.detached { [weak self] in await self?.checkDownloadSize() }
+            guard sizeTask == nil else { return }
+            sizeTask = Task { [weak self] in await self?.checkDownloadSize() }
         }
     }
 
     func checkDownloadSize() async {
         do {
-            let size = try await ModelManager.shared.checkModelSizeFromHugginFace(identifier: model.id)
-            await MainActor.run { downloadSize = size }
+            let files = try await hub.files(repository: model.id, transport: transport)
+            downloadSize = UInt64(max(0, files.totalSize))
         } catch {
+            if Task.isCancelled { return }
             Logger.model.errorFile("failed to check model size: \(error)")
-            await MainActor.run { downloadSize = 0 }
+            downloadSize = 0
         }
     }
 
@@ -148,7 +170,7 @@ class HubModelDetailController: SettingPageController {
             navigationController?.popViewController()
             return
         }
-        let downloadController = HubModelDownloadProgressController(model: model)
+        let downloadController = HubModelDownloadProgressController(model: model, transport: transport)
         downloadController.onDismiss = { [weak self] in self?.updateBarItems() }
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(downloadSize ?? 128 * 1024 * 1024 * 1024), countStyle: .file)
         let isVerified = model.id.lowercased().hasPrefix("mlx-community/")
