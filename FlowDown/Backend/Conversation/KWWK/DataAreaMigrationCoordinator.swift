@@ -425,6 +425,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             return
         }
         guard let root = try? FDConvSession.packageRoot(), let area = DataAreaRegistry.area(containing: root) else {
+            // No data area: the models and tools are what the app has without one (the first screen stops waiting).
+            LaunchLoadCoordinator.shared.finish(.models)
+            LaunchLoadCoordinator.shared.finish(.tools)
             publishLaunchDecision(.notNeeded)
             FDConvSession.removeDeletedPackages()
             await MainActor.run {
@@ -492,6 +495,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
         // Reload all three small-file managers BEFORE revealing the conversation list so default model & keys are live.
         await SmallFilesCoordinator.shared.activate(area: area, secretStore: secretStore)
+        LaunchLoadCoordinator.shared.finish(.models)
+        LaunchLoadCoordinator.shared.finish(.tools)
         let afterPhase1 = state.withLock { $0.activeMigrationState } ?? MigrationStateStore.read(from: stateURL)
         let observer = state.withLock { $0.phase1DidCompleteObserver }
         observer?(afterPhase1)

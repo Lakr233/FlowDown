@@ -155,6 +155,12 @@ class ChatView: UIView {
             if let id { self?.use(conversation: id) }
         }
         onMain(ModelManager.shared.modelChangedPublisher) { [weak self] _ in self?.editor.updateModelinfoFile() }
+        onMain(LaunchLoadCoordinator.shared.finishedParts) { [weak self] parts in
+            guard let self else { return }
+            editor.quickSettingBar.isModelLoaded = parts.contains(.models)
+            editor.quickSettingBar.areToolsLoaded = parts.contains(.tools)
+            editor.updateModelinfoFile(postUpdate: false)
+        }
         onMain(DataAreaMigrationCoordinator.shared.failedItems) { [weak self] _ in self?.handleFailedItemsUpdated() }
         observeConversationNotification("RefreshRichEditor") { [weak self] _ in self?.editor.restoreEditorStatusIfPossible() }
         observeConversationNotification("TriggerSendMessage") { [weak self] id in
