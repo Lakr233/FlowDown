@@ -17,8 +17,23 @@ enum FDConvDataArea {
         var environmentProvider: @Sendable (Bool) -> DataAreaEnvironment = { syncEnabled in
             DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
         }
-        var directoriesProvider: @Sendable () throws -> LocalDirectories = { try LocalDirectories.standard() }
+        var directoriesProvider: @Sendable () throws -> LocalDirectories = { try FDConvDataArea.defaultDirectories() }
         var versionProviderFactory: @Sendable () -> any DataAreaVersionProvider = { FileVersionProvider() }
+        var fileProviderContainerURLProvider: @Sendable () -> URL? = { FileProviderBridgeContract.appGroupContainerURL() }
+    }
+
+    /// Resolves the production `LocalDirectories`: on iOS, stores `LocalData` in the App Group container so
+    /// `FlowDownFileProvider` can read and edit local conversations and cloud models directly; on Mac Catalyst, keeps
+    /// `Application Support/FlowDown/LocalData`.
+    static func defaultDirectories(
+        appGroupContainerURL: URL? = FileProviderBridgeContract.appGroupContainerURL(),
+    ) throws -> LocalDirectories {
+        #if !targetEnvironment(macCatalyst)
+            let sharedLocalData = appGroupContainerURL.map(FileProviderBridgeContract.sharedLocalDataURL(containerURL:))
+            return try LocalDirectories.standard(sharedLocalData: sharedLocalData)
+        #else
+            return try LocalDirectories.standard()
+        #endif
     }
 
     private static let state = OSAllocatedUnfairLock(initialState: State())
@@ -41,6 +56,12 @@ enum FDConvDataArea {
     static var versionProviderFactory: @Sendable () -> any DataAreaVersionProvider {
         get { state.withLock { $0.versionProviderFactory } }
         set { state.withLock { $0.versionProviderFactory = newValue } }
+    }
+
+    /// Injectable App Group container lookup for File Provider state publication (defaults to `FileProviderBridgeContract.appGroupContainerURL()`).
+    static var fileProviderContainerURLProvider: @Sendable () -> URL? {
+        get { state.withLock { $0.fileProviderContainerURLProvider } }
+        set { state.withLock { $0.fileProviderContainerURLProvider = newValue } }
     }
 
     /// Returns the current environment off-main using `environmentProvider`.
@@ -108,6 +129,7 @@ enum FDConvDataArea {
                     s.opened = result
                     s.failed = false
                 }
+                publishFileProviderActiveAreaState(for: result, environment: environment)
                 observeAccountChanges()
                 Task { @MainActor in DataAreaSyncStatusMonitor.shared.refresh() }
                 return result
@@ -156,6 +178,7 @@ enum FDConvDataArea {
                     s.opened = result
                     s.failed = false
                 }
+                publishFileProviderActiveAreaState(for: result, environment: resolvedEnvironment)
                 observeAccountChanges()
                 return result
             }
@@ -201,8 +224,9 @@ enum FDConvDataArea {
             s.environmentProvider = { syncEnabled in
                 DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
             }
-            s.directoriesProvider = { try LocalDirectories.standard() }
+            s.directoriesProvider = { try FDConvDataArea.defaultDirectories() }
             s.versionProviderFactory = { FileVersionProvider() }
+            s.fileProviderContainerURLProvider = { FileProviderBridgeContract.appGroupContainerURL() }
             return (area, obs)
         }
         if let observer {
@@ -213,6 +237,33 @@ enum FDConvDataArea {
             DataAreaRegistry.unregisterLocalState(forConversationsRoot: oldArea.conversationsURL)
             DataAreaRegistry.unregisterIndexDirectory(forConversationsRoot: oldArea.conversationsURL)
         }
+    }
+
+    /// Writes the active data area snapshot (`active-area.json`) atomically to the shared App Group state directory
+    /// and signals the File Provider domain on iOS so Files always reflects the active local/iCloud data area.
+    private static func publishFileProviderActiveAreaState(
+        for result: DataAreaSetup.Result,
+        environment: DataAreaEnvironment,
+    ) {
+        #if !targetEnvironment(macCatalyst)
+            let containerProvider = state.withLock { $0.fileProviderContainerURLProvider }
+            if let containerURL = containerProvider() {
+                let stateURL = FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL)
+                let activeState = FileProviderActiveAreaState(
+                    version: FileProviderActiveAreaState.currentVersion,
+                    kind: result.area.kind,
+                    isDebug: environment.isDebug,
+                    iCloudFolderName: DataAreaLayout.iCloudFolderName(isDebug: environment.isDebug),
+                    updatedAtMs: ConversationTimestamp.milliseconds(of: Date()),
+                )
+                do {
+                    try activeState.write(to: stateURL)
+                } catch {
+                    Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
+                }
+            }
+            SharedFilesDomain.signalChanges()
+        #endif
     }
 
     /// Observes `.NSUbiquityIdentityDidChange` so an iCloud account switch, sign-out, or sign-in while running

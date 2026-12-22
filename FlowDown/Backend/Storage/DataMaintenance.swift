@@ -208,6 +208,9 @@ enum DataMaintenance {
                 await SmallFilesCoordinator.shared.activate(area: area)
             }
             await reloadAfterErase(erasedConversations: erased)
+            #if !targetEnvironment(macCatalyst)
+                SharedFilesDomain.signalChanges()
+            #endif
             _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
         }
     }
@@ -354,6 +357,14 @@ enum DataMaintenance {
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
                 removeAppFiles(keeping: [legacyDatabaseDir])
                 try? FileManager.default.removeItem(at: legacyDatabaseDir)
+                #if !targetEnvironment(macCatalyst)
+                    if let containerURL = FileProviderBridgeContract.appGroupContainerURL() {
+                        removeContents(of: FileProviderBridgeContract.sharedLocalDataURL(containerURL: containerURL))
+                        removeContents(of: FileProviderBridgeContract.sharedLocalModelsURL(containerURL: containerURL))
+                        removeContents(of: FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL))
+                    }
+                    SharedFilesDomain.signalChanges()
+                #endif
             }
         }
         terminateOrInvokeHook()

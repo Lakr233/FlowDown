@@ -1,7 +1,141 @@
 import CryptoKit
+import Darwin
 import Foundation
+import os
 import Storage
 import ZIPFoundation
+
+/// Watches `Models.Local` with a lightweight `DispatchSourceFileSystemObject` (`O_EVTONLY`) and observes
+/// `FileProviderDarwinNotify` so external model additions, renames, edits, or deletions in the Files app refresh
+/// `ModelManager.localModels` immediately without leaking file descriptors.
+final class LocalModelDirectoryWatcher: @unchecked Sendable {
+    private struct State {
+        var stopped = false
+        var source: (any DispatchSourceFileSystemObject)?
+        var pendingDebounce: DispatchWorkItem?
+        var darwinObserver: FileProviderDarwinNotify.Observer?
+    }
+
+    private static let openDescriptors = OSAllocatedUnfairLock<Int>(initialState: 0)
+    /// Total file descriptors currently open across all `LocalModelDirectoryWatcher` instances (tests).
+    static var openDescriptorCount: Int { openDescriptors.withLock { $0 } }
+
+    private let directory: URL
+    private let debounceInterval: DispatchTimeInterval
+    private let darwinNotificationName: String
+    private let queue: DispatchQueue
+    private let onChange: @Sendable () -> Void
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+    init(
+        directory: URL,
+        debounceInterval: DispatchTimeInterval = .milliseconds(150),
+        darwinNotificationName: String = FileProviderBridgeContract.darwinDidChangeNotificationName,
+        onChange: @escaping @Sendable () -> Void,
+    ) {
+        self.directory = directory
+        self.debounceInterval = debounceInterval
+        self.darwinNotificationName = darwinNotificationName
+        self.queue = DispatchQueue(label: "wiki.qaq.flowdown.models.local-watcher", qos: .utility)
+        self.onChange = onChange
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        let shouldStart = state.withLockUnchecked { s -> Bool in
+            guard !s.stopped, s.darwinObserver == nil else { return false }
+            s.darwinObserver = FileProviderDarwinNotify.Observer(name: darwinNotificationName) { [weak self] in
+                self?.scheduleDebouncedChange()
+            }
+            return true
+        }
+        guard shouldStart else { return }
+        queue.async { [weak self] in
+            self?.armDirectorySourceLockedOnQueue()
+        }
+    }
+
+    func stop() {
+        let (source, pending, observer) = state.withLockUnchecked { s -> ((any DispatchSourceFileSystemObject)?, DispatchWorkItem?, FileProviderDarwinNotify.Observer?) in
+            s.stopped = true
+            let oldSource = s.source
+            s.source = nil
+            let oldPending = s.pendingDebounce
+            s.pendingDebounce = nil
+            let oldObserver = s.darwinObserver
+            s.darwinObserver = nil
+            return (oldSource, oldPending, oldObserver)
+        }
+        pending?.cancel()
+        observer?.invalidate()
+        source?.cancel()
+    }
+
+    private func armDirectorySourceLockedOnQueue() {
+        guard !state.withLockUnchecked({ $0.stopped }) else { return }
+        let descriptor = Darwin.open(directory.path, O_EVTONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return }
+        Self.openDescriptors.withLock { $0 += 1 }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .rename, .delete, .link, .revoke],
+            queue: queue,
+        )
+        source.setEventHandler { [weak self, weak source] in
+            guard let self else { return }
+            let flags = source?.data ?? []
+            if !flags.intersection([.delete, .rename, .revoke]).isEmpty {
+                let stale = state.withLockUnchecked { s -> (any DispatchSourceFileSystemObject)? in
+                    let current = s.source
+                    s.source = nil
+                    return current
+                }
+                stale?.cancel()
+                armDirectorySourceLockedOnQueue()
+            }
+            scheduleDebouncedChange()
+        }
+        source.setCancelHandler {
+            Darwin.close(descriptor)
+            Self.openDescriptors.withLock { $0 -= 1 }
+        }
+        let installed = state.withLockUnchecked { s -> Bool in
+            guard !s.stopped else { return false }
+            s.source?.cancel()
+            s.source = source
+            return true
+        }
+        if installed {
+            source.resume()
+        } else {
+            source.cancel()
+        }
+    }
+
+    private func scheduleDebouncedChange() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let stopped = state.withLockUnchecked { s -> Bool in
+                s.pendingDebounce = nil
+                return s.stopped
+            }
+            guard !stopped else { return }
+            onChange()
+        }
+        let previous = state.withLockUnchecked { s -> DispatchWorkItem? in
+            guard !s.stopped else { return nil }
+            let old = s.pendingDebounce
+            s.pendingDebounce = work
+            return old
+        }
+        previous?.cancel()
+        guard !state.withLockUnchecked({ $0.stopped }) else { return }
+        queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+    }
+}
 
 extension ModelCapabilities {
     private var descriptor: (icon: String, title: String.LocalizationValue, description: String.LocalizationValue) {
@@ -61,11 +195,48 @@ extension ModelManager {
         return size
     }
 
+    /// Starts watching `localModelDir` (vnode + Darwin notify) for external changes made in Files.
+    func startWatchingLocalModelDirectory(
+        debounceInterval: DispatchTimeInterval = .milliseconds(150),
+        darwinNotificationName: String = FileProviderBridgeContract.darwinDidChangeNotificationName,
+    ) {
+        localModelWatcher?.stop()
+        let watcher = LocalModelDirectoryWatcher(
+            directory: localModelDir,
+            debounceInterval: debounceInterval,
+            darwinNotificationName: darwinNotificationName,
+        ) { [weak self] in
+            self?.refreshLocalModelsFromExternalChange()
+        }
+        localModelWatcher = watcher
+        watcher.start()
+    }
+
+    func stopWatchingLocalModelDirectory() {
+        localModelWatcher?.stop()
+        localModelWatcher = nil
+    }
+
+    func refreshLocalModelsFromExternalChange() {
+        guard gpuSupportProvider() else { return }
+        let (snapshot, changed) = localModelFolders.refreshWithDelta()
+        guard changed || snapshot.models != localModels.value else { return }
+        Logger.model.infoFile("[Models] external delta detected (\(snapshot.models.count) local models)")
+        localModels.send(snapshot.models)
+    }
+
+    func signalSharedFilesForLocalModelChange() {
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.signalChanges()
+        #endif
+    }
+
     func editLocalModel(identifier mid: LocalModelIdentifier, block: @escaping (inout LocalModel) -> Void) {
         guard var model = localModel(identifier: mid), let folder = dirForLocalModel(identifier: mid) else { return }
         block(&model)
         try? encoder.encode(model).write(to: LocalModelFolders.manifestURL(in: folder), options: .atomic)
         localModels.send(scanLocalModels())
+        signalSharedFilesForLocalModelChange()
     }
 
     func removeLocalModel(identifier mid: LocalModelIdentifier) {
@@ -73,6 +244,7 @@ extension ModelManager {
             do { try FileManager.default.removeItem(at: folder) } catch { Logger.model.errorFile("unable to delete local model \(mid): \(error)") }
         }
         localModels.send(scanLocalModels())
+        signalSharedFilesForLocalModelChange()
     }
 
     func pack(model: LocalModel, progress: Progress? = nil, completion: @escaping (URL?, _ cleanUpBlock: @escaping () -> Void) -> Void) {
@@ -119,6 +291,7 @@ extension ModelManager {
                 try fm.moveItem(at: package, to: target)
             }
             localModels.send(scanLocalModels())
+            signalSharedFilesForLocalModelChange()
             return model
         }
     }

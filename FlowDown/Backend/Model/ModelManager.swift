@@ -58,6 +58,7 @@ class ModelManager: NSObject {
     let localModelDir: URL
     let localModelDownloadTempDir: URL
     let localModelFolders: LocalModelFolders
+    var localModelWatcher: LocalModelDirectoryWatcher?
     var localModels: CurrentValueSubject<[LocalModel], Never> = .init([])
     var cloudModels: CurrentValueSubject<[CloudModel], Never> = .init([])
     let modelChangedPublisher: PassthroughSubject<Void, Never> = .init()
@@ -81,8 +82,35 @@ class ModelManager: NSObject {
     var cancellables: Set<AnyCancellable> = []
 
     override private convenience init() {
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        self.init(localModelDir: base.appendingPathComponent("Models.Local"), localModelDownloadTempDir: base.appendingPathComponent("Models.Local.Temp"))
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let legacyLocalModelDir = documents.appendingPathComponent("Models.Local", isDirectory: true)
+        let resolvedLocalModelDir = Self.resolveDefaultLocalModelDir(legacyDir: legacyLocalModelDir)
+        let tempDir = documents.appendingPathComponent("Models.Local.Temp", isDirectory: true)
+        if resolvedLocalModelDir.standardizedFileURL != legacyLocalModelDir.standardizedFileURL {
+            SharedLocalStorageMigrator.migrateLocalModelsIfNeeded(from: legacyLocalModelDir, to: resolvedLocalModelDir)
+        }
+        self.init(localModelDir: resolvedLocalModelDir, localModelDownloadTempDir: tempDir)
+    }
+
+    /// Resolves the default `Models.Local` directory: on iOS, places it in `<group.wiki.qaq>/FlowDown/Models.Local`
+    /// excluded from backups so `FlowDownFileProvider` can expose local MLX models in Files without bloating iCloud
+    /// device backups; falls back to `Documents/Models.Local` on Mac Catalyst or when the App Group is unavailable.
+    static func resolveDefaultLocalModelDir(
+        legacyDir: URL,
+        appGroupContainerURL: URL? = FileProviderBridgeContract.appGroupContainerURL(),
+    ) -> URL {
+        #if !targetEnvironment(macCatalyst)
+            if let containerURL = appGroupContainerURL {
+                let sharedDir = FileProviderBridgeContract.sharedLocalModelsURL(containerURL: containerURL)
+                try? FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                var mutableDir = sharedDir
+                try? mutableDir.setResourceValues(values)
+                return sharedDir
+            }
+        #endif
+        return legacyDir
     }
 
     init(localModelDir: URL, localModelDownloadTempDir: URL) {
@@ -96,6 +124,7 @@ class ModelManager: NSObject {
         try? FileManager.default.createDirectory(at: localModelDownloadTempDir, withIntermediateDirectories: true)
         localModels.send(scanLocalModels())
         cloudModels.send(scanCloudModels())
+        startWatchingLocalModelDirectory()
 
         Publishers.CombineLatest(localModels, cloudModels)
             .ensureMainThread()
@@ -113,6 +142,10 @@ class ModelManager: NSObject {
         Self.defaultPromptConfigurableObject.whenValueChange(type: PromptType.RawValue.self) { [weak self] output -> Void in
             if let output, let value = PromptType(rawValue: output) { self?.defaultPrompt = value }
         }
+    }
+
+    deinit {
+        localModelWatcher?.stop()
     }
 
     static func removeRetiredSettings(storage: KeyValueStorage = ConfigurableKit.storage) { storage.setValue(nil, forKey: retiredCloudReasoningEffortKey) }
