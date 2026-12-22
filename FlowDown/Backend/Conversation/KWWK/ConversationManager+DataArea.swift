@@ -581,6 +581,14 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// Whether the conversation's package is one the reconciler could not read (shown with a red dot in the list).
+    func isUnreadable(_ id: String) -> Bool {
+        lock.withLock {
+            guard inUse, !unreadablePackages.isEmpty, let path = entries[id.lowercased()]?.packagePath, !path.isEmpty else { return false }
+            return unreadablePackages.contains(path)
+        }
+    }
+
     /// Whether the conversation has a real title (from its file, index, or a local pending edit) rather than a
     /// date-only placeholder while downloading.
     func hasKnownTitle(_ id: String) -> Bool {
@@ -1326,6 +1334,11 @@ extension ConversationManager {
     /// Whether the conversation is currently not downloaded from iCloud (shown with date + downloading state in the list).
     func isConversationDownloading(_ identifier: Conversation.ID) -> Bool {
         files.isDownloading(identifier)
+    }
+
+    /// Whether the conversation's package could not be read (download failed or the file is damaged).
+    func isConversationUnreadable(_ identifier: Conversation.ID) -> Bool {
+        files.isUnreadable(identifier)
     }
 
     /// Whether the conversation has a known title rather than a date-only placeholder while downloading.

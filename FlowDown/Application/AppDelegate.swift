@@ -21,6 +21,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
+        #if DEBUG
+            // Simulator screenshots in another language: launch with `FLOWDOWN_DEBUG_LANGUAGE=zh-Hans`, then relaunch.
+            if let language = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_LANGUAGE"], !language.isEmpty {
+                UserDefaults.standard.set([language], forKey: "AppleLanguages")
+            }
+        #endif
 
         UITableView.appearance().backgroundColor = .clear
         UIButton.appearance().tintColor = .accent

@@ -84,7 +84,7 @@ enum MenuPlanner {
         case .chatTitleBar:
             ref.creationDateText.isEmpty ? nil : ref.creationDateText
         default:
-            ref.title.isEmpty ? nil : ref.title
+            Self.conversationHeader(title: ref.title, statusReason: ref.statusReason)
         }
 
         var sections: [[MenuPlanNode]] = []
@@ -555,5 +555,13 @@ enum MenuPlanner {
              .evaluationCaseDetail, .evaluationHistory, .hubModelDownload:
             return MenuPlan(sections: [])
         }
+    }
+}
+
+extension MenuPlanner {
+    /// The conversation context menu header: the title, with the sidebar row's status reason on a second line.
+    static func conversationHeader(title: String, statusReason: String?) -> String? {
+        let lines = [title, statusReason ?? ""].filter { !$0.isEmpty }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 }

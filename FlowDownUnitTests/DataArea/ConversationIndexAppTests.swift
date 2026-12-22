@@ -115,14 +115,17 @@ struct ConversationIndexAppTests {
             )
             #expect(shownNewer.title == expectedDateTitle, "untitled not-downloaded row shows its creation date")
 
-            // Verify sidebar cell renders date + "Downloading from iCloud" subtitle without touching the package.
+            // Verify the sidebar cell renders the date title on one line with a gray downloading dot, without touching
+            // the package; the reason is in the accessibility value, not on screen.
             let cell = ConversationSelectionView.Cell(style: .default, reuseIdentifier: "Cell")
             cell.use(shownNewer)
             #expect(cell.titleLabel.text == expectedDateTitle)
-            #expect(cell.subtitleLabel.isHidden == false)
-            #expect(cell.subtitleLabel.text == String(localized: "Downloading from iCloud"))
+            #expect(cell.rowStatus == .downloading)
+            #expect(cell.statusDot.isHidden == false)
+            let light = UITraitCollection(userInterfaceStyle: .light)
+            #expect(cell.statusDot.backgroundColor?.resolvedColor(with: light) == UIColor.systemGray.resolvedColor(with: light))
+            #expect(cell.accessibilityValue == String(localized: "Downloading from iCloud"))
             #expect(!cell.titleLabel.text!.contains(" · "), "no middle-dot in UI text")
-            #expect(!cell.subtitleLabel.text!.contains(" · "), "no middle-dot in UI text")
 
             // Verify newest-to-oldest background download requests and that placeholders are never removed.
             try await ConvTest.waitUntil(timeout: .seconds(15)) { downloads.all.count >= 2 }
@@ -148,7 +151,9 @@ struct ConversationIndexAppTests {
             let arrived = try #require(Self.listed(newerId))
             cell.use(arrived)
             #expect(cell.titleLabel.text == "Arrived From iCloud")
-            #expect(cell.subtitleLabel.isHidden == true)
+            #expect(cell.rowStatus == nil)
+            #expect(cell.statusDot.isHidden == true)
+            #expect(cell.accessibilityValue == nil)
 
             let recent = manager.recentConversations().first { $0.conversation.id == newerId }
             #expect(recent?.messagePreview == "synced answer", "preview comes straight from index")
