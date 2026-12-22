@@ -13,10 +13,15 @@ on:
       - "ci_scripts/**"
       - "Makefile"
       - "Package.resolved"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    if: ${{ !startsWith(github.head_ref, 'housekeeping/') }}
+    if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
     name: Build (${{ matrix.target }})
     runs-on: macos-26
     strategy:

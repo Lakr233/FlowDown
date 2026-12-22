@@ -4,9 +4,6 @@ name: Test
 # against a local captured fixture server.
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     paths:
       - "FlowDown/**"
@@ -19,14 +16,16 @@ on:
       - "Makefile"
       - "Package.resolved"
   workflow_dispatch:
-  schedule:
-    - cron: "0 3 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  lint:
     if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
-    name: Unit Tests
-    runs-on: macos-26
+    name: Repo Invariant Lint
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -37,6 +36,19 @@ jobs:
 
       - name: Run Repo Invariant Lint
         run: make lint
+
+  test:
+    if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
+    name: Unit Tests
+    needs: lint
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Select Newest Xcode
         run: |
