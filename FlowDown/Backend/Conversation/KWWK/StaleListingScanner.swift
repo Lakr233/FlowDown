@@ -34,19 +34,31 @@
 
         func scan() -> DataAreaDiscovery { lagging(base.scan()) }
 
-        func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void) {
+        func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta: @escaping @Sendable (DataAreaDelta) -> Void) {
             state.withLock { $0.onUpdate = onUpdate }
-            base.start { [weak self] discovery in
+            base.start(onUpdate: { [weak self] discovery in
                 guard let self else { return }
                 let stale = lagging(discovery)
-                let missing = discovery.packages.count - stale.packages.count
-                if missing > 0 {
-                    Logger.app.infoFile("[Index] DEBUG: stale listing without \(missing) packages")
-                    DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in self?.base.triggerScan() }
-                }
+                rescanLater(missing: discovery.packages.count - stale.packages.count)
                 state.withLock { $0.onUpdate }?(stale)
-            }
+            }, onDelta: { [weak self] delta in
+                guard let self else { return }
+                var stale = delta
+                stale.packages = lagging(DataAreaDiscovery(packages: delta.packages)).packages
+                rescanLater(missing: delta.packages.count - stale.packages.count)
+                onDelta(stale)
+            })
         }
+
+        private func rescanLater(missing: Int) {
+            guard missing > 0 else { return }
+            Logger.app.infoFile("[Index] DEBUG: stale listing without \(missing) packages")
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in self?.base.triggerScan() }
+        }
+
+        func checkForChanges() { base.checkForChanges() }
+
+        func setOpenPackages(_ paths: Set<String>) { base.setOpenPackages(paths) }
 
         func triggerScan() { base.triggerScan() }
 

@@ -129,7 +129,7 @@ struct DataAreaSettingsReviewFixesTests {
 
         func scan() -> DataAreaDiscovery { DataAreaDiscovery() }
 
-        func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void) {
+        func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta _: @escaping @Sendable (DataAreaDelta) -> Void) {
             state.withLock { s in
                 s.started = true
                 s.onUpdate = onUpdate

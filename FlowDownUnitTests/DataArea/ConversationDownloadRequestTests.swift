@@ -173,7 +173,7 @@ struct ConversationDownloadRequestTests {
         requester.tick()
         #expect(requester.backgroundInFlight.count == 1, "one background package at a time while the opened one is away")
 
-        // The session looks every few seconds: asked again only every 30 s.
+        // The session looks every few seconds: asked again with exponential backoff (30 s, then 60 s).
         clock.advance(5)
         requester.requestOpened(opened, conversationId: "opened")
         #expect(downloads.count(opened) == 1)
@@ -182,7 +182,10 @@ struct ConversationDownloadRequestTests {
         #expect(downloads.count(opened) == 2, "asked for again after 30 s")
         clock.advance(31)
         requester.tick()
-        #expect(downloads.count(opened) == 3, "the requester asks again by itself too, while the session's queue is busy")
+        #expect(downloads.count(opened) == 2, "backed off to 60 s after second attempt")
+        clock.advance(30)
+        requester.tick()
+        #expect(downloads.count(opened) == 3, "the requester asks again by itself after 60 s backoff")
 
         // Here: the background goes back to three at a time.
         downloads.set(opened, .downloaded)
@@ -208,19 +211,26 @@ struct ConversationDownloadRequestTests {
 
         clock.advance(11)
         #expect(requester.requestOpened(opened).failure != nil)
-        #expect(downloads.count(opened) == 2, "retried after 10 s, not 30 s")
+        #expect(downloads.count(opened) == 2, "first failure retry after 10 s")
 
-        // The request itself throws.
+        // Second consecutive failure backs off to 20 s (does not hammer at 11 s).
+        clock.advance(11)
+        #expect(downloads.count(opened) == 2, "backed off to 20 s after second consecutive failure")
+
+        // The request itself throws once the 20 s backoff expires.
         downloads.set(opened, .notDownloaded)
         downloads.failRequests(with: NSError(domain: NSCocoaErrorDomain, code: NSUbiquitousFileUnavailableError, userInfo: [NSLocalizedDescriptionKey: "Not enough iCloud storage."]))
-        clock.advance(11)
+        clock.advance(10)
         let thrown = requester.requestOpened(opened)
         #expect(thrown.failure == "Not enough iCloud storage.")
         clock.advance(1)
         #expect(requester.requestOpened(opened).failure == "Not enough iCloud storage.", "the failure stands until the next request")
 
+        // Third consecutive failure backs off to 40 s; once elapsed, a request that goes through clears it.
         downloads.failRequests(with: nil)
-        clock.advance(11)
+        clock.advance(20)
+        #expect(requester.requestOpened(opened).failure == "Not enough iCloud storage.", "still backed off until 40 s")
+        clock.advance(21)
         #expect(requester.requestOpened(opened).failure == nil, "a request that goes through clears it")
         #expect(requester.lastFailure(for: opened) == nil)
     }
@@ -480,6 +490,7 @@ struct ConversationDownloadRequestTests {
         let originalConfiguration = ConversationDownloadRequester.defaultConfiguration
         var configuration = originalConfiguration
         configuration.failureRetryInterval = 0.5
+        configuration.maxFailureRetryInterval = 2
         configuration.rerequestInterval = 1
         ConversationDownloadRequester.defaultConfiguration = configuration
         defer { ConversationDownloadRequester.defaultConfiguration = originalConfiguration }
@@ -605,5 +616,332 @@ struct ConversationDownloadRequestTests {
         #expect(id == "Load.downloadFailed")
         #expect(text.contains("The network connection was lost") && !text.contains("lost.."))
         #expect(MessageListView.downloadFailureReason("网络连接已中断。") == "网络连接已中断")
+    }
+
+    // MARK: Backoff, Circuit Breaker, Recovery & Idle Silence (Launch Heat Fix)
+
+    /// Per-item exponential backoff doubles on every consecutive failure up to `maxFailureRetryInterval` and resets on arrival.
+    @Test
+    func `per-item failure backoff doubles exponentially up to cap`() {
+        let downloads = FakeDownloads()
+        let clock = Clock()
+        var config = ConversationDownloadRequester.Configuration()
+        config.failureRetryInterval = 15
+        config.maxFailureRetryInterval = 300
+        config.openedExpiry = 2000 // Keep opened conversation active across full exponential sequence.
+        config.globalBackoffThreshold = 100 // Isolate per-item backoff from global circuit breaker.
+        let requester = ConversationDownloadRequester(
+            downloads: downloads,
+            configuration: config,
+            now: { clock.now },
+            autoTick: false,
+            label: "test.backoff.item.\(UUID().uuidString)",
+        )
+        let pkg = Self.packages(1)[0]
+        downloads.set(pkg, .notDownloaded, failure: "The iCloud server is not reachable.")
+
+        requester.requestOpened(pkg, conversationId: "item-bo")
+        #expect(downloads.count(pkg) == 1)
+
+        // Expected intervals: 15, 30, 60, 120, 240, 300 (capped), 300 (stays capped).
+        let expectedIntervals: [TimeInterval] = [15, 30, 60, 120, 240, 300, 300]
+        for (idx, interval) in expectedIntervals.enumerated() {
+            let expectedBefore = idx + 1
+            clock.advance(interval - 1)
+            requester.tick()
+            #expect(downloads.count(pkg) == expectedBefore, "must stay backed off before \(interval) s")
+            clock.advance(2)
+            requester.tick()
+            #expect(downloads.count(pkg) == expectedBefore + 1, "must retry once \(interval) s elapses")
+        }
+    }
+
+    /// Repeated identical server/network errors trip global queue backoff, pause the background queue, probe with a
+    /// single item when the pause elapses, double the pause on repeated probe failure up to cap, and recover on arrival.
+    @Test
+    func `repeated identical errors trigger global queue backoff with single-probe escalation and recovery`() {
+        let downloads = FakeDownloads()
+        let clock = Clock()
+        var config = ConversationDownloadRequester.Configuration()
+        config.maxBackground = 4
+        config.globalBackoffThreshold = 3
+        config.globalBackoffBaseInterval = 30
+        config.globalBackoffMaxInterval = 600
+        config.failureRetryInterval = 15
+        let requester = ConversationDownloadRequester(
+            downloads: downloads,
+            configuration: config,
+            now: { clock.now },
+            autoTick: false,
+            label: "test.backoff.global.\(UUID().uuidString)",
+        )
+        let packages = Self.packages(20)
+        downloads.failRequests(with: NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSUbiquitousFileUbiquityServerNotAvailable,
+            userInfo: [NSLocalizedDescriptionKey: "你的设备未能连接服务器。"],
+        ))
+
+        requester.enqueueBackground(packages)
+        requester.waitUntilIdle()
+
+        // Stops immediately after 3 identical failures instead of hammering all 20 packages.
+        #expect(downloads.requests.count == 3)
+        #expect(requester.globalBackoffLevel == 1)
+        #expect(requester.backgroundInFlight.isEmpty)
+        let pause1 = requester.globalPausedUntil
+        #expect(pause1 == clock.now.addingTimeInterval(30))
+        #expect(requester.nextWakeupDate(at: clock.now) == pause1, "timer sleeps straight until global pause expires")
+
+        // No requests fire during the 30 s pause.
+        clock.advance(29)
+        requester.tick()
+        #expect(downloads.requests.count == 3)
+
+        // At +30 s: half-open probe fires ONLY 1 request -> fails -> escalates to 60 s!
+        clock.advance(2)
+        requester.tick()
+        #expect(downloads.requests.count == 4, "half-open probe issues exactly 1 request")
+        #expect(requester.globalBackoffLevel == 2)
+        #expect(requester.globalPausedUntil == clock.now.addingTimeInterval(60))
+
+        // At +60 s: 1 probe -> fails -> escalates to 120 s!
+        clock.advance(61)
+        requester.tick()
+        #expect(downloads.requests.count == 5)
+        #expect(requester.globalBackoffLevel == 3)
+        #expect(requester.globalPausedUntil == clock.now.addingTimeInterval(120))
+
+        // Now iCloud recovers: at +120 s the single probe succeeds cleanly, then arrives -> full concurrency resumes!
+        downloads.failRequests(with: nil)
+        clock.advance(121)
+        requester.tick()
+        #expect(downloads.requests.count == 6, "single half-open probe launched")
+        #expect(requester.backgroundInFlight.count == 1, "stays at 1 probe until arrival/active transfer proves recovery")
+
+        let probeURL = requester.backgroundInFlight[0]
+        downloads.set(probeURL, .downloaded)
+        requester.tick()
+        #expect(requester.globalBackoffLevel == 0, "global backoff cleared once probe arrived")
+        #expect(requester.backgroundInFlight.count == 4, "full maxBackground concurrency restored")
+    }
+
+    /// Network recovery and explicit user open both bypass backoff immediately, and an empty queue schedules zero wakeups.
+    @Test
+    func `network recovery and explicit user open retry immediately and idle queue has zero wakeups`() {
+        let downloads = FakeDownloads()
+        let clock = Clock()
+        var config = ConversationDownloadRequester.Configuration()
+        config.maxBackground = 4
+        config.globalBackoffThreshold = 3
+        config.globalBackoffBaseInterval = 60
+        let requester = ConversationDownloadRequester(
+            downloads: downloads,
+            configuration: config,
+            now: { clock.now },
+            autoTick: false,
+            label: "test.recovery.\(UUID().uuidString)",
+        )
+        #expect(requester.nextWakeupDate(at: clock.now) == nil, "empty queue schedules zero wakeups")
+
+        let packages = Self.packages(10)
+        let opened = packages[9]
+        let serverError = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSUbiquitousFileUbiquityServerNotAvailable,
+            userInfo: [NSLocalizedDescriptionKey: "你的设备未能连接服务器。"],
+        )
+        downloads.failRequests(with: serverError)
+        requester.enqueueBackground(packages)
+        requester.waitUntilIdle()
+        #expect(requester.globalBackoffLevel == 1)
+        #expect(downloads.requests.count == 3)
+
+        // Explicit user open (`force: true`) retries the opened conversation immediately even while globally paused!
+        let beforeForce = downloads.count(opened)
+        _ = requester.requestOpened(opened, conversationId: "user-tap", force: true)
+        #expect(downloads.count(opened) == beforeForce + 1, "user tap bypasses global backoff immediately")
+
+        // Network recovery clears both global and per-item backoff and resumes immediately!
+        downloads.failRequests(with: nil)
+        requester.notifyNetworkAvailable()
+        requester.waitUntilIdle()
+        #expect(requester.globalBackoffLevel == 0)
+        #expect(requester.backgroundInFlight.count == 3, "resumed immediately beside the opened conversation")
+
+        // Once all items arrive and opened finishes, nextWakeupDate returns nil (zero busy-ticking when idle).
+        for pkg in packages { downloads.set(pkg, .downloaded) }
+        requester.openedDidFinish(opened)
+        requester.tick()
+        requester.waitUntilIdle()
+        #expect(requester.backgroundInFlight.isEmpty && requester.backgroundPending.isEmpty)
+        #expect(requester.nextWakeupDate(at: clock.now) == nil, "completely idle queue schedules zero wakeups")
+    }
+
+    /// When iCloud reports `isDownloading == true`, any stale error (including metadata failure) clears immediately.
+    @Test
+    func `active ubiquitous download clears stale error and metadata failure`() {
+        final class ActiveDownloadFake: UbiquitousDownloading, @unchecked Sendable {
+            let lock = NSLock()
+            var status = UbiquitousDownloadStatus(item: .notDownloaded, failure: "你的设备未能连接服务器。", isDownloading: false)
+            var requests = 0
+            func downloadStatus(of _: URL) -> UbiquitousDownloadStatus { lock.withLock { status } }
+            func startDownloading(_: URL) throws { lock.withLock { requests += 1 } }
+        }
+        let downloads = ActiveDownloadFake()
+        let clock = Clock()
+        let requester = ConversationDownloadRequester(
+            downloads: downloads,
+            now: { clock.now },
+            autoTick: false,
+            label: "test.stale-error.\(UUID().uuidString)",
+        )
+        let pkg = Self.packages(1)[0]
+        requester.noteMetadataFailures([pkg: "你的设备未能连接服务器。"])
+        #expect(requester.lastFailure(for: pkg) == "你的设备未能连接服务器。")
+
+        // iCloud begins transferring the file (`isDownloading == true`): stale metadata error clears without re-hammering.
+        downloads.lock.withLock {
+            downloads.status = UbiquitousDownloadStatus(item: .notDownloaded, failure: nil, isDownloading: true)
+        }
+        let result = requester.requestOpened(pkg, conversationId: "active")
+        #expect(result.isDownloading == true && result.failure == nil)
+        #expect(requester.lastFailure(for: pkg) == nil, "stale failure cleared once actively downloading")
+        #expect(downloads.lock.withLock { downloads.requests } == 0, "did not re-call startDownloading while already transferring")
+    }
+
+    /// `UbiquitousSmallFileScanner` filters out conversations via predicate, emits zero spurious reloads when nothing
+    /// changes, and backs off repeated small-file download requests.
+    @Test
+    func `small file scanner ignores conversations and backs off unchanged undownloaded files`() throws {
+        try DataAreaSandbox.with("small-file-delta-backoff") { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let scanner = UbiquitousSmallFileScanner(area: area)
+            let predicate = try #require(scanner.makeMetadataQuery().predicate)
+
+            #expect(!predicate.evaluate(with: [NSMetadataItemFSNameKey: "08-00-00-abcd1234.fdconv"]))
+            #expect(!predicate.evaluate(with: [NSMetadataItemFSNameKey: "conversation.jsonl"]))
+            #expect(!predicate.evaluate(with: [NSMetadataItemFSNameKey: "12345678-1234-1234-1234-1234567890ab"]))
+            #expect(predicate.evaluate(with: [NSMetadataItemFSNameKey: "m1.fdmodel"]))
+            #expect(predicate.evaluate(with: [NSMetadataItemFSNameKey: ".m1.fdmodel.icloud"]))
+            #expect(predicate.evaluate(with: [NSMetadataItemFSNameKey: "s1.fdmcp"]))
+            #expect(predicate.evaluate(with: [NSMetadataItemFSNameKey: ".t1.fdtemplate.icloud"]))
+
+            let clock = Clock()
+            var tracker = UbiquitousSmallFileScanner.DeltaTracker(area: area, baseBackoff: 15, maxBackoff: 300)
+            let items: [UbiquitousMetadataPackageScanner.MetadataItemSnapshot] = [
+                .init(url: area.conversationsURL.appendingPathComponent("2026-12/2026-12-22/08-00-00-c1.fdconv"), downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded),
+                .init(url: area.modelsURL.appendingPathComponent(".m1.fdmodel.icloud"), downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusNotDownloaded),
+                .init(url: area.mcpURL.appendingPathComponent("s1.fdmcp"), downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent),
+            ]
+            let first = tracker.applyFull(items, now: clock.now)
+            #expect(first.affectedKinds == [.model, .mcp])
+            #expect(first.notDownloadedURLs.map(\.lastPathComponent) == ["m1.fdmodel"])
+
+            // Repeating identical snapshot triggers ZERO reloads and ZERO duplicate download requests during backoff.
+            clock.advance(5)
+            let second = tracker.applyFull(items, now: clock.now)
+            #expect(second.affectedKinds.isEmpty)
+            #expect(second.notDownloadedURLs.isEmpty)
+
+            // After 15 s backoff expires, m1.fdmodel is eligible for retry once, still zero reloads since nothing changed.
+            clock.advance(11)
+            let third = tracker.applyFull(items, now: clock.now)
+            #expect(third.affectedKinds.isEmpty)
+            #expect(third.notDownloadedURLs.map(\.lastPathComponent) == ["m1.fdmodel"])
+
+            // Second retry backs off to 30 s.
+            clock.advance(20)
+            let fourth = tracker.applyFull(items, now: clock.now)
+            #expect(fourth.notDownloadedURLs.isEmpty)
+        }
+    }
+
+    /// Chinese download-failure notice uses "浮望" (not "FlowDown") in both zh-Hans and zh-Hant.
+    @Test
+    func `chinese download failure notice uses localized app name 浮望`() throws {
+        let key = "This conversation could not be downloaded from iCloud: %@. FlowDown keeps trying, and it will appear here when the download finishes."
+        let appBundle = Bundle(for: ConversationManager.self)
+        for (lang, expected, forbidden) in [
+            ("zh-Hans", "浮望会继续重试", "FlowDown"),
+            ("zh-Hant", "浮望會繼續重試", "FlowDown"),
+        ] {
+            let lprojPath = try #require(appBundle.path(forResource: lang, ofType: "lproj"), "missing \(lang).lproj")
+            let langBundle = try #require(Bundle(path: lprojPath))
+            let localized = langBundle.localizedString(forKey: key, value: nil, table: nil)
+            #expect(localized.contains(expected), "\(lang) must contain '\(expected)', got: \(localized)")
+            #expect(!localized.contains(forbidden), "\(lang) must not contain '\(forbidden)', got: \(localized)")
+        }
+    }
+
+    /// Re-opening a backed-off failing conversation triggers an immediate retry via `FDConvSession.retryDownloadOnUserOpen`.
+    @Test @MainActor
+    func `reopening a backed off failing conversation retries immediately`() async throws {
+        let originalConfiguration = ConversationDownloadRequester.defaultConfiguration
+        var configuration = originalConfiguration
+        configuration.failureRetryInterval = 120
+        configuration.rerequestInterval = 120
+        ConversationDownloadRequester.defaultConfiguration = configuration
+        defer { ConversationDownloadRequester.defaultConfiguration = originalConfiguration }
+
+        let sandbox = try DataAreaSandbox("download-reopen-retry")
+        defer { sandbox.finish() }
+        let failing = OSAllocatedUnfairLock(initialState: true)
+        let requests = DataAreaNotes<String>()
+        let area = ICloudDataArea(
+            rootURL: sandbox.container.appendingPathComponent("FlowDown", isDirectory: true),
+            identity: DataAreaChooser.identity(token: DataAreaSandbox.tokenA),
+            versions: FakeVersionProvider(),
+            download: { url in
+                requests.add(url.lastPathComponent)
+                if failing.withLock({ $0 }) {
+                    throw NSError(
+                        domain: NSCocoaErrorDomain,
+                        code: NSUbiquitousFileUbiquityServerNotAvailable,
+                        userInfo: [NSLocalizedDescriptionKey: "你的设备未能连接服务器。"],
+                    )
+                }
+            },
+        )
+        try FileManager.default.createDirectory(at: area.conversationsURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: area.deletedURL, withIntermediateDirectories: true)
+        sandbox.register(area)
+        DataAreaRegistry.registerLocalState(sandbox.directories.local, forConversationsRoot: area.conversationsURL)
+        let root = area.conversationsURL
+        let originalRoot = FDConvSession.packageRoot
+        FDConvSession.packageRoot = { root }
+        defer {
+            FDConvSession.packageRoot = originalRoot
+            ConversationManager.shared.files.reset()
+            ConversationManager.shared.scanAll()
+        }
+
+        let id = F.newId()
+        ConversationManager.shared.files.made(Conversation.inMemory(id: id, creation: ConvArea.creation()), info: ConversationInfo(title: "Backed Off"))
+        ConversationManager.shared.scanAll()
+        let package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: F.creationMs)
+        _ = try F.placeholder(for: package)
+
+        let session = ConversationSessionManager.shared.session(for: id)
+        await session.waitUntilOpen()
+        try await ConvTest.waitUntil(timeout: .seconds(5)) {
+            if case .downloadFailed = session.loadState.value { true } else { false }
+        }
+        let initialCount = requests.all.count { $0 == package.lastPathComponent }
+        #expect(initialCount == 1, "backed off for 120 s after first failure")
+
+        // Wait past the 1 s anti-double-fire guard, then simulate user tapping the row again while still backed off!
+        try await Task.sleep(for: .milliseconds(1100))
+        failing.withLock { $0 = false }
+        session.engine?.retryDownloadOnUserOpen()
+
+        try await ConvTest.waitUntil(timeout: .seconds(5)) {
+            requests.all.count { $0 == package.lastPathComponent } > initialCount
+        }
+        try await ConvTest.waitUntil(timeout: .seconds(5)) {
+            session.loadState.value == .downloading
+        }
+        Sessions.close(id)
+        ConversationManager.shared.deleteConversation(identifier: id)
     }
 }

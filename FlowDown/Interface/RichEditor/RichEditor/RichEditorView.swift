@@ -24,7 +24,7 @@ class RichEditorView: EditorSectionView {
     let toolApproval = ToolApprovalSection()
 
     let shadowContainer = UIView()
-    let colorfulShadow = ColorfulShadowView()
+    private(set) var colorfulShadow: ColorfulShadowView?
     private var glassEffectView: UIVisualEffectView?
     let dropContainer = DropView()
     private let attachmentSeparator = UIView()
@@ -69,7 +69,11 @@ class RichEditorView: EditorSectionView {
 
     override func initializeViews() {
         super.initializeViews()
-        addSubview(colorfulShadow)
+        if !usesGlassCard {
+            let shadow = ColorfulShadowView()
+            colorfulShadow = shadow
+            addSubview(shadow)
+        }
         shadowContainer.backgroundColor = handlerColor
         addSubview(shadowContainer)
         #if !targetEnvironment(macCatalyst)
@@ -158,8 +162,8 @@ class RichEditorView: EditorSectionView {
         dropContainer.frame = frame
         glassEffectView?.frame = usesGlassCard ? frame : .zero
         if usesGlassCard {
-            colorfulShadow.frame = .zero
-        } else {
+            colorfulShadow?.frame = .zero
+        } else if let colorfulShadow {
             let padding: CGFloat = 16
             colorfulShadow.frame = frame.insetBy(dx: -padding, dy: -padding)
             colorfulShadow.updateGeometry(.init(innerRect: CGRect(x: padding, y: padding, width: frame.width, height: frame.height), cornerRadius: shadowContainer.layer.cornerRadius, blur: 8))
@@ -208,7 +212,7 @@ class RichEditorView: EditorSectionView {
 
     private func applyShadowStyle() {
         shadowContainer.backgroundColor = cardFillColor ?? (usesGlassCard ? .clear : handlerColor)
-        colorfulShadow.isHidden = usesGlassCard
+        colorfulShadow?.isHidden = usesGlassCard
         glassEffectView?.isHidden = !usesGlassCard
     }
 
@@ -228,7 +232,7 @@ class RichEditorView: EditorSectionView {
     }
 
     func setProcessingMode(_ isProcessing: Bool, animated: Bool = true) {
-        colorfulShadow.mode = isProcessing ? .appleIntelligence : .idle
+        colorfulShadow?.mode = isProcessing ? .appleIntelligence : .idle
         quickSettingBar.setTerminateVisible(isProcessing, animated: animated)
     }
 

@@ -51,7 +51,7 @@ final class ColorfulShadowView: UIView {
         #if targetEnvironment(macCatalyst)
             let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, self.mode != .idle else { return }
                     self.setNeedsLayout()
                     self.layoutIfNeeded()
                     self.applyCurrentMode()

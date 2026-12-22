@@ -221,6 +221,10 @@ struct MigrationFlowTests {
         migrated.legacyPullCompletedOnce = true
         #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: true))
 
+        // Not even when a rerun from Settings was deferred.
+        migrated.pendingLegacyCloudPull = true
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(state: migrated, areaIdentity: areaId, syncEnabled: true))
+
         // Conversations not migrated yet -> the regular migration (pull first, then conversations) runs instead.
         var unfinished = MigrationState(targetAreaIdentity: areaId, smallFilesCompleted: true, conversationsCompleted: false)
         unfinished.pendingLegacyCloudPull = true

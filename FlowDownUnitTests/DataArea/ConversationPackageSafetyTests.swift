@@ -275,7 +275,7 @@ struct ConversationPackageSafetyTests {
             let manager = ConversationManager.shared
             manager.applyIndexUpdate(
                 entries: [ConversationIndexEntry(id: id, originalId: id, packagePath: relPath, createdMs: F.creationMs, jsonlSize: 10, isDownloaded: true)],
-                pendingEdits: [], replacedPlaceholders: [:],
+                pendingEdits: [],
             )
             #expect(manager.files.entry(for: id)?.isIndexed == true)
             #expect(!FDConvSession.mayCreatePackage(id) && FDConvSession.mayCreatePackage(F.newId()))
@@ -299,7 +299,7 @@ struct ConversationPackageSafetyTests {
             let manager = ConversationManager.shared
             manager.applyIndexUpdate(
                 entries: [ConversationIndexEntry(id: id, originalId: id, packagePath: relPath, createdMs: F.creationMs, jsonlSize: -1, isDownloaded: false)],
-                pendingEdits: [], replacedPlaceholders: [:],
+                pendingEdits: [],
             )
             #expect(manager.files.entry(for: id)?.isIndexed == false)
             #expect(manager.files.entry(for: id)?.isDownloaded == false)

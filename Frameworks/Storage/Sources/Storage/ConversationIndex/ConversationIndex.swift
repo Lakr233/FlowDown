@@ -92,6 +92,8 @@ public struct ConversationIndexEntry: Equatable, Hashable, Sendable {
     }
 
     public var isPlaceholderId: Bool { id.hasPrefix(ConversationIndex.placeholderIdPrefix) }
+    /// Why this row stands for a package the app does not open (damaged, or a second copy); nil for a conversation.
+    public var problem: ConversationPackageProblem? { ConversationIndex.packageProblem(ofRowId: id) }
     public var creationDate: Date { Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000) }
     public var lastActivityDate: Date { Date(timeIntervalSince1970: TimeInterval(lastActivityMs) / 1000) }
     public var latestChatMessageDate: Date? { latestChatMessageMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) } }
@@ -100,6 +102,15 @@ public struct ConversationIndexEntry: Equatable, Hashable, Sendable {
     public var info: ConversationInfo {
         ConversationInfo(title: title, icon: icon, isFavorite: isFavorite, autoRename: autoRename)
     }
+}
+
+/// Why a package has a row of its own that is not a conversation: the row names the file, shows a red dot with the reason,
+/// and is only ever read. The package is never rewritten, downloaded again or deleted because of it.
+public enum ConversationPackageProblem: Equatable, Hashable, Sendable {
+    /// `conversation.jsonl` cannot be read, or has no usable header.
+    case unreadable
+    /// Another package already holds this conversation, with the same or newer content.
+    case duplicate
 }
 
 /// One message text entry stored in the `message_fts` full-text table (built in commit 4; search UI switches to it in
@@ -129,6 +140,10 @@ public final class ConversationIndex: @unchecked Sendable {
     public static let currentSchemaVersion = 3
     public static let fileName = "index.sqlite"
     public static let placeholderIdPrefix = "fdconv-pending:"
+    /// Row of a package that cannot be read. Not `placeholderIdPrefix`: a row with that prefix is downloaded.
+    public static let brokenIdPrefix = "fdconv-broken:"
+    /// Row of a second package of a conversation; its `originalId` is the conversation's id.
+    public static let duplicateIdPrefix = "fdconv-duplicate:"
 
     public struct UpsertItem: Sendable {
         public var entry: ConversationIndexEntry
@@ -190,6 +205,14 @@ public final class ConversationIndex: @unchecked Sendable {
     public static func packagePath(fromPlaceholderId id: String) -> String? {
         guard id.hasPrefix(placeholderIdPrefix) else { return nil }
         return String(id.dropFirst(placeholderIdPrefix.count))
+    }
+
+    /// The problem a row id stands for, or nil for a conversation or a placeholder.
+    public static func packageProblem(ofRowId id: String) -> ConversationPackageProblem? {
+        let lower = id.lowercased()
+        if lower.hasPrefix(brokenIdPrefix) { return .unreadable }
+        if lower.hasPrefix(duplicateIdPrefix) { return .duplicate }
+        return nil
     }
 
     /// Default cache path `Application Support/FlowDown/Index/<root id>/index.sqlite` for `area`.
@@ -362,6 +385,25 @@ public final class ConversationIndex: @unchecked Sendable {
             if rc == SQLITE_DONE { return nil }
             guard rc == SQLITE_ROW else { throw lastErrorLocked(db, code: rc) }
             return readEntry(stmt)
+        }
+    }
+
+    /// The rows of the other packages of a conversation (`duplicateIdPrefix`).
+    public func duplicateEntries(ofConversationId id: String) throws -> [ConversationIndexEntry] {
+        try lock.withLock {
+            let db = try requireHandleLocked()
+            let sql = "\(Self.selectEntryColumnsSQL) WHERE original_id = ? AND id LIKE '\(Self.duplicateIdPrefix)%' ORDER BY id ASC"
+            let stmt = try prepareLocked(db, sql)
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, id.lowercased())
+            var entries: [ConversationIndexEntry] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else { throw lastErrorLocked(db, code: rc) }
+                entries.append(readEntry(stmt))
+            }
+            return entries
         }
     }
 

@@ -10,10 +10,15 @@ import Storage
 final class ConversationDownloadFailures: @unchecked Sendable {
     static let shared = ConversationDownloadFailures()
 
-    /// Sent on the main thread when a failure appears, changes or clears.
+    /// Sent on the main thread (coalesced across bursts) when one or more failures appear, change, or clear.
     let changed = PassthroughSubject<Void, Never>()
 
-    private let byPackage = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private struct State {
+        var byPackage: [String: String] = [:]
+        var notifyScheduled = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     private init() {}
 
@@ -23,34 +28,57 @@ final class ConversationDownloadFailures: @unchecked Sendable {
     }
 
     private static let installed: Void = {
-        ConversationDownloadRequester.failureObserver = { key, failure in
-            ConversationDownloadFailures.shared.set(failure, forPackageKey: key)
+        ConversationDownloadRequester.failureBatchObserver = { updates in
+            ConversationDownloadFailures.shared.applyBatch(updates)
         }
     }()
 
     /// Records the failure of the package at `key` (`ConversationDownloadRequester.packageKey`), or clears it.
     func set(_ failure: String?, forPackageKey key: String) {
-        let changed = byPackage.withLock { failures -> Bool in
-            guard failures[key] != failure else { return false }
-            if let failure { failures[key] = failure } else { failures.removeValue(forKey: key) }
+        applyBatch([key: failure])
+    }
+
+    /// Applies a batch of failure updates under a single lock and coalesces main-thread `changed` delivery.
+    func applyBatch(_ updates: [String: String?]) {
+        guard !updates.isEmpty else { return }
+        let shouldNotify = state.withLock { s -> Bool in
+            var anyChanged = false
+            for (key, failure) in updates {
+                if s.byPackage[key] != failure {
+                    if let failure {
+                        s.byPackage[key] = failure
+                    } else {
+                        s.byPackage.removeValue(forKey: key)
+                    }
+                    anyChanged = true
+                }
+            }
+            guard anyChanged, !s.notifyScheduled else { return false }
+            s.notifyScheduled = true
             return true
         }
-        guard changed else { return }
-        DispatchQueue.main.async { self.changed.send() }
+        guard shouldNotify else { return }
+        DispatchQueue.main.async {
+            self.state.withLock { $0.notifyScheduled = false }
+            self.changed.send()
+        }
     }
 
     /// The failure of a conversation's package, from the list's in-memory index (no disk I/O); nil when none.
     func failure(for id: Conversation.ID) -> String? {
-        guard byPackage.withLock({ !$0.isEmpty }),
+        guard state.withLock({ !$0.byPackage.isEmpty }),
               let root = FDConvSession.packageRootWithoutWaiting(),
               let path = ConversationManager.shared.packageRelativePath(for: id), !path.isEmpty
         else { return nil }
         let key = ConversationDownloadRequester.packageKey(root.appendingPathComponent(path, isDirectory: true))
-        return byPackage.withLock { $0[key] }
+        return state.withLock { $0.byPackage[key] }
     }
 
     /// Forgets every failure (tests).
     func reset() {
-        byPackage.withLock { $0.removeAll() }
+        state.withLock { s in
+            s.byPackage.removeAll()
+            s.notifyScheduled = false
+        }
     }
 }
