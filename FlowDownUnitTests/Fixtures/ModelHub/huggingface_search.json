@@ -1,0 +1,89 @@
+[
+ {
+  "_id": "66eb50118ed4a19697c13511",
+  "id": "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+  "author": "mlx-community",
+  "gated": false,
+  "lastModified": "2024-09-18T22:14:51.000Z",
+  "likes": 35,
+  "private": false,
+  "sha": "019cc73c45c770444708a6dd8690c66243cc5c80",
+  "downloads": 221397,
+  "tags": [
+   "transformers",
+   "safetensors",
+   "qwen2",
+   "text-generation"
+  ],
+  "pipeline_tag": "text-generation",
+  "library_name": "transformers",
+  "createdAt": "2024-09-18T22:11:29.000Z",
+  "modelId": "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+  "siblings": [
+   {
+    "rfilename": ".gitattributes"
+   },
+   {
+    "rfilename": "README.md"
+   }
+  ]
+ },
+ {
+  "_id": "68939c367fb5d97aea556aa6",
+  "id": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+  "author": "mlx-community",
+  "gated": false,
+  "lastModified": "2026-01-02T17:11:57.000Z",
+  "likes": 20,
+  "private": false,
+  "sha": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+  "downloads": 70638,
+  "tags": [
+   "mlx",
+   "safetensors",
+   "qwen3",
+   "text-generation"
+  ],
+  "pipeline_tag": "text-generation",
+  "library_name": "mlx",
+  "createdAt": "2025-08-06T18:17:26.000Z",
+  "modelId": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+  "siblings": [
+   {
+    "rfilename": ".gitattributes"
+   },
+   {
+    "rfilename": "README.md"
+   }
+  ]
+ },
+ {
+  "_id": "680ff6c0eca065db7525bd83",
+  "id": "mlx-community/Qwen3-8B-4bit",
+  "author": "mlx-community",
+  "gated": false,
+  "lastModified": "2025-04-28T21:51:20.000Z",
+  "likes": 20,
+  "private": false,
+  "sha": "545dc4251c05440727734bcd94334791f6ab0192",
+  "downloads": 31470,
+  "tags": [
+   "mlx",
+   "safetensors",
+   "qwen3",
+   "text-generation"
+  ],
+  "pipeline_tag": "text-generation",
+  "library_name": "mlx",
+  "createdAt": "2025-04-28T21:44:32.000Z",
+  "modelId": "mlx-community/Qwen3-8B-4bit",
+  "siblings": [
+   {
+    "rfilename": ".gitattributes"
+   },
+   {
+    "rfilename": "README.md"
+   }
+  ]
+ }
+]

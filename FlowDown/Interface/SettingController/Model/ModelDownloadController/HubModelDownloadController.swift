@@ -2,24 +2,29 @@ import ConfigurableKit
 import Foundation
 import UIKit
 
+/// Search page for downloadable MLX models. A segmented control at the top picks the
+/// source (Hugging Face or ModelScope); search, details and downloads all follow it.
 class HubModelDownloadController: UIViewController {
-    struct RemoteModel: Codable, Equatable, Hashable {
-        let id: String
-        let author: String
-        let downloads: Int
-        let pipeline_tag: String
-    }
-
     enum Section: String { case main }
-    typealias DataSource = UITableViewDiffableDataSource<Section, RemoteModel>
-    typealias Snapshot = NSDiffableDataSourceSnapshot<Section, RemoteModel>
+    typealias DataSource = UITableViewDiffableDataSource<Section, HubModelSummary>
+    typealias Snapshot = NSDiffableDataSourceSnapshot<Section, HubModelSummary>
 
     let activityIndicator = UIActivityIndicatorView(style: .medium)
-    var searchTask: URLSessionDataTask?
-    var searchSession = UUID()
+    private var searchTask: Task<Void, Never>?
     private var isFirstAppear = true
     let tableView = UITableView(frame: .zero, style: .plain)
     let dataSource: DataSource
+    let transport: HubTransport
+
+    private(set) var source: ModelHubSource
+    lazy var sourceControl = UISegmentedControl(items: ModelHubSource.allCases.map(\.displayName)).with {
+        $0.selectedSegmentIndex = ModelHubSource.allCases.firstIndex(of: source) ?? 0
+        $0.accessibilityIdentifier = "hub-source-picker"
+        $0.accessibilityLabel = String(localized: "Model Source")
+        $0.addTarget(self, action: #selector(sourceChanged), for: .valueChanged)
+    }
+
+    private let sourceBar = UIView()
 
     @TypedStorage(key: "ModelDownloadController.anchorToVerifiedAuthorMLX", defaultValue: true)
     var anchorToVerifiedAuthorMLX { didSet { updateDataSource() } }
@@ -35,12 +40,12 @@ class HubModelDownloadController: UIViewController {
         self?.createFilterMenuItems() ?? []
     }
 
-    init() {
+    init(source: ModelHubSource = .preferred(), transport: HubTransport = URLSessionHubTransport.shared) {
+        self.source = source
+        self.transport = transport
         dataSource = DataSource(tableView: tableView) { tableView, indexPath, model in
             let cell = tableView.dequeueReusableCell(withIdentifier: "cell", for: indexPath) as! ConfigurablePageCell
-            var name = model.id
-            if name.lowercased().hasPrefix(model.author.lowercased() + "/") { name = String(name.dropFirst(model.author.count + 1)) }
-            cell.configure(icon: .modelLocal, title: name, description: [model.author, model.pipeline_tag.capitalized].filter { !$0.isEmpty }.joined(separator: ", "))
+            cell.configure(icon: .modelLocal, title: Self.displayName(for: model), description: Self.detail(for: model))
             return cell
         }
         super.init(nibName: nil, bundle: nil)
@@ -51,11 +56,39 @@ class HubModelDownloadController: UIViewController {
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
+    static func displayName(for model: HubModelSummary) -> String {
+        let prefix = model.author.lowercased() + "/"
+        return model.id.lowercased().hasPrefix(prefix) && !model.author.isEmpty ? String(model.id.dropFirst(prefix.count)) : model.id
+    }
+
+    static func detail(for model: HubModelSummary) -> String {
+        [model.author, model.task.replacingOccurrences(of: "-", with: " ").capitalized].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    var searchQuery: HubSearchQuery {
+        HubSearchQuery(
+            keyword: navigationItem.searchController?.searchBar.text ?? "",
+            verifiedAuthorOnly: anchorToVerifiedAuthorMLX,
+            textGenerationOnly: anchorToTextGenerationModels,
+        )
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         defer { updateDataSource() }
         view.backgroundColor = .background
-        view.addSubview(tableView)
+        sourceBar.backgroundColor = .background
+        sourceBar.addSubview(sourceControl)
+        sourceControl.snp.makeConstraints { make in
+            make.top.equalToSuperview().inset(8)
+            make.bottom.equalToSuperview().inset(8)
+            make.leading.trailing.equalToSuperview().inset(16)
+        }
+        view.addSubviews([tableView, sourceBar])
+        sourceBar.snp.makeConstraints { make in
+            make.top.equalTo(view.safeAreaLayoutGuide)
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
+        }
         tableView.with {
             $0.separatorStyle = .singleLine
             $0.separatorInset = .zero
@@ -64,7 +97,7 @@ class HubModelDownloadController: UIViewController {
             $0.register(ConfigurablePageCell.self, forCellReuseIdentifier: "cell")
         }
         tableView.snp.makeConstraints { make in
-            make.top.equalToSuperview()
+            make.top.equalTo(sourceBar.snp.bottom)
             make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
         }
@@ -98,18 +131,45 @@ class HubModelDownloadController: UIViewController {
         )
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if navigationController == nil || isMovingFromParent { searchTask?.cancel() }
+    }
+
+    @objc func sourceChanged() {
+        let index = sourceControl.selectedSegmentIndex
+        guard ModelHubSource.allCases.indices.contains(index) else { return }
+        select(source: ModelHubSource.allCases[index])
+    }
+
+    func select(source newValue: ModelHubSource) {
+        ModelHubSource.remember(newValue)
+        guard newValue != source else { return }
+        source = newValue
+        sourceControl.selectedSegmentIndex = ModelHubSource.allCases.firstIndex(of: newValue) ?? 0
+        dataSource.apply(Snapshot(), animatingDifferences: false)
+        updateDataSource()
+    }
+
     func updateDataSource() {
-        let searchKey = navigationItem.searchController?.searchBar.text ?? ""
+        searchTask?.cancel()
         activityIndicator.startAnimating()
         updateRightBarButtons()
-        let session = UUID()
-        searchSession = session
-        fetchModel(keyword: searchKey) { [weak self] models in
-            guard let self, searchSession == session else { return }
+        let hub = source.hub
+        let query = searchQuery
+        let transport = transport
+        searchTask = Task { [weak self] in
+            let models: [HubModelSummary]
+            do { models = try await hub.search(query, transport: transport) } catch {
+                if Task.isCancelled { return }
+                Logger.model.errorFile("model search failed on \(hub.source.rawValue): \(error)")
+                models = []
+            }
+            guard !Task.isCancelled, let self else { return }
             var snapshot = Snapshot()
             snapshot.appendSections([.main])
-            snapshot.appendItems(models)
-            dataSource.apply(snapshot, animatingDifferences: true)
+            snapshot.appendItems(models.reduce(into: [HubModelSummary]()) { if !$0.contains($1) { $0.append($1) } })
+            dataSource.apply(snapshot, animatingDifferences: true, completion: nil)
             activityIndicator.stopAnimating()
             updateRightBarButtons()
         }
@@ -123,39 +183,14 @@ class HubModelDownloadController: UIViewController {
             ]),
         ]
     }
-
-    func fetchModel(keyword: String, completion: @escaping ([RemoteModel]) -> Void) {
-        searchTask?.cancel()
-        searchTask = nil
-        var components = URLComponents(string: "https://huggingface.co/api/models")!
-        components.queryItems = [
-            URLQueryItem(name: "full", value: "full"),
-            anchorToVerifiedAuthorMLX ? URLQueryItem(name: "author", value: "mlx-community") : nil,
-            anchorToTextGenerationModels ? URLQueryItem(name: "filter", value: "text-generation") : nil,
-            URLQueryItem(name: "sort", value: "downloads"),
-            keyword.isEmpty ? nil : URLQueryItem(name: "search", value: keyword),
-        ].compactMap(\.self)
-        guard let url = components.url else { return completion([]) }
-
-        var task: URLSessionDataTask?
-        task = URLSession.shared.dataTask(with: URLRequest(url: url)) { [weak self] data, _, _ in
-            let array = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [[String: Any]]
-            let models = array?.compactMap(RemoteModel.init(dic:)) ?? []
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if searchTask === task { searchTask = nil }
-                completion(models)
-            }
-        }
-        searchTask = task
-        task?.resume()
-    }
 }
 
 extension HubModelDownloadController: UITableViewDelegate, UISearchBarDelegate, UISearchControllerDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if let model = dataSource.itemIdentifier(for: indexPath) { navigationController?.pushViewController(HubModelDetailController(model: model), animated: true) }
+        if let model = dataSource.itemIdentifier(for: indexPath) {
+            navigationController?.pushViewController(HubModelDetailController(model: model, transport: transport), animated: true)
+        }
     }
 
     func searchBar(_: UISearchBar, textDidChange _: String) {
@@ -164,11 +199,4 @@ extension HubModelDownloadController: UITableViewDelegate, UISearchBarDelegate, 
     }
 
     @objc func commitSearch() { updateDataSource() }
-}
-
-private extension HubModelDownloadController.RemoteModel {
-    init?(dic: [String: Any]) {
-        guard let id = dic["id"] as? String, !id.isEmpty else { return nil }
-        self.init(id: id, author: dic["author"] as? String ?? "", downloads: dic["downloads"] as? Int ?? 0, pipeline_tag: dic["pipeline_tag"] as? String ?? "")
-    }
 }
