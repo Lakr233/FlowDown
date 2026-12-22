@@ -45,17 +45,57 @@ enum LegacyDataCleanup {
 
     // MARK: Eligibility
 
-    /// Whether the 5.x -> 6.0 upgrade has fully finished for the active data area: both phases done, the read-only
-    /// legacy iCloud pull completed (not pending), nothing running, and no failed items.
+    /// The persisted (`migration.json`) migration state for the active data area, read together with the setting
+    /// that decides whether launch runs the previous-iCloud-history catch-up.
+    struct PersistedMigration: Sendable {
+        var state: MigrationState?
+        var areaIdentity: String?
+        var syncEnabled: Bool
+
+        static var live: PersistedMigration {
+            let current = DataAreaMigrationCoordinator.shared.currentStateAndAreaIdentity
+            return PersistedMigration(
+                state: current.state,
+                areaIdentity: current.areaIdentity,
+                syncEnabled: SyncSettings.isSyncEnabled,
+            )
+        }
+    }
+
+    /// Whether the 5.x -> 6.0 upgrade has fully finished for the active data area. All of these must hold:
+    /// - nothing is running (no pull, models/templates, or conversations step) and the progress page shows nothing
+    ///   deferred, pending, or failed;
+    /// - persisted: models/templates and conversations are done, the read-only legacy iCloud pull actually completed
+    ///   and its conversations and deletions were migrated (`legacyPullCompletedOnce` is only set after that, in the
+    ///   same run), it is not pending, and launch would not run the previous-iCloud-history catch-up;
+    /// - no failed items.
     ///
-    /// Keep this the single place that decides "fully migrated"; adapt it when migration ordering changes.
-    static func isMigrationFullyCompleted(_ snapshot: MigrationFlowSnapshot) -> Bool {
-        !snapshot.progress.isMigrating
-            && snapshot.smallFilesCompleted
-            && snapshot.conversationsCompleted
-            && snapshot.legacyCloudPullCompleted
-            && !snapshot.legacyCloudPullDeferred
-            && snapshot.totalFailedCount == 0
+    /// The snapshot alone is not enough: during a run it reports the pull as completed as soon as the pull ends,
+    /// before the conversations it brought are migrated, and a run that stops there leaves the catch-up pending.
+    /// Keep this the single place that decides "fully migrated".
+    static func isMigrationFullyCompleted(_ snapshot: MigrationFlowSnapshot, persisted: PersistedMigration) -> Bool {
+        guard !snapshot.progress.isMigrating,
+              snapshot.progress.phase != .stopped,
+              snapshot.smallFilesCompleted,
+              snapshot.conversationsCompleted,
+              snapshot.legacyCloudPullCompleted,
+              !snapshot.legacyCloudPullDeferred,
+              snapshot.totalFailedCount == 0
+        else { return false }
+        guard let state = persisted.state,
+              let areaIdentity = persisted.areaIdentity,
+              state.matchesAreaIdentity(areaIdentity)
+        else { return false }
+        return state.smallFilesCompleted
+            && state.conversationsCompleted
+            && state.legacyPullCompletedOnce
+            && !state.pendingLegacyCloudPull
+            && state.failedItems.isEmpty
+            && !DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+                state: state,
+                areaIdentity: areaIdentity,
+                syncEnabled: persisted.syncEnabled,
+            )
     }
 
     /// Whether there is old data worth offering to delete: a 5.x database on this device, or items brought in from

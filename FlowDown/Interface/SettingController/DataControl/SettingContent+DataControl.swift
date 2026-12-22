@@ -28,6 +28,8 @@ extension SettingController.SettingContent {
         /// Injected by tests (and the DEBUG preview) to delete old data without touching real files or CloudKit.
         var legacyCleanupDependencies: LegacyDataCleanup.Dependencies?
         var hasLegacyDatabaseProvider: () -> Bool = { legacyDB.hasLegacyDatabase }
+        /// Persisted migration state used to decide whether the upgrade fully finished; injected by tests.
+        var persistedMigrationProvider: @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live }
 
         init() { super.init(title: "Data Control") }
 
@@ -244,11 +246,12 @@ extension SettingController.SettingContent {
         func applyLegacyDataRows(_ snapshot: MigrationFlowSnapshot) {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
             var showMigrate = !deleted
+            let persisted = persistedMigrationProvider()
             var showDelete = !deleted
-                && LegacyDataCleanup.isMigrationFullyCompleted(snapshot)
+                && LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted)
                 && LegacyDataCleanup.hasLegacyData(
                     hasLegacyDatabase: hasLegacyDatabaseProvider(),
-                    state: DataAreaMigrationCoordinator.shared.currentState,
+                    state: persisted.state,
                 )
             #if DEBUG
                 if legacyCleanupDependencies == nil, let preview = DataControlPreview.legacyRows {
@@ -302,11 +305,15 @@ extension SettingController.SettingContent {
                 skipsEligibilityCheck = legacyCleanupDependencies == nil && DataControlPreview.legacyRows != nil
             #endif
             let skipCheck = skipsEligibilityCheck
+            let persistedProvider = persistedMigrationProvider
             do {
                 try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
                     // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
-                    let snapshot = await MainActor.run { DataAreaMigrationCoordinator.shared.uiSnapshot.value }
-                    guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot) else {
+                    // A pending previous-iCloud-history catch-up also blocks it.
+                    let (snapshot, persisted) = await MainActor.run {
+                        (DataAreaMigrationCoordinator.shared.uiSnapshot.value, persistedProvider())
+                    }
+                    guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
                         throw LegacyDataCleanupError.migrationNotFinished
                     }
                     try await LegacyDataCleanup.deleteLegacyData(using: dependencies)

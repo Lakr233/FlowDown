@@ -27,6 +27,31 @@ struct DataControlLegacyDataTests {
         updatedConversationCount: 3,
     )
 
+    private static let areaIdentity = "test-area"
+
+    /// `migration.json` after a fully finished upgrade: the previous iCloud history was pulled and merged.
+    private static let completedState = MigrationState(
+        targetAreaIdentity: areaIdentity,
+        smallFilesCompleted: true,
+        conversationsCompleted: true,
+        pendingLegacyCloudPull: false,
+        legacyPullCompletedOnce: true,
+        completedConversations: ["a": 1],
+    )
+
+    private static let completedPersisted = LegacyDataCleanup.PersistedMigration(
+        state: completedState,
+        areaIdentity: areaIdentity,
+        syncEnabled: true,
+    )
+
+    private static func fullyCompleted(
+        _ snapshot: MigrationFlowSnapshot = DataControlLegacyDataTests.completedSnapshot,
+        _ persisted: LegacyDataCleanup.PersistedMigration = DataControlLegacyDataTests.completedPersisted,
+    ) -> Bool {
+        LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted)
+    }
+
     // MARK: - Footer Text
 
     @Test
@@ -112,38 +137,93 @@ struct DataControlLegacyDataTests {
 
     @Test
     func deletionIsOfferedOnlyAfterAFullyCompletedMigration() {
-        #expect(LegacyDataCleanup.isMigrationFullyCompleted(Self.completedSnapshot))
+        #expect(Self.fullyCompleted())
 
         var incomplete = Self.completedSnapshot
         incomplete.conversationsCompleted = false
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(incomplete))
+        #expect(!Self.fullyCompleted(incomplete))
 
         var smallFilesPending = Self.completedSnapshot
         smallFilesPending.smallFilesCompleted = false
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(smallFilesPending))
+        #expect(!Self.fullyCompleted(smallFilesPending))
 
         var failed = Self.completedSnapshot
         failed.totalFailedCount = 1
         failed.conversationFailedCount = 1
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(failed))
+        #expect(!Self.fullyCompleted(failed))
 
         var pullPending = Self.completedSnapshot
         pullPending.legacyCloudPullCompleted = false
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(pullPending))
+        #expect(!Self.fullyCompleted(pullPending))
 
         var pullDeferred = Self.completedSnapshot
         pullDeferred.legacyCloudPullDeferred = true
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(pullDeferred))
+        #expect(!Self.fullyCompleted(pullDeferred))
 
         var running = Self.completedSnapshot
         running.progress = MigrationProgress(phase: .conversations, completed: 1, total: 3)
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(running))
+        #expect(!Self.fullyCompleted(running))
 
-        #expect(!LegacyDataCleanup.isMigrationFullyCompleted(MigrationFlowSnapshot()))
+        #expect(!Self.fullyCompleted(MigrationFlowSnapshot()))
+
+        var stopped = Self.completedSnapshot
+        stopped.progress = MigrationProgress(phase: .stopped)
+        #expect(!Self.fullyCompleted(stopped))
 
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: true, state: nil))
         #expect(!LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState()))
         #expect(LegacyDataCleanup.hasLegacyData(hasLegacyDatabase: false, state: MigrationState(completedConversations: ["a": 1])))
+    }
+
+    /// #523: conversations can be migrated while the previous iCloud history is still unread (deferred pull, or
+    /// 6.0.0 691/692). Until that catch-up has pulled and merged it, old data must not be deletable.
+    @Test
+    func catchUpPendingKeepsDeletionUnavailable() {
+        var persisted = Self.completedPersisted
+
+        // Pull deferred: catch-up pending on next launch.
+        persisted.state?.pendingLegacyCloudPull = true
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        #expect(DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+            state: persisted.state!, areaIdentity: Self.areaIdentity, syncEnabled: true,
+        ))
+
+        // Pull never completed (691/692) with sync on: catch-up pending. With sync off it never ran either.
+        persisted = Self.completedPersisted
+        persisted.state?.legacyPullCompletedOnce = false
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        persisted.syncEnabled = false
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // The pull just finished in this run but its conversations are not merged yet: the snapshot already says
+        // "pull completed", the persisted state does not.
+        persisted = Self.completedPersisted
+        persisted.state?.legacyPullCompletedOnce = false
+        persisted.state?.pendingLegacyCloudPull = true
+        var pulledThisRun = Self.completedSnapshot
+        pulledThisRun.progress = MigrationProgress(phase: .stopped)
+        #expect(!Self.fullyCompleted(pulledThisRun, persisted))
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // Persisted state for another data area, failed items, unfinished phases, or no state at all.
+        persisted = Self.completedPersisted
+        persisted.areaIdentity = "other-area"
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        persisted = Self.completedPersisted
+        persisted.state?.failedItems = ["conversation:a": MigrationFailureRecord(kind: .conversation, id: "a", title: "A", attempts: 1, lastError: "x", lastAttemptMs: 1)]
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        persisted = Self.completedPersisted
+        persisted.state?.conversationsCompleted = false
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+        persisted = Self.completedPersisted
+        persisted.state = nil
+        #expect(!Self.fullyCompleted(Self.completedSnapshot, persisted))
+
+        // Once the catch-up pulled and merged the history, deletion is offered.
+        #expect(Self.fullyCompleted())
+        #expect(!DataAreaMigrationCoordinator.needsLegacyHistoryCatchUp(
+            state: Self.completedState, areaIdentity: Self.areaIdentity, syncEnabled: true,
+        ))
     }
 
     // MARK: - Deletion With Fakes
@@ -270,10 +350,15 @@ struct DataControlLegacyDataTests {
 
     // MARK: - Settings Rows
 
-    private func makeController(fixture: Fixture, hasLegacyDatabase: Bool = true) -> SettingController.SettingContent.DataControlController {
+    private func makeController(
+        fixture: Fixture,
+        hasLegacyDatabase: Bool = true,
+        persisted: LegacyDataCleanup.PersistedMigration = DataControlLegacyDataTests.completedPersisted,
+    ) -> SettingController.SettingContent.DataControlController {
         let controller = SettingController.SettingContent.DataControlController()
         controller.legacyCleanupDependencies = fixture.dependencies()
         controller.hasLegacyDatabaseProvider = { hasLegacyDatabase }
+        controller.persistedMigrationProvider = { persisted }
         controller.loadViewIfNeeded()
         return controller
     }
@@ -317,13 +402,47 @@ struct DataControlLegacyDataTests {
         #expect(controller.deleteLegacyDataSeparator?.isHidden == false)
 
         // A device that never had FlowDown 5.x data is not offered the deletion.
-        let fresh = makeController(fixture: fixture, hasLegacyDatabase: false)
+        var freshPersisted = Self.completedPersisted
+        freshPersisted.state?.completedConversations = [:]
+        freshPersisted.state?.completedSmallFiles = [:]
+        let fresh = makeController(fixture: fixture, hasLegacyDatabase: false, persisted: freshPersisted)
         fresh.applyLegacyDataRows(Self.completedSnapshot)
-        if (DataAreaMigrationCoordinator.shared.currentState?.completedConversations.isEmpty ?? true),
-           DataAreaMigrationCoordinator.shared.currentState?.completedSmallFiles.isEmpty ?? true
-        {
-            #expect(fresh.deleteLegacyDataContainer?.isHidden == true)
+        #expect(fresh.deleteLegacyDataContainer?.isHidden == true)
+    }
+
+    @Test
+    func catchUpPendingHidesTheDeleteRowAndBlocksDeletion() async throws {
+        try await prepareMonitor()
+        defer { DataAreaSyncStatusMonitor.shared.resetForTesting() }
+        let fixture = try Fixture.make()
+        defer { fixture.tearDown() }
+        let coordinator = DataAreaMigrationCoordinator.shared
+        let previousSnapshot = coordinator.uiSnapshot.value
+        defer { coordinator.uiSnapshot.send(previousSnapshot) }
+        coordinator.uiSnapshot.send(Self.completedSnapshot)
+
+        // Conversations migrated, previous iCloud history still waiting for the catch-up pull.
+        var pending = Self.completedPersisted
+        pending.state?.pendingLegacyCloudPull = true
+        pending.state?.legacyPullCompletedOnce = false
+        let controller = makeController(fixture: fixture, persisted: pending)
+        controller.applyLegacyDataRows(Self.completedSnapshot)
+        #expect(controller.reimportICloudContainer?.isHidden == false)
+        #expect(controller.deleteLegacyDataContainer?.isHidden == true)
+        #expect(controller.deleteLegacyDataSeparator?.isHidden == true)
+
+        // Even if deletion were triggered, the re-check under the data-area gate refuses it.
+        await #expect(throws: LegacyDataCleanupError.migrationNotFinished) {
+            try await controller.performLegacyDataDeletion()
         }
+        #expect(FileManager.default.fileExists(atPath: fixture.objectsDB.path))
+        #expect(fixture.cloud.calls == 0)
+        #expect(!LegacyDataCleanup.isDeleted(defaults: fixture.defaults))
+
+        // After the catch-up merged the history, the row appears.
+        controller.persistedMigrationProvider = { Self.completedPersisted }
+        controller.applyLegacyDataRows(Self.completedSnapshot)
+        #expect(controller.deleteLegacyDataContainer?.isHidden == false)
     }
 
     @Test
