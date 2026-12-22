@@ -641,16 +641,17 @@
             defer { f.cleanup() }
             try f.writeActiveArea(kind: "local")
 
-            // Clean model (safe LLM bodyFields + placeholder query param allowed!)
+            // Clean model (safe LLM bodyFields + Keychain secret placeholder allowed!)
             let cleanId = "model-clean-001"
+            let placeholder = CloudModelSecretSanitizer.secretPlaceholder
             let cleanURL = try f.writeCloudModelPlist(
                 in: f.localDataURL,
                 objectId: cleanId,
                 name: "Claude Sonnet",
-                endpoint: "https://api.example.com/v1/chat/completions?api_key=${API_KEY}",
+                endpoint: "https://api.example.com/v1/chat/completions?api_key=\(placeholder)",
                 token: "",
                 headers: [:],
-                bodyFields: #"{"max_tokens":4096,"max_completion_tokens":8192,"temperature":0.7,"api_key":"<YOUR_API_KEY>"}"#,
+                bodyFields: #"{"max_tokens":4096,"max_completion_tokens":8192,"temperature":0.7,"api_key":"\#(placeholder)"}"#,
                 modifiedMs: 1_700_000_000_000,
             )
 
@@ -673,6 +674,24 @@
             #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j5","bodyFields":"{\"password\":\"p@ss\"}"}"#.utf8)))
             #expect(MappedModelSecretGuard.hasPlaintextSecrets(in: Data("not-json".utf8)))
             #expect(!MappedModelSecretGuard.hasPlaintextSecrets(in: Data(#"{"objectId":"j6","token":"","headers":{},"endpoint":"https://host/v1","bodyFields":"{\"max_tokens\":1024}"}"#.utf8)))
+            // Sanitized placeholder model produced by CloudModelSecretSanitizer must be accepted!
+            let rawWithSecrets = CloudModelFile(
+                objectId: "sanitized-placeholder-model",
+                deviceId: "d",
+                model_identifier: "m",
+                model_list_endpoint: "https://user:pass@host/models?api_key=canary-list-key",
+                creation: Date(),
+                modified: Date(),
+                endpoint: "https://u:p@host/v1?api_key=canary-ep-key",
+                token: "canary-tok",
+                headers: ["X-Secret": "canary-hdr"],
+                bodyFields: #"{"max_tokens":1024,"api_key":"canary-body-key"}"#,
+                name: "Sanitized Model",
+            )
+            let sanitized = CloudModelSecretSanitizer.sanitize(rawWithSecrets, isInAppEdit: true)
+            let sanitizedBytes = try sanitized.file.encode()
+            #expect(!MappedModelSecretGuard.hasPlaintextSecrets(in: sanitizedBytes))
+            #expect(!String(decoding: sanitizedBytes, as: UTF8.self).contains("canary-"))
 
             // Listing exposes ONLY the clean model!
             let listed = try f.store.children(of: MappedRootKind.cloudModels.itemIdentifier)

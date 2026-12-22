@@ -16,9 +16,9 @@
     // MARK: - Shared Contract Constants & Bridge Models
 
     enum MappedFileProviderContract {
-        static let appGroupIdentifier = SharedFiles.appGroupIdentifier
-        static let iCloudContainerIdentifier = "iCloud.wiki.qaq.flow.sync"
-        static let darwinDidChangeNotification = "wiki.qaq.flowdown.fileprovider.didChange"
+        static let appGroupIdentifier = FileProviderBridgeContract.appGroupIdentifier
+        static let iCloudContainerIdentifier = FileProviderBridgeContract.iCloudContainerIdentifier
+        static let darwinDidChangeNotification = FileProviderBridgeContract.darwinDidChangeNotificationName
 
         static let flowDownFolderName = "FlowDown"
         static let localDataFolderName = "LocalData"
@@ -590,16 +590,9 @@
         ]
 
         /// Returns `true` if `data` contains plaintext secrets OR cannot be parsed cleanly (fail-closed).
+        /// Delegates directly to `Storage.CloudModelSecretSanitizer.hasPlaintextSecrets(in:)` as the single source of truth.
         static func hasPlaintextSecrets(in data: Data) -> Bool {
-            guard !data.isEmpty else { return true }
-            if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-                return hasPlaintextSecrets(in: plist)
-            }
-            if let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                return hasPlaintextSecrets(in: json)
-            }
-            // Fail closed on unparseable payloads.
-            return true
+            CloudModelSecretSanitizer.hasPlaintextSecrets(in: data)
         }
 
         static func hasPlaintextSecrets(in dict: [String: Any]) -> Bool {
