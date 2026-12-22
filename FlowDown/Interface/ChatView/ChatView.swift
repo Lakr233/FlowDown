@@ -255,6 +255,7 @@ class ChatView: UIView {
 
     func use(conversation: Conversation.ID, completion: (() -> Void)? = nil) {
         if conversationIdentifier == conversation {
+            sessionManager.cachedSession(for: conversation)?.engine?.retryDownloadOnUserOpen()
             if ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
                 editor.restoreEditorStatusIfPossible()
                 editor.submitValues()
@@ -291,6 +292,7 @@ class ChatView: UIView {
         title.use(identifier: conversation)
         // Deferred so republishing the conversation list does not re-enter mid-switch.
         let openedSession = sessionManager.session(for: conversation)
+        openedSession.engine?.retryDownloadOnUserOpen()
         DispatchQueue.main.async { openedSession.applyFallbackTitleIfNeeded() }
         editor.setProcessingMode(sessionManager.isSessionExecuting(conversation), animated: false)
         updateReadOnlyMigrationState()

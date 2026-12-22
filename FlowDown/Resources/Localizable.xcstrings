@@ -75931,13 +75931,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此对话无法从 iCloud 下载：%@。FlowDown 会继续重试，下载完成后会显示在这里。"
+            "value" : "此对话无法从 iCloud 下载：%@。浮望会继续重试，下载完成后会显示在这里。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此對話無法從 iCloud 下載：%@。FlowDown 會繼續重試，下載完成後會顯示在這裡。"
+            "value" : "此對話無法從 iCloud 下載：%@。浮望會繼續重試，下載完成後會顯示在這裡。"
           }
         }
       }
