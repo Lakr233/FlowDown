@@ -222,3 +222,196 @@ struct SettingsAndInterfaceScopeTests {
         }
     #endif
 }
+
+private final class SilentHubTransport: HubTransport {
+    func data(for _: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        throw CancellationError()
+    }
+
+    func download(_: URLRequest, to _: URL, resumingFrom _: Int64, onLength _: @escaping (Int64) -> Void) async throws {
+        throw CancellationError()
+    }
+}
+
+@MainActor
+struct PreferredContentSizeAuditTests {
+    private func sampleHubModel() -> HubModelSummary {
+        HubModelSummary(
+            source: .huggingFace,
+            id: "mlx-community/preferred-size-audit",
+            author: "mlx-community",
+            downloads: 42,
+            task: "text-generation",
+        )
+    }
+
+    @Test
+    func settingsChildPages_leavePreferredContentSizeZero() throws {
+        let transport = SilentHubTransport()
+        let model = sampleHubModel()
+        let settings = SettingController()
+
+        let childPages: [UIViewController] = [
+            SettingController.SettingContent(),
+            SettingController.SettingContent.GeneralController(),
+            SettingController.SettingContent.InferenceController(),
+            SettingController.SettingContent.ModelController(),
+            SettingController.SettingContent.ToolsController(),
+            SettingController.SettingContent.DataControlController(),
+            SettingController.SettingContent.UpgradeIssuesController(),
+            SettingController.SettingContent.MaintenanceController(),
+            SettingController.SettingContent.PermissionController(),
+            SettingController.SettingContent.SupportController(),
+            ChatTemplateListController(),
+            LogViewerController(),
+            HubModelDownloadController(source: .huggingFace, transport: transport),
+            HubModelDetailController(model: model, transport: transport),
+            CodeEditorController(language: "markdown", text: "# Audit"),
+            JsonEditorController(text: "{}"),
+            JsonStringMapEditorController(text: "{}"),
+            HTMLPreviewController(content: "<p>Audit</p>"),
+            EvaluationHistoryController(),
+            EvaluationAssistantController(identifier: "audit-model"),
+        ]
+
+        #if !targetEnvironment(macCatalyst)
+            #expect(settings.preferredContentSize == .zero)
+        #endif
+
+        for page in childPages {
+            #expect(page.preferredContentSize == .zero, "Child page \(type(of: page)) must not set preferredContentSize before load")
+            #if !targetEnvironment(macCatalyst)
+                settings.pushViewController(page, animated: false)
+                page.loadViewIfNeeded()
+                #expect(page.preferredContentSize == .zero, "Child page \(type(of: page)) must keep preferredContentSize == .zero after load")
+                #expect(settings.preferredContentSize == .zero, "SettingController preferredContentSize changed after pushing \(type(of: page))")
+            #else
+                page.loadViewIfNeeded()
+                #expect(page.preferredContentSize == .zero, "Child page \(type(of: page)) must keep preferredContentSize == .zero after load")
+            #endif
+        }
+    }
+
+    @Test
+    func welcomeAndMigrationPages_keepSizeOnlyOnOuterContainer() async throws {
+        let transport = SilentHubTransport()
+        let flow = WelcomeFlow()
+        let welcomeRoot = WelcomePageViewController(onNext: {})
+        let welcomeModel = WelcomeModelPage(flow: flow)
+        let welcomeSync = WelcomeSyncPage(flow: flow)
+        let welcomeNotice = WelcomeNoticePage(flow: flow)
+        let migrationFlow = MigrationFlow(entry: .intro)
+        let migrationIntro = MigrationIntroPage(flow: migrationFlow)
+        let migrationProgress = MigrationProgressPage(flow: migrationFlow)
+
+        for page in [welcomeRoot, welcomeModel, welcomeSync, welcomeNotice, migrationIntro, migrationProgress] as [UIViewController] {
+            #expect(page.preferredContentSize == .zero, "\(type(of: page)) must not set preferredContentSize")
+            page.loadViewIfNeeded()
+            #expect(page.preferredContentSize == .zero, "\(type(of: page)) must keep preferredContentSize == .zero after load")
+        }
+
+        #if !targetEnvironment(macCatalyst)
+            try await withAsyncWindow(size: CGSize(width: 1024, height: 768), makeKey: true) { _, presenter in
+                WelcomeFlow.present(from: presenter)
+                let nav = try #require(presenter.presentedViewController as? WelcomeNavigationController)
+                #expect(nav.modalPresentationStyle == .formSheet)
+                #expect(nav.preferredContentSize == WelcomeFlow.preferredSize)
+                let root = try #require(nav.viewControllers.first as? WelcomePageViewController)
+                #expect(root.preferredContentSize == .zero)
+
+                nav.setNavigationBarHidden(true, animated: false)
+                nav.view.layoutIfNeeded()
+                #expect(nav.preferredContentSize == WelcomeFlow.preferredSize)
+
+                let pushedPages: [UIViewController] = [
+                    WelcomeModelPage(flow: flow),
+                    HubModelDownloadController(source: .huggingFace, transport: transport),
+                    WelcomeNoticePage(flow: flow),
+                ]
+                for page in pushedPages {
+                    nav.setNavigationBarHidden(false, animated: false)
+                    nav.pushViewController(page, animated: false)
+                    nav.view.layoutIfNeeded()
+                    #expect(page.preferredContentSize == .zero, "\(type(of: page)) must not set preferredContentSize")
+                    #expect(
+                        nav.preferredContentSize == WelcomeFlow.preferredSize,
+                        "WelcomeNavigationController preferredContentSize changed to \(nav.preferredContentSize) after pushing \(type(of: page))",
+                    )
+                }
+
+                nav.dismiss(animated: false)
+            }
+
+            try await withAsyncWindow(size: CGSize(width: 1024, height: 768), makeKey: true) { _, presenter in
+                let migrationNav = WelcomeNavigationController(rootViewController: MigrationIntroPage(flow: migrationFlow))
+                migrationNav.modalPresentationStyle = .formSheet
+                migrationNav.pinnedPreferredContentSize = WelcomeFlow.preferredSize
+                presenter.present(migrationNav, animated: false)
+                #expect(migrationNav.preferredContentSize == WelcomeFlow.preferredSize)
+                #expect(migrationNav.viewControllers.first?.preferredContentSize == .zero)
+
+                let progress = MigrationProgressPage(flow: migrationFlow)
+                migrationNav.pushViewController(progress, animated: false)
+                migrationNav.view.layoutIfNeeded()
+                #expect(progress.preferredContentSize == .zero)
+                #expect(migrationNav.preferredContentSize == WelcomeFlow.preferredSize)
+
+                migrationNav.dismiss(animated: false)
+            }
+        #endif
+    }
+
+    @Test
+    func modelExchangeAndTextEditor_sizeOuterContainerOnly() throws {
+        let presented = ModelExchangeSelectionController.makePresentedController(
+            appName: "AuditApp",
+            reason: "Testing",
+            capabilities: [],
+            multipleSelection: true,
+            onCancel: {},
+            onConfirm: { _ in },
+        )
+
+        #if targetEnvironment(macCatalyst)
+            let nav = try #require(presented.children.first as? FadeBarNavigationController)
+            let child = try #require(nav.viewControllers.first as? ModelExchangeSelectionController)
+            #expect(nav.preferredContentSize == .zero)
+            #expect(child.preferredContentSize == .zero)
+        #else
+            let nav = try #require(presented as? FadeBarNavigationController)
+            let child = try #require(nav.viewControllers.first as? ModelExchangeSelectionController)
+            #expect(nav.modalPresentationStyle == .formSheet)
+            #expect(nav.preferredContentSize == CGSize(width: 500, height: 600))
+            #expect(child.preferredContentSize == .zero)
+        #endif
+
+        let textEditor = TextEditorController(text: "Hello")
+        #expect(textEditor.rootController.preferredContentSize == .zero)
+        #if !targetEnvironment(macCatalyst)
+            #expect(textEditor.modalPresentationStyle == .formSheet)
+            #expect(textEditor.preferredContentSize == CGSize(width: 555, height: 555))
+
+            let unpinned = FadeBarNavigationController(rootViewController: CodeEditorController(language: "markdown", text: "Hello"))
+            #expect(unpinned.preferredContentSize == .zero)
+            #expect(unpinned.viewControllers.first?.preferredContentSize == .zero)
+        #endif
+    }
+
+    @Test
+    func standaloneModalsAndPopovers_keepPreferredContentSize() {
+        let transport = SilentHubTransport()
+        let download = HubModelDownloadProgressController(model: sampleHubModel(), transport: transport)
+        #expect(download.modalPresentationStyle == .formSheet)
+        #expect(download.preferredContentSize == CGSize(width: 500, height: 500))
+
+        let anchor = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 24))
+        let errorPopover = ErrorDetailController(details: "Request failed.", sourceView: anchor)
+        #expect(errorPopover.modalPresentationStyle == .popover)
+        #expect(errorPopover.preferredContentSize.width == ErrorDetailController.width)
+        #expect(errorPopover.preferredContentSize.height > 0)
+
+        let emojiPopover = EmojiPickerViewController(sourceView: anchor) { _ in }
+        #expect(emojiPopover.modalPresentationStyle == .popover)
+        #expect(emojiPopover.preferredContentSize == CGSize(width: 400, height: 300))
+    }
+}
