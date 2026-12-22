@@ -692,4 +692,81 @@ struct SharedLocalStorageMigrationTests {
             await SmallFilesCoordinator.shared.deactivate()
         }
     }
+
+    // MARK: - 6. NSFilePresenter Background Suspend & Foreground Resume
+
+    @Test
+    func `DataAreaFilePresenterRegistry unregisters presenters in background and re-registers on foreground`() async throws {
+        final class StubPresenter: NSObject, NSFilePresenter, @unchecked Sendable {
+            let presentedItemURL: URL?
+            let presentedItemOperationQueue = OperationQueue()
+            init(url: URL) {
+                presentedItemURL = url
+                super.init()
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fp-presenter-suspend-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let p1 = StubPresenter(url: tempDir.appendingPathComponent("a.fdconv"))
+        let p2 = StubPresenter(url: tempDir.appendingPathComponent("b.fdconv"))
+        let p3 = StubPresenter(url: tempDir.appendingPathComponent("c.fdconv"))
+
+        let events = OSAllocatedUnfairLock<[(isAdd: Bool, isMain: Bool)]>(initialState: [])
+        let callbackCounts = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+        let previousHook = DataAreaFilePresenterRegistry.onRegistration
+        DataAreaFilePresenterRegistry.onRegistration = { isAdd, isMain in
+            events.withLock { $0.append((isAdd, isMain)) }
+        }
+        defer {
+            DataAreaFilePresenterRegistry.remove(p1)
+            DataAreaFilePresenterRegistry.remove(p2)
+            DataAreaFilePresenterRegistry.remove(p3)
+            DataAreaFilePresenterRegistry.resumeForForeground()
+            DataAreaFilePresenterRegistry.onRegistration = previousHook
+        }
+
+        await DataAreaFilePresenterRegistry.waitForPendingOperationsAsync()
+        let baselineRegistered = DataAreaFilePresenterRegistry.registeredCount
+
+        DataAreaFilePresenterRegistry.add(p1) { callbackCounts.withLock { $0["p1", default: 0] += 1 } }
+        DataAreaFilePresenterRegistry.add(p2) { callbackCounts.withLock { $0["p2", default: 0] += 1 } }
+        await DataAreaFilePresenterRegistry.waitForPendingOperationsAsync()
+
+        let beforeSuspend = events.withLock { $0 }
+        #expect(beforeSuspend.filter(\.isAdd).count >= 2)
+        #expect(beforeSuspend.allSatisfy { !$0.isMain })
+        #expect(DataAreaFilePresenterRegistry.registeredCount == baselineRegistered + 2)
+
+        await withCheckedContinuation { continuation in
+            DataAreaFilePresenterRegistry.suspendForBackground {
+                continuation.resume()
+            }
+        }
+        #expect(DataAreaFilePresenterRegistry.isSuspendedForBackground)
+        #expect(DataAreaFilePresenterRegistry.registeredCount == 0, "all presenters must be unregistered before iOS suspension")
+        let afterSuspend = events.withLock { $0 }
+        #expect(afterSuspend.filter { !$0.isAdd }.count >= baselineRegistered + 2)
+
+        DataAreaFilePresenterRegistry.add(p3) { callbackCounts.withLock { $0["p3", default: 0] += 1 } }
+        DataAreaFilePresenterRegistry.remove(p2)
+        await DataAreaFilePresenterRegistry.waitForPendingOperationsAsync()
+        #expect(DataAreaFilePresenterRegistry.registeredCount == 0)
+        #expect(events.withLock { $0.count } == afterSuspend.count)
+
+        await withCheckedContinuation { continuation in
+            DataAreaFilePresenterRegistry.resumeForForeground {
+                continuation.resume()
+            }
+        }
+        #expect(!DataAreaFilePresenterRegistry.isSuspendedForBackground)
+        #expect(DataAreaFilePresenterRegistry.registeredCount == baselineRegistered + 2)
+        let counts = callbackCounts.withLock { $0 }
+        #expect(counts["p1"] == 2)
+        #expect(counts["p2"] == 1)
+        #expect(counts["p3"] == 1)
+    }
 }

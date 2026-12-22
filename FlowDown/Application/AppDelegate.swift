@@ -3,6 +3,7 @@ import ChatClientKit
 import ConfigurableKit
 import MarkdownView
 import MLX
+import os
 import ScrubberKit
 import Storage
 import UIKit
@@ -11,6 +12,9 @@ import UIKit
 class AppDelegate: UIResponder, UIApplicationDelegate {
     private var menuCommandsRebuildObserver: MenuCommandsRebuildObserver?
     private var isPresentingExitConfirmation = false
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+        private var filePresenterLifecycleObservers: [NSObjectProtocol] = []
+    #endif
 
     static func shouldAwaitFirstUpgradeConfirmation(
         isRunningTests: Bool,
@@ -75,6 +79,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         DataAreaSyncStatusMonitor.shared.start()
         #if os(iOS) && !targetEnvironment(macCatalyst)
             BackgroundSyncCoordinator.shared.registerTasksAtLaunch(isRunningTests: isRunningTests)
+            if !isRunningTests {
+                installFilePresenterBackgroundLifecycle()
+            }
         #endif
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
@@ -101,6 +108,49 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // FlowDown 6.0 uses file-based iCloud Drive sync and ignores legacy 5.x CloudKit push notifications.
         completionHandler(.noData)
     }
+
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+        /// Unregisters `NSFilePresenter`s before iOS suspends the process and re-registers them on foreground return
+        /// so cross-process coordinated writes from `FlowDownFileProvider` never cause `filecoordinationd` to SIGKILL
+        /// the suspended app.
+        private func installFilePresenterBackgroundLifecycle() {
+            guard filePresenterLifecycleObservers.isEmpty else { return }
+            let center = NotificationCenter.default
+            let backgroundObserver = center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main,
+            ) { _ in
+                let taskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+                let finish: @Sendable () -> Void = {
+                    let id = taskLock.withLock { current -> UIBackgroundTaskIdentifier in
+                        let previous = current
+                        current = .invalid
+                        return previous
+                    }
+                    guard id != .invalid else { return }
+                    DispatchQueue.main.async {
+                        UIApplication.shared.endBackgroundTask(id)
+                    }
+                }
+                let taskId = UIApplication.shared.beginBackgroundTask(withName: "FlowDown.SuspendFilePresenters") {
+                    finish()
+                }
+                taskLock.withLock { $0 = taskId }
+                DataAreaFilePresenterRegistry.suspendForBackground {
+                    finish()
+                }
+            }
+            let foregroundObserver = center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main,
+            ) { _ in
+                DataAreaFilePresenterRegistry.resumeForForeground()
+            }
+            filePresenterLifecycleObservers = [backgroundObserver, foregroundObserver]
+        }
+    #endif
 
     #if targetEnvironment(macCatalyst)
         @objc func terminate(_: Any?) { requestApplicationExit() }
