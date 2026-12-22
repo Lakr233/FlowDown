@@ -131,6 +131,35 @@ public enum ConversationDeletion {
         }
     }
 
+    /// What reading a marker finds, telling one that cannot be read now from an empty one.
+    enum MarkerReading: Equatable {
+        case none
+        case notDownloaded
+        /// It is here, and reading it failed.
+        case unreadable
+        case deletedAt(Int64)
+    }
+
+    /// The marker at `url` for a decision that throws away something kept nowhere else (a pending edit): one that cannot be
+    /// read decides nothing, unlike `marker(at:)`, for which it always wins.
+    static func readMarker(at url: URL) -> MarkerReading {
+        switch DataAreaItems.status(of: url) {
+        case .missing:
+            return .none
+        case .notDownloaded:
+            try? DataAreaRegistry.area(containing: url)?.startDownloading(url)
+            return .notDownloaded
+        case .downloaded:
+            do {
+                guard let data = try DataAreaFiles.readIfPresent(url) else { return .none }
+                return .deletedAt(deletedAt(markerData: data))
+            } catch {
+                Logger.database.errorFile("[KWWK] cannot read the deletion marker \(url.lastPathComponent), edits waiting for it stay: \(error)")
+                return .unreadable
+            }
+        }
+    }
+
     /// Every conversation deletion marker in a folder of markers, by conversation id (lowercased).
     public static func markers(in folder: URL) -> [String: Marker] {
         var found: [String: Marker] = [:]
@@ -170,7 +199,7 @@ public enum ConversationDeletion {
     // MARK: A Delete
 
     /// The steps of a delete after its listing (`FDConvStore.addPendingDeletion`, done first by the caller): the marker,
-    /// then the package removed when it is downloaded (a package not downloaded stays where it is: the marker removes it
+    /// then the edits waiting for its package dropped (never before the marker: a delete that fails there loses nothing), then the package removed when it is downloaded (a package not downloaded stays where it is: the marker removes it
     /// on the devices that have it), then the entry off the list. Coordinated; runs on the conversation's queue
     /// (`DataAreaQueue.conversation`), after the writes handed to it before. Throws at the first step that fails: the
     /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`).
@@ -180,9 +209,31 @@ public enum ConversationDeletion {
             throw DeletionError.invalidConversationId(conversationId)
         }
         try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
-        if let package, FDConvStore.packageStatus(of: package) == .downloaded {
-            try DataAreaFiles.remove(package)
+        do {
+            try PendingConversationEdits.remove(
+                conversationId: id,
+                packagePath: package.flatMap { FDConvStore.relativePath(ofPackage: $0, root: root) },
+                in: PendingConversationEdits.fileURL(root: root),
+            )
+        } catch {
+            Logger.database.errorFile("[KWWK] cannot drop the pending edit of deleted conversation \(id): \(error)")
         }
+        // The package where it is now (renamed or moved, say), never one at its path that names another conversation. A header
+        // whose id is no conversation's is damaged: that package is this conversation's own.
+        var target = package
+        if let expected = package {
+            let status = FDConvStore.packageStatus(of: expected)
+            if status == .missing || (status == .downloaded && FDConvStore.conversationId(ofPackage: expected).map { $0 != id && UUID(uuidString: $0) != nil } == true) {
+                target = FDConvStore.existingPackage(conversationId: id, root: root)
+            }
+        }
+        if let target, FDConvStore.packageStatus(of: target) == .downloaded {
+            try DataAreaFiles.remove(target)
+        }
+        // A reply kept because the package had gone (`FDConvStore.keepUnwrittenReply`) goes with the conversation.
+        try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root)
+            .appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true)
+            .appendingPathComponent("\(id).json", isDirectory: false))
         try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
     }
 
@@ -425,6 +476,9 @@ public enum ConversationDeletion {
             guard done else {
                 result.stillListed.append(id)
                 continue
+            }
+            if !result.cameBack.contains(id) {
+                PendingConversationEdits.discardIfDeleted(conversationId: id, packagePath: entry.package.isEmpty ? nil : entry.package, root: root)
             }
             do { try FDConvStore.removePendingDeletion(entry, in: list) } catch {
                 Logger.database.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error)")

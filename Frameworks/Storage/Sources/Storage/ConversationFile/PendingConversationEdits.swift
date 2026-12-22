@@ -74,10 +74,18 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
 
     public var isEmpty: Bool { info.isEmpty }
 
+    /// Whether this edit is for the conversation `id`, or for the package at `path`. Two known ids decide alone: a path can
+    /// hold another conversation than the one the edit was made to. The path counts only when an id is not known.
     public func matches(conversationId id: String?, packagePath path: String?) -> Bool {
-        if let id = id?.lowercased(), !id.isEmpty, let mine = conversationId, mine == id { return true }
-        if let path, !path.isEmpty, let mine = packagePath, mine == path { return true }
+        if let id = Self.known(id), let mine = Self.known(conversationId) { return id == mine }
+        if let path, !path.isEmpty, let mine = packagePath { return mine == path }
         return false
+    }
+
+    /// `id` lowercased; nil when it is empty or a placeholder's, which name no conversation.
+    private static func known(_ id: String?) -> String? {
+        guard let id = id?.lowercased(), !id.isEmpty, !id.hasPrefix(ConversationIndex.placeholderIdPrefix) else { return nil }
+        return id
     }
 
     /// Merges a later edit over this one, keeping earlier fields that the later edit leaves unset.
@@ -122,7 +130,9 @@ public enum PendingConversationEdits {
 
     /// The pending edit matching `conversationId` or `packagePath`, if any.
     public static func matching(conversationId: String?, packagePath: String?, in file: URL) -> PendingConversationEdit? {
-        all(in: file).first { $0.matches(conversationId: conversationId, packagePath: packagePath) }
+        let found = all(in: file).filter { $0.matches(conversationId: conversationId, packagePath: packagePath) }
+        // One made to this conversation goes before one made to whatever was at the path.
+        return found.first { $0.conversationId != nil && $0.conversationId == conversationId?.lowercased() } ?? found.first
     }
 
     /// Records `edit` in `file`, merging with any existing pending edit for the same conversation or package path.
@@ -139,7 +149,8 @@ public enum PendingConversationEdits {
         }
     }
 
-    /// Removes any pending edit for `conversationId` or `packagePath` (used when deleting a conversation).
+    /// Removes any pending edit for `conversationId` or `packagePath`: only for a conversation deleted here, once its marker
+    /// is written (`ConversationDeletion.delete`). Anywhere else, `discardIfDeleted` looks at the marker first.
     public static func remove(conversationId: String?, packagePath: String?, in file: URL) throws {
         try lock.withLock {
             let list = try read(file)
@@ -147,6 +158,21 @@ public enum PendingConversationEdits {
             guard kept.count != list.count else { return }
             try write(kept, to: file)
         }
+    }
+
+    /// Removes the pending edit of a conversation that has a downloaded, readable marker (an empty one counts). A marker that
+    /// is not downloaded or cannot be read, or none, keeps it: the edit may be the only copy of what the user changed.
+    /// Returns whether the conversation is deleted.
+    @discardableResult
+    public static func discardIfDeleted(conversationId: String, packagePath: String?, root: URL) -> Bool {
+        let id = conversationId.lowercased()
+        guard ConversationDeletion.isValidMarkerConversationId(id),
+              case .deletedAt = ConversationDeletion.readMarker(at: ConversationDeletion.markerURL(root: root, conversationId: id))
+        else { return false }
+        do { try remove(conversationId: id, packagePath: packagePath, in: fileURL(root: root)) } catch {
+            Logger.database.errorFile("[KWWK] cannot discard the pending edit of deleted conversation \(id): \(error)")
+        }
+        return true
     }
 
     /// Removes `written` only if no newer edit superseded it while the file write was in flight.
@@ -171,6 +197,13 @@ public enum PendingConversationEdits {
         case discardDeleted
         /// A deletion marker exists in iCloud and is not downloaded yet: wait before deciding.
         case deferUndownloadedMarker
+        /// A deletion marker is here and cannot be read now: wait, it may read the next time.
+        case deferUnreadableMarker
+        /// The conversation is being deleted here and its marker is not written yet: a record written now would be newer
+        /// than the delete, and bring the conversation back.
+        case deferPendingDeletion
+        /// The conversation's id is not known, so no marker can be looked up for it.
+        case deferUnknownId
     }
 
     /// Evaluates whether a pending offline edit for `conversationId` should be flushed into `contents`, discarded
@@ -181,13 +214,17 @@ public enum PendingConversationEdits {
         root: URL,
     ) -> FlushDecision {
         let id = conversationId.lowercased()
-        guard ConversationDeletion.isValidMarkerConversationId(id) else { return .discardDeleted }
+        guard ConversationDeletion.isValidMarkerConversationId(id) else { return .deferUnknownId }
         let markerURL = ConversationDeletion.markerURL(root: root, conversationId: id)
-        switch ConversationDeletion.marker(at: markerURL) {
-        case nil:
-            return .flush
+        switch ConversationDeletion.readMarker(at: markerURL) {
+        case .none:
+            let isBeingDeleted = FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root))
+                .contains { $0.marked && !$0.isPlaceholder && $0.conversationId.lowercased() == id }
+            return isBeingDeleted ? .deferPendingDeletion : .flush
         case .notDownloaded:
             return .deferUndownloadedMarker
+        case .unreadable:
+            return .deferUnreadableMarker
         case let .deletedAt(deletedAt):
             return ConversationDeletion.hasRecords(after: deletedAt, in: contents) ? .flush : .discardDeleted
         }
@@ -235,7 +272,7 @@ public enum PendingConversationEdits {
                 try removeWritten(pending, in: file)
                 Logger.database.infoFile("[KWWK] discarded pending local edits for deleted conversation \(store.conversationId)")
                 return false
-            case .deferUndownloadedMarker:
+            case .deferUndownloadedMarker, .deferUnreadableMarker, .deferPendingDeletion, .deferUnknownId:
                 return false
             }
         }

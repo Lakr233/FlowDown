@@ -234,10 +234,10 @@ public extension FDConvStore {
                 do {
                     let resolvedRoot = try root()
                     let resolvedPath = packagePath ?? ConversationPackage.relativePath(conversationId: id, creationMilliseconds: creationMs)
-                    let package = resolvedRoot.appendingPathComponent(resolvedPath, isDirectory: true)
+                    let package = locatePackage(conversationId: id, creation: creation, indexedPath: resolvedPath, root: resolvedRoot)
                     let edit = PendingConversationEdit(
                         conversationId: id.hasPrefix(ConversationIndex.placeholderIdPrefix) ? nil : id,
-                        packagePath: resolvedPath,
+                        packagePath: relativePath(ofPackage: package, root: resolvedRoot) ?? resolvedPath,
                         creationMs: creationMs,
                         info: change,
                         iconPicture: iconPicture,
@@ -258,16 +258,10 @@ public extension FDConvStore {
     }
 
     /// A picture into a package's `attachments/` under `name`, unless a file of that name is there (names are content
-    /// hashes), in a coordinated write: a temporary file renamed into place.
+    /// hashes), in a coordinated write: a temporary file renamed into place. Never makes the package.
     static func storePicture(_ data: Data, named name: String, in package: URL) throws {
         guard !name.isEmpty, !name.contains("/") else { return }
-        let url = ConversationPackage.attachmentURL(package: package, fileName: name)
-        try DataAreaFiles.writing(url) { actual in
-            let manager = FileManager.default
-            guard !manager.fileExists(atPath: actual.path) else { return }
-            try manager.createDirectory(at: actual.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try DataAreaFiles.replaceItem(at: actual, with: data)
-        }
+        try writeAttachment(data, named: name, in: package)
     }
 }
 

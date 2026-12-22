@@ -70,8 +70,13 @@ public enum ConversationConflicts {
 /// handed to `changed`. Notifications that come while a look is waiting add nothing, so a burst of writes is read once
 /// or twice. The store's own writes come back here too (`DataAreaFiles` coordinates with no presenter); the store tells
 /// them apart by content (`FDConvStore.isChanged(by:)`), so they cause no reload.
+///
+/// It also hears of the package moved or deleted by someone else, and passes that on to the store's
+/// `ConversationPackageLocation`, which every write asks for the place.
 public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unchecked Sendable {
-    public let package: URL
+    private let location: ConversationPackageLocation
+    /// Where the package is.
+    public var package: URL { location.url }
     public var presentedItemURL: URL? { package }
     public let presentedItemOperationQueue: OperationQueue
 
@@ -92,15 +97,35 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
     /// never block the main thread in `NSFileCoordinator.addFilePresenter` / `removeFilePresenter` and never retain
     /// `ConversationPackageWatcher` during `deinit`.
     private final class PackagePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
-        let presentedItemURL: URL?
-        let presentedItemOperationQueue: OperationQueue
-        private let onChange: @Sendable () -> Void
+        enum Event {
+            case changed
+            case moved(URL)
+            case deleted
+        }
 
-        init(url: URL, queue: OperationQueue, onChange: @escaping @Sendable () -> Void) {
-            presentedItemURL = url
+        private let url: OSAllocatedUnfairLock<URL>
+        var presentedItemURL: URL? { url.withLock { $0 } }
+        let presentedItemOperationQueue: OperationQueue
+        private let onEvent: @Sendable (Event) -> Void
+
+        init(url: URL, queue: OperationQueue, onEvent: @escaping @Sendable (Event) -> Void) {
+            self.url = OSAllocatedUnfairLock(initialState: url)
             presentedItemOperationQueue = queue
-            self.onChange = onChange
+            self.onEvent = onEvent
             super.init()
+        }
+
+        private func onChange() { onEvent(.changed) }
+
+        func presentedItemDidMove(to newURL: URL) {
+            url.withLock { $0 = newURL }
+            onEvent(.moved(newURL))
+        }
+
+        /// Answered at once: the one deleting waits for it, and the conversation's queue may be waiting for the one deleting.
+        func accommodatePresentedItemDeletion(completionHandler: @escaping @Sendable ((any Error)?) -> Void) {
+            onEvent(.deleted)
+            completionHandler(nil)
         }
 
         func presentedItemDidChange() { onChange() }
@@ -110,10 +135,11 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
     }
 
     /// - Parameters:
+    ///   - location: where the package is, the open store's (`FDConvStore.location`).
     ///   - versions: where the conflict versions are (the data area's), nil for none.
     ///   - changed: called on the conversation's queue with the jsonl as it is after a change.
-    public init(package: URL, conversationId: String, versions: (any DataAreaVersionProvider)?, changed: @escaping @Sendable (ConversationFileContents) -> Void) {
-        self.package = package
+    public init(location: ConversationPackageLocation, conversationId: String, versions: (any DataAreaVersionProvider)?, changed: @escaping @Sendable (ConversationFileContents) -> Void) {
+        self.location = location
         self.versions = versions
         self.changed = changed
         queue = DataAreaQueue.conversation(conversationId)
@@ -143,9 +169,7 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         let presenter = state.withLock { state -> PackagePresenter? in
             guard !state.started, !state.stopped else { return nil }
             state.started = true
-            let proxy = PackagePresenter(url: package, queue: presentedItemOperationQueue) { [weak self] in
-                self?.check()
-            }
+            let proxy = makePresenter(at: package)
             state.presenter = proxy
             return proxy
         }
@@ -168,6 +192,47 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         if let presenter { DataAreaFilePresenterRegistry.remove(presenter) }
     }
 
+    private func makePresenter(at url: URL) -> PackagePresenter {
+        PackagePresenter(url: url, queue: presentedItemOperationQueue) { [weak self] event in self?.handle(event) }
+    }
+
+    private func handle(_ event: PackagePresenter.Event) {
+        guard !state.withLock({ $0.stopped }) else { return }
+        switch event {
+        case .changed:
+            check()
+        case let .moved(url):
+            location.presenterMoved(to: url)
+            check()
+        case .deleted:
+            // Told before it happens, and what goes may come back at once (a newer version put in its place): looked at
+            // when that is over.
+            location.distrust()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.deletionDelay) { [weak self] in
+                self?.location.distrust()
+                self?.check()
+            }
+        }
+    }
+
+    /// How long after a delete is announced the package is looked for.
+    static let deletionDelay: TimeInterval = 0.5
+
+    /// The package was found somewhere its presenter was not told of: another one is registered there.
+    private func followPackage(to package: URL) {
+        let presenters = state.withLock { state -> (old: PackagePresenter, new: PackagePresenter)? in
+            guard !state.stopped, let old = state.presenter,
+                  old.presentedItemURL?.resolvingSymlinksInPath().path != package.resolvingSymlinksInPath().path
+            else { return nil }
+            let new = makePresenter(at: package)
+            state.presenter = new
+            return (old, new)
+        }
+        guard let presenters else { return }
+        DataAreaFilePresenterRegistry.remove(presenters.old)
+        DataAreaFilePresenterRegistry.add(presenters.new) { [weak self] in self?.check() }
+    }
+
     /// Looks at the package on the conversation's queue, unless a look is waiting there already.
     public func check() {
         let schedules = state.withLock { state -> Bool in
@@ -185,7 +250,8 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
             state.looks += 1
             return (state.stopped, state.presenter)
         }
-        guard !stopped else { return }
+        guard !stopped, let package = try? location.resolve() else { return }
+        followPackage(to: package)
         if let versions {
             do { try ConversationConflicts.resolve(package: package, versions: versions) } catch {
                 Logger.database.errorFile("[KWWK] cannot merge the conflict versions of \(package.lastPathComponent): \(error)")

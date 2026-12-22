@@ -394,7 +394,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 switch outcome {
                 case let .deleted(id):
                     state.withLock { _ = $0.unreadablePackages.remove(relPath) }
-                    try? PendingConversationEdits.remove(conversationId: id, packagePath: relPath, in: pendingFile)
+                    PendingConversationEdits.discardIfDeleted(conversationId: id, packagePath: relPath, root: area.conversationsURL)
                     var removals = [id]
                     if let existing, existing.id != id { removals.append(existing.id) }
                     if let replacingPlaceholderId {
@@ -881,7 +881,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
                     switch outcome {
                     case let .deleted(deletedId):
-                        try? PendingConversationEdits.remove(conversationId: deletedId, packagePath: pkg.relativePath, in: pendingFile)
+                        PendingConversationEdits.discardIfDeleted(conversationId: deletedId, packagePath: pkg.relativePath, root: area.conversationsURL)
                         stats.skippedMarkedCount += 1
                         if let current {
                             removals.append(current.id)

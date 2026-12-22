@@ -177,6 +177,11 @@ enum ConversationArchive {
         }
 
         let readOutcome: FDConvDisplayRows.Rows? = try? DataAreaQueue.conversation(conversationID).run("read conversation \(conversationID)") {
+            // Where it is now: the index may not know yet of one renamed in Files.
+            let packageURL = conversationID.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) ? packageURL : FDConvStore.locatePackage(
+                conversationId: conversationID, creation: entry?.creation ?? Date(),
+                indexedPath: FDConvStore.relativePath(ofPackage: packageURL, root: root), root: root,
+            )
             switch FDConvStore.packageStatus(of: packageURL) {
             case .downloaded:
                 let jsonlURL = ConversationPackage.jsonlURL(package: packageURL)

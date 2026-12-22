@@ -7,7 +7,8 @@ import Foundation
 ///         conversation.jsonl
 ///         attachments/<sha256>.<ext>
 ///
-/// Folder and package names come from the conversation's creation time in UTC and never change.
+/// Folder and package names come from the conversation's creation time in UTC and the app never changes them;
+/// the user can, so a package is found by the id in its header when it is not at its path (`FDConvStore.locatePackage`).
 public enum ConversationPackage {
     public static let deletedDirectoryName = "Deleted"
 
@@ -24,6 +25,13 @@ public enum ConversationPackage {
         let day = month + "-" + pad(c.day, 2)
         let name = pad(c.hour, 2) + "-" + pad(c.minute, 2) + "-" + pad(c.second, 2) + "-" + shortId(conversationId)
         return month + "/" + day + "/" + name + "." + ConversationFileFormat.packageExtension
+    }
+
+    /// Whether `name` (without its extension) has the form the app gives packages, `HH-mm-ss-<8 of an id>`; any other name was
+    /// given by the user.
+    static func isAppGivenName(_ name: String) -> Bool {
+        let parts = name.split(separator: "-", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0 ..< 3].allSatisfy { $0.count == 2 && $0.allSatisfy(\.isNumber) } && parts[3].count == 8
     }
 
     public static func packageURL(root: URL, conversationId: String, creationMilliseconds ms: Int64) -> URL {

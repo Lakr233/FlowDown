@@ -1612,7 +1612,7 @@ extension ConversationManager {
                 Logger.app.errorFile("[KWWK] cannot record pending edit for not-downloaded conversation \(lowerId): \(error)")
             }
             DataAreaQueue.conversation(lowerId).enqueue {
-                let package = root.appendingPathComponent(resolvedPath, isDirectory: true)
+                let package = FDConvStore.locatePackage(conversationId: lowerId, creation: edited.creation, indexedPath: resolvedPath, root: root)
                 try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
             }
         } else {
@@ -1620,7 +1620,7 @@ extension ConversationManager {
                 guard let resolvedRoot = try? FDConvSession.packageRoot() else { return }
                 let file = PendingConversationEdits.fileURL(root: resolvedRoot)
                 try? PendingConversationEdits.record(pendingEdit, in: file)
-                let package = resolvedRoot.appendingPathComponent(resolvedPath, isDirectory: true)
+                let package = FDConvStore.locatePackage(conversationId: lowerId, creation: edited.creation, indexedPath: resolvedPath, root: resolvedRoot)
                 try? DataAreaRegistry.area(containing: package)?.startDownloading(package)
             }
         }
@@ -1643,7 +1643,7 @@ extension ConversationManager {
         FDConvStore.describe(
             change, iconPicture: iconPicture, conversationId: conversationId, creation: creation, packagePath: packagePath,
             root: try root ?? FDConvSession.packageRoot(), storage: legacyDB, localModels: localModels,
-            createIfMissing: !FDConvSession.hasDuplicateState(conversationId),
+            createIfMissing: FDConvSession.mayCreatePackage(conversationId),
         ) { error in
             guard error == nil, let reconciler, let resolvedRoot = try? root ?? FDConvSession.packageRoot() else {
                 fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
@@ -1652,7 +1652,7 @@ extension ConversationManager {
             let relPath = packagePath ?? ConversationPackage.relativePath(
                 conversationId: conversationId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
             )
-            let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
+            let package = FDConvStore.locatePackage(conversationId: conversationId, creation: creation, indexedPath: relPath, root: resolvedRoot)
             if FDConvStore.packageStatus(of: package) == .downloaded {
                 reconciler.reconcilePackage(at: package) {
                     fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
@@ -1686,8 +1686,8 @@ extension ConversationManager {
                     let relPath = packagePath ?? ConversationPackage.relativePath(
                         conversationId: lowerId, creationMilliseconds: ConversationTimestamp.milliseconds(of: creation),
                     )
-                    let package = resolvedRoot.appendingPathComponent(relPath, isDirectory: true)
-                    if FDConvStore.packageStatus(of: package) == .missing {
+                    let package = FDConvStore.locatePackage(conversationId: lowerId, creation: creation, indexedPath: relPath, root: resolvedRoot)
+                    if FDConvStore.packageStatus(of: package) == .missing, FDConvSession.mayCreatePackage(conversationId) {
                         do {
                             let outcome = try DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
                                 id: conversationId,
@@ -1764,6 +1764,7 @@ extension ConversationManager {
         let sourceId = source.id
         let sourceLowerId = sourceId.lowercased()
         let sourceCreation = source.creation
+        let sourcePath = files.packagePath(for: sourceId)
         let localModels = FDConvSession.localModelNames()
         let copyId = copy.id
         FDConvSession.beginDuplicate(copyId)
@@ -1776,8 +1777,10 @@ extension ConversationManager {
                 guard let resolvedRoot = try? root ?? FDConvSession.packageRoot(),
                       let area = DataAreaRegistry.area(containing: resolvedRoot)
                 else { return }
-                let sourcePkg = FDConvStore.packageURL(conversationId: sourceLowerId, creation: sourceCreation, root: resolvedRoot)
-                guard FDConvStore.packageStatus(of: sourcePkg) == .missing else { return }
+                let sourcePkg = FDConvStore.locatePackage(
+                    conversationId: sourceLowerId, creation: sourceCreation, indexedPath: sourcePath, root: resolvedRoot,
+                )
+                guard FDConvStore.packageStatus(of: sourcePkg) == .missing, FDConvSession.mayCreatePackage(sourceId) else { return }
                 _ = try? DataAreaMigrationCoordinator.shared.ensureConversationMigratedOnQueue(
                     id: sourceId,
                     area: area,
@@ -1787,7 +1790,7 @@ extension ConversationManager {
             }
         }
         FDConvStore.duplicate(
-            conversationId: sourceId, creation: sourceCreation, root: try root ?? FDConvSession.packageRoot(), as: copyId, copyCreation: creation, wanted: wanted,
+            conversationId: sourceId, creation: sourceCreation, packagePath: sourcePath, root: try root ?? FDConvSession.packageRoot(), as: copyId, copyCreation: creation, wanted: wanted,
             iconPicture: icon.picture,
         ) { result in
             switch result {
@@ -1865,12 +1868,8 @@ extension ConversationManager {
         // write that takes longer than 100 ms is logged.
         do {
             try DataAreaQueue.timingMainThreadWait("list conversation \(id) for deletion") {
+                // The edits waiting for its package stay until the marker is written (`ConversationDeletion.delete`).
                 try FDConvStore.addPendingDeletion(pendingEntry, in: list)
-                try? PendingConversationEdits.remove(
-                    conversationId: isPlaceholder ? nil : id,
-                    packagePath: path.isEmpty ? nil : path,
-                    in: PendingConversationEdits.fileURL(root: root),
-                )
             }
         } catch {
             Logger.app.errorFile("[KWWK] cannot list conversation \(identifier) for deletion, its marker decides: \(error)")
