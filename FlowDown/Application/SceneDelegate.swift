@@ -149,7 +149,11 @@ private extension SceneDelegate {
         // OAuth redirects belong to ASWebAuthenticationSession; never read or log stray callbacks.
         guard url.host()?.lowercased() != MCPOAuthManager.callbackHost else { return }
         Logger.app.infoFile("handling incoming message: \(url) from: \(sourceApplication ?? "unknown")")
-        let action = FlowDownURLRouting.action(for: url, source: FlowDownURLSource(sourceApplication: sourceApplication))
+        let source = FlowDownURLSource(sourceApplication: sourceApplication)
+        #if DEBUG
+            if DebugExternalPackageOps.handleIfEnabled(url, source: source) { return }
+        #endif
+        let action = FlowDownURLRouting.action(for: url, source: source)
         switch action {
         case let .openConversation(target):
             // Runs after scene connection finishes so a cold launch has a window for the not-found notice.

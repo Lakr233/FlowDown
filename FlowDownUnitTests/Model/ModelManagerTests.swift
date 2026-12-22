@@ -9,24 +9,12 @@ import Testing
 @Suite(.serialized, .globalAppState)
 struct ModelManagerTests {
     @Test
-    func `local model metadata, download temp dir, scan cleanup, size calibration, and manifest edits`() async throws {
+    func `local model metadata, download temp dir, size calibration, and manifest edits`() async throws {
         let meta = ModelTest.localModel("local-model", "mlx-community/Qwen2-7B-Instruct", downloaded: Date(timeIntervalSince1970: 1_700_000_000), capabilities: [.visual, .tool], context: .medium_64k)
         #expect(meta.modelDisplayName == "Qwen2-7B-Instruct" && meta.scopeIdentifier == "mlx-community" && meta.auxiliaryIdentifier == "@localhost@mlx-community")
         #expect(meta.tags.contains("@localhost@mlx-community") && meta.capabilities.contains(.visual) && meta.capabilities.contains(.tool))
 
         try await ModelTest.withIsolatedManager(bootstrap: false, createDirs: true, gpu: true) { manager, _ in
-            let valid = ModelTest.localModel("valid-model", "mlx-community/valid", capabilities: [.tool])
-            let validDir = try ModelTest.writeLocalModel(valid, into: manager.localModelDir)
-            let unknownItem = validDir.appendingPathComponent("unknown.txt")
-            try Data("junk".utf8).write(to: unknownItem, options: .atomic)
-            let invalidDir = manager.localModelDir.appendingPathComponent("missing-manifest")
-            try FileManager.default.createDirectory(at: invalidDir.appendingPathComponent("content"), withIntermediateDirectories: true)
-            _ = try ModelTest.writeLocalModel(ModelTest.localModel("manifest-id", "mlx-community/hacked"), into: manager.localModelDir, dirName: "wrong-directory")
-
-            #expect(manager.scanLocalModels().map(\.id) == [valid.id])
-            #expect(!FileManager.default.fileExists(atPath: unknownItem.path) && !FileManager.default.fileExists(atPath: invalidDir.path))
-            #expect(!FileManager.default.fileExists(atPath: manager.localModelDir.appendingPathComponent("wrong-directory").path))
-
             let first = manager.tempDirForDownloadLocalModel(model_identifier: "mlx-community/Qwen2-7B")
             #expect(first == manager.tempDirForDownloadLocalModel(model_identifier: "mlx-community/Qwen2-7B") && first != manager.tempDirForDownloadLocalModel(model_identifier: "mlx-community/Other"))
 
@@ -51,7 +39,7 @@ struct ModelManagerTests {
 
             try await ModelTest.withIsolatedManager(bootstrap: false, createDirs: true, gpu: true) { importManager, _ in
                 let imported = try await ModelTest.unpackAndImport(url: archive.url, with: importManager).get()
-                let weights = importManager.dirForLocalModel(identifier: imported.id).appendingPathComponent("content/weights.bin")
+                let weights = try #require(importManager.dirForLocalModel(identifier: imported.id)).appendingPathComponent("content/weights.bin")
                 #expect(imported.id == source.id && imported.model_identifier == source.model_identifier && FileManager.default.fileExists(atPath: weights.path))
                 #expect(importManager.localModel(identifier: imported.id)?.model_identifier == source.model_identifier)
             }
@@ -71,7 +59,7 @@ struct ModelManagerTests {
 
                 let crafted = ModelTest.localModel(craftedID, "mlx-community/crafted")
                 _ = try ModelTest.writeLocalModel(crafted, into: sourceManager.localModelDir, dirName: "crafted-package")
-                let archive = try await ModelTest.pack(model: ModelTest.localModel("crafted-package", crafted.model_identifier), with: sourceManager)
+                let archive = try await ModelTest.pack(model: crafted, with: sourceManager)
                 defer { archive.cleanUp() }
                 if case .success = await ModelTest.unpackAndImport(url: archive.url, with: importManager) {
                     Issue.record("Expected a package with id \(craftedID) to be rejected.")

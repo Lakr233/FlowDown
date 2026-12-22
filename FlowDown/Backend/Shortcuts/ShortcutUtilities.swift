@@ -88,7 +88,7 @@ enum ShortcutFileReader {
 enum ShortcutUtilities {
     static func latestConversationTranscript() throws -> String {
         try ShortcutEnvironmentGuard.ensureBootstrapped()
-        guard let latest = ConversationManager.shared.conversations.value.values.first else {
+        guard let latest = ConversationManager.shared.usableConversations.first else {
             throw ShortcutUtilitiesError.conversationNotFound
         }
         return try conversationTranscript(for: latest)

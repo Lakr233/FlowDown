@@ -25,38 +25,21 @@ extension LocalModel {
 }
 
 extension ModelManager {
-    func manifestURL(in directory: URL) -> URL { directory.appendingPathComponent("manifest").appendingPathComponent("info.plist") }
-    func dirForLocalModel(identifier mid: LocalModelIdentifier) -> URL { localModelDir.appendingPathComponent(mid) }
+    /// The folder that holds this model, whatever it is called. `nil` when the model is not installed.
+    func dirForLocalModel(identifier mid: LocalModelIdentifier) -> URL? { localModelFolders.folder(for: mid) }
     func localModel(identifier mid: LocalModelIdentifier) -> LocalModel? { localModels.value.first { $0.id.lowercased() == mid.lowercased() } }
     func localModelExists(repoIdentifier: String) -> Bool { localModels.value.contains { $0.repoIdentifier.lowercased() == repoIdentifier.lowercased() } }
-    func modelContent(for model: LocalModel) -> URL { dirForLocalModel(identifier: model.id).appendingPathComponent("content") }
+    func modelContent(for model: LocalModel) -> URL? { dirForLocalModel(identifier: model.id).map(LocalModelFolders.contentURL) }
 
+    /// Folders of the last scan that are not offered as models: broken ones and duplicates.
+    var localModelIssues: [LocalModelIssue] { localModelFolders.issues }
+
+    /// Reads the installed models. Never changes the model directory.
     func scanLocalModels() -> [LocalModel] {
         guard gpuSupportProvider() else { return [] }
-        let fm = FileManager.default
-        var ans = [LocalModel]()
-        for content in (try? fm.contentsOfDirectory(at: localModelDir, includingPropertiesForKeys: nil)) ?? [] {
-            let url = localModelDir.appendingPathComponent(content.lastPathComponent)
-            let manifest = manifestURL(in: url)
-            guard fm.fileExists(atPath: manifest.path),
-                  let data = try? Data(contentsOf: manifest),
-                  var model = try? decoder.decode(LocalModel.self, from: data),
-                  fm.fileExists(atPath: modelContent(for: model).path),
-                  dirForLocalModel(identifier: model.id) == url
-            else {
-                Logger.model.errorFile("removing invalid model: \(url)")
-                try? fm.removeItem(at: url)
-                continue
-            }
-            if model.id.isEmpty { model.id = UUID().uuidString }
-            ans.append(model)
-            for item in (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [] where item.lastPathComponent != "manifest" && item.lastPathComponent != "content" {
-                Logger.model.errorFile("removing unknown item: \(item)")
-                try? fm.removeItem(at: item)
-            }
-        }
-        Logger.model.infoFile("scanned \(ans.count) local models")
-        return ans.sorted(by: \.id)
+        let models = localModelFolders.refresh().models
+        Logger.model.infoFile("scanned \(models.count) local models")
+        return models
     }
 
     func tempDirForDownloadLocalModel(model_identifier: String) -> URL {
@@ -65,9 +48,10 @@ extension ModelManager {
 
     func calibrateLocalModelSize(identifier: LocalModelIdentifier) -> Int64 {
         guard let model = localModel(identifier: identifier) else { return 0 }
+        guard let content = modelContent(for: model) else { return Int64(model.size) }
         let keys: [URLResourceKey] = [.fileSizeKey, .isDirectoryKey]
         var size: Int64 = 0
-        for case let fileURL as URL in FileManager.default.enumerator(at: modelContent(for: model), includingPropertiesForKeys: keys) ?? NSEnumerator() {
+        for case let fileURL as URL in FileManager.default.enumerator(at: content, includingPropertiesForKeys: keys) ?? NSEnumerator() {
             do {
                 let values = try fileURL.resourceValues(forKeys: Set(keys))
                 if values.isDirectory != true { size += Int64(values.fileSize ?? 0) }
@@ -78,19 +62,21 @@ extension ModelManager {
     }
 
     func editLocalModel(identifier mid: LocalModelIdentifier, block: @escaping (inout LocalModel) -> Void) {
-        guard var model = localModel(identifier: mid) else { return }
+        guard var model = localModel(identifier: mid), let folder = dirForLocalModel(identifier: mid) else { return }
         block(&model)
-        try? encoder.encode(model).write(to: manifestURL(in: dirForLocalModel(identifier: mid)))
+        try? encoder.encode(model).write(to: LocalModelFolders.manifestURL(in: folder), options: .atomic)
         localModels.send(scanLocalModels())
     }
 
     func removeLocalModel(identifier mid: LocalModelIdentifier) {
-        try? FileManager.default.removeItem(at: dirForLocalModel(identifier: mid))
+        if let folder = dirForLocalModel(identifier: mid) {
+            do { try FileManager.default.removeItem(at: folder) } catch { Logger.model.errorFile("unable to delete local model \(mid): \(error)") }
+        }
         localModels.send(scanLocalModels())
     }
 
     func pack(model: LocalModel, progress: Progress? = nil, completion: @escaping (URL?, _ cleanUpBlock: @escaping () -> Void) -> Void) {
-        let url = dirForLocalModel(identifier: model.id)
+        guard let url = dirForLocalModel(identifier: model.id) else { return completion(nil) {} }
         let item = model.model_identifier.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: " ", with: "_").sanitizedFileName
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("DisposeableResources").appendingPathComponent(UUID().uuidString)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -112,19 +98,26 @@ extension ModelManager {
         try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
         let zipFile = tempDir.appendingPathComponent(url.lastPathComponent)
+        // Kept apart from the zip, which must not end up inside the installed model.
+        let package = tempDir.appendingPathComponent("package")
         return Result {
             try fm.copyItem(at: url, to: zipFile)
-            try fm.unzipItem(at: zipFile, to: tempDir)
-            let manifest = manifestURL(in: tempDir)
-            guard fm.fileExists(atPath: manifest.path), let data = try? Data(contentsOf: manifest), let model = try? decoder.decode(LocalModel.self, from: data) else {
+            try fm.createDirectory(at: package, withIntermediateDirectories: true)
+            try fm.unzipItem(at: zipFile, to: package)
+            guard let model = LocalModelFolders.readModel(in: package), fm.fileExists(atPath: LocalModelFolders.contentURL(in: package).path) else {
                 throw NSError.localized(String(localized: "Invalid model file."), domain: "ModelManager", code: 1)
             }
-            let target = dirForLocalModel(identifier: model.id)
-            guard !model.id.isEmpty, !model.id.contains("/"), model.id != ".", model.id != "..",
-                  target.deletingLastPathComponent().standardizedFileURL.path == localModelDir.standardizedFileURL.path
+            let named = localModelDir.appendingPathComponent(model.id)
+            guard !model.id.contains("/"), !model.id.hasPrefix("."),
+                  named.deletingLastPathComponent().standardizedFileURL.path == localModelDir.standardizedFileURL.path
             else { throw NSError.localized(String(localized: "Invalid model identifier.")) }
-            try? fm.removeItem(at: target)
-            try fm.moveItem(at: tempDir, to: target)
+            if let installed = localModelFolders.refresh().folders[model.id.lowercased()] {
+                _ = try fm.replaceItemAt(installed, withItemAt: package)
+            } else {
+                // A folder with this name that is not this model belongs to the user: leave it alone.
+                let target = fm.fileExists(atPath: named.path) ? localModelDir.appendingPathComponent(UUID().uuidString) : named
+                try fm.moveItem(at: package, to: target)
+            }
             localModels.send(scanLocalModels())
             return model
         }

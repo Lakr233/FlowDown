@@ -76097,6 +76097,110 @@
           }
         }
       }
+    },
+    "This conversation file is damaged and cannot be read. FlowDown leaves it unchanged." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This conversation file is damaged and cannot be read. FlowDown leaves it unchanged."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Konversationsdatei ist beschädigt und kann nicht gelesen werden. FlowDown lässt sie unverändert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este archivo de conversación está dañado y no se puede leer. FlowDown no lo modifica."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce fichier de conversation est endommagé et illisible. FlowDown ne le modifie pas."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この会話ファイルは破損していて読み込めません。FlowDown はこのファイルを変更しません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대화 파일이 손상되어 읽을 수 없습니다. FlowDown은 이 파일을 변경하지 않습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对话文件已损坏，无法读取。浮望不会改动这个文件。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "對話檔案已損毀，無法讀取。浮望不會更動這個檔案。"
+          }
+        }
+      }
+    },
+    "Another file contains the same conversation. FlowDown uses the newer one and leaves this file unchanged." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another file contains the same conversation. FlowDown uses the newer one and leaves this file unchanged."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine andere Datei enthält dieselbe Konversation. FlowDown verwendet die neuere und lässt diese Datei unverändert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Otro archivo contiene la misma conversación. FlowDown usa el más reciente y no modifica este archivo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un autre fichier contient la même conversation. FlowDown utilise le plus récent et ne modifie pas celui-ci."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "別のファイルに同じ会話があります。FlowDown は新しいほうを使用し、このファイルは変更しません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다른 파일에 같은 대화가 있습니다. FlowDown은 더 최신 파일을 사용하며 이 파일은 변경하지 않습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另一个文件里有同一个对话。浮望使用较新的那份，不会改动这个文件。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另一個檔案中有同一個對話。浮望會使用較新的那份，不會更動這個檔案。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

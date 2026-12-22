@@ -57,13 +57,13 @@ class ModelManager: NSObject {
 
     let localModelDir: URL
     let localModelDownloadTempDir: URL
+    let localModelFolders: LocalModelFolders
     var localModels: CurrentValueSubject<[LocalModel], Never> = .init([])
     var cloudModels: CurrentValueSubject<[CloudModel], Never> = .init([])
     let modelChangedPublisher: PassthroughSubject<Void, Never> = .init()
     let secretStateChangedPublisher: PassthroughSubject<Void, Never> = .init()
     let cloudDataArea = CloudModelDataAreaBox()
     let encoder = PropertyListEncoder()
-    let decoder = PropertyListDecoder()
 
     var chatServiceFactory: ChatServiceFactory?
     var gpuSupportProvider: () -> Bool = { MLX.GPU.isSupported }
@@ -89,6 +89,7 @@ class ModelManager: NSObject {
         assert(LocalModelIdentifier.self == ModelIdentifier.self && CloudModelIdentifier.self == ModelIdentifier.self)
         self.localModelDir = localModelDir
         self.localModelDownloadTempDir = localModelDownloadTempDir
+        localModelFolders = LocalModelFolders(directory: localModelDir)
         super.init()
 
         try? FileManager.default.createDirectory(at: localModelDir, withIntermediateDirectories: true)
