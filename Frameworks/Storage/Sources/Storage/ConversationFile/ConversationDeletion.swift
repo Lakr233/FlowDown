@@ -209,15 +209,6 @@ public enum ConversationDeletion {
             throw DeletionError.invalidConversationId(conversationId)
         }
         try writeMarker(at: markerURL(root: root, conversationId: id), deletedAt: deletedAt)
-        do {
-            try PendingConversationEdits.remove(
-                conversationId: id,
-                packagePath: package.flatMap { FDConvStore.relativePath(ofPackage: $0, root: root) },
-                in: PendingConversationEdits.fileURL(root: root),
-            )
-        } catch {
-            Logger.database.errorFile("[KWWK] cannot drop the pending edit of deleted conversation \(id): \(error)")
-        }
         // The package where it is now (renamed or moved, say), never one at its path that names another conversation. A header
         // whose id is no conversation's is damaged: that package is this conversation's own.
         var target = package
@@ -226,6 +217,17 @@ public enum ConversationDeletion {
             if status == .missing || (status == .downloaded && FDConvStore.conversationId(ofPackage: expected).map { $0 != id && UUID(uuidString: $0) != nil } == true) {
                 target = FDConvStore.existingPackage(conversationId: id, root: root)
             }
+        } else {
+            target = FDConvStore.existingPackage(conversationId: id, root: root)
+        }
+        do {
+            try PendingConversationEdits.remove(
+                conversationId: id,
+                packagePath: target.flatMap { FDConvStore.relativePath(ofPackage: $0, root: root) },
+                in: PendingConversationEdits.fileURL(root: root),
+            )
+        } catch {
+            Logger.database.errorFile("[KWWK] cannot drop the pending edit of deleted conversation \(id): \(error)")
         }
         if let target, FDConvStore.packageStatus(of: target) == .downloaded {
             try DataAreaFiles.remove(target)
@@ -471,14 +473,20 @@ public enum ConversationDeletion {
         for entry in finishing {
             let id = entry.conversationId
             let package = root.appendingPathComponent(entry.package, isDirectory: true)
-            let done = entry.package.isEmpty || result.cameBack.contains(id) || FDConvStore.packageStatus(of: package) != .downloaded
-                || FDConvStore.conversationId(ofPackage: package).map { $0 != id } == true
+            let otherAtPath = !entry.package.isEmpty
+                && FDConvStore.packageStatus(of: package) == .downloaded
+                && FDConvStore.conversationId(ofPackage: package).map { $0 != id } == true
+            let done = entry.package.isEmpty || result.cameBack.contains(id) || FDConvStore.packageStatus(of: package) != .downloaded || otherAtPath
             guard done else {
                 result.stillListed.append(id)
                 continue
             }
             if !result.cameBack.contains(id) {
-                PendingConversationEdits.discardIfDeleted(conversationId: id, packagePath: entry.package.isEmpty ? nil : entry.package, root: root)
+                PendingConversationEdits.discardIfDeleted(
+                    conversationId: id,
+                    packagePath: (entry.package.isEmpty || otherAtPath) ? nil : entry.package,
+                    root: root,
+                )
             }
             do { try FDConvStore.removePendingDeletion(entry, in: list) } catch {
                 Logger.database.errorFile("[KWWK] cannot take conversation \(id) off the list of deletions: \(error)")

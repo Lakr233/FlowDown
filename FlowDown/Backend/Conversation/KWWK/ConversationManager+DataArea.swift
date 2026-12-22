@@ -359,7 +359,8 @@ final class ConversationFileList: @unchecked Sendable {
 
     private static func matchingPendingEdit(_ pendingEdits: [PendingConversationEdit], id: String, packagePath: String?) -> PendingConversationEdit? {
         guard !pendingEdits.isEmpty else { return nil }
-        return pendingEdits.first { $0.matches(conversationId: id, packagePath: packagePath) }
+        let found = pendingEdits.filter { $0.matches(conversationId: id, packagePath: packagePath) }
+        return found.first { $0.conversationId != nil && $0.conversationId == id.lowercased() } ?? found.first
     }
 
     private static func applyingPendingEdit(

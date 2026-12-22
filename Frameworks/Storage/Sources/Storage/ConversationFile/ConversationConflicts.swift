@@ -91,6 +91,7 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
         var scheduled = false
         var looks = 0
         var presenter: PackagePresenter?
+        var onPresenterChanged: (@Sendable () -> Void)?
     }
 
     /// Child `NSFilePresenter` registered via `DataAreaFilePresenterRegistry` so `start()`, `stop()`, and `deinit`
@@ -162,6 +163,13 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
     /// `NSFileCoordinator(filePresenter:)` so their own coordinated writes avoid self-relinquishment and self-read loops.
     public var filePresenter: (any NSFilePresenter)? { state.withLock { $0.presenter } }
 
+    /// Called when the watcher swaps in a new `NSFilePresenter` (for example after an uncoordinated move), so an open
+    /// store refreshes `ownFilePresenter` from `filePresenter` and avoids self-relinquishment on subsequent writes.
+    public var onPresenterChanged: (@Sendable () -> Void)? {
+        get { state.withLock { $0.onPresenterChanged } }
+        set { state.withLock { $0.onPresenterChanged = newValue } }
+    }
+
     /// Starts watching, and looks at the package once (versions that came while it was closed). Registration runs off
     /// the main thread via `DataAreaFilePresenterRegistry`; a follow-up `check()` after registration catches any write
     /// that arrived while registering.
@@ -220,15 +228,16 @@ public final class ConversationPackageWatcher: NSObject, NSFilePresenter, @unche
 
     /// The package was found somewhere its presenter was not told of: another one is registered there.
     private func followPackage(to package: URL) {
-        let presenters = state.withLock { state -> (old: PackagePresenter, new: PackagePresenter)? in
+        let presenters = state.withLock { state -> (old: PackagePresenter, new: PackagePresenter, onChanged: (@Sendable () -> Void)?)? in
             guard !state.stopped, let old = state.presenter,
                   old.presentedItemURL?.resolvingSymlinksInPath().path != package.resolvingSymlinksInPath().path
             else { return nil }
             let new = makePresenter(at: package)
             state.presenter = new
-            return (old, new)
+            return (old, new, state.onPresenterChanged)
         }
         guard let presenters else { return }
+        presenters.onChanged?()
         DataAreaFilePresenterRegistry.remove(presenters.old)
         DataAreaFilePresenterRegistry.add(presenters.new) { [weak self] in self?.check() }
     }

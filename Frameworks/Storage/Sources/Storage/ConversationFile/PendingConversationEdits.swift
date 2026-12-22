@@ -91,7 +91,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     /// Merges a later edit over this one, keeping earlier fields that the later edit leaves unset.
     public func merging(_ newer: PendingConversationEdit) -> PendingConversationEdit {
         var merged = self
-        if let id = newer.conversationId, !id.isEmpty { merged.conversationId = id }
+        if let id = Self.known(newer.conversationId) { merged.conversationId = id }
         if let path = newer.packagePath, !path.isEmpty { merged.packagePath = path }
         if let title = newer.title { merged.title = title }
         if let iconKind = newer.iconKind {
@@ -175,12 +175,14 @@ public enum PendingConversationEdits {
         return true
     }
 
-    /// Removes `written` only if no newer edit superseded it while the file write was in flight.
-    public static func removeWritten(_ written: PendingConversationEdit, in file: URL) throws {
+    /// Removes `written` only if no newer edit superseded it while the file write was in flight. Passing a known
+    /// `conversationId` ensures a path-only edit never removes a different known conversation's edit at the same path.
+    public static func removeWritten(_ written: PendingConversationEdit, conversationId: String? = nil, in file: URL) throws {
+        let matchId = conversationId ?? written.conversationId
         try lock.withLock {
             let list = try read(file)
             let kept = list.filter { item in
-                guard item.matches(conversationId: written.conversationId, packagePath: written.packagePath) else { return true }
+                guard item.matches(conversationId: matchId, packagePath: written.packagePath) else { return true }
                 return item.updatedAtMs > written.updatedAtMs
             }
             guard kept.count != list.count else { return }
@@ -244,15 +246,15 @@ public enum PendingConversationEdits {
         guard ConversationDeletion.isValidMarkerConversationId(id) else { return false }
         let file = fileURL(root: root)
         guard matching(conversationId: id, packagePath: packagePath, in: file) != nil else { return false }
-        let package = root.appendingPathComponent(packagePath, isDirectory: true)
         return try DataAreaQueue.conversation(id).run("flush pending info edits for conversation \(id)") {
             guard let pending = matching(conversationId: id, packagePath: packagePath, in: file) else { return false }
+            let creation = Date(timeIntervalSince1970: TimeInterval(pending.creationMs) / 1000)
+            let package = FDConvStore.locatePackage(conversationId: id, creation: creation, indexedPath: packagePath, root: root)
             let status = FDConvStore.packageStatus(of: package)
             guard status == .downloaded else {
                 if status == .notDownloaded { try? DataAreaRegistry.area(containing: package)?.startDownloading(package) }
                 return false
             }
-            let creation = Date(timeIntervalSince1970: TimeInterval(pending.creationMs) / 1000)
             let store = try FDConvStore.openOnQueue(
                 id: id,
                 conversationId: conversationId,
@@ -261,6 +263,7 @@ public enum PendingConversationEdits {
                 packageOverride: package,
                 storage: storage,
                 localModels: localModels,
+                createIfMissing: false,
                 applyPendingEdits: false,
                 now: { Date() },
             )
@@ -269,7 +272,7 @@ public enum PendingConversationEdits {
                 try applyPending(pending, to: store, file: file)
                 return true
             case .discardDeleted:
-                try removeWritten(pending, in: file)
+                try removeWritten(pending, conversationId: store.conversationId, in: file)
                 Logger.database.infoFile("[KWWK] discarded pending local edits for deleted conversation \(store.conversationId)")
                 return false
             case .deferUndownloadedMarker, .deferUnreadableMarker, .deferPendingDeletion, .deferUnknownId:
@@ -282,12 +285,12 @@ public enum PendingConversationEdits {
     /// the file write and fsync succeed.
     static func applyPending(_ pending: PendingConversationEdit, to store: FDConvStore, file: URL) throws {
         guard !pending.isEmpty else {
-            try removeWritten(pending, in: file)
+            try removeWritten(pending, conversationId: store.conversationId, in: file)
             return
         }
         try store.describe(pending.info, iconPicture: pending.iconPicture)
         try store.synchronize()
-        try removeWritten(pending, in: file)
+        try removeWritten(pending, conversationId: store.conversationId, in: file)
         Logger.database.infoFile("[KWWK] flushed pending local edits into downloaded conversation \(store.conversationId)")
     }
 

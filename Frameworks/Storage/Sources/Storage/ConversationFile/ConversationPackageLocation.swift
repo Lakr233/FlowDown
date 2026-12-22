@@ -62,8 +62,9 @@ public final class ConversationPackageLocation: @unchecked Sendable {
         if !isMissing {
             // One being replaced or moved is nowhere for a moment: looked for once more before it counts as gone.
             Thread.sleep(forTimeInterval: Self.confirmationDelay)
-            if FDConvStore.packageStatus(of: known) != .missing,
-               FDConvStore.conversationId(ofPackage: known).map({ $0 == conversationId }) ?? true { return found(at: known) }
+            let retryStatus = FDConvStore.packageStatus(of: known)
+            if retryStatus != .missing,
+               retryStatus == .notDownloaded || (FDConvStore.conversationId(ofPackage: known).map({ $0 == conversationId }) ?? true) { return found(at: known) }
             if let elsewhere = FDConvStore.existingPackage(conversationId: conversationId, root: root) { return found(at: elsewhere) }
         }
         let tell = state.withLock { state -> (@Sendable (Change) -> Void)? in

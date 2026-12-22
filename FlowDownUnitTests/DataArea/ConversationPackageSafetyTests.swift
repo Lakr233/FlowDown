@@ -1,3 +1,4 @@
+import Combine
 @testable import FlowDown
 import Foundation
 @testable import Storage
@@ -118,6 +119,8 @@ struct ConversationPackageSafetyTests {
                 try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
                 #expect(h.session.currentTask == nil, "the send ended")
                 #expect(h.session.messages.map(\.objectId) == ["\(id).unavailable"])
+                #expect(engine.openFailureMessage == FDConvSession.missingPackageStoppedReplyText)
+                #expect(h.session.loadState.value == .failed(FDConvSession.missingPackageStoppedReplyText))
                 #expect(!F.exists(package) && Self.packageCount(root) == 0, "not made again")
                 let draft = try #require(store.readReplyDraft(), "what arrived is kept beside the folder")
                 #expect(draft.id == replyId && draft.launchId == FDConvStore.orphanedLaunchId)
@@ -172,6 +175,7 @@ struct ConversationPackageSafetyTests {
             try await A.settle(id)
             #expect(engine.watcher?.package.lastPathComponent == target.lastPathComponent)
             #expect(engine.watcher?.filePresenter?.presentedItemURL?.lastPathComponent == target.lastPathComponent)
+            #expect((engine.store.ownFilePresenter as AnyObject?) === (engine.watcher?.filePresenter as AnyObject?), "the store's own presenter followed the move")
         }
     }
 
@@ -210,6 +214,7 @@ struct ConversationPackageSafetyTests {
             let target = Self.renamed(package)
             try FileManager.default.moveItem(at: package, to: target)
             #expect(locate().lastPathComponent == target.lastPathComponent)
+            #expect(FDConvStore.hasPackage(conversationId: id, creation: creation, root: root))
 
             // Another conversation's package at the indexed path is passed over, for reading and for a delete.
             let other = F.newId()
@@ -219,8 +224,21 @@ struct ConversationPackageSafetyTests {
             let store = try FDConvStore.open(conversationId: id, creation: creation, root: root, packageOverride: otherPackage)
             #expect(store.packageURL.lastPathComponent == target.lastPathComponent)
             store.close()
+            let file = PendingConversationEdits.fileURL(root: root)
+            try PendingConversationEdits.record(
+                PendingConversationEdit(conversationId: nil, packagePath: otherPath, creationMs: F.creationMs + 1000, info: ConversationInfo(title: "Other placeholder")),
+                in: file,
+            )
             try ConversationDeletion.delete(conversationId: id, package: otherPackage, root: root, deletedAt: F.creationMs + 5000)
             #expect(F.exists(otherPackage) && !F.exists(target))
+            #expect(PendingConversationEdits.all(in: file).count == 1, "deleting id never drops a path-only edit for another conversation's package")
+
+            // Deleting with package == nil still finds and removes the package by id.
+            let third = F.newId()
+            let thirdPackage = Self.renamed(try F.package(id: third, entries: ["c"], root: root, creationMs: F.creationMs + 2000), "Third renamed")
+            try FileManager.default.moveItem(at: FDConvStore.packageURL(conversationId: third, creation: ConvArea.creation(F.creationMs + 2000), root: root), to: thirdPackage)
+            try ConversationDeletion.delete(conversationId: third, package: nil, root: root, deletedAt: F.creationMs + 6000)
+            #expect(!F.exists(thirdPackage))
         }
     }
 
@@ -270,6 +288,83 @@ struct ConversationPackageSafetyTests {
             try await DataAreaQueue.conversation(id).perform {}
             #expect(!F.exists(package) && Self.packageCount(area.root) == 0)
             A.close(id)
+        }
+    }
+
+    @Test @MainActor
+    func `an evicted conversation in the index is never recreated when its file is gone`() async throws {
+        try await A.withArea("safety-evicted-gone", iCloud: true) { area in
+            let id = F.newId()
+            let relPath = ConversationPackage.relativePath(conversationId: id, creationMilliseconds: F.creationMs)
+            let manager = ConversationManager.shared
+            manager.applyIndexUpdate(
+                entries: [ConversationIndexEntry(id: id, originalId: id, packagePath: relPath, createdMs: F.creationMs, jsonlSize: -1, isDownloaded: false)],
+                pendingEdits: [], replacedPlaceholders: [:],
+            )
+            #expect(manager.files.entry(for: id)?.isIndexed == false)
+            #expect(manager.files.entry(for: id)?.isDownloaded == false)
+            #expect(!FDConvSession.mayCreatePackage(id))
+            let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
+            let engine = try #require(session.engine)
+            #expect(Self.isMissing(engine))
+            #expect(Self.packageCount(area.root) == 0)
+            A.close(id)
+        }
+    }
+
+    @Test
+    func `flushing a pending edit finds a renamed package, never creates a missing one, and respects known ids`() throws {
+        try DataAreaSandbox.with("safety-flush-renamed") { sandbox in
+            let downloads = DataAreaNotes<String>()
+            let area = try ConvArea.iCloudArea(sandbox, downloads: downloads)
+            let root = area.conversationsURL
+            let id = F.newId()
+            let stalePath = ConversationPackage.relativePath(conversationId: id, creationMilliseconds: F.creationMs)
+            let file = PendingConversationEdits.fileURL(root: root)
+
+            // Missing package: flush returns false and creates no package.
+            try PendingConversationEdits.record(
+                PendingConversationEdit(conversationId: id, packagePath: stalePath, creationMs: F.creationMs, info: ConversationInfo(title: "Renamed flush")),
+                in: file,
+            )
+            #expect(try !PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: stalePath, root: root))
+            #expect(Self.packageCount(root) == 0)
+            #expect(PendingConversationEdits.matching(conversationId: id, packagePath: nil, in: file)?.title == "Renamed flush")
+
+            // Renamed package: flush finds it by id and writes there without making a file at stalePath.
+            let original = try F.package(id: id, entries: ["a"], root: root)
+            let target = Self.renamed(original, "Renamed on disk")
+            try FileManager.default.moveItem(at: original, to: target)
+            #expect(try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: stalePath, root: root))
+            #expect(!F.exists(original) && Self.packageCount(root) == 1)
+            #expect(ConversationInfo(contents: try ConvArea.contents(target)).title == "Renamed flush")
+            #expect(PendingConversationEdits.all(in: file).isEmpty)
+
+            // Another conversation's package at packageOverride while ours is evicted throws notDownloaded (not sessionMismatch).
+            let evictedId = F.newId()
+            let evictedURL = FDConvStore.packageURL(conversationId: evictedId, creation: ConvArea.creation(F.creationMs + 2000), root: root)
+            try F.placeholder(for: evictedURL)
+            do {
+                _ = try FDConvStore.open(
+                    conversationId: evictedId, creation: ConvArea.creation(F.creationMs + 2000), root: root,
+                    packageOverride: target, createIfMissing: false,
+                )
+                Issue.record("expected DataAreaError.notDownloaded")
+            } catch let areaError as DataAreaError {
+                guard case .notDownloaded = areaError else {
+                    Issue.record("expected notDownloaded, got \(areaError)")
+                    return
+                }
+            }
+
+            // removeWritten with a path-only edit and a known conversationId preserves a different known conversation's edit at the same path.
+            let other = F.newId()
+            let pathOnly = PendingConversationEdit(conversationId: nil, packagePath: "shared/path.fdconv", creationMs: 1, info: ConversationInfo(title: "Placeholder"), updatedAtMs: 200)
+            let otherKnown = PendingConversationEdit(conversationId: other, packagePath: "shared/path.fdconv", creationMs: 1, info: ConversationInfo(title: "Other"), updatedAtMs: 100)
+            try PendingConversationEdits.record(otherKnown, in: file)
+            try PendingConversationEdits.removeWritten(pathOnly, conversationId: id, in: file)
+            #expect(PendingConversationEdits.all(in: file).map(\.conversationId) == [other])
         }
     }
 

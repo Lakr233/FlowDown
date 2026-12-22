@@ -202,9 +202,9 @@ public final class FDConvStore {
     }
 
     /// Whether the conversation has a package under `root` already (it was opened on the 6.0 path before), downloaded or
-    /// not (`packageStatus`).
+    /// not (`packageStatus`), including when renamed on disk.
     public static func hasPackage(conversationId: String, creation: Date, root: URL) -> Bool {
-        packageStatus(of: packageURL(conversationId: conversationId, creation: creation, root: root)) != .missing
+        packageStatus(of: locatePackage(conversationId: conversationId, creation: creation, indexedPath: nil, root: root)) != .missing
     }
 
     /// Whether a package is there with its jsonl, and downloaded: from the resource values of the package and its jsonl
@@ -273,7 +273,8 @@ public final class FDConvStore {
         applyPendingEdits: Bool = true, now: @escaping () -> Date,
     ) throws -> FDConvStore {
         let creationMs = ConversationTimestamp.milliseconds(of: creation)
-        var package = packageOverride ?? ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
+        let computed = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: creationMs)
+        var package = packageOverride ?? computed
         // A placeholder id (`fdconv-pending:<path>`) must never open a real `FDConvStore` or flush pending edits on the
         // placeholder's queue (Ato 5768 H3): the reconciler reads the real UUID and runs on the real conversation queue.
         if id.hasPrefix(ConversationIndex.placeholderIdPrefix) {
@@ -283,9 +284,20 @@ public final class FDConvStore {
             }
             throw StoreError.sessionMismatch(existing: nil, expected: id)
         }
+        func findExistingPackage(excluding current: URL) -> URL? {
+            if computed.standardizedFileURL != current.standardizedFileURL {
+                switch packageStatus(of: computed) {
+                case .notDownloaded: return computed
+                case .downloaded:
+                    if Self.conversationId(ofPackage: computed).map({ $0 == id }) ?? true { return computed }
+                case .missing: break
+                }
+            }
+            return existingPackage(conversationId: id, root: root)
+        }
         // Not where it was expected (renamed or moved, or named after another creation time): the conversation's id finds it.
         // Never a second package for a conversation that has one.
-        if packageStatus(of: package) == .missing, let existing = existingPackage(conversationId: id, root: root) {
+        if packageStatus(of: package) == .missing, let existing = findExistingPackage(excluding: package) {
             Logger.database.infoFile("[KWWK] conversation \(id) is not at \(package.lastPathComponent), using \(existing.lastPathComponent)")
             package = existing
         }
@@ -327,11 +339,19 @@ public final class FDConvStore {
             // Parsed once: the header check and the store read the same contents.
             var contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
             if let header = contents.header?.id, header.lowercased() != id,
-               let existing = existingPackage(conversationId: id, root: root), packageStatus(of: existing) == .downloaded
+               let existing = findExistingPackage(excluding: package)
             {
                 // Another conversation's package is there now: this one's is elsewhere.
-                package = existing
-                contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
+                switch packageStatus(of: existing) {
+                case .downloaded:
+                    package = existing
+                    contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
+                case .notDownloaded:
+                    ConversationDownloadRequester.forPackage(existing)?.requestOpened(existing, conversationId: id)
+                    throw DataAreaError.notDownloaded(path: relativePath(ofPackage: existing, root: root) ?? existing.lastPathComponent)
+                case .missing:
+                    break
+                }
             }
             let resolvedId = contents.header?.id?.lowercased() ?? id
             if let header = contents.header?.id, header.lowercased() != id {
@@ -350,7 +370,7 @@ public final class FDConvStore {
                             Logger.database.errorFile("[KWWK] cannot flush pending local edits on open for conversation \(resolvedId): \(error)")
                         }
                     case .discardDeleted:
-                        try? PendingConversationEdits.removeWritten(pending, in: pendingFile)
+                        try? PendingConversationEdits.removeWritten(pending, conversationId: resolvedId, in: pendingFile)
                         Logger.database.infoFile("[KWWK] discarded pending local edits on open for deleted conversation \(resolvedId)")
                     case .deferUndownloadedMarker, .deferUnreadableMarker, .deferPendingDeletion, .deferUnknownId:
                         break
@@ -1334,11 +1354,11 @@ public final class FDConvStore {
         DataAreaQueue.conversation(copy).enqueue {
             completion(Result {
                 let root = try root()
-                let source = locatePackage(conversationId: id, creation: creation, indexedPath: packagePath, root: root)
                 let package = packageURL(conversationId: copy, creation: copyCreation, root: root)
                 var made = MadeFolders(root: root)
                 do {
                     let read: ConversationFileContents? = try DataAreaQueue.conversation(id).run("copy the file of conversation \(id)") {
+                        let source = locatePackage(conversationId: id, creation: creation, indexedPath: packagePath, root: root)
                         switch packageStatus(of: source) {
                         case .missing:
                             return nil
@@ -1487,7 +1507,10 @@ public final class FDConvStore {
         let id = conversationId.lowercased()
         let computed = packageURL(conversationId: id, creation: creation, root: root)
         let indexed = indexedPath.flatMap { $0.isEmpty ? nil : root.appendingPathComponent($0, isDirectory: true) }
-        for package in [indexed, computed].compactMap({ $0 }) {
+        var candidates: [URL] = []
+        if let indexed { candidates.append(indexed) }
+        if computed.standardizedFileURL != indexed?.standardizedFileURL { candidates.append(computed) }
+        for package in candidates {
             switch packageStatus(of: package) {
             case .missing: continue
             case .notDownloaded: return package
