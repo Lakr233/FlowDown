@@ -1145,6 +1145,122 @@ struct DataAreaMigrationAppTests {
         }
     }
 
+    /// Regression (砍砍, TestFlight 693/694): a device that migrated its conversations on 6.0.0 691/692 with the previous
+    /// iCloud history not merged runs the launch catch-up (read-only legacy pull, then the migration of what it brings).
+    /// Every conversation already has its package: it must open at once, before, during and after the catch-up, and
+    /// never stay on the activity row ("Thinking…").
+    @Test @MainActor
+    func `conversations migrated on 691 open at once while the launch catch-up pulls and migrates previous iCloud history`() async throws {
+        try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+        try await Sandbox.withAsync("mig-app-catchup-open") { sandbox in
+            let harness = AppTestHarness()
+            do {
+                let secretStore = SecretStore(backend: FakeKeychainBackend())
+                let convA = "aa110000-1111-4111-8111-111111111111"
+                let convB = "bb220000-2222-4222-8222-222222222222"
+                let msgA = "aa110001-1111-4111-8111-111111111111"
+                let msgB = "bb220001-2222-4222-8222-222222222222"
+                let creationA = Self.baseDate.addingTimeInterval(100)
+                let creationB = Self.baseDate.addingTimeInterval(200)
+                try harness.seedAndInstallLegacyDB(in: sandbox) { legacy in
+                    for (id, title, creation, msg, text) in [
+                        (convA, "Google Fi 打中国资费", creationA, msgA, "Question in A"),
+                        (convB, "iOS 移植到 Switch 的野心之作", creationB, msgB, "Question in B"),
+                    ] {
+                        try legacy.conversationMake {
+                            $0.update(\.objectId, to: id)
+                            $0.update(\.title, to: title)
+                            $0.update(\.creation, to: creation)
+                            $0.update(\.modified, to: creation.addingTimeInterval(10))
+                            $0.update(\.shouldAutoRename, to: false)
+                        }
+                        try legacy.makeMessage(with: id) {
+                            $0.update(\.objectId, to: msg)
+                            $0.update(\.role, to: .user)
+                            $0.update(\.document, to: text)
+                            $0.update(\.creation, to: creation.addingTimeInterval(5))
+                            $0.update(\.modified, to: creation.addingTimeInterval(5))
+                        }
+                    }
+                }
+                // A full fetch of the 5.x zone (no change token yet) brings every conversation and message again.
+                var delta = LegacyPullDelta()
+                delta.conversations = [
+                    LegacyConversationRow(objectId: convA, title: "Google Fi 打中国资费", creation: creationA, shouldAutoRename: false, modified: creationA.addingTimeInterval(10)),
+                    LegacyConversationRow(objectId: convB, title: "iOS 移植到 Switch 的野心之作", creation: creationB, shouldAutoRename: false, modified: creationB.addingTimeInterval(10)),
+                ]
+                delta.messages = [
+                    LegacyPulledMessage(conversationId: convA, row: LegacyMessageRow(
+                        objectId: msgA, creation: creationA.addingTimeInterval(5), modified: creationA.addingTimeInterval(5),
+                        role: Message.Role.user.rawValue, document: "Question in A",
+                    )),
+                    LegacyPulledMessage(conversationId: convB, row: LegacyMessageRow(
+                        objectId: msgB, creation: creationB.addingTimeInterval(5), modified: creationB.addingTimeInterval(5),
+                        role: Message.Role.user.rawValue, document: "Question in B",
+                    )),
+                ]
+                delta.nextChangeToken = Data("tok-catchup-open".utf8)
+                let puller = GatedPuller(delta: delta)
+                harness.configureSandbox(sandbox, secretStore: secretStore, iCloud: true, syncEnabled: true, skipCloudPull: false, puller: puller)
+
+                // Launch 1 (6.0.0 691/692): the pull is deferred, conversations migrate from Objects.db.
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                if let activeArea = FDConvDataArea.activeArea { sandbox.track(activeArea) }
+                let area = try #require(FDConvDataArea.activeArea)
+                let launch1 = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area))
+                #expect(launch1.conversationsCompleted && launch1.pendingLegacyCloudPull)
+                #expect(FDConvStore.packages(root: area.conversationsURL).count == 2)
+
+                func expectOpens(_ id: String, _ text: String, _ moment: String) async throws {
+                    let session = ConversationSessionManager.shared.session(for: id)
+                    do {
+                        try await ConvTest.waitUntil(timeout: .seconds(5)) { session.loadState.value == .loaded }
+                    } catch {
+                        let engine = session.engine
+                        Issue.record("""
+                        \(moment): \(id) did not open: loadState=\(session.loadState.value) isOpening=\(String(describing: engine?.isOpening)) \
+                        waiting=\(String(describing: engine?.isWaitingForDownload)) package=\(String(describing: engine?.store.packageURL.path)) \
+                        packagePath=\(String(describing: ConversationManager.shared.packageRelativePath(for: id)))
+                        """)
+                        throw error
+                    }
+                    #expect(session.messages.contains { $0.document.contains(text) }, "\(moment): rows of \(id)")
+                }
+
+                // Launch 2 (693/694): the process starts again, nothing open; the catch-up pull is running.
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+                puller.goOnline()
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
+                try await ConvTest.waitUntil(timeout: .seconds(10)) {
+                    DataAreaMigrationCoordinator.shared.uiSnapshot.value.progress.phase == .pullingLegacyCloud
+                }
+                try await expectOpens(convA, "Question in A", "during the pull")
+
+                // The pull ends: the catch-up migrates everything it brought into the packages already there.
+                puller.release()
+                try await expectOpens(convB, "Question in B", "while the catch-up migrates")
+                await DataAreaMigrationCoordinator.shared.waitForBackgroundMigration()
+                await DataAreaQueue.drainAllQueues()
+                #expect(FDConvStore.packages(root: area.conversationsURL).count == 2, "nothing duplicated")
+
+                // Launch 3: after the catch-up, every conversation still opens.
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+                DataAreaMigrationCoordinator.shared.startAtLaunch()
+                await DataAreaMigrationCoordinator.shared.waitForLaunchReady()
+                try await expectOpens(convA, "Question in A", "after the catch-up")
+                try await expectOpens(convB, "Question in B", "after the catch-up")
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+            } catch {
+                await harness.restore()
+                throw error
+            }
+            await harness.restore()
+        }
+    }
+
     // MARK: 6. Zero Main-Thread Waits Under Slowed I/O
 
     @Test @MainActor

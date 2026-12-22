@@ -185,6 +185,67 @@ struct ConversationLaunchLoadTests {
         }
     }
 
+    /// Regression (砍砍, TestFlight 693/694): a conversation that already has its package opens it at once, whatever its
+    /// migration state. Here the path the list computes is missing (the package is named after another creation time) and
+    /// its 5.x conversion would wait for iCloud (its deletion marker is not downloaded): it used to stay on the activity row
+    /// for ever, and now opens its package. A package of the conversation that is not downloaded is waited for at its own
+    /// path and opens once it arrives.
+    @Test @MainActor
+    func `a conversation whose package is at another path opens it at once, even while its 5.x conversion would wait for iCloud`() async throws {
+        try await Sessions.withArea("launch-existing-elsewhere", iCloud: true) { area in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("launch-elsewhere-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let seeder = try SQLiteTestSeeder(databaseDir: dir)
+            let conversation = try seeder.conversationMake { $0.update(\.title, to: "Migrated on 691") }
+            _ = try seeder.makeMessage(with: conversation.id) {
+                $0.update(\.role, to: .user)
+                $0.update(\.document, to: "hello from 5.x")
+            }
+            try seeder.checkpointAndClose()
+            let previousEnv = AppEnvironment.swapForTesting(.init(legacyDatabase: seeder.makeReader()))
+            defer {
+                AppEnvironment.restoreForTesting(previousEnv)
+                try? FileManager.default.removeItem(at: dir)
+            }
+            let id = conversation.id
+            let lower = id.lowercased()
+            let computed = FDConvStore.packageURL(conversationId: lower, creation: conversation.creation, root: area.root)
+            let existing = try F.package(id: lower, entries: ["m1"], root: area.root)
+            #expect(existing != computed && !F.exists(computed))
+            let marker = ConversationDeletion.markerURL(root: area.root, conversationId: lower)
+            let markerPlaceholder = try F.placeholder(for: marker)
+            defer { try? FileManager.default.removeItem(at: markerPlaceholder) }
+            let bytesBefore = try Data(contentsOf: ConversationPackage.jsonlURL(package: existing))
+
+            let session = ConversationSessionManager.shared.session(for: id)
+            let listView = Self.listView(for: session)
+            await session.waitUntilOpen()
+            try await ConvTest.waitUntil(timeout: .seconds(2)) { session.loadState.value == .loaded }
+            #expect(session.engine?.store.packageURL.standardizedFileURL.path == existing.standardizedFileURL.path)
+            #expect(session.engine?.store.tree.entry(id: "m1") != nil, "the rows of the package")
+            #expect(!Self.showsThinking(listView))
+            #expect(!F.exists(computed), "no second copy")
+            #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: existing)) == bytesBefore, "the package is not rewritten")
+            Sessions.close(id)
+
+            // The package is in iCloud and not on this device yet: the session waits for it at its own path.
+            try FileManager.default.removeItem(at: existing)
+            let packagePlaceholder = try F.placeholder(for: existing)
+            let waitingSession = ConversationSessionManager.shared.session(for: id)
+            await waitingSession.waitUntilOpen()
+            let waiting = try #require(waitingSession.engine)
+            #expect(waiting.isWaitingForDownload)
+            #expect(waiting.store.packageURL.standardizedFileURL.path == existing.standardizedFileURL.path)
+            try FileManager.default.removeItem(at: packagePlaceholder)
+            _ = try F.package(id: lower, entries: ["m1", "m2"], root: area.root)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { waitingSession.engine !== waiting }
+            #expect(waitingSession.loadState.value == .loaded)
+            #expect(waitingSession.engine?.store.tree.entry(id: "m2") != nil)
+            #expect(!F.exists(computed), "no second copy")
+            Sessions.close(id)
+        }
+    }
+
     /// A package that leaves iCloud while it downloads (moved or removed on another device) used to leave the session
     /// waiting for ever too; it now shows why, and still opens if the package comes back.
     @Test @MainActor

@@ -1364,6 +1364,25 @@ public final class FDConvStore {
         packageItems(root: root).filter { $0.status == .downloaded }.map(\.url)
     }
 
+    /// The package already holding conversation `conversationId` under `root`, whatever creation time named its path
+    /// (package names end in `-<first 8 of the id>`). A downloaded package counts only when its header names the
+    /// conversation; one that is not downloaded yet only when it is the single candidate, since its header cannot be read.
+    /// Nil when there is none. Lists the folders of `root`: for callers off the main thread, when the expected path is
+    /// missing.
+    public static func existingPackage(conversationId: String, root: URL) -> URL? {
+        let lower = conversationId.lowercased()
+        let suffix = "-" + ConversationPackage.shortId(lower)
+        var notDownloaded: [URL] = []
+        for item in packageItems(root: root) where item.url.deletingPathExtension().lastPathComponent.hasSuffix(suffix) {
+            if item.status == .notDownloaded {
+                notDownloaded.append(item.url)
+            } else if FDConvStore.conversationId(ofPackage: item.url) == lower {
+                return item.url
+            }
+        }
+        return notDownloaded.count == 1 ? notDownloaded[0] : nil
+    }
+
     /// Every package under `root`, downloaded or not, listed by their resource values (`DataAreaItems.list(in:)`): a
     /// placeholder is a package not downloaded, never a stray file, and so is a package whose jsonl is not downloaded.
     public static func packageItems(root: URL) -> [DataAreaItem] {

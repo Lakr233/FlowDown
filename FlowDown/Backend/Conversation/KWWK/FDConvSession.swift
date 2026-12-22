@@ -381,6 +381,9 @@ final class FDConvSession: @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in self?.close() }
                 return
             }
+            // On-device diagnosis: this line without a later "opened" / "not downloaded" line means the open is stuck
+            // inside `openOnQueue`; no line at all means the conversation's queue never got to it.
+            Logger.app.infoFile("[KWWK] opening conversation \(id) on its queue after \(Int(Date().timeIntervalSince(started) * 1000)) ms")
             let box = OpeningBox(Self.openOnQueue(
                 conversationId: id, creation: creation, packageRelativePath: packageRelativePath,
                 storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
@@ -415,7 +418,7 @@ final class FDConvSession: @unchecked Sendable {
             Logger.app.errorFile("[KWWK] no folder for conversation files; marking \(id) unavailable: \(error)")
             return .unavailable(unavailable, error)
         }
-        let package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
+        var package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
             ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
         // A placeholder session (`fdconv-pending:<path>`) must never load a real `FDConvStore` or run
         // `applyPendingEdits` on the placeholder queue (Ato 5768 H3): wait while `.notDownloaded`, and hand off to
@@ -440,6 +443,16 @@ final class FDConvSession: @unchecked Sendable {
                 return .unavailable(unavailable, FDConvStore.StoreError.missingPackage(id))
             }
         }
+        // A conversation that already has a package opens it, whatever its migration state: when the indexed or computed
+        // path is missing (a creation time that named another path, an index entry not refreshed yet), the package is
+        // looked up by id before any on-demand conversion, which could otherwise wait on iCloud for a deletion marker or
+        // write a second copy. A package not downloaded yet is waited for at its real path.
+        if FDConvStore.packageStatus(of: package) == .missing,
+           let existing = FDConvStore.existingPackage(conversationId: id, root: root), existing != package
+        {
+            Logger.app.infoFile("[KWWK] conversation \(id) has no package at \(package.lastPathComponent); opening its package \(existing.lastPathComponent)")
+            package = existing
+        }
         let hadPackage = FDConvStore.packageStatus(of: package) != .missing
         var effectivePackage = package
         if !hadPackage, allowsCreatingPackage, let area = DataAreaRegistry.area(containing: root) {
@@ -461,6 +474,7 @@ final class FDConvSession: @unchecked Sendable {
                     let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
                     return .unavailable(unavailable, FDConvStore.StoreError.conversationDeleted(id.lowercased()))
                 case .notDownloaded:
+                    Logger.app.infoFile("[Migration] converting 5.x conversation \(id) waits for iCloud: its deletion marker or package is not downloaded yet")
                     let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
                     let relPath = packageRelativePath ?? package.lastPathComponent
                     return .notDownloaded(unavailable, DataAreaError.notDownloaded(path: relPath), root: root)
