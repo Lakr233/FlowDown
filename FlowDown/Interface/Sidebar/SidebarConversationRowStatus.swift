@@ -2,7 +2,7 @@ import Foundation
 import Storage
 import UIKit
 
-/// The state a sidebar conversation row shows as a small dot to the right of its title. Normal rows have none.
+/// The state a sidebar conversation row shows as a small dot at its trailing edge. Normal rows have none.
 enum SidebarConversationRowStatus: Equatable {
     /// The package is not downloaded yet or is downloading from iCloud: gray dot.
     case downloading

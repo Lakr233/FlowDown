@@ -4,7 +4,7 @@ import Storage
 import Testing
 import UIKit
 
-/// Sidebar conversation rows: one line (icon + title), state shown only as a small dot after the title.
+/// Sidebar conversation rows: one line (icon + title), state shown only as a small dot at the trailing edge.
 @Suite(.serialized)
 @MainActor
 struct SidebarConversationRowTests {
@@ -117,18 +117,35 @@ struct SidebarConversationRowTests {
         #expect(abs(fittingHeight(unavailable) - base) < 0.5)
     }
 
-    @Test
-    func `dot sits right of the title and stays visible when the title truncates`() {
+    private func layout(_ title: String, status: SidebarConversationRowStatus?) -> (title: CGRect, dot: CGRect, row: CGRect, cell: ConversationSelectionView.Cell) {
         let cell = ConversationSelectionView.Cell(style: .default, reuseIdentifier: "Cell")
-        cell.use(conversation(String(repeating: "很长的标题", count: 20)), status: .unavailable)
+        cell.use(conversation(title), status: status)
         cell.frame = CGRect(x: 0, y: 0, width: 280, height: 60)
         cell.layoutIfNeeded()
-        let title = cell.titleLabel.convert(cell.titleLabel.bounds, to: cell.contentView)
-        let dot = cell.statusDot.convert(cell.statusDot.bounds, to: cell.contentView)
-        #expect(dot.minX >= title.maxX)
-        #expect(dot.maxX <= cell.contentView.bounds.maxX)
-        #expect(abs(dot.midY - title.midY) < 1)
-        #expect(dot.width == ConversationSelectionView.Cell.statusDotSize)
+        let titleFrame = cell.titleLabel.convert(cell.titleLabel.bounds, to: cell.contentView)
+        let dotFrame = cell.statusDot.convert(cell.statusDot.bounds, to: cell.contentView)
+        return (titleFrame, dotFrame, cell.contentView.bounds, cell)
+    }
+
+    @Test
+    func `dot is pinned to the trailing edge and the title truncates before it`() {
+        let titles = ["A", "左眼一直跳的原因", String(repeating: "很长的标题", count: 20)]
+        let rows = titles.map { layout($0, status: .unavailable) } + titles.map { layout($0, status: .downloading) }
+        let maxX = rows[0].dot.maxX
+        for row in rows {
+            #expect(abs(row.dot.maxX - maxX) < 0.5, "same dot x on every row regardless of title length")
+            #expect(row.dot.minX >= row.title.maxX, "title ends before the dot")
+            #expect(abs(row.dot.midY - row.row.midY) < 1, "dot vertically centered")
+            #expect(row.dot.width == ConversationSelectionView.Cell.statusDotSize)
+        }
+        // Fixed trailing inset inside the row.
+        #expect(rows[0].row.maxX - maxX > 0)
+        #expect(rows[0].cell.titleLabel.lineBreakMode == .byTruncatingTail)
+
+        // Without a dot the title takes the full width, up to where the dot would end.
+        let plain = layout(String(repeating: "很长的标题", count: 20), status: nil)
+        #expect(abs(plain.title.maxX - maxX) < 0.5)
+        #expect(plain.title.width > rows[2].title.width)
     }
 
     @Test
