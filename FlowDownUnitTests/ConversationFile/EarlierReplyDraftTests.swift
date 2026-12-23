@@ -237,4 +237,125 @@ struct EarlierReplyDraftTests {
             #expect(Self.drafts(of: other, root: root).count == 1, "another conversation's stays")
         }
     }
+
+    // MARK: A Half That Is Deleted
+
+    private static func texts(_ store: FDConvStore) -> [String] {
+        store.tree.displayItems().compactMap { item in
+            guard case let .message(.assistant(message)) = item.entry.body else { return nil }
+            return FDConvDisplayRows.texts(message.content)
+        }
+    }
+
+    private static func heldReplies(of id: String, root: URL) throws -> [String] {
+        try drafts(of: id, root: root).map { try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: $0)).id }.sorted()
+    }
+
+    /// The disk was full when the conversation was opened again, so only the half shows. It is deleted once there is room,
+    /// before or after the next reply took the draft.
+    @Test(arguments: [false, true])
+    func `a reply does not come back from its draft once its half is deleted`(isAside: Bool) async throws {
+        try await DataAreaSandbox.withAsync("deleted-half") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            try await DataAreaQueue.conversation(id).perform {
+                let store = try Self.openAgainOnFullDisk(.half, id: id, root: root)
+                try Self.setWritable(true, package: store.packageURL)
+                try store.append(.init(id: "u2", parentId: "half", body: .message(.user(PIUserMessage(content: .text("More"), timestamp: F.creationMs + 5000)))))
+                let next = FDConvStore.ReplyDraft(parentId: "u2", id: "next", interruptedId: nil, reply: Self.reply("Next", ms: F.creationMs + 9000))
+                if isAside { try store.writeReplyDraft(next) }
+                let held = isAside ? ["next", "whole"] : ["whole"]
+                try store.erase(deleting: ["u2"])
+                #expect(try Self.heldReplies(of: id, root: root) == held, "control: another message was deleted")
+
+                try store.erase(deleting: ["half"])
+                #expect(try Self.heldReplies(of: id, root: root) == held.filter { $0 != "whole" })
+                if !isAside { try store.writeReplyDraft(next) }
+                store.removeReplyDraft()
+                store.close()
+
+                let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                try again.recoverReplyDraft()
+                #expect(Self.texts(again).isEmpty, "opened again: \(Self.texts(again))")
+                again.close()
+            }
+        }
+    }
+
+    /// The same on screen, where the file is written behind the main thread.
+    @Test @MainActor
+    func `a half reply deleted on screen stays deleted after the next message`() async throws {
+        try await FDConvStreamingTests.withDraftOnEveryUpdate {
+            try await S.run(script: Script([.stream(Script.text("Hi.")), .stream(Script.text("Yes."))])) { h in
+                try await h.sendAndWait("Hello.")
+                try await Kept.quiet(h.store)
+                let root = h.store.root, id = h.conversation.id
+                let last = try #require(h.session.messages.last).objectId
+                let now = ConversationTimestamp.milliseconds(of: Date())
+                try h.store.append(.init(id: "u2", parentId: last, body: .message(.user(PIUserMessage(content: .text("Tell me."), timestamp: now)))))
+                try h.store.appendInterruptedReply(Self.reply("The", ms: now), parentId: "u2", id: "half")
+                try h.store.writeReplyDraft(.init(
+                    parentId: "u2", id: "whole", interruptedId: "half", reply: Self.reply("The answer", ms: now), launchId: FDConvStore.orphanedLaunchId,
+                ))
+                try await Kept.quiet(h.store)
+                try await Self.withFullDisk(for: h.store.packageURL) {
+                    await h.reopen()
+                    try await Kept.quiet(h.store)
+                }
+                let half = try #require(h.session.messages.first { $0.document == "The" }, "\(h.rows)")
+                #expect(Self.drafts(of: id, root: root).count == 1)
+
+                h.session.delete(messageIdentifier: half.objectId)
+                try await Kept.quiet(h.store)
+                try await h.sendAndWait("Still there?")
+                try await Kept.quiet(h.store)
+                await h.reopen()
+                #expect(h.rows.contains("assistant Yes.") && !h.rows.contains { $0.hasPrefix("assistant The") }, "opened again: \(h.rows)")
+                // It would come back beside the next message, which the rows do not show.
+                let records = try ConvArea.contents(h.store.packageURL).lines.filter { !$0.isErased }.compactMap(\.id)
+                #expect(records.contains("u2") && !records.contains("whole") && !records.contains("half"), "\(records)")
+                #expect(Self.drafts(of: id, root: root).isEmpty)
+            }
+        }
+    }
+
+    /// The app is killed once the half was erased and before the whole reply is written in its place.
+    @Test
+    func `control, a reply whose half was erased to be replaced comes back from its draft`() async throws {
+        try await DataAreaSandbox.withAsync("replaced-half") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            let file = try ConversationPackage.jsonlURL(package: F.package(id: id, root: root))
+            try ConversationFileWriter.appending(ConvArea.user("u1", parent: nil, ms: F.creationMs + 1000, text: "Question"), to: Data(contentsOf: file)).write(to: file)
+            try await DataAreaQueue.conversation(id).perform {
+                let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                let draftURL = store.replyDraftURL
+                let answer = Self.reply("The answer", ms: F.creationMs + 2000)
+                try store.appendInterruptedReply(Self.reply("The", ms: F.creationMs + 2000), parentId: "u1", id: "half")
+                try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: answer, launchId: "a process that is gone"))
+
+                let killed = DataAreaNotes<[Data]>()
+                let probe = DataAreaFiles.accessProbe
+                defer { DataAreaFiles.accessProbe = probe }
+                DataAreaFiles.accessProbe = { url in
+                    guard url.lastPathComponent == file.lastPathComponent, let data = try? Data(contentsOf: file) else { return }
+                    let lines = ConversationFileContents.parse(data).lines
+                    guard lines.contains(where: { $0.id == "half" && $0.isErased }), !lines.contains(where: { $0.id == "whole" }) else { return }
+                    killed.add([data, (try? Data(contentsOf: draftURL)) ?? Data()])
+                }
+                try store.replaceInterruptedReply("half", with: answer, id: "whole")
+                DataAreaFiles.accessProbe = probe
+                store.close()
+
+                let left = try #require(killed.all.first, "control: the file was written between the two")
+                try left[0].write(to: file)
+                try left[1].write(to: draftURL)
+                let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                #expect(Self.texts(again).isEmpty, "control: the reply is only in the draft")
+                try again.recoverReplyDraft()
+                #expect(Self.texts(again) == ["The answer"] && Self.drafts(of: id, root: root).isEmpty)
+                again.close()
+            }
+        }
+    }
 }

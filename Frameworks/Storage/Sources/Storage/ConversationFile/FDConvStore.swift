@@ -1055,7 +1055,7 @@ public final class FDConvStore {
     }
 
     /// The drafts that made room for another one, the one kept first in front.
-    private static func earlierReplyDraftURLs(besides draft: URL) -> [URL] {
+    static func earlierReplyDraftURLs(besides draft: URL) -> [URL] {
         let prefix = draft.deletingPathExtension().lastPathComponent + "."
         let files = (try? FileManager.default.contentsOfDirectory(at: draft.deletingLastPathComponent(), includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         func kept(_ url: URL) -> Date { (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
@@ -2405,6 +2405,7 @@ public final class FDConvStore {
                                 try DataAreaFiles.replaceItem(at: actual, with: erased)
                             }
                         }
+                        if !keepingDraft { unwritten.removeEarlierDrafts(ofErased: ids) }
                         lastError = nil
                         break
                     } catch {
@@ -2471,7 +2472,7 @@ public final class FDConvStore {
         let unwritten = unwritten
         let erased: Data = try queue.run("erase records in the file of conversation \(conversationId)") {
             defer { storeRef.store?.tellUnwrittenChange() }
-            return try location.withPackage { package in
+            let erased = try location.withPackage { package in
                 try unwritten.write(to: ConversationPackage.jsonlURL(package: package), filePresenter: storeRef.store?.ownFilePresenter)
                 return try DataAreaFiles.writing(ConversationPackage.jsonlURL(package: package), options: .forReplacing, filePresenter: storeRef.store?.ownFilePresenter) { actual in
                     let erased = ConversationErasure.erase(ids: ids, rev: rev, in: try Data(contentsOf: actual), dropToolCalls: dropToolCalls)
@@ -2479,6 +2480,8 @@ public final class FDConvStore {
                     return erased
                 }
             }
+            if !keepingDraft { unwritten.removeEarlierDrafts(ofErased: ids) }
+            return erased
         }
         load(erased)
     }
