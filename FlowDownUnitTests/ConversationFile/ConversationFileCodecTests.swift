@@ -158,6 +158,37 @@ struct ConversationFileCodecTests {
     }
 
     @Test
+    func `a write that breaks off half-way leaves the file as it was, and the next one works`() throws {
+        struct Full: Error {}
+        let header = PISessionHeader(id: "s", timestamp: ConversationTimestamp.string(milliseconds: 0))
+        let file = try ConversationFileWriter.newFile(header: header)
+        let entry = ConversationEntry(id: "a", parentId: nil, timestamp: ConversationTimestamp.string(milliseconds: 1), body: .sessionInfo(name: "T"))
+        let line = try ConversationLine(encoding: entry)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("fdconv-half-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        // With its last newline, and without it.
+        for before in [file, Data(file.dropLast())] {
+            try before.write(to: url)
+            #expect(throws: Full.self) {
+                try ConversationFileWriter.append(line, toFileAt: url) { handle, bytes in
+                    try handle.write(contentsOf: bytes.prefix(bytes.count / 2))
+                    throw Full()
+                }
+            }
+            #expect(try Data(contentsOf: url) == before)
+            try ConversationFileWriter.append(entry, toFileAt: url)
+            #expect(try Data(contentsOf: url) == ConversationFileWriter.appending(entry, to: before))
+        }
+        // A file that cannot be cut back either: the first error is the one told.
+        #expect(throws: Full.self) {
+            try ConversationFileWriter.append(line, toFileAt: url) { handle, _ in
+                try handle.close()
+                throw Full()
+            }
+        }
+    }
+
+    @Test
     func `package layout uses UTC date folders, the short id, content hashes and magic-byte types`() throws {
         let path = ConversationPackage.relativePath(conversationId: "A1B2C3D4-E5F6-4711-8899-AABBCCDDEEFF", creationMilliseconds: 1_765_785_867_123)
         #expect(path == "2025-12/2025-12-15/08-04-27-a1b2c3d4.fdconv")

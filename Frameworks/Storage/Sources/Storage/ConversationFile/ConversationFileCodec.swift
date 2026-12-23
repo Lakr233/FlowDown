@@ -242,7 +242,10 @@ public enum ConversationFileWriter {
         try append(ConversationLine(encoding: entry), toFileAt: url)
     }
 
-    static func append(_ line: ConversationLine, toFileAt url: URL) throws {
+    /// `write` puts the bytes there; tests let it fail.
+    static func append(
+        _ line: ConversationLine, toFileAt url: URL, write: (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) },
+    ) throws {
         let handle = try FileHandle(forUpdating: url)
         defer { try? handle.close() }
         let end = try handle.seekToEnd()
@@ -254,7 +257,11 @@ public enum ConversationFileWriter {
         }
         bytes.append(line.raw)
         bytes.append(0x0A)
-        try handle.write(contentsOf: bytes)
+        do { try write(handle, bytes) } catch {
+            // The next record would go on the line this one broke off in.
+            try? handle.truncate(atOffset: end)
+            throw error
+        }
     }
 
     /// A new file holding only its header.
