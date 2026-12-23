@@ -486,6 +486,8 @@ public enum ConversationDeletion {
                     }
                     do {
                         try DataAreaFiles.remove(package)
+                        // Another device may have deleted it. A second copy of it that is still here may come back.
+                        if FDConvStore.existingPackage(conversationId: id, root: root) == nil { FDConvStore.removeReplyDrafts(conversationId: id, root: root) }
                         return (package, nil)
                     } catch {
                         Logger.database.errorFile("[KWWK] cannot remove the file of deleted conversation \(id): \(error)")

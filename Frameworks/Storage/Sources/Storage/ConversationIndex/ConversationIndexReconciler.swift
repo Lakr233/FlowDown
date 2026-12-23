@@ -717,7 +717,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         case let .deletedAt(deletedAt):
             if ConversationDeletion.hasRecords(after: deletedAt, in: contents) {
                 do {
+                    let pendingDeletions = FDConvStore.pendingDeletionsURL(root: area.conversationsURL)
                     try DataAreaQueue.conversation(id).run("remove resurrected deletion marker for \(id)") {
+                        // Before the marker: the next launch writes it again for a delete still on the list (`cleanUp`).
+                        try FDConvStore.removePendingDeletion(conversationId: id, notAfter: deletedAt, in: pendingDeletions)
                         try DataAreaFiles.remove(markerURL)
                     }
                     Logger.database.infoFile("[Index] conversation \(id) has records written after its delete: removed marker and keeping conversation")

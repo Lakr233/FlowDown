@@ -1890,6 +1890,11 @@ public final class FDConvStore {
         try removePendingDeletions(in: file) { $0.conversationId == conversationId.lowercased() }
     }
 
+    /// The same, but a delete made after `deletedAt` stays on the list.
+    static func removePendingDeletion(conversationId: String, notAfter deletedAt: Int64, in file: URL) throws {
+        try removePendingDeletions(in: file) { $0.conversationId == conversationId.lowercased() && ($0.deletedAt ?? .min) <= deletedAt }
+    }
+
     /// Takes an entry off the list if the list still holds it as it is (the launch clean-up: a delete may have listed the
     /// conversation again meanwhile).
     public static func removePendingDeletion(_ deletion: PendingDeletion, in file: URL) throws {

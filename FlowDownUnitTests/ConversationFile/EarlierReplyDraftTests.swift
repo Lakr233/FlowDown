@@ -216,4 +216,25 @@ struct EarlierReplyDraftTests {
             }
         }
     }
+
+    /// Another device's marker is here, and the launch removes the package. A second copy of the conversation may have gone on.
+    @Test(arguments: [false, true])
+    func `what was kept of a conversation goes when another device deleted it`(hasSecondCopy: Bool) async throws {
+        try await DataAreaSandbox.withAsync("earlier-draft-deleted-elsewhere") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId(), other = F.newId()
+            let day: Int64 = 86_400_000
+            let package = try F.package(id: id, entries: ["m1"], root: root)
+            if hasSecondCopy { try F.package(id: id, entries: ["m1"], root: root, creationMs: F.creationMs + 3 * day) }
+            let folder = FDConvStore.localStateFolder(forRoot: root).appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for name in [id, "\(id).\(F.newId())", other] { try Data("{}".utf8).write(to: folder.appendingPathComponent("\(name).json")) }
+
+            try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: root, conversationId: id), deletedAt: F.creationMs + day)
+            let result = ConversationDeletion.cleanUp(root: root)
+            #expect(result.removed.map(\.lastPathComponent) == [package.lastPathComponent] && result.cameBack == (hasSecondCopy ? [id] : []))
+            #expect(Self.drafts(of: id, root: root).count == (hasSecondCopy ? 2 : 0))
+            #expect(Self.drafts(of: other, root: root).count == 1, "another conversation's stays")
+        }
+    }
 }
