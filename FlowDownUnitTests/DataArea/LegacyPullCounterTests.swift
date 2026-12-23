@@ -190,7 +190,7 @@ struct LegacyPullCounterTests {
                 migration: MigrationProgress(phase: .pullingLegacyCloud, completed: count), status: .synced, transfer: .idle,
             )
         }
-        #expect(sentence(3335) == String(localized: "Reading previous iCloud history, \(3335) items so far."))
+        #expect(sentence(3335) == String(format: String(localized: "Reading previous iCloud history, %lld items so far."), 3335))
         #expect(sentence(1) == String(localized: "Reading previous iCloud history, 1 item so far."))
         #expect(sentence(0) == String(localized: "\(String(localized: "Reading previous iCloud history"))."))
         let row = try #require(SidebarSyncStatusModel.display(for: SidebarSyncStatusInput(

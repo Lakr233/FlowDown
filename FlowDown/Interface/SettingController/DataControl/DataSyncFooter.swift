@@ -14,7 +14,7 @@ enum DataSyncFooterModel {
         if migration.phase == .pullingLegacyCloud, migration.completed > 0 {
             return migration.completed == 1
                 ? String(localized: "Reading previous iCloud history, 1 item so far.")
-                : String(localized: "Reading previous iCloud history, \(migration.completed) items so far.")
+                : String(format: String(localized: "Reading previous iCloud history, %lld items so far."), migration.completed)
         }
         let input = SidebarSyncStatusInput(
             migration: migration,
