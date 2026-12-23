@@ -88,6 +88,8 @@
         var isDownloaded: Bool { downloadedValue }
         var isMostRecentVersionDownloaded: Bool { downloadedValue }
         var isDownloading: Bool { downloadingValue }
+        /// Without it Files marks every item as still to be uploaded, as it does one that could not be saved.
+        var isUploaded: Bool { true }
     }
 
     /// An item whose last change by another app could not be saved. Files marks it and tells why.

@@ -384,6 +384,8 @@
 
             let fpItem = FileProviderItem.make(entry: evicted, rootName: "FlowDown")
             let ubiquitous = try #require(fpItem as? UbiquitousFileProviderItem)
+            // Files marks an item that does not say so as waiting to be uploaded.
+            #expect(ubiquitous.isUploaded)
             #expect(ubiquitous.responds(to: #selector(getter: NSFileProviderItemProtocol.isDownloaded)))
             #expect(ubiquitous.isDownloaded == false)
             #expect(f.darwinNotifyCount.withLock { $0 } == 0)
