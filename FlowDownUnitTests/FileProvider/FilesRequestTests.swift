@@ -353,6 +353,8 @@
                 let model = try d.addModel("m1")
                 await d.quit()
                 try await d.launch()
+                // Files reads the title here first, and it is the old one until FlowDown has written the new one.
+                await ConversationManager.finishFileProviderTitles()
                 await d.quit()
                 let inFiles = Self.nowMs - 60000
                 d.clock.withLock { $0 = Date(timeIntervalSince1970: TimeInterval(inFiles) / 1000) }
@@ -375,6 +377,7 @@
                 #expect(ConversationManager.shared.conversations.value[item.id]?.title == expected)
                 #expect(try d.model(model).name == expected)
                 #expect(try d.model(model).modifiedMs == (filesIsLater ? inFiles : elsewhere))
+                await ConversationManager.finishFileProviderTitles()
                 #expect(try d.files().entry(for: item.fileId).name == "\(expected).fdconv")
             }
         }
