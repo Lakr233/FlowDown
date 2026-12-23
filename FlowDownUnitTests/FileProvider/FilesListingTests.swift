@@ -458,6 +458,36 @@
             #expect(Self.changes(enumerator, from: anchor).error?.code == NSFileProviderError.syncAnchorExpired.rawValue)
         }
 
+        @Test
+        func `a new title is told when the items were asked for twice`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            let added = try f.add(1, title: "Old")
+            let enumerator = Self.enumerator(.container(Self.dayId), f)
+            #expect(Self.items(enumerator).names == ["Old.fdconv"])
+            try f.writeTitles([added.path: "New"])
+            // What Files shows after this is what it was given here.
+            var shown = Self.items(enumerator).names
+            let anchor = try #require(Self.anchor(enumerator))
+            let updated = Self.changes(enumerator, from: anchor).updated
+            if !updated.isEmpty { shown = Set(updated.map(\.filename)) }
+            #expect(shown == ["New.fdconv"])
+        }
+
+        @Test
+        func `a delete is told when the anchor was asked for twice`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            try f.add(1, title: "Stays")
+            let enumerator = Self.enumerator(.container(Self.dayId), f)
+            Self.anchor(enumerator)
+            let goes = try f.add(2, title: "Goes")
+            let anchor = try #require(Self.anchor(enumerator))
+            #expect(Self.items(enumerator).names == ["Stays.fdconv", "Goes.fdconv"])
+            try FileManager.default.removeItem(at: goes.url)
+            #expect(Self.changes(enumerator, from: anchor).deleted == [goes.id.rawValue])
+        }
+
         enum Drop: CaseIterable, Sendable { case age, clockSetBack, invalidate, changes, changeInFiles, error }
 
         @Test(arguments: Drop.allCases)

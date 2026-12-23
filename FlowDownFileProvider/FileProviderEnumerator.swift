@@ -18,10 +18,13 @@
             case workingSet
         }
 
+        private enum Question { case anchor, items }
+
         private struct Kept {
             /// For the other one of `currentSyncAnchor` and `enumerateItems`: Files asks for the items inside the answer to the
-            /// anchor. Used once and only at once, and never for `enumerateChanges`, which is where deletes are told.
-            var shared: (listing: MappedWorkingSet, at: Date, storeChanges: Int)?
+            /// anchor. The same question asked again lists anew, or the other answer would be newer than what Files was given.
+            /// Used once and only at once, and never for `enumerateChanges`, which is where deletes are told.
+            var shared: (listing: MappedWorkingSet, askedFor: Question, at: Date, storeChanges: Int)?
             /// Goes up with each drop, so that a listing made meanwhile is not kept.
             var drops = 0
             /// What the pages after the first one are cut from: listing everything again for each would be slow, and could
@@ -71,7 +74,7 @@
             let listing: MappedWorkingSet
             do {
                 let isLater = SharedFilesPaging.decode(page.rawValue) != nil
-                listing = try (isLater ? kept.withLockUnchecked { $0.pages } : nil) ?? sharedEntries()
+                listing = try (isLater ? kept.withLockUnchecked { $0.pages } : nil) ?? sharedEntries(for: .items)
             } catch {
                 observer.finishEnumeratingWithError(Self.fileProviderError(error, store: mappedStore))
                 return
@@ -138,7 +141,7 @@
 
         func currentSyncAnchor(completionHandler: @escaping @Sendable (NSFileProviderSyncAnchor?) -> Void) {
             let pages = kept.withLockUnchecked { $0.isAnchorOfPages ? $0.pages : nil }
-            guard let listing = try? pages ?? sharedEntries() else {
+            guard let listing = try? pages ?? sharedEntries(for: .anchor) else {
                 completionHandler(nil)
                 return
             }
@@ -153,20 +156,20 @@
         }
 
         /// What was listed a moment ago for the other call, or what is there now, kept for that.
-        private func sharedEntries() throws -> MappedWorkingSet {
+        private func sharedEntries(for question: Question) throws -> MappedWorkingSet {
             let storeChanges = mappedStore.changeCount
             let (shared, drops) = kept.withLockUnchecked { state in
                 defer { state.shared = nil }
                 return (state.shared, state.drops)
             }
-            if let shared, shared.storeChanges == storeChanges, (0 ..< 2).contains(mappedStore.config.now().timeIntervalSince(shared.at)) {
+            if let shared, shared.askedFor != question, shared.storeChanges == storeChanges, (0 ..< 2).contains(mappedStore.config.now().timeIntervalSince(shared.at)) {
                 return shared.listing
             }
             let listing = try currentEntries()
             let at = mappedStore.config.now()
             kept.withLockUnchecked { state in
                 guard state.drops == drops else { return }
-                state.shared = (listing, at, storeChanges)
+                state.shared = (listing, question, at, storeChanges)
             }
             return listing
         }
