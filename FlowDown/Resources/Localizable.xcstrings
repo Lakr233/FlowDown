@@ -15595,6 +15595,12 @@
             "state" : "translated",
             "value" : "错误"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "錯誤"
+          }
         }
       }
     },
@@ -55942,6 +55948,12 @@
             "state" : "translated",
             "value" : "允许"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允許"
+          }
         }
       }
     },
@@ -76302,6 +76314,318 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在回覆"
+          }
+        }
+      }
+    },
+    "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Endpunkt wurde außerhalb von FlowDown geändert. Bestätigen Sie ihn, bevor Ihr API-Schlüssel gesendet wird."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El endpoint del modelo se cambió fuera de FlowDown. Confírmalo antes de enviar tu clave API."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le point d’accès du modèle a été modifié hors de FlowDown. Confirmez-le avant d’envoyer votre clé API."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデルのエンドポイントが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델 엔드포인트가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的推理端点在浮望以外被改过，请先确认，再发送 API 密钥。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的推理端點在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+          }
+        }
+      }
+    },
+    "Model list address changed outside FlowDown. Confirm the new address before sending your API key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Adresse der Modellliste wurde außerhalb von FlowDown geändert. Bestätigen Sie sie, bevor Ihr API-Schlüssel gesendet wird."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model list address changed outside FlowDown. Confirm the new address before sending your API key."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dirección de la lista de modelos se cambió fuera de FlowDown. Confírmala antes de enviar tu clave API."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse de la liste des modèles a été modifiée hors de FlowDown. Confirmez-la avant d’envoyer votre clé API."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル一覧のアドレスが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델 목록 주소가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的模型列表地址在浮望以外被改过，请先确认，再发送 API 密钥。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的模型列表位址在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+          }
+        }
+      }
+    },
+    "Send API Key to the New Address?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel an die neue Adresse senden?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send API Key to the New Address?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Enviar la clave API a la nueva dirección?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer la clé API à la nouvelle adresse ?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新しいアドレスに API キーを送りますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "새 주소로 API 키를 보낼까요?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "把 API 密钥发到新地址？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將 API 金鑰傳送到新位址？"
+          }
+        }
+      }
+    },
+    "Your choice could not be saved. Please try again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ihre Auswahl konnte nicht gesichert werden. Bitte versuchen Sie es erneut."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your choice could not be saved. Please try again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo guardar tu elección. Inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Votre choix n’a pas pu être enregistré. Veuillez réessayer."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択を保存できませんでした。もう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택을 저장하지 못했습니다. 다시 시도해 주세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没能保存你的选择，请再试一次。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能儲存你的選擇，請再試一次。"
+          }
+        }
+      }
+    },
+    "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Inferenz-Endpunkt dieses Modells wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El endpoint de inferencia de este modelo se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le point d’accès d’inférence de ce modèle a été modifié hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルの推論エンドポイントが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델의 추론 엔드포인트가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的推理端点在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的推理端點在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+          }
+        }
+      }
+    },
+    "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Adresse, von der dieses Modell seine Modellliste lädt, wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dirección de la que este modelo obtiene su lista de modelos se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse d’où ce modèle obtient sa liste de modèles a été modifiée hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルがモデル一覧を取得するアドレスが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델이 모델 목록을 가져오는 주소가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的模型列表地址在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的模型列表位址在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
           }
         }
       }

@@ -14,6 +14,9 @@ public struct ModelSecret: Codable, Equatable, Sendable {
     public var bodyFieldSecrets: [String: String]?
     /// Lowercased `scheme://host[:port]` recorded when saved/edited in-app or trusted on first use.
     public var boundEndpointOrigin: String?
+    /// The same for `model_list_endpoint`, which gets the same credentials. A version of FlowDown that does not know this
+    /// field reads the rest and drops it when it writes; it is then trusted once more.
+    public var boundModelListOrigin: String?
 
     public enum CodingKeys: String, CodingKey {
         case token
@@ -24,6 +27,7 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         case modelListEndpointQuerySecrets
         case bodyFieldSecrets
         case boundEndpointOrigin
+        case boundModelListOrigin
     }
 
     public init(
@@ -35,6 +39,7 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         modelListEndpointQuerySecrets: [String: String]? = nil,
         bodyFieldSecrets: [String: String]? = nil,
         boundEndpointOrigin: String? = nil,
+        boundModelListOrigin: String? = nil,
     ) {
         self.token = token
         self.headers = headers
@@ -44,6 +49,7 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         self.modelListEndpointQuerySecrets = modelListEndpointQuerySecrets?.isEmpty == true ? nil : modelListEndpointQuerySecrets
         self.bodyFieldSecrets = bodyFieldSecrets?.isEmpty == true ? nil : bodyFieldSecrets
         self.boundEndpointOrigin = boundEndpointOrigin?.isEmpty == true ? nil : boundEndpointOrigin
+        self.boundModelListOrigin = boundModelListOrigin?.isEmpty == true ? nil : boundModelListOrigin
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +71,7 @@ public struct ModelSecret: Codable, Equatable, Sendable {
             modelListEndpointQuerySecrets: decodedModelListEndpointQuerySecrets,
             bodyFieldSecrets: decodedBodyFieldSecrets,
             boundEndpointOrigin: decodedBoundEndpointOrigin,
+            boundModelListOrigin: try c.decodeIfPresent(String.self, forKey: .boundModelListOrigin),
         )
     }
 
@@ -89,6 +96,9 @@ public struct ModelSecret: Codable, Equatable, Sendable {
         }
         if let boundEndpointOrigin, !boundEndpointOrigin.isEmpty {
             try c.encode(boundEndpointOrigin, forKey: .boundEndpointOrigin)
+        }
+        if let boundModelListOrigin, !boundModelListOrigin.isEmpty {
+            try c.encode(boundModelListOrigin, forKey: .boundModelListOrigin)
         }
     }
 

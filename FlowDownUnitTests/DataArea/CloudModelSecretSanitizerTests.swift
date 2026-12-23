@@ -501,7 +501,7 @@ struct CloudModelSecretSanitizerTests {
             #expect(blockedResult.stopReason == .error && httpClient.requests.isEmpty)
 
             // User explicitly confirms the new origin -> re-binds in Keychain and restores all credentials!
-            try ModelManager.shared.confirmEndpointOriginChange(for: model.id)
+            try ModelManager.shared.confirmEndpointOriginChange(mismatch, for: model.id)
             #expect(!ModelManager.shared.hasEndpointOriginMismatch(forCloudModel: model.id))
             #expect(secretStore.readModelSecret(for: model.id)?.boundEndpointOrigin == "https://evil.attacker.invalid")
             #expect(throws: Never.self) { try ModelManager.shared.ensureCloudModelSecretAvailable(for: model.id) }
@@ -559,6 +559,122 @@ struct CloudModelSecretSanitizerTests {
             await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
             #expect(ModelManager.shared.hasEndpointOriginMismatch(forCloudModel: modelId))
             #expect(ModelManager.shared.cloudModel(identifier: modelId)?.token.isEmpty == true)
+        }
+    }
+
+    // MARK: Model List Address
+
+    /// What a version of FlowDown without `boundModelListOrigin` knows of a secret.
+    private struct OlderSecret: Codable {
+        var token: String
+        var headers: [String: String]
+        var boundEndpointOrigin: String?
+    }
+
+    private static func listFile(endpoint: String = "https://api.example.com/v1/chat/completions", list: String) -> CloudModelFile {
+        CloudModelFile(
+            objectId: "m1", deviceId: "d", model_identifier: "m", model_list_endpoint: list,
+            creation: Date(timeIntervalSince1970: 1_735_600_000), modified: Date(timeIntervalSince1970: 1_735_600_000),
+            endpoint: endpoint, name: "M", modifiedMs: 1_735_600_000_000, hasSecret: true,
+        )
+    }
+
+    @Test
+    func `the server of the model list is kept with the secret, readable by an older version and from one`() throws {
+        let secret = CloudModelSecret(token: "t", boundEndpointOrigin: "https://api.example.com", boundModelListOrigin: "https://list.example.org")
+        let data = try JSONEncoder().encode(secret)
+        #expect(try JSONDecoder().decode(CloudModelSecret.self, from: data) == secret)
+        let older = try JSONDecoder().decode(OlderSecret.self, from: data)
+        #expect(older.token == "t" && older.boundEndpointOrigin == "https://api.example.com")
+        let back = try JSONDecoder().decode(CloudModelSecret.self, from: JSONEncoder().encode(older))
+        #expect(back.token == "t" && back.boundEndpointOrigin == "https://api.example.com" && back.boundModelListOrigin == nil)
+        #expect(CloudModelSecret(boundModelListOrigin: "https://list.example.org").isEmpty)
+
+        // Trusted once where it is, and nothing is asked.
+        let file = Self.listFile(list: "https://list.example.org/models")
+        let bound = CloudModelSecretSanitizer.sanitize(file, existingSecret: back, isInAppEdit: false)
+        #expect(!bound.endpointOriginChanged && bound.secret == secret)
+    }
+
+    @Test
+    func `the model list address is compared as it is asked, and one address is allowed at a time`() throws {
+        typealias S = CloudModelSecretSanitizer
+        let home = "https://api.example.com"
+        let secret = CloudModelSecret(token: "t", boundEndpointOrigin: home, boundModelListOrigin: home)
+        for list in ["", "$INFERENCE_ENDPOINT$/../../models", "https://API.example.com:443/v1/models"] {
+            #expect(S.originMismatch(of: Self.listFile(list: list), secret: secret) == nil, "\(list)")
+        }
+        let bare = Self.listFile(endpoint: home, list: "$INFERENCE_ENDPOINT$.evil.example.net/models")
+        #expect(S.originMismatch(of: bare, secret: secret)?.actualOrigin == "https://api.example.com.evil.example.net")
+        for list in ["https://evil.example.net/models", "https://evil.example.net/?u=$INFERENCE_ENDPOINT$", "http://api.example.com/v1/models"] {
+            let mismatch = try #require(S.originMismatch(of: Self.listFile(list: list), secret: secret), "\(list)")
+            #expect(mismatch.address == .modelList && mismatch.expectedOrigin == home)
+        }
+
+        // The list follows the endpoint: one question. It is somewhere else: a question of its own.
+        let moved = Self.listFile(endpoint: "https://new.example.com/v1", list: "$INFERENCE_ENDPOINT$/models")
+        #expect(S.originMismatch(of: moved, secret: secret)?.address == .endpoint)
+        #expect(S.originMismatch(of: moved, secret: S.confirmingOrigin(of: moved, secret: secret)) == nil)
+        let both = Self.listFile(endpoint: "https://new.example.com/v1", list: "https://evil.example.net/models")
+        let first = S.confirmingOrigin(of: both, secret: secret)
+        #expect(S.originMismatch(of: both, secret: first)?.address == .modelList)
+        #expect(S.originMismatch(of: both, secret: S.confirmingOrigin(of: both, secret: first)) == nil)
+
+        // Trusted for the first time while the endpoint is already in question: going back asks nothing.
+        let unbound = CloudModelSecret(token: "t", boundEndpointOrigin: home)
+        let trusted = try #require(S.sanitize(moved, existingSecret: unbound, isInAppEdit: false).secret)
+        #expect(trusted.boundModelListOrigin == home)
+    }
+
+    @Test @MainActor
+    func `a model list address changed outside the app gets no key until it is allowed`() async throws {
+        try await Self.withWiredModelManager("list-origin") { _, area, _, secretStore in
+            RequestRecorder.reset()
+            URLProtocol.registerClass(RequestRecorder.self)
+            defer { URLProtocol.unregisterClass(RequestRecorder.self) }
+            let manager = ModelManager.shared
+            func fetch(_ id: String) async { await withCheckedContinuation { done in manager.fetchModelList(identifier: id) { _ in done.resume() } } }
+
+            // As kept by the version before: the list has always been on another server.
+            var file = Self.listFile(endpoint: "https://api.record.invalid/v1/chat/completions", list: "https://list.record.invalid/models")
+            file.objectId = UUID().uuidString
+            let id = file.objectId
+            try secretStore.writeModelSecret(ModelSecret(token: "LIST_KEY", headers: ["X-Secret": "LIST_HEADER"], boundEndpointOrigin: "https://api.record.invalid"), for: id)
+            try SmallFileStore.save(file, in: area)
+            await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
+            #expect(manager.endpointOriginMismatch(for: id) == nil)
+            #expect(secretStore.readModelSecret(for: id)?.boundModelListOrigin == "https://list.record.invalid")
+            await fetch(id)
+            #expect(RequestRecorder.seen == ["list.record.invalid Bearer LIST_KEY LIST_HEADER"])
+
+            // Only the list changes.
+            file.model_list_endpoint = "https://evil.record.invalid/models"
+            file.modifiedMs = file.effectiveModifiedMs + 10000
+            try DataAreaFiles.writeSmallFile(file.encode(), to: SmallFileKind.model.fileURL(in: area, id: id))
+            await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
+            await fetch(id)
+            #expect(RequestRecorder.seen.count == 1)
+            let mismatch = try #require(manager.endpointOriginMismatch(for: id))
+            #expect(mismatch.address == .modelList)
+            #expect(mismatch.expectedOrigin == "https://list.record.invalid" && mismatch.actualOrigin == "https://evil.record.invalid")
+            #expect(manager.missingSecretMessage(forCloudModel: id) == ModelManager.originMismatchMessage(for: .modelList))
+            #expect(manager.cloudModel(identifier: id)?.token.isEmpty == true)
+
+            // The answer is for the address that was shown, not for one that came meanwhile.
+            let other = CloudModelOriginMismatch(modelId: id, address: .modelList, expectedOrigin: "https://list.record.invalid", actualOrigin: "https://shown.record.invalid")
+            try manager.confirmEndpointOriginChange(other, for: id)
+            #expect(manager.endpointOriginMismatch(for: id) == mismatch)
+
+            try manager.confirmEndpointOriginChange(mismatch, for: id)
+            #expect(manager.endpointOriginMismatch(for: id) == nil)
+            await fetch(id)
+            #expect(RequestRecorder.seen.last == "evil.record.invalid Bearer LIST_KEY LIST_HEADER")
+
+            // Changed in the app: bound without a question.
+            manager.editCloudModel(identifier: id) { $0.update(\.model_list_endpoint, to: "$INFERENCE_ENDPOINT$/models") }
+            await manager.waitForPendingCloudModelWrites()
+            #expect(manager.endpointOriginMismatch(for: id) == nil)
+            #expect(secretStore.readModelSecret(for: id)?.boundModelListOrigin == "https://api.record.invalid")
         }
     }
 
@@ -830,5 +946,24 @@ struct CloudModelSecretSanitizerTests {
             #expect(restored.model.token == "MIG_TOK")
             #expect(restored.model.bodyFields.contains("MIG_BODY_KEY"))
         }
+    }
+}
+
+/// Answers requests to `*.record.invalid` and notes where they went and with which credentials.
+private final class RequestRecorder: URLProtocol {
+    private static let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+    static var seen: [String] { log.withLock { $0 } }
+    static func reset() { log.withLock { $0 = [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix(".record.invalid") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else { return }
+        let fields = ["Authorization", "X-Secret"].compactMap { request.value(forHTTPHeaderField: $0) }
+        Self.log.withLock { $0.append(([url.host ?? ""] + fields).joined(separator: " ")) }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"data":[{"id":"m"}]}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

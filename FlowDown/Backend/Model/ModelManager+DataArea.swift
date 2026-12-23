@@ -13,9 +13,10 @@ enum SmallFileSecretStatus: Equatable, Sendable {
     case saveFailed
 }
 
-/// Describes an external edit that changed a cloud model's endpoint origin away from its Keychain-bound origin.
+/// Describes an external edit that moved a cloud model's endpoint, or its model list, away from its Keychain-bound origin.
 struct CloudModelOriginMismatch: Equatable, Sendable {
     let modelId: String
+    let address: CloudModelSecretSanitizer.OriginMismatch.Address
     let expectedOrigin: String
     let actualOrigin: String?
 }
@@ -341,10 +342,10 @@ extension ModelManager {
                     adoptedItems.append(item)
                 }
             } else {
-                // Clean on disk: on first load of a legacy Keychain entry without `boundEndpointOrigin`, trust once and bind.
+                // Clean on disk: on first load of a legacy Keychain entry without a bound origin, trust once and bind.
                 if !isReadOnly,
                    let existingSecret,
-                   existingSecret.boundEndpointOrigin == nil,
+                   existingSecret.boundEndpointOrigin == nil || existingSecret.boundModelListOrigin == nil,
                    sanitized.secretChanged,
                    let boundSecret = sanitized.secret,
                    boundSecret.boundEndpointOrigin != nil
@@ -439,8 +440,13 @@ extension ModelManager {
         return .available
     }
 
-    static var endpointOriginMismatchMessage: String {
-        String(localized: "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key.")
+    static func originMismatchMessage(for address: CloudModelSecretSanitizer.OriginMismatch.Address) -> String {
+        switch address {
+        case .endpoint:
+            String(localized: "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key.")
+        case .modelList:
+            String(localized: "Model list address changed outside FlowDown. Confirm the new address before sending your API key.")
+        }
     }
 
     /// Live set of lowercased cloud model IDs whose `.fdmodel` endpoint origin differs from their Keychain-bound origin.
@@ -468,33 +474,32 @@ extension ModelManager {
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted, let file = lookup.file else { return nil }
         let liveSecret = secretStore.readModelSecret(for: file.objectId)
-        let restored = CloudModelSecretSanitizer.restore(file: file, secret: liveSecret, allowUnboundOrigin: false)
-        cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: restored.originMismatch)
-        guard restored.originMismatch, let expected = restored.expectedOrigin else { return nil }
-        return CloudModelOriginMismatch(
-            modelId: file.objectId,
-            expectedOrigin: expected,
-            actualOrigin: restored.actualOrigin,
-        )
+        let mismatch = CloudModelSecretSanitizer.originMismatch(of: file, secret: liveSecret)
+        cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: mismatch != nil)
+        return mismatch.map {
+            CloudModelOriginMismatch(modelId: file.objectId, address: $0.address, expectedOrigin: $0.expectedOrigin, actualOrigin: $0.actualOrigin)
+        }
     }
 
     func hasEndpointOriginMismatch(forCloudModel identifier: CloudModelIdentifier) -> Bool {
         endpointOriginMismatch(for: identifier) != nil
     }
 
-    /// Confirms an externally changed endpoint origin and re-binds the model's Keychain secret to the current origin.
-    func confirmEndpointOriginChange(for identifier: CloudModelIdentifier) throws {
+    /// Confirms the address of `mismatch`, which the person was shown, and re-binds the model's Keychain secret to it.
+    /// Does nothing when the file changed again meanwhile: that address was not shown.
+    func confirmEndpointOriginChange(_ mismatch: CloudModelOriginMismatch, for identifier: CloudModelIdentifier) throws {
+        guard endpointOriginMismatch(for: identifier) == mismatch else { return }
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
         let lookup = cloudDataArea.file(for: identifier, areaRootPath: area?.rootURL.standardizedFileURL.path)
         guard !lookup.isDeleted, let file = lookup.file else { return }
-        guard var liveSecret = secretStore.readModelSecret(for: file.objectId), !liveSecret.isEmpty else { return }
-        liveSecret.boundEndpointOrigin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: file.endpoint)
+        guard let stored = secretStore.readModelSecret(for: file.objectId), !stored.isEmpty else { return }
+        let liveSecret = CloudModelSecretSanitizer.confirmingOrigin(of: file, secret: stored)
         try secretStore.writeModelSecret(liveSecret, for: file.objectId)
         if let area {
             try? LocalSecretFailures.clearFailure(kind: .model, id: file.objectId, in: LocalSecretFailures.fileURL(for: area))
         }
-        cloudDataArea.updateEndpointOriginMismatch(id: file.objectId, isMismatched: false)
+        _ = endpointOriginMismatch(for: identifier)
         cloudModels.send(scanCloudModels())
         secretStateChangedPublisher.send(())
     }
@@ -506,8 +511,8 @@ extension ModelManager {
     /// Plain localized status shown when a model's expected API key is missing on this device or blocked by an
     /// unconfirmed external endpoint origin change (nil when available or keyless).
     func missingSecretMessage(forCloudModel identifier: CloudModelIdentifier) -> String? {
-        if hasEndpointOriginMismatch(forCloudModel: identifier) {
-            return Self.endpointOriginMismatchMessage
+        if let mismatch = endpointOriginMismatch(for: identifier) {
+            return Self.originMismatchMessage(for: mismatch.address)
         }
         switch cloudModelSecretStatus(for: identifier) {
         case .available:
@@ -526,7 +531,7 @@ extension ModelManager {
             throw CloudModelSecretError.endpointOriginChanged(
                 expectedOrigin: mismatch.expectedOrigin,
                 actualOrigin: mismatch.actualOrigin,
-                message: Self.endpointOriginMismatchMessage,
+                message: Self.originMismatchMessage(for: mismatch.address),
             )
         }
         if let message = missingSecretMessage(forCloudModel: identifier) {
@@ -653,9 +658,12 @@ extension ModelManager {
                 // Plaintext credentials were introduced during an edit: never write them to disk; move to Keychain.
                 let existingSecret = store.readModelSecret(for: model.objectId)
                 let merged = CloudModelSecretSanitizer.sanitize(rawFile, existingSecret: existingSecret, isInAppEdit: false)
+                // An edit in the app: bound to the addresses as they are now.
                 var mergedSecret = merged.secret
                 if mergedSecret?.expectsSecret == true {
-                    mergedSecret?.boundEndpointOrigin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: merged.file.endpoint)
+                    let origin = CloudModelSecretSanitizer.normalizedEndpointOrigin(of: merged.file.endpoint)
+                    mergedSecret?.boundEndpointOrigin = origin
+                    mergedSecret?.boundModelListOrigin = CloudModelSecretSanitizer.trustedModelListOrigin(of: merged.file, endpointOrigin: origin)
                 }
                 file = merged.file
                 secretPayload = mergedSecret

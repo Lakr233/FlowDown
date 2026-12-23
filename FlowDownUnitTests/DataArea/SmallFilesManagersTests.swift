@@ -138,6 +138,7 @@ struct SmallFilesManagersTests {
                 token: "model-secret-bearer-01",
                 headers: ["X-Org": "org-secret-01"],
                 boundEndpointOrigin: "https://provider.invalid",
+                boundModelListOrigin: "https://provider.invalid",
             ))
 
             // Explicit user export includes hydrated token + headers.
