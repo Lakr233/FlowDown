@@ -22,6 +22,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     public var iconPicture: Data?
     public var isFavorite: Bool?
     public var autoRename: Bool?
+    public var modelId: String?
     public var updatedAtMs: Int64
 
     public init(
@@ -56,6 +57,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
         }
         isFavorite = info.isFavorite
         autoRename = info.autoRename
+        modelId = info.modelId
         self.updatedAtMs = updatedAtMs
     }
 
@@ -69,7 +71,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     }
 
     public var info: ConversationInfo {
-        ConversationInfo(title: title, icon: icon, isFavorite: isFavorite, autoRename: autoRename)
+        ConversationInfo(title: title, icon: icon, isFavorite: isFavorite, autoRename: autoRename, modelId: modelId)
     }
 
     public var isEmpty: Bool { info.isEmpty }
@@ -101,6 +103,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
         }
         if let isFavorite = newer.isFavorite { merged.isFavorite = isFavorite }
         if let autoRename = newer.autoRename { merged.autoRename = autoRename }
+        if let modelId = newer.modelId { merged.modelId = modelId }
         merged.updatedAtMs = max(updatedAtMs + 1, newer.updatedAtMs)
         return merged
     }

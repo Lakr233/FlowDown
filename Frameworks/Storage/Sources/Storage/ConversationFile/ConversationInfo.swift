@@ -2,7 +2,7 @@ import Foundation
 
 /// What a conversation's file says about the conversation as a whole (mapping 二.1, step 3): its title (`session_info`
 /// `name`), its icon, whether it is a favourite and whether it renames itself (`flowdown.meta`: `icon`, `iconEmoji`,
-/// `isFavorite`, `autoRename`). On the 6.0 path these are records appended when they change (`FDConvStore.describe`),
+/// `isFavorite`, `autoRename`, `modelId`). On the 6.0 path these are records appended when they change (`FDConvStore.describe`),
 /// not columns of a database row.
 ///
 /// Each field is the value of the latest record that sets it: latest by the record's own time, then by its id, the key
@@ -33,22 +33,26 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         public static let iconEmoji = "iconEmoji"
         public static let isFavorite = "isFavorite"
         public static let autoRename = "autoRename"
+        public static let modelId = "modelId"
     }
 
     public var title: String?
     public var icon: Icon?
     public var isFavorite: Bool?
     public var autoRename: Bool?
+    /// The model chosen for this conversation; `nil` follows the default model.
+    public var modelId: String?
 
-    public init(title: String? = nil, icon: Icon? = nil, isFavorite: Bool? = nil, autoRename: Bool? = nil) {
+    public init(title: String? = nil, icon: Icon? = nil, isFavorite: Bool? = nil, autoRename: Bool? = nil, modelId: String? = nil) {
         self.title = title
         self.icon = icon
         self.isFavorite = isFavorite
         self.autoRename = autoRename
+        self.modelId = modelId
     }
 
     /// Sets nothing.
-    public var isEmpty: Bool { title == nil && icon == nil && isFavorite == nil && autoRename == nil }
+    public var isEmpty: Bool { title == nil && icon == nil && isFavorite == nil && autoRename == nil && modelId == nil }
 
     /// What the file's lines say.
     public init(contents: ConversationFileContents) { self.init(lines: contents.lines) }
@@ -59,6 +63,7 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         var iconStamp: Stamp?
         var favoriteStamp: Stamp?
         var renameStamp: Stamp?
+        var modelStamp: Stamp?
         for line in lines where !line.isErased {
             guard let id = line.id else { continue }
             let stamp = Stamp(milliseconds: line.timestampMilliseconds ?? .min, id: id)
@@ -81,6 +86,10 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
                     renameStamp = stamp
                     autoRename = value
                 }
+                if let value = data[Key.modelId]?.stringValue, !value.isEmpty, Self.isNewer(stamp, than: modelStamp) {
+                    modelStamp = stamp
+                    modelId = value
+                }
             default:
                 continue
             }
@@ -91,6 +100,7 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
     public func applying(_ other: ConversationInfo) -> ConversationInfo {
         ConversationInfo(
             title: other.title ?? title, icon: other.icon ?? icon, isFavorite: other.isFavorite ?? isFavorite, autoRename: other.autoRename ?? autoRename,
+            modelId: other.modelId ?? modelId,
         )
     }
 
@@ -99,6 +109,7 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         ConversationInfo(
             title: other.title == title ? nil : other.title, icon: other.icon == icon ? nil : other.icon,
             isFavorite: other.isFavorite == isFavorite ? nil : other.isFavorite, autoRename: other.autoRename == autoRename ? nil : other.autoRename,
+            modelId: other.modelId == modelId ? nil : other.modelId,
         )
     }
 
@@ -116,6 +127,7 @@ public struct ConversationInfo: Equatable, Hashable, Sendable {
         }
         if let isFavorite { data[Key.isFavorite] = .bool(isFavorite) }
         if let autoRename { data[Key.autoRename] = .bool(autoRename) }
+        if let modelId { data[Key.modelId] = .string(modelId) }
         if !data.isEmpty {
             records.append(FDConvStore.Record(parentId: parentId, body: .custom(customType: ConversationFileFormat.CustomType.meta, data: .object(data))))
         }

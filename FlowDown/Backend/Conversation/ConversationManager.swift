@@ -190,6 +190,14 @@ class ConversationManager: NSObject {
         Logger.database.errorFile("[KWWK] data area unavailable; refusing conversation edit for \(identifier)")
     }
 
+    /// Keeps `modelId` in the conversation's file as the model chosen for it. A conversation without one follows the default
+    /// model.
+    func chooseModel(_ modelId: ModelManager.ModelIdentifier, for identifier: Conversation.ID) {
+        let root = dataAreaConversationsRoot()
+        guard !modelId.isEmpty, root != nil || isOpeningDataArea else { return }
+        editConversationInDataArea(identifier: identifier, root: root, chosenModelId: modelId) { _ in }
+    }
+
     func duplicateConversation(identifier: Conversation.ID) -> Conversation.ID? {
         switch duplicateConversationFile(identifier: identifier) {
         case let .copied(copy): return copy
