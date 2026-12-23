@@ -696,6 +696,7 @@
             var registeredLocalStateRoots: Set<String> = []
             /// By the folder's identifier.
             var listedNames: [String: ListedNames] = [:]
+            var changeCount = 0
         }
 
         /// The names the files of a folder got when it was listed, and all they were made from.
@@ -714,6 +715,9 @@
         private static let loggedReasons = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
         private let unsaved: FilesUnsavedStore
+
+        /// Goes up with every change made in Files.
+        var changeCount: Int { cache.withLock { $0.changeCount } }
 
         init(config: MappedFileProviderConfig) {
             self.config = config
@@ -2924,6 +2928,7 @@
         }
 
         private func postDarwinDidChangeNotification() {
+            cache.withLock { $0.changeCount += 1 }
             config.onDarwinNotify?()
         }
 

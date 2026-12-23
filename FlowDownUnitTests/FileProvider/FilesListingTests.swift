@@ -230,6 +230,272 @@
             try state.write(root: f.area)
             f.expectAddresses(ids, "the copy is of another account")
         }
+
+        // MARK: Shared Listings
+
+        private final class Observer: NSObject, NSFileProviderEnumerationObserver, NSFileProviderChangeObserver {
+            /// The fewest a page can have.
+            let suggestedPageSize = 50
+            var items: [NSFileProviderItem] = []
+            var next: NSFileProviderPage?
+            var updated: [NSFileProviderItem] = []
+            var deleted: [String] = []
+            var anchor: Data?
+            var error: NSError?
+
+            var names: Set<String> { Set(items.map(\.filename)) }
+
+            func didEnumerate(_ updatedItems: [NSFileProviderItem]) { items += updatedItems }
+            func finishEnumerating(upTo nextPage: NSFileProviderPage?) { next = nextPage }
+            func didUpdate(_ updatedItems: [NSFileProviderItem]) { updated += updatedItems }
+            func didDeleteItems(withIdentifiers identifiers: [NSFileProviderItemIdentifier]) { deleted += identifiers.map(\.rawValue) }
+            func finishEnumeratingChanges(upTo anchor: NSFileProviderSyncAnchor, moreComing _: Bool) { self.anchor = anchor.rawValue }
+            func finishEnumeratingWithError(_ error: any Error) { self.error = error as NSError }
+        }
+
+        private static let firstPage = NSFileProviderPage(NSFileProviderPage.initialPageSortedByName as Data)
+
+        @discardableResult
+        private static func items(_ enumerator: FileProviderEnumerator, from page: NSFileProviderPage = firstPage) -> Observer {
+            let observer = Observer()
+            enumerator.enumerateItems(for: observer, startingAt: page)
+            return observer
+        }
+
+        private static func changes(_ enumerator: FileProviderEnumerator, from anchor: Data) -> Observer {
+            let observer = Observer()
+            enumerator.enumerateChanges(for: observer, from: NSFileProviderSyncAnchor(anchor))
+            return observer
+        }
+
+        /// `during` runs inside the answer.
+        @discardableResult
+        private static func anchor(_ enumerator: FileProviderEnumerator, during: @escaping () -> Void = {}) -> Data? {
+            nonisolated(unsafe) let during = during
+            let box = OSAllocatedUnfairLock<Data?>(initialState: nil)
+            enumerator.currentSyncAnchor { anchor in
+                let data = anchor?.rawValue
+                box.withLock { $0 = data }
+                during()
+            }
+            return box.withLock { $0 }
+        }
+
+        /// As Files asks: for the items inside the answer to the anchor.
+        private static func open(_ enumerator: FileProviderEnumerator, from page: NSFileProviderPage = firstPage) -> (anchor: Data?, items: Observer) {
+            var items = Observer()
+            let anchor = Self.anchor(enumerator) { items = Self.items(enumerator, from: page) }
+            return (anchor, items)
+        }
+
+        private static func enumerator(_ scope: FileProviderEnumerator.Scope, _ f: Fixture, onChange: (() -> Void)? = nil) -> FileProviderEnumerator {
+            FileProviderEnumerator(scope: scope, store: f.store, snapshotStore: MappedFilesSnapshotStore(), onChange: onChange)
+        }
+
+        @Test(arguments: [false, true])
+        func `the anchor and the items asked for in its answer come from one listing`(isWorkingSet: Bool) throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            try f.add(1, title: "One")
+            let enumerator = Self.enumerator(isWorkingSet ? .workingSet : .container(Self.dayId), f)
+            let once = try f.listings { try isWorkingSet ? f.store.workingSet().entries : f.store.children(of: Self.dayId) }.folders
+            try #require(!once.isEmpty)
+
+            let opened = f.listings { Self.open(enumerator) }
+            #expect(opened.folders == once)
+            #expect(opened.value.items.names.contains("One.fdconv"))
+            let first = try #require(opened.value.anchor)
+            #expect(Self.changes(enumerator, from: first).updated.isEmpty)
+
+            // Used once, and the other way round.
+            try f.add(2, title: "Two")
+            _ = Self.open(enumerator)
+            try f.add(3, title: "Three")
+            let again = f.listings { Self.items(enumerator) }
+            #expect(again.folders == once)
+            #expect(again.value.names.isSuperset(of: ["One.fdconv", "Two.fdconv", "Three.fdconv"]))
+            let anchor = f.listings { Self.anchor(enumerator) }
+            #expect(anchor.folders.isEmpty)
+            let last = try #require(anchor.value)
+            #expect(Self.changes(enumerator, from: last).updated.isEmpty)
+        }
+
+        @Test
+        func `the whole library in three pages is listed at most twice`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            for number in 0 ..< 120 { try f.add(number, title: "Chat \(number)") }
+            let enumerator = Self.enumerator(.workingSet, f)
+            let once = f.listings { f.store.workingSet() }
+
+            var pages: [Observer] = []
+            var anchors: Set<Data?> = []
+            let folders = f.listings {
+                var page: NSFileProviderPage? = Self.firstPage
+                while let current = page {
+                    let (anchor, items) = Self.open(enumerator, from: current)
+                    pages.append(items)
+                    anchors.insert(anchor)
+                    page = items.next
+                }
+                anchors.insert(Self.anchor(enumerator))
+            }.folders
+            #expect(pages.count == 3 && anchors.count == 1)
+            #expect(folders.count <= 2 * once.folders.count, "\(folders.count) folders, \(once.folders.count) for the whole library once")
+            let given = pages.flatMap(\.items).map(\.itemIdentifier)
+            #expect(given.count == Set(given).count)
+            #expect(Set(given) == Set(once.value.entries.map(\.itemIdentifier)))
+        }
+
+        @Test
+        func `what is deleted between two pages is told and nothing else goes missing`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            let all = try (0 ..< 120).map { try f.add($0, title: String(format: "Chat %03d", $0)) }
+            let enumerator = Self.enumerator(.workingSet, f)
+            let first = Self.open(enumerator).items
+            try FileManager.default.removeItem(at: all[110].url)
+            let page = try #require(first.next)
+            let second = Self.open(enumerator, from: page)
+            let anchor = try #require(second.anchor), last = try #require(second.items.next)
+            let third = Self.items(enumerator, from: last)
+            #expect(third.next?.rawValue == nil)
+            #expect(Set((first.items + second.items.items + third.items).map(\.itemIdentifier)).isSuperset(of: all.map(\.id)))
+            #expect(Self.changes(enumerator, from: anchor).deleted == [all[110].id.rawValue])
+        }
+
+        @Test
+        func `changes asked for between two pages leave the pages whole and the anchor new`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            let all = try (0 ..< 120).map { try f.add($0, title: String(format: "Chat %03d", $0)) }
+            let enumerator = Self.enumerator(.workingSet, f)
+            let first = Self.open(enumerator)
+            let anchor = try #require(first.anchor), page = try #require(first.items.next)
+            try FileManager.default.removeItem(at: all[0].url)
+            let changes = Self.changes(enumerator, from: anchor)
+            #expect(changes.deleted == [all[0].id.rawValue])
+            #expect(Self.anchor(enumerator) == changes.anchor)
+            let second = Self.items(enumerator, from: page)
+            let last = try #require(second.next)
+            let third = Self.items(enumerator, from: last)
+            #expect(Set((first.items.items + second.items + third.items).map(\.itemIdentifier)).isSuperset(of: all.map(\.id)))
+        }
+
+        @Test(arguments: [false, true], [false, true])
+        func `one deleted between the items and the changes is told as deleted`(isWorkingSet: Bool, isAnchorFirst: Bool) throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            try f.add(1, title: "Stays")
+            let goes = try f.add(2, title: "Goes")
+            let enumerator = Self.enumerator(isWorkingSet ? .workingSet : .container(Self.dayId), f)
+            let anchor: Data
+            if isAnchorFirst {
+                let opened = Self.open(enumerator)
+                #expect(opened.items.names.contains("Goes.fdconv"))
+                anchor = try #require(opened.anchor)
+            } else {
+                #expect(Self.items(enumerator).names.contains("Goes.fdconv"))
+                anchor = try #require(Self.anchor(enumerator))
+            }
+            // A listing with it is there when the changes are asked for.
+            Self.anchor(enumerator)
+            try FileManager.default.removeItem(at: goes.url)
+            let changes = Self.changes(enumerator, from: anchor)
+            #expect(changes.deleted == [goes.id.rawValue])
+            let names = Self.items(enumerator).names
+            #expect(names.contains("Stays.fdconv") && !names.contains("Goes.fdconv"))
+            let told = try #require(changes.anchor)
+            let after = Self.changes(enumerator, from: told)
+            #expect(after.deleted.isEmpty && after.updated.isEmpty && after.error == nil)
+        }
+
+        @Test(arguments: [false, true])
+        func `what could not be listed is never told as deleted`(isAnchorFirst: Bool) throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            let goes = try f.add(1, title: "One")
+            try f.add(2, title: "Two")
+            let enumerator = Self.enumerator(.workingSet, f)
+            let whole = try #require(Self.open(enumerator).anchor)
+            let once = f.listings { f.store.workingSet() }.folders
+
+            f.refused.withLock { $0 = ["2025-12-22"] }
+            let away = Self.changes(enumerator, from: whole)
+            #expect(away.deleted.isEmpty && away.error == nil)
+            let opened = f.listings { () -> (anchor: Data?, items: Observer) in
+                if isAnchorFirst { return Self.open(enumerator) }
+                let items = Self.items(enumerator)
+                return (Self.anchor(enumerator), items)
+            }
+            #expect(opened.folders == once)
+            #expect(!opened.value.items.names.contains("One.fdconv"))
+            let partial = try #require(opened.value.anchor), known = try #require(away.anchor)
+            for anchor in [whole, known, partial] {
+                let changes = Self.changes(enumerator, from: anchor)
+                #expect(changes.deleted.isEmpty && changes.error == nil)
+            }
+
+            // It can be listed again, and one is really gone: told, or everything is asked for again.
+            f.refused.withLock { $0 = [] }
+            try FileManager.default.removeItem(at: goes.url)
+            #expect(Self.changes(enumerator, from: known).deleted == [goes.id.rawValue])
+            #expect(Self.changes(enumerator, from: partial).error?.code == NSFileProviderError.syncAnchorExpired.rawValue)
+        }
+
+        @Test
+        func `pages of a library that could not be listed whole say so in the anchor`() throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            for number in 0 ..< 60 { try f.addModel("m\(number)", name: "Model \(number)") }
+            try f.add(1, title: "One")
+            f.refused.withLock { $0 = ["2025-12-22"] }
+            let enumerator = Self.enumerator(.workingSet, f)
+            _ = try #require(Self.open(enumerator).items.next)
+            f.refused.withLock { $0 = [] }
+            // A known anchor would say that the pages have the conversation, which they do not.
+            let anchor = try #require(Self.anchor(enumerator))
+            #expect(Self.changes(enumerator, from: anchor).error?.code == NSFileProviderError.syncAnchorExpired.rawValue)
+        }
+
+        enum Drop: CaseIterable, Sendable { case age, clockSetBack, invalidate, changes, changeInFiles, error }
+
+        @Test(arguments: Drop.allCases)
+        func `a listing is not used later than it may be`(drop: Drop) throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            try f.add(1, title: "One")
+            let id = try f.add(2, title: "Two").id
+            let enumerator = Self.enumerator(.container(Self.dayId), f)
+            if drop == .error { f.refused.withLock { $0 = ["2025-12-22"] } }
+            let anchor = Self.anchor(enumerator)
+            #expect(drop == .error ? anchor == nil : anchor != nil)
+            switch drop {
+            case .age: f.clock.withLock { $0 += 2 }
+            case .clockSetBack: f.clock.withLock { $0 -= 60 }
+            case .invalidate: enumerator.invalidate()
+            case .changes: _ = Self.changes(enumerator, from: anchor ?? Data())
+            case .changeInFiles: _ = try f.store.renameItem(withIdentifier: id, toName: "Renamed.fdconv")
+            case .error: f.refused.withLock { $0 = [] }
+            }
+            let items = f.listings { Self.items(enumerator) }
+            #expect(!items.folders.isEmpty)
+            #expect(items.value.names == ["One.fdconv", drop == .changeInFiles ? "Renamed.fdconv" : "Two.fdconv"])
+        }
+
+        @Test
+        func `a listing is dropped when the folder changes`() async throws {
+            let f = try Fixture(.copy)
+            defer { f.cleanup() }
+            try f.add(1, title: "One")
+            let signals = OSAllocatedUnfairLock(initialState: 0)
+            let enumerator = Self.enumerator(.container(Self.dayId), f) { signals.withLock { $0 += 1 } }
+            defer { enumerator.invalidate() }
+            Self.anchor(enumerator)
+            try f.add(2, title: "Two")
+            #expect(await ModelTest.eventually(deadline: .seconds(30)) { signals.withLock { $0 } > 0 })
+            #expect(Self.items(enumerator).names == ["One.fdconv", "Two.fdconv"])
+        }
     }
 
 #endif
