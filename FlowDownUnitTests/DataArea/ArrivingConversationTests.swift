@@ -143,6 +143,59 @@ struct ArrivingConversationTests {
         }
     }
 
+    @Test @MainActor
+    func `a draft written while a conversation downloads waits while the conversation has one of its own`() async throws {
+        try await Self.withPending("two drafts") { pending in
+            let manager = ConversationManager.shared
+            ChatSelection.shared.select(pending.hereId)
+            manager.setRichEditorObject(identifier: pending.realId, .init(text: "its own"))
+            manager.setRichEditorObject(identifier: pending.id, .init(text: "typed since"))
+            try await pending.arrive()
+            #expect(manager.getRichEditorObject(identifier: pending.realId)?.text == "its own")
+            #expect(manager.getRichEditorObject(identifier: pending.id)?.text == "typed since")
+
+            manager.setRichEditorObject(identifier: pending.realId, .init())
+            manager.applyIndexUpdate(ConversationIndexChangeSet())
+            #expect(manager.getRichEditorObject(identifier: pending.realId)?.text == "typed since")
+            #expect(manager.getRichEditorObject(identifier: pending.id) == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `text typed while a conversation downloads is not lost behind the composer once its own draft was sent`() async throws {
+        try await Self.withPending("behind the composer") { pending in
+            let manager = ConversationManager.shared
+            manager.setRichEditorObject(identifier: pending.realId, .init(text: "First"))
+            let main = MainController()
+            main.hasScheduledWelcome = true
+            try await withAsyncWindow(root: main) { _, _ in
+                let editor = main.chatView.editor
+                let input = editor.inputEditor
+                func open(_ id: Conversation.ID) async throws {
+                    ChatSelection.shared.select(id)
+                    try await ConvTest.waitUntil(timeout: .seconds(60)) { main.chatView.conversationIdentifier == id }
+                }
+                try await open(pending.id)
+                input.textView.text = "Second"
+                input.textViewDidChange(input.textView)
+                try await pending.arrive()
+                try await ConvTest.waitUntil(timeout: .seconds(60)) { main.chatView.conversationIdentifier == pending.realId }
+                #expect(input.textView.text == "First", "the conversation's own draft stays")
+
+                // "First" is sent: the composer empties, the index takes the message, and the model list changes.
+                editor.resetValues()
+                manager.applyIndexUpdate(ConversationIndexChangeSet())
+                editor.updateModelinfoFile()
+                #expect(input.textView.text == "", "nothing appears in an open composer")
+
+                try await open(pending.hereId)
+                try await open(pending.realId)
+                #expect(input.textView.text == "Second", "the composer holds \"\(input.textView.text ?? "")\"")
+                #expect(manager.getRichEditorObject(identifier: pending.id) == nil)
+            }
+        }
+    }
+
     /// The app's main screen with a conversation open, its composer typed into, while the other's package arrives.
     @MainActor
     static func typeWhileArriving(_ name: String, inPending: Bool) async throws {

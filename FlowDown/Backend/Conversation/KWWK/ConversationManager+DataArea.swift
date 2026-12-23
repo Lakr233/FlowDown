@@ -1641,11 +1641,15 @@ extension ConversationManager {
     }
 
     /// What was typed under the temporary id of a conversation that has arrived since goes to the conversation, unless
-    /// something is typed there already. `replaced` names those whose package arrived at another place.
-    private func moveDraftsOfArrivedConversations(_ replaced: [String: String] = [:]) {
+    /// something is typed there already. `replaced` names those whose package arrived at another place, `opening` the
+    /// conversation whose draft the composer is about to take. The one on screen is left out: its composer would not show the
+    /// draft, and writes over it at the next key.
+    func moveDraftsOfArrivedConversations(_ replaced: [String: String] = [:], opening: Conversation.ID? = nil) {
         for (oldId, draft) in temporaryEditorObjects where oldId.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) {
             let arrived = replaced.first { $0.key.lowercased() == oldId.lowercased() }.map { files.entry(for: $0.value)?.id ?? $0.value }
-            guard let newId = arrived ?? files.arrivedConversationId(for: oldId), ConversationIndex.packageProblem(ofRowId: newId) == nil else { continue }
+            guard let newId = arrived ?? files.arrivedConversationId(for: oldId), ConversationIndex.packageProblem(ofRowId: newId) == nil,
+                  newId == opening || newId.lowercased() != ChatSelection.shared.latestSelection.identifier?.lowercased()
+            else { continue }
             if !draft.text.isEmpty || !draft.attachments.isEmpty {
                 if let own = getRichEditorObject(identifier: newId), !own.text.isEmpty || !own.attachments.isEmpty { continue }
                 setRichEditorObject(identifier: newId, draft)
