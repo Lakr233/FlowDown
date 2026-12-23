@@ -20,6 +20,7 @@ struct DeleteOldDataConfirmationTests {
     private static let many = "The old data still has %lld conversations that are not in this version. They can't be recovered after this."
 
     private static var usualText: String { String(localized: String.LocalizationValue(usual)) }
+    private static var oneMissingText: String { String(localized: String.LocalizationValue(one)) + "\n\n" + usualText }
 
     // MARK: What Is Asked
 
@@ -33,21 +34,59 @@ struct DeleteOldDataConfirmationTests {
 
     @Test @MainActor
     func `the text begins with how many old conversations are not in this version`() async throws {
-        try await Self.withDevice("ask-missing") { device, area in
-            // One deleted in the app, with a marker.
-            ConversationManager.shared.deleteConversation(identifier: Self.chats[0])
-            await device.settle()
-            try #require(area.deletionMarkers().count == 1)
+        try await Self.withDevice("ask-missing") { _, area in
+            try FileManager.default.removeItem(at: Self.package(Self.chats[0], in: area))
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 1)
-            #expect(await LegacyDataCleanup.confirmationMessage() == String(localized: String.LocalizationValue(Self.one)) + "\n\n" + Self.usualText)
+            #expect(await LegacyDataCleanup.confirmationMessage() == Self.oneMissingText)
 
-            // One deleted in Files, without.
             try FileManager.default.removeItem(at: Self.package(Self.chats[1], in: area))
             #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 2)
             let sentence = String(format: String(localized: String.LocalizationValue(Self.many)), 2)
             #expect(await LegacyDataCleanup.confirmationMessage() == sentence + "\n\n" + Self.usualText)
         }
     }
+
+    // MARK: What Nothing Brings Back
+
+    @Test @MainActor
+    func `a conversation deleted in the app is not counted`() async throws {
+        try await Self.withDevice("ask-marker") { device, area in
+            ConversationManager.shared.deleteConversation(identifier: Self.chats[0])
+            await device.settle()
+            try #require(area.deletionMarkers().count == 1)
+            #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
+            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+
+            // One deleted in Files beside it is.
+            try FileManager.default.removeItem(at: Self.package(Self.chats[1], in: area))
+            await device.startAgain()
+            #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 1)
+            #expect(await LegacyDataCleanup.confirmationMessage() == Self.oneMissingText)
+        }
+    }
+
+    @Test @MainActor
+    func `after Erase All Data none is counted`() async throws {
+        try await Self.withDevice("ask-erased") { device, area in
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            try #require(device.conversationIds(in: area).isEmpty && AppEnvironment.current.legacyDatabase.hasLegacyDatabase)
+            #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
+            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+        }
+    }
+
+    @Test @MainActor
+    func `with another iCloud account none of the old conversations is counted`() async throws {
+        try await Self.withDevice("ask-other-account") { device, _ in
+            let other = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+            try #require(other.kind == .iCloud && device.conversationIds(in: other).isEmpty)
+            #expect(await LegacyDataCleanup.conversationsNotInThisVersion() == 0)
+            #expect(await LegacyDataCleanup.confirmationMessage() == Self.usualText)
+        }
+    }
+
+    // MARK: What Is There
 
     @Test @MainActor
     func `what is not downloaded, was renamed or was deleted in 5 x is not counted`() async throws {
