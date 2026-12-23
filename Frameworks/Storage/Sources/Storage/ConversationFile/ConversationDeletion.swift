@@ -27,11 +27,15 @@ public enum ConversationDeletion {
         /// A placeholder id (`fdconv-pending:...`) or path-containing id was passed where a real conversation id is
         /// required.
         case invalidConversationId(String)
+        /// Another device wrote to the conversation after the delete, which only a conflict version said.
+        case wentOnElsewhere(String)
 
         public var description: String {
             switch self {
             case let .invalidConversationId(id):
                 "invalid conversation id for deletion marker: \(id)"
+            case let .wentOnElsewhere(id):
+                "another device wrote to conversation \(id) after its delete"
             }
         }
     }
@@ -202,7 +206,8 @@ public enum ConversationDeletion {
     /// then the edits waiting for its package dropped (never before the marker: a delete that fails there loses nothing), then the package removed when it is downloaded (a package not downloaded stays where it is: the marker removes it
     /// on the devices that have it), then the entry off the list. Coordinated; runs on the conversation's queue
     /// (`DataAreaQueue.conversation`), after the writes handed to it before. Throws at the first step that fails: the
-    /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`).
+    /// entry then stays on the list, and the next launch finishes the delete (`cleanUp`). So does a package with a conflict
+    /// version that cannot be read, or that has something newer than the delete.
     public static func delete(conversationId: String, package: URL?, root: URL, deletedAt: Int64) throws {
         let id = conversationId.lowercased()
         guard isValidMarkerConversationId(id) else {
@@ -220,6 +225,9 @@ public enum ConversationDeletion {
         } else {
             target = FDConvStore.existingPackage(conversationId: id, root: root)
         }
+        if let target, FDConvStore.packageStatus(of: target) == .downloaded, try hasNewerConflictVersion(target, than: deletedAt) {
+            throw DeletionError.wentOnElsewhere(id)
+        }
         do {
             try PendingConversationEdits.remove(
                 conversationId: id,
@@ -235,6 +243,20 @@ public enum ConversationDeletion {
         // A reply kept because the package had gone (`UnwrittenRecords`) goes with the conversation.
         FDConvStore.removeReplyDrafts(conversationId: id, root: root)
         try FDConvStore.removePendingDeletion(conversationId: id, in: FDConvStore.pendingDeletionsURL(root: root))
+    }
+
+    /// Reads the conflict versions of a package, into its file: whether they brought something written after `deletedAt`.
+    /// What was in the file already does not count, the person deleted it. Throws when one cannot be read.
+    private static func hasNewerConflictVersion(_ package: URL, than deletedAt: Int64) throws -> Bool {
+        let jsonl = ConversationPackage.jsonlURL(package: package)
+        guard let versions = DataAreaRegistry.area(containing: package)?.versions,
+              !versions.conflictVersions(of: jsonl).isEmpty || !versions.conflictVersions(of: package).isEmpty
+        else { return false }
+        let known = try Set(ConversationFileContents.parse(DataAreaFiles.read(jsonl)).lines.map(\.raw))
+        try ConversationConflicts.resolve(package: package, versions: versions)
+        var merged = try ConversationFileContents.parse(DataAreaFiles.read(jsonl))
+        merged.lines.removeAll { known.contains($0.raw) }
+        return hasRecords(after: deletedAt, in: merged)
     }
 
     /// Finishes deleting a placeholder conversation (`fdconv-pending:<path>`) whose `package` and original `deletedAt`
@@ -487,6 +509,7 @@ public enum ConversationDeletion {
                 continue
             }
             if !result.cameBack.contains(id) {
+                FDConvStore.removeReplyDrafts(conversationId: id, root: root)
                 PendingConversationEdits.discardIfDeleted(
                     conversationId: id,
                     packagePath: (entry.package.isEmpty || otherAtPath) ? nil : entry.package,
