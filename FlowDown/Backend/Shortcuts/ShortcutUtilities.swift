@@ -148,7 +148,8 @@ enum ShortcutUtilities {
             if let openFailure = engine.openFailureError(domain: "ShortcutUtilities") {
                 throw openFailure
             }
-            return session.messages
+            // Copies: the caller reads them off the main thread, where a reply may be changing the live rows.
+            return session.messages.map(FDConvDisplayRows.snapshot(of:))
         }
     }
 

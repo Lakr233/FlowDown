@@ -132,8 +132,9 @@ public final class DataAreaQueue: @unchecked Sendable {
             let done = DispatchSemaphore(value: 0)
             pendingOperations.withLock { $0 += 1 }
             queue.async(qos: qos, flags: qos == .unspecified ? [] : .enforceQoS) {
-                defer { self.pendingOperations.withLock { $0 = max(0, $0 - 1) } }
                 box.run()
+                // Before the caller wakes: it must not find its own work still pending.
+                self.pendingOperations.withLock { $0 = max(0, $0 - 1) }
                 done.signal()
             }
             done.wait()
@@ -146,8 +147,10 @@ public final class DataAreaQueue: @unchecked Sendable {
         pendingOperations.withLock { $0 += 1 }
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                defer { self.pendingOperations.withLock { $0 = max(0, $0 - 1) } }
-                continuation.resume(with: Result { try work() })
+                let result = Result { try work() }
+                // Before the caller wakes, as in `wait`.
+                self.pendingOperations.withLock { $0 = max(0, $0 - 1) }
+                continuation.resume(with: result)
             }
         }
     }

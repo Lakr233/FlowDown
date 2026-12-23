@@ -129,7 +129,9 @@ struct ContinueConversationIntent: AppIntent {
             throw openFailure
         }
         var priorMessages: [ChatRequestBody.Message] = []
-        await session.buildInitialRequestMessages(&priorMessages, capabilities, contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: resolvedModelID))
+        // Copies: a reply may be streaming into the live rows on the main thread.
+        let rows = await MainActor.run { session.messages.map(FDConvDisplayRows.snapshot(of:)) }
+        await session.buildInitialRequestMessages(&priorMessages, capabilities, rows: rows, contextPlacement: ConversationSystemPromptBuilder.contextPlacement(for: resolvedModelID))
 
         let execution = try await InferenceIntentHandler.executeDetailed(
             model: effectiveModel,

@@ -973,8 +973,17 @@ struct BackgroundSyncTests {
         #expect(queue.hasPendingWork == true)
 
         release.signal()
-        _ = try? await queue.perform {}
-        #expect(queue.hasPendingWork == false)
+        // A counter lowered only after the caller wakes is stale for an instant, so one round rarely sees it.
+        var staleAfterPerform = 0
+        var staleAfterRun = 0
+        for _ in 0 ..< 20000 {
+            _ = try? await queue.perform {}
+            if queue.hasPendingWork { staleAfterPerform += 1 }
+            try? queue.run {}
+            if queue.hasPendingWork { staleAfterRun += 1 }
+        }
+        #expect(staleAfterPerform == 0)
+        #expect(staleAfterRun == 0)
     }
 
     @Test
