@@ -131,7 +131,8 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         Publishers.CombineLatest(ConversationManager.shared.conversations, ChatSelection.shared.selection)
             .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
             .ensureMainThread()
-            .sink { [weak self] _, selection in self?.reconcileSelection(selection.identifier) }
+            // What arrives here is a moment old: another conversation may have been opened since.
+            .sink { [weak self] _ in self?.reconcileSelection(ChatSelection.shared.latestSelection.identifier) }
             .store(in: &cancellables)
         // A download iCloud refused (or that recovered) turns its row's dot red (or back): the visible rows are
         // reconfigured with it.
@@ -203,7 +204,10 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         // Rows held during a listing or transition keep their selection; it is restored once the list is whole.
         guard !menuHost.isShowingContextMenu, !isHoldingRows else { return }
         Logger.ui.debugFile("ConversationSelectionView received global selection: \(identifier ?? "nil")")
-        restoreSingleSelection(identifier)
+        // The temporary id of a conversation that has arrived has no row any more, the conversation has.
+        let arrived = identifier.flatMap { ConversationManager.shared.files.arrivedConversationId(for: $0) }
+        if let arrived { ChatSelection.shared.select(arrived) }
+        restoreSingleSelection(arrived ?? identifier)
     }
 
     private func restoreSingleSelection(_ identifier: Conversation.ID?) {
@@ -254,7 +258,9 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
         // reordered); an empty list shows the loading indicator. Either way it is filled in place once ready,
         // without spuriously auto-creating a placeholder conversation.
         let isListing = ConversationManager.shared.isListingConversationFiles
-        let isTransitioning = DataAreaSwitchCoordinator.shared.isTransitioning
+        // An empty list also waits for what is being moved into it.
+        let isEmpty = ConversationManager.shared.conversations.value.isEmpty
+        let isTransitioning = isEmpty ? DataAreaSwitchCoordinator.shared.isTransitioning : DataAreaSwitchCoordinator.shared.isReplacingArea
         if isListing || isTransitioning {
             switch Self.listRefresh(isBusy: true, displayedCount: dataSource.snapshot().numberOfItems) {
             case .holdRows:
@@ -274,10 +280,15 @@ class ConversationSelectionView: UIView, UITableViewDelegate, UITableViewDragDel
             }
             if isTransitioning, !waitingForTransition {
                 waitingForTransition = true
-                DataAreaSwitchCoordinator.shared.whenTransitionFinished { [weak self] in
+                let refresh: @MainActor @Sendable () -> Void = { [weak self] in
                     guard let self else { return }
                     waitingForTransition = false
                     reconcileSelection(ChatSelection.shared.latestSelection.identifier)
+                }
+                if isEmpty {
+                    DataAreaSwitchCoordinator.shared.whenTransitionFinished(refresh)
+                } else {
+                    DataAreaSwitchCoordinator.shared.whenAreaReplaced(refresh)
                 }
             }
             return

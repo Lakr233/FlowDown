@@ -66,7 +66,7 @@ extension ConversationManager {
         if let openFailure = session.engine?.openFailureError(domain: "ConversationManager") {
             return completion(.failure(openFailure))
         }
-        let messages = session.messages.map { m in
+        let messages = session.conversationMessages.map { m in
             let role = m.role.rawValue.capitalized
             let date = m.creation.formatted(date: .abbreviated, time: .omitted)
             return exportFormat == .plainText

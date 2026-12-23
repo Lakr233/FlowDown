@@ -15,8 +15,6 @@ final class MCPDataAreaBox: @unchecked Sendable {
         let canFullPurge: Bool
         /// Lowercased objectIds explicitly confirmed on disk in `Deleted/*.fdmcp` (excludes unconfirmed local deletes).
         let deletedLowerIds: Set<String>
-        /// Lowercased objectIds whose local delete is still in flight on disk (protected from premature full purge).
-        let inFlightLocalDeleteLowerIds: Set<String>
     }
 
     private struct State {
@@ -90,6 +88,19 @@ final class MCPDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// Whether adopting `result` would change nothing.
+    func holds(_ result: SmallFileLoadResult<MCPServerFile>, areaRootPath: String) -> Bool {
+        let files = Dictionary(
+            result.items.filter { !result.deletedIds.contains($0.objectId.lowercased()) }.map { ($0.objectId.lowercased(), $0) },
+            uniquingKeysWith: { $1 },
+        )
+        return state.withLock { s in
+            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.pendingWriteGeneration.isEmpty, s.localDeletedIds.isEmpty else { return false }
+            return s.files == files && s.remoteDeletedIds == result.deletedIds && s.unreadableFiles == result.unreadableFiles
+                && s.downloadingFiles == result.downloadingFiles
+        }
+    }
+
     func adoptLoad(_ result: SmallFileLoadResult<MCPServerFile>, areaRootPath: String) {
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
@@ -127,25 +138,13 @@ final class MCPDataAreaBox: @unchecked Sendable {
     func purgeReadiness(forAreaPath areaRootPath: String?) -> PurgeReadiness {
         state.withLock { s in
             guard let areaRootPath, s.areaRootPath == areaRootPath else {
-                return PurgeReadiness(canFullPurge: false, deletedLowerIds: [], inFlightLocalDeleteLowerIds: [])
+                return PurgeReadiness(canFullPurge: false, deletedLowerIds: [])
             }
             let ready = s.hasCompletedInitialLoad && s.downloadingFiles.isEmpty
             return PurgeReadiness(
                 canFullPurge: ready,
                 deletedLowerIds: s.remoteDeletedIds,
-                inFlightLocalDeleteLowerIds: s.localDeletedIds,
             )
-        }
-    }
-
-    /// Re-validates full-purge readiness inside `purgeOrphanedAuthorization`'s off-main task so delayed tasks never
-    /// wipe newly created servers or servers whose disk delete is still in flight (and might fail and roll back).
-    func liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath areaRootPath: String) -> Set<String>? {
-        state.withLock { s in
-            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.downloadingFiles.isEmpty else {
-                return nil
-            }
-            return Set(s.files.keys).union(s.localDeletedIds)
         }
     }
 
@@ -206,6 +205,11 @@ final class MCPDataAreaBox: @unchecked Sendable {
             s.pendingWriteGeneration[key] = token
             return token
         }
+    }
+
+    /// For a write that is done, as `CloudModelDataAreaBox` does it: a load from before the write may still be on its way.
+    func clearPendingWriteAfterEarlierLoads(id: String, generation: Int) {
+        DispatchQueue.main.async { self.clearPendingWrite(id: id, generation: generation) }
     }
 
     func clearPendingWrite(id: String, generation: Int) {
@@ -286,6 +290,18 @@ extension MCPService {
         purgeOrphanedEnabledStates()
         secretStateChangedPublisher.send(())
         LaunchLoadCoordinator.shared.finish(.tools)
+    }
+
+    /// Whether the servers published are what `result` and the Keychain say now: each header is read once, off the main
+    /// thread.
+    func shows(_ result: SmallFileLoadResult<MCPServerFile>, for area: any DataArea) -> Bool {
+        guard mcpDataArea.holds(result, areaRootPath: area.rootURL.standardizedFileURL.path) else { return false }
+        let store = secretStore
+        let shown = Dictionary(servers.value.map { ($0.objectId.lowercased(), $0) }, uniquingKeysWith: { $1 })
+        return result.items.allSatisfy { item in
+            let key = item.objectId.lowercased()
+            return result.deletedIds.contains(key) || shown[key]?.header == store.readMCPHeader(for: item.objectId) ?? ""
+        }
     }
 
     /// Re-reads Keychain live on app foreground so newly synced headers clear missing-secret notices immediately.
@@ -492,7 +508,7 @@ extension MCPService {
         }
         let weakService = WeakMCPService(self)
         DataAreaQueue.smallFiles(.mcp).enqueue {
-            defer { box.clearPendingWrite(id: serverId, generation: writeGen) }
+            defer { box.clearPendingWriteAfterEarlierLoads(id: serverId, generation: writeGen) }
             let targetArea: (any DataArea)? = capturedArea ?? (try? FDConvSession.packageRoot()).flatMap {
                 DataAreaRegistry.area(containing: $0)
             }

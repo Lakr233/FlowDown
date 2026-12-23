@@ -18,22 +18,26 @@ enum ShortcutEnvironmentGuard {
 @MainActor
 final class ShortcutPendingSendCoordinator {
     static let shared = ShortcutPendingSendCoordinator()
-    private(set) var pendingConversationID: Conversation.ID?
+    /// More than one when a send waits for a photo and another conversation is asked to send meanwhile.
+    private var pendingConversationIDs: [Conversation.ID] = []
+    var pendingConversationID: Conversation.ID? { pendingConversationIDs.last }
 
     private init() {}
 
     func markPendingSend(for conversationID: Conversation.ID) {
-        pendingConversationID = conversationID
+        pendingConversationIDs.removeAll { $0 == conversationID }
+        pendingConversationIDs.append(conversationID)
         NotificationCenter.default.post(name: NSNotification.Name("TriggerSendMessage"), object: conversationID)
     }
 
+    @discardableResult
     func consumePendingSend(for conversationID: Conversation.ID) -> Bool {
-        guard pendingConversationID == conversationID else { return false }
-        pendingConversationID = nil
+        guard let index = pendingConversationIDs.firstIndex(of: conversationID) else { return false }
+        pendingConversationIDs.remove(at: index)
         return true
     }
 
-    func reset() { pendingConversationID = nil }
+    func reset() { pendingConversationIDs = [] }
 }
 
 enum ShortcutFileReader {
@@ -149,7 +153,7 @@ enum ShortcutUtilities {
                 throw openFailure
             }
             // Copies: the caller reads them off the main thread, where a reply may be changing the live rows.
-            return session.messages.map(FDConvDisplayRows.snapshot(of:))
+            return session.conversationMessages.map(FDConvDisplayRows.snapshot(of:))
         }
     }
 

@@ -329,6 +329,10 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
     func load(_ conv: Conversation.ID?) {
         Logger.ui.debugFile("load called with conversation: \(conv ?? "-1")")
+        // Not sent on a later visit. The one a Shortcut opens to send in is kept, also when it is open already.
+        if let left = chatView.conversationIdentifier, left != conv {
+            ShortcutPendingSendCoordinator.shared.consumePendingSend(for: left)
+        }
         chatView.prepareForReuse()
         guard let identifier = conv else { return }
         chatView.use(conversation: identifier)
@@ -606,7 +610,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             return
         }
         let session = ConversationSessionManager.shared.session(for: conversationID)
-        let modelID = ModelManager.ModelIdentifier.defaultModelForConversation
+        let modelID = ModelManager.ModelIdentifier.availableDefaultModel
         guard !modelID.isEmpty else {
             showErrorAlert(title: "No Model Available", message: "Please add some models to use. You can choose to download models, or use cloud model from well known service providers.") {
                 let setting = SettingController()
@@ -716,6 +720,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
         if MigrationFlow.isPresenting {
             hasPresentedLaunchMigration = true
+            // The page of "Migrate Data" is there already, and that tap was the "Continue" the launch waits for.
+            if entry == .intro { DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration() }
             clearPendingLaunchMigration()
             return
         }

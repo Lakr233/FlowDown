@@ -15595,6 +15595,12 @@
             "state" : "translated",
             "value" : "错误"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "錯誤"
+          }
         }
       }
     },
@@ -37003,6 +37009,12 @@
             "state" : "translated",
             "value" : "替换"
           }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取代"
+          }
         }
       }
     },
@@ -55941,6 +55953,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "允许"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允許"
           }
         }
       }
@@ -76302,6 +76320,890 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在回覆"
+          }
+        }
+      }
+    },
+    "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Endpunkt wurde außerhalb von FlowDown geändert. Bestätigen Sie ihn, bevor Ihr API-Schlüssel gesendet wird."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model endpoint changed outside FlowDown. Confirm the new endpoint before sending your API key."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El endpoint del modelo se cambió fuera de FlowDown. Confírmalo antes de enviar tu clave API."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le point d’accès du modèle a été modifié hors de FlowDown. Confirmez-le avant d’envoyer votre clé API."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデルのエンドポイントが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델 엔드포인트가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的推理端点在浮望以外被改过，请先确认，再发送 API 密钥。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的推理端點在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+          }
+        }
+      }
+    },
+    "Model list address changed outside FlowDown. Confirm the new address before sending your API key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Adresse der Modellliste wurde außerhalb von FlowDown geändert. Bestätigen Sie sie, bevor Ihr API-Schlüssel gesendet wird."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model list address changed outside FlowDown. Confirm the new address before sending your API key."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dirección de la lista de modelos se cambió fuera de FlowDown. Confírmala antes de enviar tu clave API."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse de la liste des modèles a été modifiée hors de FlowDown. Confirmez-la avant d’envoyer votre clé API."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデル一覧のアドレスが FlowDown の外で変更されました。API キーを送る前に確認してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모델 목록 주소가 FlowDown 밖에서 변경되었습니다. API 키를 보내기 전에 확인해 주세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的模型列表地址在浮望以外被改过，请先确认，再发送 API 密钥。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的模型列表位址在浮望以外被改過，請先確認，再傳送 API 金鑰。"
+          }
+        }
+      }
+    },
+    "Send API Key to the New Address?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel an die neue Adresse senden?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send API Key to the New Address?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Enviar la clave API a la nueva dirección?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoyer la clé API à la nouvelle adresse ?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新しいアドレスに API キーを送りますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "새 주소로 API 키를 보낼까요?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "把 API 密钥发到新地址？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將 API 金鑰傳送到新位址？"
+          }
+        }
+      }
+    },
+    "Your choice could not be saved. Please try again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ihre Auswahl konnte nicht gesichert werden. Bitte versuchen Sie es erneut."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your choice could not be saved. Please try again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo guardar tu elección. Inténtalo de nuevo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Votre choix n’a pas pu être enregistré. Veuillez réessayer."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選択を保存できませんでした。もう一度お試しください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택을 저장하지 못했습니다. 다시 시도해 주세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没能保存你的选择，请再试一次。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能儲存你的選擇，請再試一次。"
+          }
+        }
+      }
+    },
+    "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Inferenz-Endpunkt dieses Modells wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El endpoint de inferencia de este modelo se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le point d’accès d’inférence de ce modèle a été modifié hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルの推論エンドポイントが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델의 추론 엔드포인트가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的推理端点在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的推理端點在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+          }
+        }
+      }
+    },
+    "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Adresse, von der dieses Modell seine Modellliste lädt, wurde außerhalb von FlowDown geändert.\n\nVorher: %@\nJetzt: %@\n\nIhr API-Schlüssel wird nur dorthin gesendet, wenn Sie es erlauben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: %@\nNow: %@\n\nYour API key is sent there only if you allow it."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dirección de la que este modelo obtiene su lista de modelos se cambió fuera de FlowDown.\n\nAntes: %@\nAhora: %@\n\nTu clave API solo se enviará allí si lo permites."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse d’où ce modèle obtient sa liste de modèles a été modifiée hors de FlowDown.\n\nAvant : %@\nMaintenant : %@\n\nVotre clé API n’y est envoyée que si vous l’autorisez."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このモデルがモデル一覧を取得するアドレスが FlowDown の外で変更されました。\n\n変更前：%@\n変更後：%@\n\n許可した場合にのみ、API キーがそこに送られます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 모델이 모델 목록을 가져오는 주소가 FlowDown 밖에서 변경되었습니다.\n\n이전: %@\n현재: %@\n\n허용한 경우에만 API 키를 그곳으로 보냅니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个模型的模型列表地址在浮望以外被改过。\n\n原来：%@\n现在：%@\n\n只有你允许，浮望才会把 API 密钥发过去。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個模型的模型列表位址在浮望以外被改過。\n\n原來：%@\n現在：%@\n\n只有你允許，浮望才會把 API 金鑰傳過去。"
+          }
+        }
+      }
+    },
+    "The reply reached the length limit and stopped here." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The reply reached the length limit and stopped here."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回复已达到长度上限，后面的内容没有生成。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回覆已達到長度上限，後面的內容沒有產生。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返信が長さの上限に達したため、ここで終了しました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "응답이 길이 제한에 도달하여 여기에서 중지되었습니다."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La réponse a atteint la limite de longueur et s’arrête ici."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Antwort hat die Längenbegrenzung erreicht und endet hier."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La respuesta alcanzó el límite de longitud y se detuvo aquí."
+          }
+        }
+      }
+    },
+    "Replace Your Draft?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Replace Your Draft?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "替换还没发出的内容？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取代還沒送出的內容？"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下書きを置き換えますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "초안을 교체할까요?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remplacer votre brouillon ?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entwurf ersetzen?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Reemplazar el borrador?"
+          }
+        }
+      }
+    },
+    "The text and attachments you haven't sent will be removed." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The text and attachments you haven't sent will be removed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入框里的文字和附件会被清除。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "輸入框裡的文字和附件會被清除。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未送信のテキストと添付ファイルは削除されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "보내지 않은 텍스트와 첨부 파일이 삭제됩니다."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le texte et les pièces jointes non envoyés seront supprimés."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der nicht gesendete Text und die Anhänge werden entfernt."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se eliminarán el texto y los archivos adjuntos sin enviar."
+          }
+        }
+      }
+    },
+    "Discard Changes?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discard Changes?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放弃修改？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放棄修改？"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更を破棄しますか？"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항을 버릴까요?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignorer les modifications ?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungen verwerfen?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Descartar los cambios?"
+          }
+        }
+      }
+    },
+    "Your changes to this template haven't been saved." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your changes to this template haven't been saved."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "对这个模板的修改还没保存。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "對這個範本的修改還沒儲存。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このテンプレートの変更はまだ保存されていません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 템플릿의 변경 사항이 아직 저장되지 않았습니다."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les modifications de ce modèle ne sont pas enregistrées."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Änderungen an dieser Vorlage wurden noch nicht gesichert."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los cambios de esta plantilla aún no se han guardado."
+          }
+        }
+      }
+    },
+    "Discard Changes" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discard Changes"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放弃修改"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放棄修改"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "変更を破棄"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항 버리기"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignorer les modifications"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungen verwerfen"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Descartar cambios"
+          }
+        }
+      }
+    },
+    "Keep Editing" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Editing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续编辑"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "繼續編輯"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "編集を続ける"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "계속 편집"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuer la modification"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Weiter bearbeiten"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seguir editando"
+          }
+        }
+      }
+    },
+    "This reply hasn't been saved yet: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This reply hasn't been saved yet: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这条回复还没保存：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這則回覆還沒儲存：%@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この返信はまだ保存されていません：%@"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 응답이 아직 저장되지 않았습니다: %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette réponse n’est pas encore enregistrée : %@"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Antwort wurde noch nicht gesichert: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta respuesta aún no se ha guardado: %@"
+          }
+        }
+      }
+    },
+    "Update FlowDown on your other devices too. New content on devices running earlier versions appears here only after they're updated." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update FlowDown on your other devices too. New content on devices running earlier versions appears here only after they're updated."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请把其他设备上的浮望也更新。旧版本设备上的新内容，要等那台设备更新后才会出现在这里。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請把其他裝置上的浮望也更新。舊版本裝置上的新內容，要等那部裝置更新後才會出現在這裡。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほかのデバイスのFlowDownもアップデートしてください。以前のバージョンを使用しているデバイスの新しい内容は、アップデート後にここに表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다른 기기의 FlowDown도 업데이트하세요. 이전 버전을 사용하는 기기의 새 콘텐츠는 업데이트한 후에 여기에 표시됩니다."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mettez aussi à jour FlowDown sur vos autres appareils. Le nouveau contenu des appareils utilisant une version antérieure n’apparaît ici qu’après leur mise à jour."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aktualisieren Sie FlowDown auch auf Ihren anderen Geräten. Neue Inhalte von Geräten mit älteren Versionen erscheinen hier erst nach deren Aktualisierung."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Actualiza también FlowDown en tus otros dispositivos. El contenido nuevo de los dispositivos con versiones anteriores aparecerá aquí cuando se actualicen."
+          }
+        }
+      }
+    },
+    "The old data still has 1 conversation that is not in this version. It can't be recovered after this." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data still has 1 conversation that is not in this version. It can't be recovered after this."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧数据里还有 1 个对话是当前版本里没有的，删除后无法找回。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版資料裡還有 1 個對話是目前版本裡沒有的，刪除後無法復原。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータには、現在のバージョンにない会話がまだ 1 件あります。削除すると元に戻せません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터에는 현재 버전에 없는 대화가 아직 1개 있습니다. 삭제하면 복구할 수 없습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In den alten Daten gibt es noch 1 Unterhaltung, die in dieser Version nicht vorhanden ist. Sie lässt sich danach nicht wiederherstellen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos antiguos aún tienen 1 conversación que no está en esta versión. Después no se podrá recuperar."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données contiennent encore 1 conversation absente de cette version. Elle ne pourra plus être récupérée ensuite."
+          }
+        }
+      }
+    },
+    "The old data still has %lld conversations that are not in this version. They can't be recovered after this." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The old data still has %lld conversations that are not in this version. They can't be recovered after this."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧数据里还有 %lld 个对话是当前版本里没有的，删除后无法找回。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "舊版資料裡還有 %lld 個對話是目前版本裡沒有的，刪除後無法復原。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "古いデータには、現在のバージョンにない会話がまだ %lld 件あります。削除すると元に戻せません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 데이터에는 현재 버전에 없는 대화가 아직 %lld개 있습니다. 삭제하면 복구할 수 없습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In den alten Daten gibt es noch %lld Unterhaltungen, die in dieser Version nicht vorhanden sind. Sie lassen sich danach nicht wiederherstellen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos antiguos aún tienen %lld conversaciones que no están en esta versión. Después no se podrán recuperar."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les anciennes données contiennent encore %lld conversations absentes de cette version. Elles ne pourront plus être récupérées ensuite."
           }
         }
       }

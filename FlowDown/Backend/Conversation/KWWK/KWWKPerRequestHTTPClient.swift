@@ -22,15 +22,16 @@ struct KWWKPerRequestHTTPClient: HTTPClient {
         self.opened = opened
     }
 
-    /// Today's streaming session (`EventSource.DataTask.events()`, `EventSource`'s 300 s): the default configuration
-    /// (system proxy, cellular allowed, the shared cookie storage, credential storage and cache, as today), the same
-    /// three headers (a request's own header wins over them, as today), and 300 s both for the request (no byte for that
-    /// long) and for the whole of it (a reply streaming for longer ends with a timeout, as today's does).
+    /// Today's streaming session (`EventSource.DataTask.events()`): the default configuration (system proxy, cellular
+    /// allowed, the shared cookie storage, credential storage and cache, as today), the same three headers (a request's
+    /// own header wins over them, as today), and `ModelManager.streamingTimeout`, as the app's other streaming requests,
+    /// both for the request (no byte for that long) and for the whole of it (a reply streaming for longer ends with a
+    /// timeout).
     static func configuration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.default
         configuration.httpAdditionalHeaders = ["Accept": "text/event-stream", "Cache-Control": "no-store", "Last-Event-ID": ""]
-        configuration.timeoutIntervalForRequest = 300
-        configuration.timeoutIntervalForResource = 300
+        configuration.timeoutIntervalForRequest = ModelManager.streamingTimeout
+        configuration.timeoutIntervalForResource = ModelManager.streamingTimeout
         return configuration
     }
 

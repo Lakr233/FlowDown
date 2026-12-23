@@ -395,6 +395,65 @@ public enum CloudModelSecretSanitizer {
         return "\(rawScheme)://\(host)"
     }
 
+    /// `model_list_endpoint` as it is asked: `$INFERENCE_ENDPOINT$` stands for the endpoint.
+    public static func expandedModelListEndpoint(_ modelListEndpoint: String, endpoint: String) -> String {
+        modelListEndpoint.replacingOccurrences(of: "$INFERENCE_ENDPOINT$", with: endpoint)
+    }
+
+    static func modelListOrigin(of file: CloudModelFile) -> String? {
+        normalizedEndpointOrigin(of: expandedModelListEndpoint(file.model_list_endpoint, endpoint: file.endpoint))
+    }
+
+    /// The origin to trust for the model list. One that follows the endpoint, or no list at all, is bound to the endpoint's.
+    public static func trustedModelListOrigin(of file: CloudModelFile, endpointOrigin: String?) -> String? {
+        let actual = modelListOrigin(of: file)
+        return actual == nil || actual == normalizedEndpointOrigin(of: file.endpoint) ? endpointOrigin : actual
+    }
+
+    /// An address in `file` that is not on the server the credentials are bound to.
+    public struct OriginMismatch: Equatable, Sendable {
+        public enum Address: Equatable, Sendable { case endpoint, modelList }
+
+        public let address: Address
+        public let expectedOrigin: String
+        public let actualOrigin: String?
+    }
+
+    /// The first address the credentials must not be sent to before the person agrees: the endpoint, then the model list.
+    public static func originMismatch(of file: CloudModelFile, secret: CloudModelSecret?) -> OriginMismatch? {
+        guard let secret, secret.expectsSecret else { return nil }
+        let endpoint = normalizedEndpointOrigin(of: file.endpoint)
+        if let bound = trimmedOrigin(secret.boundEndpointOrigin), bound != endpoint {
+            return OriginMismatch(address: .endpoint, expectedOrigin: bound, actualOrigin: endpoint)
+        }
+        // Without an address nothing is sent, so there is nothing to ask.
+        if let bound = trimmedOrigin(secret.boundModelListOrigin), let list = modelListOrigin(of: file), bound != list {
+            return OriginMismatch(address: .modelList, expectedOrigin: bound, actualOrigin: list)
+        }
+        return nil
+    }
+
+    /// Binds the credentials to the address the person was asked about, and to nothing else: another address on yet another
+    /// server is asked about next.
+    public static func confirmingOrigin(of file: CloudModelFile, secret: CloudModelSecret) -> CloudModelSecret {
+        var secret = secret
+        let endpoint = normalizedEndpointOrigin(of: file.endpoint)
+        switch originMismatch(of: file, secret: secret)?.address {
+        case .endpoint:
+            secret.boundEndpointOrigin = endpoint
+            if modelListOrigin(of: file) == endpoint { secret.boundModelListOrigin = endpoint }
+        case .modelList:
+            secret.boundModelListOrigin = modelListOrigin(of: file)
+        case nil:
+            break
+        }
+        return secret
+    }
+
+    private static func trimmedOrigin(_ origin: String?) -> String? {
+        origin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmptyLocal
+    }
+
     /// Case-insensitive detector for credential parameter / JSON key names (handles snake_case, kebab-case, camelCase).
     public static func isCredentialKey(_ key: String) -> Bool {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -424,7 +483,7 @@ public enum CloudModelSecretSanitizer {
 
     /// Extracts all secrets from `file` into an updated `CloudModelSecret` and returns a clean `CloudModelFile`.
     ///
-    /// - When `isInAppEdit` is `true`, updates `boundEndpointOrigin` to the current endpoint origin and treats `file`'s
+    /// - When `isInAppEdit` is `true`, updates `boundEndpointOrigin` and `boundModelListOrigin` to the current origins and treats `file`'s
     ///   credential fields as authoritative (removing credentials cleared in-app).
     /// - When `isInAppEdit` is `false`, preserves existing Keychain secrets not present in `file`, trusts the current
     ///   endpoint origin once when `boundEndpointOrigin == nil`, and flags `endpointOriginChanged = true` without
@@ -500,10 +559,8 @@ public enum CloudModelSecretSanitizer {
 
         // 6. Endpoint-origin binding.
         let currentOrigin = normalizedEndpointOrigin(of: cleaned.endpoint)
-        let existingBoundOrigin = existingSecret?.boundEndpointOrigin?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .nilIfEmptyLocal
+        let existingBoundOrigin = trimmedOrigin(existingSecret?.boundEndpointOrigin)
+        let existingBoundListOrigin = trimmedOrigin(existingSecret?.boundModelListOrigin)
 
         var candidateSecret = CloudModelSecret(
             token: resolvedToken,
@@ -516,28 +573,17 @@ public enum CloudModelSecretSanitizer {
             boundEndpointOrigin: nil,
         )
 
-        let endpointOriginChanged: Bool
-        if isInAppEdit {
-            if candidateSecret.expectsSecret {
-                candidateSecret.boundEndpointOrigin = currentOrigin
-            } else {
-                candidateSecret.boundEndpointOrigin = nil
-            }
-            endpointOriginChanged = false
-        } else {
-            if candidateSecret.expectsSecret {
-                if let existingBoundOrigin {
-                    candidateSecret.boundEndpointOrigin = existingBoundOrigin
-                    endpointOriginChanged = (existingBoundOrigin != currentOrigin)
-                } else {
-                    candidateSecret.boundEndpointOrigin = currentOrigin
-                    endpointOriginChanged = false
-                }
-            } else {
-                candidateSecret.boundEndpointOrigin = existingBoundOrigin
-                endpointOriginChanged = false
-            }
+        if candidateSecret.expectsSecret {
+            // Bound by an edit in the app, otherwise trusted once and kept.
+            let boundOrigin = isInAppEdit ? currentOrigin : existingBoundOrigin ?? currentOrigin
+            candidateSecret.boundEndpointOrigin = boundOrigin
+            candidateSecret.boundModelListOrigin = (isInAppEdit ? nil : existingBoundListOrigin)
+                ?? trustedModelListOrigin(of: cleaned, endpointOrigin: boundOrigin)
+        } else if !isInAppEdit {
+            candidateSecret.boundEndpointOrigin = existingBoundOrigin
+            candidateSecret.boundModelListOrigin = existingBoundListOrigin
         }
+        let mismatch = originMismatch(of: cleaned, secret: candidateSecret)
 
         let finalSecret: CloudModelSecret? = candidateSecret.isEmpty ? nil : candidateSecret
 
@@ -566,40 +612,25 @@ public enum CloudModelSecretSanitizer {
             file: cleaned,
             secret: finalSecret,
             didExtractSecrets: didExtractSecrets,
-            endpointOriginChanged: endpointOriginChanged,
+            endpointOriginChanged: mismatch != nil,
             secretChanged: secretChanged,
-            expectedOrigin: existingBoundOrigin,
-            actualOrigin: currentOrigin,
+            expectedOrigin: mismatch?.expectedOrigin ?? existingBoundOrigin,
+            actualOrigin: mismatch?.actualOrigin ?? currentOrigin,
             hasUnsanitizableContent: hasUnsanitizableContent,
         )
     }
 
     /// Restores Keychain credentials into a runtime `CloudModel`.
-    /// When `secret?.boundEndpointOrigin` is present and differs from `file.endpoint`'s origin (and `!allowUnboundOrigin`
-    /// and `secret.expectsSecret`), returns `originMismatch == true` WITHOUT attaching Keychain credentials.
+    /// When the endpoint or the model list is not on the origin bound for it (and `!allowUnboundOrigin`), returns `originMismatch == true` WITHOUT attaching Keychain credentials.
     public static func restore(
         file: CloudModelFile,
         secret: CloudModelSecret?,
         allowUnboundOrigin: Bool = false,
     ) -> RestoredResult {
         let actualOrigin = normalizedEndpointOrigin(of: file.endpoint)
-        let expectedOrigin = secret?.boundEndpointOrigin?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .nilIfEmptyLocal
+        let expectedOrigin = trimmedOrigin(secret?.boundEndpointOrigin)
 
-        let hasOriginMismatch: Bool = if !allowUnboundOrigin,
-                                         let secret,
-                                         secret.expectsSecret,
-                                         let expectedOrigin,
-                                         expectedOrigin != actualOrigin
-        {
-            true
-        } else {
-            false
-        }
-
-        if hasOriginMismatch {
+        if !allowUnboundOrigin, let mismatch = originMismatch(of: file, secret: secret) {
             let unhydrated = CloudModel(
                 deviceId: file.deviceId,
                 objectId: file.objectId,
@@ -621,8 +652,8 @@ public enum CloudModelSecretSanitizer {
             return RestoredResult(
                 model: unhydrated,
                 originMismatch: true,
-                expectedOrigin: expectedOrigin,
-                actualOrigin: actualOrigin,
+                expectedOrigin: mismatch.expectedOrigin,
+                actualOrigin: mismatch.actualOrigin,
             )
         }
 
@@ -704,9 +735,10 @@ public enum CloudModelSecretSanitizer {
             guard let dict = rawHeaders as? [String: Any] else { return true }
             if !dict.isEmpty { return true }
         }
-        // Reject stray top-level credential keys hand-added outside the schema.
-        for (key, value) in rawDictionary where !validModelCodingKeys.contains(key) {
-            if isCredentialKey(key), hasNonPlaceholderSecretValue(value) {
+        // Reject stray credential keys hand-added outside the schema, at any depth.
+        for (key, value) in rawDictionary {
+            let isStray = !validModelCodingKeys.contains(key)
+            if hasStrayCredential(in: value, underCredentialKey: isStray && isCredentialKey(key)) {
                 return true
             }
         }
@@ -840,6 +872,16 @@ public enum CloudModelSecretSanitizer {
             return arr.contains { hasNonPlaceholderSecretValue($0) }
         }
         return false
+    }
+
+    private static func hasStrayCredential(in value: Any, underCredentialKey: Bool) -> Bool {
+        if let dict = value as? [String: Any] {
+            return dict.contains { hasStrayCredential(in: $0.value, underCredentialKey: underCredentialKey || isCredentialKey($0.key)) }
+        }
+        if let array = value as? [Any] {
+            return array.contains { hasStrayCredential(in: $0, underCredentialKey: underCredentialKey) }
+        }
+        return underCredentialKey && hasNonPlaceholderSecretValue(value)
     }
 
     private static func fragmentHasCredentialParams(_ fragment: String) -> Bool {

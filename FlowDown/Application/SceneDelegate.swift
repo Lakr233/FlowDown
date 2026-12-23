@@ -68,7 +68,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             guard !RecoveryMode.isActivated else { return }
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(200))
-                if UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).isEmpty { exit(0) }
+                if UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).isEmpty { saveDraftsThenExit { exit(0) } }
             }
         #endif
     }

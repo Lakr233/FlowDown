@@ -27,7 +27,8 @@ enum LegacyZoneFetchOutcome: Sendable {
 /// Runs one legacy pull over its stage: continues from the saved checkpoint, stages every batch before moving its token,
 /// and returns the complete history once every zone was read to its end.
 struct LegacyPullRunner {
-    /// Launches that may stop at a batch with undeliverable records before the pull goes on without them.
+    /// Launches, and taps of the person, that may stop at a batch with undeliverable records before the pull goes on without
+    /// them.
     static let maxIncompleteAttempts = 3
 
     let zoneNames: [String]
@@ -39,9 +40,12 @@ struct LegacyPullRunner {
     /// CloudKit users whose history was merged before.
     var completedAccounts: Set<String> = []
     var onFetching: @Sendable (Bool) -> Void = { _ in }
+    /// False when the app goes on by itself: coming back to it a few times would use up every attempt.
+    var countsIncompleteAttempt = true
+    var clock = LegacyPullClock.shared
 
     func run() async -> LegacyCloudKitPullResult {
-        let startedAt = Date()
+        let startedAt = clock.now
         // The account comes first: saved batches of somebody else must never be merged here, finished ones included. When it
         // cannot be verified, everything stays as it is for the next launch.
         let account: String
@@ -92,10 +96,10 @@ struct LegacyPullRunner {
     }
 
     private func fetch(zone name: String, into stage: LegacyPullStage, account: String, startedAt: Date) async throws -> String? {
-        var lastProgress = Date()
+        var lastProgress = clock.now
         while !stage.zone(name).finished {
             if Task.isCancelled { return "Cancelled" }
-            let now = Date()
+            let now = clock.now
             if policy.shouldGiveUp(startedAt: startedAt, lastActivity: lastProgress, now: now) {
                 Logger.syncEngine.infoFile(
                     "[MigrationPull] giving up after \(Int(now.timeIntervalSince(startedAt))) s (idle \(Int(now.timeIntervalSince(lastProgress))) s)",
@@ -122,7 +126,7 @@ struct LegacyPullRunner {
             switch outcome {
             case let .batch(batch, nextToken, moreComing, undelivered):
                 if !undelivered.isEmpty {
-                    let attempt = try stage.countIncompleteAttempt(zone: name)
+                    let attempt = try countsIncompleteAttempt ? stage.countIncompleteAttempt(zone: name) : stage.zone(name).incompleteAttempts
                     Logger.syncEngine.errorFile(
                         "[MigrationPull] zone \(name): iCloud could not deliver \(undelivered.count) record(s), attempt \(attempt) of \(Self.maxIncompleteAttempts): \(undelivered.prefix(20).joined(separator: ", "))",
                     )
@@ -130,7 +134,7 @@ struct LegacyPullRunner {
                     if attempt < Self.maxIncompleteAttempts { return "iCloud could not deliver every record." }
                 }
                 try stage.append(batch, zone: name, token: nextToken, finished: !moreComing, skipped: undelivered.count)
-                lastProgress = Date()
+                lastProgress = clock.now
                 let zone = stage.zone(name)
                 Logger.syncEngine.infoFile(
                     "[MigrationPull] batch: zone \(name), \(batch.records.count) record(s), \(batch.deletedRecordNames.count) deletion(s), zone total \(zone.records)/\(zone.deletions)\(moreComing ? "" : ", end of zone")",
@@ -142,9 +146,9 @@ struct LegacyPullRunner {
                 guard token != nil else { return "iCloud change token expired." }
                 Logger.syncEngine.infoFile("[MigrationPull] zone \(name): change token expired; reading the zone from its beginning")
                 try stage.restart(zone: name)
-                lastProgress = Date()
+                lastProgress = clock.now
             case let .busy(delay):
-                guard Date().addingTimeInterval(delay).timeIntervalSince(lastProgress) < policy.inactivityTimeout else {
+                guard clock.now.addingTimeInterval(delay).timeIntervalSince(lastProgress) < policy.inactivityTimeout else {
                     return "iCloud is busy."
                 }
                 try? await Task.sleep(nanoseconds: UInt64(max(delay, 0.1) * 1_000_000_000))
@@ -162,7 +166,7 @@ struct LegacyPullRunner {
 
     private func logEnd(_ how: String, stage: LegacyPullStage, startedAt: Date) {
         Logger.syncEngine.infoFile(
-            "[MigrationPull] end: \(how), \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, \(totals(stage))",
+            "[MigrationPull] end: \(how), \(String(format: "%.1f", clock.now.timeIntervalSince(startedAt))) s, \(totals(stage))",
         )
     }
 }

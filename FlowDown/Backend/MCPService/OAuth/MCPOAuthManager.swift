@@ -70,6 +70,8 @@ final class MCPOAuthManager: @unchecked Sendable {
     func hasTokens(for server: ModelContextServer) -> Bool {
         URL(string: server.endpoint).map { store.tokens(for: server.id)?.matches(endpoint: $0) == true } ?? false
     }
+    /// Tokens stay stored after a refusal that can pass: such a server still needs a sign-in.
+    func isSignedIn(_ server: ModelContextServer) -> Bool { hasTokens(for: server) && !state(for: server.id).needsSignIn }
     func manualClient(for server: ModelContextServer) -> MCPOAuthClientRecord? {
         guard let record = store.client(for: server.id), record.source == .manual, record.endpoint == server.endpoint else { return nil }
         return record
@@ -87,10 +89,11 @@ final class MCPOAuthManager: @unchecked Sendable {
                    current.accessToken != stale.accessToken, !current.isExpired()
                 { return current }
                 guard let client = store.client(for: serverID), client.endpoint == endpoint.absoluteString, client.clientID == stale.clientID else {
-                    throw MCPOAuthHTTPClient.TokenRejected(status: 400, message: "invalid_client")
+                    throw MCPOAuthError.tokenRequestFailed("client registration is not in the Keychain")
                 }
                 let refreshed = try await http.refresh(stale, endpoint: endpoint, client: client)
                 store.setTokens(refreshed, for: serverID)
+                if self.state(for: serverID).needsSignIn { setState(.signedIn, for: serverID) }
                 return refreshed
             }
             state.refreshFlights[serverID] = task
@@ -250,7 +253,7 @@ final class MCPOAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
                 do {
                     _ = try await manager.refreshTokens(serverID: serverID, endpoint: endpoint, replacing: record)
                     return true
-                } catch is MCPOAuthHTTPClient.TokenRejected {
+                } catch let rejected as MCPOAuthHTTPClient.TokenRejected where rejected.endsSignIn {
                     manager.store.setTokens(nil, for: serverID)
                 } catch {
                     Logger.network.errorFile("mcp oauth refresh failed for \(serverID): \(error.localizedDescription)")

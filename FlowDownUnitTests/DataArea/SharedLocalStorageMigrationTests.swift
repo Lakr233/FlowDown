@@ -42,7 +42,6 @@ struct SharedLocalStorageMigrationTests {
     func `bridge contract paths live under App Group FlowDown outside File Provider Storage`() {
         let container = URL(fileURLWithPath: "/tmp/mock-app-group", isDirectory: true)
         #expect(FileProviderBridgeContract.appGroupIdentifier == "group.wiki.qaq")
-        #expect(FileProviderBridgeContract.iCloudContainerIdentifier == "iCloud.wiki.qaq.flow.sync")
         #expect(FileProviderBridgeContract.darwinDidChangeNotificationName == "wiki.qaq.flowdown.fileprovider.didChange")
 
         let localData = FileProviderBridgeContract.sharedLocalDataURL(containerURL: container)
@@ -88,12 +87,20 @@ struct SharedLocalStorageMigrationTests {
             isDebug: true,
             iCloudFolderName: "FlowDown-Debug",
             updatedAtMs: 1_765_785_999_123,
+            language: "zh-Hans",
         )
         try active.write(to: areaURL)
         #expect(FileProviderActiveAreaState.read(from: areaURL) == active)
         let areaRaw = try String(contentsOf: areaURL, encoding: .utf8)
         #expect(areaRaw.contains(#""kind":"icloud""#))
         #expect(areaRaw.contains(#""iCloudFolderName":"FlowDown-Debug""#))
+        #expect(areaRaw.contains(#""language":"zh-Hans""#))
+
+        // Written by a version that did not publish the language.
+        let old = Data(#"{"version":1,"kind":"local","isDebug":false,"iCloudFolderName":"FlowDown","updatedAtMs":1}"#.utf8)
+        try old.write(to: areaURL)
+        let oldState = try #require(FileProviderActiveAreaState.read(from: areaURL))
+        #expect(oldState.kind == .local && oldState.language == nil)
 
         let localActive = FileProviderActiveAreaState(
             kind: .local,
@@ -612,6 +619,7 @@ struct SharedLocalStorageMigrationTests {
                 #expect(activeLocal.kind == .local)
                 #expect(activeLocal.isDebug == true)
                 #expect(activeLocal.iCloudFolderName == "FlowDown-Debug")
+                #expect(activeLocal.language == Bundle.main.preferredLocalizations.first)
             #endif
 
             // 2. Switching to iCloud area updates active-area.json with kind = icloud.

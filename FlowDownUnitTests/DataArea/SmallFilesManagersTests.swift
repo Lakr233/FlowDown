@@ -138,6 +138,7 @@ struct SmallFilesManagersTests {
                 token: "model-secret-bearer-01",
                 headers: ["X-Org": "org-secret-01"],
                 boundEndpointOrigin: "https://provider.invalid",
+                boundModelListOrigin: "https://provider.invalid",
             ))
 
             // Explicit user export includes hydrated token + headers.
@@ -531,6 +532,92 @@ struct SmallFilesManagersTests {
             let regs = presenterRegs.all
             #expect(regs.contains { $0.isAdd } && regs.contains { !$0.isAdd })
             #expect(!regs.contains { $0.isMain }, "small-file NSFilePresenter add/remove never ran on main thread")
+        }
+    }
+
+    // MARK: A Reload And A Save At The Same Time
+
+    @Test @MainActor
+    func `what is saved after a reload read the files and before it is adopted stays as it was saved`() async throws {
+        try await Self.withWiredManagers("managers-reload-race") { _, area, _, _ in
+            /// Reads the files, runs `save`, and lets the save reach the disk, all before the main thread adopts what was read.
+            func reloadOvertakenBy(_ save: () -> Void) async {
+                DataAreaQueue.smallFiles(.model).enqueue {
+                    let read = SmallFileStore.loadAll(CloudModelFile.self, in: area)
+                    DispatchQueue.main.async { ModelManager.shared.adoptDataAreaLoad(read, for: area) }
+                }
+                DataAreaQueue.smallFiles(.mcp).enqueue {
+                    let read = SmallFileStore.loadAll(MCPServerFile.self, in: area)
+                    DispatchQueue.main.async { MCPService.shared.adoptDataAreaLoad(read, for: area) }
+                }
+                DataAreaQueue.smallFiles(.template).enqueue {
+                    let read = SmallFileStore.loadAll(ChatTemplateFile.self, in: area)
+                    DispatchQueue.main.async { ChatTemplateManager.shared.adoptDataAreaLoad(read, for: area) }
+                }
+                save()
+                holdMainUntilSaved()
+                await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            }
+            func holdMainUntilSaved() {
+                let saved = DispatchSemaphore(value: 0)
+                for kind in SmallFileKind.allCases { DataAreaQueue.smallFiles(kind).enqueue { saved.signal() } }
+                for _ in SmallFileKind.allCases { #expect(saved.wait(timeout: .now() + 20) == .success) }
+            }
+
+            let originalDefault = ModelManager.ModelIdentifier.defaultModelForConversation
+            defer { ModelManager.ModelIdentifier.defaultModelForConversation = originalDefault }
+            let model = CloudModel(
+                deviceId: Storage.deviceId, objectId: "race-model", model_identifier: "race/model",
+                endpoint: "https://race.invalid/v1/chat/completions", token: "", name: "Added",
+            )
+            let server = ModelContextServer(name: "Added", endpoint: "https://race.invalid/mcp", header: "")
+            server.objectId = "race-mcp"
+            let template = ChatTemplate(id: UUID(), name: "Added", avatar: Data([1]), prompt: "", inheritApplicationPrompt: true)
+            func names() -> [String?] {
+                [
+                    ModelManager.shared.cloudModel(identifier: model.id)?.name,
+                    MCPService.shared.server(with: server.id)?.name,
+                    ChatTemplateManager.shared.template(for: template.id)?.name,
+                ]
+            }
+
+            await reloadOvertakenBy {
+                ModelManager.shared.insertCloudModel(model)
+                ModelManager.ModelIdentifier.defaultModelForConversation = model.id
+                MCPService.shared.insert(server)
+                ChatTemplateManager.shared.addTemplate(template)
+            }
+            #expect(names() == ["Added", "Added", "Added"])
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == model.id)
+
+            await reloadOvertakenBy {
+                ModelManager.shared.editCloudModel(identifier: model.id) { $0.update(\.name, to: "Edited") }
+                MCPService.shared.edit(identifier: server.id) { $0.update(\.name, to: "Edited") }
+                var edited = template
+                edited.name = "Edited"
+                ChatTemplateManager.shared.update(edited)
+            }
+            #expect(names() == ["Edited", "Edited", "Edited"])
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == model.id)
+
+            // What another device saves after that is read as usual.
+            try await ConvTest.runOffMain {
+                let later = Int64(Date().timeIntervalSince1970 * 1000) + 60000
+                var model = try #require(SmallFileStore.loadAll(CloudModelFile.self, in: area).items.first { $0.objectId == "race-model" })
+                model.name = "Elsewhere"
+                model.modifiedMs = later
+                try SmallFileStore.save(model, in: area)
+                var server = try #require(SmallFileStore.loadAll(MCPServerFile.self, in: area).items.first { $0.objectId == "race-mcp" })
+                server.name = "Elsewhere"
+                server.modifiedMs = later
+                try SmallFileStore.save(server, in: area)
+                var template = try #require(SmallFileStore.loadAll(ChatTemplateFile.self, in: area).items.first { $0.name == "Edited" })
+                template.name = "Elsewhere"
+                template.modifiedMs = later
+                try SmallFileStore.save(template, in: area)
+            }
+            await SmallFilesCoordinator.shared.reloadNow()
+            #expect(names() == ["Elsewhere", "Elsewhere", "Elsewhere"])
         }
     }
 }

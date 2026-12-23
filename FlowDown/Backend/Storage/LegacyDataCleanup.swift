@@ -34,7 +34,7 @@ enum LegacyDataCleanup {
             Dependencies(
                 documentsDirectory: { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] },
                 fileManager: .default,
-                closeLegacyReader: { legacyDB.close() },
+                closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
                 deleteCloudZone: {
                     try await LegacyCloudKitZoneDeleter.deleteZone(containerIdentifier: CloudKitConfig.containerIdentifier)
                 },
@@ -108,8 +108,54 @@ enum LegacyDataCleanup {
         return !state.completedSmallFiles.isEmpty || !state.completedConversations.isEmpty
     }
 
+    /// Whether "Delete Old Data" is offered. Until it was used, devices with an earlier version can still be in use.
+    static func canDelete(
+        _ snapshot: MigrationFlowSnapshot, persisted: PersistedMigration,
+        hasLegacyDatabase: @autoclosure () -> Bool, defaults: UserDefaults = .standard,
+    ) -> Bool {
+        !isDeleted(defaults: defaults)
+            && isMigrationFullyCompleted(snapshot, persisted: persisted)
+            && hasLegacyData(hasLegacyDatabase: hasLegacyDatabase(), state: persisted.state)
+    }
+
     static func isDeleted(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: deletedDefaultsKey)
+    }
+
+    // MARK: Confirmation
+
+    /// What the person is asked before the deletion.
+    static func confirmationMessage() async -> String {
+        let message = String(localized: "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected.")
+        let count = await conversationsNotInThisVersion()
+        guard count > 0 else { return message }
+        let missing = count == 1
+            ? String(localized: "The old data still has 1 conversation that is not in this version. It can't be recovered after this.")
+            : String(localized: "The old data still has \(count) conversations that are not in this version. They can't be recovered after this.")
+        return missing + "\n\n" + message
+    }
+
+    /// How many conversations the old database on this device has that the data area does not, and that "Migrate Data" could
+    /// still bring back: not those deleted in the app, nor any of a database that was erased or is another account's. One that
+    /// is not downloaded is there.
+    static func conversationsNotInThisVersion() async -> Int {
+        await Task.detached(priority: .userInitiated) {
+            let database = AppEnvironment.current.legacyDatabase
+            guard database.hasLegacyDatabase, let area = FDConvDataArea.activeArea,
+                  !DataAreaMigrationCoordinator.shared.isOldDatabaseFinished(for: area)
+            else { return 0 }
+            defer { database.close() }
+            do {
+                let ids = try Set(database.conversationActiveIdentifiers().map { $0.lowercased() })
+                let files = ConversationManager.shared.files
+                let missing = FDConvStore.idsWithoutPackage(ids, root: area.conversationsURL) ?? ids.filter { files.known($0) != .described }
+                let notDownloaded = files.shortIdsNotDownloaded
+                return missing.count { files.known($0) != .deleted && !notDownloaded.contains(ConversationPackage.shortId($0)) }
+            } catch {
+                Logger.app.errorFile("[LegacyDataCleanup] cannot count the old conversations: \(error)")
+                return 0
+            }
+        }.value
     }
 
     // MARK: Deletion

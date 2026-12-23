@@ -11,6 +11,10 @@ struct MCPOAuthHTTPClient {
     struct TokenRejected: Swift.Error, LocalizedError {
         let status: Int
         let message: String
+        /// `error` of the answer; `nil` when it had none, for example from a proxy.
+        let code: String?
+        /// Whether the server has ended this sign-in. Any other refusal can pass.
+        var endsSignIn: Bool { code == "invalid_grant" || code == "invalid_client" }
         var errorDescription: String? { MCPOAuthError.tokenRequestFailed(message).errorDescription }
     }
 
@@ -147,7 +151,7 @@ struct MCPOAuthHTTPClient {
         )
         guard (200 ..< 300).contains(status) else {
             let message = Self.describeError(data, status: status)
-            if (400 ..< 500).contains(status) { throw TokenRejected(status: status, message: message) }
+            if (400 ..< 500).contains(status) { throw TokenRejected(status: status, message: message, code: Self.errorCode(data)) }
             throw MCPOAuthError.tokenRequestFailed(message)
         }
         guard let token = try? Self.snakeCaseDecoder.decode(TokenResponse.self, from: data), !token.accessToken.isEmpty else {
@@ -206,6 +210,8 @@ struct MCPOAuthHTTPClient {
     static func formBody(_ parameters: [String: String]) -> String {
         parameters.sorted { $0.key < $1.key }.map { "\(formEncode($0.key))=\(formEncode($0.value))" }.joined(separator: "&")
     }
+
+    private static func errorCode(_ data: Data) -> String? { (try? snakeCaseDecoder.decode(ErrorBody.self, from: data))?.error }
 
     static func describeError(_ data: Data, status: Int) -> String {
         if let body = try? snakeCaseDecoder.decode(ErrorBody.self, from: data), let error = body.error {

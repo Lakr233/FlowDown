@@ -118,6 +118,16 @@ public protocol DataAreaVersionProvider: AnyObject, Sendable {
     /// Marks every conflict version of the file resolved and removes them (left, they use the user's iCloud space).
     /// Called inside a coordinated write of the file (`DataAreaFiles`).
     func removeConflictVersions(of url: URL) throws
+    /// The same for `merged` alone: a version that came since, or could not be read, stays.
+    func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws
+}
+
+public extension DataAreaVersionProvider {
+    /// For a provider that only removes all of them: nothing goes while one of them is not merged.
+    func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws {
+        guard !merged.isEmpty, Set(conflictVersions(of: url)).isSubset(of: merged) else { return }
+        try removeConflictVersions(of: url)
+    }
 }
 
 /// `NSFileVersion`: the conflict versions iCloud keeps.
@@ -138,6 +148,14 @@ public final class FileVersionProvider: DataAreaVersionProvider {
             version.isResolved = true
         }
         try NSFileVersion.removeOtherVersionsOfItem(at: url)
+    }
+
+    public func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws {
+        for version in NSFileVersion.unresolvedConflictVersionsOfItem(at: url) ?? [] {
+            guard merged.contains(where: { $0.id == version.url.path && $0.modificationDate == version.modificationDate }) else { continue }
+            version.isResolved = true
+            try version.remove()
+        }
     }
 }
 
@@ -272,10 +290,16 @@ public enum DataAreaItems {
 
     /// The entries of `folder`, each under its own name and with whether it is downloaded. A placeholder is listed as
     /// the item it stands for, not downloaded (once, even with the item beside it). Other hidden entries (`.DS_Store`, a
-    /// file being written) are not items of the data area: left out, never removed. Empty when the folder cannot be read.
+    /// file being written) are not items of the data area: left out, never removed. Empty when the folder cannot be read
+    /// (`contents(of:)` tells).
     public static func list(in folder: URL) -> [DataAreaItem] {
+        (try? contents(of: folder)) ?? []
+    }
+
+    /// `list(in:)`, throwing when the folder is not there or cannot be read.
+    public static func contents(of folder: URL) throws -> [DataAreaItem] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: []) else { return [] }
+        let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [])
         var items: [String: DataAreaItem] = [:]
         for url in urls {
             let name = url.lastPathComponent

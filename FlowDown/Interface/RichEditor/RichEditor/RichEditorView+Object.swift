@@ -11,9 +11,12 @@ enum EditorBehavior {
 }
 
 final class TemporaryStorage: Sendable {
+    /// The conversation whose draft the files belong to.
+    let id: String
     let storageDir: URL
 
     init(id: String) {
+        self.id = id
         storageDir = RichEditorView.temporaryStorage.appendingPathComponent(id)
         try? FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
     }
@@ -49,7 +52,7 @@ extension RichEditorView {
         var attachments: [Attachment]
         var options: [OptionKey: OptionValue]
 
-        var hasEmptyContent: Bool { text.isEmpty }
+        var hasEmptyContent: Bool { text.isEmpty && attachments.isEmpty }
 
         init(text: String = "", attachments: [Attachment] = [], options: [OptionKey: OptionValue] = [:]) {
             self.text = text

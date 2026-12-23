@@ -14,9 +14,9 @@ enum FDConvDataArea {
         /// The last opening failed (and none has worked since): the folder of conversations is not known.
         var failed = false
         var identityObserver: NSObjectProtocol?
-        var environmentProvider: @Sendable (Bool) -> DataAreaEnvironment = { syncEnabled in
-            DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
-        }
+        var environmentProvider: @Sendable (Bool) -> DataAreaEnvironment = { FDConvDataArea.currentICloudEnvironment(syncEnabled: $0) }
+        /// The token of `environmentProvider`, without looking up the container, which can take long.
+        var identityTokenProvider: @Sendable () -> Data? = { FDConvDataArea.currentIdentityToken() }
         var directoriesProvider: @Sendable () throws -> LocalDirectories = { try FDConvDataArea.defaultDirectories() }
         var versionProviderFactory: @Sendable () -> any DataAreaVersionProvider = { FileVersionProvider() }
         var fileProviderContainerURLProvider: @Sendable () -> URL? = { FileProviderBridgeContract.appGroupContainerURL() }
@@ -36,6 +36,31 @@ enum FDConvDataArea {
         #endif
     }
 
+    private static func currentICloudEnvironment(syncEnabled: Bool) -> DataAreaEnvironment {
+        #if DEBUG
+            if let environment = DebugICloudFolder.environment(syncEnabled: syncEnabled) { return environment }
+        #endif
+        return DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
+    }
+
+    private static func currentIdentityToken() -> Data? {
+        #if DEBUG
+            if let environment = DebugICloudFolder.environment(syncEnabled: true) { return environment.ubiquityIdentityToken }
+        #endif
+        return DataAreaEnvironment.archivedIdentityToken()
+    }
+
+    /// Whether `area` is the open data area and the iCloud account is still the one it was opened for. The account can
+    /// change before `NSUbiquityIdentityDidChange` is handled, and its data can then be at the same path. Not on the main thread.
+    static func isStillCurrent(_ area: any DataArea) -> Bool {
+        guard let opened = activeResult, opened.area === area else { return false }
+        guard opened.area.kind == .iCloud, let token = opened.state.ubiquityIdentityToken else { return true }
+        return DataAreaAccountIdentity.tokensEqual(token, state.withLock { $0.identityTokenProvider }())
+    }
+
+    /// The archived identity token of the iCloud account signed in now; nil when there is none.
+    static var accountToken: Data? { state.withLock { $0.identityTokenProvider }() }
+
     private static let state = OSAllocatedUnfairLock(initialState: State())
     /// One opening/reopening at a time; never asked for on the main thread (`DataAreaQueue.offMain` asserts in DEBUG).
     private static let setupQueue = DispatchQueue(label: "wiki.qaq.flowdown.data-area.setup", qos: .userInitiated)
@@ -43,7 +68,12 @@ enum FDConvDataArea {
     /// Injectable environment provider for tests (defaults to `DataAreaEnvironment.current(...)`).
     static var environmentProvider: @Sendable (Bool) -> DataAreaEnvironment {
         get { state.withLock { $0.environmentProvider } }
-        set { state.withLock { $0.environmentProvider = newValue } }
+        set {
+            state.withLock {
+                $0.environmentProvider = newValue
+                $0.identityTokenProvider = { newValue(true).ubiquityIdentityToken }
+            }
+        }
     }
 
     /// Injectable `LocalDirectories` provider for tests (defaults to `LocalDirectories.standard()`).
@@ -113,23 +143,28 @@ enum FDConvDataArea {
                     ($0.environmentProvider, $0.directoriesProvider, $0.versionProviderFactory)
                 }
                 let environment = envProvider(SyncSettings.isSyncEnabled)
-                let directories = try dirProvider()
+                let directories: LocalDirectories
                 let result: DataAreaSetup.Result
                 do {
+                    directories = try dirProvider()
                     result = try DataAreaSetup.run(
                         environment: environment,
                         directories: directories,
                         versions: versionsFactory(),
+                        recordsMove: true,
                     )
                 } catch {
                     state.withLock { if $0.opened == nil { $0.failed = true } }
+                    publishFileProviderLanguage()
                     throw error
                 }
+                DataAreaMigrationCoordinator.shared.willOpen(result.area)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
                 }
-                publishFileProviderActiveAreaState(for: result, environment: environment)
+                DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: directories)
+                publishFileProviderActiveAreaState(for: result, environment: environment, directories: directories)
                 observeAccountChanges()
                 Task { @MainActor in DataAreaSyncStatusMonitor.shared.refresh() }
                 return result
@@ -174,11 +209,13 @@ enum FDConvDataArea {
                     DataAreaRegistry.unregisterLocalState(forConversationsRoot: previousArea.conversationsURL)
                     DataAreaRegistry.unregisterIndexDirectory(forConversationsRoot: previousArea.conversationsURL)
                 }
+                DataAreaMigrationCoordinator.shared.willOpen(result.area)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
                 }
-                publishFileProviderActiveAreaState(for: result, environment: resolvedEnvironment)
+                DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: resolvedDirectories)
+                publishFileProviderActiveAreaState(for: result, environment: resolvedEnvironment, directories: resolvedDirectories)
                 observeAccountChanges()
                 return result
             }
@@ -221,9 +258,8 @@ enum FDConvDataArea {
             s.opened = nil
             s.failed = false
             s.identityObserver = nil
-            s.environmentProvider = { syncEnabled in
-                DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
-            }
+            s.environmentProvider = { FDConvDataArea.currentICloudEnvironment(syncEnabled: $0) }
+            s.identityTokenProvider = { FDConvDataArea.currentIdentityToken() }
             s.directoriesProvider = { try FDConvDataArea.defaultDirectories() }
             s.versionProviderFactory = { FileVersionProvider() }
             s.fileProviderContainerURLProvider = { FileProviderBridgeContract.appGroupContainerURL() }
@@ -244,23 +280,68 @@ enum FDConvDataArea {
     private static func publishFileProviderActiveAreaState(
         for result: DataAreaSetup.Result,
         environment: DataAreaEnvironment,
+        directories: LocalDirectories,
     ) {
         #if !targetEnvironment(macCatalyst)
             let containerProvider = state.withLock { $0.fileProviderContainerURLProvider }
             if let containerURL = containerProvider() {
                 let stateURL = FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL)
+                let areaId = openFilesCopy(for: result, environment: environment, directories: directories, containerURL: containerURL)
                 let activeState = FileProviderActiveAreaState(
                     version: FileProviderActiveAreaState.currentVersion,
                     kind: result.area.kind,
                     isDebug: environment.isDebug,
                     iCloudFolderName: DataAreaLayout.iCloudFolderName(isDebug: environment.isDebug),
                     updatedAtMs: ConversationTimestamp.milliseconds(of: Date()),
+                    language: Bundle.main.preferredLocalizations.first,
+                    areaId: areaId,
                 )
                 do {
                     try activeState.write(to: stateURL)
                 } catch {
                     Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
                 }
+            }
+            SharedFilesDomain.signalChanges()
+        #endif
+    }
+
+    #if !targetEnvironment(macCatalyst)
+        /// Whose data Files gets from now on: nil for local data. What Files has of another account goes first, with the
+        /// changes made there that were not carried out.
+        private static func openFilesCopy(
+            for result: DataAreaSetup.Result, environment: DataAreaEnvironment, directories: LocalDirectories, containerURL: URL,
+        ) -> String? {
+            var areaId: String?
+            var isOtherAccount = false
+            do {
+                let folderName = DataAreaLayout.iCloudFolderName(isDebug: environment.isDebug)
+                let identity = try FilesAreaIdentity.resolve(state: result.state, folderName: folderName, local: directories.local)
+                areaId = identity.id
+                isOtherAccount = identity.replaced != nil
+                // Each time, not only when the account changes: the app may have been stopped before they were gone.
+                if let areaId {
+                    let count = FilesRequestStore(containerURL: containerURL).removeAll(exceptFor: areaId)
+                    if isOtherAccount || count > 0 { Logger.app.infoFile("[FilesCopy] another iCloud account: \(count) changes from Files dropped") }
+                }
+            } catch {
+                Logger.app.errorFile("[FilesCopy] no copy for Files, whose data it is cannot be kept: \(error)")
+            }
+            FilesCopyKeeper.shared.open(area: result.area, areaId: areaId, isOtherAccount: isOtherAccount, containerURL: containerURL)
+            return areaId
+        }
+    #endif
+
+    /// When the data area cannot be opened at launch, the state published last time stays, except for the language.
+    private static func publishFileProviderLanguage() {
+        #if !targetEnvironment(macCatalyst)
+            guard let containerURL = fileProviderContainerURLProvider() else { return }
+            let stateURL = FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL)
+            let language = Bundle.main.preferredLocalizations.first
+            guard var published = FileProviderActiveAreaState.read(from: stateURL), published.language != language else { return }
+            published.language = language
+            do { try published.write(to: stateURL) } catch {
+                Logger.app.errorFile("[FileProvider] cannot write active-area.json: \(error)")
             }
             SharedFilesDomain.signalChanges()
         #endif

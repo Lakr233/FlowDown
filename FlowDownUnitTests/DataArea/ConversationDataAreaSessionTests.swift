@@ -40,8 +40,13 @@ struct ConversationDataAreaSessionTests {
         }
         let root = area.conversationsURL
         let originalRoot = FDConvSession.packageRoot
+        // The app makes a conversation when its list goes empty, as it does after each of these tests. Made after the next
+        // test had its own folder, it was listed there too.
+        let originalAutoCreate = ConversationSelectionView.autoCreatesInitialConversationWhenEmpty
+        ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
         FDConvSession.packageRoot = { root }
         defer {
+            ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = originalAutoCreate
             FDConvSession.packageRoot = originalRoot
             ConversationManager.shared.files.reset()
             ConversationManager.shared.scanAll()

@@ -333,6 +333,8 @@ public struct LegacyPullRequest: Sendable {
     public var completedAccounts: Set<String>
     /// Called with `true` when records start being read from iCloud and with `false` when that ends, however it ends.
     public var onFetching: @Sendable (Bool) -> Void
+    /// Whether stopping at a record iCloud could not deliver counts towards going on without it.
+    public var countsIncompleteAttempt: Bool
 
     public init(
         sinceChangeToken: Data? = nil,
@@ -341,6 +343,7 @@ public struct LegacyPullRequest: Sendable {
         stageFolder: URL,
         completedAccounts: Set<String> = [],
         onFetching: @escaping @Sendable (Bool) -> Void = { _ in },
+        countsIncompleteAttempt: Bool = true,
     ) {
         self.sinceChangeToken = sinceChangeToken
         self.force = force
@@ -348,6 +351,7 @@ public struct LegacyPullRequest: Sendable {
         self.stageFolder = stageFolder
         self.completedAccounts = completedAccounts
         self.onFetching = onFetching
+        self.countsIncompleteAttempt = countsIncompleteAttempt
     }
 }
 
@@ -417,8 +421,8 @@ public enum LegacyCloudKitRecordDecoder {
         guard !SyncSettings.retiredTables.contains(tableName) else { return }
         let payloadFile = record.payloadFile.flatMap { payloadFolder?.appendingPathComponent($0) }
         guard let payload = try record.payload ?? payloadFile.map({ try Data(contentsOf: $0) }) else {
-            Logger.syncEngine.errorFile("[MigrationPull] missing payload for \(record.recordName)")
-            delta.skippedRecordCount += 1
+            // 5.x saved a record like this when it could not encode what it was for: there is nothing in it to lose.
+            Logger.syncEngine.errorFile("[MigrationPull] \(record.recordName) has no payload, nothing to migrate")
             return
         }
         let serverMs = record.lastModifiedMs
@@ -582,6 +586,7 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             force: request.force,
             completedAccounts: request.completedAccounts,
             onFetching: request.onFetching,
+            countsIncompleteAttempt: request.countsIncompleteAttempt,
         ).run()
     }
 }
@@ -670,7 +675,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
         struct Collected {
             var batch = LegacyFetchedBatch()
             var undelivered: [String] = []
-            var lastActivity = Date()
+            var lastActivity = LegacyPullClock.shared.now
             var end: (token: Data, moreComing: Bool)?
             var zoneError: Error?
             var localError: Error?
@@ -703,7 +708,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
                 }
             }
             collected.withLockUnchecked { s in
-                s.lastActivity = Date()
+                s.lastActivity = LegacyPullClock.shared.now
                 if let fetched {
                     s.batch.records.append(fetched)
                 } else {
@@ -713,14 +718,14 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
         }
         operation.recordWithIDWasDeletedBlock = { recordID, _ in
             collected.withLockUnchecked { s in
-                s.lastActivity = Date()
+                s.lastActivity = LegacyPullClock.shared.now
                 s.batch.deletedRecordNames.append(recordID.recordName)
             }
         }
         operation.recordZoneFetchResultBlock = { fetchedZoneID, result in
             guard fetchedZoneID == zoneID else { return }
             collected.withLockUnchecked { s in
-                s.lastActivity = Date()
+                s.lastActivity = LegacyPullClock.shared.now
                 switch result {
                 case let .success((serverChangeToken, _, moreComing)):
                     if let data = try? NSKeyedArchiver.archivedData(withRootObject: serverChangeToken, requiringSecureCoding: true) {
@@ -751,7 +756,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
             while !Task.isCancelled {
                 let (lastActivity, done) = collected.withLockUnchecked { ($0.lastActivity, $0.resumed) }
                 if done { return }
-                let now = Date()
+                let now = LegacyPullClock.shared.now
                 if policy.shouldGiveUp(startedAt: startedAt, lastActivity: lastActivity, now: now) {
                     Logger.syncEngine.infoFile(
                         "[MigrationPull] giving up after \(Int(now.timeIntervalSince(startedAt))) s (idle \(Int(now.timeIntervalSince(lastActivity))) s)",
@@ -871,6 +876,10 @@ package extension CKRecord {
     }
 
     var legacyFetched: LegacyFetchedRecord {
-        LegacyFetchedRecord(recordName: recordID.recordName, payload: payloadData, lastModifiedMs: lastModifiedMilliseconds)
+        // One that is there and cannot be read is empty data, which cannot be decoded; nil says that there is none.
+        let hasPayload = encryptedValues.allKeys().contains(.payload) || allKeys().contains(.payloadAsset)
+        return LegacyFetchedRecord(
+            recordName: recordID.recordName, payload: payloadData ?? (hasPayload ? Data() : nil), lastModifiedMs: lastModifiedMilliseconds,
+        )
     }
 }

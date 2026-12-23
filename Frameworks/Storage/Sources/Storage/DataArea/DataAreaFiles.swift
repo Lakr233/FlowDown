@@ -189,13 +189,15 @@ public final class DataAreaQueue: @unchecked Sendable {
 private final class WorkBox<T>: @unchecked Sendable {
     private var work: (() throws -> T)?
     private var outcome: Result<T, Error>?
+    /// The queue's thread knows nothing of the caller's, and what the caller can cancel most often waits there.
+    private let scope = CoordinationCanceller.scope
 
     init(_ work: @escaping () throws -> T) { self.work = work }
 
     func run() {
         guard let work else { return }
         self.work = nil
-        outcome = Result { try work() }
+        outcome = CoordinationCanceller.$scope.withValue(scope) { Result { try work() } }
     }
 
     func result() throws -> T {
@@ -310,6 +312,9 @@ public enum DataAreaFiles {
             throw DataAreaError.nestedCoordination(path: request.path)
         }
         let coordinator = NSFileCoordinator(filePresenter: filePresenter)
+        let scope = CoordinationCanceller.scope
+        try scope?.canceller.begin(coordinator)
+        defer { scope?.canceller.end(coordinator) }
         var result: Result<T, Error>?
         var coordinationError: NSError?
         func access(_ first: URL, _ second: URL) {
@@ -320,7 +325,10 @@ public enum DataAreaFiles {
             thread.threadDictionary[coordinatingKey] = true
             defer { thread.threadDictionary[coordinatingKey] = nil }
             if let delay = coordinationDelay { Thread.sleep(forTimeInterval: delay) }
-            result = Result { try body(first, second, coordinator) }
+            result = Result {
+                if request.writeDestination != nil { try scope?.mayWrite() }
+                return try body(first, second, coordinator)
+            }
         }
         switch request {
         case let .read(url, options):
@@ -333,6 +341,7 @@ public enum DataAreaFiles {
             coordinator.coordinate(writingItemAt: source, options: .forMoving, writingItemAt: destination, options: .forReplacing, error: &coordinationError) { access($0, $1) }
         }
         if let coordinationError {
+            if let scope, scope.canceller.isCancelled, result == nil { throw CancellationError() }
             if let destination = request.writeDestination {
                 DataAreaStorageQuotaTracker.shared.recordWriteError(coordinationError, for: destination)
             }
@@ -371,6 +380,10 @@ public enum DataAreaFiles {
     /// write. Not flushed: `synchronize` ends a turn.
     public static func append(_ entry: ConversationEntry, to url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
         try writing(url, filePresenter: filePresenter) { try ConversationFileWriter.append(entry, toFileAt: $0) }
+    }
+
+    static func append(_ line: ConversationLine, to url: URL, filePresenter: (any NSFilePresenter)? = nil) throws {
+        try writing(url, filePresenter: filePresenter) { try ConversationFileWriter.append(line, toFileAt: $0) }
     }
 
     /// Flushes a file to the disk (`fsync`; not `F_FULLFSYNC`), in a coordinated write. Nothing when it is not there.
@@ -422,7 +435,7 @@ public enum DataAreaFiles {
     /// Inside a coordinated write: the bytes into a temporary file in the item replacement folder for `url` (on its
     /// volume, outside the data area, so nothing half written is ever in it or synced), flushed, then renamed over
     /// `url`.
-    static func replaceItem(at url: URL, with data: Data) throws {
+    public static func replaceItem(at url: URL, with data: Data) throws {
         let manager = FileManager.default
         let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
         defer { try? manager.removeItem(at: folder) }

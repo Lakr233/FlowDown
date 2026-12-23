@@ -14,42 +14,72 @@ import os
 /// both are handled.
 public enum ConversationConflicts {
     /// Resolves the conflict versions of `package` (of the package, and of its jsonl): returns whether there were any.
-    /// Throws, leaving the versions as they are, when a version cannot be read or merged (another conversation's file).
+    /// Only the versions merged are removed. Throws, leaving the others as they are, when a version cannot be read whole
+    /// (its attachments too), and leaving all when they cannot be merged (another conversation's file).
     /// Off the main thread, outside any coordinated access (the conversation's queue: `ConversationPackageWatcher`).
     @discardableResult
     public static func resolve(package: URL, versions: any DataAreaVersionProvider) throws -> Bool {
         let jsonl = ConversationPackage.jsonlURL(package: package)
-        let fileVersions = versions.conflictVersions(of: jsonl)
-        let packageVersions = versions.conflictVersions(of: package)
-        guard !fileVersions.isEmpty || !packageVersions.isEmpty else { return false }
-        try DataAreaFiles.writing(package, options: .forMerging) { actual in
-            let manager = FileManager.default
+        guard !versions.conflictVersions(of: jsonl).isEmpty || !versions.conflictVersions(of: package).isEmpty else { return false }
+        let (count, unread) = try DataAreaFiles.writing(package, options: .forMerging) { actual -> (Int, (any Error)?) in
             let current = ConversationPackage.jsonlURL(package: actual)
-            let existing = manager.fileExists(atPath: current.path) ? try Data(contentsOf: current) : nil
-            var files: [Data] = existing.map { [$0] } ?? []
+            // Listed again: the write may have waited long, and what came meanwhile is merged too.
+            let fileVersions = versions.conflictVersions(of: current)
+            let packageVersions = versions.conflictVersions(of: actual)
+            guard !fileVersions.isEmpty || !packageVersions.isEmpty else { return (0, nil) }
+            let existing = try Data(contentsOf: current)
+            var files = [existing]
+            var mergedFiles: [DataAreaConflictVersion] = []
+            var mergedPackages: [DataAreaConflictVersion] = []
+            var unread: (any Error)?
             for version in fileVersions {
-                files.append(try Data(contentsOf: version.url))
+                do {
+                    try files.append(Data(contentsOf: version.url))
+                    mergedFiles.append(version)
+                } catch { unread = unread ?? error }
             }
             for version in packageVersions {
-                let theirs = ConversationPackage.jsonlURL(package: version.url)
-                if manager.fileExists(atPath: theirs.path) { files.append(try Data(contentsOf: theirs)) }
-                try copyMissingAttachments(from: version.url, into: actual)
+                do {
+                    let theirs = try Data(contentsOf: ConversationPackage.jsonlURL(package: version.url))
+                    try copyMissingAttachments(from: version.url, into: actual)
+                    files.append(theirs)
+                    mergedPackages.append(version)
+                } catch { unread = unread ?? error }
             }
+            let count = mergedFiles.count + mergedPackages.count
+            guard count > 0 else { return (0, unread) }
             let merged = try ConversationMerge.merge(files).data
             if merged != existing { try DataAreaFiles.replaceItem(at: current, with: merged) }
-            if !fileVersions.isEmpty { try versions.removeConflictVersions(of: current) }
-            if !packageVersions.isEmpty { try versions.removeConflictVersions(of: actual) }
+            if !mergedFiles.isEmpty { try versions.removeConflictVersions(mergedFiles, of: current) }
+            if !mergedPackages.isEmpty { try versions.removeConflictVersions(mergedPackages, of: actual) }
+            return (count, unread)
         }
-        Logger.database.infoFile("[KWWK] merged \(fileVersions.count + packageVersions.count) conflict versions of \(package.lastPathComponent)")
-        return true
+        if count > 0 { Logger.database.infoFile("[KWWK] merged \(count) conflict versions of \(package.lastPathComponent)") }
+        if let unread { throw unread }
+        return count > 0
+    }
+
+    /// `resolve` for a package of a data area, with the versions that area has. Nothing outside every data area.
+    @discardableResult
+    public static func resolve(package: URL) throws -> Bool {
+        guard let area = DataAreaRegistry.area(containing: package) else { return false }
+        return try resolve(package: package, versions: area.versions)
     }
 
     /// The attachment files of `source` (a version of the package) that `package` does not have, each written as a
-    /// temporary file renamed into place. Inside the coordinated write of `package`.
+    /// temporary file renamed into place. Inside the coordinated write of `package`. Throws before anything is copied when
+    /// one of them is not downloaded yet.
     static func copyMissingAttachments(from source: URL, into package: URL) throws {
         let manager = FileManager.default
         let folder = source.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
-        let names = (try? manager.contentsOfDirectory(atPath: folder.path)) ?? []
+        let names: [String]
+        do { names = try manager.contentsOfDirectory(atPath: folder.path) } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
+        for name in names {
+            guard let waiting = DataAreaItems.placeholderTarget(name),
+                  !manager.fileExists(atPath: ConversationPackage.attachmentURL(package: package, fileName: waiting).path)
+            else { continue }
+            throw DataAreaError.notDownloaded(path: folder.appendingPathComponent(waiting, isDirectory: false).path)
+        }
         for name in names.sorted() where !name.hasPrefix(".") {
             let target = ConversationPackage.attachmentURL(package: package, fileName: name)
             guard !manager.fileExists(atPath: target.path) else { continue }

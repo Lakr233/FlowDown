@@ -78,6 +78,8 @@ class ChatView: UIView {
     let migrationReadOnlyBanner = MigrationReadOnlyBannerView().with {
         $0.isHidden = true
     }
+    /// While the launch is finding out which chats there are.
+    private let listingIndicator = UIActivityIndicatorView(style: .medium)
     var onCreateNewChat: (() -> Void)?
     var onSuggestNewChat: ((Conversation.ID) -> Void)?
 
@@ -93,6 +95,8 @@ class ChatView: UIView {
             let editorBounds: ConstraintRelatableTarget = self
         #endif
 
+        addSubview(listingIndicator)
+        listingIndicator.snp.makeConstraints { $0.center.equalToSuperview() }
         editor.handlerColor = handlerColor
         editor.delegate = self
         addInteraction(UIDropInteraction(delegate: self))
@@ -163,12 +167,22 @@ class ChatView: UIView {
         }
         onMain(DataAreaMigrationCoordinator.shared.failedItems) { [weak self] _ in self?.handleFailedItemsUpdated() }
         observeConversationNotification("RefreshRichEditor") { [weak self] _ in self?.editor.restoreEditorStatusIfPossible() }
-        observeConversationNotification("TriggerSendMessage") { [weak self] id in
-            _ = ShortcutPendingSendCoordinator.shared.consumePendingSend(for: id)
-            self?.editor.submitValues()
+        observeConversationNotification("TriggerSendMessage") { [weak self] _ in self?.submitPendingSend() }
+        editor.onPhotosLoaded = { [weak self] in
+            // After what was chosen together with the photo, such as the rest of a folder.
+            self?.editor.importQueue.enqueue { [weak self] in self?.submitPendingSend() }
         }
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    /// Sends what a Shortcut asked to send in the open conversation. While a photo loads there it stays pending.
+    private func submitPendingSend(restoresDraft: Bool = false) {
+        guard let id = conversationIdentifier, editor.attachmentsBar.loadingIDs.isEmpty,
+              ShortcutPendingSendCoordinator.shared.consumePendingSend(for: id)
+        else { return }
+        if restoresDraft { editor.restoreEditorStatusIfPossible() }
+        editor.submitValues()
+    }
 
     private func onMain<P: Publisher>(_ publisher: P, _ block: @escaping (P.Output) -> Void) where P.Failure == Never {
         publisher.ensureMainThread().sink(receiveValue: block).store(in: &cancellables)
@@ -195,7 +209,15 @@ class ChatView: UIView {
         let readOnly = isReadOnlyMigrationFallback
         let wasHidden = migrationReadOnlyBanner.isHidden
         migrationReadOnlyBanner.isHidden = !readOnly
-        editor.isUserInteractionEnabled = !readOnly
+        // What is written while no chat is there yet would belong to none.
+        let isListing = conversationIdentifier == nil && ConversationManager.shared.isListingConversationFiles
+        if isListing, !listingIndicator.isAnimating {
+            listingIndicator.startAnimating()
+            ConversationManager.shared.whenConversationFilesListed { [weak self] in self?.updateReadOnlyMigrationState() }
+        } else if !isListing {
+            listingIndicator.stopAnimating()
+        }
+        editor.isUserInteractionEnabled = !readOnly && !isListing
         editor.alpha = readOnly ? 0.45 : 1.0
         if readOnly {
             editor.endEditing(true)
@@ -256,16 +278,18 @@ class ChatView: UIView {
     func use(conversation: Conversation.ID, completion: (() -> Void)? = nil) {
         if conversationIdentifier == conversation {
             sessionManager.cachedSession(for: conversation)?.engine?.retryDownloadOnUserOpen()
-            if ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
-                editor.restoreEditorStatusIfPossible()
-                editor.submitValues()
-            }
+            submitPendingSend(restoresDraft: true)
             focusLinkedMessageIfNeeded(in: conversation)
             completion?()
             return
         }
+        // The menus switch without `prepareForReuse()`.
+        if let left = conversationIdentifier { ShortcutPendingSendCoordinator.shared.consumePendingSend(for: left) }
         conversationIdentifier = conversation
+        let openedSession = sessionManager.session(for: conversation)
         if let listView = currentMessageListView {
+            // A list kept from before all sessions were closed (another data area, say) still shows the closed one.
+            if listView.session !== openedSession { listView.session = openedSession }
             #if !targetEnvironment(macCatalyst)
                 FloatingChrome.configureTopEdge(of: listView.listView)
                 FloatingChrome.hideSystemBottomEdge(of: listView.listView)
@@ -288,11 +312,11 @@ class ChatView: UIView {
             #endif
         }
         for (key, listView) in messageListViews where key != conversation { listView.isHidden = true }
+        ConversationManager.shared.moveDraftsOfArrivedConversations(opening: conversation)
         editor.use(identifier: conversation)
         title.use(identifier: conversation)
-        // Deferred so republishing the conversation list does not re-enter mid-switch.
-        let openedSession = sessionManager.session(for: conversation)
         openedSession.engine?.retryDownloadOnUserOpen()
+        // Deferred so republishing the conversation list does not re-enter mid-switch.
         DispatchQueue.main.async { openedSession.applyFallbackTitleIfNeeded() }
         editor.setProcessingMode(sessionManager.isSessionExecuting(conversation), animated: false)
         updateReadOnlyMigrationState()
@@ -305,9 +329,7 @@ class ChatView: UIView {
         removeUnusedListViews()
         focusLinkedMessageIfNeeded(in: conversation)
         Task { @MainActor [weak self] in
-            if let self, conversationIdentifier == conversation, ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
-                editor.submitValues()
-            }
+            if let self, conversationIdentifier == conversation { submitPendingSend() }
             completion?()
         }
     }

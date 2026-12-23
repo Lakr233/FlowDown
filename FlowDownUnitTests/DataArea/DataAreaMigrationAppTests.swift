@@ -149,6 +149,7 @@ struct DataAreaMigrationAppTests {
             ConversationManager.shouldShowGuideMessage = false
             ModelManager.shared.secretStore = secretStore
             MCPService.shared.secretStore = secretStore
+            DataMaintenance.secretStore = secretStore
             MCPService.shared.connectionFactory = { _ in MCPTestSpy() }
             SyncSettings.setSyncEnabled(syncEnabled)
 

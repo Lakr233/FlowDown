@@ -229,6 +229,13 @@ final class UIApplicationShortBackgroundTaskManager: ShortBackgroundTaskManaging
 /// - Processing runs a slightly larger bounded incremental pass + small-file requests + advances an unfinished
 ///   read-only legacy 5.x CloudKit catch-up pull if still pending.
 final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Sendable {
+    /// Called with the seconds it may take.
+    private let carryOutChangesFromFiles: @Sendable (TimeInterval) async -> Void
+
+    init(carryOutChangesFromFiles: @escaping @Sendable (TimeInterval) async -> Void = { await FilesRequestRunner.shared.run(waitingAtMost: $0) }) {
+        self.carryOutChangesFromFiles = carryOutChangesFromFiles
+    }
+
     func performWrapUp(
         pending: BackgroundSyncPendingWork,
         isCancelled: @escaping @Sendable () -> Bool,
@@ -293,6 +300,7 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             maxMarkerDownloadRequests: configuration.refreshMaxMarkerDownloadRequests,
             maxSmallFileDownloadRequests: configuration.refreshMaxSmallFileDownloadRequests,
             advanceLegacyPullTimeout: nil,
+            timeLimit: configuration.refreshTimeout,
             isCancelled: isCancelled,
         )
     }
@@ -307,6 +315,7 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             maxMarkerDownloadRequests: configuration.processingMaxMarkerDownloadRequests,
             maxSmallFileDownloadRequests: configuration.processingMaxSmallFileDownloadRequests,
             advanceLegacyPullTimeout: configuration.processingLegacyPullTimeout,
+            timeLimit: configuration.processingTimeout,
             isCancelled: isCancelled,
         )
     }
@@ -317,11 +326,13 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
         maxMarkerDownloadRequests: Int,
         maxSmallFileDownloadRequests: Int,
         advanceLegacyPullTimeout: TimeInterval?,
+        timeLimit: TimeInterval,
         isCancelled: @escaping @Sendable () -> Bool,
     ) async -> BackgroundSyncPassResult {
         guard !isCancelled(), !Task.isCancelled else {
             return BackgroundSyncPassResult(cancelled: true, hasMoreWork: true)
         }
+        let started = ContinuousClock.now
 
         let resolvedArea: (any DataArea)? = await resolveActiveArea(isCancelled: isCancelled)
         guard !isCancelled(), !Task.isCancelled else {
@@ -342,6 +353,7 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             maxPackagesToParse: maxPackagesToParse,
             maxDownloadRequests: maxDownloadRequests,
             maxMarkerDownloadRequests: maxMarkerDownloadRequests,
+            launchWait: min(10, timeLimit / 2),
             isCancelled: isCancelled,
         )
         output.skippedNeedsFullRebuild = indexOutcome.skippedNeedsFullRebuild
@@ -394,6 +406,10 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             }
         }
 
+        // 4. Changes made in Files while the app was not running, in the time sync left. Without any they wait for the next pass.
+        let left = min(5, timeLimit - 1 - (ContinuousClock.now - started) / .seconds(1))
+        if left >= 1, !isCancelled(), !Task.isCancelled { await carryOutChangesFromFiles(left) }
+
         if isCancelled() || Task.isCancelled {
             output.cancelled = true
             output.hasMoreWork = true
@@ -418,36 +434,14 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
         maxPackagesToParse: Int,
         maxDownloadRequests: Int,
         maxMarkerDownloadRequests: Int,
+        launchWait: TimeInterval,
         isCancelled: @escaping @Sendable () -> Bool,
     ) async -> ConversationIndexReconciler.IncrementalBackgroundResult {
-        if let reconciler = ConversationManager.shared.files.activeReconciler, reconciler.area === area {
-            return await reconciler.reconcileIncrementalBounded(
-                maxPackagesToParse: maxPackagesToParse,
-                maxDownloadRequests: maxDownloadRequests,
-                maxMarkerDownloadRequests: maxMarkerDownloadRequests,
-                shouldCancel: isCancelled,
-            )
-        }
-
-        // Cold background launch before `ConversationManager` attached a reconciler: reuse an existing warm index
-        // without creating or rebuilding from scratch.
-        let indexURL = ConversationIndex.defaultFileURL(for: area)
-        guard FileManager.default.fileExists(atPath: indexURL.path) else {
+        // Only the launch's own index: a second one would write rows the list never hears of.
+        guard let reconciler = await ConversationManager.shared.files.startedReconciler(for: area, within: launchWait) else {
             return ConversationIndexReconciler.IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
         }
-        guard let tempIndex = try? ConversationIndex(fileURL: indexURL, rootIdentity: area.identity) else {
-            return ConversationIndexReconciler.IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
-        }
-        defer { tempIndex.close() }
-        guard !tempIndex.needsFullRebuild else {
-            return ConversationIndexReconciler.IncrementalBackgroundResult(skippedNeedsFullRebuild: true)
-        }
-        let tempReconciler = ConversationIndexReconciler(
-            area: area,
-            index: tempIndex,
-            scanner: LocalDirectoryPackageScanner(area: area),
-        )
-        return await tempReconciler.reconcileIncrementalBounded(
+        return await reconciler.reconcileIncrementalBounded(
             maxPackagesToParse: maxPackagesToParse,
             maxDownloadRequests: maxDownloadRequests,
             maxMarkerDownloadRequests: maxMarkerDownloadRequests,

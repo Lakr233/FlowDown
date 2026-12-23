@@ -122,6 +122,10 @@ class ModelManager: NSObject {
 
         try? FileManager.default.createDirectory(at: localModelDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: localModelDownloadTempDir, withIntermediateDirectories: true)
+        var downloadValues = URLResourceValues()
+        downloadValues.isExcludedFromBackup = true
+        var downloadDir = localModelDownloadTempDir
+        try? downloadDir.setResourceValues(downloadValues)
         localModels.send(scanLocalModels())
         cloudModels.send(scanCloudModels())
         startWatchingLocalModelDirectory()
@@ -134,7 +138,11 @@ class ModelManager: NSObject {
             }
             .store(in: &cancellables)
         cloudModels.throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true)
-            .sink { [weak self] _ in self?.dumpEligibleModelsToAppGroup() }
+            .sink { [weak self] _ in
+                // The list is empty until the data area is open: what was shared before stays until it is sent again then.
+                guard FDConvSession.rootState() != .opening else { return }
+                self?.dumpEligibleModelsToAppGroup()
+            }
             .store(in: &cancellables)
         dumpAdditionalPromptToAppGroup()
         dumpPrivateCloudComputeEnabledToAppGroup()
@@ -167,6 +175,25 @@ class ModelManager: NSObject {
             Logger.model.debugFile("reset defaultModelForConversation due to not found")
             defaultModelForConversation = ""
         }
+    }
+
+    /// The default model, or an empty id while it is not on this device. The stored choice stays for when it is back.
+    var availableDefaultModel: ModelIdentifier {
+        let id = defaultModelForConversation
+        guard isFileModel(id) else { return id }
+        let key = id.lowercased()
+        let isAvailable = cloudModels.value.contains { $0.id.lowercased() == key } || localModels.value.contains { $0.id.lowercased() == key }
+        return isAvailable ? id : ""
+    }
+
+    /// Whether `identifier` is of a model in a file, not one that comes with the system.
+    func isFileModel(_ identifier: ModelIdentifier) -> Bool {
+        !identifier.isEmpty && identifier != appleIntelligenceID && identifier != PrivateCloudComputeCenter.modelIdentifier
+    }
+
+    func clearDefaultModel(ifDeleted identifier: ModelIdentifier) {
+        guard !identifier.isEmpty, defaultModelForConversation.lowercased() == identifier.lowercased() else { return }
+        defaultModelForConversation = ""
     }
 
     func automaticSelectionCandidate() -> ModelIdentifier? {
@@ -281,4 +308,6 @@ extension ModelManager.ModelIdentifier {
         get { ModelManager.shared.defaultModelForConversation }
         set { ModelManager.shared.defaultModelForConversation = newValue }
     }
+
+    static var availableDefaultModel: Self { ModelManager.shared.availableDefaultModel }
 }

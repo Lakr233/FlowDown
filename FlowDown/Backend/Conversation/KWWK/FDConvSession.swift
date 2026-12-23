@@ -238,6 +238,10 @@ final class FDConvSession: @unchecked Sendable {
     /// Rows added since the rows were last built from the file, in order: a send's rows, and the rows other features add.
     private var tail: [Row] = []
     private var tailAttachments: [Row.ID: [Attachment]] = [:]
+    /// Says that something shown is not in the file yet (`FDConvStore.unwrittenError`); in memory only. A new row each time
+    /// it appears: Retry on it answers the last message written before it.
+    private var unwrittenNotice: Row?
+    var unwrittenNoticeId: Row.ID { "\(conversationId).unwritten" }
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
@@ -290,6 +294,8 @@ final class FDConvSession: @unchecked Sendable {
         var cancelled = false
         var failed = false
         var followsToolResults = false
+        /// The last reply was cut by the model's output limit.
+        var reachedLengthLimit = false
         /// A holder of an image a model generated was written: a stopped retry that wrote one is not undone, so the image
         /// is kept.
         var wroteImages = false
@@ -330,7 +336,12 @@ final class FDConvSession: @unchecked Sendable {
         var seenImages = 0
         /// When the reply received so far was last kept beside the file (`writeDraft`).
         var draftWrittenAt: Date?
-        /// How many of `images` have had their copy kept in the public iCloud Drive folder (`publishGeneratedImages`).
+        /// When what arrived was last shown, how many images and tool calls it had, and the next time it is to be shown
+        /// (`showReceived`). By the time since the start of the device: its clock can be set back.
+        var shownAt: TimeInterval?
+        var shownParts = 0
+        var nextShow: DispatchWorkItem?
+        /// How many of `images` have had their copy kept in Generated Images (`publishGeneratedImages`).
         var publishedImages = 0
 
         init(row: Row) { self.row = row }
@@ -390,6 +401,8 @@ final class FDConvSession: @unchecked Sendable {
     static let downloadLookMaxInterval: TimeInterval = 10
     /// Upper bound between session looks while a failed download is exponentially backed off (well under `openedExpiry`).
     static let backedOffDownloadLookMaxInterval: TimeInterval = 45
+    /// The longest wait between two searches of the whole folder for a package that is not at its places.
+    static let folderSearchMaxInterval: TimeInterval = 300
 
     private struct DownloadWaitContext {
         let creation: Date
@@ -406,8 +419,13 @@ final class FDConvSession: @unchecked Sendable {
     private(set) var downloadFailure: String?
     private var downloadWaitWork: DispatchWorkItem?
     private var downloadWaitContext: DownloadWaitContext?
+    /// Since when the package is not at its places, and when the whole folder is next searched for it (main thread).
+    private var missingSince: Date?
+    private var nextFolderSearch = Date.distantPast
     private var networkRecoveryObserver: NSObjectProtocol?
     private let openedAt = Date()
+    /// A look at the file was left out while a reply ran (`rowDidChange`).
+    private var owesLook = false
 
     /// The session's `loadState`, sent when it changes (main thread).
     private func publishLoadState(_ state: ConversationSession.LoadState) {
@@ -418,7 +436,7 @@ final class FDConvSession: @unchecked Sendable {
     private func startOpening(creation: Date, packageRelativePath: String?) {
         let id = conversationId
         let models = Self.localModelNames()
-        let reader = LegacyReaderBox(legacyDB)
+        let reader = LegacyReaderBox(AppEnvironment.current.legacyDatabase)
         let started = Date()
         let allowsCreatingPackage = Self.mayCreatePackage(id)
         let closedState = closedState
@@ -472,6 +490,7 @@ final class FDConvSession: @unchecked Sendable {
             Logger.app.errorFile("[KWWK] no folder for conversation files; marking \(id) unavailable: \(error)")
             return .unavailable(unavailable, error)
         }
+        let storage = legacyReader(storage, root: root)
         var package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
             ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
         if let problem = ConversationIndex.packageProblem(ofRowId: id) {
@@ -545,7 +564,11 @@ final class FDConvSession: @unchecked Sendable {
                     let version: Int? = if case let .readOnly(v) = area.access { v } else { nil }
                     return .unavailable(unavailable, DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version))
                 case .notFoundInLegacyDB:
-                    break
+                    if DataAreaMigrationCoordinator.shared.isLeftInOldDatabase(id, for: area) {
+                        Logger.app.infoFile("[Migration] 5.x conversation \(id) does not belong into this data area; not making it")
+                        let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                        return .unavailable(unavailable, FDConvStore.StoreError.missingPackage(id))
+                    }
                 }
             } catch let error as FDConvStore.StoreError where error == .missingPackage(id.lowercased()) {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
@@ -589,6 +612,12 @@ final class FDConvSession: @unchecked Sendable {
             Logger.app.errorFile("[KWWK] cannot make conversation file for \(id); marking unavailable: \(error)")
             return .unavailable(unavailable, error)
         }
+    }
+
+    /// What of `storage` belongs into the data area of `root`. A session takes the old database while that is not known yet.
+    private static func legacyReader(_ storage: any LegacyDatabaseReading, root: URL) -> any LegacyDatabaseReading {
+        guard let area = DataAreaRegistry.area(containing: root) else { return storage }
+        return DataAreaMigrationCoordinator.shared.oldDatabase(storage, for: area)
     }
 
     /// The reply a crash, or a package that went away, left in the draft, written into the package just opened.
@@ -860,6 +889,10 @@ final class FDConvSession: @unchecked Sendable {
                 conversationId, packageURL: store.packageURL, clearPendingWrites: !store.hasAsyncWritesInFlight,
             )
         }
+        store.onUnwrittenChanged = { [weak self] in
+            guard let self, !isDeleted else { return }
+            show()
+        }
     }
 
     /// The package of the open conversation was found elsewhere, or nowhere (main thread). Moved: the store writes at its new
@@ -1021,9 +1054,10 @@ final class FDConvSession: @unchecked Sendable {
     /// conversation in `ChatView` or when network recovers), bypassing backoff and waking `waitForDownload` immediately.
     func retryDownloadOnUserOpen() {
         assert(Thread.isMainThread)
-        guard !isDeleted, session != nil, isWaitingForDownload, let ctx = downloadWaitContext else { return }
+        guard !isDeleted, session != nil, let ctx = downloadWaitContext else { return }
         // Avoid double-triggering during the initial open within the same second.
         guard Date().timeIntervalSince(openedAt) >= 1.0 else { return }
+        guard isWaitingForDownload else { return lookForMissingPackageNow() }
         let id = conversationId
         guard ConversationIndex.packageProblem(ofRowId: id) == nil else { return }
         let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
@@ -1031,6 +1065,14 @@ final class FDConvSession: @unchecked Sendable {
         let package = knownPath.map { ctx.root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
         ConversationDownloadRequester.forPackage(package)?.requestOpenedSoon(package, conversationId: id, force: true)
         waitForDownload(creation: ctx.creation, packageRelativePath: knownPath, root: ctx.root, delay: 0.5, mayCreatePackage: ctx.mayCreatePackage)
+    }
+
+    /// Looks for a package that is gone right away, through the whole folder: the list has it again, or the person opens
+    /// the conversation.
+    func lookForMissingPackageNow() {
+        guard !isDeleted, session != nil, !isWaitingForDownload, let ctx = downloadWaitContext else { return }
+        nextFolderSearch = .distantPast
+        waitForDownload(creation: ctx.creation, packageRelativePath: ctx.packageRelativePath, root: ctx.root, delay: 0.5, mayCreatePackage: ctx.mayCreatePackage)
     }
 
     private func installNetworkRecoveryObserverIfNeeded() {
@@ -1068,7 +1110,7 @@ final class FDConvSession: @unchecked Sendable {
         let id = conversationId
         let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
         let models = Self.localModelNames()
-        let reader = LegacyReaderBox(legacyDB)
+        let reader = LegacyReaderBox(AppEnvironment.current.legacyDatabase)
         let closedState = closedState
         let baseNextDelay = min(delay * 2, Self.downloadLookMaxInterval)
         downloadWaitContext = DownloadWaitContext(
@@ -1083,11 +1125,21 @@ final class FDConvSession: @unchecked Sendable {
             let expected = knownPath.map { root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
             let allowsCreatingPackage = mayCreatePackage && Self.mayCreatePackage(id)
             let wasMissing = isPackageMissing
+            // `!(a < b)`, not `>=`: see Date+BackDeployedComparison.swift.
+            let searchesFolder = !(Date() < nextFolderSearch)
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
-                let package = isPlaceholder ? expected : FDConvStore.locatePackage(
+                var found: URL? = isPlaceholder ? expected : FDConvStore.packageAtItsPlaces(
                     conversationId: id, creation: creation, indexedPath: FDConvStore.relativePath(ofPackage: expected, root: root), root: root,
                 )
+                let isAway = found == nil
+                var isMarkedDeleted = false
+                if isAway, case .deletedAt? = ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: id)) {
+                    isMarkedDeleted = true
+                } else if isAway, searchesFolder {
+                    found = FDConvStore.existingPackage(conversationId: id, root: root)
+                }
+                let package = found ?? expected
                 let status = FDConvStore.packageStatus(of: package)
                 let requester = ConversationDownloadRequester.forPackage(package)
                 if isPlaceholder {
@@ -1143,10 +1195,13 @@ final class FDConvSession: @unchecked Sendable {
                         look = .notReadable(error)
                     }
                 case .missing:
-                    if allowsCreatingPackage, (try? reader.reader.legacyConversationSnapshot(identifier: id)) != nil {
+                    let storage = Self.legacyReader(reader.reader, root: root)
+                    if isMarkedDeleted {
+                        look = .deleted(FDConvStore.StoreError.conversationDeleted(id.lowercased()))
+                    } else if allowsCreatingPackage, (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
                         look = .reopened(OpeningBox(Self.openOnQueue(
                             conversationId: id, creation: creation, packageRelativePath: knownPath,
-                            storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
+                            storage: storage, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
                         )))
                     } else {
                         if !wasMissing {
@@ -1166,6 +1221,14 @@ final class FDConvSession: @unchecked Sendable {
                 guard !closedState.withLock({ $0 }) else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !isDeleted, session != nil else { return }
+                    if !isAway {
+                        (missingSince, nextFolderSearch) = (nil, .distantPast)
+                    } else if searchesFolder {
+                        // Each search waits as long as the package has been away: a folder of thousands is slow to go through.
+                        let since = missingSince ?? Date()
+                        missingSince = since
+                        nextFolderSearch = Date().addingTimeInterval(min(max(Date().timeIntervalSince(since), 1), Self.folderSearchMaxInterval))
+                    }
                     applyDownloadLook(
                         look, creation: creation, packageRelativePath: knownPath, root: root,
                         nextDelay: effectiveNextDelay, mayCreatePackage: mayCreatePackage,
@@ -1210,7 +1273,10 @@ final class FDConvSession: @unchecked Sendable {
             ConversationManager.shared.conversationFileWritten(opened.store.conversationId, packageURL: opened.store.packageURL)
             session.replaceEngine(FDConvSession(session: session, store: opened.store, openError: nil, attachments: opened.attachments))
         case let .deleted(error):
+            let context = downloadWaitContext
             stopWaitingForDownload()
+            // Kept for a conversation that comes back (`lookForMissingPackageNow`).
+            downloadWaitContext = context
             Logger.app.infoFile("[KWWK] conversation \(conversationId) was deleted while it downloaded")
             showWaiting(error)
         case let .notReadable(error):
@@ -1358,11 +1424,21 @@ final class FDConvSession: @unchecked Sendable {
         if let shownUpTo, let index = rows.firstIndex(where: { $0.objectId == shownUpTo.id }) {
             rows.removeSubrange((shownUpTo.including ? index + 1 : index)...)
         }
-        let displayed = rows + tail
+        var displayed = rows + tail
         if !isOpening, openError == nil {
             let shows = displayed.contains { $0.role == .user || $0.role == .assistant }
             Self.shownMessages.withLock { $0[conversationId.lowercased()] = shows }
             ConversationManager.shared.files.updateHasChatMessages(conversationId, hasChatMessages: shows)
+            // Not during a send: its next record may still get them written.
+            if turn == nil, let error = store.unwrittenError {
+                let notice = ReplyErrorDocument.document(for: String(localized: "This reply hasn't been saved yet: \(error.localizedDescription)"))
+                let row = unwrittenNotice ?? newRow(.assistant, id: unwrittenNoticeId)
+                unwrittenNotice = row
+                if row.document != notice { row.update(\.document, to: notice) }
+                displayed.append(row)
+            } else {
+                unwrittenNotice = nil
+            }
         }
         session?.showRows(displayed, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
     }
@@ -1994,7 +2070,6 @@ final class FDConvSession: @unchecked Sendable {
     /// them, so one that cannot be stored stops the send before its record is written, as before.
     private func storedAttachmentBlockWaitingForFile(_ attachment: RichEditorView.Object.Attachment) async throws -> PIContentBlock {
         for file in Self.files(of: attachment) {
-            try checkCancelled()
             _ = try await store.storeAttachmentWaitingForFile(file.data, type: file.type)
             cache(file.data, type: file.type)
         }
@@ -2200,7 +2275,6 @@ final class FDConvSession: @unchecked Sendable {
         resending = nil
         self.turn = turn
         show()
-        UIApplication.shared.isIdleTimerDisabled = true
         var ran = false
         var unsaved: UnsavedMessage?
         do {
@@ -2228,6 +2302,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
         }
         if let summary = turn.summary, KWWKToolBridge.reachedRoundLimit(summary) { appendHint(KWWKToolBridge.roundLimitHint) }
+        if turn.reachedLengthLimit, !turn.cancelled, !turn.failed { appendHint(String(localized: "The reply reached the length limit and stopped here.")) }
         if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree), !turn.wroteImages {
             // A retry stopped before any of its reply arrived: undone (what it wrote is erased), so the reply it was for
             // stays shown, as nothing replaced it.
@@ -2260,10 +2335,26 @@ final class FDConvSession: @unchecked Sendable {
         } else if !isDeleted, isPackageMissing, turn.written.isEmpty, retrying == nil {
             restoreComposer(with: object)
         }
-        UIApplication.shared.isIdleTimerDisabled = false
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
         session.endActivity()
+        // Once the last writes of the run are done.
+        DataAreaQueue.conversation(conversationId).enqueue { [weak self] in
+            DispatchQueue.main.async { self?.runEnded() }
+        }
+    }
+
+    /// The index takes what the run wrote last, and the look left out while it ran is taken.
+    private func runEnded() {
+        ConversationManager.shared.files.activeReconciler?.refreshWaitingOwnWrites()
+        if owesLook, turn == nil { rowDidChange(isOwnWrite: false) }
+    }
+
+    /// The list took a change of this conversation's file (main thread): it may be another device's. Not what this app
+    /// writes while a reply runs, which would read the whole file at every step.
+    func rowDidChange(isOwnWrite: Bool) {
+        owesLook = isOwnWrite && turn.map { !$0.ended } ?? false
+        if !owesLook { watcher?.check() }
     }
 
     private func appendHint(_ text: String) {
@@ -2305,8 +2396,9 @@ final class FDConvSession: @unchecked Sendable {
         restoreComposer(with: object)
     }
 
-    /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went),
-    /// through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new message there stays.
+    /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went) or
+    /// still holds this message, through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new
+    /// message there stays, also one of attachments alone.
     private func restoreComposer(with object: RichEditorView.Object) {
         let id = conversationId
         DispatchQueue.main.async { [weak self] in
@@ -2315,8 +2407,11 @@ final class FDConvSession: @unchecked Sendable {
             guard let self, !isDeleted, ConversationManager.shared.conversation(identifier: id) != nil || isPackageMissing else {
                 return Logger.app.infoFile("[KWWK] the conversation was deleted; the message not sent is not put back")
             }
-            let current = ConversationManager.shared.getRichEditorObject(identifier: id)
-            guard (current?.hasEmptyContent ?? true) || current?.text == object.text else {
+            let current = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
+            let sentAttachments = Set(object.attachments.map(\.id))
+            guard current.text.isEmpty || current.text == object.text,
+                  current.attachments.allSatisfy({ sentAttachments.contains($0.id) })
+            else {
                 return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
             }
             ConversationManager.shared.setRichEditorObject(identifier: id, object)
@@ -2486,7 +2581,8 @@ final class FDConvSession: @unchecked Sendable {
     /// the context goes in the user message), its text, and the timestamp in `fd.promptTimestamp` as today's row keeps it.
     /// Throws `UnsavedMessage`, before the record is written, when a file cannot be stored, and when the record cannot be
     /// written: the send then stops (`showUnsaved`). The files and the record are written on the conversation's queue
-    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile.
+    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile. A stop meanwhile takes effect
+    /// after the record is written: the composer is empty by now, so the message would be nowhere.
     @MainActor
     private func writeUserMessage(
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
@@ -2495,15 +2591,9 @@ final class FDConvSession: @unchecked Sendable {
         var blocks: [PIContentBlock] = []
         do {
             for attachment in attachments {
-                try checkCancelled()
                 blocks.append(try await storedAttachmentBlockWaitingForFile(attachment))
             }
-        } catch is InferenceUserCancellationError {
-            throw InferenceUserCancellationError()
-        } catch is CancellationError {
-            throw InferenceUserCancellationError()
         } catch { throw UnsavedMessage(underlying: error) }
-        try checkCancelled()
         if placement == .finalUserMessage, let stamp = timestamp.nilIfEmpty.flatMap({ dependencies.messageTimestampProvider?($0).nilIfEmpty }) {
             let context = ConversationSystemPromptBuilder.contextSection([stamp])
             blocks.append(.text(PITextContent(text: context, fd: BlockFD(kind: KWWKProjectionBridge.contextBlockKind))))
@@ -2514,7 +2604,6 @@ final class FDConvSession: @unchecked Sendable {
         session?.recordPromptTimestamp(timestamp, on: row)
         let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(promptTimestamp: timestamp.nilIfEmpty))
         let record = FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message)))
-        try checkCancelled()
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
@@ -2567,8 +2656,8 @@ final class FDConvSession: @unchecked Sendable {
         case let .messageUpdate(message, _):
             if turn.live == nil { startReply(message, turn: turn) }
             if let live = turn.live {
-                update(live, with: message)
-                writeDraft(live, turn: turn)
+                live.partial = message
+                showReceived(live, turn: turn)
             }
         case let .messageEnd(message):
             switch message {
@@ -2588,6 +2677,10 @@ final class FDConvSession: @unchecked Sendable {
             live.row.update(\.reasoningContent, to: "")
             live.row.update(\.thinkingDuration, to: 0)
             live.partial = nil
+            live.nextShow?.cancel()
+            live.nextShow = nil
+            live.shownAt = nil
+            live.shownParts = 0
             live.shownCount = 0
             live.draftWrittenAt = nil
             store.removeReplyDraft()
@@ -2626,6 +2719,49 @@ final class FDConvSession: @unchecked Sendable {
         tail.append(row)
         show()
         update(live, with: message)
+    }
+
+    /// The least time between two updates of a reply being received; nil: by its length (`showInterval(for:)`).
+    static var showInterval: TimeInterval?
+
+    /// The longer the reply, the longer the list takes to lay it out again.
+    private static func showInterval(for count: Int) -> TimeInterval {
+        if let showInterval { return showInterval }
+        return count > 5000 ? 0.33 : count > 2000 ? 0.11 : 0.033
+    }
+
+    /// Shows what arrived of a reply and keeps it beside the file: at once when it is the first of it or brings a tool call
+    /// or an image, otherwise at most once per `showInterval`. The last piece shows then without another one after it.
+    private func showReceived(_ live: Live, turn: Turn) {
+        guard let message = live.partial else { return }
+        let parts = message.content.count { block in
+            switch block {
+            case .toolCall, .image: true
+            default: false
+            }
+        }
+        let isFirst = live.shownCount == 0 && Self.hasReceived(message)
+        if let shownAt = live.shownAt, !isFirst, parts == live.shownParts {
+            let wait = shownAt + Self.showInterval(for: live.shownCount) - ProcessInfo.processInfo.systemUptime
+            if wait > 0 {
+                guard live.nextShow == nil else { return }
+                let next = DispatchWorkItem { [weak self, weak live, weak turn] in
+                    guard let self, let live, let turn, !turn.ended, turn.live === live, !store.isClosed else { return }
+                    live.nextShow = nil
+                    live.shownAt = nil
+                    showReceived(live, turn: turn)
+                }
+                live.nextShow = next
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: next)
+                return
+            }
+        }
+        live.nextShow?.cancel()
+        live.nextShow = nil
+        live.shownAt = ProcessInfo.processInfo.systemUptime
+        live.shownParts = parts
+        update(live, with: message)
+        writeDraft(live, turn: turn)
     }
 
     private func update(_ live: Live, with message: KWWKAI.AssistantMessage) {
@@ -2688,6 +2824,8 @@ final class FDConvSession: @unchecked Sendable {
         defer { store.removeReplyDraft() }
         let earlier = live?.partial
         if let live {
+            live.nextShow?.cancel()
+            live.nextShow = nil
             update(live, with: reply)
             session?.stopThinking(for: live.row.objectId)
         }
@@ -2726,6 +2864,7 @@ final class FDConvSession: @unchecked Sendable {
                 publishGeneratedImages(live)
             }
             turn.followsToolResults = false
+            turn.reachedLengthLimit = reply.stopReason == .length
         }
         show()
     }
@@ -2811,7 +2950,7 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// The generated images of a reply written into the conversation, each copied once (one way) into Generated Images
-    /// (`PublicFolder`: the local Files folder on iPhone and iPad, and iCloud Drive when on). Nothing there is ever read back.
+    /// (`PublicFolder`: the Files app on iPhone and iPad, iCloud Drive on a Mac). Nothing there is ever read back.
     private func publishGeneratedImages(_ live: Live) {
         guard live.publishedImages < live.images.count else { return }
         for image in live.images.dropFirst(live.publishedImages) {
@@ -2825,6 +2964,11 @@ final class FDConvSession: @unchecked Sendable {
     /// written when the app went to the background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
         defer { store.removeReplyDraft() }
+        if live.nextShow != nil, let partial = live.partial {
+            live.nextShow?.cancel()
+            live.nextShow = nil
+            update(live, with: partial)
+        }
         let imageBlocks = live.images.map(\.block)
         let received = final ?? live.partial
         let hasAny = (received.map(Self.hasReceived) ?? false) || !imageBlocks.isEmpty
@@ -3046,6 +3190,8 @@ final class FDConvSession: @unchecked Sendable {
             tailAttachments[row.objectId] = displayAttachments(outcome.attachments, rowId: row.objectId, creation: row.creation)
         }
         turn.followsToolResults = true
+        // The model may give a later call the same id: that one gets a row, and a record, of its own.
+        turn.toolRows[result.toolCallId] = nil
         show()
     }
 

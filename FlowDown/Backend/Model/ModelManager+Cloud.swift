@@ -101,12 +101,10 @@ extension ModelManager {
     func fetchModelList(identifier: CloudModelIdentifier?, block: @escaping ([String]) -> Void) {
         guard let model = cloudModel(identifier: identifier) else { return block([]) }
         if isMissingSecret(forCloudModel: model.id) { return block([]) }
-        var endpoint = model.model_list_endpoint
-        if endpoint.contains("$INFERENCE_ENDPOINT$") {
-            guard !model.endpoint.isEmpty else { return block([]) }
-            endpoint = endpoint.replacingOccurrences(of: "$INFERENCE_ENDPOINT$", with: model.endpoint)
-        }
-        guard !endpoint.isEmpty, let url = URL(string: endpoint)?.standardized else { return block([]) }
+        guard !model.endpoint.isEmpty || !model.model_list_endpoint.contains("$INFERENCE_ENDPOINT$") else { return block([]) }
+        let endpoint = CloudModelSecretSanitizer.expandedModelListEndpoint(model.model_list_endpoint, endpoint: model.endpoint)
+        // An address whose server cannot be told was not compared with the bound one, so it gets no key.
+        guard CloudModelSecretSanitizer.normalizedEndpointOrigin(of: endpoint) != nil, let url = URL(string: endpoint)?.standardized else { return block([]) }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
         if !model.token.isEmpty { request.setValue("Bearer \(model.token)", forHTTPHeaderField: "Authorization") }

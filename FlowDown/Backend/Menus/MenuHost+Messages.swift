@@ -226,6 +226,28 @@ enum MessageMenuExecutor {
 
     // MARK: - Message Row Actions
 
+    /// Takes a sent message back into the composer, in place of what is there.
+    private static func redoEditing(_ messageID: Message.ID, of session: ConversationSession, in editor: RichEditorView) {
+        guard !isSessionReadOnly(session), let message = session.message(for: messageID) else { return }
+        let attachments = session.attachments(for: messageID).compactMap(\.editorAttachment).map {
+            RichEditorView.Object.Attachment(
+                type: $0.type,
+                name: $0.name,
+                previewImage: $0.previewImage,
+                imageRepresentation: $0.imageRepresentation,
+                textRepresentation: $0.textRepresentation,
+                storageSuffix: $0.storageSuffix,
+            )
+        }
+        // A send that waits for those photos was for the draft that goes now.
+        ShortcutPendingSendCoordinator.shared.consumePendingSend(for: session.id)
+        editor.cancelLoadingPhotos()
+        editor.refill(withText: message.document, attachments: attachments)
+        session.noteResending(messageID)
+        session.deleteCurrentAndAfter(messageIdentifier: messageID)
+        Task { @MainActor in editor.focus() }
+    }
+
     private static func performMessageAction(
         _ item: MenuPlanItem,
         ref: MenuMessageRef,
@@ -244,23 +266,22 @@ enum MessageMenuExecutor {
         case .redoEditMessage:
             guard let session,
                   !isSessionReadOnly(session),
-                  let message = session.message(for: ref.id),
+                  session.message(for: ref.id) != nil,
                   let editor = listView.findRichEditor()
             else { return }
-            let attachments = session.attachments(for: ref.id).compactMap(\.editorAttachment).map {
-                RichEditorView.Object.Attachment(
-                    type: $0.type,
-                    name: $0.name,
-                    previewImage: $0.previewImage,
-                    imageRepresentation: $0.imageRepresentation,
-                    textRepresentation: $0.textRepresentation,
-                    storageSuffix: $0.storageSuffix,
-                )
+            guard editor.hasUnsentContent else { return redoEditing(ref.id, of: session, in: editor) }
+            let composer = editor.storage.id
+            listView.messageMenuHost.presentConfirmation(
+                MenuConfirmation(
+                    title: String(localized: "Replace Your Draft?"),
+                    message: String(localized: "The text and attachments you haven't sent will be removed."),
+                    confirmTitle: String(localized: "Replace"),
+                ),
+            ) { [weak editor] in
+                // A link or a Shortcut may have opened another conversation behind the question.
+                guard let editor, editor.storage.id == composer else { return }
+                redoEditing(ref.id, of: session, in: editor)
             }
-            editor.refill(withText: message.document, attachments: attachments)
-            session.noteResending(ref.id)
-            session.deleteCurrentAndAfter(messageIdentifier: ref.id)
-            Task { @MainActor in editor.focus() }
 
         case .copyMessage:
             guard !content.isEmpty else { return }

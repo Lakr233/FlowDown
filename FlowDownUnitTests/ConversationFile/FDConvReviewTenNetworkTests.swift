@@ -115,7 +115,7 @@ struct FDConvReviewTenNetworkTests {
     }
 
     /// The session is today's: the headers today's session adds reach the server the same (a request's own header wins),
-    /// and both timeouts are today's 300 s (`EventSource`'s default; it sets the request and the resource timeout).
+    /// and both timeouts are the app's for a streaming request (`ModelManager.streamingTimeout`).
     @Test
     func `the session is configured as today's streaming session`() async throws {
         let server = KWWKIdleClosingServer()
@@ -143,8 +143,9 @@ struct FDConvReviewTenNetworkTests {
             #expect(kwwk[name] == today[name], "\(name): \(kwwk[name] ?? "none") against today's \(today[name] ?? "none")")
         }
         let configuration = KWWKPerRequestHTTPClient.configuration()
-        #expect(EventSource().timeoutInterval == 300)
-        #expect(configuration.timeoutIntervalForRequest == 300 && configuration.timeoutIntervalForResource == 300)
+        #expect(ModelManager.streamingTimeout == 900)
+        #expect(configuration.timeoutIntervalForRequest == ModelManager.streamingTimeout)
+        #expect(configuration.timeoutIntervalForResource == ModelManager.streamingTimeout)
         #expect(configuration.requestCachePolicy == URLSessionConfiguration.default.requestCachePolicy)
         #expect(configuration.httpShouldSetCookies == URLSessionConfiguration.default.httpShouldSetCookies)
         #expect(configuration.allowsCellularAccess && configuration.connectionProxyDictionary == nil)

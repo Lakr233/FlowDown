@@ -9,13 +9,14 @@ import os
 /// or resetting a File Provider domain can never delete user conversations, models, or bridge state.
 public enum FileProviderBridgeContract {
     public static let appGroupIdentifier = "group.wiki.qaq"
-    public static let iCloudContainerIdentifier = "iCloud.wiki.qaq.flow.sync"
     public static let darwinDidChangeNotificationName = "wiki.qaq.flowdown.fileprovider.didChange"
 
     /// Virtual root folder identifiers exposed by `FlowDownFileProvider` in the Files app.
     public static let conversationsContainerIdentifier = "__fd_conversations__"
     public static let cloudModelsContainerIdentifier = "__fd_cloud_models__"
     public static let localModelsContainerIdentifier = "__fd_local_models__"
+    /// Before the path of a folder of conversations, in its identifier.
+    public static let conversationFolderPrefix = "convdir:"
 
     /// App Group container root (`group.wiki.qaq`), or nil when entitlements are unavailable.
     public static func appGroupContainerURL(fileManager: FileManager = .default) -> URL? {
@@ -35,6 +36,10 @@ public enum FileProviderBridgeContract {
             .appendingPathComponent("FlowDown", isDirectory: true)
             .appendingPathComponent("Models.Local", isDirectory: true)
     }
+
+    /// In the state folder: what other apps wrote that could not be saved, and why, by item.
+    public static let unsavedFolderName = "Unsaved"
+    public static let unsavedStateFileName = "unsaved.json"
 
     /// `<container>/FlowDown/FileProviderState`: bridge metadata directory shared with the File Provider extension.
     public static func stateDirectoryURL(containerURL: URL) -> URL {
@@ -71,6 +76,12 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
     public var isDebug: Bool
     public var iCloudFolderName: String
     public var updatedAtMs: Int64
+    /// The language the app runs in (`zh-Hans`, `en`), so the extension speaks it too. Nil in states written by a
+    /// version that did not publish it yet.
+    public var language: String?
+    /// Which iCloud account's data the app uses (`FilesAreaIdentity`): only a copy with the same id may be shown. Nil for
+    /// local data, and in states written by a version without the copy.
+    public var areaId: String?
 
     public init(
         version: Int = Self.currentVersion,
@@ -78,12 +89,16 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
         isDebug: Bool,
         iCloudFolderName: String,
         updatedAtMs: Int64,
+        language: String? = nil,
+        areaId: String? = nil,
     ) {
         self.version = version
         self.kind = kind
         self.isDebug = isDebug
         self.iCloudFolderName = iCloudFolderName
         self.updatedAtMs = updatedAtMs
+        self.language = language
+        self.areaId = areaId
     }
 
     public static func read(from url: URL) -> FileProviderActiveAreaState? {
@@ -104,12 +119,16 @@ public struct FileProviderActiveAreaState: Codable, Equatable, Sendable {
 public struct FileProviderConversationTitleEntry: Codable, Equatable, Sendable {
     public var id: String
     public var title: String
+    /// The title is not the conversation's: FlowDown shows its date until it is downloaded. Good for a name in the list, and
+    /// for nothing that is written.
+    public var isDate: Bool?
     public var creationMs: Int64
     public var modifiedMs: Int64
 
-    public init(id: String, title: String, creationMs: Int64, modifiedMs: Int64) {
+    public init(id: String, title: String, isDate: Bool = false, creationMs: Int64, modifiedMs: Int64) {
         self.id = id
         self.title = title
+        self.isDate = isDate ? true : nil
         self.creationMs = creationMs
         self.modifiedMs = modifiedMs
     }

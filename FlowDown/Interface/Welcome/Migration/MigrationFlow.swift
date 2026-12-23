@@ -38,15 +38,10 @@ final class MigrationFlow {
         guard activeFlow?.container?.presentingViewController == nil else { return activeFlow }
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return nil }
         if entry == .reimport {
-            DataAreaMigrationCoordinator.shared.prepareForReimport()
+            DataAreaMigrationCoordinator.shared.openSession()
         }
         let flow = MigrationFlow(entry: entry)
         flow.presentModally(from: presenter, root: flow.makeRootController())
-        if entry == .reimport {
-            Task {
-                await DataAreaMigrationCoordinator.shared.retryFromFlow(isReimport: true)
-            }
-        }
         return flow
     }
 
@@ -128,6 +123,16 @@ final class MigrationFlow {
         finished = true
         if Self.activeFlow === self { Self.activeFlow = nil }
         container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+    }
+
+    /// The finishing button of the completed page. Every other way out only closes the page, and so does this one while
+    /// something is still to come.
+    func finish() {
+        #if DEBUG
+            if previewSnapshot != nil { return dismiss() }
+        #endif
+        DataAreaMigrationCoordinator.shared.endFinishedSession()
+        dismiss()
     }
 
     func performRetryFailedItems() {

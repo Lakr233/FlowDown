@@ -76,6 +76,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 ),
             )
         }
+        #if DEBUG
+            if isMigrationPreview { ConversationManager.listConversationFilesAtLaunch() }
+        #endif
+        if !isRunningTests {
+            NotificationCenter.default.addObserver(
+                forName: ConversationDownloadRequester.networkDidRecoverNotification,
+                object: nil,
+                queue: nil,
+            ) { _ in
+                DataAreaMigrationCoordinator.shared.resumeSession()
+            }
+        }
         DataAreaSyncStatusMonitor.shared.start()
         #if os(iOS) && !targetEnvironment(macCatalyst)
             BackgroundSyncCoordinator.shared.registerTasksAtLaunch(isRunningTests: isRunningTests)
@@ -86,8 +98,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         #if !targetEnvironment(macCatalyst)
             SharedFilesDomain.register()
         #endif
-        // Exports and Generated Images, made in the background: in the local Files folder on iPhone and iPad, and in
-        // the public iCloud Drive folder when iCloud is there and sync is on.
+        // Exports and Generated Images, made in the background: in the Files app on iPhone and iPad, in iCloud Drive on a
+        // Mac when iCloud is there and sync is on.
         if !isRunningTests {
             PublicFolder.prepare()
             #if DEBUG
@@ -121,6 +133,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 object: nil,
                 queue: .main,
             ) { _ in
+                DataAreaMigrationCoordinator.shared.appDidEnterBackground()
                 let taskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
                 let finish: @Sendable () -> Void = {
                     let id = taskLock.withLock { current -> UIBackgroundTaskIdentifier in
@@ -147,19 +160,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 queue: .main,
             ) { _ in
                 DataAreaFilePresenterRegistry.resumeForForeground()
+                DataAreaMigrationCoordinator.shared.appWillEnterForeground()
             }
             filePresenterLifecycleObservers = [backgroundObserver, foregroundObserver]
         }
     #endif
 
     #if targetEnvironment(macCatalyst)
+        /// Quit from the Dock, or by the system as it shuts down.
+        func applicationWillTerminate(_: UIApplication) { saveDraftsThenExit {} }
+
         @objc func terminate(_: Any?) { requestApplicationExit() }
         @objc override func performClose(_: Any?) { requestApplicationExit() }
 
         func requestApplicationExit() {
-            guard ConversationSessionManager.shared.hasExecutingSessions else { terminateApplication() }
+            guard ConversationSessionManager.shared.hasExecutingSessions else { return saveDraftsThenExit { terminateApplication() } }
             guard !isPresentingExitConfirmation else { return }
-            guard let rootViewController = mainWindow?.rootViewController else { terminateApplication() }
+            guard let rootViewController = mainWindow?.rootViewController else { return saveDraftsThenExit { terminateApplication() } }
             isPresentingExitConfirmation = true
             let alert = AlertViewController(title: "Exit", message: "Exiting now will interrupt the running conversation.") { [weak self] context in
                 context.addAction(title: "Cancel") {
@@ -168,12 +185,28 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 }
                 context.addAction(title: "Exit", attribute: .accent) {
                     self?.isPresentingExitConfirmation = false
-                    context.dispose { terminateApplication() }
+                    context.dispose { saveDraftsThenExit { terminateApplication() } }
                 }
             }
             rootViewController.topMostController.present(alert, animated: true)
         }
     #endif
+}
+
+/// Drafts are saved a second after the last change, which a quit would not wait for. It waits here instead, but never
+/// longer than `timeout`.
+@MainActor
+func saveDraftsThenExit(timeout: DispatchTimeInterval = .seconds(2), save: (@Sendable () -> Void)? = nil, exit: () -> Void) {
+    // The app never got as far as having drafts, and its storage may be what is broken.
+    guard !RecoveryMode.isActivated else { return exit() }
+    let save = save ?? ConversationManager.shared.makeRichEditorObjectsSave()
+    let saved = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        save()
+        saved.signal()
+    }
+    if saved.wait(timeout: .now() + timeout) == .timedOut { Logger.app.errorFile("quitting before the drafts are saved") }
+    exit()
 }
 
 func terminateApplication() -> Never {

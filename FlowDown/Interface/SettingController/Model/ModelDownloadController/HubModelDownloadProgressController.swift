@@ -66,7 +66,7 @@ class HubModelDownloadProgressController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard task == nil else { return }
-        UIApplication.shared.isIdleTimerDisabled = true
+        ConversationSessionManager.shared.modelDownloadDidStart()
         // Ask for extra time when the app moves to the background; anything not finished by
         // then stays staged and resumes on the next attempt.
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ModelDownload") { [weak self] in self?.endBackgroundTask() }
@@ -74,6 +74,8 @@ class HubModelDownloadProgressController: UIViewController {
         task = Task.detached { [weak self] in
             var downloadError: Error?
             do { try await ModelManager.shared.downloadHubModel(with: downloader) } catch { downloadError = error }
+            // Also when this page is gone: the download runs on without it.
+            await ConversationSessionManager.shared.modelDownloadDidEnd()
             await self?.finish(error: downloadError)
         }
     }
@@ -93,7 +95,6 @@ class HubModelDownloadProgressController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        UIApplication.shared.isIdleTimerDisabled = false
         endBackgroundTask()
     }
 
@@ -221,7 +222,6 @@ class HubModelDownloadProgressController: UIViewController {
     @MainActor
     private func finish(error: Error?) {
         endBackgroundTask()
-        UIApplication.shared.isIdleTimerDisabled = false
         if let error {
             if (error as? HubDownloadError) == .cancelled { return }
             snapshot.error = (error as? HubDownloadError) ?? HubModelDownloader.map(error, cancelled: false)

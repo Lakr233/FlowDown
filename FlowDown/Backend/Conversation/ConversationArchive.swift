@@ -145,7 +145,7 @@ enum ConversationArchive {
                 let list = cached.attachments(for: message.objectId)
                 if !list.isEmpty { attachmentsByMessage[message.objectId] = list }
             }
-            return FDConvDisplayRows.Rows(messages: cached.messages, attachments: attachmentsByMessage)
+            return FDConvDisplayRows.Rows(messages: cached.conversationMessages, attachments: attachmentsByMessage)
         }
 
         let entry = manager.files.entry(for: conversationID)

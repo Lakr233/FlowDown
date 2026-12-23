@@ -87,7 +87,8 @@ class CloudModelEditorController: SettingPageController {
             self?.buildEndpointMenu(for: self?.identifier ?? "", view: view) ?? []
         })
         tokenInfoView = addInfoRow(icon: "key.horizontal", title: "Authorization (Optional)", description: "This token is sent as a Bearer credential in the Authorization header.", value: authorizationDisplayValue(for: model), tap: { [weak self] view in
-            self?.presentAuthorizationEditor(for: view)
+            guard let self, !presentAddressQuestion() else { return }
+            presentAuthorizationEditor(for: view)
         })
         let modelID = model?.model_identifier ?? ""
         addInfoRow(icon: "circle", title: "Model Identifier", description: "The name of the model to be used.", value: modelID.isEmpty ? notConfigured : modelID, menu: { [weak self] view in
@@ -122,7 +123,7 @@ class CloudModelEditorController: SettingPageController {
 
         addHeader("Networking (Advanced)")
         headerInfoView = addInfoRow(icon: "pencil", title: "Header", description: "This value will be added to the request as additional header.", value: headerDisplayValue(for: model), tap: { [weak self] view in
-            guard let self, let current = ModelManager.shared.cloudModel(identifier: identifier) else { return }
+            guard let self, !presentAddressQuestion(), let current = ModelManager.shared.cloudModel(identifier: identifier) else { return }
             let raw = (try? JSONSerialization.data(withJSONObject: current.headers, options: [.prettyPrinted, .sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
             (view.parentViewController ?? self).presentJsonMapEditor(title: "Edit Header", text: raw) { object in
                 self.editModel(updatesSecrets: true) { $0.update(\.headers, to: object) }
@@ -188,6 +189,38 @@ class CloudModelEditorController: SettingPageController {
         let model = ModelManager.shared.cloudModel(identifier: identifier)
         tokenInfoView?.configure(value: authorizationDisplayValue(for: model))
         headerInfoView?.configure(value: headerDisplayValue(for: model))
+    }
+
+    /// Asks before the credentials go to an address that was changed outside the app. Until then the editors would show no
+    /// credentials, and saving there would replace the ones that are kept.
+    private func presentAddressQuestion() -> Bool {
+        guard let mismatch = ModelManager.shared.endpointOriginMismatch(for: identifier),
+              let model = ModelManager.shared.cloudModel(identifier: identifier)
+        else { return false }
+        let before = mismatch.expectedOrigin
+        let message: String.LocalizationValue
+        switch mismatch.address {
+        case .endpoint:
+            let now = mismatch.actualOrigin ?? model.endpoint
+            message = "The inference endpoint of this model was changed outside FlowDown.\n\nBefore: \(before)\nNow: \(now)\n\nYour API key is sent there only if you allow it."
+        case .modelList:
+            let now = mismatch.actualOrigin ?? model.model_list_endpoint
+            message = "The address this model gets its model list from was changed outside FlowDown.\n\nBefore: \(before)\nNow: \(now)\n\nYour API key is sent there only if you allow it."
+        }
+        presentSettingAlert(title: "Send API Key to the New Address?", message: message, confirmTitle: "Allow", cancelTitle: "Cancel", onConfirm: { [weak self] in
+            guard let self else { return }
+            do {
+                try ModelManager.shared.confirmEndpointOriginChange(mismatch, for: identifier)
+            } catch {
+                Logger.model.errorFile("[SmallFiles] failed to bind the new address of model \(identifier): \(error)")
+                presentSettingAlert(title: "Error", message: "Your choice could not be saved. Please try again.")
+                return
+            }
+            refreshSecretIndicators()
+            guard !presentAddressQuestion(), let updated = ModelManager.shared.cloudModel(identifier: identifier) else { return }
+            _ = serverModelListLoader.load(.init(model: updated))
+        })
+        return true
     }
 
     func presentAuthorizationEditor(for view: ConfigurableInfoView) {

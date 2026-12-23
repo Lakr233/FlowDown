@@ -121,7 +121,7 @@ struct MCPServerDeviceEnabledStoreTests {
             #expect(store.isEnabled(for: orphanedID))
 
             service.purgeOrphanedEnabledStates()
-            #expect(store.storedState(for: orphanedID) == nil && store.storedState(for: removable.id) == false)
+            #expect(store.storedState(for: orphanedID) == true && store.storedState(for: removable.id) == false)
 
             service.remove(removable.id)
             await SmallFilesCoordinator.shared.waitForPendingWrites()
