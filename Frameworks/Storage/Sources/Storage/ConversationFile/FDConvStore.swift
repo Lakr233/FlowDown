@@ -1048,8 +1048,28 @@ public final class FDConvStore {
             .appendingPathComponent("\(conversationId).json", isDirectory: false)
     }
 
+    /// Where a draft goes that has to make room for another one (`UnwrittenRecords`): `<conversation id>.<new id>.json`
+    /// beside it. An older version of the app leaves these files alone.
+    static func earlierReplyDraftURL(besides draft: URL) -> URL {
+        draft.deletingPathExtension().appendingPathExtension(newId()).appendingPathExtension(draft.pathExtension)
+    }
+
+    /// The drafts that made room for another one, the one kept first in front.
+    private static func earlierReplyDraftURLs(besides draft: URL) -> [URL] {
+        let prefix = draft.deletingPathExtension().lastPathComponent + "."
+        let files = (try? FileManager.default.contentsOfDirectory(at: draft.deletingLastPathComponent(), includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        func kept(_ url: URL) -> Date { (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast }
+        return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.lastPathComponent != draft.lastPathComponent }.sorted { kept($0) < kept($1) }
+    }
+
+    /// Removes everything kept beside the file of a conversation that is deleted.
+    static func removeReplyDrafts(conversationId: String, root: URL) {
+        let draft = replyDraftURL(conversationId: conversationId, root: root)
+        for url in earlierReplyDraftURLs(besides: draft) + [draft] { try? FileManager.default.removeItem(at: url) }
+    }
+
     /// Writes the draft over the one before it, whole (atomically), on the conversation's queue, unless that one holds a
-    /// finished reply that is not in the file.
+    /// finished reply that is not in the file. One from before the conversation was opened is moved aside.
     public func writeReplyDraft(_ draft: ReplyDraft) throws {
         guard !isClosed else { throw StoreError.closed(conversationId) }
         let unwritten = unwritten
@@ -1057,8 +1077,9 @@ public final class FDConvStore {
     }
 
     /// The draft, nil when there is none or it cannot be read.
-    public func readReplyDraft() -> ReplyDraft? {
-        let url = replyDraftURL
+    public func readReplyDraft() -> ReplyDraft? { readReplyDraft(at: replyDraftURL) }
+
+    private func readReplyDraft(at url: URL) -> ReplyDraft? {
         guard let data = try? queue.run("read the reply draft of conversation \(conversationId)", { try Data(contentsOf: url) }) else { return nil }
         return try? JSONDecoder().decode(ReplyDraft.self, from: data)
     }
@@ -1090,9 +1111,8 @@ public final class FDConvStore {
         }
     }
 
-    private func hasReplyDraft() -> Bool {
-        let url = replyDraftURL
-        return (try? queue.run("look for the reply draft of conversation \(conversationId)") { FileManager.default.fileExists(atPath: url.path) }) ?? false
+    private func hasReplyDraft(at url: URL) -> Bool {
+        (try? queue.run("look for the reply draft of conversation \(conversationId)") { FileManager.default.fileExists(atPath: url.path) }) ?? false
     }
 
     /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, then
@@ -1102,19 +1122,32 @@ public final class FDConvStore {
     /// when the record it goes under is gone; the draft is removed then too. The draft's holders (generated images) are
     /// written after the reply's record, or, when there is none (only images arrived), where it would have gone; those in
     /// the file already are not written again. A draft that cannot be read is removed; one that cannot be written stays for
-    /// the next open. Returns the reply record written, or the last holder written when only holders were.
+    /// the next open, its reply shown and written before the next record. Returns the reply record written, or the last
+    /// holder written when only holders were. The drafts that made room for another one are written first.
     ///
     /// Another device may have gone on meanwhile, and what it wrote may come before or after this. So nothing here is newer
     /// than when the reply was received, not even a select to keep pi's last line on the active branch: the conversation
     /// stays where the person went on. On the conversation's queue.
     @discardableResult
     public func recoverReplyDraft() throws -> ConversationEntry? {
-        guard !isClosed, hasReplyDraft() else { return nil }
-        guard let draft = readReplyDraft() else {
-            removeReplyDraft()
+        guard !isClosed else { return nil }
+        var written: ConversationEntry?
+        var failure: Error?
+        for url in Self.earlierReplyDraftURLs(besides: replyDraftURL) + [replyDraftURL] {
+            do { written = try recoverReplyDraft(at: url) ?? written } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+        return written
+    }
+
+    private func recoverReplyDraft(at url: URL) throws -> ConversationEntry? {
+        guard hasReplyDraft(at: url) else { return nil }
+        guard let draft = readReplyDraft(at: url) else {
+            removeRecoveredDraft(at: url)
             return nil
         }
-        guard draft.launchId != Self.launchId else { return nil }
+        // Shown already, and nowhere but here.
+        guard draft.launchId != Self.launchId, !unwritten.lines.contains(where: { $0.id == draft.id }) else { return nil }
         func live(_ id: String?) -> ConversationEntry? { id.flatMap { tree.entry(id: $0) }.flatMap { $0.isErased ? nil : $0 } }
         func interrupted(_ id: String?) -> ConversationEntry? {
             guard let entry = live(id), case let .message(.assistant(message)) = entry.body, message.stopReason == Self.interruptedStopReason else { return nil }
@@ -1139,7 +1172,10 @@ public final class FDConvStore {
                 reply.stopReason = Self.interruptedStopReason
                 var record = Record(id: draft.id, parentId: draft.parentId, body: .message(.assistant(reply)))
                 record.milliseconds = received(under: draft.parentId)
-                written = try append(record, keepingLastLineOnActiveBranch: false)
+                do { written = try append(record, keepingLastLineOnActiveBranch: false) } catch {
+                    if (draft.holders ?? []).isEmpty { showRecovered(record, from: url, error: error) }
+                    throw error
+                }
             } else if half != nil, let parentId = draft.parentId {
                 // The file was replaced just now: the draft stays for the next open.
                 throw StoreError.unknownEntry(parentId)
@@ -1170,8 +1206,29 @@ public final class FDConvStore {
             }
         }
         try synchronize()
-        removeReplyDraft()
+        removeRecoveredDraft(at: url)
         return written
+    }
+
+    private func removeRecoveredDraft(at url: URL) {
+        let location = location
+        let unwritten = unwritten
+        try? fileWork("remove the recovered reply draft of conversation \(conversationId)") {
+            guard !location.isMissing else { return }
+            try unwritten.removeRecoveredDraft(at: url)
+        }
+    }
+
+    /// A recovered reply the file refused: in memory, and written before the next record, as one that just ended.
+    private func showRecovered(_ record: Record, from url: URL, error: Error) {
+        if error is StoreError { return }
+        if case .readOnly? = error as? DataAreaError { return }
+        let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: timestamp(of: record), fd: record.fd, body: record.body)
+        guard let line = try? ConversationLine(encoding: entry) else { return }
+        unwritten.addRecovered(line, from: url, error: error)
+        remember(line)
+        rebuildTree()
+        tellUnwrittenChange()
     }
 
     /// The whole reply into the record of its half, which keeps its id, place and time and gets a newer `fd.rev`: every
