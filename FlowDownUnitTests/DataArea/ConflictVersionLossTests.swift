@@ -201,6 +201,48 @@ struct ConflictVersionLossTests {
 
     // MARK: A Version That Is Not Wholly There
 
+    /// Keeps versions that can be removed one by one, as iCloud's can.
+    private final class SingleVersions: DataAreaVersionProvider, @unchecked Sendable {
+        private let lock = NSLock()
+        private var versions: [String: [DataAreaConflictVersion]] = [:]
+        func add(_ version: DataAreaConflictVersion, of url: URL) { lock.withLock { versions[url.standardizedFileURL.path, default: []].append(version) } }
+        func conflictVersions(of url: URL) -> [DataAreaConflictVersion] { lock.withLock { versions[url.standardizedFileURL.path] ?? [] } }
+        func removeConflictVersions(of url: URL) throws { lock.withLock { versions[url.standardizedFileURL.path] = nil } }
+        func removeConflictVersions(_ merged: [DataAreaConflictVersion], of url: URL) throws {
+            lock.withLock { versions[url.standardizedFileURL.path]?.removeAll { merged.contains($0) } }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func `of two conflict versions only the one that can be read is merged and removed`(isUnreadableFirst: Bool) throws {
+        try Sandbox.with("mixed-versions") { sandbox in
+            let versions = SingleVersions()
+            let root = try ConvArea.area(sandbox, versions: versions).conversationsURL
+            let id = F.newId()
+            let base = try F.jsonl(id: id, entries: ["m1"])
+            func with(_ message: String, _ ms: Int64) throws -> Data {
+                try ConversationFileWriter.appending(ConvArea.user(message, parent: "m1", ms: F.creationMs + ms, text: message), to: base)
+            }
+            let package = ConversationPackage.packageURL(root: root, conversationId: id, creationMilliseconds: F.creationMs)
+            try ConversationPackage.write(jsonl: with("ours", 10), attachments: [:], to: package)
+            let readable = try ConversationConflictTests.version(sandbox, "readable", jsonl: with("theirs1", 20), attachments: [:])
+            let unreadable = try ConversationConflictTests.version(sandbox, "unreadable", jsonl: with("theirs2", 30), attachments: [:])
+            let messages = ConversationPackage.jsonlURL(package: unreadable.url)
+            let away = sandbox.folder.appendingPathComponent("away.jsonl")
+            try FileManager.default.moveItem(at: messages, to: away)
+            for version in isUnreadableFirst ? [unreadable, readable] : [readable, unreadable] { versions.add(version, of: package) }
+
+            #expect(throws: (any Error).self) { try ConversationConflicts.resolve(package: package, versions: versions) }
+            #expect(versions.conflictVersions(of: package).map(\.id) == ["unreadable"])
+            #expect(try ConvArea.contents(package).lines.compactMap(\.id).sorted() == ["m1", "ours", "theirs1"])
+
+            try FileManager.default.moveItem(at: away, to: messages)
+            #expect(try ConversationConflicts.resolve(package: package, versions: versions))
+            #expect(versions.conflictVersions(of: package).isEmpty)
+            #expect(try ConvArea.contents(package).lines.compactMap(\.id).sorted() == ["m1", "ours", "theirs1", "theirs2"])
+        }
+    }
+
     @Test
     func `messages of a conflict version whose message file is not here yet are not thrown away`() throws {
         let after = try Self.resolve { version, _ in

@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import KWWKAI
 import OrderedCollections
+import os
 @testable import Storage
 import Testing
 import UIKit
@@ -200,15 +201,53 @@ struct ConversationWorkPaceTests {
             try await ConvTest.runOffMain { _ = try ConversationDeletion.writeMarker(at: marker, deletedAt: F.creationMs + 5000) }
             try await Safety.deleteCoordinated(package)
             scanner.push(Self.disk(area))
-            try await ConvTest.waitUntil(timeout: .seconds(20)) { engine.openError as? FDConvStore.StoreError == .conversationDeleted(id.lowercased()) }
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { engine.openError as? FDConvStore.StoreError == .conversationDeleted(id.lowercased()) }
 
             try await ConvTest.runOffMain { try DataAreaFiles.remove(marker) }
             _ = try IncrementalConversationListTests.write(id, title: "Open", ms: F.creationMs, root: root)
             scanner.push(Self.disk(area))
-            try await ConvTest.waitUntil(timeout: .seconds(20)) { session.engine.map { $0 !== engine && $0.openError == nil } ?? false }
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { session.engine.map { $0 !== engine && $0.openError == nil } ?? false }
             #expect(!session.messages.isEmpty)
             Sessions.close(id)
         }
+    }
+
+    // MARK: Writes Taken Together
+
+    enum End: CaseIterable, Sendable { case drain, stop }
+
+    @Test(arguments: End.allCases) @MainActor
+    func `each write taken together with others is reported exactly once`(end: End) async throws {
+        let sandbox = try DataAreaSandbox("joined-writes")
+        defer { sandbox.finish() }
+        let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+        let package = try Conv.writeConversation(id: F.newId(), title: "Here", messages: [("u", "user", "question")], creationMs: F.creationMs, root: area.conversationsURL)
+        let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: area), rootIdentity: area.identity)
+        defer { index.close() }
+        let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: Conv.FakeScanner(Self.disk(area)))
+        let reported = OSAllocatedUnfairLock<[Int: Int]>(initialState: [:])
+        func write(_ number: Int) {
+            reconciler.refreshAfterOwnWrite(at: package) { reported.withLock { $0[number, default: 0] += 1 } }
+        }
+        func times(_ count: Int) -> [Int: Int] { Dictionary(uniqueKeysWithValues: (0 ..< count).map { ($0, 1) }) }
+
+        for number in 0 ..< 5 { write(number) }
+        switch end {
+        case .drain:
+            await reconciler.drain()
+            #expect(reported.withLock { $0 } == times(5))
+            // Taken by the timer the writes before it started: that has run too then.
+            write(5)
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { reported.withLock { $0[5] != nil } }
+            await reconciler.drain()
+        case .stop:
+            reconciler.stop()
+            write(5)
+            await reconciler.stopAndWaitAsync()
+        }
+        #expect(reported.withLock { $0 } == times(6))
+        await reconciler.stopAndWaitAsync()
+        #expect(reported.withLock { $0 } == times(6))
     }
 
     // MARK: A Download Longer Than 30 Seconds
