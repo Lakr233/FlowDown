@@ -108,6 +108,8 @@ final class SyncedDevice {
         }
         DataMaintenance.secretStore = secretStore
         DataMaintenance.localModelDirProvider = { models }
+        let modelDownloads = sandbox.folder.appendingPathComponent("LocalModelsTemp", isDirectory: true)
+        DataMaintenance.localModelDownloadTempDirProvider = { modelDownloads }
         DataMaintenance.appGroupCloudModelsURL = { sharedModels }
         DataMaintenance.evaluationDeleteHandler = {}
 

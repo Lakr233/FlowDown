@@ -272,6 +272,45 @@ struct SharedKeysTests {
         try DataAreaFiles.writeSmallFile(serverFile.encode(), to: SmallFileKind.mcp.fileURL(in: area, id: OldAppData.serverId))
     }
 
+    @Test(arguments: [false, true])
+    func `updating from 5.x deletes the key and header of deleted items everywhere only with iCloud sync on`(syncEnabled: Bool) async throws {
+        let sandbox = try Sandbox("upgrade-removed")
+        defer { sandbox.finish() }
+        let databaseDir = sandbox.folder.appendingPathComponent("Objects.db", isDirectory: true)
+        let seeder = try SQLiteTestSeeder(databaseDir: databaseDir)
+        let model = OldAppData.model()
+        model.update(\.removed, to: true)
+        try seeder.insert(model)
+        let server = OldAppData.server()
+        server.update(\.removed, to: true)
+        try seeder.insert(server)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: databaseDir)
+        defer { reader.close() }
+        let area = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: syncEnabled)).area
+        try #require(area.kind == (syncEnabled ? .iCloud : .local))
+        let keychain = FakeKeychainBackend()
+        let secretStore = SecretStore(backend: keychain)
+        try secretStore.writeModelSecret(ModelSecret(token: "shared-key", headers: [:]), for: OldAppData.modelId)
+        try secretStore.writeMCPHeader(Self.sharedHeader, for: OldAppData.serverId)
+        let entries = [(SecretStore.modelSecretService, OldAppData.modelId), (SecretStore.mcpHeaderService, OldAppData.serverId)]
+        for (service, account) in entries {
+            keychain.setRaw(Data("{}".utf8), service: service, account: account, synchronizable: false)
+        }
+
+        let run = try await DataAreaMigrationOrchestrator(
+            legacyReader: reader, area: area, migrationStateURL: MigrationStateStore.fileURL(for: area), secretStore: secretStore,
+            cloudPuller: NoHistory(),
+        ).runPhase1SmallFilesOnly()
+        try #require(run.state.smallFilesCompleted && run.state.failedItems.isEmpty)
+        #expect(SmallFileStore.hasDeletionMarker(id: OldAppData.modelId, kind: .model, in: area))
+        #expect(SmallFileStore.hasDeletionMarker(id: OldAppData.serverId, kind: .mcp, in: area))
+        for (service, account) in entries {
+            #expect((keychain.storedItem(service: service, account: account, synchronizable: true) == nil) == syncEnabled, "\(service)")
+            #expect(keychain.storedItem(service: service, account: account, synchronizable: false) == nil, "\(service)")
+        }
+    }
+
     private struct NoHistory: LegacyCloudKitPulling {
         func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult { .skipped }
     }
@@ -364,7 +403,11 @@ struct SharedKeysTests {
     /// The iCloud Keychain on a device that has not got the latest change yet: reads see what has arrived, a write is the
     /// latest one everywhere.
     private final class LateKeychain: KeychainBackend, @unchecked Sendable {
-        private struct Key: Hashable { var service, account: String; var synchronizable: Bool }
+        private struct Key: Hashable {
+            var service, account: String
+            var synchronizable: Bool
+        }
+
         private let state = OSAllocatedUnfairLock(initialState: (here: [Key: Data](), everywhere: [Key: Data]()))
 
         func deliver() { state.withLock { $0.here = $0.everywhere } }

@@ -1320,7 +1320,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     if area.status(of: fileURL) == .downloaded {
                         try? DataAreaFiles.remove(fileURL)
                     }
-                    try? secretStore.deleteModelSecret(for: row.objectId)
+                    // With sync off the marker stays here: the entry in iCloud Keychain may be in use on other devices.
+                    if area.kind == .local {
+                        try? secretStore.deleteLocalFallbackModelSecret(for: row.objectId)
+                    } else {
+                        try? secretStore.deleteModelSecret(for: row.objectId)
+                    }
                     try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
                     guard area.status(of: markerURL) != .missing else {
                         throw MigrationVerificationError.deletionMarkerMissing(markerURL.lastPathComponent)
@@ -1474,7 +1479,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     if area.status(of: fileURL) == .downloaded {
                         try? DataAreaFiles.remove(fileURL)
                     }
-                    try? secretStore.deleteMCPHeader(for: row.objectId)
+                    // With sync off the marker stays here: the entry in iCloud Keychain may be in use on other devices.
+                    if area.kind == .local {
+                        try? secretStore.deleteLocalFallbackMCPHeader(for: row.objectId)
+                    } else {
+                        try? secretStore.deleteMCPHeader(for: row.objectId)
+                    }
                     try? LocalSecretFailures.clearFailure(kind: .mcp, id: row.objectId, in: failureFile)
                     guard area.status(of: markerURL) != .missing else {
                         throw MigrationVerificationError.deletionMarkerMissing(markerURL.lastPathComponent)
