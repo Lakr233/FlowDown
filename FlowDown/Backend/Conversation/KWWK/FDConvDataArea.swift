@@ -15,6 +15,8 @@ enum FDConvDataArea {
         var failed = false
         var identityObserver: NSObjectProtocol?
         var environmentProvider: @Sendable (Bool) -> DataAreaEnvironment = { FDConvDataArea.currentICloudEnvironment(syncEnabled: $0) }
+        /// The token of `environmentProvider`, without looking up the container, which can take long.
+        var identityTokenProvider: @Sendable () -> Data? = { FDConvDataArea.currentIdentityToken() }
         var directoriesProvider: @Sendable () throws -> LocalDirectories = { try FDConvDataArea.defaultDirectories() }
         var versionProviderFactory: @Sendable () -> any DataAreaVersionProvider = { FileVersionProvider() }
         var fileProviderContainerURLProvider: @Sendable () -> URL? = { FileProviderBridgeContract.appGroupContainerURL() }
@@ -41,6 +43,21 @@ enum FDConvDataArea {
         return DataAreaEnvironment.current(containerIdentifier: CloudKitConfig.containerIdentifier, syncEnabled: syncEnabled)
     }
 
+    private static func currentIdentityToken() -> Data? {
+        #if DEBUG
+            if let environment = DebugICloudFolder.environment(syncEnabled: true) { return environment.ubiquityIdentityToken }
+        #endif
+        return DataAreaEnvironment.archivedIdentityToken()
+    }
+
+    /// Whether `area` is the open data area and the iCloud account is still the one it was opened for. The account can
+    /// change before `NSUbiquityIdentityDidChange` is handled, and its data can then be at the same path. Not on the main thread.
+    static func isStillCurrent(_ area: any DataArea) -> Bool {
+        guard let opened = activeResult, opened.area === area else { return false }
+        guard opened.area.kind == .iCloud, let token = opened.state.ubiquityIdentityToken else { return true }
+        return DataAreaAccountIdentity.tokensEqual(token, state.withLock { $0.identityTokenProvider }())
+    }
+
     private static let state = OSAllocatedUnfairLock(initialState: State())
     /// One opening/reopening at a time; never asked for on the main thread (`DataAreaQueue.offMain` asserts in DEBUG).
     private static let setupQueue = DispatchQueue(label: "wiki.qaq.flowdown.data-area.setup", qos: .userInitiated)
@@ -48,7 +65,12 @@ enum FDConvDataArea {
     /// Injectable environment provider for tests (defaults to `DataAreaEnvironment.current(...)`).
     static var environmentProvider: @Sendable (Bool) -> DataAreaEnvironment {
         get { state.withLock { $0.environmentProvider } }
-        set { state.withLock { $0.environmentProvider = newValue } }
+        set {
+            state.withLock {
+                $0.environmentProvider = newValue
+                $0.identityTokenProvider = { newValue(true).ubiquityIdentityToken }
+            }
+        }
     }
 
     /// Injectable `LocalDirectories` provider for tests (defaults to `LocalDirectories.standard()`).
@@ -228,6 +250,7 @@ enum FDConvDataArea {
             s.failed = false
             s.identityObserver = nil
             s.environmentProvider = { FDConvDataArea.currentICloudEnvironment(syncEnabled: $0) }
+            s.identityTokenProvider = { FDConvDataArea.currentIdentityToken() }
             s.directoriesProvider = { try FDConvDataArea.defaultDirectories() }
             s.versionProviderFactory = { FileVersionProvider() }
             s.fileProviderContainerURLProvider = { FileProviderBridgeContract.appGroupContainerURL() }

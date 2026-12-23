@@ -102,6 +102,7 @@ public enum FilesRequestArchive {
             var request = request
             request.conversationId = id
             let target: URL
+            var isBack = false
             switch place(of: request, in: area) {
             case let .notDownloaded(url): return .waiting(url)
             case let .here(package): target = package
@@ -109,8 +110,7 @@ public enum FilesRequestArchive {
                 if let deletedAt {
                     // Deleted on another device. As for any device that had not seen the delete, newer records keep it.
                     guard ConversationDeletion.hasRecords(after: deletedAt, in: contents) else { return .superseded("the conversation was deleted") }
-                    try mayWrite()
-                    try DataAreaFiles.remove(ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id))
+                    isBack = true
                 }
                 target = area.conversationsURL.appendingPathComponent(request.path, isDirectory: true)
             }
@@ -118,6 +118,9 @@ public enum FilesRequestArchive {
                 try mayWrite()
                 try FilesConversationChange.merge(payload, as: id, into: $0)
             }
+            // After the conversation is there: a marker does not take one with newer records, and without it nothing would say
+            // that the old one was deleted.
+            if isBack { try DataAreaFiles.remove(ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)) }
             return done(target, id: id, request, in: area)
         }
     }

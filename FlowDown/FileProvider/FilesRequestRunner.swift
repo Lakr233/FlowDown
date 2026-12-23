@@ -25,7 +25,10 @@ final class FilesRequestRunner: @unchecked Sendable {
         private let taken = OSAllocatedUnfairLock(initialState: false)
         var isTakenBack: Bool { taken.withLock { $0 } }
         func takeBack() { taken.withLock { $0 = true } }
-        func check() throws { if isTakenBack { throw CancellationError() } }
+        /// Asked right before each write.
+        func check(_ area: any DataArea) throws {
+            guard !isTakenBack, FDConvDataArea.isStillCurrent(area) else { throw CancellationError() }
+        }
     }
 
     private struct State {
@@ -35,6 +38,7 @@ final class FilesRequestRunner: @unchecked Sendable {
         /// Of the run that is under way.
         var permit: Permit?
         var stepHook: (@Sendable (Step, FilesRequest) throws -> Void)?
+        var afterWrite: (@Sendable () -> Void)?
     }
 
     /// What a carried out request needs once the archive has it.
@@ -80,6 +84,12 @@ final class FilesRequestRunner: @unchecked Sendable {
         state.withLockUnchecked { $0.permit }?.takeBack()
     }
 
+    /// Another account may be coming. What is under way writes nothing any more; the rest goes on once that is settled.
+    func stop() {
+        state.withLockUnchecked { $0.permit }?.takeBack()
+        wake()
+    }
+
     /// Whether `work` was done after `limit`.
     private static func wait(atMost limit: TimeInterval, for work: @escaping @Sendable () async -> Void) async -> Bool {
         let waiting = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(uncheckedState: nil)
@@ -117,6 +127,8 @@ final class FilesRequestRunner: @unchecked Sendable {
                 return DataAreaSwitchCoordinator.shared.whenTransitionFinished { FilesRequestRunner.shared.wake() }
             }
             var blocked: Set<String> = []
+            /// Items with a change that failed. A delete made after it does not wait for it: the marker ends the change.
+            var failing: Set<String> = []
             var nextLook: Date?
             var changed = false
             var index = 0
@@ -127,16 +139,22 @@ final class FilesRequestRunner: @unchecked Sendable {
                 guard !permit.isTakenBack, FilesCopyKeeper.shared.target?.areaId == target.areaId else { break }
                 let retry = state.withLockUnchecked { $0.retries[request.id] }
                 let isBlocked = !blocked.isDisjoint(with: request.itemKeys)
-                guard !isBlocked, retry.map({ $0.date <= Date() }) ?? true else {
-                    if isBlocked || retry?.isBlocking ?? true { blocked.formUnion(request.itemKeys) }
+                let isBehindFailed = !request.action.isDelete && !failing.isDisjoint(with: request.itemKeys)
+                guard !isBlocked, !isBehindFailed, retry.map({ $0.date <= Date() }) ?? true else {
+                    if isBlocked { blocked.formUnion(request.itemKeys) }
+                    if isBehindFailed || retry?.isBlocking ?? false { failing.formUnion(request.itemKeys) }
                     if let retry { nextLook = min(nextLook ?? retry.date, retry.date) }
                     continue
+                }
+                guard await isStillCurrent(target.area) else {
+                    note("waits: the iCloud account is another one", request)
+                    break
                 }
                 do {
                     try step(.begun, request)
                     var result = try await carryOut(request, in: target, permit)
-                    // Carried out or not, it is not known whether what comes after a switch has it.
-                    try permit.check()
+                    // One that is in the archive is finished also then: a switch copies the archive after the last write.
+                    if case .done = result {} else if permit.isTakenBack { throw CancellationError() }
                     if case let .waiting(url) = result {
                         await onQueue { _ = try? target.area.startDownloading(url) }
                         note("waits for a download", request)
@@ -169,8 +187,12 @@ final class FilesRequestRunner: @unchecked Sendable {
                     let payload = target.requests.payloadURL(of: request)
                     if (try? await onQueue({ FilesRequestArchive.isHopeless(request, payload: payload) })) == true {
                         // It would never work, and everything after it for the same item would wait for ever.
+                        if request.action.hasPayload, await !keepAside(payload, of: request) {
+                            let date = putOff(request, after: retry, isBlocking: false)
+                            nextLook = min(nextLook ?? date, date)
+                            continue
+                        }
                         Logger.app.errorFile("[FilesRequests] \(request.action.rawValue) dropped: \(error)")
-                        if request.action.hasPayload { await onQueue { Self.keepAside(payload, of: request) } }
                         await onQueue { FilesCopyKeeper.shared.refresh(request.path, isModel: request.action.isModel, done: request.id) }
                         try? target.requests.remove(request)
                         changed = true
@@ -179,7 +201,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                     let date = putOff(request, after: retry)
                     nextLook = min(nextLook ?? date, date)
                     note("failed, tried again later: \(error)", request)
-                    blocked.formUnion(request.itemKeys)
+                    failing.formUnion(request.itemKeys)
                 }
             }
             if let nextLook { wake(after: max(nextLook.timeIntervalSinceNow, 0.5)) }
@@ -200,18 +222,29 @@ final class FilesRequestRunner: @unchecked Sendable {
         return next.date
     }
 
-    /// What can never be carried out is not thrown away: it is what the person wrote.
-    private static func keepAside(_ payload: URL, of request: FilesRequest) {
-        guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return }
+    private func isStillCurrent(_ area: any DataArea) async -> Bool {
+        (try? await onQueue { FDConvDataArea.isStillCurrent(area) }) ?? false
+    }
+
+    private func keepAside(_ payload: URL, of request: FilesRequest) async -> Bool {
+        (try? await onQueue { Self.keepAside(payload, of: request) }) ?? false
+    }
+
+    /// What can never be carried out is not thrown away: it is what the person wrote. False when it could not be kept.
+    private static func keepAside(_ payload: URL, of request: FilesRequest) -> Bool {
+        guard FileManager.default.fileExists(atPath: payload.path) else { return true }
+        guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return false }
         do {
             let containsKey = try request.action.isModel && CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(contentsOf: payload))
             try FilesUnsavedFolder.keep(
                 payload, as: (request.path as NSString).lastPathComponent, containsKey: containsKey, atMs: request.createdMs,
                 stateFolder: FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL),
             )
+            return true
         } catch {
             let error = error as NSError
-            Logger.app.errorFile("[FilesRequests] what was dropped cannot be kept: \(error.domain) \(error.code)")
+            Logger.app.errorFile("[FilesRequests] what is to be dropped cannot be kept: \(error.domain) \(error.code)")
+            return false
         }
     }
 
@@ -240,10 +273,11 @@ final class FilesRequestRunner: @unchecked Sendable {
 
     private func carryOut(_ request: FilesRequest, in target: FilesCopyKeeper.Target, _ permit: Permit) async throws -> Result {
         if request.action == .deleteConversation { return try await delete(request, in: target.area, permit) }
-        let outcome = try await onQueue {
-            try FilesRequestArchive.carryOut(
+        let outcome = try await onQueue { [self] in
+            defer { state.withLockUnchecked { $0.afterWrite }?() }
+            return try FilesRequestArchive.carryOut(
                 request, payload: target.requests.payloadURL(of: request), in: target.area, secretStore: ModelManager.shared.secretStore,
-                mayWrite: permit.check,
+                mayWrite: { try permit.check(target.area) },
             )
         }
         switch outcome {
@@ -283,7 +317,7 @@ final class FilesRequestRunner: @unchecked Sendable {
             }
             guard let id = request.conversationId?.lowercased() ?? FDConvStore.conversationId(ofPackage: package)?.lowercased(),
                   ConversationDeletion.isValidMarkerConversationId(id)
-            else { throw FilesChangeError.invalidDocument("the conversation has no valid id") }
+            else { return (.superseded("the conversation has no id to delete it by"), nil) }
             // The look and the delete are one step on the conversation's queue, where the app writes too.
             return try DataAreaQueue.conversation(id).run("carry out a delete from Files") {
                 let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
@@ -294,7 +328,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                 guard !ConversationDeletion.hasRecords(after: request.createdMs, in: contents), (edit?.updatedAtMs ?? .min) <= request.createdMs else {
                     return (.superseded("the conversation went on after it was deleted in Files"), nil)
                 }
-                try permit.check()
+                try permit.check(area)
                 try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: request.createdMs)
                 return (.done(path: nil, conversationId: nil), (package, id))
             }
@@ -393,6 +427,9 @@ final class FilesRequestRunner: @unchecked Sendable {
             s.retries = [:]
         }
     }
+
+    /// Runs when the archive has a change, before the run knows.
+    func setAfterWriteForTesting(_ hook: (@Sendable () -> Void)?) { state.withLockUnchecked { $0.afterWrite = hook } }
 
     /// As if it had failed for some minutes.
     func setTriedForTesting(_ id: String) {

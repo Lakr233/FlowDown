@@ -141,6 +141,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     func handleAccountIdentityChange() async {
         await gate.withLock {
             guard let current = FDConvDataArea.activeResult else { return }
+            // Before anything else: what waits from Files is for the account that is left.
+            FilesRequestRunner.shared.stop()
             let directories: LocalDirectories
             let environment: DataAreaEnvironment
             do {

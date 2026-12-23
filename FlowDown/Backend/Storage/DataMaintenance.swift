@@ -131,6 +131,16 @@ enum DataMaintenance {
     static func eraseAllData() async throws {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaMigrationCoordinator.shared.stopAndWait()
+            var activeArea = resolveActiveDataArea()
+            if activeArea == nil {
+                activeArea = try await DataAreaQueue.shared.perform {
+                    try FDConvDataArea.prepare().area
+                }
+            }
+            // Before anything goes: nothing can be erased there.
+            if let activeArea, case let .readOnly(version) = activeArea.access {
+                throw DataAreaError.readOnly(path: activeArea.rootURL.path, formatVersion: version)
+            }
             await FilesRequestRunner.shared.wipe()
             defer { FilesCopyKeeper.shared.resume() }
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
@@ -138,12 +148,6 @@ enum DataMaintenance {
             let legacyCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
             let legacyMCPServerIds = legacyDB.modelContextServerList().map(\.objectId)
             let legacyTemplateIds = legacyDB.templateList().map(\.objectId)
-            var activeArea = resolveActiveDataArea()
-            if activeArea == nil {
-                activeArea = try await DataAreaQueue.shared.perform {
-                    try FDConvDataArea.prepare().area
-                }
-            }
 
             await MainActor.run {
                 ChatSelection.shared.select(.none)

@@ -766,15 +766,19 @@
                 try await d.openData()
                 await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
                 await FilesRequestRunner.shared.run()
-                FilesRequestRunner.shared.setStepHookForTesting(nil)
                 let isHeld = DispatchSemaphore(value: 0)
                 DataAreaQueue.conversation(item.id).enqueue { isHeld.wait() }
-                await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 0.5)
-                isHeld.signal()
-                await DataAreaQueue.drainAllQueues()
-                try await Task.sleep(for: .milliseconds(300))
-                #expect(d.requests.all().count == 1)
-                #expect(try Self.title(d.contents(item)) != "New")
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                // As the switch does: no other run begins until it is over.
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 0.5)
+                    isHeld.signal()
+                    await DataAreaQueue.drainAllQueues()
+                    try await Task.sleep(for: .milliseconds(300))
+                    let (count, title) = try await MainActor.run { try (d.requests.all().count, Self.title(d.contents(item))) }
+                    #expect(count == 1)
+                    #expect(title != "New")
+                }
                 await d.settle()
                 #expect(d.requests.all().isEmpty)
                 #expect(try Self.title(d.contents(item)) == "New")
@@ -794,9 +798,9 @@
                 try await d.openData()
                 await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
                 await FilesRequestRunner.shared.run()
-                FilesRequestRunner.shared.setStepHookForTesting(nil)
                 let isHeld = DispatchSemaphore(value: 0)
                 DataAreaQueue.conversation(item.id).enqueue { isHeld.wait() }
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
                 let run = Task.detached { await FilesRequestRunner.shared.run() }
                 try await Task.sleep(for: .milliseconds(300))
                 let start = Date()
@@ -811,6 +815,193 @@
                 FilesCopyKeeper.shared.resume()
                 await d.settle()
                 #expect(FilesCopyState.read(root: d.copy)?.isComplete == true)
+            }
+        }
+
+        // MARK: What Is Left Behind
+
+        /// The app runs again with a change from Files waiting, and nothing of it was carried out yet.
+        @MainActor
+        private func openWaiting(_ d: Device) async throws {
+            FilesRequestRunner.shared.setStepHookForTesting { _, _ in throw CancellationError() }
+            try await d.openData()
+            await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
+            await FilesRequestRunner.shared.run()
+        }
+
+        @Test @MainActor
+        func `a delete goes past a rename that fails on a damaged file and one without an id ends`() async throws {
+            try await with("files-delete-damaged") { d in
+                try await d.launch()
+                let known = try d.add(["a"]), unknown = try d.add(["b"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                let files = d.files()
+                _ = try files.renameItem(withIdentifier: known.fileId, toName: "New.fdconv")
+                let areaId = try #require(d.requests.all().first?.areaId)
+                var rename = try #require(d.requests.all().first)
+                // As one of a conversation Files knew no id of.
+                rename.conversationId = nil
+                try d.requests.update(rename)
+                for item in [known, unknown] { try Data("{\"type\":\"ses".utf8).write(to: ConversationPackage.jsonlURL(package: item.url)) }
+                try await d.launch()
+                #expect(d.requests.all().map(\.action) == [.renameConversation])
+                try d.requests.add(FilesRequest(areaId: areaId, createdMs: Self.nowMs, action: .deleteConversation, path: known.path, conversationId: known.id))
+                try d.requests.add(FilesRequest(areaId: areaId, createdMs: Self.nowMs, action: .deleteConversation, path: unknown.path))
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(!DataAreaFixtures.exists(known.url) && d.deletedAt(known) != nil)
+                #expect(DataAreaFixtures.exists(unknown.url))
+            }
+        }
+
+        @Test @MainActor
+        func `nothing of one account is written once another one is signed in`() async throws {
+            try await with("files-account-changed") { d in
+                try await d.launch()
+                let item = try d.add(["a"]), other = try d.add(["b"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "New.fdconv")
+                _ = try d.files().deleteItem(withIdentifier: other.fileId)
+                try await openWaiting(d)
+                let bytes = try Data(contentsOf: ConversationPackage.jsonlURL(package: item.url))
+                @MainActor func expectUntouched(_ sourceLocation: SourceLocation = #_sourceLocation) throws {
+                    #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: item.url)) == bytes, sourceLocation: sourceLocation)
+                    #expect(DataAreaFixtures.exists(other.url) && d.deletedAt(other) == nil, sourceLocation: sourceLocation)
+                }
+                // Before the app hears of it.
+                d.token.withLock { $0 = DataAreaSandbox.tokenB }
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                await FilesRequestRunner.shared.run()
+                #expect(d.requests.all().count == 2)
+                try expectUntouched()
+
+                // While one is under way.
+                d.token.withLock { $0 = DataAreaSandbox.tokenA }
+                let isHeld = DispatchSemaphore(value: 0)
+                DataAreaQueue.conversation(item.id).enqueue { isHeld.wait() }
+                let run = Task.detached { await FilesRequestRunner.shared.run() }
+                try await Task.sleep(for: .milliseconds(300))
+                d.token.withLock { $0 = DataAreaSandbox.tokenB }
+                let change = Task.detached { await DataAreaSwitchCoordinator.shared.handleAccountIdentityChange() }
+                try await Task.sleep(for: .milliseconds(300))
+                isHeld.signal()
+                await run.value
+                await change.value
+                try expectUntouched()
+                #expect(FDConvDataArea.activeArea?.rootURL.path.contains("containerB") == true)
+            }
+        }
+
+        @Test @MainActor
+        func `an import that got in just before a switch is not made again`() async throws {
+            try await with("files-import-switch") { d in
+                try await d.launch()
+                await d.quit()
+                let id = DataAreaFixtures.newId()
+                let source = try DataAreaFixtures.package(id: id, entries: ["i"], root: d.sandbox.folder.appendingPathComponent("elsewhere"))
+                _ = try d.files().importDocument(at: source, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
+                try await openWaiting(d)
+                // Taken back while the import is written.
+                let isHeld = DispatchSemaphore(value: 0)
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                FilesRequestRunner.shared.setAfterWriteForTesting { isHeld.wait() }
+                let deletedAt = Self.nowMs + 1000
+                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                    await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 1)
+                    FilesRequestRunner.shared.setAfterWriteForTesting(nil)
+                    isHeld.signal()
+                    try await Task.sleep(for: .milliseconds(500))
+                    // The person deletes it before sync is on again.
+                    try await MainActor.run {
+                        let package = try #require(d.package(ofId: id))
+                        try ConversationDeletion.delete(conversationId: id, package: package, root: d.area.conversationsURL, deletedAt: deletedAt)
+                    }
+                }
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(d.package(ofId: id) == nil)
+                #expect(d.package(ofId: FilesConversationChange.restoredConversationId(oldId: id, deletedAtMs: deletedAt)) == nil)
+            }
+        }
+
+        @Test @MainActor
+        func `an edit stopped before it is written leaves the delete it undoes`() async throws {
+            try await with("files-edit-stopped") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                try write("in-files", after: "a", to: item, in: d.files())
+                try ConversationDeletion.delete(conversationId: item.id, package: item.url, root: d.area.conversationsURL, deletedAt: Self.base + 1000)
+                let request = try #require(d.requests.all().first)
+                let payload = d.requests.payloadURL(of: request)
+                // Stopped at each moment it may be.
+                var asked = 0, stopAt = 1
+                while stopAt < 5 {
+                    asked = 0
+                    let outcome = try? FilesRequestArchive.carryOut(request, payload: payload, in: d.area, secretStore: d.secrets) {
+                        asked += 1
+                        if asked == stopAt { throw CancellationError() }
+                    }
+                    guard outcome == nil else { break }
+                    #expect(d.deletedAt(item) != nil && !DataAreaFixtures.exists(item.url))
+                    stopAt += 1
+                }
+                #expect(stopAt == 2)
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(try d.contents(item).lines.contains { $0.id == "in-files" })
+                #expect(d.deletedAt(item) == nil)
+            }
+        }
+
+        @Test @MainActor
+        func `a damaged change stays until it can be kept aside`() async throws {
+            try await with("files-keep-fails") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                let areaId = try #require(FilesCopyState.read(root: d.copy)?.areaId)
+                let request = try d.requests.add(FilesRequest(areaId: areaId, createdMs: Self.nowMs, action: .editConversation, path: item.path, conversationId: item.id)) { payload in
+                    try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+                    try Data("not a line".utf8).write(to: ConversationPackage.jsonlURL(package: payload))
+                }
+                // No folder can be made there.
+                let unsaved = FileProviderBridgeContract.stateDirectoryURL(containerURL: d.group).appendingPathComponent(FileProviderBridgeContract.unsavedFolderName)
+                try Data().write(to: unsaved)
+                try await d.launch()
+                #expect(d.requests.all().map(\.id) == [request.id])
+                try FileManager.default.removeItem(at: unsaved)
+                FilesRequestRunner.shared.setTriedForTesting(request.id)
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: unsaved.path).count == 1)
+            }
+        }
+
+        @Test @MainActor
+        func `erasing data that is read only drops no change from Files`() async throws {
+            try await with("files-erase-read-only") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "New.fdconv")
+                try Data("{\"version\":99}".utf8).write(to: d.area.formatURL)
+                try await openWaiting(d)
+                guard case .readOnly = d.area.access else { return #expect(Bool(false), "the data is not read only") }
+                await #expect(throws: DataAreaError.self) { try await DataMaintenance.eraseAllData() }
+                #expect(d.requests.all().count == 1)
+                #expect(FileManager.default.fileExists(atPath: d.copy.path))
+                #expect(DataAreaFixtures.exists(item.url))
             }
         }
     }
