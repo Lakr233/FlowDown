@@ -1561,6 +1561,15 @@ public final class FDConvStore {
             }
         }
 
+        /// Packages that are not downloaded and may be this conversation's: only their contents say whose they are.
+        func notDownloadedCandidates(for conversationId: String) -> [URL] {
+            lock.withLock {
+                let listed = listing()
+                return ((listed.byShortId[ConversationPackage.shortId(conversationId.lowercased())] ?? []) + listed.renamed)
+                    .filter { packageStatus(of: $0) == .notDownloaded }
+            }
+        }
+
         private func listing() -> (byShortId: [String: [URL]], renamed: [URL]) {
             if let listed { return listed }
             var byShortId: [String: [URL]] = [:]
