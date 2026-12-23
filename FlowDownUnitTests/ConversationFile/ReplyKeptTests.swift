@@ -77,7 +77,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: only "user Look up both." is left; the tool rows and the answer are gone.
     @Test @MainActor
     func `the answer stays after two rounds of tools whose calls share an id`() async throws {
         try await Self.lookUpBoth("two rounds, one id", rounds: [[Call("call_0", "lookup", Self.tea)], [Call("call_0", "lookup", Self.milk)]], greets: false)
@@ -88,7 +87,6 @@ struct ReplyKeptTests {
         try await Self.lookUpBoth("control, two rounds", rounds: [[Call("call_0", "lookup", Self.tea)], [Call("call_1", "lookup", Self.milk)]], greets: false)
     }
 
-    // Today: only "assistant Both found." is left; the question and everything before it are gone.
     @Test @MainActor
     func `the conversation stays after one reply that calls two tools with the same id`() async throws {
         try await Self.lookUpBoth("one reply, one id twice", rounds: [[Call("call_0", "lookup", Self.tea), Call("call_0", "lookup", Self.milk)]], greets: true)
@@ -174,7 +172,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: the rows end at "user Tell me.", there is no draft and no error row, and it is the same opened again.
     @Test @MainActor
     func `a finished reply that cannot be written is not lost, and the conversation says so`() async throws {
         try await Self.finishReply("reply on a full disk", onFullDisk: true)
@@ -223,7 +220,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: records are only "user Tell me."; the reply is in neither the file nor the draft, though the disk works again.
     @Test @MainActor
     func `a reply is not lost when only an earlier record of its turn could not be written`() async throws {
         try await Self.finishReplyAfterFault("fault at the start of the turn", faulty: true)
@@ -255,7 +251,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: the active path is ["second"]; the old question and answer are not in the conversation any more.
     @Test @MainActor
     func `the history stays when a record is written whose parent could not be`() async throws {
         try await Self.appendTwo("parent not written", faulty: true)
@@ -264,6 +259,69 @@ struct ReplyKeptTests {
     @Test @MainActor
     func `control: the history stays when both records are written`() async throws {
         try await Self.appendTwo("control, both written", faulty: false)
+    }
+
+    /// A reply that could not be written is written, whole and once, before the next message; the notice then goes.
+    @Test @MainActor
+    func `a finished reply that could not be written is written with the next message, and the notice goes`() async throws {
+        try await S.run(script: Script([.held(Streaming.partial, then: Streaming.rest), .stream(Script.text("Yes."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                @MainActor func notices() -> [String] { h.session.messages.compactMap { ReplyErrorDocument.description(in: $0.document) } }
+                let finished = h.send("Tell me.")
+                try await Streaming.waitForPartial(h)
+                faults.fail(next: .max)
+                h.script.release()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                try await Self.quiet(h.store)
+                #expect(notices().count == 1, "\(h.rows)")
+
+                faults.stop()
+                try await h.sendAndWait("Still there?")
+                try await Self.quiet(h.store)
+                #expect(notices().isEmpty, "\(h.rows)")
+                let records = ["user Tell me.", "assistant stop thinking[Let me think.] Partial answer.", "user Still there?", "assistant stop Yes."]
+                #expect(h.records == records, "\(h.records)")
+                #expect(!FileManager.default.fileExists(atPath: h.store.replyDraftURL.path), "nothing is left to keep beside the file")
+                await h.reopen()
+                #expect(h.records == records, "opened again: \(h.records)")
+            }
+        }
+    }
+
+    /// A record that is nowhere but in memory is deleted while nothing can be written: it stays deleted, and its text never
+    /// gets into the file; what comes after it does.
+    @Test @MainActor
+    func `a record that could not be written can be deleted`() async throws {
+        try await DataAreaSandbox.withAsync("unwritten") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            try ConversationIndexTests.writeConversation(id: id, messages: [("u1", "user", "Old question"), ("a1", "assistant", "Old answer")], creationMs: F.creationMs, root: root)
+            let store = try await DataAreaQueue.conversation(id).perform { try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root) }
+            func shown(_ store: FDConvStore) -> [String] {
+                store.tree.activePath.filter { entry in
+                    guard !entry.isErased, case .message = entry.body else { return false }
+                    return true
+                }.map(\.id)
+            }
+            try await Self.withWriteFaults(id) { faults in
+                faults.fail(next: .max)
+                try store.append(.init(id: "first", parentId: "a1", body: ConvArea.user("first", parent: nil, ms: 0, text: "First").body))
+                try await Self.quiet(store)
+                #expect(shown(store) == ["u1", "a1", "first"] && store.unwrittenError != nil, "\(shown(store))")
+                try store.erase(["first"])
+                try await Self.quiet(store)
+                #expect(shown(store) == ["u1", "a1"] && store.unwrittenError == nil, "\(shown(store))")
+
+                faults.stop()
+                try store.append(.init(id: "second", parentId: store.activeLeafId, body: ConvArea.user("second", parent: nil, ms: 0, text: "Second").body))
+                try await Self.quiet(store)
+                #expect(shown(store) == ["u1", "a1", "second"], "\(shown(store))")
+                let file = try await DataAreaQueue.conversation(id).perform { try Data(contentsOf: store.jsonlURL) }
+                #expect(!String(decoding: file, as: UTF8.self).contains("First"))
+                let opened = try await DataAreaQueue.conversation(id).perform { try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root) }
+                #expect(shown(opened) == ["u1", "a1", "second"], "opened again: \(shown(opened))")
+            }
+        }
     }
 
     enum Ending { case error, stop }
@@ -317,7 +375,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: only the error row is left.
     @Test @MainActor
     func `the conversation stays when a reply breaks off with an error and its half cannot be written`() async throws {
         try await Self.breakOff("error, half not written", .error, faulty: true)
@@ -328,7 +385,6 @@ struct ReplyKeptTests {
         try await Self.breakOff("control, error", .error, faulty: false)
     }
 
-    // Today: only "User cancelled the operation." is left.
     @Test @MainActor
     func `the conversation stays when a reply is stopped and its half cannot be written`() async throws {
         try await Self.breakOff("stop, half not written", .stop, faulty: true)
@@ -337,6 +393,163 @@ struct ReplyKeptTests {
     @Test @MainActor
     func `control: the conversation stays when a reply is stopped`() async throws {
         try await Self.breakOff("control, stop", .stop, faulty: false)
+    }
+
+    // MARK: The Reply Kept Beside the File While Nothing Can Be Written
+
+    /// What the draft on disk holds, once every write has been tried.
+    @MainActor
+    private static func keptReply(_ h: S.Harness) async throws -> String? {
+        try await quiet(h.store)
+        return h.store.readReplyDraft().map { FDConvDisplayRows.texts($0.reply.content) }
+    }
+
+    @Test @MainActor
+    func `the half of a reply that broke off is kept, not the error, while nothing can be written`() async throws {
+        let broken = Script.Reply.lost([Script.chunk(["role": "assistant", "content": "Hello"])])
+        try await S.run(script: Script([.stream(Script.text("Hi.")), broken, broken, broken])) { h in
+            try await h.sendAndWait("Hello.")
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Say hello.")
+                let kept = try await Self.keptReply(h)
+                #expect(h.rows.contains("assistant Hello") && !h.records.contains("assistant stop Hello"), "it broke off: \(h.rows)")
+                #expect(kept == "Hello", "kept beside the file: \(kept ?? "nothing")")
+
+                faults.stop()
+                await h.reopen()
+                #expect(h.rows == ["user Hello.", "assistant Hi.", "user Say hello.", "assistant Hello"], "opened again: \(h.rows)")
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a finished reply is kept, not the half of a stopped retry, and the newest finished one of two`() async throws {
+        let half = Script.Reply.held([Script.chunk(["role": "assistant", "content": "Half"])], then: [Script.chunk([:], finish: "stop"), Script.done])
+        try await S.run(script: Script([.stream(Script.text("First answer.")), half, .stream(Script.text("Second answer."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Tell me.")
+                let first = try await Self.keptReply(h)
+                #expect(first == "First answer.", "kept beside the file: \(first ?? "nothing")")
+
+                h.session.retry(byClearAfter: try #require(h.session.messages.last).objectId)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "assistant Half" }
+                h.session.cancelCurrentTask {}
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil }
+                h.script.release()
+                let afterStop = try await Self.keptReply(h)
+                #expect(afterStop == "First answer.", "kept after the stopped retry: \(afterStop ?? "nothing")")
+
+                h.session.retry(byClearAfter: try #require(h.session.messages.last).objectId)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil && h.rows.contains("assistant Second answer.") }
+                let afterRetry = try await Self.keptReply(h)
+                #expect(afterRetry == "Second answer.", "kept after the retry that finished: \(afterRetry ?? "nothing")")
+
+                faults.stop()
+                await h.reopen()
+                #expect(h.rows == ["user Tell me.", "assistant Second answer."], "opened again: \(h.rows)")
+            }
+        }
+    }
+
+    /// The app went to the background mid-reply, so its half is in the file; then nothing can be written any more.
+    @Test @MainActor
+    func `a finished reply kept beside the file replaces its half that is in the file`() async throws {
+        try await S.run(script: Script([.held(Streaming.partial, then: Streaming.rest)])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                let finished = h.send("Tell me.")
+                try await Streaming.waitForPartial(h)
+                S.goToBackgroundAndBack()
+                try await Self.quiet(h.store)
+                #expect(h.records == ["user Tell me.", "assistant aborted thinking[Let me think.] Partial"], "\(h.records)")
+                faults.fail(next: .max)
+                h.script.release()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                let kept = try await Self.keptReply(h)
+                #expect(kept == "Partial answer.", "kept beside the file: \(kept ?? "nothing")")
+
+                faults.stop()
+                await h.reopen()
+                #expect(h.rows == ["user Tell me.", "assistant Partial answer."], "opened again: \(h.rows)")
+                #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "its half is there as another version")
+            }
+        }
+    }
+
+    /// Another device went on from the half before the finished reply got into the file: both stay.
+    @Test @MainActor
+    func `a finished reply kept beside the file is not dropped when its half was gone on from`() async throws {
+        try await DataAreaSandbox.withAsync("half-continued") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            try ConversationIndexTests.writeConversation(id: id, messages: [("u1", "user", "Question")], creationMs: F.creationMs, root: root)
+            func reply(_ text: String, _ stopReason: String) -> PIAssistantMessage {
+                PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
+            }
+            let recovered = try await DataAreaQueue.conversation(id).perform { () throws -> [String] in
+                let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                try store.appendInterruptedReply(reply("Half", "aborted"), parentId: "u1", id: "half")
+                try store.append(.init(id: "u2", parentId: "half", body: ConvArea.user("u2", parent: nil, ms: 0, text: "Go on").body))
+                try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: reply("Half and whole", "stop"), launchId: FDConvStore.orphanedLaunchId))
+                try store.recoverReplyDraft()
+                return store.tree.entries.filter { !$0.isErased }.map(\.id)
+            }
+            #expect(Set(recovered).isSuperset(of: ["u1", "half", "u2", "whole"]), "\(recovered)")
+        }
+    }
+
+    // MARK: The Notice
+
+    @Test @MainActor
+    func `the notice is not read as the newest reply`() async throws {
+        try await S.run(script: Script([.stream(Script.text("Rye bread."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Which bread?")
+                try await Self.quiet(h.store)
+                let notice = try #require(h.session.messages.compactMap { ReplyErrorDocument.description(in: $0.document) }.first)
+                #expect(h.rows.count == 3, "the reply and the notice below it: \(h.rows)")
+
+                #expect(try await ShortcutUtilities.latestReplyAsync(for: h.conversation) == "Rye bread.")
+                #expect(try ShortcutUtilities.latestReply(for: h.conversation) == "Rye bread.")
+                #expect(ConversationArchive.chatMessages(in: h.conversation.id).map(S.describe) == ["user Which bread?", "assistant Rye bread."])
+                let preview = ConversationManager.shared.recentConversations().first { $0.conversation.id == h.conversation.id }?.messagePreview
+                #expect(preview?.contains(notice) != true, "in the list: \(preview ?? "nothing")")
+
+                var exported = ""
+                ConversationManager.shared.exportConversation(identifier: h.conversation.id, exportFormat: .markdown) { exported = (try? $0.get()) ?? "" }
+                #expect(exported.contains("Rye bread.") && !exported.contains(notice), "\(exported)")
+
+                let titles = ChatServiceSpy()
+                try await ConvTest.withChatService(titles) { _ = await h.session.generateConversationMetadata() }
+                let asked = String(describing: titles.receivedBodies)
+                #expect(asked.contains("Rye bread.") && !asked.contains(notice), "\(asked)")
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `Retry on the notice answers the newest message, also when the notice is there again`() async throws {
+        let script = Script([.stream(Script.text("One.")), .stream(Script.text("Two.")), .stream(Script.text("Two again."))])
+        try await S.run(script: script) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                @MainActor func notice() -> S.Row? { h.session.messages.last { ReplyErrorDocument.description(in: $0.document) != nil } }
+                // The message itself is written each time, and the reply before it with it: the notice goes and comes again.
+                faults.fail(next: .max)
+                try await h.sendAndWait("First.")
+                try await Self.quiet(h.store)
+                #expect(notice() != nil, "\(h.rows)")
+                try await h.sendAndWait("Second.")
+                try await Self.quiet(h.store)
+                let again = try #require(notice(), "\(h.rows)")
+
+                faults.stop()
+                h.session.retry(byClearAfter: again.objectId)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil && h.rows.last == "assistant Two again." }
+                #expect(h.rows == ["user First.", "assistant One.", "user Second.", "assistant Two again."], "\(h.rows)")
+            }
+        }
     }
 
     // MARK: Stop While an Attachment Is Being Stored
@@ -386,7 +599,6 @@ struct ReplyKeptTests {
         return (inConversation, inComposer, "rows: \(h.rows); records: \(h.records); composer: \(composer)")
     }
 
-    // Today: rows and records are only "User cancelled the operation."; the composer holds nothing.
     @Test @MainActor
     func `a message stopped while its picture is being stored is not lost`() async throws {
         try await S.run(script: Script([])) { h in
@@ -413,7 +625,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: "Look." is in neither place; only the hint, "Second." and its reply are there.
     @Test @MainActor
     func `a message is not lost when another is sent while its picture is being stored`() async throws {
         try await S.run(script: Script([.stream(Script.text("Second reply."))])) { h in
@@ -465,7 +676,6 @@ struct ReplyKeptTests {
         }
     }
 
-    // Today: only "User cancelled the operation." is shown; the edited message is gone, the four old rows are hidden, and no version switcher brings them back.
     @Test @MainActor
     func `an edited message stopped while its picture is being stored is not lost and does not hide the old messages`() async throws {
         try await Self.redo("redo stopped while storing", stops: true)
@@ -476,9 +686,149 @@ struct ReplyKeptTests {
         try await Self.redo("control, redo", stops: false)
     }
 
+    // MARK: Deleted While a Picture Is Stored
+
+    enum Deletion: String, CaseIterable, Sendable { case inTheList, onAnotherDevice, everything }
+
+    /// "Erase All Data" on fake keys and folders, begun while the first file is being stored: that file waits until the
+    /// erase has stopped the send.
+    @MainActor
+    private static func eraseWhileStoring(_ session: ConversationSession, in area: any DataArea) -> (began: ConvTest.Flag, erase: Task<Void, Error>) {
+        let folder = area.rootURL.deletingLastPathComponent().appendingPathComponent("Erased", isDirectory: true)
+        DataMaintenance.secretStore = SecretStore(backend: FakeKeychainBackend())
+        DataMaintenance.appGroupCloudModelsURL = { folder.appendingPathComponent("AppGroup", isDirectory: true) }
+        DataMaintenance.localModelDirProvider = { folder.appendingPathComponent("LocalModels", isDirectory: true) }
+        DataMaintenance.evaluationDeleteHandler = {}
+        let began = ConvTest.Flag()
+        let (storing, storingBegan) = AsyncStream.makeStream(of: Void.self)
+        DataAreaFiles.accessProbe = { url in
+            guard url.pathComponents.contains(ConversationFileFormat.attachmentsDirectoryName) else { return }
+            DataAreaFiles.accessProbe = nil
+            let send = DispatchQueue.main.sync { MainActor.assumeIsolated { session.currentTask } }
+            storingBegan.finish()
+            let deadline = Date(timeIntervalSinceNow: 30)
+            while send?.isCancelled == false, Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+            began.value = send?.isCancelled == true
+        }
+        let erase = Task { @MainActor in
+            for await _ in storing {}
+            try await DataMaintenance.eraseAllData()
+        }
+        return (began, erase)
+    }
+
+    @Test(arguments: Deletion.allCases) @MainActor
+    func `a conversation deleted while a picture for it is being stored stays deleted`(_ deletion: Deletion) async throws {
+        let model = CloudModel(
+            deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token,
+            context: .medium_64k, capabilities: [.tool, .visual], response_format: .chatCompletions,
+        )
+        let probe = DataAreaFiles.accessProbe
+        let keys = DataMaintenance.secretStore
+        let smallFilesArea = SmallFilesCoordinator.shared.activeArea
+        func putBack() async {
+            DataAreaFiles.accessProbe = probe
+            guard deletion == .everything else { return ModelManager.shared.removeCloudModel(identifier: model.id) }
+            DataMaintenance.resetHooksForTesting()
+            DataMaintenance.secretStore = keys
+            await SmallFilesCoordinator.shared.deactivate()
+            if let smallFilesArea { await SmallFilesCoordinator.shared.activate(area: smallFilesArea) }
+            ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+            MCPService.shared.updateFromDatabase()
+            ChatTemplateManager.shared.reloadFromStorage()
+        }
+        do {
+            try await AppDataArea.withArea("deleted-while-storing") { area in
+                // The erase takes the models and keys of the area that is active there.
+                if deletion == .everything { await SmallFilesCoordinator.shared.activate(area: area) }
+                ModelManager.shared.insertCloudModel(model)
+                try await Self.deleteWhileStoring(deletion, modelID: model.id, in: area)
+            }
+        } catch {
+            await putBack()
+            throw error
+        }
+        await putBack()
+    }
+
+    @MainActor
+    private static func deleteWhileStoring(_ deletion: Deletion, modelID: String, in area: any DataArea) async throws {
+        let manager = ConversationManager.shared
+        let root = area.conversationsURL
+        let conversation = manager.createNewConversation {
+            $0.update(\.title, to: "Deleted")
+            $0.update(\.modelId, to: modelID)
+            $0.update(\.shouldAutoRename, to: false)
+        }
+        let id = conversation.id
+        let session = ConversationSessionManager.shared.session(for: id)
+        await session.waitUntilOpen()
+        try await DataAreaQueue.conversation(id).perform {}
+        let engine = try #require(session.engine)
+        let script = Script([.stream(Script.text("Never sent."))])
+        engine.httpClient = script
+        session.models.chat = modelID
+        let package = engine.store.packageURL
+        let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
+        try #require(F.exists(package) && !F.exists(marker))
+
+        let reached: ConvTest.Flag
+        var erase: Task<Void, Error>?
+        switch deletion {
+        case .inTheList:
+            reached = whileStoring { manager.deleteConversation(identifier: id) }
+        case .onAnotherDevice:
+            // As iCloud brings it: the marker is there and the package is gone.
+            let removed = ConvTest.Flag()
+            DataAreaFiles.accessProbe = { url in
+                guard url.pathComponents.contains(ConversationFileFormat.attachmentsDirectoryName) else { return }
+                DataAreaFiles.accessProbe = nil
+                // Not coordinated: this runs inside the coordinated write of the file.
+                let data = ConversationDeletion.markerData(deletedAt: ConversationTimestamp.milliseconds(of: Date()))
+                let manager = FileManager.default
+                try? manager.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: marker)
+                try? manager.removeItem(at: package)
+                removed.value = manager.fileExists(atPath: marker.path) && !manager.fileExists(atPath: package.path)
+            }
+            reached = removed
+        case .everything:
+            let (began, task) = eraseWhileStoring(session, in: area)
+            reached = began
+            erase = task
+        }
+
+        let finished = ConvTest.Flag()
+        session.doInfere(modelID: modelID, inputObject: .init(text: "Look.", attachments: [ConvTest.imageAttachment(), ConvTest.imageAttachment()], options: [.tools: .bool(false)])) {
+            finished.value = true
+        }
+        try await ConvTest.waitUntil(timeout: .seconds(60)) { finished.value }
+        try await erase?.value
+        await DataAreaQueue.drainAllQueues()
+        await AppDataArea.mainTurns()
+        await manager.files.activeReconciler?.waitUntilIdle()
+        #expect(reached.value, "deleted while the first file was being stored")
+
+        func check(_ when: String) {
+            #expect(FDConvStore.packages(root: root).isEmpty && !F.exists(package), "\(when): the file is back")
+            #expect(F.exists(marker), "\(when): the deletion marker is gone")
+            #expect(!F.exists(engine.store.replyDraftURL), "\(when): a draft is left")
+            #expect(FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root)).isEmpty, "\(when): still to be deleted")
+            #expect(script.bodies.isEmpty, "\(when): it was sent")
+        }
+        check("after the send ended")
+        if deletion != .onAnotherDevice {
+            #expect(manager.conversations.value[id] == nil, "it is in the list")
+            #expect(manager.getRichEditorObject(identifier: id)?.hasEmptyContent ?? true, "its message is in the composer")
+        }
+        try await AppDataArea.relaunch(closing: [id])
+        check("after the next launch")
+        #expect(manager.conversations.value[id] == nil, "it is in the list after the next launch")
+        manager.setRichEditorObject(identifier: id, nil)
+    }
+
     // MARK: The Longest Reply
 
-    // Today: 300 s for both, against 900 s.
     @Test
     func `a reply may stream as long as the app allows elsewhere`() {
         let configuration = KWWKPerRequestHTTPClient.configuration()

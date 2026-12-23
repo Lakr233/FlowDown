@@ -149,7 +149,7 @@ enum ShortcutUtilities {
                 throw openFailure
             }
             // Copies: the caller reads them off the main thread, where a reply may be changing the live rows.
-            return session.messages.map(FDConvDisplayRows.snapshot(of:))
+            return session.conversationMessages.map(FDConvDisplayRows.snapshot(of:))
         }
     }
 

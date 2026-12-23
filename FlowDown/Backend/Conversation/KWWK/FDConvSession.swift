@@ -238,6 +238,10 @@ final class FDConvSession: @unchecked Sendable {
     /// Rows added since the rows were last built from the file, in order: a send's rows, and the rows other features add.
     private var tail: [Row] = []
     private var tailAttachments: [Row.ID: [Attachment]] = [:]
+    /// Says that something shown is not in the file yet (`FDConvStore.unwrittenError`); in memory only. A new row each time
+    /// it appears: Retry on it answers the last message written before it.
+    private var unwrittenNotice: Row?
+    var unwrittenNoticeId: Row.ID { "\(conversationId).unwritten" }
     /// Rows other features added that are not in the file yet (see `save()`).
     private var pending: [Row.ID: Pending] = [:]
     /// The send in progress: set while `perform` runs. Sends never overlap (`send`); the agent's events go to the turn
@@ -290,6 +294,8 @@ final class FDConvSession: @unchecked Sendable {
         var cancelled = false
         var failed = false
         var followsToolResults = false
+        /// The last reply was cut by the model's output limit.
+        var reachedLengthLimit = false
         /// A holder of an image a model generated was written: a stopped retry that wrote one is not undone, so the image
         /// is kept.
         var wroteImages = false
@@ -330,6 +336,11 @@ final class FDConvSession: @unchecked Sendable {
         var seenImages = 0
         /// When the reply received so far was last kept beside the file (`writeDraft`).
         var draftWrittenAt: Date?
+        /// When what arrived was last shown, how many images and tool calls it had, and the next time it is to be shown
+        /// (`showReceived`). By the time since the start of the device: its clock can be set back.
+        var shownAt: TimeInterval?
+        var shownParts = 0
+        var nextShow: DispatchWorkItem?
         /// How many of `images` have had their copy kept in Generated Images (`publishGeneratedImages`).
         var publishedImages = 0
 
@@ -860,6 +871,10 @@ final class FDConvSession: @unchecked Sendable {
                 conversationId, packageURL: store.packageURL, clearPendingWrites: !store.hasAsyncWritesInFlight,
             )
         }
+        store.onUnwrittenChanged = { [weak self] in
+            guard let self, !isDeleted else { return }
+            show()
+        }
     }
 
     /// The package of the open conversation was found elsewhere, or nowhere (main thread). Moved: the store writes at its new
@@ -1358,11 +1373,21 @@ final class FDConvSession: @unchecked Sendable {
         if let shownUpTo, let index = rows.firstIndex(where: { $0.objectId == shownUpTo.id }) {
             rows.removeSubrange((shownUpTo.including ? index + 1 : index)...)
         }
-        let displayed = rows + tail
+        var displayed = rows + tail
         if !isOpening, openError == nil {
             let shows = displayed.contains { $0.role == .user || $0.role == .assistant }
             Self.shownMessages.withLock { $0[conversationId.lowercased()] = shows }
             ConversationManager.shared.files.updateHasChatMessages(conversationId, hasChatMessages: shows)
+            // Not during a send: its next record may still get them written.
+            if turn == nil, let error = store.unwrittenError {
+                let notice = ReplyErrorDocument.document(for: String(localized: "This reply hasn't been saved yet: \(error.localizedDescription)"))
+                let row = unwrittenNotice ?? newRow(.assistant, id: unwrittenNoticeId)
+                unwrittenNotice = row
+                if row.document != notice { row.update(\.document, to: notice) }
+                displayed.append(row)
+            } else {
+                unwrittenNotice = nil
+            }
         }
         session?.showRows(displayed, attachments: baseAttachments.merging(tailAttachments) { _, added in added }, sent: sent)
     }
@@ -1994,7 +2019,6 @@ final class FDConvSession: @unchecked Sendable {
     /// them, so one that cannot be stored stops the send before its record is written, as before.
     private func storedAttachmentBlockWaitingForFile(_ attachment: RichEditorView.Object.Attachment) async throws -> PIContentBlock {
         for file in Self.files(of: attachment) {
-            try checkCancelled()
             _ = try await store.storeAttachmentWaitingForFile(file.data, type: file.type)
             cache(file.data, type: file.type)
         }
@@ -2200,7 +2224,6 @@ final class FDConvSession: @unchecked Sendable {
         resending = nil
         self.turn = turn
         show()
-        UIApplication.shared.isIdleTimerDisabled = true
         var ran = false
         var unsaved: UnsavedMessage?
         do {
@@ -2228,6 +2251,7 @@ final class FDConvSession: @unchecked Sendable {
             turn.live = nil
         }
         if let summary = turn.summary, KWWKToolBridge.reachedRoundLimit(summary) { appendHint(KWWKToolBridge.roundLimitHint) }
+        if turn.reachedLengthLimit, !turn.cancelled, !turn.failed { appendHint(String(localized: "The reply reached the length limit and stopped here.")) }
         if turn.cancelled, turn.retrying != nil, !turn.wroteReply(in: store.tree), !turn.wroteImages {
             // A retry stopped before any of its reply arrived: undone (what it wrote is erased), so the reply it was for
             // stays shown, as nothing replaced it.
@@ -2260,7 +2284,6 @@ final class FDConvSession: @unchecked Sendable {
         } else if !isDeleted, isPackageMissing, turn.written.isEmpty, retrying == nil {
             restoreComposer(with: object)
         }
-        UIApplication.shared.isIdleTimerDisabled = false
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
         session.endActivity()
@@ -2486,7 +2509,8 @@ final class FDConvSession: @unchecked Sendable {
     /// the context goes in the user message), its text, and the timestamp in `fd.promptTimestamp` as today's row keeps it.
     /// Throws `UnsavedMessage`, before the record is written, when a file cannot be stored, and when the record cannot be
     /// written: the send then stops (`showUnsaved`). The files and the record are written on the conversation's queue
-    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile.
+    /// while the send awaits them (step 3, commit 3.5): the main thread is free meanwhile. A stop meanwhile takes effect
+    /// after the record is written: the composer is empty by now, so the message would be nowhere.
     @MainActor
     private func writeUserMessage(
         _ text: String, attachments: [RichEditorView.Object.Attachment], timestamp: String, placement: ConversationSystemPromptBuilder.ContextPlacement,
@@ -2495,15 +2519,9 @@ final class FDConvSession: @unchecked Sendable {
         var blocks: [PIContentBlock] = []
         do {
             for attachment in attachments {
-                try checkCancelled()
                 blocks.append(try await storedAttachmentBlockWaitingForFile(attachment))
             }
-        } catch is InferenceUserCancellationError {
-            throw InferenceUserCancellationError()
-        } catch is CancellationError {
-            throw InferenceUserCancellationError()
         } catch { throw UnsavedMessage(underlying: error) }
-        try checkCancelled()
         if placement == .finalUserMessage, let stamp = timestamp.nilIfEmpty.flatMap({ dependencies.messageTimestampProvider?($0).nilIfEmpty }) {
             let context = ConversationSystemPromptBuilder.contextSection([stamp])
             blocks.append(.text(PITextContent(text: context, fd: BlockFD(kind: KWWKProjectionBridge.contextBlockKind))))
@@ -2514,7 +2532,6 @@ final class FDConvSession: @unchecked Sendable {
         session?.recordPromptTimestamp(timestamp, on: row)
         let message = PIUserMessage(content: .blocks(blocks), timestamp: Self.now(), fd: MessageFD(promptTimestamp: timestamp.nilIfEmpty))
         let record = FDConvStore.Record(id: row.objectId, parentId: turn.parentId, body: .message(.user(message)))
-        try checkCancelled()
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
@@ -2567,8 +2584,8 @@ final class FDConvSession: @unchecked Sendable {
         case let .messageUpdate(message, _):
             if turn.live == nil { startReply(message, turn: turn) }
             if let live = turn.live {
-                update(live, with: message)
-                writeDraft(live, turn: turn)
+                live.partial = message
+                showReceived(live, turn: turn)
             }
         case let .messageEnd(message):
             switch message {
@@ -2588,6 +2605,10 @@ final class FDConvSession: @unchecked Sendable {
             live.row.update(\.reasoningContent, to: "")
             live.row.update(\.thinkingDuration, to: 0)
             live.partial = nil
+            live.nextShow?.cancel()
+            live.nextShow = nil
+            live.shownAt = nil
+            live.shownParts = 0
             live.shownCount = 0
             live.draftWrittenAt = nil
             store.removeReplyDraft()
@@ -2626,6 +2647,49 @@ final class FDConvSession: @unchecked Sendable {
         tail.append(row)
         show()
         update(live, with: message)
+    }
+
+    /// The least time between two updates of a reply being received; nil: by its length (`showInterval(for:)`).
+    static var showInterval: TimeInterval?
+
+    /// The longer the reply, the longer the list takes to lay it out again.
+    private static func showInterval(for count: Int) -> TimeInterval {
+        if let showInterval { return showInterval }
+        return count > 5000 ? 0.33 : count > 2000 ? 0.11 : 0.033
+    }
+
+    /// Shows what arrived of a reply and keeps it beside the file: at once when it is the first of it or brings a tool call
+    /// or an image, otherwise at most once per `showInterval`. The last piece shows then without another one after it.
+    private func showReceived(_ live: Live, turn: Turn) {
+        guard let message = live.partial else { return }
+        let parts = message.content.count { block in
+            switch block {
+            case .toolCall, .image: true
+            default: false
+            }
+        }
+        let isFirst = live.shownCount == 0 && Self.hasReceived(message)
+        if let shownAt = live.shownAt, !isFirst, parts == live.shownParts {
+            let wait = shownAt + Self.showInterval(for: live.shownCount) - ProcessInfo.processInfo.systemUptime
+            if wait > 0 {
+                guard live.nextShow == nil else { return }
+                let next = DispatchWorkItem { [weak self, weak live, weak turn] in
+                    guard let self, let live, let turn, !turn.ended, turn.live === live, !store.isClosed else { return }
+                    live.nextShow = nil
+                    live.shownAt = nil
+                    showReceived(live, turn: turn)
+                }
+                live.nextShow = next
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: next)
+                return
+            }
+        }
+        live.nextShow?.cancel()
+        live.nextShow = nil
+        live.shownAt = ProcessInfo.processInfo.systemUptime
+        live.shownParts = parts
+        update(live, with: message)
+        writeDraft(live, turn: turn)
     }
 
     private func update(_ live: Live, with message: KWWKAI.AssistantMessage) {
@@ -2688,6 +2752,8 @@ final class FDConvSession: @unchecked Sendable {
         defer { store.removeReplyDraft() }
         let earlier = live?.partial
         if let live {
+            live.nextShow?.cancel()
+            live.nextShow = nil
             update(live, with: reply)
             session?.stopThinking(for: live.row.objectId)
         }
@@ -2726,6 +2792,7 @@ final class FDConvSession: @unchecked Sendable {
                 publishGeneratedImages(live)
             }
             turn.followsToolResults = false
+            turn.reachedLengthLimit = reply.stopReason == .length
         }
         show()
     }
@@ -2825,6 +2892,11 @@ final class FDConvSession: @unchecked Sendable {
     /// written when the app went to the background, so there is one.
     private func interrupt(_ live: Live, turn: Turn, final: KWWKAI.AssistantMessage? = nil) {
         defer { store.removeReplyDraft() }
+        if live.nextShow != nil, let partial = live.partial {
+            live.nextShow?.cancel()
+            live.nextShow = nil
+            update(live, with: partial)
+        }
         let imageBlocks = live.images.map(\.block)
         let received = final ?? live.partial
         let hasAny = (received.map(Self.hasReceived) ?? false) || !imageBlocks.isEmpty
@@ -3046,6 +3118,8 @@ final class FDConvSession: @unchecked Sendable {
             tailAttachments[row.objectId] = displayAttachments(outcome.attachments, rowId: row.objectId, creation: row.creation)
         }
         turn.followsToolResults = true
+        // The model may give a later call the same id: that one gets a row, and a record, of its own.
+        turn.toolRows[result.toolCallId] = nil
         show()
     }
 

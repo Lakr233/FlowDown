@@ -119,7 +119,6 @@ struct ReplyPaceTests {
     }
 
     /// `milliseconds` between two pieces: 0 is a reply that arrives all at once, 5 is 200 pieces a second.
-    // Today: 1700 different states of the reply for 1700 pieces, whatever the speed.
     @Test(arguments: [0, 5]) @MainActor
     func `a long reply is redrawn at a steady pace, not once for every received piece`(milliseconds: Int) async throws {
         let interval = Duration.milliseconds(milliseconds)
@@ -137,6 +136,69 @@ struct ReplyPaceTests {
         #expect(now.all <= 20 && now.replyStates >= 1, "\(now.all) values, \(now.replyStates) states")
     }
 
+    @MainActor
+    static func withShowInterval(_ interval: TimeInterval, _ body: () async throws -> Void) async throws {
+        let original = FDConvSession.showInterval
+        FDConvSession.showInterval = interval
+        defer { FDConvSession.showInterval = original }
+        try await body()
+    }
+
+    /// However long the pace, the first piece shows at once and the end of the reply shows all of it.
+    @Test @MainActor
+    func `a long reply shows its first piece at once and is whole at its end, whatever the pace`() async throws {
+        try await Self.withShowInterval(60) {
+            let values = Values()
+            try await S.run(script: Script([])) { h in
+                h.engine.httpClient = PacedClient(FDConvStreamingTests.longReply(thinking: 200, words: 1500), every: .zero)
+                let sink = h.session.messagesDidChange.sink { rows, _ in values.add(rows) }
+                defer { sink.cancel() }
+                let finished = h.send("Write a story.")
+                try await ConvTest.waitUntil(timeout: .seconds(180)) { finished.value }
+                let reply = try #require(h.session.messages.last { $0.role == .assistant })
+                #expect(reply.document == (0 ..< 1500).map { "word\($0) " }.joined())
+                #expect(reply.reasoningContent == (0 ..< 200).map { "step \($0) " }.joined())
+            }
+            Self.note("1700 pieces, 60 s pace: \(values.all) values, \(values.replyStates) of them another state of the reply")
+            #expect(values.all <= 20 && values.replyStates >= 2, "\(values.all) values, \(values.replyStates) states")
+        }
+    }
+
+    /// A piece that came within the pace shows without another one after it: a slow model's last words are not held back.
+    @Test @MainActor
+    func `the last piece received shows while the reply goes on`() async throws {
+        try await Self.withShowInterval(0.3) {
+            let pieces = [Script.chunk(["role": "assistant", "content": "Hello"]), Script.chunk(["content": " world"])]
+            try await S.run(script: Script([.held(pieces, then: [Script.chunk([:], finish: "stop"), Script.done])])) { h in
+                let finished = h.send("Say hello.")
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "assistant Hello world" }
+                #expect(!finished.value)
+                h.script.release()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+            }
+        }
+    }
+
+    /// kwwk asks again after the connection dropped: the new reply's first piece shows at once, and nothing of the old one
+    /// that was still to be shown comes back.
+    @Test @MainActor
+    func `a reply asked for again starts over on screen`() async throws {
+        let restore = S.allowingOneRetry()
+        defer { restore() }
+        try await Self.withShowInterval(60) {
+            let old = [Script.chunk(["role": "assistant", "content": "Old"]), Script.chunk(["content": " words"])]
+            let new = Script.Reply.held([Script.chunk(["role": "assistant", "content": "New"])], then: [Script.chunk([:], finish: "stop"), Script.done])
+            try await S.run(script: Script([.lost(old), new])) { h in
+                let finished = h.send("Say hello.")
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "assistant New" }
+                #expect(!finished.value)
+                h.script.release()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                #expect(h.records == ["user Say hello.", "assistant stop New"], "\(h.records)")
+            }
+        }
+    }
+
     // MARK: The Live Activity, Updated Once per Received Piece
 
     #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
@@ -152,7 +214,7 @@ struct ReplyPaceTests {
         }
 
         @MainActor
-        static func activityService(_ spy: ActivitySpy) -> LiveActivityService {
+        static func activityService(_ spy: ActivitySpy, updateInterval: TimeInterval = 1) -> LiveActivityService {
             LiveActivityService(
                 existingActivityProvider: { nil },
                 activityControllerFactory: { _, state in
@@ -161,12 +223,12 @@ struct ReplyPaceTests {
                 },
                 executingSessionCountProvider: { 1 },
                 authorizationProvider: { true },
+                updateInterval: updateInterval,
             )
         }
 
         /// One call per piece, as `ConversationSessionManager.countIncomingTokens` makes them (`FDConvSession.update` calls
         /// it for every piece with text; the test above shows it runs once per piece).
-        // Today: 1 request and 499 updates.
         @Test @MainActor
         func `the Live Activity is updated now and then during a reply, not once for every received piece`() async throws {
             let spy = ActivitySpy()
@@ -177,6 +239,32 @@ struct ReplyPaceTests {
             Self.note(text)
             #expect(spy.requests.count == 1)
             #expect(spy.updates.count <= 5, "\(text)")
+            withExtendedLifetime(service) {}
+        }
+
+        /// The newest state is sent as the app leaves, and the end of the last reply at once, after what was sent before it.
+        @Test @MainActor
+        func `the Live Activity has the newest state as the app leaves and as the last reply ends`() async throws {
+            let spy = ActivitySpy()
+            let service = Self.activityService(spy, updateInterval: 60)
+            for count in 1 ... 500 { service.update(conversationCount: 1, streamingSessionTextCount: count) }
+            service.appWillEnterBackground()
+            _ = await FlowDownTestContext.waitUntil(timeout: .seconds(5)) { spy.updates.last?.streamingSessionTextCount == 500 }
+            #expect(spy.updates.map(\.streamingSessionTextCount) == [500], "\(spy.updates.count) updates")
+            service.update(conversationCount: 1, streamingSessionTextCount: 501)
+            service.update(conversationCount: 0, streamingSessionTextCount: 0)
+            _ = await FlowDownTestContext.waitUntil(timeout: .seconds(5)) { spy.updates.last?.conversationCount == 0 }
+            #expect(spy.updates.map(\.conversationCount) == [1, 0], "\(spy.updates.count) updates")
+            withExtendedLifetime(service) {}
+        }
+
+        @Test @MainActor
+        func `the newest state reaches the Live Activity without another piece`() async throws {
+            let spy = ActivitySpy()
+            let service = Self.activityService(spy, updateInterval: 0.2)
+            for count in 1 ... 50 { service.update(conversationCount: 1, streamingSessionTextCount: count) }
+            _ = await FlowDownTestContext.waitUntil(timeout: .seconds(5)) { spy.updates.last?.streamingSessionTextCount == 50 }
+            #expect(spy.updates.map(\.streamingSessionTextCount) == [50], "\(spy.updates.count) updates")
             withExtendedLifetime(service) {}
         }
 
