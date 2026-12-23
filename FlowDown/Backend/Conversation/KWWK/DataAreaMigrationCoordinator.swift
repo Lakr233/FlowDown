@@ -1461,7 +1461,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     max(result.conversationsMigrated, result.state.completedConversations.count)
                 }
                 state.withLock { s in
-                    s.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.pendingLegacyCloudPull)
+                    s.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.isHistoryDue)
                     s.updatedConversationCount = updatedCount
                 }
                 applyStateSnapshot(result.state, for: area)
@@ -1657,7 +1657,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                     await reconciler.drain()
                 }
                 let noted = await noteRun(result, isWhole: isRequested)
-                state.withLock { $0.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.state.pendingLegacyCloudPull) }
+                state.withLock { $0.legacyCloudPullDeferred = result.legacyPullDeferred || (!isRequested && result.isHistoryDue) }
                 applyStateSnapshot(result.state, for: area)
                 if result.legacyPullHadSmallFileChanges || result.smallFilesMigrated > 0 {
                     await SmallFilesCoordinator.shared.reloadNow()
@@ -1959,7 +1959,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if isCurrentGeneration(gen) {
                 let noted = await noteRun(result, isWhole: false)
                 state.withLock { s in
-                    s.legacyCloudPullDeferred = result.legacyPullDeferred || result.state.pendingLegacyCloudPull
+                    s.legacyCloudPullDeferred = result.legacyPullDeferred || result.isHistoryDue
                     s.updatedConversationCount = if let noted {
                         noted.updatedConversations ?? 0
                     } else {
@@ -2393,6 +2393,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 failedItems.send(items)
             }
         }
+    }
+}
+
+private extension MigrationRunResult {
+    /// Whether the page has to say that the old iCloud history is still to be read. It was, when files of this version only have
+    /// to be downloaded before all of it can be moved: that goes on by itself.
+    var isHistoryDue: Bool {
+        let onlyWaits = legacyPullCompleted && state.itemsNotDownloaded?.isEmpty == false && state.failedItems.isEmpty
+        return state.pendingLegacyCloudPull && !onlyWaits
     }
 }
 

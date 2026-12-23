@@ -890,6 +890,46 @@ struct MigrationSessionTests {
         }
     }
 
+    enum Arrival: CaseIterable, Sendable {
+        case whileOpen, beforeTheNextLaunch
+    }
+
+    /// The second device of a person: what the first one converted is in iCloud, and not everything is downloaded yet.
+    @Test(arguments: [false, true], Arrival.allCases) @MainActor
+    func `a first upgrade that only waits for a chat to be downloaded is finished, and moves the chat once it is here`(isInOldDatabase: Bool, arrival: Arrival) async throws {
+        try await Self.with("first-waits-\(isInOldDatabase)-\(arrival)") { device, history in
+            let id = isInOldDatabase ? OldAppData.chatIds[0] : History.ids(1)[0]
+            let chat = try Evicted(id, device)
+            try history.add(title: "From the other device", id: id)
+            let local = device.sandbox.directories.local
+            await device.startAgain {
+                try? FileManager.default.removeItem(at: local)
+            }
+            try await Self.waitUntilOver(device)
+            #expect(!F.exists(chat.package), "nothing was written in its place")
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.title == String(localized: "All Moved"))
+            #expect(page.steps.map(\.status) == [.completed, .completed, .completed])
+            #expect(page.actionBar.primaryAction == .getStarted)
+            try await Self.expectNoDeletion(device)
+            _ = history.takeRequests()
+            await Self.coordinator.appWillEnterForeground().value
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+
+            try chat.arrive()
+            switch arrival {
+            case .whileOpen: await Self.notice(chat.package)
+            case .beforeTheNextLaunch: await device.startAgain()
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { (try? Self.canDelete(device)) == true }
+            await device.settle()
+            #expect(device.titlesInApp.contains("From the other device"))
+            #expect(Self.coordinator.currentSession?.phase != .stopped)
+            #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).title == String(localized: "All Moved"))
+        }
+    }
+
     @Test @MainActor
     func `what could not be written is not forgotten when the chat is not downloaded at the next launch`() async throws {
         struct Broken: Error {}
