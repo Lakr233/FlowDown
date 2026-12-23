@@ -162,6 +162,54 @@ struct ArrivingConversationTests {
     }
 
     @Test @MainActor
+    func `a key typed just as the conversation arrives is in the composer and leaves no second draft`() async throws {
+        try await Self.withPending("last key") { pending in
+            let manager = ConversationManager.shared
+            let main = MainController()
+            main.hasScheduledWelcome = true
+            try await withAsyncWindow(root: main) { _, _ in
+                let input = main.chatView.editor.inputEditor
+                func type(_ text: String) {
+                    input.textView.text = text
+                    input.textViewDidChange(input.textView)
+                }
+                ChatSelection.shared.select(pending.id)
+                try await ConvTest.waitUntil(timeout: .seconds(60)) { main.chatView.conversationIdentifier == pending.id }
+                type("Buy mil")
+                // The list is published after the draft was moved, and before the composer follows the selection.
+                var ownWhenTyped: String?
+                let subscription = manager.conversations.sink { list in
+                    guard ownWhenTyped == nil, list[pending.realId] != nil, main.chatView.conversationIdentifier == pending.id else { return }
+                    ownWhenTyped = manager.getRichEditorObject(identifier: pending.realId)?.text ?? ""
+                    type("Buy milk")
+                }
+                try await pending.arrive()
+                try await ConvTest.waitUntil(timeout: .seconds(60)) { main.chatView.conversationIdentifier == pending.realId }
+                withExtendedLifetime(subscription) {}
+                #expect(ownWhenTyped == "Buy mil", "control: the key came after the draft was moved")
+                #expect(input.textView.text == "Buy milk", "the composer holds \"\(input.textView.text ?? "")\"")
+                #expect(manager.getRichEditorObject(identifier: pending.realId)?.text == "Buy milk")
+                #expect(manager.getRichEditorObject(identifier: pending.id) == nil)
+            }
+        }
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func `a draft that goes on from the conversation's own replaces it only with all of its attachments`(hasAttachment: Bool) async throws {
+        try await Self.withPending("longer draft") { pending in
+            let manager = ConversationManager.shared
+            let note = RichEditorView.Object.Attachment(type: .text, name: "note.txt", textRepresentation: "note")
+            ChatSelection.shared.select(pending.hereId)
+            manager.setRichEditorObject(identifier: pending.realId, .init(text: "Read this", attachments: [note]))
+            manager.setRichEditorObject(identifier: pending.id, .init(text: "Read this today", attachments: hasAttachment ? [note] : []))
+            try await pending.arrive()
+            let own = manager.getRichEditorObject(identifier: pending.realId)
+            #expect(own?.text == (hasAttachment ? "Read this today" : "Read this") && own?.attachments == [note])
+            #expect(manager.getRichEditorObject(identifier: pending.id)?.text == (hasAttachment ? nil : "Read this today"))
+        }
+    }
+
+    @Test @MainActor
     func `text typed while a conversation downloads is not lost behind the composer once its own draft was sent`() async throws {
         try await Self.withPending("behind the composer") { pending in
             let manager = ConversationManager.shared

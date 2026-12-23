@@ -1350,6 +1350,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     private func takeArrivedIconPictures() {
         do {
             for (path, name) in try index.missingIconPictures() {
+                guard !isStopped else { return }
                 let picture = ConversationPackage.attachmentURL(package: area.conversationsURL.appendingPathComponent(path, isDirectory: true), fileName: name)
                 switch DataAreaItems.status(of: picture) {
                 case .downloaded: _ = try reconcileSinglePackage(path: path, replacing: nil, isWritten: false)

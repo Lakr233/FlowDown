@@ -1641,7 +1641,8 @@ extension ConversationManager {
     }
 
     /// What was typed under the temporary id of a conversation that has arrived since goes to the conversation, unless
-    /// something is typed there already. `replaced` names those whose package arrived at another place, `opening` the
+    /// something else is typed there already: a key typed just as it arrived is only in the later of the two, which has all
+    /// of the earlier one. `replaced` names those whose package arrived at another place, `opening` the
     /// conversation whose draft the composer is about to take. The one on screen is left out: its composer would not show the
     /// draft, and writes over it at the next key.
     func moveDraftsOfArrivedConversations(_ replaced: [String: String] = [:], opening: Conversation.ID? = nil) {
@@ -1651,7 +1652,8 @@ extension ConversationManager {
                   newId == opening || newId.lowercased() != ChatSelection.shared.latestSelection.identifier?.lowercased()
             else { continue }
             if !draft.text.isEmpty || !draft.attachments.isEmpty {
-                if let own = getRichEditorObject(identifier: newId), !own.text.isEmpty || !own.attachments.isEmpty { continue }
+                if let own = getRichEditorObject(identifier: newId),
+                   !draft.text.hasPrefix(own.text) || !own.attachments.allSatisfy(draft.attachments.contains) { continue }
                 setRichEditorObject(identifier: newId, draft)
             }
             setRichEditorObject(identifier: oldId, nil)
