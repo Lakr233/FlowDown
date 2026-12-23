@@ -720,6 +720,8 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
 
         if MigrationFlow.isPresenting {
             hasPresentedLaunchMigration = true
+            // The page of "Migrate Data" is there already, and that tap was the "Continue" the launch waits for.
+            if entry == .intro { DataAreaMigrationCoordinator.shared.confirmFirstUpgradeMigration() }
             clearPendingLaunchMigration()
             return
         }

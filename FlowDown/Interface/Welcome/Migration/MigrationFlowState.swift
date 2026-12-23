@@ -74,6 +74,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
         let total = max(0, snapshot.progress.total)
         let completed = min(max(0, snapshot.progress.completed), total)
         let totalFailed = max(snapshot.totalFailedCount, snapshot.progress.failedCount)
+        let isPaused = snapshot.isUnfinished || snapshot.isReimportMode && snapshot.legacyCloudPullDeferred && totalFailed == 0
 
         let title: String
         let subtitle: String
@@ -101,9 +102,11 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 indicator = .indeterminate
             }
         case .completed:
-            if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
+            if isPaused {
                 title = String(localized: "Update Paused")
-                subtitle = String(localized: "Check your internet connection and iCloud settings, then try again.")
+                subtitle = snapshot.legacyCloudPullDeferred
+                    ? String(localized: "Check your internet connection and iCloud settings, then try again.")
+                    : String(localized: "The update paused before finishing. You can try again now.")
                 indicator = .hidden
             } else {
                 title = String(localized: "All Set")
@@ -196,7 +199,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 secondaryAction: .continueInBackground,
             )
         case .completed:
-            if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
+            if isPaused {
                 actionBar = MigrationActionBarState(
                     primaryTitle: String(localized: "Try Again"),
                     isPrimaryEnabled: true,

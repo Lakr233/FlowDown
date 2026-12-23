@@ -13,12 +13,26 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     public var isFinished: Bool
     /// How many conversations it updated, for the completed page after the app was closed.
     public var updatedConversations: Int?
+    /// `MigrationState.legacyPullCompletedAtMs` when it began, 0 for none. Nil when that is not known.
+    public var legacyPullBefore: Int64?
+    /// Every conversation was looked at, and made again if it was gone. What is gone after that was deleted since.
+    public var lookedForLostConversations: Bool?
 
     public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {
         self.areaIdentity = areaIdentity
         self.accountToken = accountToken
         self.isRequested = isRequested
         isFinished = false
+    }
+
+    /// Whether it did everything and was only closed before that was noted: the old iCloud history is merged since it began.
+    /// Known from the same write that says so in `migration.json`, and by another value, not a later one: the clock may have
+    /// been set back.
+    public func isOver(with state: MigrationState) -> Bool {
+        guard !isRequested || lookedForLostConversations == true, let legacyPullBefore, state.matchesAreaIdentity(areaIdentity), state.legacyPullCompletedOnce, !state.pendingLegacyCloudPull,
+              let completedAt = state.legacyPullCompletedAtMs
+        else { return false }
+        return completedAt != legacyPullBefore
     }
 
     /// Whether it may go on in this data area with this account.

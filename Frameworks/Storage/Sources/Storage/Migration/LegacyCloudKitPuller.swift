@@ -333,6 +333,8 @@ public struct LegacyPullRequest: Sendable {
     public var completedAccounts: Set<String>
     /// Called with `true` when records start being read from iCloud and with `false` when that ends, however it ends.
     public var onFetching: @Sendable (Bool) -> Void
+    /// Whether stopping at a record iCloud could not deliver counts towards going on without it.
+    public var countsIncompleteAttempt: Bool
 
     public init(
         sinceChangeToken: Data? = nil,
@@ -341,6 +343,7 @@ public struct LegacyPullRequest: Sendable {
         stageFolder: URL,
         completedAccounts: Set<String> = [],
         onFetching: @escaping @Sendable (Bool) -> Void = { _ in },
+        countsIncompleteAttempt: Bool = true,
     ) {
         self.sinceChangeToken = sinceChangeToken
         self.force = force
@@ -348,6 +351,7 @@ public struct LegacyPullRequest: Sendable {
         self.stageFolder = stageFolder
         self.completedAccounts = completedAccounts
         self.onFetching = onFetching
+        self.countsIncompleteAttempt = countsIncompleteAttempt
     }
 }
 
@@ -582,6 +586,7 @@ public final class LegacyCloudKitPuller: LegacyCloudKitPulling, @unchecked Senda
             force: request.force,
             completedAccounts: request.completedAccounts,
             onFetching: request.onFetching,
+            countsIncompleteAttempt: request.countsIncompleteAttempt,
         ).run()
     }
 }

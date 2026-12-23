@@ -363,7 +363,11 @@ enum DataMaintenance {
                 throw error
             }
 
-            if willReset { deletedICloudArea.withLock { $0 = iCloudIdentity } }
+            if willReset {
+                deletedICloudArea.withLock { $0 = iCloudIdentity }
+                // One that goes on before `reset()` would make the deleted folder again.
+                DataAreaMigrationCoordinator.shared.endSession()
+            }
             if wasUsingICloud, !willReset {
                 // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
                 // operational without immediately recreating `<container>/FlowDown/`.

@@ -655,6 +655,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         /// Fills conversations again that were moved before and whose packages are here but cannot be read. For the run before
         /// the old data is deleted. One that is gone stays gone.
         public var repairsDamagedConversations: Bool
+        /// `LegacyPullRequest.countsIncompleteAttempt`.
+        public var countsIncompletePullAttempt: Bool
 
         public init(
             legacyPullTimeout: TimeInterval = 60,
@@ -668,6 +670,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             restoresLostConversations: Bool = false,
             endsWhenPullIsDeferred: Bool = false,
             repairsDamagedConversations: Bool = false,
+            countsIncompletePullAttempt: Bool = true,
         ) {
             self.legacyPullTimeout = legacyPullTimeout
             self.flushItemThreshold = flushItemThreshold
@@ -680,6 +683,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.restoresLostConversations = restoresLostConversations
             self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
             self.repairsDamagedConversations = repairsDamagedConversations
+            self.countsIncompletePullAttempt = countsIncompletePullAttempt
         }
     }
 
@@ -697,6 +701,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     /// Called once per run when the legacy CloudKit pull ends, BEFORE conversations are migrated, so the UI can keep
     /// the conversation step pending until the pull is over (models/templates/tools -> legacy iCloud -> conversations).
     public let onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)?
+    /// Called once a run with `restoresLostConversations` went through all of them and could tell which are gone.
+    public let onLookedForLostConversations: (@Sendable () async -> Void)?
     /// Injectable fault hook invoked before item `index` (0-based across models, MCP, templates, conversations).
     /// Throwing simulates a process crash/abort: checkpoint flushes immediately without marking the item failed, and the error rethrows.
     public let beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)?
@@ -718,6 +724,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onProgress: (@Sendable (MigrationProgress) -> Void)? = nil,
         onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
         onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)? = nil,
+        onLookedForLostConversations: (@Sendable () async -> Void)? = nil,
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
         shortIdsNotDownloaded: @escaping @Sendable () -> Set<String>? = { [] },
@@ -736,6 +743,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         self.onProgress = onProgress
         self.onConversationMigrated = onConversationMigrated
         self.onLegacyPullEnded = onLegacyPullEnded
+        self.onLookedForLostConversations = onLookedForLostConversations
         self.beforeItem = beforeItem
         self.itemFailureHook = itemFailureHook
     }
@@ -824,6 +832,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     stageFolder: stageFolder,
                     completedAccounts: retriesBlockedItems ? [] : state.completedLegacyPullAccounts,
                     onFetching: onFetching,
+                    countsIncompleteAttempt: configuration.countsIncompletePullAttempt,
                 ))
                 // Also when nothing was read: a rerun shows the pull as running from the moment it is tapped.
                 onFetching(false)
@@ -1140,11 +1149,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        // Before `migration.json` says that everything is merged: closed in between, the next run finds both or goes on.
+        if configuration.restoresLostConversations, onlyInICloud != nil { await onLookedForLostConversations?() }
         if result.conversationsDeferredNotDownloaded == 0 {
             state.conversationsCompleted = true
             // Items that failed or are still in iCloud need the pulled records again: the pull then stays open and its
             // saved batches stay on disk, however often the item failed.
-            if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0 {
+            // They stay, too, while nobody knows which conversations are gone: some are nowhere else.
+            if cloudPullCompletedThisRun, result.smallFilesDeferredNotDownloaded == 0, onlyInICloud != nil {
                 let blocked = source.failedKeysTouchedByPull(in: state)
                 if blocked.isEmpty {
                     if let token = pulledDelta.nextChangeToken {
@@ -1162,7 +1174,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             }
         }
         if cloudPullCompletedThisRun, !legacyPullMerged,
-           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0
+           result.conversationsDeferredNotDownloaded > 0 || result.smallFilesDeferredNotDownloaded > 0 || onlyInICloud == nil
         {
             // Packages still in iCloud arrive by themselves: the next launch merges again.
             state.legacyPullBlockedItems = nil
