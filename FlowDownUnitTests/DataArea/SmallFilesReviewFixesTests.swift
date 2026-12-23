@@ -505,22 +505,19 @@ struct SmallFilesReviewFixesTests {
                 #expect(ModelManager.shared.cloudDataArea.downloadingFiles.isEmpty)
                 #expect(MCPService.shared.mcpDataArea.downloadingFiles.isEmpty)
 
-                // Now real orphans ARE purged, while downloaded 6.0 servers keep their enabled switches and OAuth tokens!
-                #expect(!MCPService.shared.isEnabled(for: orphanMCPId), "orphan MCP enabled state purged once downloads complete")
-                try await ConvTest.waitUntil(timeout: .seconds(5)) {
-                    oauthMemStore.tokens(for: orphanMCPId) == nil
-                }
-                for id in [liveMCPId, downloadingMCPId] {
+                // A server without a file is not a deleted one: only a deletion marker clears its switch and tokens.
+                for id in [liveMCPId, downloadingMCPId, orphanMCPId] {
                     #expect(MCPService.shared.isEnabled(for: id))
                     #expect(oauthMemStore.tokens(for: id) != nil)
                 }
 
-                // Downloaded default model stays valid, while a missing default model is cleared automatically by reload.
+                // Downloaded default model stays valid. A missing one stays stored, but is not offered for a new message.
                 #expect(ModelManager.ModelIdentifier.defaultModelForConversation == downloadingModelId)
                 ModelManager.ModelIdentifier.defaultModelForConversation = "non-existent-model-id"
-                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "")
+                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "non-existent-model-id")
+                #expect(ModelManager.ModelIdentifier.availableDefaultModel == "")
 
-                // Verify transitioning from downloading -> empty automatically clears a non-existent default model on adoptDataAreaLoad.
+                // The same when the last download finishes.
                 let extraPlaceholder = try F.placeholder(for: SmallFileKind.model.fileURL(in: area, id: UUID().uuidString))
                 await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
                 #expect(!ModelManager.shared.cloudDataArea.downloadingFiles.isEmpty)
@@ -529,7 +526,8 @@ struct SmallFilesReviewFixesTests {
                 try FileManager.default.removeItem(at: extraPlaceholder)
                 await SmallFilesCoordinator.shared.reloadNow(kinds: [.model])
                 #expect(ModelManager.shared.cloudDataArea.downloadingFiles.isEmpty)
-                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "", "adoptDataAreaLoad clears missing default once downloading finishes")
+                #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "ghost-model-id")
+                #expect(ModelManager.ModelIdentifier.availableDefaultModel == "")
             } catch {
                 await cleanup()
                 throw error

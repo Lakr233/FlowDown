@@ -15,8 +15,6 @@ final class MCPDataAreaBox: @unchecked Sendable {
         let canFullPurge: Bool
         /// Lowercased objectIds explicitly confirmed on disk in `Deleted/*.fdmcp` (excludes unconfirmed local deletes).
         let deletedLowerIds: Set<String>
-        /// Lowercased objectIds whose local delete is still in flight on disk (protected from premature full purge).
-        let inFlightLocalDeleteLowerIds: Set<String>
     }
 
     private struct State {
@@ -140,25 +138,13 @@ final class MCPDataAreaBox: @unchecked Sendable {
     func purgeReadiness(forAreaPath areaRootPath: String?) -> PurgeReadiness {
         state.withLock { s in
             guard let areaRootPath, s.areaRootPath == areaRootPath else {
-                return PurgeReadiness(canFullPurge: false, deletedLowerIds: [], inFlightLocalDeleteLowerIds: [])
+                return PurgeReadiness(canFullPurge: false, deletedLowerIds: [])
             }
             let ready = s.hasCompletedInitialLoad && s.downloadingFiles.isEmpty
             return PurgeReadiness(
                 canFullPurge: ready,
                 deletedLowerIds: s.remoteDeletedIds,
-                inFlightLocalDeleteLowerIds: s.localDeletedIds,
             )
-        }
-    }
-
-    /// Re-validates full-purge readiness inside `purgeOrphanedAuthorization`'s off-main task so delayed tasks never
-    /// wipe newly created servers or servers whose disk delete is still in flight (and might fail and roll back).
-    func liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath areaRootPath: String) -> Set<String>? {
-        state.withLock { s in
-            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.downloadingFiles.isEmpty else {
-                return nil
-            }
-            return Set(s.files.keys).union(s.localDeletedIds)
         }
     }
 

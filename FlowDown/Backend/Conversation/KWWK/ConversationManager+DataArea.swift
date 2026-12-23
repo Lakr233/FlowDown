@@ -460,6 +460,7 @@ final class ConversationFileList: @unchecked Sendable {
         } else if !preserveExistingTitleWhenUnset {
             conversation.update(\.shouldAutoRename, to: true)
         }
+        if let modelId = described.info.modelId { conversation.update(\.modelId, to: modelId) }
     }
 
     private static func applyPendingEditFields(_ pending: PendingConversationEdit, to conversation: Conversation) {
@@ -469,6 +470,7 @@ final class ConversationFileList: @unchecked Sendable {
         }
         if let isFavorite = pending.isFavorite { conversation.update(\.isFavorite, to: isFavorite) }
         if let autoRename = pending.autoRename { conversation.update(\.shouldAutoRename, to: autoRename) }
+        if let modelId = pending.modelId { conversation.update(\.modelId, to: modelId) }
     }
 
     /// A conversation made locally, with no DB row, and what its file will say.
@@ -1786,7 +1788,6 @@ extension ConversationManager {
         let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
         let defaultTitle = String(localized: "Conversation")
         conversation.update(\.title, to: defaultTitle)
-        if conversation.modelId?.isEmpty ?? true { conversation.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation) }
         block?(conversation)
         let createdMs = ConversationTimestamp.milliseconds(of: conversation.creation)
         let creation = Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000)
@@ -1845,7 +1846,7 @@ extension ConversationManager {
     /// queue (`FDConvStore.describe`). If the package is not downloaded yet (Ato 5738 item 1), the edit is recorded in
     /// `Local/pending-info-edits.json` immediately, download is requested off main, and the list shows the new value
     /// across relaunches until the package arrives and the records are written.
-    func editConversationInDataArea(identifier: Conversation.ID, root: URL?, block: (inout Conversation) -> Void) {
+    func editConversationInDataArea(identifier: Conversation.ID, root: URL?, chosenModelId: String? = nil, block: (inout Conversation) -> Void) {
         guard ConversationIndex.packageProblem(ofRowId: identifier) == nil else { return }
         if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
             Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
@@ -1854,8 +1855,10 @@ extension ConversationManager {
         guard let current = conversation(identifier: identifier) else { return }
         var edited = current.copy()
         block(&edited)
+        if let chosenModelId { edited.update(\.modelId, to: chosenModelId) }
         var change = ConversationInfo()
         var picture: Data?
+        change.modelId = chosenModelId
         if edited.title != current.title { change.title = edited.title }
         if edited.icon != current.icon {
             let icon = ConversationIcon.icon(of: edited.icon)

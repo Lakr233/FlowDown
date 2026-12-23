@@ -322,6 +322,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaRegistry.unregister(localArea)
                     if let previouslyRegistered { DataAreaRegistry.register(previouslyRegistered) }
                 }
+                // Before anything can be deleted from the copy.
+                try SharedSecretRecord.addItems(of: iCloudArea, to: directories.local)
                 return try DataAreaMerger.copyICloudToLocal(icloud: iCloudArea, local: localArea)
             }
 
@@ -343,7 +345,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         directories: LocalDirectories,
         environment: DataAreaEnvironment,
     ) async throws -> DataAreaMergeReport {
-        try await DataAreaQueue.shared.perform {
+        let secretStore = ModelManager.shared.secretStore
+        return try await DataAreaQueue.shared.perform {
             try directories.prepare()
             let versions = FDConvDataArea.versionProviderFactory()
             let localArea = LocalDataArea(rootURL: directories.localData, versions: versions)
@@ -366,7 +369,9 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 if let prevLocal { DataAreaRegistry.register(prevLocal) }
                 if let prevICloud { DataAreaRegistry.register(prevICloud) }
             }
-            return try DataAreaMerger.mergeLocalIntoICloud(local: localArea, icloud: icloudArea)
+            let report = try DataAreaMerger.mergeLocalIntoICloud(local: localArea, icloud: icloudArea)
+            SharedSecretRecord.deleteSecretsOfDeletedItems(in: icloudArea, localFolder: directories.local, secretStore: secretStore)
+            return report
         }
     }
 

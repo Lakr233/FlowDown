@@ -244,6 +244,7 @@ extension ModelManager {
             do { try FileManager.default.removeItem(at: folder) } catch { Logger.model.errorFile("unable to delete local model \(mid): \(error)") }
         }
         localModels.send(scanLocalModels())
+        if dirForLocalModel(identifier: mid) == nil { clearDefaultModel(ifDeleted: mid) }
         signalSharedFilesForLocalModelChange()
     }
 

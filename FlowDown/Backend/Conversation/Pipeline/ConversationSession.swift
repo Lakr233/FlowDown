@@ -20,8 +20,8 @@ final class ConversationSessionManager {
     private init() {
         ModelManager.shared.modelChangedPublisher
             .ensureMainThread()
-            .map { ModelManager.ModelIdentifier.defaultModelForConversation }
-            .prepend(ModelManager.ModelIdentifier.defaultModelForConversation)
+            .map { ModelManager.ModelIdentifier.availableDefaultModel }
+            .prepend(ModelManager.ModelIdentifier.availableDefaultModel)
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] _ in self?.sessions.values.forEach { $0.updateModels() } }
@@ -474,7 +474,7 @@ final class ConversationSession: Identifiable {
         engine?.versionAttachments(for: messageID, onLoaded: onLoaded) ?? [:]
     }
     func stopThinking(for id: Message.ID) { thinkingDurationTimer.removeValue(forKey: id)?.invalidate() }
-    func updateModels() { models.chat = .defaultModelForConversation }
+    func updateModels() { models.chat = .availableDefaultModel }
 
     func stopThinkingForAll() {
         thinkingDurationTimer.values.forEach { $0.invalidate() }

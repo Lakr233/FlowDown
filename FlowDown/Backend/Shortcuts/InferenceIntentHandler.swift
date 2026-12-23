@@ -304,12 +304,15 @@ enum InferenceIntentHandler {
         await ConversationManager.shared.conversationFilesListed()
         let title = quickReplyTitle(from: titleSource, date: date)
         let iconData = ConversationIcon.data(emoji: quickReplyIconEmoji)
+        // The model that answers when none is chosen is no choice: the conversation follows the default model then.
+        let isChosenModel = !modelIdentifier.isEmpty && modelIdentifier != (try? ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil))
         let conversation = ConversationManager.shared.createNewConversation { conv in
             conv.update(\.icon, to: iconData)
             conv.update(\.title, to: title)
             conv.update(\.shouldAutoRename, to: false)
-            if !modelIdentifier.isEmpty { conv.update(\.modelId, to: modelIdentifier) }
+            if isChosenModel { conv.update(\.modelId, to: modelIdentifier) }
         }
+        if isChosenModel { ConversationManager.shared.chooseModel(modelIdentifier, for: conversation.id) }
         let session = ConversationSessionManager.shared.session(for: conversation.id)
         appendShortcutExchange(to: session, userMessage: userMessage, attachments: attachments, response: response, reasoning: reasoning)
         await flushConversationFile(for: conversation.id)

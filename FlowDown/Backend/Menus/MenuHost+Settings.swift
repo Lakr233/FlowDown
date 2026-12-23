@@ -267,7 +267,7 @@ enum MCPServerMenuExecutor {
         }
         let hasManualAuth = MCPOAuthManager.hasManualAuthorization(server)
         let authState = MCPService.shared.authorizationState(for: serverID)
-        let isLoggedIn = !hasManualAuth && MCPService.shared.oauth.hasTokens(for: server)
+        let isLoggedIn = !hasManualAuth && MCPService.shared.oauth.isSignedIn(server)
         let requiresLogin = !hasManualAuth && (isLoggedIn || authState.needsSignIn)
         return .mcpServer(MenuMCPServerRef(
             id: serverID,

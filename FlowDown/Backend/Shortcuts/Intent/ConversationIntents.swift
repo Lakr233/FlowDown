@@ -112,14 +112,9 @@ struct ContinueConversationIntent: AppIntent {
 
         let conversationID = conversation.id
         let dependencies = InferenceIntentHandler.defaultDependencies
-        let (session, effectiveModel, resolvedModelID, capabilities) = try await MainActor.run { () throws -> (ConversationSession, ShortcutsEntities.ModelEntity?, ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
+        let (session, listedModelID) = try await MainActor.run { () throws -> (ConversationSession, String?) in
             guard let record = ConversationManager.shared.conversation(identifier: conversationID) else { throw ShortcutUtilitiesError.conversationNotFound }
-            let session = ConversationSessionManager.shared.session(for: record.id)
-            let effectiveModel: ShortcutsEntities.ModelEntity? = model ?? record.modelId?.nilIfEmpty.flatMap { storedID in
-                ShortcutsModelCatalog.availableModels(source: .all).first { $0.id == storedID }
-            }
-            let resolvedID = try dependencies.resolveModelIdentifier(effectiveModel)
-            return (session, effectiveModel, resolvedID, dependencies.modelCapabilities(resolvedID))
+            return (ConversationSessionManager.shared.session(for: record.id), record.modelId?.nilIfEmpty)
         }
 
         // The 6.0 path (step 3, commit 3.5): the conversation's file opens off the main thread; its messages are read once
@@ -127,6 +122,14 @@ struct ContinueConversationIntent: AppIntent {
         await session.waitUntilOpen()
         if let openFailure = await MainActor.run(body: { session.engine?.openFailureError(domain: "ShortcutUtilities") }) {
             throw openFailure
+        }
+        let (effectiveModel, resolvedModelID, capabilities) = try await MainActor.run { () throws -> (ShortcutsEntities.ModelEntity?, ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
+            // The choice is in the file: the list does not know it after a launch. One that is not on this device is skipped.
+            let effectiveModel: ShortcutsEntities.ModelEntity? = model ?? (session.engine?.store.info.modelId ?? listedModelID).flatMap { storedID in
+                ShortcutsModelCatalog.availableModels(source: .all).first { $0.id == storedID }
+            }
+            let resolvedID = try dependencies.resolveModelIdentifier(effectiveModel)
+            return (effectiveModel, resolvedID, dependencies.modelCapabilities(resolvedID))
         }
         var priorMessages: [ChatRequestBody.Message] = []
         // Copies: a reply may be streaming into the live rows on the main thread.
@@ -268,10 +271,13 @@ struct CreateNewConversationIntent: AppIntent {
             if let resolvedTemplate {
                 let id = ChatTemplateManager.shared.createConversationFromTemplate(resolvedTemplate)
                 if validatedModelID != nil || trimmedTitle != nil { ConversationManager.shared.editConversation(identifier: id) { applyOverrides($0) } }
+                if let validatedModelID { ConversationManager.shared.chooseModel(validatedModelID, for: id) }
                 guard let created = ConversationManager.shared.conversation(identifier: id) else { throw ShortcutUtilitiesError.conversationNotFound }
                 return created
             }
-            return ConversationManager.shared.createNewConversation(applyOverrides, autoSelect: false)
+            let created = ConversationManager.shared.createNewConversation(applyOverrides, autoSelect: false)
+            if let validatedModelID { ConversationManager.shared.chooseModel(validatedModelID, for: created.id) }
+            return created
         }
 
         // Wait for async package opening and flush queued file writes before returning in background mode (step 3,

@@ -1320,7 +1320,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     if area.status(of: fileURL) == .downloaded {
                         try? DataAreaFiles.remove(fileURL)
                     }
-                    try? secretStore.deleteModelSecret(for: row.objectId)
+                    // With sync off the marker stays here: the entry in iCloud Keychain may be in use on other devices.
+                    if area.kind == .local {
+                        try? secretStore.deleteLocalFallbackModelSecret(for: row.objectId)
+                    } else {
+                        try? secretStore.deleteModelSecret(for: row.objectId)
+                    }
                     try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
                     guard area.status(of: markerURL) != .missing else {
                         throw MigrationVerificationError.deletionMarkerMissing(markerURL.lastPathComponent)
@@ -1368,9 +1373,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
 
                 // Write Keychain secret when the model carries real credentials (token, custom headers, URL secrets, or
                 // bodyFields secrets). Keyless legacy models get `hasSecret = false` and NEVER trigger missing-key warnings.
-                let secretPayload: ModelSecret? = effectiveExpectsSecret ? sanitized.secret : nil
+                var secretPayload: ModelSecret? = effectiveExpectsSecret ? sanitized.secret : nil
                 var keychainWriteFailed = false
-                if let secretPayload {
+                if secretPayload != nil, let existingSecret = secretStore.readModelSecret(for: row.objectId), existingSecret.expectsSecret,
+                   !Self.isExistingSmallFileStrictlyOlder(CloudModelFile.self, than: row.modifiedMs, at: targetURL)
+                {
+                    // Another device saved it, and its file has not arrived here yet: its secret may be newer.
+                    secretPayload = existingSecret
+                    try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
+                } else if let secretPayload {
                     do {
                         try secretStore.writeModelSecret(secretPayload, for: row.objectId)
                         try? LocalSecretFailures.clearFailure(kind: .model, id: row.objectId, in: failureFile)
@@ -1468,7 +1479,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     if area.status(of: fileURL) == .downloaded {
                         try? DataAreaFiles.remove(fileURL)
                     }
-                    try? secretStore.deleteMCPHeader(for: row.objectId)
+                    // With sync off the marker stays here: the entry in iCloud Keychain may be in use on other devices.
+                    if area.kind == .local {
+                        try? secretStore.deleteLocalFallbackMCPHeader(for: row.objectId)
+                    } else {
+                        try? secretStore.deleteMCPHeader(for: row.objectId)
+                    }
                     try? LocalSecretFailures.clearFailure(kind: .mcp, id: row.objectId, in: failureFile)
                     guard area.status(of: markerURL) != .missing else {
                         throw MigrationVerificationError.deletionMarkerMissing(markerURL.lastPathComponent)
@@ -1490,9 +1506,15 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     return .migrated
                 }
 
-                let headerPayload: String? = expectsSecret ? row.header : nil
+                var headerPayload: String? = expectsSecret ? row.header : nil
                 var keychainWriteFailed = false
-                if let headerPayload {
+                if headerPayload != nil, let existingHeader = secretStore.readMCPHeader(for: row.objectId),
+                   !Self.isExistingSmallFileStrictlyOlder(MCPServerFile.self, than: row.modifiedMs, at: targetURL)
+                {
+                    // Another device saved it, and its file has not arrived here yet: its header may be newer.
+                    headerPayload = existingHeader
+                    try? LocalSecretFailures.clearFailure(kind: .mcp, id: row.objectId, in: failureFile)
+                } else if let headerPayload {
                     do {
                         try secretStore.writeMCPHeader(headerPayload, for: row.objectId)
                         try? LocalSecretFailures.clearFailure(kind: .mcp, id: row.objectId, in: failureFile)
@@ -1877,6 +1899,16 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
               let existing = try? T.decode(from: existingData)
         else { return false }
         return existing.effectiveModifiedMs > modifiedMs
+    }
+
+    /// Whether the file at `targetURL` is known to be older than `modifiedMs`; `false` when there is none to compare with.
+    private static func isExistingSmallFileStrictlyOlder<T: SmallFilePayload>(
+        _: T.Type,
+        than modifiedMs: Int64,
+        at targetURL: URL,
+    ) -> Bool {
+        guard let data = try? DataAreaFiles.readIfPresent(targetURL), let existing = try? T.decode(from: data) else { return false }
+        return existing.effectiveModifiedMs < modifiedMs
     }
 
     /// Writes `payload` to `targetURL` unless an existing downloaded file has a strictly newer `effectiveModifiedMs`

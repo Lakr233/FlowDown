@@ -335,6 +335,44 @@ struct HubModelDownloaderTests {
     }
 
     @Test
+    func `removing unfinished downloads keeps the one that is running`() async throws {
+        let h = Harness()
+        defer { h.cleanUp() }
+        try h.serve([("weights.bin", weights)])
+        let tempDir = h.stagingDir.deletingLastPathComponent()
+        let leftover = tempDir.appendingPathComponent("leftover/partial", isDirectory: true)
+        try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
+        try Data("half".utf8).write(to: leftover.appendingPathComponent("weights.bin"))
+        let started = ModelTest.AsyncGate()
+        let release = ModelTest.AsyncGate()
+        h.transport.onFirstChunk = {
+            await started.open()
+            await release.wait()
+        }
+        let downloader = h.downloader()
+        let task = Task { try await downloader.run() }
+        await started.wait()
+        HubModelDownloader.removeUnfinishedDownloads(in: tempDir)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: tempDir.path) == [h.stagingDir.lastPathComponent])
+        await release.open()
+        _ = try await task.value
+        #expect(h.installedModelDirs().count == 1)
+
+        let stopped = h.stagingDir.appendingPathComponent("partial", isDirectory: true)
+        try FileManager.default.createDirectory(at: stopped, withIntermediateDirectories: true)
+        HubModelDownloader.removeUnfinishedDownloads(in: tempDir)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).isEmpty)
+    }
+
+    @Test
+    func `unfinished downloads stay out of backups`() async throws {
+        try await ModelTest.withIsolatedManager("ModelHubTests", bootstrap: false) { manager, _ in
+            let values = try manager.localModelDownloadTempDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+            #expect(values.isExcludedFromBackup == true)
+        }
+    }
+
+    @Test
     func `checksum or size mismatch fails after retries and installs nothing`() async throws {
         let h = Harness()
         defer { h.cleanUp() }

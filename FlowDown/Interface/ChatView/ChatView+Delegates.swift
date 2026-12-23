@@ -68,10 +68,11 @@ extension ChatView: RichEditorView.Delegate {
         ConversationManager.shared.setRichEditorObject(identifier: id, object)
         offloadModelsToSession(modelIdentifier: modelIdentifier())
     }
-    func modelIdentifier() -> String? { ModelManager.ModelIdentifier.defaultModelForConversation }
+    func modelIdentifier() -> String? { ModelManager.ModelIdentifier.availableDefaultModel }
 
     func onRichEditorRequestAutomaticModelSelection() {
-        guard modelIdentifier()?.isEmpty ?? true else { return }
+        // The stored choice, also while that model is not on this device.
+        guard ModelManager.ModelIdentifier.defaultModelForConversation.isEmpty else { return }
         guard let candidate = ModelManager.shared.automaticSelectionCandidate() else {
             Logger.model.infoFile("no model available for automatic selection")
             return
@@ -201,7 +202,7 @@ extension ChatView: RichEditorView.Delegate {
             assertionFailure()
             return
         }
-        ConversationSessionManager.shared.session(for: id).models.chat = modelIdentifier ?? .defaultModelForConversation
+        ConversationSessionManager.shared.session(for: id).models.chat = modelIdentifier ?? .availableDefaultModel
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         perform(#selector(printModelInfomation), with: nil, afterDelay: 0.25)
     }
