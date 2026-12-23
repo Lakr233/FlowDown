@@ -544,7 +544,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 "[DataAreaSwitch] went on moving into iCloud: \(report.waitingForDownload.count) waiting, \(report.failedItems.count) failed",
             )
             if let reconciler = ConversationManager.shared.files.activeReconciler, reconciler.area === area {
-                await Task.detached(priority: .utility) { _ = reconciler.reconcileNow() }.value
+                // Not as a listing: iCloud may still have to tell of chats that are not on this device.
+                await Task.detached(priority: .utility) { reconciler.reconcileDisk() }.value
                 await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
             }
             await SmallFilesCoordinator.shared.reloadNow()
