@@ -195,6 +195,12 @@ public struct MigrationState: Codable, Equatable, Sendable {
             ?? targetAreaIdentity.flatMap { $0.hasPrefix(Self.iCloudAreaPrefix) ? $0 : nil }
     }
 
+    /// The completed pulls to keep when the iCloud data area `identity` was deleted by the person: its history counts as
+    /// merged, too, however far it was read.
+    public func legacyPullCompletions(afterDeleting identity: String, atMs: Int64) -> [String: Int64] {
+        (legacyPullCompletions ?? [:]).merging(["area:\(identity)": atMs], uniquingKeysWith: max)
+    }
+
     /// Records that the legacy history of the iCloud account in use needs no further pull.
     public mutating func completeLegacyPull(account: String?, atMs: Int64, skippedRecords: Int = 0) {
         legacyPullCompletedOnce = true

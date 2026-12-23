@@ -50,6 +50,8 @@ enum DataMaintenance {
     }
 
     private static let hooks = OSAllocatedUnfairLock(initialState: Hooks())
+    /// The iCloud data area `deleteICloudData(willReset: true)` deleted, for the `reset()` that follows.
+    private static let deletedICloudArea = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     static var secretStore: SecretStore {
         get { hooks.withLock { $0.secretStore } }
@@ -274,6 +276,9 @@ enum DataMaintenance {
                 nil
             }
 
+            let iCloudIdentity = wasUsingICloud
+                ? activeArea?.identity
+                : FDConvDataArea.accountToken.map(DataAreaChooser.identity(token:))
             if wasUsingICloud {
                 FDConvDataArea.clearActiveArea()
             }
@@ -304,6 +309,7 @@ enum DataMaintenance {
                 throw error
             }
 
+            if willReset { deletedICloudArea.withLock { $0 = iCloudIdentity } }
             if wasUsingICloud, !willReset {
                 // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
                 // operational without immediately recreating `<container>/FlowDown/`.
@@ -339,6 +345,8 @@ enum DataMaintenance {
             // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
             try? secretStore.clearLocalFallbackSecrets()
+            let local = try? FDConvDataArea.directoriesProvider().local
+            let pulledHistories = pulledHistoriesToKeep(local: local)
             let targets = resetTargetsProvider?()
             if let targets {
                 targets.cleanCaches()
@@ -376,8 +384,29 @@ enum DataMaintenance {
                     SharedFilesDomain.signalChanges()
                 #endif
             }
+            if let local, let pulledHistories {
+                do {
+                    try OldDatabaseRecordStore.update(at: local.appendingPathComponent(OldDatabaseRecordStore.fileName)) {
+                        $0.pulledHistories = pulledHistories
+                    }
+                } catch {
+                    Logger.app.errorFile("[DataMaintenance] cannot keep that the old iCloud history was read: \(error)")
+                }
+            }
         }
         terminateOrInvokeHook()
+    }
+
+    /// After "Reset and Delete iCloud Data", turning sync on must not read the 5.x history, which stays in iCloud for the
+    /// devices that still use it, back into what was deleted. Nil for a plain reset, which starts like a new install.
+    private static func pulledHistoriesToKeep(local: URL?) -> [String: Int64]? {
+        let deleted = deletedICloudArea.withLock { identity in
+            defer { identity = nil }
+            return identity
+        }
+        guard let deleted, let local else { return nil }
+        return MigrationStateStore.read(from: local.appendingPathComponent(MigrationStateStore.fileName))
+            .legacyPullCompletions(afterDeleting: deleted, atMs: ConversationTimestamp.milliseconds(of: Date()))
     }
 
     static func resetSettings(defaults: UserDefaults, domain: String) {

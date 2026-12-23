@@ -15,12 +15,22 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     public var ownerToken: Data?
     /// Everything was erased on this device: nothing of the database is moved or shown any more.
     public var isErased: Bool?
+    /// Left by a reset that deleted the iCloud data, too: the `MigrationState.legacyPullCompletions` the new `migration.json`
+    /// starts with, so that the old iCloud history is not read into the emptied iCloud again. Nil once it is there.
+    public var pulledHistories: [String: Int64]?
 
-    public init(version: Int = currentVersion, ownerIdentity: String? = nil, ownerToken: Data? = nil, isErased: Bool? = nil) {
+    public init(
+        version: Int = currentVersion,
+        ownerIdentity: String? = nil,
+        ownerToken: Data? = nil,
+        isErased: Bool? = nil,
+        pulledHistories: [String: Int64]? = nil,
+    ) {
         self.version = version
         self.ownerIdentity = ownerIdentity
         self.ownerToken = ownerToken
         self.isErased = isErased
+        self.pulledHistories = pulledHistories
     }
 
     /// The record of a device that moved its database with build 706, which kept none: the owner is the first iCloud data

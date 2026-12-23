@@ -144,9 +144,25 @@ struct OldDataOwnerTests {
             try #require(again.kind == .iCloud)
             let requests = history.takeRequests()
             let chats = device.conversationIds(in: again)
-            // Today: the whole history is read again and both deleted chats are back.
             #expect(requests.isEmpty, "requests to the 5.x history: \(requests)")
             #expect(chats.isEmpty, "chats back in iCloud: \(chats)")
+        }
+    }
+
+    @Test @MainActor
+    func `control, Migrate Data still brings the old history after Reset and Delete iCloud Data`() async throws {
+        let history = try OldHistory(chats: 2)
+        try await SyncedDevice.with("reset-by-hand", puller: OldHistoryPuller(history: history)) { device in
+            _ = try await device.launch()
+            try await DataMaintenance.deleteICloudData(willReset: true)
+            _ = try await device.resetAndStartAgain()
+            let again = try await device.setSync(true)
+            _ = history.takeRequests()
+
+            _ = try await DataAreaMigrationCoordinator.shared.reimportFromPreviousICloud()
+            await device.settle()
+            #expect(!history.takeRequests().isEmpty)
+            #expect(device.conversationIds(in: again) == OldHistory.ids(2))
         }
     }
 

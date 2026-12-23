@@ -254,6 +254,20 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         try updateOldDatabaseRecord(for: area) { $0.isErased = true }
     }
 
+    /// Starts the new `migration.json` after a reset that deleted the iCloud data with what that reset left for it.
+    private func adoptPulledHistories(for area: any DataArea) {
+        let url = OldDatabaseRecordStore.fileURL(for: area)
+        do {
+            guard let histories = try OldDatabaseRecordStore.read(from: url)?.pulledHistories else { return }
+            try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                state.legacyPullCompletions = (state.legacyPullCompletions ?? [:]).merging(histories, uniquingKeysWith: max)
+            }
+            try updateOldDatabaseRecord(for: area) { $0.pulledHistories = nil }
+        } catch {
+            Logger.app.errorFile("[Migration] cannot take over that the old iCloud history was read: \(error)")
+        }
+    }
+
     // MARK: Injectable Hooks (Tests)
 
     var cloudPullerFactory: @Sendable () -> any LegacyCloudKitPulling {
@@ -573,6 +587,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             return
         }
 
+        adoptPulledHistories(for: area)
         let stateURL = MigrationStateStore.fileURL(for: area)
         let initialState = MigrationStateStore.read(from: stateURL)
         let config = state.withLock { $0.configurationProvider() }
@@ -1185,6 +1200,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.generation += 1
             return (s.isStarted, s.generation)
         }
+        adoptPulledHistories(for: area)
         let diskState = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area))
         if started {
             applyStateSnapshot(diskState, for: area)
