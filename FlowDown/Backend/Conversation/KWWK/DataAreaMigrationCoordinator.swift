@@ -1480,7 +1480,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             // It may still be open as it was before 5.x wrote to it.
             database.close()
             // A page that shows what came out stays as it is.
-            let outcome = try await reimportSerialized(isQuiet: state.withLock { $0.session?.isFinished == true })
+            let outcome = try await reimportSerialized(isQuiet: state.withLock { $0.session?.isFinished == true }, repairsDamagedConversations: true)
             if outcome.deferred, !wasPending {
                 // Offline: nothing is due that was not before, and the next attempt reads the history again.
                 let restored = try MigrationStateStore.update(at: stateURL) { $0.pendingLegacyCloudPull = false }
@@ -1497,7 +1497,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return try OldDatabaseRecordStore.read(from: recordURL)?.moved == fingerprint
     }
 
-    private func reimportSerialized(isQuiet: Bool = false) async throws -> DataAreaReimportOutcome {
+    private func reimportSerialized(isQuiet: Bool = false, repairsDamagedConversations: Bool = false) async throws -> DataAreaReimportOutcome {
         await stopAndWait(isQuiet: isQuiet)
         let run = beginRun()
         defer { endRun(run) }
@@ -1526,6 +1526,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         config.forceLegacyCloudPull = true
         config.includeExhaustedRetries = true
         config.skipLegacyCloudPull = false
+        config.repairsDamagedConversations = repairsDamagedConversations
 
         let orchestrator = makeOrchestrator(
             area: area,

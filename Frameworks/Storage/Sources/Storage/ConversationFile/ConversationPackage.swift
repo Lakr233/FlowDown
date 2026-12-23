@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// The `.fdconv` file package (mapping v2 section 1):
 ///
@@ -133,6 +134,25 @@ public enum ConversationPackage {
             }
         }
         if output != existing { try output.write(to: url, options: .atomic) }
+    }
+
+    /// Before `write` makes a package readable again whose jsonl has no header: keeps that jsonl, and the attachment files that
+    /// do not have the bytes they are to have, as `<name>.corrupt-<milliseconds>-<random>` in the package.
+    static func keepDamagedFiles(of package: URL, attachments: [String: Data]) throws {
+        let manager = FileManager.default
+        let url = jsonlURL(package: package)
+        if manager.fileExists(atPath: url.path) {
+            let data = try Data(contentsOf: url)
+            guard ConversationFileContents.parse(Data(data.prefix { $0 != UInt8(ascii: "\n") })).header == nil else { return }
+            let aside = LocalStateFiles.asideURL(for: url)
+            try manager.copyItem(at: url, to: aside)
+            Logger.database.errorFile("[Migration] \(package.lastPathComponent) cannot be read, its file is kept as \(aside.lastPathComponent)")
+        }
+        for (name, data) in attachments {
+            let file = attachmentURL(package: package, fileName: name)
+            guard DataAreaItems.status(of: file) == .downloaded, try Data(contentsOf: file) != data else { continue }
+            try manager.moveItem(at: file, to: LocalStateFiles.asideURL(for: package.appendingPathComponent(name, isDirectory: false)))
+        }
     }
 
     /// Reads a package's jsonl and attachment files.
