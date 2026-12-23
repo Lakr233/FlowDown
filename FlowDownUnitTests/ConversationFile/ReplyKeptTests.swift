@@ -490,7 +490,8 @@ struct ReplyKeptTests {
     @Test
     func `of the replies that are in no file the answer is kept, or else what there is`() throws {
         func reply(_ id: String, _ stopReason: String) -> PIAssistantMessage {
-            PIAssistantMessage(content: [.text(PITextContent(text: id))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
+            let calls: [PIContentBlock] = id == "step" ? [.toolCall(PIToolCallContent(id: "c1", name: "lookup", arguments: .object([:])))] : []
+            return PIAssistantMessage(content: [.text(PITextContent(text: id))] + calls, api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
         }
         func line(_ id: String, _ stopReason: String) throws -> ConversationLine {
             try ConversationLine(encoding: ConversationEntry(
@@ -510,6 +511,9 @@ struct ReplyKeptTests {
             ([("whole", "stop"), ("half", "aborted")], "whole"),
             ([("whole", "stop"), ("step", "toolUse")], "whole"),
             ([("step", "toolUse"), ("whole", "stop")], "whole"),
+            // Some servers end the step as if it were the answer.
+            ([("step", "stop"), ("half", "aborted")], "half"),
+            ([("whole", "stop"), ("step", "stop")], "whole"),
         ]
         for (replies, expected) in cases {
             let unwritten = UnwrittenRecords(conversationId: "c", draftURL: url)
@@ -523,7 +527,7 @@ struct ReplyKeptTests {
 
         // Something else that cannot be written meanwhile does not bring the step back.
         let unwritten = UnwrittenRecords(conversationId: "c", draftURL: url)
-        try unwritten.add([line("step", "toolUse")], error: full)
+        try unwritten.add([line("step", "stop")], error: full)
         unwritten.keepReply()
         try unwritten.writeDraft(.init(parentId: "u1", id: "answer", interruptedId: nil, reply: reply("answer", "aborted")))
         try unwritten.add([ConversationLine(encoding: ConvArea.user("u2", parent: "u1", ms: F.creationMs, text: "Next"))], error: full)

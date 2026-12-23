@@ -82,8 +82,6 @@ public final class FDConvStore {
     }
 
     public static let interruptedStopReason = "aborted"
-    /// Of a reply that calls tools: the answer comes after it.
-    static let toolStepStopReason = "toolUse"
 
     /// Lowercased, as the file header holds it.
     public let conversationId: String

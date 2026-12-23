@@ -118,14 +118,13 @@ final class UnwrittenRecords: @unchecked Sendable {
             else { return nil }
             return (entry, reply)
         }
-        let unfinished = [FDConvStore.interruptedStopReason, FDConvStore.toolStepStopReason]
-        guard let (entry, reply) = replies.first(where: { !unfinished.contains($0.reply.stopReason) })
-            ?? replies.first(where: { $0.reply.stopReason == FDConvStore.interruptedStopReason }) ?? replies.first,
-            entry.id != kept, always || entry.id != interrupted
+        let answers = replies.filter { !Self.isToolStep($0.reply) }
+        guard let (entry, reply) = answers.first(where: { $0.reply.stopReason != FDConvStore.interruptedStopReason }) ?? answers.first ?? replies.first,
+              entry.id != kept, always || entry.id != interrupted
         else { return }
         // The draft of this same reply names its half that is in the file.
         let isDrafted = entry.id == drafted
-        guard isDrafted || !isReceiving || reply.stopReason != FDConvStore.toolStepStopReason else { return }
+        guard isDrafted || !isReceiving || !Self.isToolStep(reply) else { return }
         let draft = FDConvStore.ReplyDraft(
             parentId: parentInFile(entry.parentId), id: entry.id, interruptedId: isDrafted ? interrupted : nil,
             previousInterruptedId: isDrafted ? previousInterrupted : nil, reply: reply, launchId: FDConvStore.orphanedLaunchId,
@@ -139,12 +138,21 @@ final class UnwrittenRecords: @unchecked Sendable {
         }
     }
 
+    /// A reply that calls tools: the answer comes after it. Its stop reason does not say so for every server, some end it
+    /// with "stop".
+    private static func isToolStep(_ reply: PIAssistantMessage) -> Bool {
+        reply.content.contains { if case .toolCall = $0 { true } else { false } }
+    }
+
     /// Writes the draft of a reply being received, unless the draft there holds one that is nowhere else. A tool step gives
     /// way to the answer after it.
     func writeDraft(_ draft: FDConvStore.ReplyDraft) throws {
         let isTaken = lock.withLock {
             keptReply.map { kept in
-                pending.contains { $0.id == kept && !$0.isErased && $0.json["message"]?["stopReason"]?.stringValue != FDConvStore.toolStepStopReason }
+                pending.contains { line in
+                    guard line.id == kept, !line.isErased, case let .message(.assistant(reply))? = try? line.entry().body else { return false }
+                    return !Self.isToolStep(reply)
+                }
             } ?? false
         }
         guard !isTaken else { return }
