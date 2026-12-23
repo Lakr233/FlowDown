@@ -161,7 +161,8 @@ enum DataMaintenance {
 
             await MainActor.run {
                 ChatSelection.shared.select(.none)
-                ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+                // Until everything is erased, which takes the drafts with it.
+                ConversationSessionManager.shared.closeAndInvalidateAllSessions(keepingDrafts: true)
             }
             await ConversationManager.shared.files.resetAndStopReconciler()
             await SmallFilesCoordinator.shared.deactivate()

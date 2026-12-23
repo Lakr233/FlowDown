@@ -155,6 +155,41 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    /// The next start of the app takes what arrived of the reply from its draft. `endsBefore`: the reply ends before
+    /// everything is erased.
+    @Test(arguments: [true, false]) @MainActor
+    func `messages that wait for a reply that does not stop stay, as its draft does, until everything is erased`(endsBefore: Bool) async throws {
+        try await Self.withUnstoppableReply("erase-refused-\(endsBefore)", before: .off) { device, session, reply in
+            let id = session.id
+            let area = try #require(FDConvDataArea.activeArea)
+            let draft = try #require(session.engine).store.replyDraftURL
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { DataAreaFixtures.exists(draft) }
+            let finished = try Self.sendBehind(reply, in: session)
+            defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+            func end() async throws {
+                reply.door.open()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { reply.finished.value && finished.allSatisfy(\.value) }
+                await device.settle()
+            }
+            let package = try #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL))
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: package.path) }
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: package.path)
+            await #expect(throws: (any Error).self) { try await DataMaintenance.eraseAllData() }
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: package.path)
+            #expect(!reply.finished.value, "it still runs")
+            if endsBefore { try await end() }
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "First behind it\n\nSecond behind it\n\nTyped since")
+            #expect(DataAreaFixtures.exists(draft))
+
+            try await DataMaintenance.eraseAllData()
+            if !endsBefore { try await end() }
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id) == nil)
+            #expect(await Self.stored(id) == [])
+            #expect(!DataAreaFixtures.exists(draft))
+            #expect(device.conversationIds(in: area) == [])
+        }
+    }
+
     @Test @MainActor
     func `control, nothing is kept of a reply that does not stop when its conversation is deleted`() async throws {
         try await Self.withUnstoppableReply("deleted", before: .off) { device, session, reply in
