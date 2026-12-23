@@ -170,6 +170,48 @@ struct OldDataFilledAgainTests {
         }
     }
 
+    // MARK: Old Record That Cannot Be Read
+
+    enum DeletedOn: CaseIterable, Sendable {
+        case thisDevice
+        case anotherDevice
+    }
+
+    @Test(arguments: DeletedOn.allCases) @MainActor
+    func `a deleted conversation whose old record cannot be read is no failure and does not keep the old data`(deletedOn: DeletedOn) async throws {
+        try await SyncedDevice.with("unreadable-\(deletedOn)", puller: NothingInOldCloud(), oldDatabase: OldAppData.seed) { device in
+            let coordinator = DataAreaMigrationCoordinator.shared
+            let chat = Self.chats[0]
+            let cannotBeRead: @Sendable (MigrationItemKey) throws -> Void = { if $0.id == chat { throw CocoaError(.fileReadCorruptFile) } }
+            coordinator.itemFailureHook = cannotBeRead
+            let area = try await device.launch()
+            let stateURL = MigrationStateStore.fileURL(for: area)
+            try #require(device.conversationIds(in: area) == [Self.chats[1]])
+            try #require(MigrationStateStore.read(from: stateURL).failedConversationIds == [chat])
+
+            switch deletedOn {
+            case .thisDevice:
+                ConversationManager.shared.deleteConversation(identifier: chat)
+            case .anotherDevice:
+                try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: chat), deletedAt: .max)
+            }
+            await device.settle()
+            try #require(area.deletionMarkers().count == 1)
+
+            await device.startAgain { coordinator.itemFailureHook = cannotBeRead }
+            let outcome = try await coordinator.reimportFromPreviousICloud()
+            await device.settle()
+            #expect(outcome.isEverythingMoved)
+            #expect(MigrationStateStore.read(from: stateURL).failedItems.isEmpty)
+
+            let settings = try SettingsPage(device)
+            try await settings.deleteOldData()
+            await device.settle()
+            #expect(settings.isOldDataDeleted)
+            #expect(device.conversationIds(in: area) == [Self.chats[1]])
+        }
+    }
+
     // MARK: No Damage
 
     enum Deleted: CaseIterable, Sendable {
