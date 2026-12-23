@@ -216,6 +216,34 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `Delete Old Data before Migrate Data is over deletes nothing, and says what it waits for`() async throws {
+        try await Self.with("deletion-too-early") { device, history in
+            _ = try Evicted(OldAppData.chatIds[0], device)
+            try history.add(title: "From the other device", id: OldAppData.chatIds[0])
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+
+            let (defaults, suite) = try StorageUnitTestSupport.makeDefaults("DeletionTooEarly")
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let folder = device.sandbox.folder
+            let zoneDeletions = OSAllocatedUnfairLock(initialState: 0)
+            let dependencies = LegacyDataCleanup.Dependencies(
+                documentsDirectory: { folder },
+                fileManager: .default,
+                closeLegacyReader: { AppEnvironment.current.legacyDatabase.close() },
+                deleteCloudZone: { zoneDeletions.withLock { $0 += 1 } },
+                defaults: defaults,
+            )
+            await #expect(throws: LegacyDataCleanupError.migrationNotFinished) {
+                try await SettingController.SettingContent.MaintenanceController.deleteLegacyData(using: dependencies)
+            }
+            #expect(F.exists(AppEnvironment.current.legacyDatabase.databaseLocation))
+            #expect(zoneDeletions.withLock { $0 } == 0)
+        }
+    }
+
     // MARK: Its End
 
     enum Ending: CaseIterable, Sendable {

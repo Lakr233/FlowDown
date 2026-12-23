@@ -1693,7 +1693,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func moveOldDataBeforeDeletion() async throws -> Bool {
         // What the person asked to bring back may be in the old data only.
         let isUnfinished = state.withLock { $0.session.map { $0.isRequested && !$0.isFinished } ?? false }
-        guard !isUnfinished else { return false }
+        guard !isUnfinished else { throw LegacyDataCleanupError.migrationNotFinished }
         let database = AppEnvironment.current.legacyDatabase
         // Not `hasLegacyDatabase`: the folder is gone when only the old iCloud data could not be deleted the last time.
         let hasDatabase = FileManager.default.fileExists(atPath: database.databaseLocation.path)

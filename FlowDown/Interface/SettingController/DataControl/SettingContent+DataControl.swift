@@ -525,6 +525,8 @@ extension SettingController.SettingContent {
                     let isMoved: Bool
                     do {
                         isMoved = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+                    } catch let error as LegacyDataCleanupError {
+                        throw error
                     } catch {
                         Logger.app.errorFile("[LegacyDataCleanup] the old data cannot be moved: \(error)")
                         isMoved = false
