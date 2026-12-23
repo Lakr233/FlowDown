@@ -57,12 +57,12 @@
                 await settle()
             }
 
-            /// `launch()`, up to where something in Files could be carried out.
-            func openData() async throws {
+            /// `launch()`, up to where something in Files could be carried out. `versions` are there from the start.
+            func openData(versions: FakeVersionProvider? = nil) async throws {
                 let (sandbox, group, token) = (sandbox, group, token)
                 FDConvDataArea.resetForTesting()
                 FDConvDataArea.directoriesProvider = { sandbox.directories }
-                FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
+                FDConvDataArea.versionProviderFactory = { versions ?? FakeVersionProvider() }
                 FDConvDataArea.fileProviderContainerURLProvider = { group }
                 ConversationManager.fileProviderContainerURLProvider = { group }
                 FDConvDataArea.environmentProvider = { syncEnabled in
