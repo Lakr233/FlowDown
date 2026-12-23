@@ -8,12 +8,35 @@ public struct OldDatabaseRecord: Codable, Equatable, Sendable {
     public static let currentVersion = 1
 
     public var version: Int
+    /// The iCloud data area the database was moved into first, and the account's archived identity token. The database is
+    /// that account's: it goes into no other one, and not back onto this device when the account is gone. Nil while it was
+    /// only moved on this device.
+    public var ownerIdentity: String?
+    public var ownerToken: Data?
     /// Everything was erased on this device: nothing of the database is moved or shown any more.
     public var isErased: Bool?
 
-    public init(version: Int = currentVersion, isErased: Bool? = nil) {
+    public init(version: Int = currentVersion, ownerIdentity: String? = nil, ownerToken: Data? = nil, isErased: Bool? = nil) {
         self.version = version
+        self.ownerIdentity = ownerIdentity
+        self.ownerToken = ownerToken
         self.isErased = isErased
+    }
+
+    /// The record of a device that moved its database with build 706, which kept none: the owner is the first iCloud data
+    /// area `migration.json` names. Nil when it names none.
+    public init?(movedWithoutRecord state: MigrationState) {
+        guard let owner = state.firstICloudAreaIdentity else { return nil }
+        self.init(ownerIdentity: owner)
+    }
+
+    /// Whether the database is this iCloud account's. The identity is a hash of the token, whose bytes can change with the
+    /// system for the same account.
+    public func isOwned(byArea identity: String?, token: Data?) -> Bool {
+        guard let ownerIdentity else { return false }
+        if ownerIdentity == identity || token.map(DataAreaChooser.identity(token:)) == ownerIdentity { return true }
+        guard let ownerToken, let token else { return false }
+        return DataAreaAccountIdentity.tokensEqual(ownerToken, token)
     }
 }
 

@@ -140,6 +140,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// Where `record` was read from; nil until then.
         var url: URL?
         var record: OldDatabaseRecord?
+        /// The last answer of `isOldDatabaseFinished`, for the lists, which ask often.
+        var answer: (area: String, isSyncEnabled: Bool, isFinished: Bool)?
     }
 
     private let oldDatabaseKnowledge = OSAllocatedUnfairLock(initialState: OldDatabaseKnowledge())
@@ -156,15 +158,70 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return Self.noOldDatabase
     }
 
-    /// Whether the old database counts as moved while `area` is in use, whatever `migration.json` says.
+    /// Whether the old database counts as moved while `area` is in use, whatever `migration.json` says: everything was
+    /// erased, or it is the data of an iCloud account other than the one in use.
     func isOldDatabaseFinished(for area: (any DataArea)?) -> Bool {
+        let isSyncEnabled = SyncSettings.isSyncEnabled
+        let answer = oldDatabaseKnowledge.withLock { $0.answer }
+        if let area, let answer, answer.area == area.identity, answer.isSyncEnabled == isSyncEnabled { return answer.isFinished }
+        let record: OldDatabaseRecord
         do {
-            return try oldDatabaseRecord(for: area)?.isErased == true
+            guard let found = try oldDatabaseRecord(for: area) else { return false }
+            record = found
         } catch {
             // It may say that nothing may be moved.
             Logger.app.errorFile("[Migration] what is known about the old database cannot be read, it is left alone: \(error)")
             return true
         }
+        let isFinished = if record.isErased == true {
+            true
+        } else if record.ownerIdentity == nil {
+            false
+        } else if let area, area.kind == .iCloud {
+            !record.isOwned(byArea: area.identity, token: accountToken(of: area))
+        } else {
+            // This device has the data of the account it is signed in to when sync was turned off, and otherwise only what
+            // was made while no account was there.
+            isSyncEnabled || !record.isOwned(byArea: nil, token: FDConvDataArea.accountToken)
+        }
+        if let area {
+            oldDatabaseKnowledge.withLock { known in
+                guard known.record == record else { return }
+                known.answer = (area: area.identity, isSyncEnabled: isSyncEnabled, isFinished: isFinished)
+            }
+        }
+        return isFinished
+    }
+
+    /// The iCloud account may be another one, or none, with the same data area still in use.
+    func accountMayHaveChanged() {
+        oldDatabaseKnowledge.withLock { $0.answer = nil }
+    }
+
+    private func accountToken(of area: any DataArea) -> Data? {
+        guard let opened = FDConvDataArea.activeResult, opened.area.identity == area.identity else { return nil }
+        return opened.state.ubiquityIdentityToken
+    }
+
+    /// The old database to move into `area`. The first iCloud data area it goes into is its owner from then on, from before
+    /// the first item is there: what is not moved yet when the account changes waits for this one.
+    private func oldDatabase(_ database: any LegacyDatabaseReading, movingInto area: any DataArea) -> any LegacyDatabaseReading {
+        let database = oldDatabase(database, for: area)
+        guard area.kind == .iCloud, database.hasLegacyDatabase, !area.access.isReadOnly else { return database }
+        let token = accountToken(of: area)
+        let record = (try? oldDatabaseRecord(for: area)) ?? nil
+        let isKnown = record?.ownerIdentity == area.identity && (token == nil || record?.ownerToken == token)
+        guard !isKnown else { return database }
+        do {
+            try updateOldDatabaseRecord(for: area) { record in
+                record.ownerIdentity = area.identity
+                record.ownerToken = token
+            }
+        } catch {
+            // `migration.json` names the data area, too.
+            Logger.app.errorFile("[Migration] cannot record whose the old database is: \(error)")
+        }
+        return database
     }
 
     /// The record for `area`, as it was read last; without an area, the one read last. On the main thread nothing is read:
@@ -173,7 +230,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let url = area.map { OldDatabaseRecordStore.fileURL(for: $0) }
         let known = oldDatabaseKnowledge.withLock { $0 }
         guard let url, url != known.url, !Thread.isMainThread else { return url == nil || url == known.url ? known.record : nil }
-        let record = try OldDatabaseRecordStore.read(from: url)
+        var record = try OldDatabaseRecordStore.read(from: url)
+        if record == nil, let area, AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
+           let found = OldDatabaseRecord(movedWithoutRecord: MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)))
+        {
+            // Kept now: `migration.json` names another data area once one is in use.
+            record = (try? OldDatabaseRecordStore.update(at: url) { $0 = found }) ?? found
+        }
         oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge(url: url, record: record) }
         return record
     }
@@ -884,7 +947,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         legacyReader: any LegacyDatabaseReading,
         localModels: [String: String],
     ) throws -> SingleConversationMigrationOutcome {
-        let legacyReader = oldDatabase(legacyReader, for: area)
+        let legacyReader = oldDatabase(legacyReader, movingInto: area)
         let stateURL = MigrationStateStore.fileURL(for: area)
         let reconciler = ConversationManager.shared.files.activeReconciler
         let failureHook = state.withLock { $0.itemFailureHook }
@@ -1275,7 +1338,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onProgress = nil
         }
         return DataAreaMigrationOrchestrator(
-            legacyReader: oldDatabase(AppEnvironment.current.legacyDatabase, for: area),
+            legacyReader: oldDatabase(AppEnvironment.current.legacyDatabase, movingInto: area),
             area: area,
             migrationStateURL: migrationStateURL,
             secretStore: secretStore,

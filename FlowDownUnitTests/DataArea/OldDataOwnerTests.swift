@@ -16,7 +16,6 @@ struct OldDataOwnerTests {
     @Test @MainActor
     func `changing to another iCloud account does not put the old 5.x chats and keys into it`() async throws {
         let result = try await Self.changeAccount("account", signedOutBetween: false)
-        // Today: both old chats, the model file and both keys are in account B.
         #expect(result.chats == [Self.chatOfB], "chats in account B: \(result.chats)")
         #expect(result.models.isEmpty, "models in account B: \(result.models)")
         #expect(result.keys.isEmpty, "keys in account B's iCloud Keychain: \(result.keys)")
@@ -25,7 +24,6 @@ struct OldDataOwnerTests {
     @Test @MainActor
     func `signing out of iCloud and into another account does not put the old 5.x chats and keys into it`() async throws {
         let result = try await Self.changeAccount("account-out", signedOutBetween: true)
-        // Today: both old chats, the model file and both keys are in account B.
         #expect(result.chats == [Self.chatOfB], "chats in account B: \(result.chats)")
         #expect(result.models.isEmpty, "models in account B: \(result.models)")
         #expect(result.keys.isEmpty, "keys in account B's iCloud Keychain: \(result.keys)")
@@ -77,7 +75,6 @@ struct OldDataOwnerTests {
     @Test @MainActor
     func `after Erase All Data the old 5.x chats do not come back when signing out of iCloud`() async throws {
         let result = try await Self.eraseThenSignOut("erase")
-        // Today: both erased chats, the model and both keys are back.
         #expect(result.titles.isEmpty, "chats in the app: \(result.titles)")
         #expect(result.packages.isEmpty, "chats on the device: \(result.packages)")
         #expect(result.models.isEmpty, "models on the device: \(result.models)")

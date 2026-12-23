@@ -58,6 +58,9 @@ enum FDConvDataArea {
         return DataAreaAccountIdentity.tokensEqual(token, state.withLock { $0.identityTokenProvider }())
     }
 
+    /// The archived identity token of the iCloud account signed in now; nil when there is none.
+    static var accountToken: Data? { state.withLock { $0.identityTokenProvider }() }
+
     private static let state = OSAllocatedUnfairLock(initialState: State())
     /// One opening/reopening at a time; never asked for on the main thread (`DataAreaQueue.offMain` asserts in DEBUG).
     private static let setupQueue = DispatchQueue(label: "wiki.qaq.flowdown.data-area.setup", qos: .userInitiated)

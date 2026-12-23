@@ -186,6 +186,15 @@ public struct MigrationState: Codable, Equatable, Sendable {
         })
     }
 
+    /// The first iCloud data area this device moved its data into, as far as it is known: the one whose history was merged
+    /// first, else the one in use.
+    var firstICloudAreaIdentity: String? {
+        let merged = (legacyPullCompletions ?? [:]).filter { $0.key.hasPrefix("area:" + Self.iCloudAreaPrefix) }
+        let first = merged.min { ($0.value, $0.key) < ($1.value, $1.key) }
+        return first.map { String($0.key.dropFirst("area:".count)) }
+            ?? targetAreaIdentity.flatMap { $0.hasPrefix(Self.iCloudAreaPrefix) ? $0 : nil }
+    }
+
     /// Records that the legacy history of the iCloud account in use needs no further pull.
     public mutating func completeLegacyPull(account: String?, atMs: Int64, skippedRecords: Int = 0) {
         legacyPullCompletedOnce = true

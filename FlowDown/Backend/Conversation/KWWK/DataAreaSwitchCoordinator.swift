@@ -143,6 +143,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             guard let current = FDConvDataArea.activeResult else { return }
             // Before anything else: what waits from Files is for the account that is left.
             FilesRequestRunner.shared.stop()
+            DataAreaMigrationCoordinator.shared.accountMayHaveChanged()
             let directories: LocalDirectories
             let environment: DataAreaEnvironment
             do {
