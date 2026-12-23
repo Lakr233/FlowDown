@@ -1,6 +1,7 @@
 @testable import ChatClientKit
 @preconcurrency @testable import FlowDown
 import Foundation
+import os
 import Storage
 import Testing
 
@@ -70,6 +71,27 @@ struct ConversationExecutionTests {
         #expect(plain.live.extraFields == nil && plain.stored == nil && plain.replaysAsSent && plain.requestKeys == ["args", "id", "name"])
         let plainJSON = try ConvTest.jsonObject(JSONEncoder().encode(plain.replayed))
         #expect(Set(plainJSON.keys) == ["id", "type", "function"])
+    }
+
+    /// The main thread reads rows whenever it likes (the message list, the menus), so a round of calls must change them
+    /// there too, but not run its tools there.
+    @Test @MainActor
+    func `a round of tool calls changes its rows on the main thread and runs the tools off it`() async throws {
+        let probe = ThreadProbeTool()
+        let calls = ["unit_test_missing_tool", probe.functionName].map { ToolRequest(name: $0, args: "{}") }
+        try await ConvTest.withSession { _, session in
+            try await ConvTest.withChatService(ConvTest.streamingSpy([.reasoning("Checking."), .text("Calling.")] + calls.map { .tool($0) })) {
+                session.currentTask = Task {}
+                defer { session.currentTask = nil }
+                var requestMessages: [ChatRequestBody.Message] = [.user(content: .text("Weather?"))]
+                let ranTools = try await session.doMainInferenceOnce("unit-test-model", &requestMessages, ModelToolSet(tools: [probe]), true, false)
+                #expect(ranTools)
+            }
+            let states = session.messages.filter { $0.role == .toolHint }.map(\.toolStatus.state)
+            #expect(states == [ToolCallState.failed, ToolCallState.succeeded])
+        }
+        #expect(probe.rowAddedOnMain == [true])
+        #expect(probe.ranOnMain == [false])
     }
 
     @Test @MainActor
@@ -187,6 +209,32 @@ struct ConversationExecutionTests {
         let withReasoning = try await ConvTest.runOffMain { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: messages, tools: [], includingReasoning: true) }
         let withoutReasoning = try await ConvTest.runOffMain { ModelManager.shared.calculateEstimateTokensUsingCommonEncoder(input: messages, tools: [], includingReasoning: false) }
         #expect(withReasoning > withoutReasoning + 100)
+    }
+
+    /// Notes whether each call's row was added on the main thread (`transcriptRole` is read for it) and where it ran.
+    private final class ThreadProbeTool: ModelTool, @unchecked Sendable {
+        private let threads = OSAllocatedUnfairLock<(row: [Bool], run: [Bool])>(initialState: ([], []))
+        var rowAddedOnMain: [Bool] { threads.withLock { $0.row } }
+        var ranOnMain: [Bool] { threads.withLock { $0.run } }
+
+        var definition: ChatRequestBody.Tool { .function(name: "unit_test_thread_probe", description: "Probe", parameters: ["type": "object", "properties": [:]], strict: false) }
+        var interfaceName: String { "Thread Probe" }
+        var interfaceIcon: String { "hammer" }
+        var transcriptRole: Message.Role {
+            let isMain = Thread.isMainThread
+            threads.withLock { $0.row.append(isMain) }
+            return .toolHint
+        }
+
+        func execute(_: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
+            noteRun()
+            return ModelToolOutput(text: "done")
+        }
+
+        private func noteRun() {
+            let isMain = Thread.isMainThread
+            threads.withLock { $0.run.append(isMain) }
+        }
     }
 
     private struct AssistantTurn: Equatable {

@@ -98,6 +98,8 @@ final class LocalModelDirectoryWatcher: @unchecked Sendable {
             }
             scheduleDebouncedChange()
         }
+        // A change made before the source listens sends no event, so look once when it starts to.
+        source.setRegistrationHandler { [weak self] in self?.scheduleDebouncedChange() }
         source.setCancelHandler {
             Darwin.close(descriptor)
             Self.openDescriptors.withLock { $0 -= 1 }
