@@ -211,6 +211,7 @@ final class SyncedDevice {
         await DataAreaQueue.drainAllQueues()
         FDConvDataArea.clearActiveArea()
         legacyReader.close()
+        openCountAtStart = legacyReader.openCount
         configureCoordinator()
 
         ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
@@ -231,6 +232,10 @@ final class SyncedDevice {
         }
         return selected
     }
+
+    /// How often the 5.x database was opened since the app was started (`startAgain`).
+    var oldDatabaseOpenCount: Int { legacyReader.openCount - openCountAtStart }
+    private var openCountAtStart = 0
 
     /// The iCloud account is another one now (or none), as `.NSUbiquityIdentityDidChange` reports it.
     func changeAccount(container: URL?, token: Data?) async throws -> any DataArea {

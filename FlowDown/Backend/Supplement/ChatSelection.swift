@@ -51,6 +51,12 @@ class ChatSelection {
 
     init() {
         selection = subject.delay(for: .milliseconds(1), scheduler: DispatchQueue.main).eraseToAnyPublisher()
+        // `AppDelegate` opens the data area a moment later. Without a chat to show before that, which ones there are is known then.
+        if ConversationManager.shared.isOpeningDataArea, !ConversationManager.shared.isListingConversationFiles,
+           ConversationManager.shared.usableConversations.isEmpty
+        {
+            ConversationManager.shared.files.startListing()
+        }
         if ConversationManager.shared.isListingConversationFiles {
             // The 6.0 path in a data area (step 3): a conversation made there has no row, so the first one is known once
             // the launch has listed the conversation files.

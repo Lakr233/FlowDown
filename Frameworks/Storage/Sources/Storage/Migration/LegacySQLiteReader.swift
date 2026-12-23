@@ -210,6 +210,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         var schema: SchemaInfo?
         var openError: (any Error)?
         var hasAttemptedOpen = false
+        var openCount = 0
         var cachedConversationExactStmt: OpaquePointer?
         var cachedConversationLowerStmt: OpaquePointer?
         var cachedMessagesByConversationStmt: OpaquePointer?
@@ -275,6 +276,11 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         stateLock.withLock { $0.handle != nil }
     }
 
+    /// How often the database was opened, each time with a check of the whole file.
+    package var openCount: Int {
+        stateLock.withLock { $0.openCount }
+    }
+
     package var usedSnapshotCopy: Bool {
         stateLock.withLock { $0.usedSnapshotCopy }
     }
@@ -332,6 +338,7 @@ public final class LegacySQLiteReader: LegacyDatabaseReading, @unchecked Sendabl
         }
 
         state.hasAttemptedOpen = true
+        state.openCount += 1
         Self.cleanupStaleSnapshotsIfNeeded()
 
         do {

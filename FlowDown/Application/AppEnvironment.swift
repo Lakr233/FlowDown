@@ -70,7 +70,12 @@ nonisolated extension AppEnvironment.Container {
 }
 
 /// The 5.x database for everything that reads it: empty once nothing of it belongs into the data area in use
-/// (`DataAreaMigrationCoordinator.oldDatabase`). The database as it is on disk is `AppEnvironment.current.legacyDatabase`.
+/// (`DataAreaMigrationCoordinator.oldDatabase`), and until that area is open unless nothing was moved yet
+/// (`oldDatabaseWhileOpening`). What the launch made before is loaded again then, and the whole file is not read only to find
+/// that nothing is left in it. The database as it is on disk is `AppEnvironment.current.legacyDatabase`.
 nonisolated var legacyDB: any LegacyDatabaseReading {
-    DataAreaMigrationCoordinator.shared.oldDatabase(AppEnvironment.current.legacyDatabase, for: FDConvDataArea.activeArea)
+    guard FDConvSession.rootState() != .opening else {
+        return DataAreaMigrationCoordinator.shared.oldDatabaseWhileOpening(AppEnvironment.current.legacyDatabase)
+    }
+    return DataAreaMigrationCoordinator.shared.oldDatabase(AppEnvironment.current.legacyDatabase, for: FDConvDataArea.activeArea)
 }

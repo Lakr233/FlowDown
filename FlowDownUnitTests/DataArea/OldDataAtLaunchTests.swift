@@ -57,7 +57,7 @@ struct OldDataAtLaunchTests {
             try await Self.start(device, opener)
             let area = try #require(FDConvDataArea.activeArea)
             try #require(area.conversationsURL.standardizedFileURL.path == rootB.standardizedFileURL.path)
-            #expect(Set(device.conversationIds(in: area)).isDisjoint(with: OldAppData.chatIds))
+            #expect(device.conversationIds(in: area) == [Self.chatOfB])
             #expect(Set(device.titlesInApp).isDisjoint(with: OldAppData.chatTitles), "chats in the app: \(device.titlesInApp)")
         }
     }
@@ -83,6 +83,114 @@ struct OldDataAtLaunchTests {
         if opener != .launch {
             await sessions.session(for: newestOldChat).waitUntilOpen()
             await device.settle()
+        }
+    }
+
+    // MARK: The Launch Does Not Read It For Nothing
+
+    @Test @MainActor
+    func `a launch with nothing left in the old database does not open it, and makes no new chat`() async throws {
+        try await SyncedDevice.with("launch-nothing-left", puller: CountingPuller(), oldDatabase: OldAppData.seed) { device in
+            let area = try await device.launch()
+            try #require(device.conversationIds(in: area) == OldAppData.chatIds)
+
+            let modelName = ModelManager.shared.modelName(identifier: OldAppData.modelId)
+
+            let selected = await device.startAgain {
+                // The first screen asks for the name of the chat's model.
+                _ = ModelManager.shared.modelName(identifier: OldAppData.modelId)
+            }
+            #expect(device.oldDatabaseOpenCount == 0)
+            #expect(device.conversationIds(in: area) == OldAppData.chatIds)
+            #expect(device.titlesInApp == OldAppData.chatTitles)
+            #expect(selected == Self.newestOldChat)
+            #expect(ModelManager.shared.modelName(identifier: OldAppData.modelId) == modelName)
+        }
+    }
+
+    @Test @MainActor
+    func `the first launch after the update shows the old chats and models before the data area is open`() async throws {
+        try await SyncedDevice.with("launch-updated", oldDatabase: OldAppData.seed) { device in
+            var titles: [String] = []
+            var models: [String] = []
+            let selected = await device.startAgain {
+                #expect(FDConvDataArea.activeArea == nil)
+                titles = device.titlesInApp
+                models = ModelManager.shared.cloudModels.value.map(\.objectId)
+            }
+            #expect(titles == OldAppData.chatTitles)
+            #expect(models == [OldAppData.modelId])
+            #expect(selected == Self.newestOldChat)
+            let chats = try device.conversationIds(in: #require(FDConvDataArea.activeArea))
+            #expect(chats == OldAppData.chatIds)
+        }
+    }
+
+    @Test @MainActor
+    func `the old database is not opened for what the screen asks right after the data area was opened`() async throws {
+        try await SyncedDevice.with("launch-just-opened", puller: CountingPuller(), oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            ConversationManager.prepareDataAreaAtLaunch = {
+                _ = try FDConvDataArea.prepare()
+                DispatchQueue.main.sync {
+                    ConversationManager.shared.scanAll()
+                    _ = ModelManager.shared.modelName(identifier: OldAppData.modelId)
+                    _ = MCPService.shared.server(with: OldAppData.serverId)
+                    ChatTemplateManager.shared.reloadFromStorage()
+                }
+            }
+            await device.startAgain()
+            #expect(device.oldDatabaseOpenCount == 0)
+            #expect(device.titlesInApp == OldAppData.chatTitles)
+        }
+    }
+
+    @Test @MainActor
+    func `a new chat after Erase All Data does not open the old database`() async throws {
+        try await SyncedDevice.with("launch-new-chat", oldDatabase: OldAppData.seed) { device in
+            SyncSettings.setSyncEnabled(false)
+            _ = try await device.launch()
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+
+            await device.startAgain()
+            let chat = ConversationManager.shared.createNewConversation()
+            await ConversationSessionManager.shared.session(for: chat.id).waitUntilOpen()
+            await device.settle()
+            #expect(device.oldDatabaseOpenCount == 0)
+            let chats = try device.conversationIds(in: #require(FDConvDataArea.activeArea))
+            #expect(chats.contains(chat.id.lowercased()))
+            #expect(Set(chats).isDisjoint(with: OldAppData.chatIds))
+        }
+    }
+
+    @Test @MainActor
+    func `what is in the old database is there when the data area cannot be opened`() async throws {
+        try await SyncedDevice.with("launch-not-opened", oldDatabase: OldAppData.seed) { device in
+            FDConvDataArea.directoriesProvider = { throw CocoaError(.fileNoSuchFile) }
+            let selected = await device.startAgain()
+            try #require(FDConvDataArea.activeArea == nil)
+            #expect(device.titlesInApp == OldAppData.chatTitles)
+            #expect(ModelManager.shared.cloudModels.value.map(\.objectId) == [OldAppData.modelId])
+            #expect(MCPService.shared.servers.value.map(\.id) == [OldAppData.serverId])
+            #expect(selected == Self.newestOldChat)
+        }
+    }
+
+    /// Everything was read, there is nothing in it.
+    private final class CountingPuller: LegacyCloudKitPulling {
+        private let count = OSAllocatedUnfairLock(initialState: 0)
+
+        func takeCount() -> Int {
+            count.withLock { count in
+                defer { count = 0 }
+                return count
+            }
+        }
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            count.withLock { $0 += 1 }
+            return .completed(LegacyPullDelta())
         }
     }
 }

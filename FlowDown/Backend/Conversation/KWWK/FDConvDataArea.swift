@@ -143,9 +143,10 @@ enum FDConvDataArea {
                     ($0.environmentProvider, $0.directoriesProvider, $0.versionProviderFactory)
                 }
                 let environment = envProvider(SyncSettings.isSyncEnabled)
-                let directories = try dirProvider()
+                let directories: LocalDirectories
                 let result: DataAreaSetup.Result
                 do {
+                    directories = try dirProvider()
                     result = try DataAreaSetup.run(
                         environment: environment,
                         directories: directories,
@@ -157,6 +158,7 @@ enum FDConvDataArea {
                     publishFileProviderLanguage()
                     throw error
                 }
+                DataAreaMigrationCoordinator.shared.willOpen(result.area)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
@@ -207,6 +209,7 @@ enum FDConvDataArea {
                     DataAreaRegistry.unregisterLocalState(forConversationsRoot: previousArea.conversationsURL)
                     DataAreaRegistry.unregisterIndexDirectory(forConversationsRoot: previousArea.conversationsURL)
                 }
+                DataAreaMigrationCoordinator.shared.willOpen(result.area)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false

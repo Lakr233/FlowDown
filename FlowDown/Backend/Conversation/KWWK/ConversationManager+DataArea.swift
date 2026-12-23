@@ -658,6 +658,11 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// Whether the conversation was made in this process and its file was not found yet.
+    func isMadeHere(_ id: String) -> Bool {
+        lock.withLock { inUse && optimisticCreatedIds.contains(id.lowercased()) }
+    }
+
     /// Cached index entry metadata for `id`, if present (zero disk I/O).
     func entry(for id: String) -> Described? {
         lock.withLock {

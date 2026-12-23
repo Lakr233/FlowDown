@@ -76,6 +76,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 ),
             )
         }
+        #if DEBUG
+            if isMigrationPreview { ConversationManager.listConversationFilesAtLaunch() }
+        #endif
         DataAreaSyncStatusMonitor.shared.start()
         #if os(iOS) && !targetEnvironment(macCatalyst)
             BackgroundSyncCoordinator.shared.registerTasksAtLaunch(isRunningTests: isRunningTests)

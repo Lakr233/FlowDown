@@ -113,6 +113,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var activeAreaIdentity: String?
         var activeAreaRootPath: String?
         var activeMigrationState: MigrationState?
+        /// As it was when the data area was opened, for what is asked before the launch applies it.
+        var openedMigrationState: MigrationState?
         var launchTask: Task<Void, Never>?
         var backgroundTask: Task<MigrationRunResult?, Never>?
         var backgroundLegacyCatchUpTask: Task<BackgroundLegacyPullOutcome, Never>?
@@ -141,6 +143,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var legacyPullSucceededThisRun = false
         var updatedConversationCount = 0
         var isReimportMode = false
+
+        func migrationState(for area: any DataArea) -> MigrationState? {
+            [activeMigrationState, openedMigrationState].compactMap(\.self).first { $0.matchesAreaIdentity(area.identity) }
+        }
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -150,6 +156,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// Where `record` was read from; nil until then.
         var url: URL?
         var record: OldDatabaseRecord?
+        /// Where one is that could not be read.
+        var unreadableURL: URL?
         /// The last answer of `isOldDatabaseFinished`, for the lists, which ask often.
         var answer: (area: String, isSyncEnabled: Bool, isFinished: Bool)?
     }
@@ -168,11 +176,22 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return Self.noOldDatabase
     }
 
+    /// The same while the data area is being opened: all of it at the first launch after the update from 5.x, with nothing moved
+    /// or erased yet. Later that is known only once the data area is open. Looks for the files, and reads none.
+    func oldDatabaseWhileOpening(_ database: any LegacyDatabaseReading) -> any LegacyDatabaseReading {
+        guard database.hasLegacyDatabase, let local = try? FDConvDataArea.directoriesProvider().local else { return Self.noOldDatabase }
+        let isKnown = [MigrationStateStore.fileName, OldDatabaseRecordStore.fileName].contains {
+            FileManager.default.fileExists(atPath: local.appendingPathComponent($0).path)
+        }
+        return isKnown ? Self.noOldDatabase : database
+    }
+
     /// Whether the old database has the conversation, but nothing of it belongs into `area` (`isOldDatabaseFinished`): it was
     /// erased, or it is another account's. It is not made there then, neither from its rows nor empty.
     func isLeftInOldDatabase(_ id: Conversation.ID, for area: any DataArea) -> Bool {
         let database = AppEnvironment.current.legacyDatabase
-        guard database.hasLegacyDatabase, isOldDatabaseFinished(for: area) else { return false }
+        // Opening the old database reads all of it: not for a new conversation.
+        guard database.hasLegacyDatabase, isOldDatabaseFinished(for: area), !ConversationManager.shared.files.isMadeHere(id) else { return false }
         return (try? database.legacyConversationSnapshot(identifier: id)) != nil
     }
 
@@ -242,13 +261,30 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return database
     }
 
+    /// Reads what is known about the old database and what of it was moved before anybody can ask for it with `area` in use:
+    /// on the main thread nothing is read.
+    func willOpen(_ area: any DataArea) {
+        _ = try? oldDatabaseRecord(for: area)
+        let migrationState = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area))
+        state.withLock { $0.openedMigrationState = migrationState }
+    }
+
     /// The record for `area`, as it was read last; without an area, the one read last. On the main thread nothing is read:
-    /// opening a data area did that.
+    /// opening a data area did that (`willOpen`).
     private func oldDatabaseRecord(for area: (any DataArea)?) throws -> OldDatabaseRecord? {
         let url = area.map { OldDatabaseRecordStore.fileURL(for: $0) }
         let known = oldDatabaseKnowledge.withLock { $0 }
-        guard let url, url != known.url, !Thread.isMainThread else { return url == nil || url == known.url ? known.record : nil }
-        var record = try OldDatabaseRecordStore.read(from: url)
+        guard let url, url != known.url, !Thread.isMainThread else {
+            if let url, url == known.unreadableURL { throw CocoaError(.fileReadUnknown) }
+            return url == nil || url == known.url ? known.record : nil
+        }
+        var record: OldDatabaseRecord?
+        do {
+            record = try OldDatabaseRecordStore.read(from: url)
+        } catch {
+            oldDatabaseKnowledge.withLock { $0 = OldDatabaseKnowledge(unreadableURL: url) }
+            throw error
+        }
         if record == nil, let area, AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
            let found = OldDatabaseRecord(movedWithoutRecord: MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)))
         {
@@ -355,9 +391,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func shouldOverlayLegacySmallFiles(for area: (any DataArea)?) -> Bool {
         guard let area else { return true }
         return state.withLock { s in
-            guard let migrationState = s.activeMigrationState,
-                  migrationState.matchesAreaIdentity(area.identity)
-            else { return true }
+            guard let migrationState = s.migrationState(for: area) else { return true }
             return !migrationState.smallFilesCompleted
         }
     }
@@ -367,9 +401,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func shouldOverlayLegacyConversations(for area: (any DataArea)?) -> Bool {
         guard let area else { return true }
         return state.withLock { s in
-            guard let migrationState = s.activeMigrationState,
-                  migrationState.matchesAreaIdentity(area.identity)
-            else { return true }
+            guard let migrationState = s.migrationState(for: area) else { return true }
             return !migrationState.conversationsCompleted
         }
     }
@@ -607,6 +639,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         guard let root = try? FDConvSession.packageRoot(), let area = DataAreaRegistry.area(containing: root) else {
             // No data area: the models and tools are what the app has without one (the first screen stops waiting).
+            await MainActor.run {
+                ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+                MCPService.shared.updateFromDatabase()
+                ChatTemplateManager.shared.reloadFromStorage()
+            }
             LaunchLoadCoordinator.shared.finish(.models)
             LaunchLoadCoordinator.shared.finish(.tools)
             publishLaunchDecision(.notNeeded)
