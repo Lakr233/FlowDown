@@ -935,7 +935,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         endSession(unlessIn: area)
         state.withLock { s in
             guard s.session?.areaIdentity == area.identity, let moved = s.movedBeforeSession, moved.area == area.identity else { return }
-            s.session?.updatedIds = (s.session?.updatedIds ?? []).union(moved.ids)
+            if s.session?.updatedIds == nil { s.session?.updatedIds = [] }
+            s.session?.updatedIds?.formUnion(moved.ids)
             s.movedBeforeSession = nil
         }
     }
