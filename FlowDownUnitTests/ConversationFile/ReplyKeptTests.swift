@@ -502,6 +502,34 @@ struct ReplyKeptTests {
     // MARK: The Notice
 
     @Test @MainActor
+    func `the notice is not read as the newest reply`() async throws {
+        try await S.run(script: Script([.stream(Script.text("Rye bread."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Which bread?")
+                try await Self.quiet(h.store)
+                let notice = try #require(h.session.messages.compactMap { ReplyErrorDocument.description(in: $0.document) }.first)
+                #expect(h.rows.count == 3, "the reply and the notice below it: \(h.rows)")
+
+                #expect(try await ShortcutUtilities.latestReplyAsync(for: h.conversation) == "Rye bread.")
+                #expect(try ShortcutUtilities.latestReply(for: h.conversation) == "Rye bread.")
+                #expect(ConversationArchive.chatMessages(in: h.conversation.id).map(S.describe) == ["user Which bread?", "assistant Rye bread."])
+                let preview = ConversationManager.shared.recentConversations().first { $0.conversation.id == h.conversation.id }?.messagePreview
+                #expect(preview?.contains(notice) != true, "in the list: \(preview ?? "nothing")")
+
+                var exported = ""
+                ConversationManager.shared.exportConversation(identifier: h.conversation.id, exportFormat: .markdown) { exported = (try? $0.get()) ?? "" }
+                #expect(exported.contains("Rye bread.") && !exported.contains(notice), "\(exported)")
+
+                let titles = ChatServiceSpy()
+                try await ConvTest.withChatService(titles) { _ = await h.session.generateConversationMetadata() }
+                let asked = String(describing: titles.receivedBodies)
+                #expect(asked.contains("Rye bread.") && !asked.contains(notice), "\(asked)")
+            }
+        }
+    }
+
+    @Test @MainActor
     func `Retry on the notice answers the newest message, also when the notice is there again`() async throws {
         let script = Script([.stream(Script.text("One.")), .stream(Script.text("Two.")), .stream(Script.text("Two again."))])
         try await S.run(script: script) { h in

@@ -239,7 +239,7 @@ class ConversationManager: NSObject {
            engine.openError == nil,
            !engine.isWaitingForDownload
         {
-            return Self.latestNonSystemMessagePreview(in: cached.messages)
+            return Self.latestNonSystemMessagePreview(in: cached.conversationMessages)
         }
         if !Thread.isMainThread,
            files.known(id) == .described,
@@ -331,7 +331,7 @@ class ConversationManager: NSObject {
            engine.openError == nil,
            !engine.isWaitingForDownload
         {
-            return Self.latestMatchingMessageText(in: cached.messages, query: trimmedQuery)
+            return Self.latestMatchingMessageText(in: cached.conversationMessages, query: trimmedQuery)
         }
 
         switch files.known(id) {

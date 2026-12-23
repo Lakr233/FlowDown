@@ -214,6 +214,13 @@ final class ConversationSession: Identifiable {
     var isReadOnlyMigrationFallback: Bool { readOnlyMigrationFallback.value }
 
     private(set) var messages: [Message] = []
+    /// `messages` for whoever reads them as what was said: without the notice that something is not in the file yet
+    /// (`FDConvSession.unwrittenNoticeId`), which would pass for the newest reply.
+    var conversationMessages: [Message] {
+        guard let noticeId = engine?.unwrittenNoticeId else { return messages }
+        return messages.filter { $0.objectId != noticeId }
+    }
+
     /// Read off the main thread too: the message list builds its rows on a queue of its own (`MessageListView`), while
     /// the rows are replaced on the main thread. The lock keeps each read and each change whole; a change of part of it
     /// is made in place under the lock (`changeAttachments`), so two at once both stay (review of commit 8, L5).
