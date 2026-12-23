@@ -1243,7 +1243,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             // Packages still in iCloud arrive by themselves, and have no attempts to use up: the next launch merges again. What
             // failed stays noted besides them, or its older version would count as all there is.
             let blocked = source.keysTouchedByPull(leftIn: state)
-            state.legacyPullBlockedItems = blocked.isEmpty ? nil : blocked
+            // Empty, not nil, when it has nothing for what waits.
+            state.legacyPullBlockedItems = blocked.isEmpty && state.itemsNotDownloaded == nil ? nil : blocked
         }
         state = try writer.flushNow(state: state)
         if legacyPullMerged {

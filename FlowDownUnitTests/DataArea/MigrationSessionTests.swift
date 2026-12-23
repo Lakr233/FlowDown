@@ -1197,6 +1197,38 @@ struct MigrationSessionTests {
         }
     }
 
+    enum Waiting: CaseIterable, Sendable {
+        case changedInHistory, unchanged, onlyInHistory
+    }
+
+    @Test(arguments: Waiting.allCases) @MainActor
+    func `a first upgrade that only waits for a download never says that the old history is unread, also offline at the next launch`(waiting: Waiting) async throws {
+        let id = waiting == .onlyInHistory ? History.ids(1)[0] : OldAppData.chatIds[0]
+        try await Self.withFirstUpgrade("waits-offline-\(waiting)", waitingFor: id, hasNews: waiting == .changedInHistory) { device, history, chat in
+            #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
+            history.setOffline(true)
+            for _ in 1 ... 2 {
+                await device.startAgain()
+                try await Self.waitUntilOver(device)
+                try #require(Self.coordinator.uiSnapshot.value.legacyCloudPullDeferred, "it was not asked for again")
+                #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
+                try await Self.expectNoDeletion(device)
+            }
+
+            // Here, and still offline.
+            try chat.arrive()
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
+            #expect(try !Self.canDelete(device))
+
+            history.setOffline(false)
+            Self.coordinator.resumeSession()
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { (try? Self.canDelete(device)) == true }
+            #expect(await DataPage().text(with: .synced).hasPrefix(DataPage.synced))
+        }
+    }
+
     enum Interruption: CaseIterable, Sendable {
         case offline, error
         /// The run is one of a background task, and offline.

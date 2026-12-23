@@ -35,7 +35,7 @@ enum DataSyncFooterModel {
     /// Whether a part of the previous iCloud history is still missing, and nothing reads it now. Also a new install asks for that
     /// history when sync is on: without old data nobody is told.
     static func isHistoryUnread(_ snapshot: MigrationFlowSnapshot, hasOldData: @autoclosure () -> Bool) -> Bool {
-        snapshot.legacyCloudPullDeferred && !snapshot.progress.isMigrating && hasOldData()
+        snapshot.isHistoryUnread && !snapshot.progress.isMigrating && hasOldData()
     }
 
     static func footerText(statusSentence: String) -> String {

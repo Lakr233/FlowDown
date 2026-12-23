@@ -90,7 +90,8 @@ public struct MigrationState: Codable, Equatable, Sendable {
     /// serves every data area of the device, and each iCloud account has its own history.
     public var legacyPullCompletions: [String: Int64]?
     /// Failure keys of pulled items that could not be merged, or not yet, without a file to be downloaded. While all of them are out of automatic retries, the pull
-    /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`).
+    /// waits for the person, with its saved batches kept (`isLegacyPullWaitingForPerson`). Empty when the history was read to its
+    /// end and has nothing for what waits for a download; nil before a pull got that far, and once it is completed.
     public var legacyPullBlockedItems: Set<String>?
     /// Non-retired records iCloud could not deliver or that could not be decoded in the last completed legacy pull.
     /// Kept non-nil when positive so "Delete Old Data" stays unavailable until a clean rerun succeeds.
@@ -240,9 +241,9 @@ public struct MigrationState: Codable, Equatable, Sendable {
         }
     }
 
-    /// Whether the old iCloud history is still to be read. It was, to its end, when only single items of it are left.
+    /// Whether the old iCloud history is still to be read. It was, to its end, when only single items are left.
     public var hasUnreadLegacyHistory: Bool {
-        pendingLegacyCloudPull && legacyPullBlockedItems?.isEmpty != false
+        pendingLegacyCloudPull && legacyPullBlockedItems == nil
     }
 
     /// Whether something of the old database on this device waits for a download. What the old iCloud history has new is due with
