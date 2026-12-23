@@ -235,6 +235,10 @@
                 // The app shows it too, and Files goes on showing the same.
                 #expect(ConversationManager.shared.conversations.value[deleted.id] == nil)
                 #expect(ConversationManager.shared.conversations.value[renamed.id]?.title == "From Files")
+                // As after a rename in the app, no title is made over it.
+                #expect(ConversationInfo(contents: try d.contents(renamed)).autoRename == false)
+                ConversationManager.shared.applyFallbackTitle("First message", to: renamed.id)
+                #expect(ConversationManager.shared.conversations.value[renamed.id]?.title == "From Files")
                 #expect(ModelManager.shared.cloudModels.value.map(\.name).sorted() == ["Model From Files", "Model m2"])
                 let after = d.files()
                 #expect(throws: (any Error).self) { try after.entry(for: deleted.fileId) }

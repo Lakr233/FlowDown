@@ -72,7 +72,8 @@ public enum FilesConversationChange {
         public var title: String?
     }
 
-    /// Appends the title `title`, set at `atMs`, to a conversation's file.
+    /// Appends the title `title`, set at `atMs`, to a conversation's file. As after a rename in FlowDown, no title is made
+    /// for it by itself any more.
     public static func rename(_ url: URL, to title: String, atMs: Int64, entryId: String) throws -> Rename {
         let parsed = ConversationFileContents.parse(try Data(contentsOf: url))
         guard let id = parsed.header?.id?.lowercased(), !id.isEmpty else {
@@ -82,13 +83,15 @@ public enum FilesConversationChange {
         guard !parsed.lines.contains(where: { $0.id == entryId }), !hasTitle(after: atMs, in: parsed) else { return result }
         // The time of the rename itself, so a title another device sets later wins however late this is written. Records
         // are ordered by time with parents first, which a child older than its parent does not disturb.
-        let entry = ConversationEntry(
-            id: entryId,
-            parentId: ConversationTree(contents: parsed).activeLeafId,
-            timestamp: ConversationTimestamp.string(milliseconds: atMs),
-            body: .sessionInfo(name: title),
-        )
-        try ConversationFileWriter.append(entry, toFileAt: url)
+        let leaf = ConversationTree(contents: parsed).activeLeafId, timestamp = ConversationTimestamp.string(milliseconds: atMs)
+        let keepId = deterministicUUID(seed: "files-rename-keep:\(entryId)")
+        // First: the title's record says that all of it is done.
+        if ConversationInfo(contents: parsed).autoRename != false, !parsed.lines.contains(where: { $0.id == keepId }),
+           let body = ConversationInfo(autoRename: false).records(parentId: leaf).first?.body
+        {
+            try ConversationFileWriter.append(ConversationEntry(id: keepId, parentId: leaf, timestamp: timestamp, body: body), toFileAt: url)
+        }
+        try ConversationFileWriter.append(ConversationEntry(id: entryId, parentId: leaf, timestamp: timestamp, body: .sessionInfo(name: title)), toFileAt: url)
         let handle = try FileHandle(forUpdating: url)
         defer { try? handle.close() }
         try handle.synchronize()
