@@ -1,0 +1,714 @@
+import Combine
+@preconcurrency @testable import FlowDown
+import Foundation
+import os
+@testable import Storage
+import Testing
+
+/// One migration is one session: whoever opens it sees the same one, it goes on after the app was in the background or closed,
+/// and it ends by hand, with the account, with sync and with an erase.
+@Suite(.serialized, .globalAppState)
+struct MigrationSessionTests {
+    typealias F = DataAreaFixtures
+
+    private static var coordinator: DataAreaMigrationCoordinator { .shared }
+    private static let chats = 3
+    /// The requests of one whole read of `chats` chats.
+    private static let wholeRead = ["nil", "t1", "t2"]
+
+    // MARK: One Session
+
+    @Test @MainActor
+    func `opened three times while it runs there is one read, and the progress never goes back`() async throws {
+        try await Self.with("open-thrice") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            let seen = Self.progress()
+            try await history.waitUntilHeld("t1")
+            for _ in 1 ... 3 {
+                Self.coordinator.openSession()
+                #expect(Self.coordinator.currentSession == .init(phase: .running, isRequested: true))
+            }
+            history.answer("t1")
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            Self.expectNeverBack(seen.all)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+        }
+    }
+
+    @Test @MainActor
+    func `finished in the background it still shows what came out, and only the finishing button makes room for a new one`() async throws {
+        try await Self.with("open-finished") { device, history in
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            let page = Self.coordinator.uiSnapshot.value
+
+            Self.coordinator.openSession()
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+            #expect(Self.coordinator.uiSnapshot.value == page)
+            #expect(page.progress.phase == .completed)
+
+            Self.coordinator.endSession()
+            #expect(Self.coordinator.currentSession == nil)
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+        }
+    }
+
+    @Test @MainActor
+    func `opening it while the launch migrates shows that migration`() async throws {
+        try await SyncedDevice.with("open-launch", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            history.hold("t1")
+            Self.coordinator.startAtLaunch()
+            try await history.waitUntilHeld("t1")
+            Self.coordinator.openSession()
+            #expect(Self.coordinator.currentSession == .init(phase: .running, isRequested: false))
+            history.answer("t1")
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: false))
+        }
+    }
+
+    @Test @MainActor
+    func `closed in the middle of a read it goes on from there at the next launch`() async throws {
+        try await Self.with("killed-reading") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            _ = history.takeRequests()
+
+            let seen = Self.progress()
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["t1", "t2"])
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            let counts = seen.all.filter { $0.phase == .pullingLegacyCloud }.map(\.completed)
+            #expect(!counts.isEmpty && counts.allSatisfy { $0 >= 1 }, "read so far: \(counts)")
+        }
+    }
+
+    @Test @MainActor
+    func `closed after it finished it shows the same page, and reads nothing`() async throws {
+        try await Self.with("killed-finished") { device, history in
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            _ = history.takeRequests()
+            let page = Self.coordinator.uiSnapshot.value
+
+            await device.startAgain()
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            Self.coordinator.openSession()
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+            #expect(Self.coordinator.uiSnapshot.value == page)
+
+            Self.coordinator.endSession()
+            await device.startAgain()
+            #expect(Self.coordinator.currentSession == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `Try Again and Retry while it runs start nothing`() async throws {
+        try await Self.with("retry-running") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            let again = Task { @MainActor in
+                Self.coordinator.prepareForRetry(isReimport: true)
+                await Self.coordinator.retryFromFlow(isReimport: true)
+            }
+            let retry = Task { @MainActor in
+                Self.coordinator.prepareForRetry(isReimport: false)
+                _ = try? await Self.coordinator.retryFailedItems()
+            }
+            history.answer("t1")
+            await again.value
+            await retry.value
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(Self.coordinator.uiSnapshot.value.isReimportMode)
+        }
+    }
+
+    @Test @MainActor
+    func `Try Again after it stopped goes on in the same session`() async throws {
+        try await Self.with("retry-stopped") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            history.answer("t1", fails: true)
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).actionBar.primaryAction == .tryAgain)
+            _ = history.takeRequests()
+
+            // Opening it does not start it.
+            Self.coordinator.openSession()
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+
+            await Self.coordinator.retryFromFlow(isReimport: true)
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["t1", "t2"])
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+        }
+    }
+
+    @Test @MainActor
+    func `Retry Unupdated Items stays in the session`() async throws {
+        struct Broken: Error {}
+        try await Self.with("retry-failed") { device, history in
+            Self.coordinator.itemFailureHook = { if $0.id == History.ids(1)[0] { throw Broken() } }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            #expect(Self.coordinator.failedItems.value.count == 1)
+            _ = history.takeRequests()
+
+            Self.coordinator.itemFailureHook = nil
+            _ = try await Self.coordinator.retryFailedItems()
+            await device.settle()
+            #expect(Self.coordinator.failedItems.value.isEmpty)
+            #expect(!history.takeRequests().contains("nil"))
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+        }
+    }
+
+    @Test @MainActor
+    func `the migration before Delete Old Data leaves the page where it is`() async throws {
+        try await Self.with("before-deletion") { device, history in
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            _ = history.takeRequests()
+            let page = Self.coordinator.uiSnapshot.value
+
+            let seen = Self.progress()
+            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                try await Self.coordinator.moveOldDataBeforeDeletion()
+            }
+            await device.settle()
+            #expect(mayDelete)
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(seen.all.allSatisfy { $0.phase == .completed }, "shown: \(seen.all.map(\.phase))")
+            #expect(Self.coordinator.uiSnapshot.value == page)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+        }
+    }
+
+    // MARK: Its End
+
+    enum Ending: CaseIterable, Sendable {
+        case account, syncOff, erase
+    }
+
+    @Test(arguments: Ending.allCases, [false, true]) @MainActor
+    func `it ends with the account, with sync and with an erase`(ending: Ending, isFinished: Bool) async throws {
+        try await Self.with("ends-\(ending)-\(isFinished)") { device, history in
+            if !isFinished { history.hold("t1") }
+            Self.coordinator.openSession()
+            if isFinished { try await Self.waitUntilOver(device) } else { try await history.waitUntilHeld("t1") }
+            try #require(Self.coordinator.currentSession?.isRequested == true)
+            _ = history.takeRequests()
+
+            switch ending {
+            case .account:
+                history.setAccount("user-b")
+                _ = try await device.changeAccount(container: device.containerB, token: DataAreaSandbox.tokenB)
+                #expect(Self.coordinator.currentSession?.isRequested != true)
+                #expect(history.takeRequests() == Self.wholeRead, "what the other account has, from its beginning")
+                history.setAccount("user-a")
+                _ = try await device.changeAccount(container: device.sandbox.container, token: DataAreaSandbox.tokenA)
+            case .syncOff:
+                let local = try await device.setSync(false)
+                try #require(local.kind == .local)
+                #expect(history.takeRequests().isEmpty)
+            case .erase:
+                try await DataMaintenance.eraseAllData()
+                await device.settle()
+            }
+            #expect(Self.coordinator.currentSession?.isRequested != true)
+            await device.startAgain()
+            #expect(Self.coordinator.currentSession?.isRequested != true)
+            #expect(history.takeRequests().isEmpty)
+            let area = try #require(FDConvDataArea.activeArea)
+            if ending == .erase { #expect(Self.old(in: area, device).isEmpty) }
+        }
+    }
+
+    // MARK: In The Background
+
+    @Test @MainActor
+    func `the time in the background counts neither as idle nor for the whole read`() async throws {
+        try await Self.with("suspended") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            Self.coordinator.appDidEnterBackground()
+            history.pass(40 * 60)
+            Self.coordinator.appWillEnterForeground()
+            history.answer("t1")
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(Self.coordinator.currentSession?.phase == .finished)
+        }
+    }
+
+    @Test @MainActor
+    func `control, a minute without an answer in the foreground still ends the read`() async throws {
+        try await Self.with("idle") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            history.pass(61)
+            history.answer("t1")
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["nil", "t1"])
+            #expect(Self.coordinator.currentSession?.phase == .stopped)
+        }
+    }
+
+    /// The connection is lost while the app is suspended. The read notices before or after the app is in the foreground again.
+    @Test(arguments: [false, true]) @MainActor
+    func `back in the foreground it goes on by itself, and reads only the batch again that was on its way`(noticedLate: Bool) async throws {
+        try await Self.with("back-\(noticedLate)") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            Self.coordinator.appDidEnterBackground()
+            history.pass(5 * 60)
+            if !noticedLate {
+                history.answer("t1", fails: true)
+                try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.currentSession?.phase == .stopped }
+            }
+            let seen = Self.progress()
+            Self.coordinator.appWillEnterForeground()
+            if noticedLate { history.answer("t1", fails: true) }
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["nil", "t1", "t1", "t2"])
+            #expect(Self.coordinator.currentSession?.phase == .finished)
+            let area = try #require(FDConvDataArea.activeArea)
+            #expect(Self.old(in: area, device).count == Self.chats + OldAppData.chatIds.count)
+            let counts = seen.all.filter { $0.phase == .pullingLegacyCloud }.map(\.completed)
+            #expect(counts.allSatisfy { $0 >= 1 }, "read so far: \(counts)")
+        }
+    }
+
+    @Test @MainActor
+    func `in and out of the background five times there is one read`() async throws {
+        try await Self.with("in-and-out") { device, history in
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            for _ in 1 ... 5 {
+                Self.coordinator.appDidEnterBackground()
+                history.pass(50)
+                Self.coordinator.appWillEnterForeground()
+            }
+            history.answer("t1")
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            Self.coordinator.appDidEnterBackground()
+            Self.coordinator.appWillEnterForeground()
+            await device.settle()
+            #expect(history.takeRequests().isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func `the launch, the foreground, the network and a background task at once make one read`() async throws {
+        try await Self.with("all-at-once") { device, history in
+            history.setOffline(true)
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession?.phase == .stopped)
+            try #require(history.takeRequests().isEmpty)
+            history.setOffline(false)
+
+            let area = try #require(FDConvDataArea.activeArea)
+            Self.coordinator.startAtLaunch()
+            Self.coordinator.appWillEnterForeground()
+            for _ in 1 ... 3 { Self.coordinator.resumeSession() }
+            _ = await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 60)
+            Self.coordinator.appWillEnterForeground()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            #expect(history.mostAtOnce == 1)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+        }
+    }
+
+    @Test @MainActor
+    func `a background task goes on with it, and still gives up when nothing comes`() async throws {
+        try await Self.with("background-task") { device, history in
+            history.setOffline(true)
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            Self.coordinator.appDidEnterBackground()
+            history.setOffline(false)
+            history.hold("t1")
+
+            let area = try #require(FDConvDataArea.activeArea)
+            let task = Task { await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 60) }
+            try await history.waitUntilHeld("t1")
+            #expect(Self.coordinator.currentSession?.phase == .running)
+            history.pass(61)
+            history.answer("t1")
+            #expect(await task.value == .deferred)
+            #expect(history.takeRequests() == ["nil", "t1"])
+
+            history.pass(3600)
+            Self.coordinator.appWillEnterForeground()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["t1", "t2"])
+            #expect(Self.coordinator.currentSession?.phase == .finished)
+        }
+    }
+
+    @Test @MainActor
+    func `closed while conversations are written it goes on with the next one`() async throws {
+        struct Closed: Error {}
+        let sandbox = try DataAreaSandbox("killed-writing")
+        defer { sandbox.finish() }
+        let area = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true)).area
+        let history = try History.reset(chats: 4)
+        let written = OSAllocatedUnfairLock(initialState: [String]())
+        let shown = OSAllocatedUnfairLock(initialState: [MigrationProgress]())
+        func migrate(closedAt index: Int?) async throws -> MigrationRunResult {
+            try await DataAreaMigrationOrchestrator(
+                legacyReader: LegacySQLiteReader(databaseDir: sandbox.folder.appendingPathComponent("None.db", isDirectory: true)),
+                area: area, migrationStateURL: MigrationStateStore.fileURL(for: area), secretStore: SecretStore(backend: FakeKeychainBackend()),
+                cloudPuller: history,
+                onProgress: { update in shown.withLock { $0.append(update) } },
+                onConversationMigrated: { id, _ in written.withLock { $0.append(id) } },
+                beforeItem: { if $1 == index { throw Closed() } },
+            ).run()
+        }
+
+        await #expect(throws: Closed.self) { _ = try await migrate(closedAt: 3) }
+        #expect(written.withLock { $0.count } == 3)
+        shown.withLock { $0 = [] }
+        let result = try await migrate(closedAt: nil)
+        #expect(history.takeRequests() == ["nil", "t1", "t2", "t3"])
+        #expect(written.withLock { $0 }.sorted() == History.ids(4))
+        #expect(result.conversationsMigrated == 1 && result.conversationsSkipped == 3)
+        let counts = shown.withLock { $0 }.filter { $0.phase == .conversations }.map(\.completed)
+        #expect(counts.first == 3 && counts.last == 4, "shown: \(counts)")
+        #expect(FDConvStore.packages(root: area.conversationsURL).count == 4)
+        #expect(result.state.legacyPullCompletedOnce)
+    }
+
+    @Test @MainActor
+    func `what a new batch changes is written again, also when it was written before`() async throws {
+        struct Closed: Error {}
+        let sandbox = try DataAreaSandbox("written-changed")
+        defer { sandbox.finish() }
+        let area = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true)).area
+        let history = try History.reset(chats: 2)
+        let written = OSAllocatedUnfairLock(initialState: [String]())
+        func migrate(closedAt index: Int?, force: Bool) async throws -> MigrationRunResult {
+            try await DataAreaMigrationOrchestrator(
+                legacyReader: LegacySQLiteReader(databaseDir: sandbox.folder.appendingPathComponent("None.db", isDirectory: true)),
+                area: area, migrationStateURL: MigrationStateStore.fileURL(for: area), secretStore: SecretStore(backend: FakeKeychainBackend()),
+                cloudPuller: history,
+                onConversationMigrated: { id, _ in written.withLock { $0.append(id) } },
+                beforeItem: { if $1 == index { throw Closed() } },
+            ).run(configuration: .init(forceLegacyCloudPull: force))
+        }
+
+        await #expect(throws: Closed.self) { _ = try await migrate(closedAt: 1, force: false) }
+        try #require(written.withLock { $0 }.count == 1)
+        try history.add(title: "Another title", id: written.withLock { $0[0] })
+        _ = try await migrate(closedAt: nil, force: true)
+        #expect(written.withLock { $0 }.count == 3)
+        let contents = try FDConvStore.packages(root: area.conversationsURL).map { try String(contentsOf: ConversationPackage.jsonlURL(package: $0), encoding: .utf8) }
+        #expect(contents.count == 2 && contents.contains { $0.contains("Another title") })
+    }
+
+    // MARK: Conversations Deleted Outside The App
+
+    @Test @MainActor
+    func `after the data folder was deleted only Migrate Data brings the conversations back, and only once`() async throws {
+        try await Self.with("gone") { device, history in
+            let all = (OldAppData.chatIds + History.ids(Self.chats)).sorted()
+            try FileManager.default.removeItem(at: device.sandbox.container.appendingPathComponent("FlowDown", isDirectory: true))
+            await device.startAgain()
+            let area = try #require(FDConvDataArea.activeArea)
+            Self.coordinator.appDidEnterBackground()
+            _ = await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 60)
+            await Self.coordinator.appWillEnterForeground().value
+            await device.settle()
+            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                try await Self.coordinator.moveOldDataBeforeDeletion()
+            }
+            await device.settle()
+            #expect(mayDelete)
+            #expect(Self.old(in: area, device).isEmpty)
+            #expect(area.deletionMarkers().isEmpty)
+
+            for isGone in [true, false] {
+                _ = history.takeRequests()
+                let seen = Self.progress()
+                Self.coordinator.openSession()
+                try await Self.waitUntilOver(device)
+                #expect(Self.old(in: area, device) == all)
+                let written = seen.all.filter { $0.phase == .conversations }.map(\.completed)
+                if isGone { #expect(written.first == 0 && written.last == all.count, "shown: \(written)") }
+                #expect(area.deletionMarkers().isEmpty)
+                Self.coordinator.endSession()
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `closed while it brings them back, the session goes on with the rest`() async throws {
+        struct Closed: Error {}
+        try await Self.with("gone-killed") { device, _ in
+            try FileManager.default.removeItem(at: device.sandbox.container.appendingPathComponent("FlowDown", isDirectory: true))
+            await device.startAgain()
+            // The last one is only in the old database.
+            Self.coordinator.beforeItemHook = { key, _ in if key.id == OldAppData.chatIds[0] { throw Closed() } }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            let area = try #require(FDConvDataArea.activeArea)
+            #expect(!Self.old(in: area, device).contains(OldAppData.chatIds[0]))
+
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(Self.old(in: area, device) == (OldAppData.chatIds + History.ids(Self.chats)).sorted())
+        }
+    }
+
+    @Test @MainActor
+    func `one with a deletion marker never comes back, and is not counted`() async throws {
+        try await Self.with("marked") { device, _ in
+            let area = try #require(FDConvDataArea.activeArea)
+            let deleted = [OldAppData.chatIds[0], History.ids(1)[0]]
+            for id in deleted {
+                try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+                try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id), deletedAt: .max)
+            }
+            let seen = Self.progress()
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            let left = (OldAppData.chatIds + History.ids(Self.chats)).filter { !deleted.contains($0) }.sorted()
+            #expect(Self.old(in: area, device) == left)
+            let written = seen.all.filter { $0.phase == .conversations }
+            #expect(!written.isEmpty && written.allSatisfy { $0.total == left.count && $0.completed <= left.count }, "shown: \(written)")
+            #expect(written.last?.completed == left.count)
+        }
+    }
+
+    @Test @MainActor
+    func `one that is only not downloaded is not gone, and is not written again`() async throws {
+        try await Self.with("evicted") { device, _ in
+            let area = try #require(FDConvDataArea.activeArea)
+            let packages = try [OldAppData.chatIds[0], History.ids(1)[0]].map {
+                try #require(FDConvStore.existingPackage(conversationId: $0, root: area.conversationsURL))
+            }
+            // The person renamed the second one: nothing but its contents says whose it is.
+            let renamed = packages[1].deletingLastPathComponent().appendingPathComponent("My trip.fdconv", isDirectory: true)
+            for (package, name) in [(packages[0], packages[0]), (packages[1], renamed)] {
+                try FileManager.default.removeItem(at: package)
+                _ = try F.placeholder(for: name)
+            }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(packages.allSatisfy { !F.exists($0) })
+            #expect(!F.exists(renamed))
+            #expect(area.deletionMarkers().isEmpty)
+        }
+    }
+
+    // MARK: Helpers
+
+    /// A device that moved everything at its first launch, with `chats` chats in the old iCloud history besides those of
+    /// `OldAppData`, and nothing open.
+    @MainActor
+    private static func with(_ label: String, _ body: (SyncedDevice, History) async throws -> Void) async throws {
+        try await SyncedDevice.with("session-\(label)", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: chats)
+            let area = try await device.launch()
+            try #require(area.kind == .iCloud)
+            try #require(old(in: area, device) == (OldAppData.chatIds + History.ids(chats)).sorted())
+            try #require(history.takeRequests() == wholeRead)
+            coordinator.endSession()
+            coordinator.clock = history.clock
+            try await body(device, history)
+        }
+    }
+
+    @MainActor
+    private static func old(in area: any DataArea, _ device: SyncedDevice) -> [String] {
+        device.conversationIds(in: area).filter { (OldAppData.chatIds + History.ids(9)).contains($0) }
+    }
+
+    /// Until nothing runs any more and the page says so.
+    @MainActor
+    private static func waitUntilOver(_ device: SyncedDevice) async throws {
+        await device.settle()
+        try await ConvTest.waitUntil(timeout: .seconds(20)) {
+            [.completed, .stopped].contains(coordinator.uiSnapshot.value.progress.phase) && coordinator.currentSession?.phase != .running
+        }
+        await device.settle()
+    }
+
+    /// Everything the page is told from now on.
+    @MainActor
+    private static func progress() -> Seen {
+        let seen = Seen()
+        seen.watching = coordinator.progress.dropFirst().sink { update in seen.list.withLock { $0.append(update) } }
+        return seen
+    }
+
+    private final class Seen: @unchecked Sendable {
+        let list = OSAllocatedUnfairLock(initialState: [MigrationProgress]())
+        var watching: AnyCancellable?
+        var all: [MigrationProgress] { list.withLock { $0 } }
+    }
+
+    private static func expectNeverBack(_ updates: [MigrationProgress], sourceLocation: SourceLocation = #_sourceLocation) {
+        let order: [MigrationProgress.Phase] = [.idle, .pullingLegacyCloud, .smallFiles, .conversations, .completed]
+        for (before, after) in zip(updates, updates.dropFirst()) {
+            let (old, new) = (order.firstIndex(of: before.phase) ?? -1, order.firstIndex(of: after.phase) ?? -1)
+            #expect(new > old || (new == old && after.completed >= before.completed), "\(before) then \(after)", sourceLocation: sourceLocation)
+        }
+    }
+
+    /// The 5.x CloudKit zone of one person, one chat per batch; the token after batch `n` is `"t<n>"`. Never the real CloudKit.
+    /// Gives up like the real one: after a minute without anything, by the clock of the pull.
+    private final class History: LegacyZoneFetching, LegacyCloudKitPulling, @unchecked Sendable {
+        private struct State {
+            var batches: [LegacyFetchedBatch] = []
+            var account = "user-a"
+            var isOffline = false
+            var requests: [String] = []
+            var held: Set<String> = []
+            var waiting: [String: CheckedContinuation<Bool, Never>] = [:]
+            var running = 0
+            var mostAtOnce = 0
+            var time = Date(timeIntervalSince1970: 1_766_000_000)
+            var clock: LegacyPullClock?
+        }
+
+        /// `SyncedDevice` wants it before its body can make one.
+        static let first = History()
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        static func ids(_ count: Int) -> [String] { (1 ... count).map { "d0d0d0d\($0)-0000-4000-8000-000000000000" } }
+
+        static func reset(chats: Int) throws -> History {
+            let batches = try ids(chats).enumerated().map { try batch(title: "Old history \($0 + 1)", id: $1, seconds: $0) }
+            let clock = LegacyPullClock(date: { first.state.withLock { $0.time } })
+            // What a failed test left waiting would keep the next one from starting anything.
+            let left = first.state.withLock { s -> [CheckedContinuation<Bool, Never>] in
+                defer { s = State(batches: batches, clock: clock) }
+                return Array(s.waiting.values)
+            }
+            left.forEach { $0.resume(returning: false) }
+            return first
+        }
+
+        private static func batch(title: String, id: String, seconds: Int) throws -> LegacyFetchedBatch {
+            let conversation = Conversation(deviceId: "other-device")
+            conversation.update(\.objectId, to: id)
+            conversation.update(\.title, to: title)
+            conversation.update(\.creation, to: OldAppData.date.addingTimeInterval(1000))
+            conversation.update(\.modified, to: OldAppData.date.addingTimeInterval(1000 + Double(seconds)))
+            return try LegacyFetchedBatch(records: [LegacyCloudKitTestRecord.serverRecord(for: conversation, tableName: Conversation.tableName).legacyFetched])
+        }
+
+        func add(title: String, id: String) throws {
+            let batch = try Self.batch(title: title, id: id, seconds: 100)
+            state.withLock { $0.batches.append(batch) }
+        }
+
+        var clock: LegacyPullClock { state.withLock { $0.clock } ?? .shared }
+        var mostAtOnce: Int { state.withLock { $0.mostAtOnce } }
+        func pass(_ seconds: TimeInterval) { state.withLock { $0.time += seconds } }
+        func setAccount(_ account: String) { state.withLock { $0.account = account } }
+        func setOffline(_ isOffline: Bool) { state.withLock { $0.isOffline = isOffline } }
+
+        func takeRequests() -> [String] {
+            state.withLock { s -> [String] in
+                defer { s.requests = [] }
+                return s.requests
+            }
+        }
+
+        /// The next request for the batch after `token` waits for `answer`.
+        func hold(_ token: String) { state.withLock { _ = $0.held.insert(token) } }
+
+        @MainActor
+        func waitUntilHeld(_ token: String) async throws {
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { state.withLock { $0.waiting[token] != nil } }
+        }
+
+        func answer(_ token: String, fails: Bool = false) {
+            state.withLock { $0.waiting.removeValue(forKey: token) }?.resume(returning: !fails)
+        }
+
+        struct Offline: Error {}
+
+        func prepare(timeout _: TimeInterval) async throws -> String {
+            try state.withLock { s -> String in
+                if s.isOffline { throw Offline() }
+                return s.account
+            }
+        }
+
+        func fetchBatch(zone _: String, token: Data?, policy: LegacyPullTimeoutPolicy, startedAt: Date) async -> LegacyZoneFetchOutcome {
+            let name = token.map { String(decoding: $0, as: UTF8.self) } ?? "nil"
+            let askedAt = clock.now
+            let waits = state.withLock { s -> Bool in
+                s.requests.append(name)
+                return s.held.remove(name) != nil
+            }
+            if waits {
+                let isAnswered = await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        state.withLock { $0.waiting[name] = continuation }
+                        if Task.isCancelled { answer(name, fails: true) }
+                    }
+                } onCancel: { answer(name, fails: true) }
+                guard isAnswered else { return .failed("The connection was lost.") }
+                if policy.shouldGiveUp(startedAt: startedAt, lastActivity: askedAt, now: clock.now) { return .failed("Timed out waiting for iCloud.") }
+            }
+            return state.withLock { s -> LegacyZoneFetchOutcome in
+                let done = Int(name.dropFirst()) ?? 0
+                guard done < s.batches.count else {
+                    return .batch(LegacyFetchedBatch(), token: Data(name.utf8), moreComing: false, undelivered: [])
+                }
+                return .batch(s.batches[done], token: Data("t\(done + 1)".utf8), moreComing: done + 1 < s.batches.count, undelivered: [])
+            }
+        }
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            .deferred("not used")
+        }
+
+        func pull(_ request: LegacyPullRequest) async -> LegacyCloudKitPullResult {
+            state.withLock { s in
+                s.running += 1
+                s.mostAtOnce = max(s.mostAtOnce, s.running)
+            }
+            defer { state.withLock { $0.running -= 1 } }
+            return await LegacyPullRunner(
+                zoneNames: ["FlowDownSync"],
+                fetcher: self,
+                policy: LegacyPullTimeoutPolicy(inactivityTimeout: request.timeout),
+                stageFolder: request.stageFolder,
+                force: request.force,
+                completedAccounts: request.completedAccounts,
+                onFetching: request.onFetching,
+                clock: clock,
+            ).run()
+        }
+    }
+}

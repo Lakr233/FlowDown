@@ -348,6 +348,7 @@ enum DataMaintenance {
     static func reset() async {
         await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            DataAreaMigrationCoordinator.shared.endSession()
             await FilesRequestRunner.shared.wipe()
             BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "app reset")
             FDConvDataArea.clearActiveArea()
