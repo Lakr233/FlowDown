@@ -239,6 +239,8 @@ enum MessageMenuExecutor {
                 storageSuffix: $0.storageSuffix,
             )
         }
+        // A send that waits for those photos was for the draft that goes now.
+        ShortcutPendingSendCoordinator.shared.consumePendingSend(for: session.id)
         editor.cancelLoadingPhotos()
         editor.refill(withText: message.document, attachments: attachments)
         session.noteResending(messageID)

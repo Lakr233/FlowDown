@@ -16,6 +16,8 @@ class RichEditorView: EditorSectionView {
     let importQueue = MenuSerialImportQueue()
     /// Photos chosen and not in a draft yet, of whichever conversation they were chosen in.
     var loadingPhotos: [LoadingPhoto] = []
+    /// The last photo loading in the open conversation has arrived, failed or been removed.
+    var onPhotosLoaded: (() -> Void)?
     var activeDropInteractions: Set<ObjectIdentifier> = []
     let attachmentsBar = AttachmentsBar()
     let inputEditor = InputEditor()

@@ -163,12 +163,22 @@ class ChatView: UIView {
         }
         onMain(DataAreaMigrationCoordinator.shared.failedItems) { [weak self] _ in self?.handleFailedItemsUpdated() }
         observeConversationNotification("RefreshRichEditor") { [weak self] _ in self?.editor.restoreEditorStatusIfPossible() }
-        observeConversationNotification("TriggerSendMessage") { [weak self] id in
-            _ = ShortcutPendingSendCoordinator.shared.consumePendingSend(for: id)
-            self?.editor.submitValues()
+        observeConversationNotification("TriggerSendMessage") { [weak self] _ in self?.submitPendingSend() }
+        editor.onPhotosLoaded = { [weak self] in
+            // After what was chosen together with the photo, such as the rest of a folder.
+            self?.editor.importQueue.enqueue { [weak self] in self?.submitPendingSend() }
         }
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
+
+    /// Sends what a Shortcut asked to send in the open conversation. While a photo loads there it stays pending.
+    private func submitPendingSend(restoresDraft: Bool = false) {
+        guard let id = conversationIdentifier, editor.attachmentsBar.loadingIDs.isEmpty,
+              ShortcutPendingSendCoordinator.shared.consumePendingSend(for: id)
+        else { return }
+        if restoresDraft { editor.restoreEditorStatusIfPossible() }
+        editor.submitValues()
+    }
 
     private func onMain<P: Publisher>(_ publisher: P, _ block: @escaping (P.Output) -> Void) where P.Failure == Never {
         publisher.ensureMainThread().sink(receiveValue: block).store(in: &cancellables)
@@ -256,10 +266,7 @@ class ChatView: UIView {
     func use(conversation: Conversation.ID, completion: (() -> Void)? = nil) {
         if conversationIdentifier == conversation {
             sessionManager.cachedSession(for: conversation)?.engine?.retryDownloadOnUserOpen()
-            if ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
-                editor.restoreEditorStatusIfPossible()
-                editor.submitValues()
-            }
+            submitPendingSend(restoresDraft: true)
             focusLinkedMessageIfNeeded(in: conversation)
             completion?()
             return
@@ -307,9 +314,7 @@ class ChatView: UIView {
         removeUnusedListViews()
         focusLinkedMessageIfNeeded(in: conversation)
         Task { @MainActor [weak self] in
-            if let self, conversationIdentifier == conversation, ShortcutPendingSendCoordinator.shared.consumePendingSend(for: conversation) {
-                editor.submitValues()
-            }
+            if let self, conversationIdentifier == conversation { submitPendingSend() }
             completion?()
         }
     }

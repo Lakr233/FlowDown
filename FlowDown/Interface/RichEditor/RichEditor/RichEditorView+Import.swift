@@ -255,6 +255,11 @@ extension RichEditorView {
         guard let index = loadingPhotos.firstIndex(where: { $0.id == id }) else { return }
         loadingPhotos.remove(at: index).progress?.cancel()
         showLoadingPhotos()
+        reportIfNothingLoads()
+    }
+
+    private func reportIfNothingLoads() {
+        if attachmentsBar.loadingIDs.isEmpty { onPhotosLoaded?() }
     }
 
     /// Those of the open conversation.
@@ -274,9 +279,11 @@ extension RichEditorView {
         guard let attachment else {
             showLoadingPhotos()
             delegate?.onRichEditorError(NSLocalizedString("Failed to process image.", comment: ""))
+            reportIfNothingLoads()
             return
         }
         insert(attachment, into: target, replacing: id)
+        reportIfNothingLoads()
     }
 
     /// Loads a photo that was picked or dropped. The app may have to wait for its data, if it is still in iCloud say.
