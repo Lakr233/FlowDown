@@ -140,7 +140,7 @@ struct FDConvStreamingTests {
 
     /// The app stops mid-reply (a crash; with `background`, after it went to the background, which writes what arrived
     /// as a stopped record at once): the next open writes the draft as the reply's stopped record, as a reply stopped
-    /// mid-way gets (one record, in place of the one written at the background), shows it, and removes the draft. Opened
+    /// mid-way gets (one record, the one written at the background when there is one), shows it, and removes the draft. Opened
     /// again, nothing more is written; the conversation goes on from it. The file at that moment is copied, and put back
     /// after the reply finished, its draft marked as written by a process that is gone.
     @Test(arguments: [false, true]) @MainActor
@@ -179,7 +179,7 @@ struct FDConvStreamingTests {
                 await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")
                 #expect(h.records.filter { $0.hasPrefix("assistant") } == ["assistant stop Hi.", "assistant aborted thinking[Let me think.] Partial"], "\(h.records)")
-                #expect(h.store.tree.entry(id: draft.id) != nil)
+                #expect(h.store.tree.entry(id: draft.interruptedId ?? draft.id) != nil)
                 #expect(!manager.fileExists(atPath: h.store.replyDraftURL.path))
                 await h.reopen()
                 #expect(h.rows == expected, "\(h.rows)")

@@ -14,15 +14,16 @@ import os
 /// failure there is logged, and memory keeps the write until the file is read again. A caller that can await
 /// (`appendWaitingForFile`, `storeAttachmentWaitingForFile`) gets the file's failure instead, and a caller off the main
 /// thread waits for the queue as before. Records are appended (the file stays append-only); a turn ends with the file flushed
-/// (`keepLastLineOnActiveBranch`, `synchronize`); an erase writes the whole file again through a temporary file and a
-/// rename. What is local to this device is kept beside the folder of conversations, never in it
+/// (`keepLastLineOnActiveBranch`, `synchronize`); an erase, and a half reply completed at
+/// the next open (`recoverReplyDraft`), write the whole file again through a temporary file and a rename. What is local to this device is kept beside the folder of conversations, never in it
 /// (`localStateFolder(forRoot:)`): the reply draft (`Local/ReplyDrafts/<id>.json`) and the list of deletions in progress
 /// (`Local/pending-deletions.json`).
 ///
 /// Writing rules (mapping v4 / v6):
 /// - A new record's timestamp is `max(now, latest in the file + 1 ms, parent + 1 ms)`, so the newest record is always
-///   the latest in the file and never earlier than its parent.
-/// - After every write, when the file's last line is not on the active branch (compared as `ConversationTree`
+///   the latest in the file and never earlier than its parent. A reply recovered at the next open has the time it was
+///   received (`recoverReplyDraft`).
+/// - After every other write, when the file's last line is not on the active branch (compared as `ConversationTree`
 ///   describes: the paths without erased and side entries), a `flowdown.select` record is appended under the active
 ///   leaf, so pi opens the file on the same branch as FlowDown. A turn that writes a reply with tool calls before
 ///   their results defers this to the end of the turn (`append(_:keepingLastLineOnActiveBranch:)`): in between, the
@@ -72,6 +73,8 @@ public final class FDConvStore {
         public var parentId: String?
         public var fd: EntryFD?
         public var body: ConversationEntryBody
+        /// When it happened, for what is written long after; nil for now.
+        var milliseconds: Int64?
 
         public init(id: String = FDConvStore.newId(), parentId: String?, fd: EntryFD? = nil, body: ConversationEntryBody) {
             self.id = id
@@ -1092,14 +1095,18 @@ public final class FDConvStore {
         return (try? queue.run("look for the reply draft of conversation \(conversationId)") { FileManager.default.fileExists(atPath: url.path) }) ?? false
     }
 
-    /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, in
-    /// place of the one written as the app went to the background when there is one (`interruptedId`, or the one it was
-    /// about to replace when the app stopped before it was written, `previousInterruptedId`), then removed. Nothing is
-    /// written when the reply's record is in the file already, when nothing had arrived, or when the record it goes under
-    /// is gone; the draft is removed then too. The draft's holders (generated images) are written after the reply's record,
-    /// or, when there is none (only images arrived), where it would have gone; those in the file already are not
-    /// written again. A draft that cannot be read is removed; one that cannot be written stays for the next open. Returns
-    /// the reply record written, or the last holder written when only holders were.
+    /// A draft left behind by a process that is gone (a crash mid-reply) written as the reply's interrupted record, then
+    /// removed. The record written as the app went to the background (`interruptedId`, or the one it was about to replace
+    /// when the app stopped before it was written, `previousInterruptedId`) gets the whole reply instead
+    /// (`completeInterruptedReply`). Nothing is written when the reply is in the file already, when nothing had arrived, or
+    /// when the record it goes under is gone; the draft is removed then too. The draft's holders (generated images) are
+    /// written after the reply's record, or, when there is none (only images arrived), where it would have gone; those in
+    /// the file already are not written again. A draft that cannot be read is removed; one that cannot be written stays for
+    /// the next open. Returns the reply record written, or the last holder written when only holders were.
+    ///
+    /// Another device may have gone on meanwhile, and what it wrote may come before or after this. So nothing here is newer
+    /// than when the reply was received, not even a select to keep pi's last line on the active branch: the conversation
+    /// stays where the person went on. On the conversation's queue.
     @discardableResult
     public func recoverReplyDraft() throws -> ConversationEntry? {
         guard !isClosed, hasReplyDraft() else { return nil }
@@ -1113,41 +1120,82 @@ public final class FDConvStore {
             guard let entry = live(id), case let .message(.assistant(message)) = entry.body, message.stopReason == Self.interruptedStopReason else { return nil }
             return entry
         }
+        /// The time of what goes under `parentId`: when the reply was received.
+        func received(under parentId: String?) -> Int64 {
+            max(draft.reply.timestamp, parentId.flatMap { tree.line(id: $0)?.timestampMilliseconds }.map { $0 + 1 } ?? .min)
+        }
         var written: ConversationEntry?
-        if tree.entry(id: draft.id) == nil, Self.hasReceived(draft.reply) {
+        // The app may have been stopped after this was written and before the draft was removed.
+        let isWritten = [draft.id, draft.interruptedId, draft.previousInterruptedId].contains { id in
+            guard let entry = live(id), case let .message(.assistant(message)) = entry.body else { return false }
+            return message == draft.reply
+        }
+        if !isWritten, tree.entry(id: draft.id) == nil, Self.hasReceived(draft.reply) {
             if let interrupted = interrupted(draft.interruptedId) ?? interrupted(draft.previousInterruptedId) {
-                do { written = try replaceInterruptedReply(interrupted.id, with: draft.reply, id: draft.id) } catch StoreError.interruptedReplyContinued(_) {
-                    // Kept because it is in no file: it goes beside its half another device went on from.
-                    if draft.launchId == Self.orphanedLaunchId, draft.parentId == nil || live(draft.parentId) != nil {
-                        written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
-                    }
-                }
+                written = try completeInterruptedReply(interrupted, with: draft.reply)
             } else if draft.parentId == nil || live(draft.parentId) != nil {
-                written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
+                var reply = draft.reply
+                reply.stopReason = Self.interruptedStopReason
+                var record = Record(id: draft.id, parentId: draft.parentId, body: .message(.assistant(reply)))
+                record.milliseconds = received(under: draft.parentId)
+                written = try append(record, keepingLastLineOnActiveBranch: false)
             }
         }
         if let holders = draft.holders, !holders.isEmpty {
             // Under the reply's record when it is in the file; otherwise where it would have gone, when that is there.
-            let anchor: String?? = live(draft.id) != nil ? .some(draft.id) : (draft.parentId == nil || live(draft.parentId) != nil ? .some(draft.parentId) : nil)
+            let reply = live(draft.id) ?? live(draft.interruptedId) ?? live(draft.previousInterruptedId)
+            let anchor: String?? = reply != nil ? .some(reply?.id) : (draft.parentId == nil || live(draft.parentId) != nil ? .some(draft.parentId) : nil)
             if var parent = anchor {
                 var records: [Record] = []
+                var milliseconds = received(under: parent)
                 for holder in holders {
                     if tree.entry(id: holder.id) != nil {
                         parent = holder.id
                         continue
                     }
-                    let record = Record(id: holder.id, parentId: parent, body: .message(.user(holder.message)))
+                    var record = Record(id: holder.id, parentId: parent, body: .message(.user(holder.message)))
+                    record.milliseconds = milliseconds
+                    milliseconds += 1
                     records.append(record)
                     parent = record.id
                 }
                 if !records.isEmpty {
-                    let holders = try append(records)
+                    let holders = try append(records, keepingLastLineOnActiveBranch: false)
                     if written == nil { written = holders.last }
                 }
             }
         }
+        try synchronize()
         removeReplyDraft()
         return written
+    }
+
+    /// The whole reply into the record of its half, which keeps its id, place and time and gets a newer `fd.rev`: every
+    /// device takes it over the half (`ConversationMerge`), and what another device wrote below the half stays below the
+    /// reply. An erase of the half wins over it.
+    private func completeInterruptedReply(_ interrupted: ConversationEntry, with reply: PIAssistantMessage) throws -> ConversationEntry {
+        var entry = interrupted
+        let rev = max(ConversationTimestamp.milliseconds(of: now()), (interrupted.fd?.rev).map { $0 + 1 } ?? .min)
+        entry.fd = EntryFD(rev: rev, pts: interrupted.fd?.pts)
+        entry.body = .message(.assistant(reply))
+        let line = try ConversationLine(encoding: entry)
+        let location = location
+        let unwritten = unwritten
+        let presenter = ownFilePresenter
+        let completed: ConversationFileContents = try queue.run("complete a reply in the file of conversation \(conversationId)") {
+            try location.withPackage { package in
+                let jsonl = ConversationPackage.jsonlURL(package: package)
+                try unwritten.write(to: jsonl, filePresenter: presenter)
+                return try DataAreaFiles.writing(jsonl, options: .forReplacing, filePresenter: presenter) { actual in
+                    var contents = try ConversationFileContents.parse(Data(contentsOf: actual))
+                    contents.lines = contents.lines.map { $0.id == line.id && !$0.isErased ? line : $0 }
+                    try DataAreaFiles.replaceItem(at: actual, with: contents.serialized())
+                    return contents
+                }
+            }
+        }
+        load(completed)
+        return entry
     }
 
     // MARK: Attachments
@@ -1846,6 +1894,10 @@ public final class FDConvStore {
         return ConversationTimestamp.string(milliseconds: ms)
     }
 
+    private func timestamp(of record: Record) -> String {
+        record.milliseconds.map(ConversationTimestamp.string(milliseconds:)) ?? nextTimestamp(parentId: record.parentId)
+    }
+
     // MARK: Where The File Work Runs
 
     /// Whether a write hands its file work to the conversation's queue and goes on (step 3, commit 3.5; Ato 5711 item
@@ -1884,7 +1936,7 @@ public final class FDConvStore {
             if let parent = record.parentId, tree.entry(id: parent) == nil, !writtenIds.contains(parent) {
                 throw StoreError.unknownEntry(parent)
             }
-            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
+            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: timestamp(of: record), fd: record.fd, body: record.body)
             let line = try ConversationLine(encoding: entry)
             let location = location
             let storeRef = StoreBox(self)
@@ -1934,7 +1986,7 @@ public final class FDConvStore {
             if let parent = record.parentId, tree.entry(id: parent) == nil, !writtenIds.contains(parent) {
                 throw StoreError.unknownEntry(parent)
             }
-            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: nextTimestamp(parentId: record.parentId), fd: record.fd, body: record.body)
+            let entry = ConversationEntry(id: record.id, parentId: record.parentId, timestamp: timestamp(of: record), fd: record.fd, body: record.body)
             lines.append(try ConversationLine(encoding: entry))
             written.append(entry)
             writtenIds.insert(entry.id)
