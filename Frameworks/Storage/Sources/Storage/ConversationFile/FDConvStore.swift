@@ -1100,8 +1100,9 @@ public final class FDConvStore {
     /// written when the reply's record is in the file already, when nothing had arrived, or when the record it goes under
     /// is gone; the draft is removed then too. The draft's holders (generated images) are written after the reply's record,
     /// or, when there is none (only images arrived), where it would have gone; those in the file already are not
-    /// written again. A draft that cannot be read is removed; one that cannot be written stays for the next open. Returns
-    /// the reply record written, or the last holder written when only holders were.
+    /// written again. A draft that cannot be read is removed; one that cannot be written stays for the next open. A reply
+    /// written beside its half that another device went on from is another version there, and what was shown stays shown.
+    /// Returns the reply record written, or the last holder written when only holders were.
     @discardableResult
     public func recoverReplyDraft() throws -> ConversationEntry? {
         guard !isClosed, hasReplyDraft() else { return nil }
@@ -1116,11 +1117,13 @@ public final class FDConvStore {
             return entry
         }
         var written: ConversationEntry?
+        var shownLeaf: String?
         if tree.entry(id: draft.id) == nil, Self.hasReceived(draft.reply) {
             if let interrupted = interrupted(draft.interruptedId) ?? interrupted(draft.previousInterruptedId) {
                 do { written = try replaceInterruptedReply(interrupted.id, with: draft.reply, id: draft.id) } catch StoreError.interruptedReplyContinued(_) {
                     // Kept because it is in no file: it goes beside its half another device went on from.
                     if draft.launchId == Self.orphanedLaunchId, draft.parentId == nil || live(draft.parentId) != nil {
+                        shownLeaf = tree.activeLeafId
                         written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
                     }
                 }
@@ -1148,6 +1151,8 @@ public final class FDConvStore {
                 }
             }
         }
+        // As the newest record it would take the place of what the other device wrote.
+        if let shownLeaf { try select(leaf: shownLeaf) }
         removeReplyDraft()
         return written
     }

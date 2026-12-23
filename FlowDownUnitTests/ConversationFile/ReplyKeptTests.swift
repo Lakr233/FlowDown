@@ -554,7 +554,8 @@ struct ReplyKeptTests {
         }
     }
 
-    /// Another device went on from the half before the finished reply got into the file: both stay.
+    /// Another device went on from the half before the finished reply got into the file: both stay, and what it wrote is
+    /// what the conversation shows, on every device.
     @Test @MainActor
     func `a finished reply kept beside the file is not dropped when its half was gone on from`() async throws {
         try await DataAreaSandbox.withAsync("half-continued") { sandbox in
@@ -564,16 +565,34 @@ struct ReplyKeptTests {
             func reply(_ text: String, _ stopReason: String) -> PIAssistantMessage {
                 PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
             }
-            let recovered = try await DataAreaQueue.conversation(id).perform { () throws -> [String] in
+            let (before, after, again) = try await DataAreaQueue.conversation(id).perform { () throws -> (before: Data, after: Data, again: ConversationTree) in
                 let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
                 try store.appendInterruptedReply(reply("Half", "aborted"), parentId: "u1", id: "half")
                 try store.append(.init(id: "u2", parentId: "half", body: ConvArea.user("u2", parent: nil, ms: 0, text: "Go on").body))
                 try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: reply("Half and whole", "stop"), launchId: FDConvStore.orphanedLaunchId))
+                let file = ConversationPackage.jsonlURL(package: store.packageURL)
+                let before = try Data(contentsOf: file)
                 try store.recoverReplyDraft()
-                return store.tree.entries.filter { !$0.isErased }.map(\.id)
+                Self.expectBothVersions(store.tree, "recovered")
+                store.close()
+                let again = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                defer { again.close() }
+                try again.recoverReplyDraft()
+                return try (before, Data(contentsOf: file), again.tree)
             }
-            #expect(Set(recovered).isSuperset(of: ["u1", "half", "u2", "whole"]), "\(recovered)")
+            Self.expectBothVersions(again, "opened again")
+            Self.expectBothVersions(ConversationTree(contents: .parse(after)), "on another device")
+            // The other device wrote meanwhile, so iCloud has two versions of the file.
+            let later = ConvArea.user("u3", parent: "u2", ms: ConversationTimestamp.milliseconds(of: Date()) + 60000, text: "And on")
+            let merged = try ConversationMerge.merge([after, ConversationFileWriter.appending(later, to: before)])
+            Self.expectBothVersions(ConversationTree(contents: .parse(merged.data)), "merged")
         }
+    }
+
+    private static func expectBothVersions(_ tree: ConversationTree, _ when: String) {
+        let shown = tree.activePath.map(\.id)
+        #expect(shown.starts(with: ["u1", "half", "u2"]), "\(when), shown: \(shown)")
+        #expect(Set(tree.branches(at: "u1").map(\.entryId)) == ["half", "whole"], "\(when), versions: \(tree.branches(at: "u1"))")
     }
 
     // MARK: The Notice
