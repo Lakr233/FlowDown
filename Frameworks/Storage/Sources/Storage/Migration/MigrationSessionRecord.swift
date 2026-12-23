@@ -15,7 +15,8 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     public var updatedConversations: Int?
     /// `MigrationState.legacyPullCompletedAtMs` when it began, 0 for none. Nil when that is not known.
     public var legacyPullBefore: Int64?
-    /// Every conversation was looked at, and made again if it was gone. What is gone after that was deleted since.
+    /// Every conversation was looked at. What was gone was made again, or counts as not moved until the old iCloud history is
+    /// read. What is gone after that was deleted since.
     public var lookedForLostConversations: Bool?
 
     public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {

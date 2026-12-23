@@ -1150,7 +1150,12 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
 
         // Before `migration.json` says that everything is merged: closed in between, the next run finds both or goes on.
-        if configuration.restoresLostConversations, onlyInICloud != nil { await onLookedForLostConversations?() }
+        if configuration.restoresLostConversations, onlyInICloud != nil {
+            if !cloudPullCompletedThisRun {
+                state = try forgetGone(besides: summaries, packages: packages, onlyInICloud: onlyInICloud, state: state, writer: writer)
+            }
+            await onLookedForLostConversations?()
+        }
         if result.conversationsDeferredNotDownloaded == 0 {
             state.conversationsCompleted = true
             // Items that failed or are still in iCloud need the pulled records again: the pull then stays open and its
@@ -2062,6 +2067,29 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             && packages.package(of: lowerId) == nil
             && packages.notDownloadedCandidates(for: lowerId).isEmpty
             && ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: lowerId)) == nil
+    }
+
+    /// What is gone and not in the old database (`summaries`) can only come from the old iCloud history, which was not read. It
+    /// no longer counts as moved: whoever reads the history moves it again. What is deleted from now on stays deleted.
+    private func forgetGone(
+        besides summaries: [LegacyConversationSummary],
+        packages: FDConvStore.PackageListing,
+        onlyInICloud: Set<String>?,
+        state: MigrationState,
+        writer: MigrationCheckpointWriter,
+    ) throws -> MigrationState {
+        let inDatabase = Set(summaries.map { $0.objectId.lowercased() })
+        let gone = state.completedConversations.keys.filter {
+            !inDatabase.contains($0) && isOnlyInOldData($0, packages: packages, onlyInICloud: onlyInICloud)
+        }
+        guard !gone.isEmpty else { return state }
+        Logger.database.infoFile("[Migration] \(gone.count) conversation(s) are gone and not in the old database; the old iCloud history may bring them back")
+        // A checkpoint only adds to what is saved.
+        try writer.flushNow(state: state)
+        return try MigrationStateStore.update(at: migrationStateURL) { saved in
+            guard saved.targetAreaIdentity == state.targetAreaIdentity else { return }
+            for id in gone { saved.completedConversations[id] = nil }
+        }
     }
 
     /// The lowercased ids of those of `summaries` with a deletion marker that is on this device.
