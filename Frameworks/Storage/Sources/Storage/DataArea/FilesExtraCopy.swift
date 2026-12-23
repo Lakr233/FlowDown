@@ -79,8 +79,8 @@ public enum FilesExtraCopy {
         }
         try DataAreaFiles.writing(package, options: .forDeleting) { actual in
             let jsonl = ConversationPackage.jsonlURL(package: actual)
-            // Something may have come since it was read. The next time has that too.
-            guard try Data(contentsOf: jsonl) == merged, try attachments(of: actual).allSatisfy({ hasAttachment($0.name, in: target) }),
+            // Something may have come since it was read, or iCloud took the other file away. The next time sees that too.
+            guard try Data(contentsOf: jsonl) == merged, holds(merged, in: target), try attachments(of: actual).allSatisfy({ hasAttachment($0.name, in: target) }),
                   [actual, jsonl].allSatisfy({ versions?.conflictVersions(of: $0).isEmpty ?? true })
             else { throw changed(package) }
             try FileManager.default.removeItem(at: actual)
@@ -97,6 +97,16 @@ public enum FilesExtraCopy {
             } catch { reason = reason ?? error }
         }
         throw reason ?? CocoaError(.fileNoSuchFile)
+    }
+
+    /// Whether `package` is there with all that `jsonl` has: merging it again would change nothing.
+    private static func holds(_ jsonl: Data, in package: URL) -> Bool {
+        DataAreaItems.withoutMaterializing {
+            guard FDConvStore.packageStatus(of: package) == .downloaded,
+                  let there = try? FilesConversationChange.contents(ofPackage: package).data
+            else { return false }
+            return (try? ConversationMerge.merge([there, jsonl]).data) == there
+        }
     }
 
     private static func attachments(of package: URL) throws -> [DataAreaItem] {

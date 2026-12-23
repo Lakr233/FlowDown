@@ -157,6 +157,17 @@
             return try (url, #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]))
         }
 
+        /// The request as the version before would have written it.
+        @MainActor
+        private static func storeAsVersionOne(_ d: Device) throws {
+            let (url, written) = try stored(d)
+            let known: Set<String> = ["version", "id", "order", "areaId", "createdMs", "action", "path", "conversationId", "name"]
+            var json = written.filter { known.contains($0.key) }
+            json["version"] = 1
+            try JSONSerialization.data(withJSONObject: json).write(to: url)
+            try #require(d.requests.all().count == 1)
+        }
+
         /// The app is stopped once, right after `step`.
         @MainActor
         private static func stopApp(after step: FilesRequestRunner.Step, _ d: Device) async throws {
@@ -213,7 +224,11 @@
                           ConversationFileContents.parse(data).lines.contains(where: { $0.id == "extra" })
                     else { return }
                     // The next thing asked is whether the delete may be made.
-                    if isStopped.withLock({ isStopped in defer { isStopped = true }; return !isStopped }) { FilesRequestRunner.shared.stop() }
+                    let isFirst = isStopped.withLock { isStopped in
+                        defer { isStopped = true }
+                        return !isStopped
+                    }
+                    if isFirst { FilesRequestRunner.shared.stop() }
                 }
                 defer { DataAreaFiles.accessProbe = nil }
                 try await d.launch()
@@ -227,15 +242,70 @@
         func `a request of the version before removes only the file it names`(isStopped: Bool) async throws {
             try await Self.withTwoFiles("duplicate-before") { d, original, extra in
                 _ = try d.files().deleteItem(withIdentifier: extra.fileId)
-                let (url, written) = try Self.stored(d)
-                let known: Set<String> = ["version", "id", "order", "areaId", "createdMs", "action", "path", "conversationId", "name"]
-                var json = written.filter { known.contains($0.key) }
-                json["version"] = 1
-                try JSONSerialization.data(withJSONObject: json).write(to: url)
-                try #require(d.requests.all().count == 1)
+                try Self.storeAsVersionOne(d)
                 if isStopped { try await Self.stopApp(after: .archived, d) }
                 try await d.launch()
                 try Self.expectOnly(original, not: extra, d, "carried out")
+            }
+        }
+
+        @Test @MainActor
+        func `a request of the version before for a file that is gone leaves the other one alone`() async throws {
+            try await Self.withTwoFiles("duplicate-before-gone") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                try Self.storeAsVersionOne(d)
+                try FileManager.default.removeItem(at: extra.url)
+                try await d.launch()
+                try #require(F.exists(original.url))
+                #expect(try d.contents(original).lines.compactMap(\.id) == ["a", "newest"])
+                #expect(d.deletedAt(original) == nil)
+                #expect(ConversationManager.shared.conversations.value[original.id] != nil)
+                #expect(d.requests.all().map(\.path) == [extra.path])
+            }
+        }
+
+        /// What iCloud may do to the file that stays when the merge is done and the delete is not.
+        enum Meanwhile: CaseIterable, Sendable { case isRemoved, isReplacedByAnOlderOne }
+
+        @Test(arguments: Meanwhile.allCases) @MainActor
+        func `a file is not deleted when the one that stays lost what was merged`(meanwhile: Meanwhile) async throws {
+            try await Self.withTwoFiles("duplicate-lost") { d, original, extra in
+                // An attachment that is not in the other one keeps the file by itself.
+                try FileManager.default.removeItem(at: ConversationPackage.attachmentURL(package: extra.url, fileName: Self.picture).deletingLastPathComponent())
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                let jsonl = ConversationPackage.jsonlURL(package: original.url)
+                let older = try Data(contentsOf: jsonl)
+                let isOver = OSAllocatedUnfairLock(initialState: false)
+                DataAreaFiles.accessProbe = { url in
+                    guard url.lastPathComponent == extra.url.lastPathComponent, let data = try? Data(contentsOf: jsonl),
+                          ConversationFileContents.parse(data).lines.contains(where: { $0.id == "extra" })
+                    else { return }
+                    isOver.withLock { isOver in
+                        guard !isOver else { return }
+                        isOver = true
+                        switch meanwhile {
+                        case .isRemoved: try? FileManager.default.removeItem(at: original.url)
+                        case .isReplacedByAnOlderOne: try? older.write(to: jsonl)
+                        }
+                    }
+                }
+                defer { DataAreaFiles.accessProbe = nil }
+                try await d.launch()
+                #expect(isOver.withLock { $0 }, "the merge comes before the delete")
+                #expect(F.exists(extra.url) && d.deletedAt(original) == nil)
+
+                // As if enough time had passed.
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                await d.settle()
+                #expect(d.requests.all().isEmpty && d.deletedAt(original) == nil)
+                #expect(ConversationManager.shared.conversations.value[original.id] != nil)
+                switch meanwhile {
+                case .isRemoved:
+                    #expect(try d.contents(extra).lines.compactMap(\.id) == ["a", "extra"])
+                case .isReplacedByAnOlderOne:
+                    #expect(!F.exists(extra.url))
+                    #expect(try d.contents(original).lines.compactMap(\.id) == ["a", "extra", "newest"])
+                }
             }
         }
 
