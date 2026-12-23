@@ -265,7 +265,10 @@ class ChatView: UIView {
             return
         }
         conversationIdentifier = conversation
+        let openedSession = sessionManager.session(for: conversation)
         if let listView = currentMessageListView {
+            // A list kept from before all sessions were closed (another data area, say) still shows the closed one.
+            if listView.session !== openedSession { listView.session = openedSession }
             #if !targetEnvironment(macCatalyst)
                 FloatingChrome.configureTopEdge(of: listView.listView)
                 FloatingChrome.hideSystemBottomEdge(of: listView.listView)
@@ -290,9 +293,8 @@ class ChatView: UIView {
         for (key, listView) in messageListViews where key != conversation { listView.isHidden = true }
         editor.use(identifier: conversation)
         title.use(identifier: conversation)
-        // Deferred so republishing the conversation list does not re-enter mid-switch.
-        let openedSession = sessionManager.session(for: conversation)
         openedSession.engine?.retryDownloadOnUserOpen()
+        // Deferred so republishing the conversation list does not re-enter mid-switch.
         DispatchQueue.main.async { openedSession.applyFallbackTitleIfNeeded() }
         editor.setProcessingMode(sessionManager.isSessionExecuting(conversation), animated: false)
         updateReadOnlyMigrationState()
