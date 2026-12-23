@@ -67,7 +67,9 @@ struct SyncSwitchNoticeTests {
             let package = try #require(FDConvStore.existingPackage(conversationId: bread, root: area.conversationsURL))
             try await Self.whileUnreadable(package) {
                 let page = SettingController.SettingContent.DataControlController()
-                try await withAsyncWindow(root: page, makeKey: true) { _, _ in
+                try await withAsyncWindow(root: page, makeKey: true) { window, _ in
+                    // In a window that is not drawn, an alert is taken down again as soon as it is presented.
+                    window.windowScene = try #require(UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)
                     page.setSync(enabled)
                     try? await ConvTest.waitUntil(timeout: .seconds(20)) {
                         page.presentedViewController is AlertViewController && !(page.presentedViewController is AlertProgressIndicatorViewController)
@@ -76,6 +78,8 @@ struct SyncSwitchNoticeTests {
                     let texts = shown.map { Self.texts(in: $0.view) } ?? []
                     #expect(texts.starts(with: enabled ? Self.notMoved : Self.notCopied), "\(String(describing: shown)): \(texts)")
                     #expect(FDConvDataArea.activeArea?.kind == (enabled ? .iCloud : .local))
+                    try await Task.sleep(for: .seconds(1))
+                    #expect(shown != nil && page.presentedViewController === shown, "it stays until it is closed")
                     page.dismiss(animated: false)
                 }
                 await device.settle()
