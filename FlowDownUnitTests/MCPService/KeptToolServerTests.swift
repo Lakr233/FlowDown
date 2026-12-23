@@ -273,7 +273,6 @@ struct KeptToolServerTests {
     @Test @MainActor
     func `a tool server whose address was changed on another device is used at its new address`() async throws {
         let result = try await Self.changeAddressOnAnotherDevice("address", isConnected: true)
-        // Today: the new address is never connected and the old connection stays in use.
         #expect(result.newConnects > 0, "connections to the new address: \(result.newConnects)")
         #expect(result.inUse == "new", "address used for tool calls: \(result.inUse)")
         #expect(!result.isOldConnected, "still connected to the old address: \(result.isOldConnected)")
@@ -335,6 +334,37 @@ struct KeptToolServerTests {
             )
         }
         return result
+    }
+
+    @Test @MainActor
+    func `a connected tool server stays connected while its headers are not on this device`() async throws {
+        try await SyncedDevice.with("late-headers") { device in
+            _ = try await device.open()
+            let address = "https://headers.example.invalid/mcp"
+            let first = MCPTestSpy(toolNames: ["tool"])
+            let second = MCPTestSpy(toolNames: ["tool"])
+            let fixture = MCPServiceFixture(routes: [address: [first, second]])
+            defer { fixture.tearDown() }
+            let service = fixture.service
+            let server = service.create {
+                $0.update(\.name, to: "With Headers")
+                $0.update(\.endpoint, to: address)
+                $0.update(\.header, to: #"{"Authorization":"Bearer first"}"#)
+                $0.update(\.isEnabled, to: true)
+            }
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            try #require(await MCPTest.eventually { await MCPTest.isRegistered(first, for: server.id) })
+
+            try device.secretStore.deleteMCPHeader(for: server.id)
+            await SmallFilesCoordinator.shared.reloadNow(kinds: [.mcp])
+            _ = await service.prepareForConversation()
+            await device.settle()
+            #expect(first.isConnected && service.connections[server.id] === first)
+
+            try device.secretStore.writeMCPHeader(#"{"Authorization":"Bearer second"}"#, for: server.id)
+            _ = await service.prepareForConversation()
+            #expect(!first.isConnected && service.connections[server.id] === second)
+        }
     }
 
     // MARK: A Token Server That Refuses For A Moment
