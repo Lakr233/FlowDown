@@ -76,7 +76,7 @@ struct UnsentContentTests {
     /// The app's main screen: a photo is dropped in conversation A, and its data arrives after the person did `way`.
     @MainActor
     static func dropLatePhoto(_ way: Way) async throws {
-        try await withArea("photo") { area in
+        try await AppDataArea.withArea("photo") { area in
             let manager = ConversationManager.shared
             let a = F.newId(), b = F.newId()
             for (id, title, ms) in [(a, "A", F.creationMs), (b, "B", F.creationMs + 60000)] {
@@ -98,7 +98,7 @@ struct UnsentContentTests {
                 @MainActor func open(_ id: String) async throws {
                     ChatSelection.shared.select(id)
                     try await ConvTest.waitUntil(timeout: .seconds(10)) { main.chatView.conversationIdentifier == id }
-                    await mainTurns()
+                    await AppDataArea.mainTurns()
                 }
                 @MainActor func draft(_ id: String) -> Int { manager.getRichEditorObject(identifier: id)?.attachments.count ?? 0 }
 
@@ -113,7 +113,7 @@ struct UnsentContentTests {
                 photo.arrive(png)
                 try? await ConvTest.waitUntil(timeout: .seconds(5)) { editor.attachmentsBar.attachments.count + draft(a) + draft(b) > 0 }
                 await editor.importQueue.waitUntilIdle()
-                await mainTurns()
+                await AppDataArea.mainTurns()
                 let shown = editor.attachmentsBar.attachments.count
                 let drafts = (a: draft(a), b: draft(b))
                 FDConv.report("late photo, \(way.rawValue): photos in the open composer \(shown), in the draft of A \(drafts.a), of B \(drafts.b)")
@@ -158,13 +158,13 @@ struct UnsentContentTests {
         editor.loadViewIfNeeded()
         // As when the file of the same template arrives from another device.
         if changedElsewhere { manager.update(template.with { $0.prompt = "New prompt." }) }
-        await mainTurns()
+        await AppDataArea.mainTurns()
         #expect(manager.template(for: template.id)?.prompt == (changedElsewhere ? "New prompt." : "Old prompt."))
         if renames { editor.template.name = "Renamed" }
         editor.checkTapped()
-        await mainTurns()
+        await AppDataArea.mainTurns()
         await DataAreaQueue.drainAllQueues()
-        await mainTurns()
+        await AppDataArea.mainTurns()
         let saved = try #require(manager.template(for: template.id))
         FDConv.report("\(name): after Done the name is \"\(saved.name)\", the prompt \"\(saved.prompt)\"")
         return saved
@@ -228,7 +228,7 @@ struct UnsentContentTests {
                     return true
                 }
                 list.messageMenuHost.execute(redo, subject: resolved.subject)
-                await mainTurns()
+                await AppDataArea.mainTurns()
                 let left = (text: input.textView.text ?? "", photos: chatView.editor.attachmentsBar.attachments.count)
                 let draft = ConversationManager.shared.getRichEditorObject(identifier: h.conversation.id)
                 FDConv.report("\(name): questions asked \(asked); the composer holds \"\(left.text)\" and \(left.photos) photos, the stored draft \"\(draft?.text ?? "nil")\" and \(draft?.attachments.count ?? 0)")

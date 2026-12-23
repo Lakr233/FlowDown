@@ -101,7 +101,7 @@ struct UnfinishedListingTests {
             @MainActor func end() async {
                 ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
                 ChatSelection.shared.select(.none)
-                await mainTurns()
+                await AppDataArea.mainTurns()
                 await device.finish()
                 ConversationManager.prepareDataAreaAtLaunch = originalPrepare
                 ConversationManager.makePackageScanner = originalScanner
@@ -136,7 +136,7 @@ struct UnfinishedListingTests {
             ConversationManager.makePackageScanner = { _ in listing }
             ConversationManager.listConversationFilesAtLaunch()
             try await ConvTest.waitUntil(timeout: .seconds(15)) { listing.isStarted }
-            await mainTurns()
+            await AppDataArea.mainTurns()
             return listing
         }
 
@@ -150,7 +150,7 @@ struct UnfinishedListingTests {
             listing.arrive(disk(d.area))
             await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
             await ConversationManager.shared.conversationFilesListed()
-            await mainTurns()
+            await AppDataArea.mainTurns()
         }
 
         @MainActor
@@ -176,7 +176,7 @@ struct UnfinishedListingTests {
                     #expect(manager.conversations.value[id] != nil && !manager.isListingConversationFiles)
                 }
                 await d.quit()
-                await mainTurns()
+                await AppDataArea.mainTurns()
 
                 if before == .emptiedInBackground {
                     // The app was updated, and iOS starts it behind for a refresh before the person opens it.
@@ -189,7 +189,7 @@ struct UnfinishedListingTests {
                     let result = await performer.performRefreshPass(configuration: .init(), isCancelled: { false })
                     #expect(result.skippedNeedsFullRebuild, "\(result)")
                     await d.quit()
-                    await mainTurns()
+                    await AppDataArea.mainTurns()
                 }
 
                 try await startProcess(d)
@@ -200,7 +200,7 @@ struct UnfinishedListingTests {
                 try? await ConvTest.waitUntil(timeout: .seconds(2)) { !manager.isListingConversationFiles }
                 try await Task.sleep(for: .milliseconds(500))
                 await DataAreaQueue.drainAllQueues()
-                await mainTurns()
+                await AppDataArea.mainTurns()
                 ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
                 let isLoading = manager.isListingConversationFiles
                 let titles = manager.conversations.value.values.map(\.title)
@@ -250,7 +250,7 @@ struct UnfinishedListingTests {
                 await arrive(first, d)
                 #expect(manager.conversations.value[here] != nil)
                 await d.quit()
-                await mainTurns()
+                await AppDataArea.mainTurns()
 
                 try await startProcess(d)
                 manager.scanAll()
@@ -279,7 +279,7 @@ struct UnfinishedListingTests {
                 } else {
                     listing = try await listConversations()
                 }
-                await mainTurns()
+                await AppDataArea.mainTurns()
                 await arrive(listing, d)
                 try? await ConvTest.waitUntil(timeout: .seconds(3)) { manager.conversations.value[new] != nil }
                 let titles = manager.conversations.value.values.map(\.title)
@@ -289,7 +289,7 @@ struct UnfinishedListingTests {
                 #expect(manager.conversations.value[new] != nil, "the list is \(titles); the new one is in the index: \(isIndexed)")
 
                 await d.quit()
-                await mainTurns()
+                await AppDataArea.mainTurns()
                 try await startProcess(d)
                 _ = try await listConversations()
                 let later = manager.conversations.value.values.map(\.title)

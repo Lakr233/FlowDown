@@ -29,7 +29,7 @@ struct ShortcutChosenModelTests {
     @MainActor
     static func continueCreatedConversation(_ name: String, usesTemplate: Bool, title: String?, relaunches: Bool) async throws -> [String] {
         let asked = DataAreaNotes<String>()
-        try await withArea("model") { _ in
+        try await AppDataArea.withArea("model") { _ in
             let manager = ConversationManager.shared
             ConversationManager.listConversationFilesAtLaunch()
             await manager.conversationFilesListed()
@@ -54,7 +54,7 @@ struct ShortcutChosenModelTests {
                 let created = try #require(try await create.perform().value)
                 defer { ConversationDataAreaSessionTests.close(created.id) }
                 let atOnce = manager.conversation(identifier: created.id)?.modelId
-                if relaunches { try await relaunch(closing: [created.id]) }
+                if relaunches { try await AppDataArea.relaunch(closing: [created.id]) }
                 let later = manager.conversation(identifier: created.id)?.modelId
                 #expect(manager.conversation(identifier: created.id) != nil, "the conversation is in the list")
                 try await STTest.withDependencies(dependencies) {
