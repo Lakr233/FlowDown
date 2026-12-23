@@ -323,11 +323,12 @@ struct ConversationIndexAppTests {
             preReconciler.stopAndWait()
             prebuilt.close()
 
-            // Slow the data area heavily and probe every coordinated file access.
+            // Slow the data area heavily and probe every coordinated file access in it (the app's own data is read too).
             let accessedURLs = DataAreaNotes<String>()
+            let rootPath = root.standardizedFileURL.path
             DataAreaQueue.forbidsMainThreadWaits = true
             DataAreaFiles.coordinationDelay = 1.0
-            DataAreaFiles.accessProbe = { url in accessedURLs.add(url.path) }
+            DataAreaFiles.accessProbe = { if $0.standardizedFileURL.path.hasPrefix(rootPath) { accessedURLs.add($0.path) } }
 
             let manager = ConversationManager.shared
             var selectedAtFirstScreen: Conversation.ID?

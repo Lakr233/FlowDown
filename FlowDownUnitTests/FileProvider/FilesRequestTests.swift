@@ -1067,6 +1067,7 @@
                 try await d.launch()
                 #expect(try Self.title(d.contents(item)) == "New")
                 #expect(try !String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: item.url)), as: UTF8.self).contains(listed.title))
+                await ConversationManager.finishFileProviderTitles()
                 #expect(try d.files().entry(for: item.fileId).name == "New.fdconv")
             }
         }
