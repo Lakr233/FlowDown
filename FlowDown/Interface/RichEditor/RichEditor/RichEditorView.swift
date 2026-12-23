@@ -14,6 +14,8 @@ class RichEditorView: EditorSectionView {
 
     var storage = TemporaryStorage(id: "-1")
     let importQueue = MenuSerialImportQueue()
+    /// Photos chosen and not in a draft yet, of whichever conversation they were chosen in.
+    var loadingPhotos: [LoadingPhoto] = []
     var activeDropInteractions: Set<ObjectIdentifier> = []
     let attachmentsBar = AttachmentsBar()
     let inputEditor = InputEditor()
@@ -220,6 +222,7 @@ class RichEditorView: EditorSectionView {
         quickSettingBar.setTerminateVisible(false, animated: false)
         storage = TemporaryStorage(id: "-1")
         resetValues()
+        showLoadingPhotos()
         updateModelinfoFile()
     }
 
@@ -229,6 +232,8 @@ class RichEditorView: EditorSectionView {
         updateModelinfoFile(postUpdate: false)
         objectTransactionInProgress = false
         restoreEditorStatusIfPossible()
+        // After the draft is back: what this publishes is stored as the draft.
+        showLoadingPhotos()
     }
 
     func setProcessingMode(_ isProcessing: Bool, animated: Bool = true) {
@@ -243,6 +248,8 @@ class RichEditorView: EditorSectionView {
             options: [.storagePrefix: .url(storage.storageDir), .modelIdentifier: .string(quickSettingBar.modelIdentifier), .tools: .bool(quickSettingBar.toolsToggle.isOn)],
         )
     }
+
+    var hasUnsentContent: Bool { !collectObject().hasEmptyContent || !attachmentsBar.loadingIDs.isEmpty }
 
     func resetValues() {
         inputEditor.set(text: "")
@@ -259,7 +266,7 @@ class RichEditorView: EditorSectionView {
 
     func submitValues() {
         updateVisualInputHint()
-        guard !visualInputHint.isActive else { return }
+        guard !visualInputHint.isActive, attachmentsBar.loadingIDs.isEmpty else { return }
         var object = collectObject()
         if object.text.isEmpty, !object.attachments.isEmpty {
             object.text = String(localized: "Attached \(object.attachments.count) Documents")
@@ -321,7 +328,7 @@ class RichEditorView: EditorSectionView {
             modelIdentifier: delegate?.onRichEditorRequestCurrentModelIdentifier() ?? "",
         )
         let becameVisible = visualInputHint.setActive(hint != nil, text: hint ?? "")
-        inputEditor.sendButton.isEnabled = !visualInputHint.isActive
+        inputEditor.sendButton.isEnabled = !visualInputHint.isActive && attachmentsBar.loadingIDs.isEmpty
         if becameVisible, let hint { UIAccessibility.post(notification: .announcement, argument: hint) }
     }
 
@@ -350,6 +357,13 @@ class RichEditorView: EditorSectionView {
 }
 
 extension RichEditorView {
+    /// A photo on its way into the draft of the conversation it was chosen in.
+    struct LoadingPhoto: Identifiable {
+        let id = UUID()
+        let target: TemporaryStorage
+        var progress: Progress?
+    }
+
     protocol Delegate: AnyObject {
         func onRichEditorSubmit(object: Object, completion: @escaping (Bool) -> Void)
         func onRichEditorError(_ error: String)

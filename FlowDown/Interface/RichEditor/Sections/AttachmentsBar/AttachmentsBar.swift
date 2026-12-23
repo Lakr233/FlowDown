@@ -20,6 +20,8 @@ class AttachmentsBar: EditorSectionView {
     let itemSize = CGSize(width: 80, height: AttachmentsBar.itemHeight)
 
     var attachments: OrderedDictionary<ItemIdentifier, Item> = [:] { didSet { updateDataSource() } }
+    /// Photos that are still loading, shown after the attachments.
+    private(set) var loadingIDs: [ItemIdentifier] = []
     var isDeletable = true { didSet { collectionView.reloadData() } }
     var contextMenuConfigurationProvider: ((Item, IndexPath) -> UIContextMenuConfiguration?)?
     var accessibilityCustomActionsProvider: ((Item) -> [UIAccessibilityCustomAction])? {
@@ -29,9 +31,13 @@ class AttachmentsBar: EditorSectionView {
     private var previewItemDataSource: Any?
 
     private lazy var dataSource = DataSource(collectionView: collectionView) { [weak self] cv, indexPath, id in
-        guard let self, let item = attachments[id] else { return UICollectionViewCell() }
+        guard let self else { return UICollectionViewCell() }
         let cell = cv.dequeueReusableCell(withReuseIdentifier: Self.cellID, for: indexPath) as! AttachmentCell
         cell.isDeletable = isDeletable
+        guard let item = attachments[id] else {
+            cell.configure(loading: id)
+            return cell
+        }
         cell.configure(item: item)
         cell.accessibilityCustomActions = isDeletable ? nil : accessibilityCustomActionsProvider?(item)
         return cell
@@ -67,25 +73,41 @@ class AttachmentsBar: EditorSectionView {
     }
 
     func idealSize() -> CGSize {
-        let itemWidth = attachments.values.reduce(CGFloat(0)) { $0 + itemSize(for: $1.type).width }
-        return CGSize(width: itemWidth + CGFloat(attachments.count) * itemSpacing + inset.left + inset.right, height: itemSize.height + inset.top + inset.bottom)
+        let itemWidth = attachments.values.reduce(CGFloat(0)) { $0 + itemSize(for: $1.type).width } + CGFloat(loadingIDs.count) * itemSize.width
+        return CGSize(width: itemWidth + CGFloat(attachments.count + loadingIDs.count) * itemSpacing + inset.left + inset.right, height: itemSize.height + inset.top + inset.bottom)
     }
 
     private func updateDataSource() {
         var snapshot = NSDiffableDataSourceSnapshot<Section, ItemIdentifier>()
         snapshot.appendSections([.main])
-        snapshot.appendItems(Array(attachments.keys))
+        snapshot.appendItems(Array(attachments.keys) + loadingIDs)
         dataSource.apply(snapshot)
         if let editor = ancestor(of: RichEditorView.self) {
             editor.updateVisualInputHint()
             editor.publishNewEditorStatus()
         }
-        doWithAnimation { self.heightPublisher.send(self.attachments.isEmpty ? 0 : self.itemSize.height + self.inset.top + self.inset.bottom) }
+        doWithAnimation { self.heightPublisher.send(self.attachments.isEmpty && self.loadingIDs.isEmpty ? 0 : self.itemSize.height + self.inset.top + self.inset.bottom) }
     }
 
     func delete(itemIdentifier: Item.ID?) {
         guard let itemIdentifier else { return }
+        if loadingIDs.contains(itemIdentifier) {
+            ancestor(of: RichEditorView.self)?.cancelLoadingPhoto(itemIdentifier)
+            return
+        }
         attachments.removeValue(forKey: itemIdentifier)
+    }
+
+    func show(loading ids: [ItemIdentifier]) {
+        guard loadingIDs != ids else { return }
+        loadingIDs = ids
+        updateDataSource()
+    }
+
+    /// `loadingID` is the cell that stood for the item; both change in one step, so the bar does not close in between.
+    func insert(item: Item, replacingLoading loadingID: ItemIdentifier?) {
+        loadingIDs.removeAll { $0 == loadingID }
+        insert(item: item)
     }
 
     func insert(item: Item) {
@@ -215,8 +237,8 @@ extension AttachmentsBar: UICollectionViewDelegate, UICollectionViewDelegateFlow
     }
 
     func collectionView(_: UICollectionView, layout _: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
-        guard let id = dataSource.itemIdentifier(for: indexPath), let item = attachments[id] else { return .zero }
-        return itemSize(for: item.type)
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return .zero }
+        return attachments[id].map { itemSize(for: $0.type) } ?? itemSize
     }
 
     private func itemSize(for type: Item.AttachmentType) -> CGSize {
@@ -230,7 +252,8 @@ private final class AttachmentCell: UICollectionViewCell {
     private let nameLabel = UILabel()
     private let textLabel = UILabel()
     private let deleteButton = UIButton(type: .custom)
-    private var item: AttachmentsBar.Item?
+    private let loadingIndicator = UIActivityIndicatorView(style: .medium)
+    private var itemID: AttachmentsBar.ItemIdentifier?
     var isDeletable = true { didSet { setNeedsLayout() } }
 
     override init(frame: CGRect) {
@@ -253,16 +276,17 @@ private final class AttachmentCell: UICollectionViewCell {
         deleteButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .heavy)), for: .normal)
         deleteButton.addAction(UIAction { [weak self] _ in
             self?.deleteButton.puddingAnimate()
-            self?.ancestor(of: AttachmentsBar.self)?.delete(itemIdentifier: self?.item?.id)
+            self?.ancestor(of: AttachmentsBar.self)?.delete(itemIdentifier: self?.itemID)
         }, for: .touchUpInside)
-        [imageView, nameLabel, textLabel, deleteButton].forEach(contentShaper.addSubview)
+        deleteButton.accessibilityLabel = String(localized: "Delete")
+        [imageView, nameLabel, textLabel, loadingIndicator, deleteButton].forEach(contentShaper.addSubview)
     }
 
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        item = nil
+        itemID = nil
         accessibilityCustomActions = nil
     }
 
@@ -272,6 +296,7 @@ private final class AttachmentCell: UICollectionViewCell {
         let inset: CGFloat = 4
         contentShaper.frame = contentView.bounds
         imageView.frame = contentView.bounds
+        loadingIndicator.center = CGPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
         deleteButton.isHidden = !isDeletable
         deleteButton.frame = CGRect(x: bounds.width - inset - iconSize, y: inset, width: iconSize, height: iconSize)
         deleteButton.layer.cornerRadius = iconSize / 2
@@ -279,8 +304,15 @@ private final class AttachmentCell: UICollectionViewCell {
         textLabel.frame = CGRect(x: inset, y: nameLabel.frame.maxY + inset, width: bounds.width - inset * 2, height: bounds.height - nameLabel.frame.maxY - inset * 2)
     }
 
+    func configure(loading id: AttachmentsBar.ItemIdentifier) {
+        itemID = id
+        [imageView, nameLabel, textLabel].forEach { $0.isHidden = true }
+        loadingIndicator.startAnimating()
+    }
+
     func configure(item: AttachmentsBar.Item) {
-        self.item = item
+        itemID = item.id
+        loadingIndicator.stopAnimating()
         let isImage = item.type == .image
         imageView.isHidden = !isImage
         nameLabel.isHidden = isImage
