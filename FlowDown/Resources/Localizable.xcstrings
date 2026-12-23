@@ -72754,6 +72754,58 @@
         }
       }
     },
+    "Some Items Could Not Be Moved to iCloud" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some Items Could Not Be Moved to iCloud"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分内容未能移到 iCloud"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分內容未能移到 iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一部の項目を iCloud に移動できませんでした"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일부 항목을 iCloud로 이동하지 못했습니다"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einige Objekte konnten nicht in iCloud bewegt werden"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron mover algunos elementos a iCloud"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Certains éléments n’ont pas pu être déplacés vers iCloud"
+          }
+        }
+      }
+    },
     "Some items in iCloud have not finished downloading and were not copied to this device. Turn iCloud Sync back on while online to access them." : {
       "localizations" : {
         "en" : {
@@ -72802,6 +72854,110 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Certains éléments sur iCloud n’ont pas fini d’être téléchargés et n’ont pas été copiés sur cet appareil. Réactivez la synchronisation iCloud lorsque vous êtes en ligne pour y accéder."
+          }
+        }
+      }
+    },
+    "They are still in iCloud. Turn iCloud Sync back on to see them." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "They are still in iCloud. Turn iCloud Sync back on to see them."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这些内容仍保存在 iCloud 中，重新打开 iCloud 同步即可看到。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這些內容仍儲存在 iCloud 中，重新開啟 iCloud 同步即可看到。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これらの項目は iCloud に残っています。iCloud 同期を再びオンにすると表示されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "해당 항목은 iCloud에 그대로 있습니다. iCloud 동기화를 다시 켜면 볼 수 있습니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie sind weiterhin in iCloud. Aktiviere die iCloud-Synchronisierung wieder, um sie zu sehen."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Siguen en iCloud. Vuelve a activar la sincronización con iCloud para verlos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ils sont toujours dans iCloud. Réactivez la synchronisation iCloud pour les voir."
+          }
+        }
+      }
+    },
+    "They are still on this device, but won't appear for now. FlowDown will try again automatically." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "They are still on this device, but won't appear for now. FlowDown will try again automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这些内容仍保存在这台设备上，只是暂时不会显示。浮望会自动再试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這些內容仍儲存在這台裝置上，只是暫時不會顯示。浮望會自動再試。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これらの項目はこのデバイスに残っていますが、しばらくの間表示されません。FlowDown が自動的に再試行します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "해당 항목은 이 기기에 그대로 있지만 당분간 표시되지 않습니다. FlowDown이 자동으로 다시 시도합니다."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie sind weiterhin auf diesem Gerät, werden aber vorerst nicht angezeigt. FlowDown versucht es automatisch erneut."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Siguen en este dispositivo, pero no aparecerán por ahora. FlowDown volverá a intentarlo automáticamente."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ils sont toujours sur cet appareil, mais n’apparaîtront pas pour le moment. FlowDown réessaiera automatiquement."
           }
         }
       }
