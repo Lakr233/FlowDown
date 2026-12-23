@@ -364,7 +364,10 @@ final class FilesRequestRunner: @unchecked Sendable {
             let package: URL
             switch try FilesRequestArchive.place(of: request, in: area) {
             case let .notDownloaded(url): return (.waiting(url), nil)
-            case .missing where request.isForOneFile, .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
+            case .missing where request.isForOneFile:
+                if let id = FilesRequestArchive.conversationId(of: request) { try Self.passOnName(of: request, id, root: root) }
+                return (.done(path: nil, conversationId: nil), nil)
+            case .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
             // Nothing says it is deleted: after signing in again, say, conversations come one by one.
             case .missing(deletedAt: nil): return (.missing, nil)
             case let .here(url): package = url
@@ -427,12 +430,21 @@ final class FilesRequestRunner: @unchecked Sendable {
             switch try FilesExtraCopy.remove(package, others: others, versions: target.area.versions) {
             case let .notDownloaded(url): return .waiting(url)
             case let .merged(other):
+                try passOnName(of: request, id, root: target.area.conversationsURL)
                 let path = FDConvStore.relativePath(ofPackage: other, root: target.area.conversationsURL)
                 return .merged(into: path ?? request.path, conversationId: id)
             }
         } catch let error where error is FilesChangeError || error is ConversationMerge.MergeError {
             // It would fail each time. Both stay, and Files shows the file again.
             return .superseded("it cannot be merged into the other file of its conversation: \(error)")
+        }
+    }
+
+    /// A name given in FlowDown while the file was not downloaded, and kept for its path only, goes to the file that stays.
+    /// After the merge: only that file knows all the names given. When it fails, the name stays where it is kept.
+    private static func passOnName(of request: FilesRequest, _ id: String, root: URL) throws {
+        do { try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: request.path, root: root) } catch where !(error is CancellationError) {
+            Logger.app.errorFile("[FilesRequests] a name given to a deleted file cannot be passed on: \(error)")
         }
     }
 

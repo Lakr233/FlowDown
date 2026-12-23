@@ -467,6 +467,27 @@
             }
         }
 
+        /// Given in FlowDown while the file was not downloaded and its conversation not known. `isGone`: another device
+        /// removed the file before the delete is carried out.
+        @Test(arguments: [false, true]) @MainActor
+        func `a name given to the deleted file goes to the one that stays`(isGone: Bool) async throws {
+            try await Self.withTwoFiles("duplicate-named") { d, original, extra in
+                try await d.launch()
+                let file = PendingConversationEdits.fileURL(root: d.area.conversationsURL)
+                try PendingConversationEdits.record(
+                    PendingConversationEdit(conversationId: nil, packagePath: extra.path, creationMs: FilesRequestTests.base, info: ConversationInfo(title: "Given Here")),
+                    in: file,
+                )
+                await d.quit()
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                if isGone { try FileManager.default.removeItem(at: extra.url) }
+                try await d.launch()
+                #expect(!F.exists(extra.url) && d.requests.all().isEmpty && d.deletedAt(original) == nil)
+                #expect(try ConversationInfo(contents: d.contents(original)).title == "Given Here")
+                #expect(PendingConversationEdits.all(in: file).isEmpty)
+            }
+        }
+
         @Test @MainActor
         func `an open conversation goes on in the file that stays`() async throws {
             try await Self.withTwoFiles("duplicate-open") { d, original, extra in
