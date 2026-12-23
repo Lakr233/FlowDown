@@ -1838,8 +1838,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             guard configuration.restoresLostConversations, !snapshot.conversation.removed,
                   isGone(lower, packages: packages, onlyInICloud: onlyInICloud)
             else {
-                // It only could not be read in between. What failed with changes from the old iCloud history still needs those.
-                if state.failedItems[failKey] != nil, state.legacyPullBlockedItems?.contains(failKey) != true {
+                // It only could not be read in between. What failed with changes from the old iCloud history still needs those,
+                // and what could not be brought back is still only in the old data.
+                if state.failedItems[failKey] != nil, state.legacyPullBlockedItems?.contains(failKey) != true,
+                   snapshot.conversation.removed || !isOnlyInOldData(lower, packages: packages, onlyInICloud: onlyInICloud)
+                {
                     state.failedItems.removeValue(forKey: failKey)
                     try writer.markItemChanged(touchedFailureKey: failKey, state: state)
                 }
@@ -1989,6 +1992,14 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // Once they are here their contents say whose they are.
         candidates.forEach { try? area.startDownloading($0) }
         return candidates.isEmpty
+    }
+
+    /// Whether a conversation that was moved before is nowhere in this version, and was not deleted in it.
+    private func isOnlyInOldData(_ lowerId: String, packages: FDConvStore.PackageListing, onlyInICloud: Set<String>?) -> Bool {
+        onlyInICloud?.contains(ConversationPackage.shortId(lowerId)) != true
+            && packages.package(of: lowerId) == nil
+            && packages.notDownloadedCandidates(for: lowerId).isEmpty
+            && ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: lowerId)) == nil
     }
 
     /// The lowercased ids of those of `summaries` with a deletion marker that is on this device.

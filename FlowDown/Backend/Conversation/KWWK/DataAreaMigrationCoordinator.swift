@@ -1614,6 +1614,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             let reconciler = ConversationManager.shared.files.activeReconciler
             var config = state.withLock { $0.configurationProvider() }
             config.includeExhaustedRetries = true
+            // What "Migrate Data" could not bring back is among what failed.
+            config.restoresLostConversations = state.withLock { $0.session?.isRequested == true }
             // The pulled part of a failed item is in the saved batches of the pull, not in `Objects.db`.
             let retryState = MigrationStateStore.read(from: stateURL)
             config.skipLegacyCloudPull = !retryState.pendingLegacyCloudPull && retryState.legacyPullBlockedItems?.isEmpty != false
@@ -2049,7 +2051,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
 private extension DataAreaMigrationOrchestrator.Configuration {
     /// "Migrate Data": the old iCloud history is checked again, and whatever is missing without having been deleted in the app
-    /// is made again. The one place that asks for the latter.
+    /// is made again. Besides this only "Retry" in its session asks for the latter.
     mutating func goThroughEverything() {
         forceLegacyCloudPull = true
         includeExhaustedRetries = true

@@ -1,5 +1,7 @@
+import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
+import OrderedCollections
 import os
 @testable import Storage
 import Testing
@@ -41,9 +43,44 @@ struct OldDataUntilMovedTests {
             let again = try await device.changeAccount(container: container, token: tokens[otherBytes ? 1 : 0])
             try #require(again.kind == .iCloud && again.conversationsURL.path == first.conversationsURL.path)
             #expect(device.conversationIds(in: again) == Self.chats)
-            #expect(device.titlesInApp == OldAppData.chatTitles)
+            // Not the titles: the chat on the screen gets one from its first message.
+            #expect(ConversationManager.shared.conversations.value.values.map(\.id).sorted() == Self.chats)
             let state = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: again))
             #expect(state.conversationsCompleted && state.failedItems.isEmpty)
+        }
+    }
+
+    // MARK: Migrate Data
+
+    @Test @MainActor
+    func `a conversation Migrate Data could not bring back stays listed as failed until Retry brings it back`() async throws {
+        try await SyncedDevice.with("retry-lost", puller: NothingInOldCloud(), oldDatabase: OldAppData.seed) { device in
+            let area = try await device.launch()
+            let chat = Self.chats[0]
+            let package = try #require(FDConvStore.existingPackage(conversationId: chat, root: area.conversationsURL))
+            try FileManager.default.removeItem(at: package)
+            await device.startAgain()
+            try #require(device.conversationIds(in: area) == [Self.chats[1]])
+
+            let coordinator = DataAreaMigrationCoordinator.shared
+            coordinator.itemFailureHook = { if $0.id == chat { throw CocoaError(.fileWriteOutOfSpace) } }
+            // The launch leaves its own behind.
+            coordinator.endSession()
+            coordinator.openSession()
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { coordinator.currentSession?.phase == .finished }
+            await device.settle()
+            try #require(coordinator.failedItems.value.map(\.id) == [chat])
+            coordinator.itemFailureHook = nil
+
+            let mayDelete = try await DataAreaSwitchCoordinator.shared.runSerializedOperation { try await coordinator.moveOldDataBeforeDeletion() }
+            await device.settle()
+            #expect(!mayDelete)
+            #expect(coordinator.failedItems.value.map(\.id) == [chat])
+
+            try await coordinator.retryFailedItems()
+            await device.settle()
+            #expect(device.conversationIds(in: area) == Self.chats)
+            #expect(coordinator.failedItems.value.isEmpty)
         }
     }
 
