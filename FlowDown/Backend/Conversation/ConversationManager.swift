@@ -79,6 +79,17 @@ class ConversationManager: NSObject {
         await Task.detached { [weak self] in self?.persistTemporaryEditorObjects(snapshot, message: "flushed immediately") }.value
     }
 
+    /// Saves the drafts as they are now, also for a process that ends right after. Runs off the main thread.
+    @MainActor
+    func makeRichEditorObjectsSave() -> @Sendable () -> Void {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
+        let snapshot = temporaryEditorObjects
+        return { [weak self] in
+            self?.persistTemporaryEditorObjects(snapshot, message: "saved before quitting")
+            UserDefaults.standard.synchronize()
+        }
+    }
+
     private func persistTemporaryEditorObjects(_ snapshot: [Conversation.ID: RichEditorView.Object], message: String) {
         _temporaryEditorObjects = snapshot
         Logger.app.infoFile("\(snapshot.count) temporary editor objects \(message).")
