@@ -177,6 +177,63 @@ struct OldDataAtLaunchTests {
         }
     }
 
+    // MARK: Delete Old Data After An Erase
+
+    @Test @MainActor
+    func `after Erase All Data, Delete Old Data does not read the old iCloud history with sync off either`() async throws {
+        let puller = CountingPuller()
+        try await SyncedDevice.with("erased-then-off", puller: puller, oldDatabase: OldAppData.seed) { device in
+            let area = try await device.launch()
+            try #require(area.kind == .iCloud && puller.takeCount() > 0)
+            try await DataMaintenance.eraseAllData()
+            await device.settle()
+            let local = try await device.setSync(false)
+            try #require(local.kind == .local)
+            _ = puller.takeCount()
+
+            let mayDelete = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+            #expect(puller.takeCount() == 0)
+            #expect(mayDelete)
+        }
+    }
+
+    @Test @MainActor
+    func `control, without an erase Delete Old Data reads the old iCloud history with sync off`() async throws {
+        let puller = CountingPuller()
+        try await SyncedDevice.with("off-not-erased", puller: puller, oldDatabase: OldAppData.seed) { device in
+            _ = try await device.launch()
+            let local = try await device.setSync(false)
+            try #require(local.kind == .local)
+            _ = puller.takeCount()
+
+            _ = try await DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()
+            #expect(puller.takeCount() > 0)
+        }
+    }
+
+    // MARK: After Reset And Delete iCloud Data
+
+    @Test @MainActor
+    func `the old iCloud history is not read while it cannot be taken over that it was read already`() async throws {
+        let puller = CountingPuller()
+        try await SyncedDevice.with("history-note", puller: puller) { device in
+            let area = try await device.launch()
+            let stateURL = MigrationStateStore.fileURL(for: area)
+            let recordURL = OldDatabaseRecordStore.fileURL(for: area)
+            // What the reset leaves: a new `migration.json`, which cannot be written, and the note for it.
+            try FileManager.default.removeItem(at: stateURL)
+            try MigrationStateStore.update(at: stateURL) { _ in }
+            _ = try OldDatabaseRecordStore.update(at: recordURL) { $0.pulledHistories = ["user-a": 1] }
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: stateURL.path)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: stateURL.path) }
+            _ = puller.takeCount()
+
+            await device.startAgain()
+            #expect(puller.takeCount() == 0)
+            #expect(try OldDatabaseRecordStore.read(from: recordURL)?.pulledHistories == ["user-a": 1], "kept for the next launch")
+        }
+    }
+
     /// Everything was read, there is nothing in it.
     private final class CountingPuller: LegacyCloudKitPulling {
         private let count = OSAllocatedUnfairLock(initialState: 0)

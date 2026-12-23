@@ -353,6 +353,17 @@ enum DataMaintenance {
             try? secretStore.clearLocalFallbackSecrets()
             let local = try? FDConvDataArea.directoriesProvider().local
             let pulledHistories = pulledHistoriesToKeep(local: local)
+            // Right after the files are gone: the app may be closed at any time.
+            let keepPulledHistories = {
+                guard let local, let pulledHistories else { return }
+                do {
+                    try OldDatabaseRecordStore.update(at: local.appendingPathComponent(OldDatabaseRecordStore.fileName)) {
+                        $0.pulledHistories = pulledHistories
+                    }
+                } catch {
+                    Logger.app.errorFile("[DataMaintenance] cannot keep that the old iCloud history was read: \(error)")
+                }
+            }
             let targets = resetTargetsProvider?()
             if let targets {
                 targets.cleanCaches()
@@ -374,12 +385,14 @@ enum DataMaintenance {
                     temporary: targets.temporary,
                     keeping: [targets.databaseDir],
                 )
+                keepPulledHistories()
                 targets.legacyDatabaseReset()
             } else {
                 let legacyDatabaseDir = AppEnvironment.current.legacyDatabase.databaseDir
                 AppEnvironment.current.legacyDatabase.close()
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
                 removeAppFiles(keeping: [legacyDatabaseDir])
+                keepPulledHistories()
                 try? FileManager.default.removeItem(at: legacyDatabaseDir)
                 #if !targetEnvironment(macCatalyst)
                     if let containerURL = FileProviderBridgeContract.appGroupContainerURL() {
@@ -389,15 +402,6 @@ enum DataMaintenance {
                     }
                     SharedFilesDomain.signalChanges()
                 #endif
-            }
-            if let local, let pulledHistories {
-                do {
-                    try OldDatabaseRecordStore.update(at: local.appendingPathComponent(OldDatabaseRecordStore.fileName)) {
-                        $0.pulledHistories = pulledHistories
-                    }
-                } catch {
-                    Logger.app.errorFile("[DataMaintenance] cannot keep that the old iCloud history was read: \(error)")
-                }
             }
         }
         terminateOrInvokeHook()

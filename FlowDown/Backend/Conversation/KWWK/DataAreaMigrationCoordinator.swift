@@ -143,6 +143,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var legacyPullSucceededThisRun = false
         var updatedConversationCount = 0
         var isReimportMode = false
+        /// That the old iCloud history was read already is noted, but could not be taken over.
+        var holdsLegacyPull = false
 
         func migrationState(for area: any DataArea) -> MigrationState? {
             [activeMigrationState, openedMigrationState].compactMap(\.self).first { $0.matchesAreaIdentity(area.identity) }
@@ -325,6 +327,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Starts the new `migration.json` after a reset that deleted the iCloud data with what that reset left for it.
     private func adoptPulledHistories(for area: any DataArea) {
         let url = OldDatabaseRecordStore.fileURL(for: area)
+        state.withLock { $0.holdsLegacyPull = false }
         do {
             guard let histories = try OldDatabaseRecordStore.read(from: url)?.pulledHistories else { return }
             try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
@@ -332,7 +335,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             }
             try updateOldDatabaseRecord(for: area) { $0.pulledHistories = nil }
         } catch {
-            Logger.app.errorFile("[Migration] cannot take over that the old iCloud history was read: \(error)")
+            // It would bring back what was deleted. The next launch tries this again.
+            state.withLock { $0.holdsLegacyPull = true }
+            Logger.app.errorFile("[Migration] cannot take over that the old iCloud history was read, it is not read now: \(error)")
         }
     }
 
@@ -829,6 +834,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if !SyncSettings.isSyncEnabled, !diskState.pendingLegacyCloudPull, !hasBlockedPullItems {
                 runConfig.skipLegacyCloudPull = true
             }
+            if state.withLock({ $0.holdsLegacyPull }) { runConfig.skipLegacyCloudPull = true }
             state.withLock { s in
                 s.legacyPullSucceededThisRun = false
                 s.showsLegacyCloudStep = !runConfig.skipLegacyCloudPull
@@ -906,7 +912,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         timeout: TimeInterval,
     ) async -> BackgroundLegacyPullOutcome {
         guard !area.access.isReadOnly, SyncSettings.isSyncEnabled else { return .notNeeded }
-        guard !isAwaitingFirstUpgradeConfirmation, !DataAreaSwitchCoordinator.shared.isTransitioning else {
+        guard !isAwaitingFirstUpgradeConfirmation, !DataAreaSwitchCoordinator.shared.isTransitioning,
+              !state.withLock({ $0.holdsLegacyPull })
+        else {
             return .skippedBusy
         }
         let stateURL = MigrationStateStore.fileURL(for: area)
@@ -1081,8 +1089,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let area = try await resolveActiveAreaForAction()
         let recordURL = OldDatabaseRecordStore.fileURL(for: area)
         let record = try OldDatabaseRecordStore.read(from: recordURL)
-        // After "Erase All Data" the old iCloud history would bring back what was erased.
-        if record?.isErased != true || record?.erasedArea != area.identity {
+        // After "Erase All Data" the old iCloud history would bring back what was erased, also into the data on this device: the
+        // history is that of the account signed in now.
+        let account = FDConvDataArea.accountToken.map(DataAreaChooser.identity(token:))
+        let erasedArea = record?.isErased == true ? record?.erasedArea : nil
+        if erasedArea == nil || ![area.identity, account].contains(erasedArea) {
             let stateURL = MigrationStateStore.fileURL(for: area)
             let wasPending = MigrationStateStore.read(from: stateURL).pendingLegacyCloudPull
             // It may still be open as it was before 5.x wrote to it.
