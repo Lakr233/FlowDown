@@ -184,12 +184,15 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         }
         guard shouldRun else { return }
         FilesRequestRunner.shared.wake()
-        DispatchQueue.main.async {
-            ModelManager.shared.refreshSecretsOnForeground()
-            MCPService.shared.refreshSecretsOnForeground()
+        let (area, token) = state.withLockUnchecked { ($0.activeArea, $0.generation) }
+        guard let area else {
+            DispatchQueue.main.async {
+                ModelManager.shared.refreshSecretsOnForeground()
+                MCPService.shared.refreshSecretsOnForeground()
+            }
+            return
         }
-        let scanner = state.withLockUnchecked { $0.scanner }
-        scanner?.triggerScan(kinds: Set(SmallFileKind.allCases))
+        reload(kinds: Set(SmallFileKind.allCases), in: area, generation: token, onlyIfChanged: true, completion: {})
     }
 
     /// Triggered when `FlowDownFileProvider` notifies the app of an external change in Files: reloads cloud models
@@ -290,6 +293,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
         kinds: Set<SmallFileKind>,
         in area: any DataArea,
         generation token: Int,
+        onlyIfChanged: Bool = false,
         completion: @escaping @Sendable () -> Void,
     ) {
         let group = DispatchGroup()
@@ -302,6 +306,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                     return
                 }
                 let result = SmallFileStore.loadAll(CloudModelFile.self, in: area)
+                if onlyIfChanged, ModelManager.shared.shows(result, for: area) { return group.leave() }
                 DispatchQueue.main.async {
                     if self.isCurrentGeneration(token) {
                         ModelManager.shared.adoptDataAreaLoad(result, for: area)
@@ -319,6 +324,7 @@ final class SmallFilesCoordinator: @unchecked Sendable {
                     return
                 }
                 let result = SmallFileStore.loadAll(MCPServerFile.self, in: area)
+                if onlyIfChanged, MCPService.shared.shows(result, for: area) { return group.leave() }
                 DispatchQueue.main.async {
                     if self.isCurrentGeneration(token) {
                         MCPService.shared.adoptDataAreaLoad(result, for: area)

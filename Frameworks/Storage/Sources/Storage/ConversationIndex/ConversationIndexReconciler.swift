@@ -109,6 +109,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var onStoppedBeforeInitialBatch: (@Sendable () -> Void)?
         /// Packages this app wrote less than `ownWriteInterval` ago, and what came since.
         var ownWrites: [String: OwnWrites] = [:]
+        /// The listing the index was last wholly brought in line with; nil once anything was looked at or changed since.
+        var settledListing: DataAreaDiscovery?
+        var fullPasses = 0
     }
 
     /// What waits for the next joined refresh of a package.
@@ -128,6 +131,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     public var hasPendingWork: Bool {
         state.withLock { $0.pendingQueueOperations > 0 || $0.ownWrites.contains { $0.value.isWaiting } }
     }
+
+    /// How many times every row was compared with the disk (tests).
+    var fullPassCount: Int { state.withLock { $0.fullPasses } }
 
     private func enqueueOnQueue(_ work: @escaping @Sendable () -> Void) {
         state.withLock { $0.pendingQueueOperations += 1 }
@@ -485,6 +491,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     public func upsertOptimistic(_ entry: ConversationIndexEntry) {
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
+            state.withLock { $0.settledListing = nil }
             do {
                 try index.upsert(entry, messages: nil, replaceFTS: false)
             } catch {
@@ -499,6 +506,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         forgetCreatedHere(id: id)
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
+            state.withLock { $0.settledListing = nil }
             do {
                 try index.delete(ids: [id.lowercased()])
                 if recordDeletedMarker {
@@ -741,6 +749,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     private func makePass(discovery: DataAreaDiscovery? = nil) throws -> Pass {
+        state.withLock { $0.settledListing = nil }
         let pendingDeletions = FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: area.conversationsURL))
         var deletedIds = try index.allDeletedIds()
         if let discovery {
@@ -1316,9 +1325,23 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             let progressive = state.withLock { $0.isFullBuildPending }
+            if !progressive, isSettled(discovery) {
+                noteICloudState(hasStorageQuotaError: discovery.reportsStorageQuotaStatus ? discovery.hasStorageQuotaError : nil, downloadFailures: discovery.downloadFailures)
+                requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
+                requestDownloadsNewestFirst(from: discovery.packages)
+                return
+            }
             _ = performReconcile(discovery: discovery, progressive: progressive, allowCorruptionRetry: true)
             state.withLock { $0.isFullBuildPending = false }
         }
+    }
+
+    /// Whether iCloud lists what it listed before and nothing waits for another look: the app came to the front, and
+    /// every row would be compared with the disk again. A local listing is the disk and is always taken.
+    private func isSettled(_ discovery: DataAreaDiscovery) -> Bool {
+        guard area.kind == .iCloud, state.withLock({ $0.settledListing == discovery && $0.unreadablePackages.isEmpty && $0.scheduledRechecks.isEmpty }) else { return false }
+        return PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: area.conversationsURL)).isEmpty
+            && FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: area.conversationsURL)).isEmpty
     }
 
     private func enqueueDelta(_ delta: DataAreaDelta) {
@@ -1601,6 +1624,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         discovery listed: DataAreaDiscovery, progressive: Bool, allowCorruptionRetry: Bool, isScannerListing: Bool = true, dropsAbsent: Bool = true,
     ) -> ReconcileStats {
         guard !isStopped else { return ReconcileStats() }
+        state.withLock { $0.fullPasses += 1 }
         // A rebuild while the list is already shown is published once whole.
         let publishesMonths = progressive && !state.withLock { $0.initialDelivered }
         if isScannerListing { noteListed(listed.packages) }
@@ -1657,6 +1681,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
             try commit(pass, isLast: true)
             index.markRebuildCompleted()
+            if isScannerListing, dropsAbsent, discovery == listed, pass.keptOnDisk + pass.keptMadeHere + pass.keptUnchecked == 0,
+               !listed.packages.contains(where: \.hasUnresolvedConflicts)
+            {
+                state.withLock { $0.settledListing = listed }
+            }
 
             Logger.database.infoFile("[Index] reconcile pass completed (\(discovery.packages.count) packages, \(discovery.packages.count { !$0.isDownloaded }) not downloaded)")
 

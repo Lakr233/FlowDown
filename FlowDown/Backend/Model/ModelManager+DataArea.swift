@@ -135,6 +135,19 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// Whether adopting `result` would change nothing.
+    func holds(_ result: SmallFileLoadResult<CloudModelFile>, areaRootPath: String) -> Bool {
+        let files = Dictionary(
+            result.items.filter { !result.deletedIds.contains($0.objectId.lowercased()) }.map { ($0.objectId.lowercased(), $0) },
+            uniquingKeysWith: { $1 },
+        )
+        return state.withLock { s in
+            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.pendingWriteGeneration.isEmpty, s.localDeletedIds.isEmpty else { return false }
+            return s.files == files && s.remoteDeletedIds == result.deletedIds && s.unreadableFiles == result.unreadableFiles
+                && s.downloadingFiles == result.downloadingFiles
+        }
+    }
+
     func adoptLoad(_ result: SmallFileLoadResult<CloudModelFile>, areaRootPath: String) {
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
@@ -408,6 +421,19 @@ extension ModelManager {
             for: identifier,
             areaRootPath: area?.rootURL.standardizedFileURL.path,
         )
+    }
+
+    /// Whether the models published are what `result` and the Keychain say now: each key is read once, off the main thread.
+    func shows(_ result: SmallFileLoadResult<CloudModelFile>, for area: any DataArea) -> Bool {
+        guard cloudDataArea.holds(result, areaRootPath: area.rootURL.standardizedFileURL.path) else { return false }
+        let store = secretStore
+        let shown = Dictionary(cloudModels.value.map { ($0.objectId.lowercased(), $0) }, uniquingKeysWith: { $1 })
+        return result.items.allSatisfy { item in
+            let key = item.objectId.lowercased()
+            guard !result.deletedIds.contains(key) else { return true }
+            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: item), let model = shown[key] else { return false }
+            return CloudModelSecretSanitizer.restore(file: item, secret: store.readModelSecret(for: item.objectId), allowUnboundOrigin: false).model == model
+        }
     }
 
     /// Re-reads Keychain live on app foreground so newly synced secrets clear missing-key notices immediately.

@@ -24,6 +24,10 @@ class ConversationManager: NSObject {
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
     /// The conversations of a data area as their files describe them (`ConversationFileList`).
     let files = ConversationFileList()
+    /// The shortest time between two looks for missed changes of an app that stays in front.
+    private static let missedChangesInterval: TimeInterval = 60
+    private var lastMissedChangesCheck = Date.distantPast
+    private var wasInBackground = false
 
     override private init() {
         super.init()
@@ -33,10 +37,21 @@ class ConversationManager: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(applicationDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil,
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil,
+        )
     }
 
-    /// Nothing tells of files changed while the app was suspended.
-    @objc private func applicationDidBecomeActive() { checkForMissedConversationChanges() }
+    /// Nothing tells of files changed while the app was suspended. Every look goes through all conversations, and a window
+    /// becomes active far more often than the app was away.
+    @objc private func applicationDidBecomeActive() {
+        guard wasInBackground || Date().timeIntervalSince(lastMissedChangesCheck) >= Self.missedChangesInterval else { return }
+        wasInBackground = false
+        lastMissedChangesCheck = Date()
+        checkForMissedConversationChanges()
+    }
+
+    @objc private func applicationDidEnterBackground() { wasInBackground = true }
 
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
