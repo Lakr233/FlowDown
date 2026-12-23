@@ -826,8 +826,18 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         // Step 2 (Phase 1): Small files FIRST (`Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`).
         var itemIndex = 0
         let readBefore = fingerprint == nil ? nil : oldDatabaseRecord()
-        let shouldRunSmallFiles = !(configuration.skipSmallFilesWhenNoPullChanges && !result.legacyPullHadSmallFileChanges && state.smallFilesCompleted)
-            || readBefore?.readSmallFiles != fingerprint
+        // The first query reads the whole database file, which is for nothing when nothing in it is new. Only a run that found
+        // nothing in the old iCloud history either, and that the person did not ask for.
+        let mayLeaveUnread = fingerprint != nil && pulledDelta.isEmpty && !configuration.forceLegacyCloudPull
+            && !configuration.includeExhaustedRetries
+        let leavesSmallFilesUnread = mayLeaveUnread && state.smallFilesCompleted && readBefore?.readSmallFiles == fingerprint
+            && !state.hasRetriableSmallFileFailures(maxAutoRetryAttempts: configuration.maxAutoRetryAttempts)
+            && LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
+        let leavesConversationsUnread = mayLeaveUnread && state.conversationsCompleted && readBefore?.readConversations == fingerprint
+            && !state.failedItems.values.contains { $0.kind == .conversation && $0.attempts < configuration.maxAutoRetryAttempts }
+        let shouldRunSmallFiles = !leavesSmallFilesUnread
+            && (!(configuration.skipSmallFilesWhenNoPullChanges && !result.legacyPullHadSmallFileChanges && state.smallFilesCompleted)
+                || readBefore?.readSmallFiles != fingerprint)
         if shouldRunSmallFiles {
             let cloudModels = try source.mergedCloudModels()
             let mcpServers = try source.mergedMCPServers()
@@ -976,8 +986,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         }
 
         // Step 3 (Phase 2): Conversations newest-to-oldest in background, off main thread.
-        let summaries = try source.orderedConversationSummaries()
-        let modelLookup = try source.modelLookup()
+        let summaries: [LegacyConversationSummary] = try leavesConversationsUnread ? [] : source.orderedConversationSummaries()
+        let modelLookup: LegacyConversationConverter.ModelLookup = try leavesConversationsUnread ? { _ in nil } : source.modelLookup()
         // Listed once for the run: the packages it writes itself are at their computed paths.
         let packages = FDConvStore.PackageListing(root: area.conversationsURL)
         let totalConversations = summaries.count
@@ -1088,7 +1098,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             LegacyPullStage.discard(stageFolder)
         }
         result.state = state
-        if result.conversationsDeferredNotDownloaded == 0 {
+        if !leavesConversationsUnread, result.conversationsDeferredNotDownloaded == 0 {
             let isMoved = state.failedItems.isEmpty && result.conversationsFailed == 0 && result.smallFilesFailed == 0
                 && LocalSecretFailures.all(in: LocalSecretFailures.fileURL(for: area)).isEmpty
             noteOldDatabase(fingerprint) { record in
