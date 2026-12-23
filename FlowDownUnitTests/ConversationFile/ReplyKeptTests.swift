@@ -476,7 +476,6 @@ struct ReplyKeptTests {
 
     // MARK: The Longest Reply
 
-    // Today: 300 s for both, against 900 s.
     @Test
     func `a reply may stream as long as the app allows elsewhere`() {
         let configuration = KWWKPerRequestHTTPClient.configuration()
