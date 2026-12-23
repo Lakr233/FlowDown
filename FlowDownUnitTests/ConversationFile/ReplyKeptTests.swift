@@ -5,6 +5,7 @@ import Foundation
 import KWWKAgent
 import KWWKAI
 import OrderedCollections
+import os
 @testable import Storage
 import class Storage.Attachment
 import Testing
@@ -922,6 +923,167 @@ struct ReplyKeptTests {
         #expect(manager.conversations.value[id] == nil, "it is in the list after the next launch")
         manager.setRichEditorObject(identifier: id, nil)
     }
+
+    #if !targetEnvironment(macCatalyst)
+        /// What the test of a delete in Files saw, noted on the conversation's queue.
+        private final class FilesDelete: @unchecked Sendable {
+            var run: Task<Void, Never>?
+            var isUnderWay = false
+            var isRemoving = false
+            var nextPictureWaits = false
+            var nextPictureWasTried = false
+            var wasClosed = true
+        }
+
+        /// Waits until something is in line on a conversation's queue behind what runs there now. Nothing tells of it.
+        private static func waitForNext(on queue: DataAreaQueue) -> Bool {
+            let deadline = Date(timeIntervalSinceNow: 60)
+            while Date() < deadline {
+                if let work = work(on: queue), work > 1 { return true }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            return false
+        }
+
+        private static func work(on queue: DataAreaQueue) -> Int? {
+            (Mirror(reflecting: queue).descendant("pendingOperations") as? OSAllocatedUnfairLock<Int>)?.withLock { $0 }
+        }
+
+        /// The delete removes the file first and stops the send only then, on the main thread. The next picture is stored in
+        /// between.
+        @Test @MainActor
+        func `a conversation deleted in Files stays deleted when its next picture is stored before the send is stopped`() async throws {
+            let probe = DataAreaFiles.accessProbe
+            let device = try FilesRequestTests.Device("files-deleted-while-storing")
+            do { try await Self.deleteInFilesWhileStoring(device) } catch {
+                DataAreaFiles.accessProbe = probe
+                await device.finish()
+                throw error
+            }
+            DataAreaFiles.accessProbe = probe
+            await device.finish()
+        }
+
+        /// A conversation of `device` that is about to answer "Never sent.".
+        @MainActor
+        private static func conversation(on device: FilesRequestTests.Device) async throws -> (session: ConversationSession, engine: FDConvSession, script: Script, modelID: String) {
+            try await device.launch()
+            let model = CloudModel(
+                deviceId: Storage.deviceId, model_identifier: "gpt-4.1", endpoint: KWWKParity.endpoint, token: KWWKParity.token,
+                context: .medium_64k, capabilities: [.tool, .visual], response_format: .chatCompletions,
+            )
+            ModelManager.shared.insertCloudModel(model)
+            let conversation = ConversationManager.shared.createNewConversation {
+                $0.update(\.title, to: "Deleted")
+                $0.update(\.modelId, to: model.id)
+                $0.update(\.shouldAutoRename, to: false)
+            }
+            let session = ConversationSessionManager.shared.session(for: conversation.id)
+            await session.waitUntilOpen()
+            let engine = try #require(session.engine)
+            let script = Script([.stream(Script.text("Never sent."))])
+            engine.httpClient = script
+            session.models.chat = model.id
+            await device.settle()
+            return (session, engine, script, model.id)
+        }
+
+        private static func pictures(_ count: Int) -> [RichEditorView.Object.Attachment] {
+            (1 ... count).map { seed in
+                let data = FDConvGeneratedImageTests.png(seed)
+                return .init(type: .image, name: "\(seed).png", previewImage: data, imageRepresentation: data, textRepresentation: "", storageSuffix: UUID().uuidString)
+            }
+        }
+
+        @MainActor
+        private static func deleteInFilesWhileStoring(_ device: FilesRequestTests.Device) async throws {
+            let (session, engine, script, modelID) = try await conversation(on: device)
+            let id = session.id.lowercased()
+            let manager = ConversationManager.shared
+            let root = device.area.conversationsURL
+            let store = engine.store
+            let location = store.location
+            let package = store.packageURL
+            let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
+            let areaId = try #require(FilesCopyKeeper.shared.target?.areaId)
+            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
+            let requests = device.requests
+            let queue = DataAreaQueue.conversation(id)
+            // Only the send looks for the file from here on.
+            engine.watcher?.stop()
+            await DataAreaQueue.drainAllQueues()
+            try #require(F.exists(package) && !F.exists(marker) && work(on: queue) == 0)
+
+            let seen = FilesDelete()
+            let underWay = DispatchSemaphore(value: 0), removing = DispatchSemaphore(value: 0), tried = DispatchSemaphore(value: 0)
+            /// Looks once the next picture had its turn on the queue.
+            @Sendable func noteNextPicture(until deadline: Date) {
+                queue.enqueue {
+                    seen.nextPictureWasTried = location.isMissing || F.exists(package)
+                    guard !seen.nextPictureWasTried, Date() < deadline else {
+                        seen.wasClosed = store.isClosed
+                        tried.signal()
+                        return
+                    }
+                    noteNextPicture(until: deadline)
+                }
+            }
+            FilesRequestRunner.shared.setStepHookForTesting { step, _ in
+                if step == .begun { underWay.signal() }
+            }
+            DataAreaFiles.accessProbe = { url in
+                guard queue.isCurrent else { return }
+                if seen.run == nil, url.pathComponents.contains(ConversationFileFormat.attachmentsDirectoryName) {
+                    // The first picture is being stored. The delete is asked for and comes next: the send needs the main
+                    // thread to go on, which is held until the file is about to go.
+                    seen.run = Task.detached {
+                        let now = ConversationTimestamp.milliseconds(of: Date())
+                        try? requests.add(FilesRequest(areaId: areaId, createdMs: now, action: .deleteConversation, path: path, conversationId: id))
+                        await FilesRequestRunner.shared.run()
+                    }
+                    seen.isUnderWay = underWay.wait(timeout: .now() + 60) == .success
+                    DispatchQueue.main.async { _ = removing.wait(timeout: .now() + 60) }
+                } else if seen.run != nil, !seen.isRemoving, url.lastPathComponent == package.lastPathComponent {
+                    // The file is about to go. The next picture gets in line behind that, and the main thread is held before
+                    // the delete can ask for it.
+                    seen.isRemoving = true
+                    removing.signal()
+                    seen.nextPictureWaits = waitForNext(on: queue)
+                    DispatchQueue.main.async { _ = tried.wait(timeout: .now() + 90) }
+                    noteNextPicture(until: Date(timeIntervalSinceNow: 60))
+                }
+            }
+
+            let finished = ConvTest.Flag()
+            session.doInfere(modelID: modelID, inputObject: .init(text: "Look.", attachments: pictures(3), options: [.tools: .bool(false)])) { finished.value = true }
+            try await ConvTest.waitUntil(timeout: .seconds(180)) { finished.value }
+            await seen.run?.value
+            await DataAreaQueue.drainAllQueues()
+            await AppDataArea.mainTurns()
+            #expect(seen.isUnderWay && seen.isRemoving, "deleted while the first picture was being stored")
+            #expect(seen.nextPictureWaits && seen.nextPictureWasTried && !seen.wasClosed, "the next picture was stored after the file went and before the send was stopped")
+            await device.settle()
+
+            func check(_ when: String) {
+                #expect(!F.exists(package) && FDConvStore.packages(root: root).isEmpty, "\(when): the file is back")
+                let files = FileManager.default.enumerator(at: device.sandbox.folder, includingPropertiesForKeys: nil)?.compactMap { ($0 as? URL)?.path } ?? []
+                let left = files.filter { $0.contains(".fdconv") || $0.contains("/\(ConversationFileFormat.attachmentsDirectoryName)") }
+                #expect(left.isEmpty, "\(when): left behind: \(left)")
+                #expect(F.exists(marker), "\(when): the deletion marker is gone")
+                #expect(!F.exists(store.replyDraftURL), "\(when): a draft is left")
+                #expect(FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: root)).isEmpty, "\(when): still to be deleted")
+                #expect(requests.all().isEmpty, "\(when): the delete still waits")
+                #expect(manager.conversations.value[id] == nil, "\(when): it is in the list")
+                #expect(script.bodies.isEmpty, "\(when): it was sent")
+            }
+            check("after the send ended")
+            #expect(manager.getRichEditorObject(identifier: id)?.hasEmptyContent ?? true, "its message is in the composer")
+            await device.quit()
+            try await device.launch()
+            check("after the next launch")
+            manager.setRichEditorObject(identifier: id, nil)
+        }
+    #endif
 
     // MARK: The Longest Reply
 
