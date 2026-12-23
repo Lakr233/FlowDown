@@ -317,6 +317,8 @@ final class FDConvSession: @unchecked Sendable {
         var resendsLastMessage = false
         /// The records the send wrote, in order.
         var written: [String] = []
+        /// The message it writes, kept until then (`ConversationManager.keepUntilWritten`).
+        var unwrittenMessage: UUID?
 
         init(modelID: ModelManager.ModelIdentifier) { self.modelID = modelID }
 
@@ -2217,9 +2219,10 @@ final class FDConvSession: @unchecked Sendable {
         guard let session else { return }
         if DataAreaSwitchCoordinator.shared.isHoldingChats, !waitsForSwitch {
             // This session is closed by the switch: the send goes to the one after it.
-            let resending = resending
+            let resending = resending, message = keepUntilWritten(object, retrying: retrying)
             return DataAreaSwitchCoordinator.shared.whenChatsGoOn { [self] in
                 sendAfterSwitch(modelID: modelID, object: object, retrying: retrying, resending: resending, completion: completion)
+                ConversationManager.shared.forgetUnwrittenMessage(message)
             }
         }
         if let openError { return refuseSend(openError, object: object, retrying: retrying, completion: completion) }
@@ -2228,7 +2231,9 @@ final class FDConvSession: @unchecked Sendable {
         previous?.cancel()
         let sendId = UUID()
         latestSendId = sendId
+        let message = keepUntilWritten(object, retrying: retrying)
         session.currentTask = Task { @MainActor [weak self, weak session] in
+            defer { ConversationManager.shared.forgetUnwrittenMessage(message) }
             if let previous {
                 Logger.app.infoFile("[KWWK] a send in \(String(describing: session?.id)) waits for the one before it to stop")
                 await previous.value
@@ -2265,7 +2270,7 @@ final class FDConvSession: @unchecked Sendable {
                 ConversationSessionManager.shared.markSessionExecuting(conversationId)
                 session.showActivity()
                 notify()
-                await perform(modelID: modelID, object: object, retrying: retrying)
+                await perform(modelID: modelID, object: object, message: message, retrying: retrying)
             }
             // Only the last of the queue ends the session's task: a send followed by another, or by an action, leaves the
             // state to it, so Stop and "in progress" do not flicker in between (review item 10 of commit 7).
@@ -2276,6 +2281,11 @@ final class FDConvSession: @unchecked Sendable {
                 backgroundTask = .invalid
             }
         }
+    }
+
+    /// A message leaves its draft only once it is in the file. A retry sends nothing from the composer.
+    private func keepUntilWritten(_ object: RichEditorView.Object, retrying: String?) -> UUID? {
+        retrying == nil ? ConversationManager.shared.keepUntilWritten(object, to: conversationId) : nil
     }
 
     private func sendAfterSwitch(
@@ -2336,9 +2346,10 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     @MainActor
-    private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String?) async {
+    private func perform(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID?, retrying: String?) async {
         guard let session else { return }
         let turn = Turn(modelID: modelID)
+        turn.unwrittenMessage = message
         turn.parentId = store.activeLeafId
         turn.retrying = retrying
         let tree = store.tree
@@ -2695,6 +2706,7 @@ final class FDConvSession: @unchecked Sendable {
         do { try await store.appendWaitingForFile([record], keepingLastLineOnActiveBranch: false) } catch {
             throw UnsavedMessage(underlying: error)
         }
+        ConversationManager.shared.forgetUnwrittenMessage(turn.unwrittenMessage)
         turn.parentId = record.id
         turn.written.append(record.id)
         tail.append(row)

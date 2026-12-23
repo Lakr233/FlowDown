@@ -30,7 +30,9 @@ extension ChatView: RichEditorView.Delegate {
             completion(false)
             return
         }
-        guard let modelID = modelIdentifier(), !modelID.isEmpty else {
+        // The models are not there for a moment while the data area is switched. What is sent waits until they are.
+        let isSwitching = DataAreaSwitchCoordinator.shared.isHoldingChats
+        guard let modelID = isSwitching ? ModelManager.ModelIdentifier.defaultModelForConversation : modelIdentifier(), !modelID.isEmpty else {
             let hasNoModels = ModelManager.shared.localModels.value.isEmpty && ModelManager.shared.cloudModels.value.isEmpty
             if hasNoModels {
                 parentViewController?.presentSimpleAlert(title: "Error", message: "You need to add a model to use.", cancel: "Cancel", confirm: "Add Model") {

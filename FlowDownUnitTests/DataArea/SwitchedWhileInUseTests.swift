@@ -1,6 +1,7 @@
 import AppIntents
 @testable import ChatClientKit
 import Combine
+import ConfigurableKit
 @preconcurrency @testable import FlowDown
 import Foundation
 import KWWKAgent
@@ -8,6 +9,7 @@ import KWWKAI
 import os
 @testable import Storage
 import Testing
+import UIKit
 
 /// The data area is switched while conversations are in use: the iCloud Sync switch, and signing in to iCloud with it on.
 @Suite(.serialized, .globalAppState)
@@ -223,6 +225,107 @@ struct SwitchedWhileInUseTests {
                 await device.settle()
                 #expect(Self.messages(of: made.id, in: area) == ["Hello"])
                 #expect(device.titlesInApp == ["Bread", "Made meanwhile"])
+            }
+        }
+    }
+
+    /// What the next launch puts in the composer.
+    private final class StoredDrafts {
+        @TypedStorage(key: "wiki.qaq.conversation.editor.objects", defaultValue: [:])
+        var objects: [Conversation.ID: RichEditorView.Object]
+    }
+
+    /// The draft as it is on this device when the app is closed now, the text first.
+    @MainActor
+    private static func stored(_ id: Conversation.ID) async -> [String] {
+        await ConversationManager.shared.saveRichEditorObjectsNow()
+        guard let draft = StoredDrafts().objects[id], !draft.hasEmptyContent else { return [] }
+        return [draft.text] + draft.attachments.map(\.name)
+    }
+
+    /// Sent with the composer of a chat on the screen.
+    @MainActor
+    private static func withComposer(of id: Conversation.ID, modelID: ModelManager.ModelIdentifier, _ body: @MainActor (RichEditorView) async throws -> Void) async throws {
+        let original = ModelManager.ModelIdentifier.defaultModelForConversation
+        ModelManager.ModelIdentifier.defaultModelForConversation = modelID
+        defer {
+            ModelManager.ModelIdentifier.defaultModelForConversation = original
+            ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+        }
+        try await withAsyncWindow { _, controller in
+            let chatView = ChatView()
+            chatView.frame = controller.view.bounds
+            controller.view.addSubview(chatView)
+            chatView.use(conversation: id)
+            try await body(chatView.editor)
+        }
+    }
+
+    @MainActor
+    private static func submit(_ text: String, attachments: [RichEditorView.Object.Attachment] = [], with editor: RichEditorView) async throws {
+        editor.refill(withText: text, attachments: attachments)
+        editor.publishNewEditorStatus()
+        editor.submitValues()
+        try await ConvTest.waitUntil(timeout: .seconds(10)) { !editor.hasUnsentContent && editor.isUserInteractionEnabled }
+    }
+
+    @Test(arguments: [Switch.on, .signIn]) @MainActor
+    func `a message sent during a switch is in the composer again when the app is closed before it is over`(_ change: Switch) async throws {
+        try await Self.withDevice("closed-meanwhile", before: change) { device in
+            let modelID = await Self.makeModel(on: device)
+            let id = await Self.makeChat("Bread", on: device).id
+            try await Self.withoutRequests { runs in
+                try await Self.withComposer(of: id, modelID: modelID) { editor in
+                    let hold = Hold(at: device.placeAfterConversations)
+                    defer { hold.end() }
+                    let switching = Task { try await change.make(on: device) }
+                    try await hold.reached()
+
+                    let list = ConvTest.textAttachment()
+                    try await Self.submit("Sent meanwhile", attachments: [list], with: editor)
+                    #expect(await Self.stored(id) == ["Sent meanwhile", list.name])
+                    #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.hasEmptyContent != false, "the composer itself is empty")
+                    // Written since, and not sent.
+                    editor.refill(withText: "And this", attachments: [])
+                    editor.publishNewEditorStatus()
+                    #expect(await Self.stored(id) == ["Sent meanwhile\n\nAnd this", list.name])
+
+                    hold.end()
+                    let area = try await switching.value
+                    try? await ConvTest.waitUntil(timeout: .seconds(30)) { runs.all.count == 1 && ConversationSessionManager.shared.session(for: id).currentTask == nil }
+                    await device.settle()
+                    #expect(await Self.stored(id) == ["And this"], "the message was sent, and is not kept as well")
+                    #expect(Self.messages(of: id, in: area).count { $0.contains("Sent meanwhile") } == 1)
+                }
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `control, the draft of a message is gone once it is in its conversation, while the reply still runs`() async throws {
+        try await Self.withDevice("sent-as-ever", before: .off) { device in
+            let modelID = await Self.makeModel(on: device)
+            let id = await Self.makeChat("Bread", on: device).id
+            let area = try #require(FDConvDataArea.activeArea)
+            let runAgent = FDConvSession.runAgent
+            let isAnswered = ConvTest.Flag(), isAsked = ConvTest.Flag()
+            defer { (FDConvSession.runAgent, isAnswered.value) = (runAgent, true) }
+            FDConvSession.runAgent = { _ in
+                isAsked.value = true
+                while !isAnswered.value, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+            }
+            try await Self.withComposer(of: id, modelID: modelID) { editor in
+                editor.refill(withText: "Sent as ever", attachments: [])
+                editor.publishNewEditorStatus()
+                #expect(await Self.stored(id) == ["Sent as ever"])
+                try await Self.submit("Sent as ever", attachments: [ConvTest.textAttachment()], with: editor)
+                try await ConvTest.waitUntil(timeout: .seconds(15)) { isAsked.value }
+                #expect(await Self.stored(id) == [])
+                isAnswered.value = true
+                try await ConvTest.waitUntil(timeout: .seconds(15)) { ConversationSessionManager.shared.session(for: id).currentTask == nil }
+                await device.settle()
+                #expect(await Self.stored(id) == [])
+                #expect(Self.messages(of: id, in: area).filter { $0.contains("Sent as ever") } == ["Sent as ever"])
             }
         }
     }

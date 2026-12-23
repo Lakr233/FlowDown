@@ -16,10 +16,13 @@ class ConversationManager: NSObject {
     @TypedStorage(key: "wiki.qaq.conversation.editor.objects", defaultValue: [:])
     private var _temporaryEditorObjects: [Conversation.ID: RichEditorView.Object] { didSet { assert(!Thread.isMainThread) } }
     var temporaryEditorObjects: [Conversation.ID: RichEditorView.Object] = [:] {
-        didSet {
-            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
-            perform(#selector(saveObjects), with: nil, afterDelay: 1.0)
-        }
+        didSet { saveObjectsSoon() }
+    }
+    /// Messages that left the composer and are not in the file of their conversation yet: they may wait for a switch of the
+    /// data area, for that file to open, or for a reply to stop. Saved with the drafts, so they are in the composer again
+    /// when the app is closed before.
+    private var unwrittenMessages: [(id: UUID, conversation: Conversation.ID, object: RichEditorView.Object)] = [] {
+        didSet { saveObjectsSoon() }
     }
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
     /// The conversations of a data area as their files describe them (`ConversationFileList`).
@@ -58,7 +61,37 @@ class ConversationManager: NSObject {
 
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
-    func clearRichEditorObject() { temporaryEditorObjects.removeAll() }
+    func clearRichEditorObject() {
+        temporaryEditorObjects.removeAll()
+        unwrittenMessages.removeAll()
+    }
+
+    /// Until `forgetUnwrittenMessage` is called with what this returns. On the main thread.
+    func keepUntilWritten(_ object: RichEditorView.Object, to conversation: Conversation.ID) -> UUID {
+        let id = UUID()
+        unwrittenMessages.append((id, conversation, object))
+        return id
+    }
+
+    func forgetUnwrittenMessage(_ id: UUID?) {
+        guard let index = unwrittenMessages.firstIndex(where: { $0.id == id }) else { return }
+        unwrittenMessages.remove(at: index)
+    }
+
+    /// The drafts, each after the messages of its conversation that are not written yet.
+    private var objectsToSave: [Conversation.ID: RichEditorView.Object] {
+        unwrittenMessages.reversed().reduce(into: temporaryEditorObjects) { objects, message in
+            var object = message.object
+            // One that was put back in the composer is there already.
+            if let draft = objects[message.conversation] {
+                let known = Set(object.attachments.map(\.id))
+                object.attachments += draft.attachments.filter { !known.contains($0.id) }
+                if draft.text != object.text { object.text = [object.text, draft.text].filter { !$0.isEmpty }.joined(separator: "\n\n") }
+            }
+            objects[message.conversation] = object
+        }
+    }
+
     func message(within conv: Conversation.ID) -> [Message] {
         if let rows = ConversationArchive.dataAreaRows(for: conv) {
             return rows.messages
@@ -85,15 +118,20 @@ class ConversationManager: NSObject {
         Self.removeAllEditorObjectsPublisher.send(())
     }
 
+    private func saveObjectsSoon() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
+        perform(#selector(saveObjects), with: nil, afterDelay: 1.0)
+    }
+
     @objc private func saveObjects() {
-        let snapshot = temporaryEditorObjects
+        let snapshot = objectsToSave
         Task.detached { [weak self] in self?.persistTemporaryEditorObjects(snapshot, message: "saved") }
     }
 
     @MainActor
     func saveRichEditorObjectsNow() async {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
-        let snapshot = temporaryEditorObjects
+        let snapshot = objectsToSave
         await Task.detached { [weak self] in self?.persistTemporaryEditorObjects(snapshot, message: "flushed immediately") }.value
     }
 
@@ -101,7 +139,7 @@ class ConversationManager: NSObject {
     @MainActor
     func makeRichEditorObjectsSave() -> @Sendable () -> Void {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
-        let snapshot = temporaryEditorObjects
+        let snapshot = objectsToSave
         return { [weak self] in
             self?.persistTemporaryEditorObjects(snapshot, message: "saved before quitting")
             UserDefaults.standard.synchronize()
