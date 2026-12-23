@@ -202,14 +202,14 @@ extension ChatView: RichEditorView.Delegate {
             assertionFailure()
             return
         }
-        ConversationSessionManager.shared.session(for: id).models.chat = modelIdentifier ?? .availableDefaultModel
+        // A closed chat is not opened again for this: a new session takes the model itself.
+        ConversationSessionManager.shared.cachedSession(for: id)?.models.chat = modelIdentifier ?? .availableDefaultModel
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         perform(#selector(printModelInfomation), with: nil, afterDelay: 0.25)
     }
 
     @objc func printModelInfomation() {
-        guard let id = conversationIdentifier else { return }
-        let session = ConversationSessionManager.shared.session(for: id)
+        guard let id = conversationIdentifier, let session = ConversationSessionManager.shared.cachedSession(for: id) else { return }
         Logger.model.infoFile("offloaded model to session: \(id)")
         Logger.model.debugFile("chat: \(ModelManager.shared.modelName(identifier: session.models.chat))")
         Logger.model.debugFile("task: \(ModelManager.shared.modelName(identifier: session.models.auxiliary))")
