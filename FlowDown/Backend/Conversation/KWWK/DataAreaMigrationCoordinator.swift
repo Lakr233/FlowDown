@@ -1214,7 +1214,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             && (SyncSettings.isSyncEnabled || initialState.pendingLegacyCloudPull)
         state.withLock { s in
             s.showsLegacyCloudStep = showsLegacyCloud
-            s.legacyCloudPullDeferred = initialState.pendingLegacyCloudPull
+            s.legacyCloudPullDeferred = initialState.hasUnreadLegacyHistory
             s.isReimportMode = s.session?.isRequested == true
             s.updatedConversationCount = initialState.matchesAreaIdentity(area.identity) ? initialState.completedConversations.count : 0
         }
@@ -2358,15 +2358,15 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let smallFailed = failures.filter { $0.kind != .conversation }.count
         let convFailed = failures.filter { $0.kind == .conversation }.count
         let totalFailed = max(failures.count, s.latestProgress.failedCount)
-        let deferred = s.legacyCloudPullDeferred
-            || ((activeState?.pendingLegacyCloudPull ?? false) && !s.legacyPullSucceededThisRun)
+        let isPullPending = activeState?.pendingLegacyCloudPull == true && !s.legacyPullSucceededThisRun
+        let deferred = s.legacyCloudPullDeferred || isPullPending && activeState?.hasUnreadLegacyHistory == true
         let pullCompleted = s.legacyPullSucceededThisRun
-            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred && !goesOn)
+            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred && !isPullPending && !goesOn)
         return MigrationFlowSnapshot(
             progress: s.latestProgress,
             smallFilesCompleted: smallFilesDone,
             conversationsCompleted: conversationsDone,
-            showsLegacyCloudStep: s.showsLegacyCloudStep || s.isReimportMode || deferred,
+            showsLegacyCloudStep: s.showsLegacyCloudStep || s.isReimportMode || deferred || isPullPending,
             legacyCloudPullDeferred: deferred,
             legacyCloudPullCompleted: pullCompleted,
             // Not how many are done: that counts deleted ones, too, and those of earlier migrations.
@@ -2398,10 +2398,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
 private extension MigrationRunResult {
     /// Whether the page has to say that the old iCloud history is still to be read. It was, when files of this version only have
-    /// to be downloaded before all of it can be moved: that goes on by itself.
+    /// to be downloaded before all of it can be moved, or when some of it could not be: the page counts that on its own.
     var isHistoryDue: Bool {
-        let onlyWaits = legacyPullCompleted && state.itemsNotDownloaded?.isEmpty == false && state.failedItems.isEmpty
-        return state.pendingLegacyCloudPull && !onlyWaits
+        state.hasUnreadLegacyHistory && !(legacyPullCompleted && state.itemsNotDownloaded?.isEmpty == false)
     }
 }
 

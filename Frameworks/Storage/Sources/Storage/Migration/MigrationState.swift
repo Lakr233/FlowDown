@@ -232,6 +232,11 @@ public struct MigrationState: Codable, Equatable, Sendable {
         }
     }
 
+    /// Whether the old iCloud history is still to be read. It was, to its end, when only single items of it are left.
+    public var hasUnreadLegacyHistory: Bool {
+        pendingLegacyCloudPull && legacyPullBlockedItems?.isEmpty != false
+    }
+
     /// Whether something of the old database on this device waits for a download. What the old iCloud history has new is due with
     /// that, by `legacyPullBlockedItems`.
     public var hasDeviceItemsNotDownloaded: Bool {

@@ -365,6 +365,54 @@ struct MigrationSessionTests {
         }
     }
 
+    enum NotMoved: CaseIterable, Sendable {
+        case hereAndInICloud, onlyInICloud
+    }
+
+    /// The history was read to its end: that single chats could not be moved is no reason to say that it was skipped.
+    @Test(arguments: NotMoved.allCases) @MainActor
+    func `with a chat that cannot be moved the previous iCloud still says what it added, and the old data stays`(notMoved: NotMoved) async throws {
+        struct Broken: Error {}
+        try await SyncedDevice.with("session-not-moved-\(notMoved)", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            let id = notMoved == .onlyInICloud ? History.ids(1)[0] : OldAppData.chatIds[0]
+            if notMoved == .hereAndInICloud { try history.add(title: "From the other device", id: id) }
+            Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } }
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            let added = notMoved == .onlyInICloud ? String(localized: "2 conversations added") : String(localized: "3 conversations added")
+
+            // From the fourth launch on it is not tried again by itself.
+            for launch in 1 ... 5 {
+                if launch > 1 {
+                    let seen = Self.pages()
+                    await device.startAgain { Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } } }
+                    try await Self.waitUntilOver(device)
+                    #expect(!seen.all.contains { $0.historyStatus == .skippedOffline }, "launch \(launch)")
+                }
+                let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+                #expect(page.title == String(localized: "All Set"), "launch \(launch)")
+                #expect(page.steps.map(\.status) == [.completed, .warning(count: 1), .completed], "launch \(launch)")
+                #expect(page.steps.last?.result == added, "launch \(launch)")
+                #expect(page.actionBar.primaryAction == .retryFailedItems, "launch \(launch)")
+                try await Self.expectNoDeletion(device)
+            }
+            try #require(Self.coordinator.failedItems.value.map(\.attempts) == [3])
+
+            Self.coordinator.itemFailureHook = nil
+            let seen = Self.pages()
+            Self.coordinator.prepareForRetry(isReimport: false)
+            _ = try await Self.coordinator.retryFailedItems()
+            await device.settle()
+            #expect(!seen.all.contains { $0.historyStatus == .skippedOffline })
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.title == String(localized: "All Moved"))
+            #expect(page.steps.map(\.status) == [.completed, .completed, .completed])
+            #expect(page.steps.last?.result == String(localized: "3 conversations added"))
+            #expect(try Self.canDelete(device))
+        }
+    }
+
     @Test @MainActor
     func `Migrate Data takes over what the app could not finish, and Try Again brings back what is gone`() async throws {
         try await SyncedDevice.with("session-taken-over", puller: History.first, oldDatabase: OldAppData.seed) { device in
@@ -1423,16 +1471,24 @@ struct MigrationSessionTests {
 
     /// Everything the page is told from now on.
     @MainActor
-    private static func progress() -> Seen {
-        let seen = Seen()
+    private static func progress() -> Seen<MigrationProgress> {
+        let seen = Seen<MigrationProgress>()
         seen.watching = coordinator.progress.dropFirst().sink { update in seen.list.withLock { $0.append(update) } }
         return seen
     }
 
-    private final class Seen: @unchecked Sendable {
-        let list = OSAllocatedUnfairLock(initialState: [MigrationProgress]())
+    /// Everything the page shows from now on.
+    @MainActor
+    private static func pages() -> Seen<MigrationProgressViewState> {
+        let seen = Seen<MigrationProgressViewState>()
+        seen.watching = coordinator.uiSnapshot.dropFirst().sink { snapshot in seen.list.withLock { $0.append(.make(from: snapshot)) } }
+        return seen
+    }
+
+    private final class Seen<Value: Sendable>: @unchecked Sendable {
+        let list = OSAllocatedUnfairLock(initialState: [Value]())
         var watching: AnyCancellable?
-        var all: [MigrationProgress] { list.withLock { $0 } }
+        var all: [Value] { list.withLock { $0 } }
     }
 
     private static func expectNeverBack(_ updates: [MigrationProgress], sourceLocation: SourceLocation = #_sourceLocation) {
@@ -1599,4 +1655,9 @@ struct MigrationSessionTests {
             ).run()
         }
     }
+}
+
+private extension MigrationProgressViewState {
+    /// Of the row of the previous iCloud, if there is one.
+    var historyStatus: MigrationStepStatus? { steps.first { $0.kind == .legacyCloud }?.status }
 }
