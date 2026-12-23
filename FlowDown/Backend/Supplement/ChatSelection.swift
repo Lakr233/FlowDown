@@ -49,7 +49,7 @@ class ChatSelection {
     let selection: AnyPublisher<Selection, Never>
     private var cancellables = Set<AnyCancellable>()
 
-    private init() {
+    init() {
         selection = subject.delay(for: .milliseconds(1), scheduler: DispatchQueue.main).eraseToAnyPublisher()
         if ConversationManager.shared.isListingConversationFiles {
             // The 6.0 path in a data area (step 3): a conversation made there has no row, so the first one is known once

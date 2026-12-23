@@ -168,6 +168,14 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return Self.noOldDatabase
     }
 
+    /// Whether the old database has the conversation, but nothing of it belongs into `area` (`isOldDatabaseFinished`): it was
+    /// erased, or it is another account's. It is not made there then, neither from its rows nor empty.
+    func isLeftInOldDatabase(_ id: Conversation.ID, for area: any DataArea) -> Bool {
+        let database = AppEnvironment.current.legacyDatabase
+        guard database.hasLegacyDatabase, isOldDatabaseFinished(for: area) else { return false }
+        return (try? database.legacyConversationSnapshot(identifier: id)) != nil
+    }
+
     /// Whether the old database counts as moved while `area` is in use, whatever `migration.json` says: everything was
     /// erased, or it is the data of an iCloud account other than the one in use.
     func isOldDatabaseFinished(for area: (any DataArea)?) -> Bool {

@@ -1957,7 +1957,9 @@ extension ConversationManager {
                                 legacyReader: legacyDB,
                                 localModels: localModels,
                             )
-                            if outcome == .deleted || outcome == .readOnly {
+                            if outcome == .deleted || outcome == .readOnly
+                                || outcome == .notFoundInLegacyDB && DataAreaMigrationCoordinator.shared.isLeftInOldDatabase(conversationId, for: area)
+                            {
                                 fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
                                 fileList.removeOptimistic(conversationId)
                                 DispatchQueue.main.async { ConversationManager.shared.scanAll() }

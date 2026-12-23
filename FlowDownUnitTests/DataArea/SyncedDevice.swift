@@ -199,6 +199,39 @@ final class SyncedDevice {
         return try await settledArea()
     }
 
+    /// The app is closed and started again: the calls of `main.swift`, the selected chat opened by the first screen, then
+    /// `AppDelegate`. `beforeOpening` runs while the data area is not open yet. Returns the selected chat.
+    @discardableResult
+    func startAgain(beforeOpening: () -> Void = {}) async -> Conversation.ID? {
+        ChatSelection.shared.select(.none)
+        ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+        await DataAreaMigrationCoordinator.shared.resetForTesting()
+        await ConversationManager.shared.files.resetAndStopReconciler()
+        await SmallFilesCoordinator.shared.deactivate()
+        await DataAreaQueue.drainAllQueues()
+        FDConvDataArea.clearActiveArea()
+        legacyReader.close()
+        configureCoordinator()
+
+        ModelManager.shared.cloudModels.send(ModelManager.shared.scanCloudModels())
+        ConversationManager.shared.scanAll()
+        MCPService.shared.updateFromDatabase()
+        MCPService.shared.purgeOrphanedAuthorization()
+        MCPService.shared.purgeOrphanedEnabledStates()
+        let selection = ChatSelection()
+        if let id = selection.latestSelection.identifier { _ = ConversationSessionManager.shared.session(for: id) }
+        beforeOpening()
+        DataAreaMigrationCoordinator.shared.startAtLaunch()
+        await settle()
+        if let area = FDConvDataArea.activeArea { sandbox.track(area) }
+        let selected = selection.latestSelection.identifier
+        if let selected {
+            await ConversationSessionManager.shared.session(for: selected).waitUntilOpen()
+            await settle()
+        }
+        return selected
+    }
+
     /// The iCloud account is another one now (or none), as `.NSUbiquityIdentityDidChange` reports it.
     func changeAccount(container: URL?, token: Data?) async throws -> any DataArea {
         account.withLock { $0 = Account(container: container, token: token) }
