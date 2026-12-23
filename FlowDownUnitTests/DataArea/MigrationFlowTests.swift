@@ -812,6 +812,16 @@ struct MigrationFlowTests {
             "datenbank", "base de datos", "base de donn\u{00E9}es",
         ]
         let zhBrand = "\u{6D6E}\u{671B}"
+        // Since the page says that the data moves, these use that word in Chinese.
+        let movedInChinese: Set<String> = [
+            "All Set",
+            "Update Paused",
+            "Your original data is untouched. 1 item could not be updated and remains readable.",
+            "Your original data is untouched. %lld items could not be updated and remain readable.",
+            "The update paused before finishing. You can try again now.",
+            "Updating…",
+            "Retry Unupdated Items",
+        ]
 
         for lang in languages {
             let lprojPath = try #require(bundle.path(forResource: lang, ofType: "lproj"), "Missing \(lang).lproj")
@@ -828,7 +838,7 @@ struct MigrationFlowTests {
                 #expect(!translated.contains("\u{30FB}"), "Forbidden katakana middle dot in \(lang): \(translated)")
 
                 let lowered = translated.lowercased()
-                for jargon in forbiddenJargon {
+                for jargon in forbiddenJargon where !(movedInChinese.contains(key) && ["\u{8FC1}\u{79FB}", "\u{9077}\u{79FB}"].contains(jargon)) {
                     #expect(!lowered.contains(jargon), "Forbidden jargon '\(jargon)' in \(lang): \(translated)")
                 }
 

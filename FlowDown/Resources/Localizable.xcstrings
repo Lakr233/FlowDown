@@ -2451,49 +2451,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "All Set"
+            "value" : "Some Items Not Moved"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新完成"
+            "value" : "部分内容未能迁移"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新完成"
+            "value" : "部分內容未能遷移"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "準備完了"
+            "value" : "移行できなかった項目があります"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트 완료"
+            "value" : "일부 항목을 이전하지 못함"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fertig"
+            "value" : "Nicht alles übertragen"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Todo listo"
+            "value" : "Traslado incompleto"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tout est prêt"
+            "value" : "Transfert incomplet"
           }
         }
       }
@@ -21400,49 +21400,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Retry Unupdated Items"
+            "value" : "Retry Items Not Moved"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重试未更新项"
+            "value" : "重试未迁移项"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "重試未更新項目"
+            "value" : "重試未遷移項目"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未更新の項目を再試行"
+            "value" : "未移行の項目を再試行"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트되지 않은 항목 다시 시도"
+            "value" : "이전되지 않은 항목 다시 시도"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nicht aktualisierte Einträge wiederholen"
+            "value" : "Nicht übertragene Einträge wiederholen"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reintentar elementos no actualizados"
+            "value" : "Reintentar elementos no movidos"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Réessayer les éléments non mis à jour"
+            "value" : "Réessayer les éléments non transférés"
           }
         }
       }
@@ -21654,49 +21654,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The update paused before finishing. You can try again now."
+            "value" : "The move paused before finishing. You can try again now."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新尚未完成，你可以立即重试。"
+            "value" : "迁移尚未完成，你可以立即重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新尚未完成，你可以立即再試一次。"
+            "value" : "遷移尚未完成，你可以立即再試一次。"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新が完了する前に一時停止しました。今すぐ再試行できます。"
+            "value" : "移行が完了する前に一時停止しました。今すぐ再試行できます。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트가 완료되기 전에 일시 중단되었습니다. 지금 다시 시도할 수 있습니다."
+            "value" : "이전이 완료되기 전에 일시 중단되었습니다. 지금 다시 시도할 수 있습니다."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die Aktualisierung wurde vor dem Abschluss angehalten. Du kannst es jetzt erneut versuchen."
+            "value" : "Die Übertragung wurde vor dem Abschluss angehalten. Du kannst es jetzt erneut versuchen."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La actualización se pausó antes de terminar. Puedes intentarlo de nuevo ahora."
+            "value" : "El traslado se pausó antes de terminar. Puedes intentarlo de nuevo ahora."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La mise à jour s'est interrompue avant la fin. Vous pouvez réessayer maintenant."
+            "value" : "Le transfert s’est interrompu avant la fin. Vous pouvez réessayer maintenant."
           }
         }
       }
@@ -21896,49 +21896,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Update Paused"
+            "value" : "Move Paused"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新已暂停"
+            "value" : "迁移已暂停"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新已暫停"
+            "value" : "遷移已暫停"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新が一時停止されました"
+            "value" : "移行が一時停止されました"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트가 일시 중단됨"
+            "value" : "이전이 일시 중단됨"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktualisierung angehalten"
+            "value" : "Übertragung angehalten"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Actualización en pausa"
+            "value" : "Traslado en pausa"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mise à jour en pause"
+            "value" : "Transfert en pause"
           }
         }
       }
@@ -22208,49 +22208,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Updating…"
+            "value" : "Moving…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在更新…"
+            "value" : "正在迁移…"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在更新…"
+            "value" : "正在遷移…"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新中…"
+            "value" : "移行中…"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "업데이트 중…"
+            "value" : "이전 중…"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aktualisieren…"
+            "value" : "Wird übertragen…"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Actualizando…"
+            "value" : "Moviendo…"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mise à jour…"
+            "value" : "Transfert…"
           }
         }
       }
@@ -41586,7 +41586,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Some conversations are still downloading from iCloud. The update continues automatically once they are here."
+            "value" : "Some conversations are still downloading from iCloud. The move continues automatically once they are here."
           }
         },
         "zh-Hans" : {
@@ -41622,13 +41622,13 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Algunas conversaciones aún se están descargando de iCloud. La actualización continuará automáticamente cuando terminen."
+            "value" : "Algunas conversaciones aún se están descargando de iCloud. El traslado continuará automáticamente cuando terminen."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Certaines conversations sont encore en cours de téléchargement depuis iCloud. La mise à jour reprendra ensuite automatiquement."
+            "value" : "Certaines conversations sont encore en cours de téléchargement depuis iCloud. Le transfert reprendra ensuite automatiquement."
           }
         }
       }
@@ -54753,49 +54753,49 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your original data is untouched. %lld items could not be updated and remain readable."
+            "value" : "Your original data is untouched. %lld items could not be moved and remain readable."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有数据完好未动，有 %lld 项未能更新，仍可只读查看。"
+            "value" : "原有数据完好未动，有 %lld 项未能迁移，仍可只读查看。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有資料完好未動，有 %lld 筆項目未能更新，仍可唯讀檢視。"
+            "value" : "原有資料完好未動，有 %lld 筆項目未能遷移，仍可唯讀檢視。"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元のデータはそのまま残っています。%lld件の項目を更新できませんでしたが、閲覧は可能です。"
+            "value" : "元のデータはそのまま残っています。%lld件の項目を移行できませんでしたが、閲覧は可能です。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "기존 데이터는 그대로 유지됩니다. %lld개의 항목을 업데이트하지 못했지만 읽기 전용으로 볼 수 있습니다."
+            "value" : "기존 데이터는 그대로 유지됩니다. %lld개의 항목을 이전하지 못했지만 읽기 전용으로 볼 수 있습니다."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deine ursprünglichen Daten sind unverändert. %lld Einträge konnten nicht aktualisiert werden und bleiben lesbar."
+            "value" : "Deine ursprünglichen Daten sind unverändert. %lld Einträge konnten nicht übertragen werden und bleiben lesbar."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tus datos originales están intactos. %lld elementos no se pudieron actualizar y siguen disponibles para lectura."
+            "value" : "Tus datos originales están intactos. %lld elementos no se pudieron mover y siguen disponibles para lectura."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vos données d'origine sont intactes. %lld éléments n'ont pas pu être mis à jour et restent lisibles."
+            "value" : "Vos données d'origine sont intactes. %lld éléments n'ont pas pu être transférés et restent lisibles."
           }
         }
       }
@@ -54805,49 +54805,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deine ursprünglichen Daten sind unverändert. 1 Eintrag konnte nicht aktualisiert werden und bleibt lesbar."
+            "value" : "Deine ursprünglichen Daten sind unverändert. 1 Eintrag konnte nicht übertragen werden und bleibt lesbar."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your original data is untouched. 1 item could not be updated and remains readable."
+            "value" : "Your original data is untouched. 1 item could not be moved and remains readable."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tus datos originales están intactos. 1 elemento no se pudo actualizar y sigue disponible para lectura."
+            "value" : "Tus datos originales están intactos. 1 elemento no se pudo mover y sigue disponible para lectura."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vos données d'origine sont intactes. 1 élément n'a pas pu être mis à jour et reste lisible."
+            "value" : "Vos données d'origine sont intactes. 1 élément n'a pas pu être transféré et reste lisible."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "元のデータはそのまま残っています。1件の項目を更新できませんでしたが、閲覧は可能です。"
+            "value" : "元のデータはそのまま残っています。1件の項目を移行できませんでしたが、閲覧は可能です。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "기존 데이터는 그대로 유지됩니다. 1개의 항목을 업데이트하지 못했지만 읽기 전용으로 볼 수 있습니다."
+            "value" : "기존 데이터는 그대로 유지됩니다. 1개의 항목을 이전하지 못했지만 읽기 전용으로 볼 수 있습니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有数据完好未动，有 1 项未能更新，仍可只读查看。"
+            "value" : "原有数据完好未动，有 1 项未能迁移，仍可只读查看。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有資料完好未動，有 1 筆項目未能更新，仍可唯讀檢視。"
+            "value" : "原有資料完好未動，有 1 筆項目未能遷移，仍可唯讀檢視。"
           }
         }
       }

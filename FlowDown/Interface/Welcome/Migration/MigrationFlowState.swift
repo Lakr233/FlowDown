@@ -93,6 +93,8 @@ struct MigrationProgressViewState: Equatable, Sendable {
 
     var steps: [MigrationStepItem] { groups.flatMap(\.items) }
 
+    /// The keys "Update Paused", "All Set" and the like are from before the page said that the data moves; the catalog has what is
+    /// shown, also in English.
     static func make(from snapshot: MigrationFlowSnapshot, deletion: OldDataDeletion = .unavailable) -> MigrationProgressViewState {
         let phase = snapshot.progress.phase
         let totalFailed = max(snapshot.totalFailedCount, snapshot.progress.failedCount)

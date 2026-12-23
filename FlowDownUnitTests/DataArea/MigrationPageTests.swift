@@ -186,6 +186,37 @@ struct MigrationPageTests {
         #expect(subtitle { $0.isWaitingForDownload = false } == String(localized: "The update paused before finishing. You can try again now."))
     }
 
+    /// The page does not speak of an update here and of a move there, and is not finished with something missing.
+    @Test
+    func `in every language the paused and the failed page say that the data moves`() throws {
+        let short = ["Update Paused", "All Set", "Retry Unupdated Items", "Updating…"]
+        let sentences = [
+            "The update paused before finishing. You can try again now.",
+            "Some conversations are still downloading from iCloud. The update continues automatically once they are here.",
+            "Your original data is untouched. 1 item could not be updated and remains readable.",
+            "Your original data is untouched. %lld items could not be updated and remain readable.",
+        ]
+        let expected: [(language: String, update: [String], short: [String])] = [
+            ("en", ["updat"], ["Move Paused", "Some Items Not Moved", "Retry Items Not Moved", "Moving…"]),
+            ("zh-Hans", ["更新"], ["迁移已暂停", "部分内容未能迁移", "重试未迁移项", "正在迁移…"]),
+            ("zh-Hant", ["更新"], ["遷移已暫停", "部分內容未能遷移", "重試未遷移項目", "正在遷移…"]),
+            ("ja", ["更新"], ["移行が一時停止されました", "移行できなかった項目があります", "未移行の項目を再試行", "移行中…"]),
+            ("ko", ["업데이트"], ["이전이 일시 중단됨", "일부 항목을 이전하지 못함", "이전되지 않은 항목 다시 시도", "이전 중…"]),
+            ("de", ["aktualis"], ["Übertragung angehalten", "Nicht alles übertragen", "Nicht übertragene Einträge wiederholen", "Wird übertragen…"]),
+            ("fr", ["mise à jour", "mis à jour"], ["Transfert en pause", "Transfert incomplet", "Réessayer les éléments non transférés", "Transfert…"]),
+            ("es", ["actualiz"], ["Traslado en pausa", "Traslado incompleto", "Reintentar elementos no movidos", "Moviendo…"]),
+        ]
+        for (language, update, texts) in expected {
+            let path = try #require(Bundle(for: MainController.self).path(forResource: language, ofType: "lproj"))
+            let bundle = try #require(Bundle(path: path))
+            let localized = { (key: String) in bundle.localizedString(forKey: key, value: nil, table: nil) }
+            #expect(short.map(localized) == texts, "\(language)")
+            for text in sentences.map(localized) {
+                #expect(!update.contains { text.lowercased().contains($0) }, "\(language): \(text)")
+            }
+        }
+    }
+
     // MARK: The Page
 
     @MainActor
