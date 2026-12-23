@@ -2305,8 +2305,9 @@ final class FDConvSession: @unchecked Sendable {
         restoreComposer(with: object)
     }
 
-    /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went),
-    /// through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new message there stays.
+    /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went) or
+    /// still holds this message, through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new
+    /// message there stays, also one of attachments alone.
     private func restoreComposer(with object: RichEditorView.Object) {
         let id = conversationId
         DispatchQueue.main.async { [weak self] in
@@ -2315,8 +2316,11 @@ final class FDConvSession: @unchecked Sendable {
             guard let self, !isDeleted, ConversationManager.shared.conversation(identifier: id) != nil || isPackageMissing else {
                 return Logger.app.infoFile("[KWWK] the conversation was deleted; the message not sent is not put back")
             }
-            let current = ConversationManager.shared.getRichEditorObject(identifier: id)
-            guard (current?.hasEmptyContent ?? true) || current?.text == object.text else {
+            let current = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
+            let sentAttachments = Set(object.attachments.map(\.id))
+            guard current.text.isEmpty || current.text == object.text,
+                  current.attachments.allSatisfy({ sentAttachments.contains($0.id) })
+            else {
                 return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
             }
             ConversationManager.shared.setRichEditorObject(identifier: id, object)
