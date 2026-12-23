@@ -453,6 +453,83 @@ struct ReplyKeptTests {
         }
     }
 
+    /// The model says something, looks something up, and is stopped in the middle of its answer.
+    @Test @MainActor
+    func `the half of an answer is kept, not what was said before the tool ran, while nothing can be written`() async throws {
+        let call: [String: Any] = ["index": 0, "id": "call_1", "type": "function", "function": ["name": "lookup", "arguments": Self.tea] as [String: Any]]
+        let step = [
+            Script.chunk(["role": "assistant", "content": "Let me look that up."]), Script.chunk(["tool_calls": [call]]),
+            Script.chunk([:], finish: "tool_calls"), Script.done,
+        ]
+        let half = Script.Reply.held([Script.chunk(["role": "assistant", "content": "Tea is"])], then: [Script.chunk([:], finish: "stop"), Script.done])
+        try await Streaming.withDraftOnEveryUpdate {
+            try await S.run(tools: [PromptCacheTools.lookup], script: Script([.stream(step), half])) { h in
+                try await Self.withWriteFaults(h.conversation.id) { faults in
+                    faults.fail(next: .max)
+                    _ = h.send("What is tea?", tools: true)
+                    try await ConvTest.waitUntil(timeout: .seconds(60)) { h.rows.last == "assistant Tea is" }
+                    #expect(h.rows.contains("assistant Let me look that up."), "\(h.rows)")
+                    let streaming = try await Self.keptReply(h)
+                    #expect(streaming == "Tea is", "kept while the answer streams: \(streaming ?? "nothing")")
+
+                    h.session.cancelCurrentTask {}
+                    try await ConvTest.waitUntil(timeout: .seconds(60)) { h.session.currentTask == nil }
+                    h.script.release()
+                    let kept = try await Self.keptReply(h)
+                    #expect(kept == "Tea is", "kept after the stop: \(kept ?? "nothing")")
+
+                    faults.stop()
+                    await h.reopen()
+                    #expect(h.rows == ["user What is tea?", "assistant Tea is"], "opened again: \(h.rows)")
+                }
+            }
+        }
+    }
+
+    @Test
+    func `of the replies that are in no file the answer is kept, or else what there is`() throws {
+        func reply(_ id: String, _ stopReason: String) -> PIAssistantMessage {
+            PIAssistantMessage(content: [.text(PITextContent(text: id))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
+        }
+        func line(_ id: String, _ stopReason: String) throws -> ConversationLine {
+            try ConversationLine(encoding: ConversationEntry(
+                id: id, parentId: "u1", timestamp: ConversationTimestamp.string(milliseconds: F.creationMs), body: .message(.assistant(reply(id, stopReason))),
+            ))
+        }
+        let full = CocoaError(.fileWriteOutOfSpace)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("unwritten-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("draft.json")
+        func kept() throws -> String { try JSONDecoder().decode(FDConvStore.ReplyDraft.self, from: Data(contentsOf: url)).id }
+
+        let cases: [(replies: [(id: String, stopReason: String)], kept: String)] = [
+            ([("step", "toolUse")], "step"),
+            ([("step", "toolUse"), ("half", "aborted")], "half"),
+            ([("half", "aborted"), ("step", "toolUse")], "half"),
+            ([("whole", "stop"), ("half", "aborted")], "whole"),
+            ([("whole", "stop"), ("step", "toolUse")], "whole"),
+            ([("step", "toolUse"), ("whole", "stop")], "whole"),
+        ]
+        for (replies, expected) in cases {
+            let unwritten = UnwrittenRecords(conversationId: "c", draftURL: url)
+            for (id, stopReason) in replies {
+                try unwritten.add([line(id, stopReason)], error: full)
+                unwritten.keepReply()
+            }
+            #expect(try kept() == expected, "\(replies)")
+            try FileManager.default.removeItem(at: url)
+        }
+
+        // Something else that cannot be written meanwhile does not bring the step back.
+        let unwritten = UnwrittenRecords(conversationId: "c", draftURL: url)
+        try unwritten.add([line("step", "toolUse")], error: full)
+        unwritten.keepReply()
+        try unwritten.writeDraft(.init(parentId: "u1", id: "answer", interruptedId: nil, reply: reply("answer", "aborted")))
+        try unwritten.add([ConversationLine(encoding: ConvArea.user("u2", parent: "u1", ms: F.creationMs, text: "Next"))], error: full)
+        unwritten.keepReply()
+        #expect(try kept() == "answer")
+    }
+
     /// The app went to the background mid-reply, so its half is in the file; then nothing can be written any more.
     @Test @MainActor
     func `a finished reply kept beside the file replaces its half that is in the file`() async throws {

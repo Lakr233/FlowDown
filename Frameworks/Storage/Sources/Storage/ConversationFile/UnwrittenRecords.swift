@@ -5,7 +5,8 @@ import Foundation
 ///
 /// The reply draft stays while there are any: it may be all the disk has of a reply. The last finished reply among them is
 /// kept in it (`keepReply`), for the next open to write (`FDConvStore.recoverReplyDraft`). There is one draft file per
-/// conversation, so a reply still being received, or stopped, does not replace a finished one there.
+/// conversation, so a reply still being received, or stopped, does not replace a finished one there. What the model says
+/// as it calls a tool is no finished reply: the answer comes after it.
 ///
 /// Changed on the conversation's queue only, read on any thread.
 final class UnwrittenRecords: @unchecked Sendable {
@@ -103,12 +104,13 @@ final class UnwrittenRecords: @unchecked Sendable {
 
     // MARK: The Reply Draft
 
-    /// Keeps the last finished reply here in the draft, or the last stopped one when none finished, under the closest
-    /// record that is in the file. An error is no reply. The draft there stays when it holds that reply already (written as
-    /// the app went to the background, still being received), unless `always`, and when this one cannot be written.
+    /// Keeps the last finished reply here in the draft, or the last stopped one when none finished, or else the last step
+    /// that calls a tool, under the closest record that is in the file. An error is no reply. The draft there stays when it
+    /// holds that reply already (written as the app went to the background, still being received), unless `always`, when it
+    /// is of the answer being received after a tool step, and when this one cannot be written.
     func keepReply(always: Bool = false) {
-        let (lines, kept, drafted, interrupted, previousInterrupted) = lock.withLock {
-            (pending, keptReply, draftReply, draftInterrupted, draftPreviousInterrupted)
+        let (lines, kept, drafted, interrupted, previousInterrupted, isReceiving) = lock.withLock {
+            (pending, keptReply, draftReply, draftInterrupted, draftPreviousInterrupted, draftReply != nil && keptReply == nil && !owesDraftRemoval)
         }
         let replies = lines.reversed().compactMap { line -> (entry: ConversationEntry, reply: PIAssistantMessage)? in
             guard !line.isErased, let entry = try? line.entry(), case let .message(.assistant(reply)) = entry.body,
@@ -116,11 +118,14 @@ final class UnwrittenRecords: @unchecked Sendable {
             else { return nil }
             return (entry, reply)
         }
-        guard let (entry, reply) = replies.first(where: { $0.reply.stopReason != FDConvStore.interruptedStopReason }) ?? replies.first,
-              entry.id != kept, always || entry.id != interrupted
+        let unfinished = [FDConvStore.interruptedStopReason, FDConvStore.toolStepStopReason]
+        guard let (entry, reply) = replies.first(where: { !unfinished.contains($0.reply.stopReason) })
+            ?? replies.first(where: { $0.reply.stopReason == FDConvStore.interruptedStopReason }) ?? replies.first,
+            entry.id != kept, always || entry.id != interrupted
         else { return }
         // The draft of this same reply names its half that is in the file.
         let isDrafted = entry.id == drafted
+        guard isDrafted || !isReceiving || reply.stopReason != FDConvStore.toolStepStopReason else { return }
         let draft = FDConvStore.ReplyDraft(
             parentId: parentInFile(entry.parentId), id: entry.id, interruptedId: isDrafted ? interrupted : nil,
             previousInterruptedId: isDrafted ? previousInterrupted : nil, reply: reply, launchId: FDConvStore.orphanedLaunchId,
@@ -134,9 +139,14 @@ final class UnwrittenRecords: @unchecked Sendable {
         }
     }
 
-    /// Writes the draft of a reply being received, unless the draft there holds a finished one that is nowhere else.
+    /// Writes the draft of a reply being received, unless the draft there holds one that is nowhere else. A tool step gives
+    /// way to the answer after it.
     func writeDraft(_ draft: FDConvStore.ReplyDraft) throws {
-        let isTaken = lock.withLock { keptReply.map { kept in pending.contains { $0.id == kept && !$0.isErased } } ?? false }
+        let isTaken = lock.withLock {
+            keptReply.map { kept in
+                pending.contains { $0.id == kept && !$0.isErased && $0.json["message"]?["stopReason"]?.stringValue != FDConvStore.toolStepStopReason }
+            } ?? false
+        }
         guard !isTaken else { return }
         var draft = draft
         draft.parentId = parentInFile(draft.parentId)
