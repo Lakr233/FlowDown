@@ -66,11 +66,16 @@ public enum FilesRequestArchive {
         case missing(deletedAt: Int64?)
     }
 
-    /// Where the request's conversation is now: at its path, or wherever its id is.
-    public static func place(of request: FilesRequest, in area: any DataArea) -> Place {
-        DataAreaItems.withoutMaterializing {
+    /// The id of the request's conversation, when it is one: not the app's stand-in for one it has not downloaded yet.
+    public static func conversationId(of request: FilesRequest) -> String? {
+        request.conversationId.map { $0.lowercased() }.flatMap { ConversationDeletion.isValidMarkerConversationId($0) ? $0 : nil }
+    }
+
+    /// Where the request's conversation is now: at its path, or wherever its id is. Throws when that cannot be told now.
+    public static func place(of request: FilesRequest, in area: any DataArea) throws -> Place {
+        try DataAreaItems.withoutMaterializing {
             let root = area.conversationsURL
-            let id = request.conversationId?.lowercased()
+            let id = conversationId(of: request)
             func place(_ package: URL) -> Place? {
                 switch FDConvStore.packageStatus(of: package) {
                 case .missing: return nil
@@ -84,12 +89,13 @@ public enum FilesRequestArchive {
             if let place = place(root.appendingPathComponent(request.path, isDirectory: true)) { return place }
             guard let id else { return .missing(deletedAt: nil) }
             if let package = FDConvStore.existingPackage(conversationId: id, root: root), let place = place(package) { return place }
-            guard ConversationDeletion.isValidMarkerConversationId(id) else { return .missing(deletedAt: nil) }
             let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
-            return switch ConversationDeletion.marker(at: marker) {
-            case let .deletedAt(ms)?: .missing(deletedAt: ms)
-            case .notDownloaded?: .notDownloaded(marker)
-            case nil: .missing(deletedAt: nil)
+            switch ConversationDeletion.readMarker(at: marker) {
+            case let .deletedAt(ms): return .missing(deletedAt: ms)
+            case .notDownloaded: return .notDownloaded(marker)
+            case .none: return .missing(deletedAt: nil)
+            // As deleted, it would end changes that are kept nowhere else.
+            case .unreadable: throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: marker.path])
             }
         }
     }
@@ -97,13 +103,13 @@ public enum FilesRequestArchive {
     private static func edit(_ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void) throws -> Outcome {
         let (_, contents, editedId) = try FilesConversationChange.contents(ofPackage: payload)
         // Another one than in the edit after an import before it came back under a new id.
-        let id = request.conversationId?.lowercased() ?? editedId
+        let id = conversationId(of: request) ?? editedId
         return try DataAreaQueue.conversation(id).run("carry out an edit from Files") {
             var request = request
             request.conversationId = id
             let target: URL
             var isBack = false
-            switch place(of: request, in: area) {
+            switch try place(of: request, in: area) {
             case let .notDownloaded(url): return .waiting(url)
             case let .here(package): target = package
             case let .missing(deletedAt):
@@ -128,13 +134,13 @@ public enum FilesRequestArchive {
     private static func rename(_ request: FilesRequest, in area: any DataArea, _ mayWrite: () throws -> Void) throws -> Outcome {
         guard let title = request.name else { throw FilesChangeError.invalidDocument("a rename without a name") }
         let package: URL
-        switch place(of: request, in: area) {
+        switch try place(of: request, in: area) {
         case let .notDownloaded(url): return .waiting(url)
         case .missing(deletedAt: _?): return .superseded("the conversation was deleted")
         case .missing(deletedAt: nil): return .missing
         case let .here(url): package = url
         }
-        guard let id = request.conversationId?.lowercased() ?? FDConvStore.conversationId(ofPackage: package) else {
+        guard let id = conversationId(of: request) ?? FDConvStore.conversationId(ofPackage: package) else {
             throw FilesChangeError.invalidDocument("the conversation has no header")
         }
         return try DataAreaQueue.conversation(id).run("carry out a rename from Files") {
@@ -194,7 +200,12 @@ public enum FilesRequestArchive {
         if request.action == .deleteModel {
             if !isDeleted {
                 // It may have been changed since, on another device.
-                if area.status(of: url) == .notDownloaded { return .waiting(url) }
+                switch area.status(of: url) {
+                case .notDownloaded: return .waiting(url)
+                // Without a marker nothing says it is deleted. It may still come, and it may have been changed since.
+                case .missing: return .missing
+                case .downloaded: break
+                }
                 do {
                     if let modified = try existingModel(at: url)?.effectiveModifiedMs, modified > request.createdMs {
                         return .superseded("the model was changed after it was deleted in Files")
@@ -242,12 +253,12 @@ public enum FilesRequestArchive {
         return model
     }
 
-    /// Puts a key the file still holds into the Keychain, and binds a key that is bound to no server yet to the one in the
-    /// file as it is now. A change of the server in Files is then noticed, and the person is asked before the key goes there.
+    /// Puts a key the file still holds into the Keychain, and binds a key that is bound to no server yet to the ones in the
+    /// file as it is now. A change of the endpoint or the model list in Files is then noticed, and the person is asked before the key goes there.
     private static func keepKey(of model: CloudModelFile, id: String, in secretStore: SecretStore) throws {
         let stored = secretStore.readModelSecret(for: id)
         let hasKey = CloudModelSecretSanitizer.hasPlaintextSecrets(in: model)
-        guard hasKey || (stored != nil && stored?.boundEndpointOrigin == nil) else { return }
+        guard hasKey || (stored != nil && (stored?.boundEndpointOrigin == nil || stored?.boundModelListOrigin == nil)) else { return }
         let sanitized = CloudModelSecretSanitizer.sanitize(model, existingSecret: stored, isInAppEdit: false)
         if hasKey, sanitized.hasUnsanitizableContent || CloudModelSecretSanitizer.hasPlaintextSecrets(in: sanitized.file) {
             throw FilesChangeError.modelKeepsKey

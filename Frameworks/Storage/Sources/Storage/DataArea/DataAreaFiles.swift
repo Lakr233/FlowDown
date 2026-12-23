@@ -186,13 +186,15 @@ public final class DataAreaQueue: @unchecked Sendable {
 private final class WorkBox<T>: @unchecked Sendable {
     private var work: (() throws -> T)?
     private var outcome: Result<T, Error>?
+    /// The queue's thread knows nothing of the caller's, and what the caller can cancel most often waits there.
+    private let scope = CoordinationCanceller.scope
 
     init(_ work: @escaping () throws -> T) { self.work = work }
 
     func run() {
         guard let work else { return }
         self.work = nil
-        outcome = Result { try work() }
+        outcome = CoordinationCanceller.$scope.withValue(scope) { Result { try work() } }
     }
 
     func result() throws -> T {
@@ -307,6 +309,9 @@ public enum DataAreaFiles {
             throw DataAreaError.nestedCoordination(path: request.path)
         }
         let coordinator = NSFileCoordinator(filePresenter: filePresenter)
+        let scope = CoordinationCanceller.scope
+        try scope?.canceller.begin(coordinator)
+        defer { scope?.canceller.end(coordinator) }
         var result: Result<T, Error>?
         var coordinationError: NSError?
         func access(_ first: URL, _ second: URL) {
@@ -317,7 +322,10 @@ public enum DataAreaFiles {
             thread.threadDictionary[coordinatingKey] = true
             defer { thread.threadDictionary[coordinatingKey] = nil }
             if let delay = coordinationDelay { Thread.sleep(forTimeInterval: delay) }
-            result = Result { try body(first, second, coordinator) }
+            result = Result {
+                if request.writeDestination != nil { try scope?.mayWrite() }
+                return try body(first, second, coordinator)
+            }
         }
         switch request {
         case let .read(url, options):
@@ -330,6 +338,7 @@ public enum DataAreaFiles {
             coordinator.coordinate(writingItemAt: source, options: .forMoving, writingItemAt: destination, options: .forReplacing, error: &coordinationError) { access($0, $1) }
         }
         if let coordinationError {
+            if let scope, scope.canceller.isCancelled, result == nil { throw CancellationError() }
             if let destination = request.writeDestination {
                 DataAreaStorageQuotaTracker.shared.recordWriteError(coordinationError, for: destination)
             }

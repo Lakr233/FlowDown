@@ -18,13 +18,19 @@ final class FilesRequestRunner: @unchecked Sendable {
         var date: Date
         /// Whether what was changed later about the same item waits for it.
         var isBlocking = true
+        /// Its item was not there. When it comes the request does not wait for `date`.
+        var isMissing = false
     }
 
-    /// Taken back when what a run changes could come too late: a switch goes on without it, or the data is wiped.
+    /// Taken back when what a run changes could come too late: a switch goes on without it, or the data is wiped. What waits
+    /// for a file is ended then, so it does not hold up the conversation's queue, which both wait for.
     private final class Permit: Sendable {
-        private let taken = OSAllocatedUnfairLock(initialState: false)
-        var isTakenBack: Bool { taken.withLock { $0 } }
-        func takeBack() { taken.withLock { $0 = true } }
+        private let canceller = CoordinationCanceller()
+        var isTakenBack: Bool { canceller.isCancelled }
+        func takeBack() { canceller.cancel() }
+        func run<Value>(in area: any DataArea, _ work: () throws -> Value) throws -> Value {
+            try canceller.run(mayWrite: { try self.check(area) }, work)
+        }
         /// Asked right before each write.
         func check(_ area: any DataArea) throws {
             guard !isTakenBack, FDConvDataArea.isStillCurrent(area) else { throw CancellationError() }
@@ -140,7 +146,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                 let retry = state.withLockUnchecked { $0.retries[request.id] }
                 let isBlocked = !blocked.isDisjoint(with: request.itemKeys)
                 let isBehindFailed = !request.action.isDelete && !failing.isDisjoint(with: request.itemKeys)
-                guard !isBlocked, !isBehindFailed, retry.map({ $0.date <= Date() }) ?? true else {
+                guard !isBlocked, !isBehindFailed, retry.map({ $0.date <= Date() || $0.isMissing && hasCome(request, in: target.area) }) ?? true else {
                     if isBlocked { blocked.formUnion(request.itemKeys) }
                     if isBehindFailed || retry?.isBlocking ?? false { failing.formUnion(request.itemKeys) }
                     if let retry { nextLook = min(nextLook ?? retry.date, retry.date) }
@@ -168,7 +174,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                         let tries = retry?.delay ?? 0
                         guard tries >= 80, Date().timeIntervalSince1970 - Double(request.createdMs) / 1000 > Self.missingLifetime else {
                             // It may be on its way. A later change to the same item does not wait: an edit has all of it.
-                            let date = putOff(request, after: retry, isBlocking: false)
+                            let date = putOff(request, after: retry, isBlocking: false, isMissing: true)
                             nextLook = min(nextLook ?? date, date)
                             note("waits: its item is not there", request)
                             continue
@@ -184,6 +190,11 @@ final class FilesRequestRunner: @unchecked Sendable {
                     note("stopped, carried out later", request)
                     break
                 } catch {
+                    guard !permit.isTakenBack else {
+                        // Whatever it stopped at, it did not fail.
+                        note("stopped, carried out later", request)
+                        break
+                    }
                     let payload = target.requests.payloadURL(of: request)
                     if (try? await onQueue({ FilesRequestArchive.isHopeless(request, payload: payload) })) == true {
                         // It would never work, and everything after it for the same item would wait for ever.
@@ -215,11 +226,16 @@ final class FilesRequestRunner: @unchecked Sendable {
     /// How long a change to an item that is not there is kept.
     private static let missingLifetime: TimeInterval = 7 * 86400
 
-    private func putOff(_ request: FilesRequest, after retry: Retry?, isBlocking: Bool = true) -> Date {
+    private func putOff(_ request: FilesRequest, after retry: Retry?, isBlocking: Bool = true, isMissing: Bool = false) -> Date {
         let delay = min((retry?.delay ?? 2.5) * 2, 3600)
-        let next = Retry(delay: delay, date: Date().addingTimeInterval(delay), isBlocking: isBlocking)
+        let next = Retry(delay: delay, date: Date().addingTimeInterval(delay), isBlocking: isBlocking, isMissing: isMissing)
         state.withLockUnchecked { $0.retries[request.id] = next }
         return next.date
+    }
+
+    private func hasCome(_ request: FilesRequest, in area: any DataArea) -> Bool {
+        let folder = request.action.isModel ? area.modelsURL : area.conversationsURL
+        return DataAreaItems.status(of: folder.appendingPathComponent(request.path)) != .missing
     }
 
     private func isStillCurrent(_ area: any DataArea) async -> Bool {
@@ -274,10 +290,12 @@ final class FilesRequestRunner: @unchecked Sendable {
         if request.action == .deleteConversation { return try await delete(request, in: target.area, permit) }
         let outcome = try await onQueue { [self] in
             defer { state.withLockUnchecked { $0.afterWrite }?() }
-            return try FilesRequestArchive.carryOut(
-                request, payload: target.requests.payloadURL(of: request), in: target.area, secretStore: ModelManager.shared.secretStore,
-                mayWrite: { try permit.check(target.area) },
-            )
+            return try permit.run(in: target.area) {
+                try FilesRequestArchive.carryOut(
+                    request, payload: target.requests.payloadURL(of: request), in: target.area, secretStore: ModelManager.shared.secretStore,
+                    mayWrite: { try permit.check(target.area) },
+                )
+            }
         }
         switch outcome {
         case let .waiting(url):
@@ -306,15 +324,16 @@ final class FilesRequestRunner: @unchecked Sendable {
     /// deletes one that another still writes to.
     private func delete(_ request: FilesRequest, in area: any DataArea, _ permit: Permit) async throws -> Result {
         let root = area.conversationsURL
-        let (result, deleted) = try await onQueue { () throws -> (Result, (package: URL, id: String)?) in
+        let (result, deleted) = try await onQueue { try permit.run(in: area) { () throws -> (Result, (package: URL, id: String)?) in
             let package: URL
-            switch FilesRequestArchive.place(of: request, in: area) {
+            switch try FilesRequestArchive.place(of: request, in: area) {
             case let .notDownloaded(url): return (.waiting(url), nil)
-            // Also gone without a marker: there is nothing to delete.
-            case .missing: return (.done(path: nil, conversationId: nil), nil)
+            case .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
+            // Nothing says it is deleted: after signing in again, say, conversations come one by one.
+            case .missing(deletedAt: nil): return (.missing, nil)
             case let .here(url): package = url
             }
-            guard let id = request.conversationId?.lowercased() ?? FDConvStore.conversationId(ofPackage: package)?.lowercased(),
+            guard let id = FilesRequestArchive.conversationId(of: request) ?? FDConvStore.conversationId(ofPackage: package)?.lowercased(),
                   ConversationDeletion.isValidMarkerConversationId(id)
             else { return (.superseded("the conversation has no id to delete it by"), nil) }
             // The look and the delete are one step on the conversation's queue, where the app writes too.
@@ -331,7 +350,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                 try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: request.createdMs)
                 return (.done(path: nil, conversationId: nil), (package, id))
             }
-        }
+        } }
         guard let deleted else { return result }
         // Without a list yet (woken in the background) there is nothing to take it from.
         await MainActor.run {

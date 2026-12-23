@@ -310,9 +310,10 @@ enum FDConvDataArea {
                 let identity = try FilesAreaIdentity.resolve(state: result.state, folderName: folderName, local: directories.local)
                 areaId = identity.id
                 isOtherAccount = identity.replaced != nil
-                if isOtherAccount {
-                    let count = FilesRequestStore(containerURL: containerURL).removeAll(exceptFor: identity.id)
-                    Logger.app.infoFile("[FilesCopy] another iCloud account: \(count) changes from Files dropped")
+                // Each time, not only when the account changes: the app may have been stopped before they were gone.
+                if let areaId {
+                    let count = FilesRequestStore(containerURL: containerURL).removeAll(exceptFor: areaId)
+                    if isOtherAccount || count > 0 { Logger.app.infoFile("[FilesCopy] another iCloud account: \(count) changes from Files dropped") }
                 }
             } catch {
                 Logger.app.errorFile("[FilesCopy] no copy for Files, whose data it is cannot be kept: \(error)")

@@ -208,11 +208,14 @@ public struct FilesAreaIdentity: Codable, Equatable, Sendable {
 
     /// The id for the data area just opened (none for local data), and the one it replaces, when that was another account's.
     /// While sync is off or nobody is signed in the id waits: only another account ends it, so what the person did in
-    /// Files is not lost when iCloud is away for a while.
+    /// Files is not lost when iCloud is away for a while. Throws when the id is there and cannot be read now: with a new one,
+    /// what waits for the old one would never be carried out.
     public static func resolve(state: DataAreaState, folderName: String, local: URL) throws -> (id: String?, replaced: String?) {
         guard state.kind == .iCloud else { return (nil, nil) }
         let url = fileURL(local: local)
-        let known = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(FilesAreaIdentity.self, from: $0) }
+        let data: Data?
+        do { data = try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile { data = nil }
+        let known = data.flatMap { try? JSONDecoder().decode(FilesAreaIdentity.self, from: $0) }
         if var known, known.folderName == folderName, known.state.sameAccount(as: state) {
             if known.state != state {
                 known.state = state

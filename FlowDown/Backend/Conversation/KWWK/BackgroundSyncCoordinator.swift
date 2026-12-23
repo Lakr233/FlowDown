@@ -229,6 +229,13 @@ final class UIApplicationShortBackgroundTaskManager: ShortBackgroundTaskManaging
 /// - Processing runs a slightly larger bounded incremental pass + small-file requests + advances an unfinished
 ///   read-only legacy 5.x CloudKit catch-up pull if still pending.
 final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Sendable {
+    /// Called with the seconds it may take.
+    private let carryOutChangesFromFiles: @Sendable (TimeInterval) async -> Void
+
+    init(carryOutChangesFromFiles: @escaping @Sendable (TimeInterval) async -> Void = { await FilesRequestRunner.shared.run(waitingAtMost: $0) }) {
+        self.carryOutChangesFromFiles = carryOutChangesFromFiles
+    }
+
     func performWrapUp(
         pending: BackgroundSyncPendingWork,
         isCancelled: @escaping @Sendable () -> Bool,
@@ -293,6 +300,7 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             maxMarkerDownloadRequests: configuration.refreshMaxMarkerDownloadRequests,
             maxSmallFileDownloadRequests: configuration.refreshMaxSmallFileDownloadRequests,
             advanceLegacyPullTimeout: nil,
+            timeLimit: configuration.refreshTimeout,
             isCancelled: isCancelled,
         )
     }
@@ -307,6 +315,7 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
             maxMarkerDownloadRequests: configuration.processingMaxMarkerDownloadRequests,
             maxSmallFileDownloadRequests: configuration.processingMaxSmallFileDownloadRequests,
             advanceLegacyPullTimeout: configuration.processingLegacyPullTimeout,
+            timeLimit: configuration.processingTimeout,
             isCancelled: isCancelled,
         )
     }
@@ -317,11 +326,13 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
         maxMarkerDownloadRequests: Int,
         maxSmallFileDownloadRequests: Int,
         advanceLegacyPullTimeout: TimeInterval?,
+        timeLimit: TimeInterval,
         isCancelled: @escaping @Sendable () -> Bool,
     ) async -> BackgroundSyncPassResult {
         guard !isCancelled(), !Task.isCancelled else {
             return BackgroundSyncPassResult(cancelled: true, hasMoreWork: true)
         }
+        let started = ContinuousClock.now
 
         let resolvedArea: (any DataArea)? = await resolveActiveArea(isCancelled: isCancelled)
         guard !isCancelled(), !Task.isCancelled else {
@@ -335,9 +346,6 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
         }
 
         var output = BackgroundSyncPassResult()
-
-        // Changes made in Files while the app was not running, before the index is brought up to date.
-        await FilesRequestRunner.shared.run(waitingAtMost: 5)
 
         // 1. Bounded incremental conversation index update + one-shot download requests (never a full rebuild).
         let indexOutcome = await runBoundedIndexPass(
@@ -396,6 +404,10 @@ final class LiveBackgroundSyncPerformer: BackgroundSyncPerforming, @unchecked Se
                 legacyHasMoreWork = false
             }
         }
+
+        // 4. Changes made in Files while the app was not running, in the time sync left. Without any they wait for the next pass.
+        let left = min(5, timeLimit - 1 - (ContinuousClock.now - started) / .seconds(1))
+        if left >= 1, !isCancelled(), !Task.isCancelled { await carryOutChangesFromFiles(left) }
 
         if isCancelled() || Task.isCancelled {
             output.cancelled = true
