@@ -1215,6 +1215,73 @@ struct MigrationSessionTests {
         }
     }
 
+    enum NotHere: CaseIterable, Sendable {
+        case chat, chatChangedInHistory, model
+    }
+
+    private static let deviceDone = MigrationStepItem(
+        kind: .conversations, status: .completed,
+        result: String(format: String(localized: "Conversation Count (Migration Page)", defaultValue: "%lld"), OldAppData.chatIds.count),
+    )
+
+    @Test(arguments: NotHere.allCases) @MainActor
+    func `this device stays done while the old history is read and moved, also when something of it is not downloaded`(notHere: NotHere) async throws {
+        let explanation = String(localized: "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here.")
+        try await Self.with("stays-done-\(notHere)") { device, history in
+            if notHere == .model {
+                let area = try #require(FDConvDataArea.activeArea)
+                let file = SmallFileKind.model.fileURL(in: area, id: OldAppData.modelId)
+                try FileManager.default.removeItem(at: file)
+                _ = try F.placeholder(for: file)
+            } else {
+                _ = try Evicted(OldAppData.chatIds[0], device)
+            }
+            if notHere == .chatChangedInHistory { try history.add(title: "From the other device", id: OldAppData.chatIds[0]) }
+            history.hold("t1")
+            let local = device.sandbox.directories.local
+            let launch = Task { await device.startAgain { try? FileManager.default.removeItem(at: local) } }
+            try await history.waitUntilHeld("t1")
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            let reading = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(reading.steps[1] == Self.deviceDone)
+            #expect(reading.groups.last?.footer == explanation)
+            #expect(try !Self.canDelete(device))
+
+            let seen = Self.pages()
+            history.answer("t1")
+            _ = await launch.value
+            try await Self.waitUntilOver(device)
+            let moving = seen.all.filter { $0.title == String(localized: "Moving Your Data") }
+            #expect(seen.all.allSatisfy { $0.steps[1] == Self.deviceDone })
+            #expect(moving.allSatisfy { $0.groups.last?.footer == explanation })
+            // Only what the history has is counted, on its row.
+            let count = notHere == .chatChangedInHistory ? Self.chats + 1 : Self.chats
+            let counted = moving.compactMap(\.steps.last).filter { $0.fraction != nil }.map(\.status)
+            #expect(counted.last == .running(detail: "\(count) / \(count)"))
+            #expect(counted.allSatisfy { status in (0 ... count).contains { status == .running(detail: "\($0) / \(count)") } })
+            #expect(MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value).title == String(localized: "All Moved"))
+            try await Self.expectNoDeletion(device)
+        }
+    }
+
+    @Test @MainActor
+    func `this device stays done when moving the old history stops, also when a chat of it is not downloaded`() async throws {
+        struct Broken: Error {}
+        try await Self.with("stays-done-stopped") { device, _ in
+            _ = try Evicted(OldAppData.chatIds[0], device)
+            let local = device.sandbox.directories.local
+            await device.startAgain {
+                try? FileManager.default.removeItem(at: local)
+                Self.coordinator.beforeItemHook = { key, _ in if key.id == History.ids(1)[0] { throw Broken() } }
+            }
+            try await Self.waitUntilOver(device)
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.title == String(localized: "Update Paused"))
+            #expect(page.steps[1] == Self.deviceDone)
+            try await Self.expectNoDeletion(device)
+        }
+    }
+
     enum Waiting: CaseIterable, Sendable {
         case changedInHistory, unchanged, onlyInHistory
     }

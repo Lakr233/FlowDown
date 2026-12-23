@@ -73,8 +73,10 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     /// The same for `addedConversationCount`, and how many of those could not be moved.
     var addedConversationTotal: Int?
     var addedConversationFailedCount: Int
-    /// What is being moved came with the previous iCloud history; everything of this device was moved before.
+    /// What is being moved came with the previous iCloud history; everything of this device was gone through before.
     var isMovingPulledHistory: Bool
+    /// The conversations of this device are done for the page, also while `conversationsCompleted` waits for a download.
+    var isDeviceGoneThrough: Bool
     /// The person was asked to continue in this launch, and never used this version before.
     var isFirstUpgrade: Bool
 
@@ -100,6 +102,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         addedConversationTotal: Int? = nil,
         addedConversationFailedCount: Int = 0,
         isMovingPulledHistory: Bool = false,
+        isDeviceGoneThrough: Bool = false,
         isFirstUpgrade: Bool = false,
     ) {
         self.progress = progress
@@ -123,6 +126,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.addedConversationTotal = addedConversationTotal
         self.addedConversationFailedCount = addedConversationFailedCount
         self.isMovingPulledHistory = isMovingPulledHistory
+        self.isDeviceGoneThrough = isDeviceGoneThrough
         self.isFirstUpgrade = isFirstUpgrade
     }
 }
@@ -200,7 +204,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// True once the current run's legacy CloudKit pull finished successfully; its conversations and deletions are
         /// being (or have been) migrated by the same run.
         var legacyPullSucceededThisRun = false
-        /// Whether everything of this device was moved when that pull finished, so that only what it brought is left.
+        /// Whether everything of this device was gone through when that pull finished, so that only what it brought is left.
         var hadMovedDeviceAtPull = false
         /// The same, from before the pull until the run is over.
         var movesOnlyHistory = false
@@ -1563,9 +1567,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func runHistory(
         _ orchestrator: DataAreaMigrationOrchestrator, configuration: DataAreaMigrationOrchestrator.Configuration,
     ) async throws -> MigrationRunResult {
-        state.withLock { s in
-            s.movesOnlyHistory = s.activeMigrationState.map { $0.smallFilesCompleted && $0.conversationsCompleted } ?? false
-        }
+        // What of this device only waits for a download is gone through again, and nothing of it is new.
+        state.withLock { $0.movesOnlyHistory = true }
         var configuration = configuration
         configuration.endsWhenPullIsDeferred = true
         return try await orchestrator.run(configuration: configuration)
@@ -2343,7 +2346,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             case .completed:
                 s.legacyRecordsRead = 0
                 s.legacyPullSucceededThisRun = true
-                s.hadMovedDeviceAtPull = s.activeMigrationState.map { $0.smallFilesCompleted && $0.conversationsCompleted } ?? false
+                s.hadMovedDeviceAtPull = s.activeMigrationState.map { $0.smallFilesCompleted && $0.hasGoneThroughDevice } ?? false
                 s.legacyCloudPullDeferred = false
             case .deferred:
                 s.legacyPullSucceededThisRun = false
@@ -2384,9 +2387,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let matchesActiveArea = s.activeAreaIdentity.map { activeState?.matchesAreaIdentity($0) ?? false } ?? false
         // "Migrate Data" goes through it again, whatever an earlier migration did.
         let goesOn = s.session.map { $0.isRequested && !$0.isFinished } ?? false
+        let goesThroughDevice = goesOn && s.session?.lookedForLostConversations != true && !s.movesOnlyHistory
         let smallFilesDone = matchesActiveArea && (activeState?.smallFilesCompleted ?? false)
-        let conversationsDone = matchesActiveArea && (activeState?.conversationsCompleted ?? false)
-            && !(goesOn && s.session?.lookedForLostConversations != true && !s.movesOnlyHistory)
+        let conversationsDone = matchesActiveArea && (activeState?.conversationsCompleted ?? false) && !goesThroughDevice
         let failures = matchesActiveArea ? Array(activeState?.failedItems.values ?? [:].values) : []
         let smallFailed = failures.filter { $0.kind != .conversation }.count
         let failedConversations = failures.filter { $0.kind == .conversation }
@@ -2424,6 +2427,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             addedConversationFailedCount: failedInHistory,
             isMovingPulledHistory: s.latestProgress.isMigrating
                 && (s.movesOnlyHistory || s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull),
+            isDeviceGoneThrough: matchesActiveArea && activeState?.hasGoneThroughDevice == true && !goesThroughDevice,
             isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,
         )
     }

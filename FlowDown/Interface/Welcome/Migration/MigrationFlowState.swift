@@ -147,6 +147,10 @@ struct MigrationProgressViewState: Equatable, Sendable {
         snapshot.isUnfinished || snapshot.showsLegacyCloudStep && snapshot.legacyCloudPullDeferred && totalFailed == 0
     }
 
+    private static func isDeviceDone(_ snapshot: MigrationFlowSnapshot) -> Bool {
+        snapshot.conversationsCompleted || snapshot.isDeviceGoneThrough || snapshot.progress.phase == .completed
+    }
+
     // The numbers go up all the time: without grouping separators, like the counts with a bar.
 
     private static func deviceGroup(_ snapshot: MigrationFlowSnapshot) -> MigrationStepGroup {
@@ -164,9 +168,9 @@ struct MigrationProgressViewState: Equatable, Sendable {
         var conversations: MigrationStepItem
         if phase == .conversations, !snapshot.isMovingPulledHistory {
             conversations = counted(.conversations, snapshot.progress)
-        } else if snapshot.conversationsCompleted || phase == .completed, snapshot.conversationFailedCount > 0 {
+        } else if isDeviceDone(snapshot), snapshot.conversationFailedCount > 0 {
             conversations = failed(.conversations, snapshot.conversationFailedCount, of: snapshot.deviceConversationTotal)
-        } else if snapshot.conversationsCompleted || phase == .completed {
+        } else if isDeviceDone(snapshot) {
             conversations = MigrationStepItem(kind: .conversations, status: .completed)
             conversations.result = snapshot.deviceConversationCount.map { count in
                 count <= 0
@@ -230,7 +234,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
             item = MigrationStepItem(kind: .legacyCloud, status: .pending)
         }
         // It says that the conversations of this device are ready.
-        let explains = snapshot.conversationsCompleted && (phase == .pullingLegacyCloud || isMoving)
+        let explains = isDeviceDone(snapshot) && (phase == .pullingLegacyCloud || isMoving)
         return MigrationStepGroup(
             place: .previousCloud,
             items: [item],

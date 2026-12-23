@@ -246,6 +246,12 @@ public struct MigrationState: Codable, Equatable, Sendable {
         pendingLegacyCloudPull && legacyPullBlockedItems == nil
     }
 
+    /// Whether every conversation of this device was gone through. `conversationsCompleted` says more: that none of them waits for
+    /// a download.
+    public var hasGoneThroughDevice: Bool {
+        conversationsCompleted || deviceConversationCount != nil
+    }
+
     /// Whether something of the old database on this device waits for a download. What the old iCloud history has new is due with
     /// that, by `legacyPullBlockedItems`.
     public var hasDeviceItemsNotDownloaded: Bool {

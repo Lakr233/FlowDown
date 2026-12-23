@@ -1098,8 +1098,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let deleted = markedAsDeleted(summaries)
         // The earlier run for this device could not tell what is gone: this one cannot either, and what it reads is kept.
         let onlyInICloud = !configuration.restoresLostConversations ? [] : onlyPulled ? nil : shortIdsNotDownloaded()
-        // Nor do those deleted in 5.x, which only leave a marker.
-        let uncounted = deleted.union(summaries.filter(\.removed).map { $0.objectId.lowercased() })
+        // Nor do those deleted in 5.x, which only leave a marker, nor in a run for what was pulled those it has nothing for: they
+        // are gone through again only while something waits for a download.
+        let uncounted = deleted.union(summaries.filter {
+            $0.removed || configuration.onlyPulledConversations && !source.isConversationTouchedByPull($0.objectId)
+        }.map { $0.objectId.lowercased() })
         let totalConversations = summaries.count - uncounted.count
         var processedConversations = 0
         var written = LegacyWrittenConversations(stageFolder: cloudPullCompletedThisRun ? stageFolder : nil)
