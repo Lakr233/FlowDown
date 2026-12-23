@@ -37,8 +37,8 @@ final class MigrationFlow {
     static func present(from presenter: UIViewController, entry: Entry) -> MigrationFlow? {
         guard activeFlow?.container?.presentingViewController == nil else { return activeFlow }
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return nil }
-        // The old data is being deleted: the page only shows that.
-        if entry == .reimport, !OldDataDeletionRun.shared.isRunning {
+        // The old data is being deleted, or gone: the page only shows that.
+        if entry == .reimport, !OldDataDeletionRun.shared.isOnPage {
             DataAreaMigrationCoordinator.shared.openSession()
         }
         let flow = MigrationFlow(entry: entry)
@@ -133,6 +133,7 @@ final class MigrationFlow {
     /// The finishing button of the completed page. Every other way out only closes the page, and so does this one while
     /// something is still to come.
     func finish() {
+        OldDataDeletionRun.shared.endFinished()
         #if DEBUG
             if previewSnapshot != nil { return dismiss() }
         #endif

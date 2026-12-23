@@ -325,11 +325,20 @@ struct MigrationPageTests {
 
         // What went wrong is said once, on a page that is on the screen.
         #expect(OldDataDeletionRun.shared.hasFailed == !succeeds)
+        let isOver: @MainActor () -> Bool = { if case .none = OldDataDeletionRun.shared.phase.value { true } else { false } }
         try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: opened) { _, _ in
-            try await ConvTest.waitUntil(timeout: .seconds(5)) {
-                if case .none = OldDataDeletionRun.shared.phase.value { true } else { false }
-            }
+            guard !succeeds else { return try await Task.sleep(for: .milliseconds(200)) }
+            try await ConvTest.waitUntil(timeout: .seconds(5), isOver)
         }
+        guard succeeds else { return }
+        // That it is deleted stays there, on every page, until "Done" is tapped.
+        for _ in 1 ... 2 {
+            #expect(!isOver())
+            #expect(Self.texts(in: Self.makePage().tableView).contains(String(localized: "Deleted")))
+        }
+        opened.actionBar.primaryButton.sendActions(for: .touchUpInside)
+        #expect(isOver())
+        #expect(Self.makePage().currentViewState.deletion != .done)
     }
 
     @Test @MainActor

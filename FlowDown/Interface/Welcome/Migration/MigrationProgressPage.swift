@@ -378,17 +378,12 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         DispatchQueue.main.async { [weak self] in self?.noteDeletionShown() }
     }
 
-    /// What came of it is there once, for a page the person sees.
+    /// What went wrong is said once, on a page the person sees.
     private func noteDeletionShown() {
-        guard viewIfLoaded?.window != nil else { return }
         let phase = OldDataDeletionRun.shared.phase
-        switch phase.value {
-        case .none, .running: break
-        case .done: phase.send(.none)
-        case let .failed(error):
-            phase.send(.none)
-            Indicator.present(error, on: self)
-        }
+        guard viewIfLoaded?.window != nil, case let .failed(error) = phase.value else { return }
+        phase.send(.none)
+        Indicator.present(error, on: self)
     }
 
     private var liveSnapshot: MigrationFlowSnapshot {

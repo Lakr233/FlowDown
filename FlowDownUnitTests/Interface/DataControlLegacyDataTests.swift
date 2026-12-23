@@ -603,7 +603,12 @@ struct DataControlLegacyDataTests {
         #expect(controller.reimportICloudContainer?.isHidden == false)
         await deletion.value
         #expect(controller.deleteLegacyDataContainer?.isHidden == succeeds)
+        // Until "Done" is tapped there, that page says that it is deleted.
+        #expect(controller.reimportICloudContainer?.isHidden == false)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == false)
+        MigrationFlow(entry: .reimport).finish()
         #expect(controller.reimportICloudContainer?.isHidden == succeeds)
+        #expect(controller.legacyDataHeaderContainer?.isHidden == succeeds)
         if !succeeds {
             #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Some old data could not be deleted. Tap to try again."))
         }

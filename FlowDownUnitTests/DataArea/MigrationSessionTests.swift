@@ -218,6 +218,24 @@ struct MigrationSessionTests {
     }
 
     @Test @MainActor
+    func `opened after the old data was deleted the page only says so, and nothing starts`() async throws {
+        try await Self.with("open-deleted") { device, history in
+            let deletion = OldDataDeletionRun.shared
+            defer { deletion.phase.send(.none) }
+            await deletion.start({})?.value
+            try await withAsyncWindow { _, settings in
+                let flow = try #require(MigrationFlow.present(from: settings, entry: .reimport))
+                await device.settle()
+                #expect(Self.coordinator.currentSession == nil)
+                #expect(history.takeRequests().isEmpty)
+                #expect(((settings.presentedViewController as? UINavigationController)?.topViewController as? MigrationProgressPage)?.currentViewState.deletion == .done)
+                flow.finish()
+            }
+            #expect({ if case .none = deletion.phase.value { true } else { false } }())
+        }
+    }
+
+    @Test @MainActor
     func `Delete Old Data is not there before Migrate Data is over, and deletes nothing`() async throws {
         try await Self.with("deletion-too-early") { device, history in
             _ = try Evicted(OldAppData.chatIds[0], device)

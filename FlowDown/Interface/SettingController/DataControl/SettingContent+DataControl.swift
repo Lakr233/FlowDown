@@ -448,10 +448,11 @@ extension SettingController.SettingContent {
         }
 
         /// Shows "Migrate Data" until old data has been deleted, and "Delete Old Data" only once the upgrade has
-        /// fully finished with nothing failed. While the migration page deletes, that page is behind "Migrate Data".
+        /// fully finished with nothing failed. While the migration page deletes, and until it was ended after that, it is behind
+        /// "Migrate Data".
         func applyLegacyDataRows(_ snapshot: MigrationFlowSnapshot) {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
-            var showMigrate = !deleted
+            var showMigrate = !deleted || OldDataDeletionRun.shared.isOnPage
             let persisted = persistedMigrationProvider()
             var showDelete = LegacyDataCleanup.canDelete(
                 snapshot, persisted: persisted, hasLegacyDatabase: hasLegacyDatabaseProvider(),

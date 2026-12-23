@@ -13,12 +13,19 @@ final class OldDataDeletionRun {
         case failed(any Error)
     }
 
-    /// `done` and `failed` until a page has shown them.
+    /// `failed` until a page has said so, `done` until that page was ended with its button.
     let phase = CurrentValueSubject<Phase, Never>(.none)
     /// Whether the last one failed, also after a page has said so.
     private(set) var hasFailed = false
 
     var isRunning: Bool { if case .running = phase.value { true } else { false } }
+    /// Whether the page behind "Migrate Data" is about this, also when the old data is gone.
+    var isOnPage: Bool {
+        switch phase.value {
+        case .running, .done: true
+        case .none, .failed: false
+        }
+    }
 
     private init() {}
 
@@ -27,6 +34,11 @@ final class OldDataDeletionRun {
         guard !isRunning else { return }
         hasFailed = false
         phase.send(.none)
+    }
+
+    /// The finishing button of the page.
+    func endFinished() {
+        if case .done = phase.value { phase.send(.none) }
     }
 
     /// Nil while one runs.
