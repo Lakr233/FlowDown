@@ -21062,13 +21062,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "旧版 iCloud 历史记录还没读完，在“维护选项”里点“迁移数据”可以继续。"
+            "value" : "旧版 iCloud 历史记录尚未读取完毕。如需继续，请在“维护选项”中选择“迁移数据”。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "舊版 iCloud 歷史記錄還沒讀完，在「維護選項」裡點「遷移資料」可以繼續。"
+            "value" : "舊版 iCloud 歷史記錄尚未讀取完畢。如需繼續，請在「維護選項」中選擇「遷移資料」。"
           }
         }
       }
@@ -41650,13 +41650,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "有些对话还在从 iCloud 下载，下载完会自动继续。"
+            "value" : "部分对话仍在从 iCloud 下载，下载完成后将自动继续。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "有些對話還在從 iCloud 下載，下載完會自動繼續。"
+            "value" : "部分對話仍在從 iCloud 下載，下載完成後將自動繼續。"
           }
         },
         "ja" : {
@@ -54817,13 +54817,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有数据完好未动，有 %lld 项未能迁移，仍可只读查看。"
+            "value" : "原有数据未被修改，有 %lld 项未能迁移，仍可以只读方式查看。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有資料完好未動，有 %lld 筆項目未能遷移，仍可唯讀檢視。"
+            "value" : "原有資料未被修改，有 %lld 個項目未能遷移，仍可以唯讀方式檢視。"
           }
         },
         "ja" : {
@@ -54899,13 +54899,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有数据完好未动，有 1 项未能迁移，仍可只读查看。"
+            "value" : "原有数据未被修改，有 1 项未能迁移，仍可以只读方式查看。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "原有資料完好未動，有 1 筆項目未能遷移，仍可唯讀檢視。"
+            "value" : "原有資料未被修改，有 1 個項目未能遷移，仍可以唯讀方式檢視。"
           }
         }
       }
@@ -73037,13 +73037,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这些内容仍保存在这台设备上，只是暂时不会显示。浮望会自动再试。"
+            "value" : "这些内容仍保存在这台设备上，但暂时不会显示。浮望将自动重试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這些內容仍儲存在這台裝置上，只是暫時不會顯示。浮望會自動再試。"
+            "value" : "這些內容仍儲存在這台裝置上，但暫時不會顯示。浮望將自動重試。"
           }
         },
         "ja" : {
@@ -75931,13 +75931,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未能读取“%@”，它可能是某个旧对话，所以没有删除旧版数据。请稍后再试。如果还是读不出来，而你也不需要这个文件，可以在“文件”App 中删除它。"
+            "value" : "未能读取“%@”。该文件可能是某个旧对话，因此未删除旧版数据。请稍后再试。如果仍然无法读取，且你不再需要此文件，可以在“文件”App 中将其删除。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "無法讀取「%@」，它可能是某個舊對話，所以沒有刪除舊版資料。請稍後再試。如果還是讀不出來，而你也不需要這個檔案，可以在「檔案」App 中刪除它。"
+            "value" : "無法讀取「%@」。該檔案可能是某個舊對話，因此未刪除舊版資料。請稍後再試。如果仍然無法讀取，且你不再需要此檔案，可以在「檔案」App 中將其刪除。"
           }
         },
         "ja" : {
@@ -75983,13 +75983,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未能读取“%@”，它可能是某个旧对话，所以没有删除旧版数据。请稍后再试。"
+            "value" : "未能读取“%@”。该文件可能是某个旧对话，因此未删除旧版数据。请稍后再试。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "無法讀取「%@」，它可能是某個舊對話，所以沒有刪除舊版資料。請稍後再試。"
+            "value" : "無法讀取「%@」。該檔案可能是某個舊對話，因此未刪除舊版資料。請稍後再試。"
           }
         },
         "ja" : {
@@ -77677,13 +77677,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "补上 %lld 个对话"
+            "value" : "新增 %lld 个对话"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "補上 %lld 個對話"
+            "value" : "新增 %lld 個對話"
           }
         }
       }
@@ -77781,13 +77781,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另外 %lld 个你已经删掉，没有再迁。"
+            "value" : "另有 %lld 个对话已由你删除，未再次迁移。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另外 %lld 個你已經刪掉，沒有再遷。"
+            "value" : "另有 %lld 個對話已由你刪除，未再次遷移。"
           }
         }
       }
@@ -77833,13 +77833,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "补上 1 个对话"
+            "value" : "新增 1 个对话"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "補上 1 個對話"
+            "value" : "新增 1 個對話"
           }
         }
       }
@@ -77937,13 +77937,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另外 1 个你已经删掉，没有再迁。"
+            "value" : "另有 1 个对话已由你删除，未再次迁移。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另外 1 個你已經刪掉，沒有再遷。"
+            "value" : "另有 1 個對話已由你刪除，未再次遷移。"
           }
         }
       }
@@ -78093,13 +78093,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "旧版浮望的数据会转成新格式，\n原来的数据不会改动。"
+            "value" : "旧版浮望的数据将转换为新格式，\n原有数据将不会被修改。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "舊版浮望的資料會轉成新格式，\n原來的資料不會更動。"
+            "value" : "舊版浮望的資料將轉換為新格式，\n原有資料將不會被修改。"
           }
         }
       }
@@ -78145,13 +78145,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "旧版浮望留在这台设备和 iCloud 里的数据。不删也不影响使用，以后可以在维护选项里删。"
+            "value" : "旧版浮望保存在这台设备和 iCloud 中的数据。保留不影响使用，之后也可以在“维护选项”中删除。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "舊版浮望留在這台裝置和 iCloud 裡的資料。不刪也不影響使用，以後可以在維護選項裡刪。"
+            "value" : "舊版浮望儲存在這台裝置和 iCloud 中的資料。保留不影響使用，之後也可以在「維護選項」中刪除。"
           }
         }
       }
@@ -78301,13 +78301,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "旧版浮望的数据都在新版里了。"
+            "value" : "旧版浮望的数据已全部迁移至新版本。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "舊版浮望的資料都在新版裡了。"
+            "value" : "舊版浮望的資料已全部遷移至新版本。"
           }
         }
       }
@@ -78457,13 +78457,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没有新的"
+            "value" : "没有新增对话"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "沒有新的"
+            "value" : "沒有新增對話"
           }
         }
       }
@@ -78509,13 +78509,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没有要迁的"
+            "value" : "无需迁移"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "沒有要遷的"
+            "value" : "無需遷移"
           }
         }
       }
@@ -78561,13 +78561,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在补上其他设备的旧对话，要多久取决于网络和历史有多少。这台设备的对话已经可以用了，不用在这里等。"
+            "value" : "正在添加其他设备上的旧对话，所需时间取决于网络状况和历史记录的数量。这台设备上的对话已可使用，无需在此等待。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在補上其他裝置的舊對話，要多久取決於網路和歷史有多少。這台裝置的對話已經可以用了，不用在這裡等。"
+            "value" : "正在加入其他裝置上的舊對話，所需時間取決於網路狀況和歷史記錄的數量。這台裝置上的對話已可使用，無需在此等待。"
           }
         }
       }
