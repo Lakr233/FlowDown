@@ -146,7 +146,8 @@ final class FilesRequestRunner: @unchecked Sendable {
                 let retry = state.withLockUnchecked { $0.retries[request.id] }
                 let isBlocked = !blocked.isDisjoint(with: request.itemKeys)
                 let isBehindFailed = !request.action.isDelete && !failing.isDisjoint(with: request.itemKeys)
-                guard !isBlocked, !isBehindFailed, retry.map({ $0.date <= Date() || $0.isMissing && hasCome(request, in: target.area) }) ?? true else {
+                // `!(a < b)`, not `<=`: see Date+BackDeployedComparison.swift.
+                guard !isBlocked, !isBehindFailed, retry.map({ !(Date() < $0.date) || $0.isMissing && hasCome(request, in: target.area) }) ?? true else {
                     if isBlocked { blocked.formUnion(request.itemKeys) }
                     if isBehindFailed || retry?.isBlocking ?? false { failing.formUnion(request.itemKeys) }
                     if let retry { nextLook = min(nextLook ?? retry.date, retry.date) }

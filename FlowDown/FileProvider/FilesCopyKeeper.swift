@@ -208,7 +208,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
             queue.async { [self] in
                 state.withLockUnchecked { s in
                     let soon = Date().addingTimeInterval(s.itemInterval)
-                    for (path, date) in s.later where !path.isEmpty && date <= soon {
+                    // `!(a < b)`, not `<=`, for dates in this file: see Date+BackDeployedComparison.swift.
+                    for (path, date) in s.later where !path.isEmpty && !(soon < date) {
                         s.later[path] = nil
                         s.paths.insert(path)
                     }
@@ -228,8 +229,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
             guard number == nil || number == s.lookNumber, !s.isPaused else { return (nil, [], false, false, s.list) }
             s.due = nil
             let now = Date()
-            if let date = s.everythingAt, date <= now { s.looksAtEverything = true }
-            for (path, date) in s.later where date <= now || s.looksAtEverything {
+            if let date = s.everythingAt, !(now < date) { s.looksAtEverything = true }
+            for (path, date) in s.later where !(now < date) || s.looksAtEverything {
                 s.later[path] = nil
                 if path.isEmpty { s.looksAtModels = true } else { s.paths.insert(path) }
             }
