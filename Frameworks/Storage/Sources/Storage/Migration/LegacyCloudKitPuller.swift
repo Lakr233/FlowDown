@@ -417,8 +417,8 @@ public enum LegacyCloudKitRecordDecoder {
         guard !SyncSettings.retiredTables.contains(tableName) else { return }
         let payloadFile = record.payloadFile.flatMap { payloadFolder?.appendingPathComponent($0) }
         guard let payload = try record.payload ?? payloadFile.map({ try Data(contentsOf: $0) }) else {
-            Logger.syncEngine.errorFile("[MigrationPull] missing payload for \(record.recordName)")
-            delta.skippedRecordCount += 1
+            // 5.x saved a record like this when it could not encode what it was for: there is nothing in it to lose.
+            Logger.syncEngine.errorFile("[MigrationPull] \(record.recordName) has no payload, nothing to migrate")
             return
         }
         let serverMs = record.lastModifiedMs
@@ -871,6 +871,10 @@ package extension CKRecord {
     }
 
     var legacyFetched: LegacyFetchedRecord {
-        LegacyFetchedRecord(recordName: recordID.recordName, payload: payloadData, lastModifiedMs: lastModifiedMilliseconds)
+        // One that is there and cannot be read is empty data, which cannot be decoded; nil says that there is none.
+        let hasPayload = encryptedValues.allKeys().contains(.payload) || allKeys().contains(.payloadAsset)
+        return LegacyFetchedRecord(
+            recordName: recordID.recordName, payload: payloadData ?? (hasPayload ? Data() : nil), lastModifiedMs: lastModifiedMilliseconds,
+        )
     }
 }
