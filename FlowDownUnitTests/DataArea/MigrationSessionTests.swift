@@ -812,6 +812,72 @@ struct MigrationSessionTests {
         }
     }
 
+    enum GoesOn: CaseIterable, Sendable {
+        case comingBack, atALaunch, afterRetry, afterAnErrorAndRetry
+    }
+
+    @Test(arguments: GoesOn.allCases) @MainActor
+    func `what is gone and only in the old iCloud history comes back, too, when its read was interrupted`(how: GoesOn) async throws {
+        struct Broken: Error {}
+        try await Self.with("gone-interrupted-\(how)") { device, history in
+            try FileManager.default.removeItem(at: device.sandbox.container.appendingPathComponent("FlowDown", isDirectory: true))
+            await device.startAgain()
+            let area = try #require(FDConvDataArea.activeArea)
+            if how == .afterAnErrorAndRetry { Self.coordinator.beforeItemHook = { _, _ in throw Broken() } }
+            history.hold("t1")
+            Self.coordinator.openSession()
+            try await history.waitUntilHeld("t1")
+            Self.coordinator.appDidEnterBackground()
+            history.answer("t1", fails: true)
+            try await Self.waitUntilOver(device)
+            #expect(Self.old(in: area, device) == (how == .afterAnErrorAndRetry ? [] : OldAppData.chatIds.sorted()))
+
+            Self.coordinator.beforeItemHook = nil
+            switch how {
+            case .comingBack:
+                break
+            case .atALaunch:
+                await device.startAgain()
+            case .afterRetry, .afterAnErrorAndRetry:
+                _ = try await Self.coordinator.retryFailedItems()
+                await device.settle()
+                #expect(Self.old(in: area, device) == OldAppData.chatIds.sorted())
+                #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            }
+            Self.coordinator.appWillEnterForeground()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == ["nil", "t1", "t1", "t2"])
+            #expect(Self.old(in: area, device) == (OldAppData.chatIds + History.ids(Self.chats)).sorted())
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+        }
+    }
+
+    @Test @MainActor
+    func `of the chats that are gone only those deleted before the tap come back by themselves`() async throws {
+        try await Self.with("gone-before-and-after") { device, history in
+            let area = try #require(FDConvDataArea.activeArea)
+            func delete(_ id: String) throws {
+                try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+            }
+            let before = History.ids(1)[0], after = [OldAppData.chatIds[0], History.ids(2)[1]]
+            try delete(before)
+            history.setOffline(true)
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            for id in after { try delete(id) }
+
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            history.setOffline(false)
+            Self.coordinator.resumeSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            #expect(Self.old(in: area, device) == (OldAppData.chatIds + History.ids(Self.chats)).filter { !after.contains($0) }.sorted())
+            #expect(area.deletionMarkers().isEmpty)
+        }
+    }
+
     @Test(arguments: [true, false]) @MainActor
     func `before iCloud has listed its packages nothing counts as gone, and the request waits for that`(listsInTime: Bool) async throws {
         let originalScanner = ConversationManager.makePackageScanner
