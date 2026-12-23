@@ -820,7 +820,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func noteRun(_ result: MigrationRunResult, isWhole: Bool) async -> MigrationSessionRecord? {
         let session = state.withLock { s -> MigrationSessionRecord? in
             guard var session = s.session else { return nil }
-            if isWhole || !session.isRequested, !result.stoppedEarly, !result.legacyPullDeferred { session.isFinished = true }
+            let didEverything = !session.isRequested || isWhole && session.lookedForLostConversations == true
+            if didEverything, !result.stoppedEarly, !result.legacyPullDeferred { session.isFinished = true }
             // The app looked, and there was nothing: that is no migration to show.
             let isEmpty = !session.isRequested && session.isFinished && (session.updatedConversations ?? 0) == 0
                 && result.smallFilesMigrated == 0 && result.state.failedItems.isEmpty
@@ -843,6 +844,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
         guard savesNow else { return }
         DataAreaQueue.shared.enqueue { [weak self] in try? self?.saveSessionOnQueue() }
+    }
+
+    private func noteLookedForLostConversations() async {
+        state.withLock { $0.session?.lookedForLostConversations = true }
+        await saveSession()
     }
 
     private func noteSavedRecords(for area: any DataArea) {
@@ -1181,6 +1187,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             defer { s.countsIncompletePull = false }
             return s.countsIncompletePull
         }
+        let hasLooked = session?.lookedForLostConversations == true
+        let bringsBack = isRequested && (byPerson || !hasLooked)
         let run = beginRun()
         let task = Task.detached(priority: .utility) { [weak self] () -> MigrationRunResult? in
             guard let self else { return nil }
@@ -1204,9 +1212,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             }
             if state.withLock({ $0.holdsLegacyPull }) { runConfig.skipLegacyCloudPull = true }
             if byPerson { runConfig.includeExhaustedRetries = true }
-            if isRequested { runConfig.goThroughEverything() }
+            if isRequested { runConfig.goThroughEverything(bringsBack: bringsBack) }
             runConfig.countsIncompletePullAttempt = countsIncompletePull
-            runConfig.endsWhenPullIsDeferred = isResumed && diskState.smallFilesCompleted && diskState.conversationsCompleted
+            runConfig.endsWhenPullIsDeferred = (isRequested ? hasLooked && !byPerson : isResumed)
+                && diskState.smallFilesCompleted && diskState.conversationsCompleted
                 && !changes.smallFiles && !changes.conversations
             state.withLock { s in
                 s.legacyPullSucceededThisRun = false
@@ -1303,8 +1312,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let diskState = MigrationStateStore.read(from: stateURL)
         let configuredMaxAutoRetryAttempts = state.withLock { $0.configurationProvider().maxAutoRetryAttempts }
         let session = state.withLock { $0.session }
+        let hasLooked = session?.lookedForLostConversations == true
         let isRequested = session?.isRequested == true && session?.isFinished == false
             && session?.belongs(toArea: area.identity, accountToken: sessionToken(in: area)) == true
+        let changes = oldDatabaseChanges(for: area)
         guard isRequested || Self.needsLegacyHistoryCatchUp(
             state: diskState,
             areaIdentity: area.identity,
@@ -1344,7 +1355,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             runConfig.skipLegacyCloudPull = false
             runConfig.countsIncompletePullAttempt = false
             if isRequested {
-                runConfig.goThroughEverything()
+                runConfig.goThroughEverything(bringsBack: !hasLooked)
+                runConfig.endsWhenPullIsDeferred = hasLooked && diskState.smallFilesCompleted && diskState.conversationsCompleted
+                    && !changes.smallFiles && !changes.conversations
                 publishStart(isReimport: true, readsHistory: true)
             }
 
@@ -1924,6 +1937,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             onProgress: onProgress,
             onConversationMigrated: onConversationMigrated,
             onLegacyPullEnded: onLegacyPullEnded,
+            onLookedForLostConversations: { [weak self] in await self?.noteLookedForLostConversations() },
             beforeItem: beforeItem,
             itemFailureHook: itemFailure,
             shortIdsNotDownloaded: {
@@ -2071,11 +2085,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
 
 private extension DataAreaMigrationOrchestrator.Configuration {
     /// "Migrate Data": the old iCloud history is checked again, and whatever is missing without having been deleted in the app
-    /// is made again. The one place that asks for the latter.
-    mutating func goThroughEverything() {
+    /// is made again (`bringsBack`). The one place that asks for the latter.
+    mutating func goThroughEverything(bringsBack: Bool) {
         forceLegacyCloudPull = true
         includeExhaustedRetries = true
         skipLegacyCloudPull = false
-        restoresLostConversations = true
+        restoresLostConversations = bringsBack
     }
 }

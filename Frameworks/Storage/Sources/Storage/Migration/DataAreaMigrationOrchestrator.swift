@@ -696,6 +696,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
     /// Called once per run when the legacy CloudKit pull ends, BEFORE conversations are migrated, so the UI can keep
     /// the conversation step pending until the pull is over (models/templates/tools -> legacy iCloud -> conversations).
     public let onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)?
+    /// Called once a run with `restoresLostConversations` went through all of them and could tell which are gone.
+    public let onLookedForLostConversations: (@Sendable () async -> Void)?
     /// Injectable fault hook invoked before item `index` (0-based across models, MCP, templates, conversations).
     /// Throwing simulates a process crash/abort: checkpoint flushes immediately without marking the item failed, and the error rethrows.
     public let beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)?
@@ -717,6 +719,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onProgress: (@Sendable (MigrationProgress) -> Void)? = nil,
         onConversationMigrated: (@Sendable (String, URL?) -> Void)? = nil,
         onLegacyPullEnded: (@Sendable (LegacyPullEndOutcome) -> Void)? = nil,
+        onLookedForLostConversations: (@Sendable () async -> Void)? = nil,
         beforeItem: (@Sendable (MigrationItemKey, Int) throws -> Void)? = nil,
         itemFailureHook: (@Sendable (MigrationItemKey) throws -> Void)? = nil,
         shortIdsNotDownloaded: @escaping @Sendable () -> Set<String>? = { [] },
@@ -735,6 +738,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         self.onProgress = onProgress
         self.onConversationMigrated = onConversationMigrated
         self.onLegacyPullEnded = onLegacyPullEnded
+        self.onLookedForLostConversations = onLookedForLostConversations
         self.beforeItem = beforeItem
         self.itemFailureHook = itemFailureHook
     }
@@ -1139,6 +1143,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             ))
         }
 
+        // Before `migration.json` says that everything is merged: closed in between, the next run finds both or goes on.
+        if configuration.restoresLostConversations, onlyInICloud != nil { await onLookedForLostConversations?() }
         if result.conversationsDeferredNotDownloaded == 0 {
             state.conversationsCompleted = true
             // Items that failed or are still in iCloud need the pulled records again: the pull then stays open and its

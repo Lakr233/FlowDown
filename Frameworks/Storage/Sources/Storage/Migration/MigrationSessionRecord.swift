@@ -13,6 +13,8 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     public var isFinished: Bool
     /// How many conversations it updated, for the completed page after the app was closed.
     public var updatedConversations: Int?
+    /// Every conversation was looked at, and made again if it was gone. What is gone after that was deleted since.
+    public var lookedForLostConversations: Bool?
 
     public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {
         self.areaIdentity = areaIdentity

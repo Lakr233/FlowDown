@@ -728,6 +728,39 @@ struct MigrationSessionTests {
         }
     }
 
+    @Test @MainActor
+    func `what is deleted in Files while the old history cannot be read stays deleted`() async throws {
+        try await Self.with("deleted-offline") { device, history in
+            history.setOffline(true)
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            let area = try #require(FDConvDataArea.activeArea)
+            let deleted = [OldAppData.chatIds[0], History.ids(1)[0]]
+            for id in deleted {
+                try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+            }
+            @MainActor func areBack() -> [String] { Self.old(in: area, device).filter(deleted.contains) }
+
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(areBack().isEmpty, "after a launch")
+            Self.coordinator.appDidEnterBackground()
+            _ = await Self.coordinator.advanceLegacyHistoryPullInBackground(for: area, timeout: 60)
+            #expect(areBack().isEmpty, "after a background task")
+            Self.coordinator.appWillEnterForeground()
+            try await Self.waitUntilOver(device)
+            #expect(areBack().isEmpty, "after coming back")
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+
+            history.setOffline(false)
+            Self.coordinator.resumeSession()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            #expect(areBack().isEmpty, "after the history was read")
+            #expect(area.deletionMarkers().isEmpty)
+        }
+    }
+
     // MARK: Helpers
 
     /// What iCloud lists, when the test says so.
