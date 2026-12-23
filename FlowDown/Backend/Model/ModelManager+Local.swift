@@ -108,11 +108,9 @@ final class LocalModelDirectoryWatcher: @unchecked Sendable {
             s.source = source
             return true
         }
-        if installed {
-            source.resume()
-        } else {
-            source.cancel()
-        }
+        // A dispatch source must be resumed before it goes away: releasing a suspended one is a crash, cancelled or not.
+        source.resume()
+        if !installed { source.cancel() }
     }
 
     private func scheduleDebouncedChange() {
