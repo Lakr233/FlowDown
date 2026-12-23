@@ -228,7 +228,7 @@ extension RichEditorView {
     }
 
     /// A conversation chosen while it downloaded has another id once it arrived.
-    private func currentId(of target: TemporaryStorage) -> Conversation.ID {
+    private func currentId(of target: TemporaryStorage) -> String {
         ConversationManager.shared.files.arrivedConversationId(for: target.id) ?? target.id
     }
 
