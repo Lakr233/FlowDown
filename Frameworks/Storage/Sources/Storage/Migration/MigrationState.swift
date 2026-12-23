@@ -49,6 +49,8 @@ public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
     public var attempts: Int
     public var lastError: String
     public var lastAttemptMs: Int64
+    /// Whether only the old iCloud history has this conversation, not the old database of this device. Nil when that is not known.
+    public var isOnlyInLegacyHistory: Bool?
 
     public init(
         kind: MigrationItemKind,
@@ -57,6 +59,7 @@ public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
         attempts: Int,
         lastError: String,
         lastAttemptMs: Int64,
+        isOnlyInLegacyHistory: Bool? = nil,
     ) {
         self.kind = kind
         self.id = id
@@ -64,6 +67,7 @@ public struct MigrationFailureRecord: Codable, Equatable, Hashable, Sendable {
         self.attempts = attempts
         self.lastError = lastError
         self.lastAttemptMs = lastAttemptMs
+        self.isOnlyInLegacyHistory = isOnlyInLegacyHistory
     }
 }
 
@@ -109,6 +113,10 @@ public struct MigrationState: Codable, Equatable, Sendable {
     public var deviceConversationCount: Int?
     public var deletedConversationCount: Int?
     public var addedConversationCount: Int?
+    /// How many `deviceConversationCount` and `addedConversationCount` would be if nothing had failed: what failed may be there
+    /// all the same, as it was before.
+    public var deviceConversationTotal: Int?
+    public var addedConversationTotal: Int?
 
     public init(
         version: Int = currentVersion,
@@ -324,6 +332,8 @@ public struct MigrationState: Codable, Equatable, Sendable {
         deviceConversationCount = nil
         deletedConversationCount = nil
         addedConversationCount = nil
+        deviceConversationTotal = nil
+        addedConversationTotal = nil
     }
 }
 
@@ -396,6 +406,8 @@ public enum MigrationStateStore {
                 current.deviceConversationCount = snapshot.deviceConversationCount ?? current.deviceConversationCount
                 current.deletedConversationCount = snapshot.deletedConversationCount ?? current.deletedConversationCount
                 current.addedConversationCount = snapshot.addedConversationCount ?? current.addedConversationCount
+                current.deviceConversationTotal = snapshot.deviceConversationTotal ?? current.deviceConversationTotal
+                current.addedConversationTotal = snapshot.addedConversationTotal ?? current.addedConversationTotal
                 for (key, ms) in snapshot.completedSmallFiles {
                     current.completedSmallFiles[key] = max(current.completedSmallFiles[key] ?? .min, ms)
                 }

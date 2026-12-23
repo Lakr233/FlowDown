@@ -115,6 +115,29 @@ struct MigrationPageTests {
     }
 
     @Test
+    func `with some not moved each side says how many of all are`() {
+        func rows(_ change: (inout MigrationFlowSnapshot) -> Void) -> [MigrationStepItem] {
+            MigrationProgressViewState.make(from: Self.finished {
+                $0.totalFailedCount = 3
+                change(&$0)
+            }).steps
+        }
+        let done = [
+            MigrationStepItem(kind: .smallFiles, status: .completed),
+            MigrationStepItem(kind: .conversations, status: .completed, result: Self.count(312)),
+            MigrationStepItem(kind: .legacyCloud, status: .completed, result: Self.added(46)),
+        ]
+        // All 312 are there: of the three an older file is.
+        let ofDevice = rows { ($0.conversationFailedCount, $0.deviceConversationTotal) = (3, 312) }
+        #expect(ofDevice == [done[0], MigrationStepItem(kind: .conversations, status: .warning(count: 3), result: "309 / 312"), done[2]])
+        let ofICloud = rows { ($0.addedConversationFailedCount, $0.addedConversationTotal) = (3, 46) }
+        #expect(ofICloud == [done[0], done[1], MigrationStepItem(kind: .legacyCloud, status: .warning(count: 3), result: "43 / 46")])
+        // What nobody counted is not made up.
+        #expect(rows { $0.conversationFailedCount = 3 }[1] == MigrationStepItem(kind: .conversations, status: .warning(count: 3)))
+        #expect(rows { $0.addedConversationFailedCount = 3 }[2] == MigrationStepItem(kind: .legacyCloud, status: .warning(count: 3)))
+    }
+
+    @Test
     func `conversations deleted in this version are named under this device, on the finished page only`() {
         func footers(_ count: Int, in snapshot: MigrationFlowSnapshot = Self.finished()) -> [String?] {
             var snapshot = snapshot
@@ -349,6 +372,22 @@ struct MigrationPageTests {
                 #expect(page.tableView.cellForRow(at: row) === cell)
                 #expect(cell.detailLabel.text == String(format: String(localized: "%lld items read"), count))
                 #expect(cell.bar.isHidden)
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `the number beside the warning is the one of those that were moved`() throws {
+        let page = Self.makePage()
+        try withWindow(size: CGSize(width: 390, height: 844), root: page) { _, _ in
+            for (total, text) in [(312, "309 / 312"), (nil, "3")] as [(Int?, String)] {
+                page.apply(snapshot: Self.finished {
+                    ($0.conversationFailedCount, $0.totalFailedCount, $0.deviceConversationTotal) = (3, 3, total)
+                })
+                page.view.layoutIfNeeded()
+                let cell = try #require(page.tableView.cellForRow(at: IndexPath(row: 1, section: 0)) as? MigrationStepCell)
+                #expect(cell.detailLabel.text == text)
+                #expect(cell.detailLabel.textColor == .systemOrange && !cell.icon.isHidden)
             }
         }
     }

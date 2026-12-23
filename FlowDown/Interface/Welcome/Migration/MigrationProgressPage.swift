@@ -483,7 +483,7 @@ final class MigrationStepCell: UITableViewCell {
         case .skippedOffline:
             detailLabel.text = String(localized: "Skipped Offline")
         case let .warning(count):
-            detailLabel.text = count > 0 ? "\(count)" : nil
+            detailLabel.text = item.result ?? (count > 0 ? "\(count)" : nil)
             detailLabel.textColor = .systemOrange
             symbol = "exclamationmark.circle.fill"
         }

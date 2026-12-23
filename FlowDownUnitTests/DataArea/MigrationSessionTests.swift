@@ -380,7 +380,16 @@ struct MigrationSessionTests {
             Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } }
             _ = try await device.launch()
             try await Self.waitUntilOver(device)
-            let added = notMoved == .onlyInICloud ? String(localized: "2 conversations added") : String(localized: "3 conversations added")
+            let rows: [MigrationStepItem] = switch notMoved {
+            case .hereAndInICloud: [
+                    MigrationStepItem(kind: .conversations, status: .warning(count: 1), result: "1 / 2"),
+                    MigrationStepItem(kind: .legacyCloud, status: .completed, result: String(localized: "3 conversations added")),
+                ]
+            case .onlyInICloud: [
+                    MigrationStepItem(kind: .conversations, status: .completed, result: "2"),
+                    MigrationStepItem(kind: .legacyCloud, status: .warning(count: 1), result: "2 / 3"),
+                ]
+            }
 
             // From the fourth launch on it is not tried again by itself.
             for launch in 1 ... 5 {
@@ -392,8 +401,7 @@ struct MigrationSessionTests {
                 }
                 let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
                 #expect(page.title == String(localized: "All Set"), "launch \(launch)")
-                #expect(page.steps.map(\.status) == [.completed, .warning(count: 1), .completed], "launch \(launch)")
-                #expect(page.steps.last?.result == added, "launch \(launch)")
+                #expect(page.steps == [MigrationStepItem(kind: .smallFiles, status: .completed)] + rows, "launch \(launch)")
                 #expect(page.actionBar.primaryAction == .retryFailedItems, "launch \(launch)")
                 try await Self.expectNoDeletion(device)
             }
@@ -410,6 +418,55 @@ struct MigrationSessionTests {
             #expect(page.steps.map(\.status) == [.completed, .completed, .completed])
             #expect(page.steps.last?.result == String(localized: "3 conversations added"))
             #expect(try Self.canDelete(device))
+        }
+    }
+
+    @Test @MainActor
+    func `one that is still there as it was before counts as not moved, and a deleted one not at all`() async throws {
+        struct Broken: Error {}
+        try await Self.with("not-moved-again") { device, history in
+            let id = OldAppData.chatIds[0]
+            ConversationManager.shared.deleteConversation(identifier: OldAppData.chatIds[1])
+            await DataAreaQueue.drainAllQueues()
+            try history.add(title: "From the other device", id: id)
+            Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.failedItems.value.map(\.id) == [id])
+            try #require(Self.coordinator.currentState?.deviceConversationCount == 1, "its file is there")
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.steps[1] == MigrationStepItem(kind: .conversations, status: .warning(count: 1), result: "0 / 1"))
+            #expect(page.steps[2] == MigrationStepItem(kind: .legacyCloud, status: .completed, result: String(localized: "3 conversations added")))
+        }
+    }
+
+    /// `migration.json` as an earlier build left it: nothing says how many there are, and where the failed one is from.
+    @Test @MainActor
+    func `of what failed in an earlier build only the number is said`() async throws {
+        struct Broken: Error {}
+        try await SyncedDevice.with("session-failed-earlier", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            _ = try History.reset(chats: Self.chats)
+            let id = OldAppData.chatIds[0]
+            Self.coordinator.itemFailureHook = { if $0.id == id { throw Broken() } }
+            let url = try await MigrationStateStore.fileURL(for: device.launch())
+            try await Self.waitUntilOver(device)
+            let key = MigrationState.failureKey(kind: .conversation, id: id)
+            await device.startAgain {
+                do {
+                    var state = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+                    var failed = try #require(state["failedItems"] as? [String: [String: Any]])
+                    failed[key] = failed[key]?.filter { ["kind", "id", "title", "attempts", "lastError", "lastAttemptMs"].contains($0.key) }
+                    failed[key]?["attempts"] = 3
+                    state["failedItems"] = failed
+                    state = state.filter { !$0.key.hasSuffix("ConversationTotal") }
+                    try JSONSerialization.data(withJSONObject: state).write(to: url)
+                } catch { Issue.record(error) }
+            }
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.failedItems.value.map(\.attempts) == [3])
+            let page = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(page.steps[1] == MigrationStepItem(kind: .conversations, status: .warning(count: 1)))
+            #expect(page.steps[2].status == .completed)
         }
     }
 

@@ -1209,9 +1209,9 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             state.forgetNotDownloaded(besides: everySummary.map { .init(kind: .conversation, id: $0.objectId) }, of: [.conversation])
         }
         if !leavesConversationsUnread {
-            countConversations(everySummary, onThisDevice: deviceIds, withHistory: cloudPullCompletedThisRun, in: &state)
+            countConversations(everySummary, onThisDevice: deviceIds, withHistory: cloudPullCompletedThisRun, in: &state, writer: writer)
         } else if cloudPullCompletedThisRun, state.addedConversationCount == nil {
-            state.addedConversationCount = 0
+            (state.addedConversationCount, state.addedConversationTotal) = (0, 0)
         }
         // Before `migration.json` says that everything is merged: closed in between, the next run finds both or goes on.
         if configuration.restoresLostConversations, !configuration.restoresOnlyFailed, onlyInICloud != nil {
@@ -1446,6 +1446,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         attempts: previousAttempts + 1,
                         lastError: error.localizedDescription,
                         lastAttemptMs: nowMs,
+                        isOnlyInLegacyHistory: state.failedItems[failKey]?.isOnlyInLegacyHistory,
                     )
                 }
             }
@@ -2157,6 +2158,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         onThisDevice deviceIds: Set<String>,
         withHistory: Bool,
         in state: inout MigrationState,
+        writer: MigrationCheckpointWriter,
     ) {
         let marked = markedAsDeleted(summaries)
         // One the history says was deleted elsewhere stays when it went on in this version.
@@ -2169,6 +2171,19 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         state.deviceConversationCount = there.intersection(deviceIds).count
         state.deletedConversationCount = marked.intersection(deviceIds).count
         if withHistory { state.addedConversationCount = there.subtracting(deviceIds).count }
+
+        let failed = summaries.map { $0.objectId.lowercased() }.filter { id in
+            state.failedItems[MigrationState.failureKey(kind: .conversation, id: id)] != nil
+        }
+        for id in failed {
+            let key = MigrationState.failureKey(kind: .conversation, id: id)
+            // One that should be deleted is in neither number.
+            state.failedItems[key]?.isOnlyInLegacyHistory = kept.contains(id) ? !deviceIds.contains(id) : nil
+            writer.recordFailureKey(key)
+        }
+        let wanted = there.union(kept.intersection(failed))
+        state.deviceConversationTotal = wanted.intersection(deviceIds).count
+        if withHistory { state.addedConversationTotal = wanted.subtracting(deviceIds).count }
     }
 
     /// Whether a conversation that was moved before is nowhere in this version, and was not deleted in it.
@@ -2601,6 +2616,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             attempts: attempts,
             lastError: error.localizedDescription,
             lastAttemptMs: nowMs,
+            isOnlyInLegacyHistory: state.failedItems[failKey]?.isOnlyInLegacyHistory,
         )
         writer.recordFailureKey(failKey)
         Logger.database.errorFile("[Migration] failed \(kind.rawValue) \(id) (attempt \(attempts)): \(error)")

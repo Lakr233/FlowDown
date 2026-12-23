@@ -52,6 +52,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var legacyCloudPullCompleted: Bool
     var updatedConversationCount: Int
     var smallFileFailedCount: Int
+    /// Of this device, or of which nobody knows from where they are.
     var conversationFailedCount: Int
     var totalFailedCount: Int
     var isReimportMode: Bool
@@ -65,6 +66,11 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var addedConversationCount: Int?
     /// Conversations of the old data that were deleted in this version, and stay deleted.
     var deletedConversationCount: Int
+    /// How many `deviceConversationCount` would be with everything moved. Nil when that is not known.
+    var deviceConversationTotal: Int?
+    /// The same for `addedConversationCount`, and how many of those could not be moved.
+    var addedConversationTotal: Int?
+    var addedConversationFailedCount: Int
     /// What is being moved came with the previous iCloud history; everything of this device was moved before.
     var isMovingPulledHistory: Bool
     /// The person was asked to continue in this launch, and never used this version before.
@@ -87,6 +93,9 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         deviceConversationCount: Int? = nil,
         addedConversationCount: Int? = nil,
         deletedConversationCount: Int = 0,
+        deviceConversationTotal: Int? = nil,
+        addedConversationTotal: Int? = nil,
+        addedConversationFailedCount: Int = 0,
         isMovingPulledHistory: Bool = false,
         isFirstUpgrade: Bool = false,
     ) {
@@ -106,6 +115,9 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.deviceConversationCount = deviceConversationCount
         self.addedConversationCount = addedConversationCount
         self.deletedConversationCount = deletedConversationCount
+        self.deviceConversationTotal = deviceConversationTotal
+        self.addedConversationTotal = addedConversationTotal
+        self.addedConversationFailedCount = addedConversationFailedCount
         self.isMovingPulledHistory = isMovingPulledHistory
         self.isFirstUpgrade = isFirstUpgrade
     }
@@ -1527,7 +1539,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         ofHistory.skipSmallFilesWhenNoPullChanges = true
         // What was gone is back, or counts as not moved until the history is read. What is deleted from then on stays deleted.
         if state.withLock({ $0.session?.lookedForLostConversations == true }) { ofHistory.restoresLostConversations = false }
-        ofHistory.failuresBefore = Set(moved.state.failedItems.filter { failedBefore[$0.key] != $0.value }.keys)
+        ofHistory.failuresBefore = Set(moved.state.failedItems.filter { failedBefore[$0.key]?.attempts != $0.value.attempts }.keys)
         var result = try await runHistory(orchestrator, configuration: ofHistory)
         result.smallFilesMigrated += moved.smallFilesMigrated
         result.conversationsMigrated += moved.conversationsMigrated
@@ -2357,7 +2369,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             && !(goesOn && s.session?.lookedForLostConversations != true && !s.movesOnlyHistory)
         let failures = matchesActiveArea ? Array(activeState?.failedItems.values ?? [:].values) : []
         let smallFailed = failures.filter { $0.kind != .conversation }.count
-        let convFailed = failures.filter { $0.kind == .conversation }.count
+        let failedConversations = failures.filter { $0.kind == .conversation }
+        // With one of which nobody knows from where it is, only how many failed is said.
+        let areSidesKnown = failedConversations.allSatisfy { $0.isOnlyInLegacyHistory != nil }
+        let failedInHistory = areSidesKnown ? failedConversations.filter { $0.isOnlyInLegacyHistory == true }.count : 0
         let totalFailed = max(failures.count, s.latestProgress.failedCount)
         let isPullPending = activeState?.pendingLegacyCloudPull == true && !s.legacyPullSucceededThisRun
         // While something runs it waits for its turn, until iCloud was asked and could not be reached.
@@ -2375,7 +2390,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             // Not how many are done: that counts deleted ones, too, and those of earlier migrations.
             updatedConversationCount: s.session.map { $0.updatedConversations ?? 0 } ?? s.updatedConversationCount,
             smallFileFailedCount: smallFailed,
-            conversationFailedCount: convFailed,
+            conversationFailedCount: failedConversations.count - failedInHistory,
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
             isUnfinished: s.session?.isFinished == false,
@@ -2383,6 +2398,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             deviceConversationCount: matchesActiveArea ? activeState?.deviceConversationCount : nil,
             addedConversationCount: matchesActiveArea ? activeState?.addedConversationCount : nil,
             deletedConversationCount: matchesActiveArea ? activeState?.deletedConversationCount ?? 0 : 0,
+            deviceConversationTotal: matchesActiveArea && areSidesKnown ? activeState?.deviceConversationTotal : nil,
+            addedConversationTotal: matchesActiveArea && areSidesKnown ? activeState?.addedConversationTotal : nil,
+            addedConversationFailedCount: failedInHistory,
             isMovingPulledHistory: s.latestProgress.isMigrating
                 && (s.movesOnlyHistory || s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull),
             isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,

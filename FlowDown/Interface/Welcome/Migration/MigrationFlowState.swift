@@ -33,7 +33,7 @@ struct MigrationStepItem: Equatable, Sendable {
     let status: MigrationStepStatus
     /// Draws a bar below the row while it is running. Only when the total is known.
     var fraction: Double?
-    /// What came of it, beside the checkmark.
+    /// What came of it, beside the checkmark or the warning.
     var result: String?
 }
 
@@ -164,11 +164,10 @@ struct MigrationProgressViewState: Equatable, Sendable {
         var conversations: MigrationStepItem
         if phase == .conversations, !snapshot.isMovingPulledHistory {
             conversations = counted(.conversations, snapshot.progress)
+        } else if snapshot.conversationsCompleted || phase == .completed, snapshot.conversationFailedCount > 0 {
+            conversations = failed(.conversations, snapshot.conversationFailedCount, of: snapshot.deviceConversationTotal)
         } else if snapshot.conversationsCompleted || phase == .completed {
-            conversations = MigrationStepItem(
-                kind: .conversations,
-                status: snapshot.conversationFailedCount > 0 ? .warning(count: snapshot.conversationFailedCount) : .completed,
-            )
+            conversations = MigrationStepItem(kind: .conversations, status: .completed)
             conversations.result = snapshot.deviceConversationCount.map { count in
                 count <= 0
                     ? String(localized: "Nothing to move")
@@ -217,6 +216,8 @@ struct MigrationProgressViewState: Equatable, Sendable {
             item = MigrationStepItem(kind: .legacyCloud, status: .pending)
         } else if snapshot.legacyCloudPullDeferred {
             item = MigrationStepItem(kind: .legacyCloud, status: .skippedOffline)
+        } else if snapshot.legacyCloudPullCompleted || phase == .completed, snapshot.addedConversationFailedCount > 0 {
+            item = failed(.legacyCloud, snapshot.addedConversationFailedCount, of: snapshot.addedConversationTotal)
         } else if snapshot.legacyCloudPullCompleted || phase == .completed {
             item = MigrationStepItem(kind: .legacyCloud, status: .completed)
             item.result = snapshot.addedConversationCount.map { count in
@@ -237,6 +238,13 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 ? String(localized: "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here.")
                 : nil,
         )
+    }
+
+    /// "309 / 312", or only how many failed when nobody knows of how many.
+    private static func failed(_ kind: MigrationStepKind, _ count: Int, of total: Int?) -> MigrationStepItem {
+        var item = MigrationStepItem(kind: kind, status: .warning(count: count))
+        if let total, total >= count { item.result = "\(total - count) / \(total)" }
+        return item
     }
 
     private static func counted(_ kind: MigrationStepKind, _ progress: MigrationProgress) -> MigrationStepItem {
@@ -380,6 +388,7 @@ struct MigrationProgressViewState: Equatable, Sendable {
                     smallFileFailedCount: 0,
                     conversationFailedCount: 2,
                     totalFailedCount: 2,
+                    deviceConversationTotal: 42,
                 )
             case .paused:
                 MigrationFlowSnapshot(
