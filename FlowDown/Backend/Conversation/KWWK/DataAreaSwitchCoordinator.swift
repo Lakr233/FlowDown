@@ -654,6 +654,10 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     }
 
     func activateArea(_ area: any DataArea, preferredSelection: Conversation.ID? = nil) async {
+        await MainActor.run {
+            // A chat opened during the switch still has its file in the data area that is left: moved away, or written to unseen.
+            ConversationSessionManager.shared.closeAndInvalidateAllSessions()
+        }
         await ConversationManager.switchDataArea(to: area)
         await SmallFilesCoordinator.shared.activate(area: area)
         DataAreaMigrationCoordinator.shared.handleActiveAreaChanged(to: area)
@@ -668,7 +672,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             } else if let selected = ChatSelection.shared.latestSelection.identifier,
                       ConversationManager.shared.conversationExists(selected)
             {
-                return
+                ChatSelection.shared.select(selected)
             } else if let first = ConversationManager.shared.usableConversations.first?.id {
                 ChatSelection.shared.select(first)
             } else {
