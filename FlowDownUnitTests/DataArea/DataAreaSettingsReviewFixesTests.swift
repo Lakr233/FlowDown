@@ -207,10 +207,13 @@ struct DataAreaSettingsReviewFixesTests {
                 backend.setRaw(Data(#"{"header":"local-hdr"}"#.utf8), service: SecretStore.mcpHeaderService, account: "s-local", synchronizable: false)
                 backend.setRaw(Data("oauth-safe".utf8), service: MCPOAuthKeychainStore.shared.service, account: "s-oauth", synchronizable: false)
 
+                let localPackage = try #require(FDConvStore.existingPackage(conversationId: localConv.id, root: localArea.conversationsURL))
                 try await DataMaintenance.eraseAllData()
                 await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
 
-                #expect(F.exists(ConversationDeletion.markerURL(root: localArea.conversationsURL, conversationId: localConv.id)))
+                #expect(!F.exists(localPackage))
+                // With sync off the erase is for this device only. A marker would delete the chat in iCloud once sync is on again.
+                #expect(!F.exists(ConversationDeletion.markerURL(root: localArea.conversationsURL, conversationId: localConv.id)))
                 #expect(backend.storedItem(service: SecretStore.modelSecretService, account: "m-local", synchronizable: false) == nil)
                 #expect(backend.storedItem(service: SecretStore.mcpHeaderService, account: "s-local", synchronizable: false) == nil)
                 #expect(backend.storedItem(service: SecretStore.modelSecretService, account: "m-sync", synchronizable: true)?.data == Data(#"{"headers":{},"token":"sync-kept"}"#.utf8))
