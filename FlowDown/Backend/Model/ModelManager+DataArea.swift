@@ -173,16 +173,11 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
     func shouldDeferDefaultModelReset(for id: String, areaRootPath: String?) -> Bool {
         let key = id.lowercased()
         return state.withLock { s in
+            // Only a deletion marker says it is gone: files can be away for a while (sync off, another account).
             guard let areaRootPath, s.areaRootPath == areaRootPath else {
                 return true
             }
-            if !s.hasCompletedInitialLoad {
-                return true
-            }
-            if !s.downloadingFiles.isEmpty {
-                return !s.remoteDeletedIds.contains(key)
-            }
-            return false
+            return !s.remoteDeletedIds.contains(key)
         }
     }
 
@@ -400,7 +395,7 @@ extension ModelManager {
         LaunchLoadCoordinator.shared.finish(.models)
     }
 
-    /// Prevents cold-launch or in-flight iCloud `.fdmodel` downloads from clearing the user's 6.0 default model.
+    /// Keeps the user's default model until its deletion marker was seen.
     func shouldDeferDefaultModelReset(for identifier: ModelIdentifier) -> Bool {
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
@@ -925,6 +920,9 @@ extension ModelManager {
             }
             do {
                 try SmallFileStore.delete(id: identifier, kind: .model, in: targetArea, secretStore: store)
+                DispatchQueue.main.async {
+                    weakManager.value?.clearDefaultModel(ifDeleted: identifier)
+                }
             } catch {
                 Logger.model.errorFile("[SmallFiles] cannot delete \(identifier).fdmodel: \(error)")
                 box.clearOptimisticDelete(id: identifier)

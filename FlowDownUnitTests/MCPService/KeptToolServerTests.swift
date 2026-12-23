@@ -1,3 +1,4 @@
+import Combine
 @preconcurrency @testable import FlowDown
 import Foundation
 import MCP
@@ -14,7 +15,6 @@ struct KeptToolServerTests {
     func `when iCloud is unavailable for a while the default model, tool servers and sign-ins stay`() async throws {
         let result = try await Self.iCloudGoesAndReturns("return", unavailable: true)
         try #require(result.modelIsBack && result.serverIsBack)
-        // Today: "" (or another model), off, nil, nil.
         #expect(result.defaultModel == result.chosenModel, "default model: \"\(result.defaultModel)\", chosen: \"\(result.chosenModel)\"")
         #expect(result.isServerOn, "tool server switched on: \(result.isServerOn)")
         #expect(result.accessToken == "my-access-token", "sign-in of the tool server: \(result.accessToken ?? "nil")")
@@ -94,6 +94,178 @@ struct KeptToolServerTests {
             )
         }
         return result
+    }
+
+    // MARK: What Is Really Deleted
+
+    private struct Used {
+        var modelId: String
+        var serverId: String
+    }
+
+    /// A default model, and a tool server that is on and signed in.
+    @MainActor
+    private static func makeUsed(on device: SyncedDevice, _ name: String = "used") async -> Used {
+        let model = CloudModel(
+            deviceId: "device-a", model_identifier: "test/\(name)", endpoint: "https://api.example.invalid/v1/chat/completions", token: "key",
+        )
+        ModelManager.shared.insertCloudModel(model)
+        let endpoint = "https://\(name).example.invalid/mcp"
+        let server = MCPService.shared.create {
+            $0.update(\.name, to: name)
+            $0.update(\.endpoint, to: endpoint)
+            $0.update(\.isEnabled, to: true)
+        }
+        await SmallFilesCoordinator.shared.waitForPendingWrites()
+        ModelManager.ModelIdentifier.defaultModelForConversation = model.id
+        device.signIns.setTokens(MCPOAuthTokenRecord(
+            endpoint: endpoint, resource: endpoint, issuer: nil, accessToken: "access", refreshToken: "refresh",
+            expiresAt: nil, scopes: [], clientID: "client", tokenEndpoint: nil,
+        ), for: server.id)
+        await device.settle()
+        return Used(modelId: model.id, serverId: server.id)
+    }
+
+    @Test @MainActor
+    func `a model and tool server deleted on another device are forgotten here`() async throws {
+        try await SyncedDevice.with("deleted-elsewhere") { device in
+            let iCloud = try await device.open()
+            let used = await Self.makeUsed(on: device)
+            try await DataAreaQueue.shared.perform {
+                for (kind, id) in [(SmallFileKind.model, used.modelId), (.mcp, used.serverId)] {
+                    try DataAreaFiles.writeSmallFile(Data(), to: kind.markerURL(in: iCloud, id: id))
+                    try DataAreaFiles.remove(kind.fileURL(in: iCloud, id: id))
+                }
+            }
+            await SmallFilesCoordinator.shared.reloadNow()
+            await device.settle()
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "")
+            #expect(!MCPService.shared.isEnabled(for: used.serverId))
+            try await ConvTest.waitUntil(timeout: .seconds(5)) { device.signIns.storedServerIDs().isEmpty }
+        }
+    }
+
+    @Test @MainActor
+    func `a model and tool server deleted here are forgotten`() async throws {
+        try await SyncedDevice.with("deleted-here") { device in
+            try await device.open()
+            let used = await Self.makeUsed(on: device)
+            ModelManager.shared.removeCloudModel(identifier: used.modelId)
+            MCPService.shared.remove(used.serverId)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            await device.settle()
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "")
+            #expect(!MCPService.shared.isEnabled(for: used.serverId))
+            #expect(device.signIns.storedServerIDs().isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func `a deleted local model is not the default model any more`() async throws {
+        let previous = ModelManager.ModelIdentifier.defaultModelForConversation
+        defer { ModelManager.ModelIdentifier.defaultModelForConversation = previous }
+        try await ModelTest.withIsolatedManager("KeptToolServerTests", createDirs: true, gpu: true) { manager, _ in
+            let model = LocalModel(id: UUID().uuidString, model_identifier: "test/local", downloaded: Date(), size: 1, capabilities: [])
+            _ = try ModelTest.writeLocalModel(model, into: manager.localModelDir)
+            manager.localModels.send(manager.scanLocalModels())
+            try #require(manager.localModels.value.map(\.id) == [model.id])
+            ModelManager.ModelIdentifier.defaultModelForConversation = model.id
+            #expect(manager.availableDefaultModel == model.id)
+            manager.removeLocalModel(identifier: model.id)
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "")
+        }
+    }
+
+    @Test @MainActor
+    func `while the default model is away no model is selected and none is chosen instead`() async throws {
+        try await SyncedDevice.with("default-away") { device in
+            try await device.open()
+            let used = await Self.makeUsed(on: device)
+            let chatView = ChatView()
+            #expect(chatView.modelIdentifier() == used.modelId)
+            let account = device.account.withLock { $0 }
+            let between = try await device.changeAccount(container: nil, token: account.token)
+            try #require(between.kind == .local)
+            let other = CloudModel(deviceId: "device-a", model_identifier: "test/other", endpoint: "https://other.example.invalid/v1/chat/completions")
+            ModelManager.shared.insertCloudModel(other)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            await device.settle()
+
+            #expect(chatView.modelIdentifier() == "")
+            #expect(chatView.onRichEditorRequestCurrentModelName() == nil)
+            chatView.onRichEditorRequestAutomaticModelSelection()
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == used.modelId)
+
+            _ = try await device.changeAccount(container: account.container, token: account.token)
+            #expect(chatView.modelIdentifier() == used.modelId)
+        }
+    }
+
+    @Test @MainActor
+    func `Erase All Data forgets the default model, tool servers and sign-ins`() async throws {
+        try await SyncedDevice.with("forget-erase") { device in
+            try await device.open()
+            let used = await Self.makeUsed(on: device)
+            try await DataMaintenance.eraseAllData()
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "")
+            #expect(!MCPService.shared.isEnabled(for: used.serverId))
+            #expect(device.signIns.storedServerIDs().isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func `deleting the iCloud data in use forgets the default model, tool servers and sign-ins`() async throws {
+        try await SyncedDevice.with("forget-icloud-used") { device in
+            try await device.open()
+            let used = await Self.makeUsed(on: device)
+            try await DataMaintenance.deleteICloudData()
+            await device.settle()
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == "")
+            #expect(!MCPService.shared.isEnabled(for: used.serverId))
+            #expect(device.signIns.storedServerIDs().isEmpty)
+        }
+    }
+
+    @Test @MainActor
+    func `deleting the iCloud data forgets what was only there`() async throws {
+        try await SyncedDevice.with("forget-icloud") { device in
+            _ = try await device.open()
+            _ = try await device.setSync(false)
+            let here = await Self.makeUsed(on: device, "here")
+            // Written straight to iCloud: it is not in `LocalData/`.
+            let thereId = UUID().uuidString
+            let root = try #require(device.sandbox.container).appendingPathComponent(DataAreaLayout.iCloudFolderName(isDebug: false), isDirectory: true)
+            let now = Date()
+            try await DataAreaQueue.shared.perform {
+                let listing = LocalDataArea(rootURL: root, versions: FakeVersionProvider())
+                try SmallFileStore.save(MCPServerFile(
+                    objectId: thereId, deviceId: "device-b", name: "There", endpoint: "https://there.example.invalid/mcp",
+                    creation: now, modified: now, modifiedMs: ConversationTimestamp.milliseconds(of: now), hasSecret: false,
+                ), in: listing)
+            }
+            device.signIns.setTokens(MCPOAuthTokenRecord(
+                endpoint: "https://there.example.invalid/mcp", resource: "https://there.example.invalid/mcp", issuer: nil,
+                accessToken: "access", refreshToken: nil, expiresAt: nil, scopes: [], clientID: "client", tokenEndpoint: nil,
+            ), for: thereId)
+            MCPService.shared.enabledStore.setEnabled(true, for: thereId)
+
+            DataMaintenance.iCloudAreaRootProvider = { root }
+            try await DataMaintenance.deleteICloudData()
+            #expect(device.signIns.storedServerIDs() == [here.serverId])
+            #expect(!MCPService.shared.enabledStore.isEnabled(for: thereId))
+            #expect(MCPService.shared.enabledStore.isEnabled(for: here.serverId))
+            #expect(ModelManager.ModelIdentifier.defaultModelForConversation == here.modelId)
+        }
+    }
+
+    @Test @MainActor
+    func `Reset forgets the sign-ins`() async throws {
+        try await SyncedDevice.with("forget-reset") { device in
+            try await device.open()
+            _ = await Self.makeUsed(on: device)
+            _ = try await device.resetAndStartAgain()
+            #expect(device.signIns.storedServerIDs().isEmpty)
+        }
     }
 
     // MARK: A Tool Server Changed On Another Device

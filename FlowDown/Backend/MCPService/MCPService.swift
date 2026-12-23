@@ -108,15 +108,14 @@ class MCPService {
         let area = dataAreaForMCP
         mcpDataArea.syncAreaIfNeeded(area)
         let readiness = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path)
-        guard readiness.canFullPurge else {
-            enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
-            syncEnabledStateFromStore()
-            return
-        }
-        let keepLower = Set(allServersInDataArea().map { $0.id.lowercased() })
-            .union(readiness.inFlightLocalDeleteLowerIds)
-        enabledStore.purge(keepingLowercasedIDs: keepLower)
+        // Only a deletion marker says a server is gone: its file can be away for a while (sync off, another account).
+        enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
         syncEnabledStateFromStore()
+    }
+    /// Forgets which servers are on and their sign-ins; `isIncluded` gets lowercased ids.
+    func forgetServers(where isIncluded: (String) -> Bool) {
+        for id in Set(enabledStore.storedServerIDs()) where isIncluded(id.lowercased()) { enabledStore.remove(serverID: id) }
+        for id in oauth.store.storedServerIDs() where isIncluded(id.lowercased()) { oauth.removeAll(for: id) }
     }
     func syncEnabledStateFromStore() {
         let current = enabledStore.enabledServerIDs()
@@ -469,26 +468,10 @@ class MCPService {
         let oauth = oauth
         let area = dataAreaForMCP
         mcpDataArea.syncAreaIfNeeded(area)
-        let areaPath = area?.rootURL.standardizedFileURL.path
-        let readiness = mcpDataArea.purgeReadiness(forAreaPath: areaPath)
-        guard readiness.canFullPurge, let areaPath else {
-            let deletedLowerIds = readiness.deletedLowerIds
-            guard !deletedLowerIds.isEmpty else { return }
-            Task.detached(priority: .utility) {
-                for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
-                    oauth.removeAll(for: storedID)
-                }
-            }
-            return
-        }
-        let knownLower = Set(allServersInDataArea().map { $0.id.lowercased() })
-        let box = mcpDataArea
+        let deletedLowerIds = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path).deletedLowerIds
+        guard !deletedLowerIds.isEmpty else { return }
         Task.detached(priority: .utility) {
-            guard let liveProtected = box.liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath: areaPath) else {
-                return
-            }
-            let keepLower = knownLower.union(liveProtected)
-            for storedID in oauth.store.storedServerIDs() where !keepLower.contains(storedID.lowercased()) {
+            for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
                 oauth.removeAll(for: storedID)
             }
         }

@@ -84,7 +84,7 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     }
 
     @objc func sparklesTapped() {
-        let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
+        let defaultModel = ModelManager.ModelIdentifier.availableDefaultModel
         guard !defaultModel.isEmpty else {
             presentSettingAlert(title: "No Model Selected", message: "Please select a model in the input bar first.", confirmAttribute: .normal, allowSimpleDispose: true)
             return

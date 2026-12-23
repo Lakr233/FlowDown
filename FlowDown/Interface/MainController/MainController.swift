@@ -606,7 +606,7 @@ class MainController: UIViewController, UIGestureRecognizerDelegate {
             return
         }
         let session = ConversationSessionManager.shared.session(for: conversationID)
-        let modelID = ModelManager.ModelIdentifier.defaultModelForConversation
+        let modelID = ModelManager.ModelIdentifier.availableDefaultModel
         guard !modelID.isEmpty else {
             showErrorAlert(title: "No Model Available", message: "Please add some models to use. You can choose to download models, or use cloud model from well known service providers.") {
                 let setting = SettingController()

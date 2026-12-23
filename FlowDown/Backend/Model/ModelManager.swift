@@ -169,6 +169,25 @@ class ModelManager: NSObject {
         }
     }
 
+    /// The default model, or an empty id while it is not on this device. The stored choice stays for when it is back.
+    var availableDefaultModel: ModelIdentifier {
+        let id = defaultModelForConversation
+        guard isFileModel(id) else { return id }
+        let key = id.lowercased()
+        let isAvailable = cloudModels.value.contains { $0.id.lowercased() == key } || localModels.value.contains { $0.id.lowercased() == key }
+        return isAvailable ? id : ""
+    }
+
+    /// Whether `identifier` is of a model in a file, not one that comes with the system.
+    func isFileModel(_ identifier: ModelIdentifier) -> Bool {
+        !identifier.isEmpty && identifier != appleIntelligenceID && identifier != PrivateCloudComputeCenter.modelIdentifier
+    }
+
+    func clearDefaultModel(ifDeleted identifier: ModelIdentifier) {
+        guard !identifier.isEmpty, defaultModelForConversation.lowercased() == identifier.lowercased() else { return }
+        defaultModelForConversation = ""
+    }
+
     func automaticSelectionCandidate() -> ModelIdentifier? {
         if let candidate = cloudModels.value.filter({ !$0.model_identifier.isEmpty }).randomElement() { return candidate.id }
         if let candidate = localModels.value.first(where: { !$0.model_identifier.isEmpty }) { return candidate.id }
@@ -281,4 +300,6 @@ extension ModelManager.ModelIdentifier {
         get { ModelManager.shared.defaultModelForConversation }
         set { ModelManager.shared.defaultModelForConversation = newValue }
     }
+
+    static var availableDefaultModel: Self { ModelManager.shared.availableDefaultModel }
 }
