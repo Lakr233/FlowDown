@@ -1125,7 +1125,8 @@ final class FDConvSession: @unchecked Sendable {
             let expected = knownPath.map { root.appendingPathComponent($0, isDirectory: true) } ?? store.packageURL
             let allowsCreatingPackage = mayCreatePackage && Self.mayCreatePackage(id)
             let wasMissing = isPackageMissing
-            let searchesFolder = Date() >= nextFolderSearch
+            // `!(a < b)`, not `>=`: see Date+BackDeployedComparison.swift.
+            let searchesFolder = !(Date() < nextFolderSearch)
             DataAreaQueue.conversation(id).enqueue { [weak self, closedState] in
                 guard self != nil, !closedState.withLock({ $0 }) else { return }
                 var found: URL? = isPlaceholder ? expected : FDConvStore.packageAtItsPlaces(
