@@ -387,6 +387,60 @@
             }
         }
 
+        // MARK: A Notification From Files
+
+        /// Lists what is there when asked, notes that it was asked, and tells of nothing by itself.
+        private final class NotingScanner: DataAreaPackageScanner, @unchecked Sendable {
+            private let area: any DataArea
+            private let looks: DataAreaNotes<String>
+            init(_ area: any DataArea, looks: DataAreaNotes<String>) { (self.area, self.looks) = (area, looks) }
+
+            private var disk: DataAreaDiscovery {
+                LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL)
+            }
+
+            func scan() -> DataAreaDiscovery {
+                looks.add("scan")
+                return disk
+            }
+
+            func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta _: @escaping @Sendable (DataAreaDelta) -> Void) { onUpdate(disk) }
+            func triggerScan() { looks.add("triggerScan") }
+            func checkForChanges() { looks.add("checkForChanges") }
+            func stop() {}
+        }
+
+        @Test @MainActor
+        func `with sync on, a notification from Files starts only what was changed there`() async throws {
+            try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+            let looks = DataAreaNotes<String>()
+            let savedScanner = ConversationManager.makePackageScanner
+            defer { ConversationManager.makePackageScanner = savedScanner }
+            let d = try Device("notified")
+            do {
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                ConversationManager.makePackageScanner = { NotingScanner($0, looks: looks) }
+                try await d.launch()
+                let manager = ConversationManager.shared
+                try #require(manager.conversations.value[item.id] != nil)
+                let before = looks.all.count
+                // Nothing tells the app of this one, so only a look at the whole disk finds it.
+                let untold = try d.add(["b"])
+                _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "From Files.fdconv")
+                for _ in 0 ..< 20 { manager.handleFileProviderExternalChange() }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { d.requests.all().isEmpty && manager.conversations.value[item.id]?.title == "From Files" }
+                await manager.files.activeReconciler?.waitUntilIdle()
+                #expect(looks.all.dropFirst(before).isEmpty)
+                #expect(manager.conversations.value[untold.id] == nil)
+            } catch {
+                await d.finish()
+                throw error
+            }
+            await d.finish()
+        }
+
         // MARK: Sync Off
 
         @Test
