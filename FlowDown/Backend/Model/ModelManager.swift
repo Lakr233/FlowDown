@@ -138,7 +138,11 @@ class ModelManager: NSObject {
             }
             .store(in: &cancellables)
         cloudModels.throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true)
-            .sink { [weak self] _ in self?.dumpEligibleModelsToAppGroup() }
+            .sink { [weak self] _ in
+                // The list is empty until the data area is open: what was shared before stays until it is sent again then.
+                guard FDConvSession.rootState() != .opening else { return }
+                self?.dumpEligibleModelsToAppGroup()
+            }
             .store(in: &cancellables)
         dumpAdditionalPromptToAppGroup()
         dumpPrivateCloudComputeEnabledToAppGroup()

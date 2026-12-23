@@ -436,7 +436,7 @@ final class FDConvSession: @unchecked Sendable {
     private func startOpening(creation: Date, packageRelativePath: String?) {
         let id = conversationId
         let models = Self.localModelNames()
-        let reader = LegacyReaderBox(legacyDB)
+        let reader = LegacyReaderBox(AppEnvironment.current.legacyDatabase)
         let started = Date()
         let allowsCreatingPackage = Self.mayCreatePackage(id)
         let closedState = closedState
@@ -490,6 +490,7 @@ final class FDConvSession: @unchecked Sendable {
             Logger.app.errorFile("[KWWK] no folder for conversation files; marking \(id) unavailable: \(error)")
             return .unavailable(unavailable, error)
         }
+        let storage = legacyReader(storage, root: root)
         var package = packageRelativePath.map { root.appendingPathComponent($0, isDirectory: true) }
             ?? FDConvStore.packageURL(conversationId: id, creation: creation, root: root)
         if let problem = ConversationIndex.packageProblem(ofRowId: id) {
@@ -563,7 +564,11 @@ final class FDConvSession: @unchecked Sendable {
                     let version: Int? = if case let .readOnly(v) = area.access { v } else { nil }
                     return .unavailable(unavailable, DataAreaError.readOnly(path: area.rootURL.path, formatVersion: version))
                 case .notFoundInLegacyDB:
-                    break
+                    if DataAreaMigrationCoordinator.shared.isLeftInOldDatabase(id, for: area) {
+                        Logger.app.infoFile("[Migration] 5.x conversation \(id) does not belong into this data area; not making it")
+                        let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
+                        return .unavailable(unavailable, FDConvStore.StoreError.missingPackage(id))
+                    }
                 }
             } catch let error as FDConvStore.StoreError where error == .missingPackage(id.lowercased()) {
                 let unavailable = FDConvStore.unavailable(conversationId: id, packageURL: package, root: root)
@@ -607,6 +612,12 @@ final class FDConvSession: @unchecked Sendable {
             Logger.app.errorFile("[KWWK] cannot make conversation file for \(id); marking unavailable: \(error)")
             return .unavailable(unavailable, error)
         }
+    }
+
+    /// What of `storage` belongs into the data area of `root`. A session takes the old database while that is not known yet.
+    private static func legacyReader(_ storage: any LegacyDatabaseReading, root: URL) -> any LegacyDatabaseReading {
+        guard let area = DataAreaRegistry.area(containing: root) else { return storage }
+        return DataAreaMigrationCoordinator.shared.oldDatabase(storage, for: area)
     }
 
     /// The reply a crash, or a package that went away, left in the draft, written into the package just opened.
@@ -1099,7 +1110,7 @@ final class FDConvSession: @unchecked Sendable {
         let id = conversationId
         let isPlaceholder = id.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix)
         let models = Self.localModelNames()
-        let reader = LegacyReaderBox(legacyDB)
+        let reader = LegacyReaderBox(AppEnvironment.current.legacyDatabase)
         let closedState = closedState
         let baseNextDelay = min(delay * 2, Self.downloadLookMaxInterval)
         downloadWaitContext = DownloadWaitContext(
@@ -1183,12 +1194,13 @@ final class FDConvSession: @unchecked Sendable {
                         look = .notReadable(error)
                     }
                 case .missing:
+                    let storage = Self.legacyReader(reader.reader, root: root)
                     if isMarkedDeleted {
                         look = .deleted(FDConvStore.StoreError.conversationDeleted(id.lowercased()))
-                    } else if allowsCreatingPackage, (try? reader.reader.legacyConversationSnapshot(identifier: id)) != nil {
+                    } else if allowsCreatingPackage, (try? storage.legacyConversationSnapshot(identifier: id)) != nil {
                         look = .reopened(OpeningBox(Self.openOnQueue(
                             conversationId: id, creation: creation, packageRelativePath: knownPath,
-                            storage: reader.reader, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
+                            storage: storage, localModels: models, allowsCreatingPackage: allowsCreatingPackage,
                         )))
                     } else {
                         if !wasMissing {

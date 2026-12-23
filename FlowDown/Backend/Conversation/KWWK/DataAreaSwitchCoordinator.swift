@@ -14,14 +14,33 @@ enum DataAreaSwitchOutcome: Sendable {
 final class AsyncSerialGate: @unchecked Sendable {
     private struct State {
         var locked = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
+        /// The one that holds the gate leaves the data area in use, with its list, as it is.
+        var keepsArea = false
+        var waiters: [(continuation: CheckedContinuation<Void, Never>, keepsArea: Bool)] = []
         var idleCallbacks: [@Sendable () -> Void] = []
+        var areaCallbacks: [@Sendable () -> Void] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var isLocked: Bool {
         state.withLock { $0.locked }
+    }
+
+    /// Whether the one that holds the gate may replace the data area in use.
+    var isReplacingArea: Bool {
+        state.withLock { $0.locked && !$0.keepsArea }
+    }
+
+    func whenNotReplacingArea(_ callback: @escaping @Sendable () -> Void) {
+        let runNow = state.withLock { s -> Bool in
+            guard s.locked, !s.keepsArea else { return true }
+            s.areaCallbacks.append(callback)
+            return false
+        }
+        if runNow {
+            callback()
+        }
     }
 
     func whenIdle(_ callback: @escaping @Sendable () -> Void) {
@@ -35,20 +54,21 @@ final class AsyncSerialGate: @unchecked Sendable {
         }
     }
 
-    func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
-        await acquire()
+    func withLock<T>(keepsArea: Bool = false, _ operation: () async throws -> T) async rethrows -> T {
+        await acquire(keepsArea: keepsArea)
         defer { release() }
         return try await operation()
     }
 
-    private func acquire() async {
+    private func acquire(keepsArea: Bool) async {
         await withCheckedContinuation { continuation in
             let resumeNow = state.withLock { s -> Bool in
                 if !s.locked {
                     s.locked = true
+                    s.keepsArea = keepsArea
                     return true
                 }
-                s.waiters.append(continuation)
+                s.waiters.append((continuation, keepsArea))
                 return false
             }
             if resumeNow {
@@ -59,13 +79,22 @@ final class AsyncSerialGate: @unchecked Sendable {
 
     private func release() {
         let (next, callbacks) = state.withLock { s -> (CheckedContinuation<Void, Never>?, [@Sendable () -> Void]) in
-            if !s.waiters.isEmpty {
-                return (s.waiters.removeFirst(), [])
+            var pending: [@Sendable () -> Void] = []
+            var next: CheckedContinuation<Void, Never>?
+            if s.waiters.isEmpty {
+                s.locked = false
+                pending = s.idleCallbacks
+                s.idleCallbacks.removeAll()
+            } else {
+                let waiter = s.waiters.removeFirst()
+                s.keepsArea = waiter.keepsArea
+                next = waiter.continuation
             }
-            s.locked = false
-            let pending = s.idleCallbacks
-            s.idleCallbacks.removeAll()
-            return (nil, pending)
+            if !s.locked || s.keepsArea {
+                pending += s.areaCallbacks
+                s.areaCallbacks.removeAll()
+            }
+            return (next, pending)
         }
         next?.resume()
         for callback in callbacks {
@@ -85,6 +114,18 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     private let gate = AsyncSerialGate()
 
+    /// What of this device's data waits to go into the open iCloud data area (`ICloudMoveRecord`), kept in memory for the
+    /// status, which is asked for on the main thread.
+    private struct WaitingMove {
+        var areaIdentity: String
+        var count: Int
+        /// What its iCloud side has to be downloaded for, and what of it was downloaded already when it was tried last.
+        var waiting: [String]
+        var tried: Set<String> = []
+    }
+
+    private let waitingMove = OSAllocatedUnfairLock<WaitingMove?>(initialState: nil)
+
     private init() {}
 
     /// True while a serialized data-area switch, live account change, erase, delete, or reset is running.
@@ -95,6 +136,20 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     /// Invokes `work` on the main actor once all queued serialized data-area transitions finish.
     func whenTransitionFinished(_ work: @escaping @MainActor @Sendable () -> Void) {
         gate.whenIdle {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { work() }
+            }
+        }
+    }
+
+    /// The same for the conversation list, which stays in use while what is left on this device is moved into the open iCloud
+    /// data area: that changes its files like another device does.
+    var isReplacingArea: Bool {
+        gate.isReplacingArea
+    }
+
+    func whenAreaReplaced(_ work: @escaping @MainActor @Sendable () -> Void) {
+        gate.whenNotReplacingArea {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { work() }
             }
@@ -124,6 +179,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
                 }
                 _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                continueMoveAfterDownloads()
                 return outcome
             } catch {
                 await MainActor.run {
@@ -143,6 +199,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             guard let current = FDConvDataArea.activeResult else { return }
             // Before anything else: what waits from Files is for the account that is left.
             FilesRequestRunner.shared.stop()
+            DataAreaMigrationCoordinator.shared.accountMayHaveChanged()
             let directories: LocalDirectories
             let environment: DataAreaEnvironment
             do {
@@ -183,6 +240,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                         Logger.app.errorFile("[DataAreaSwitch] cannot update refreshed identity token: \(error)")
                     }
                 }
+                await continueMoveLocked()
                 _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
                 return
             }
@@ -199,6 +257,18 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             // and just signed in / turned iCloud Drive ON, merge their local data into iCloud so nothing is stranded.
             if current.area.kind == .local, chosen.kind == .iCloud, environment.syncEnabled {
                 do {
+                    _ = try await beginMove(environment: environment, directories: directories)
+                } catch {
+                    // With iCloud open, nothing would say any more that the data on this device still has to go there.
+                    Logger.app.errorFile("[DataAreaSwitch] cannot record what has to be moved into iCloud, staying on this device: \(error)")
+                    await activateArea(current.area, preferredSelection: previousSelection)
+                    await MainActor.run {
+                        DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
+                    }
+                    _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+                    return
+                }
+                do {
                     _ = try await mergeLocalIntoICloudOffMain(
                         directories: directories,
                         environment: environment,
@@ -213,6 +283,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
                 }
                 await activateArea(next.area, preferredSelection: previousSelection)
+                // An account that was in use before, with something still waiting for it.
+                await continueMoveLocked(onlyWithDownloads: true)
             } catch {
                 Logger.app.errorFile("[DataAreaSwitch] cannot reopen data area after account change: \(error)")
                 // Reactivate the previous area so reconciler and small-file watchers recover instead of staying stopped
@@ -224,6 +296,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 DataAreaSyncStatusMonitor.shared.setSwitching(false, triggerRefresh: false)
             }
             _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
+            continueMoveAfterDownloads()
         }
     }
 
@@ -267,12 +340,16 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         }
 
         if let active = FDConvDataArea.activeArea, active.kind == .iCloud {
+            await continueMoveLocked()
             return .alreadyActive(area: active)
         }
 
         let previousSelection = await stopActiveSessionsAndWatchers()
 
+        var undoMove: (@Sendable () throws -> Void)?
         do {
+            // When the app is closed before this, the next launch opens iCloud and records it (`DataAreaSetup`).
+            undoMove = try await beginMove(environment: environment, directories: directories)
             let report = try await mergeLocalIntoICloudOffMain(
                 directories: directories,
                 environment: environment,
@@ -284,6 +361,14 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             return .switched(area: next.area, report: report)
         } catch {
             SyncSettings.setSyncEnabled(previousSyncEnabled)
+            // The data on this device is in use again.
+            if let undoMove {
+                do {
+                    try await DataAreaQueue.shared.perform(undoMove)
+                } catch {
+                    Logger.app.errorFile("[DataAreaSwitch] cannot take back what had to be moved into iCloud: \(error)")
+                }
+            }
             if let previousArea {
                 await activateArea(previousArea, preferredSelection: previousSelection)
             }
@@ -304,6 +389,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         guard let iCloudArea = currentArea, iCloudArea.kind == .iCloud else {
             return .alreadyActive(area: currentArea)
         }
+        let iCloudToken = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
 
         // What was changed in Files belongs into the data that is copied now. What still waits for a download is kept for
         // when sync is on again.
@@ -332,6 +418,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             let next = try await DataAreaQueue.shared.perform {
                 try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
+            // What was waiting for iCloud is shown on this device again, and moved with everything else the next time.
+            await forgetMove(to: iCloudArea.identity, token: iCloudToken, directories: directories)
             await activateArea(next.area, preferredSelection: previousSelection)
             return .switched(area: next.area, report: report)
         } catch {
@@ -369,10 +457,181 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 if let prevLocal { DataAreaRegistry.register(prevLocal) }
                 if let prevICloud { DataAreaRegistry.register(prevICloud) }
             }
-            let report = try DataAreaMerger.mergeLocalIntoICloud(local: localArea, icloud: icloudArea)
-            SharedSecretRecord.deleteSecretsOfDeletedItems(in: icloudArea, localFolder: directories.local, secretStore: secretStore)
-            return report
+            let token = environment.ubiquityIdentityToken
+            return try self.moveOnQueue(from: localArea, to: icloudArea, token: token, directories: directories, secretStore: secretStore) {
+                DataAreaAccountIdentity.tokensEqual(token, FDConvDataArea.accountToken)
+            }
         }
+    }
+
+    // MARK: What Still Has To Go Into iCloud
+
+    /// How many items on this device wait to go into `area`.
+    func waitingMoveCount(for area: any DataArea) -> Int {
+        waitingMove.withLock { $0?.areaIdentity == area.identity ? $0?.count ?? 0 : 0 }
+    }
+
+    /// For the data area just opened, off the main thread.
+    func loadWaitingMove(for opened: DataAreaSetup.Result, directories: LocalDirectories) {
+        guard opened.area.kind == .iCloud else { return noteWaitingMove(nil, for: opened.area) }
+        do {
+            let record = try ICloudMoveStore.read(from: ICloudMoveStore.fileURL(in: directories.local))
+            let account = record?.account(of: opened.area.identity, token: opened.state.ubiquityIdentityToken)
+            // Tried a moment ago by a switch: that knows what is waiting for a download.
+            if account != nil, waitingMoveCount(for: opened.area) > 0 { return }
+            noteWaitingMove(account, for: opened.area)
+        } catch {
+            Logger.app.errorFile("[DataAreaSwitch] cannot read what has to be moved into iCloud: \(error)")
+            waitingMove.withLock { $0 = WaitingMove(areaIdentity: opened.area.identity, count: 1, waiting: []) }
+        }
+    }
+
+    /// Goes on with what waits for the open iCloud data area, without holding up the launch.
+    func continueMoveAfterLaunch() {
+        guard let area = FDConvDataArea.activeArea, waitingMoveCount(for: area) > 0 else { return }
+        Task.detached(priority: .utility) { [self] in
+            await gate.withLock(keepsArea: true) { await continueMoveLocked() }
+        }
+    }
+
+    /// The lists changed: a download that something waits for may have arrived. Looks at the files of what is waiting only,
+    /// off the main thread, and only while something is.
+    func continueMoveAfterDownloads() {
+        guard waitingMove.withLock({ $0?.waiting.isEmpty == false }) else { return }
+        Task.detached(priority: .utility) { [self] in
+            guard hasNewDownloads() else { return }
+            await gate.withLock(keepsArea: true) { await continueMoveLocked(onlyWithDownloads: true) }
+        }
+    }
+
+    private func hasNewDownloads() -> Bool {
+        guard let area = FDConvDataArea.activeArea, let move = waitingMove.withLock({ $0 }), move.areaIdentity == area.identity else { return false }
+        return !ICloudMoveStore.downloaded(move.waiting, in: area).subtracting(move.tried).isEmpty
+    }
+
+    /// Moves what is left, with the iCloud data area in use: like a change from another device, every file is written in a
+    /// coordinated write, and what is there already is merged. Never into another account's iCloud.
+    private func continueMoveLocked(onlyWithDownloads: Bool = false) async {
+        guard SyncSettings.isSyncEnabled, let opened = FDConvDataArea.activeResult, opened.area.kind == .iCloud,
+              !opened.area.access.isReadOnly, waitingMoveCount(for: opened.area) > 0
+        else { return }
+        let area = opened.area
+        let secretStore = ModelManager.shared.secretStore
+        do {
+            let report = try await DataAreaQueue.shared.perform { () -> DataAreaMergeReport? in
+                guard !onlyWithDownloads || self.hasNewDownloads(), FDConvDataArea.isStillCurrent(area) else { return nil }
+                let directories = try FDConvDataArea.directoriesProvider()
+                return try self.withLocalArea(in: directories) { local in
+                    try self.moveOnQueue(
+                        from: local, to: area, token: opened.state.ubiquityIdentityToken, directories: directories, secretStore: secretStore,
+                    ) {
+                        FDConvDataArea.isStillCurrent(area)
+                    }
+                }
+            }
+            guard let report else { return }
+            Logger.app.infoFile(
+                "[DataAreaSwitch] went on moving into iCloud: \(report.waitingForDownload.count) waiting, \(report.failedItems.count) failed",
+            )
+            if let reconciler = ConversationManager.shared.files.activeReconciler, reconciler.area === area {
+                await Task.detached(priority: .utility) { _ = reconciler.reconcileNow() }.value
+                await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            }
+            await SmallFilesCoordinator.shared.reloadNow()
+        } catch {
+            Logger.app.errorFile("[DataAreaSwitch] cannot go on moving into iCloud: \(error)")
+        }
+        await MainActor.run { DataAreaSyncStatusMonitor.shared.refreshCountsOnly() }
+    }
+
+    /// Returns what puts the record back as it was.
+    private func beginMove(environment: DataAreaEnvironment, directories: LocalDirectories) async throws -> @Sendable () throws -> Void {
+        let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+        let before = try await DataAreaQueue.shared.perform {
+            let versions = FDConvDataArea.versionProviderFactory()
+            return try ICloudMoveStore.begin(
+                from: LocalDataArea(rootURL: directories.localData, versions: versions),
+                to: DataAreaChooser.choose(environment, directories: directories, versions: versions).identity,
+                token: environment.ubiquityIdentityToken, at: recordURL,
+            )
+        }
+        return { try ICloudMoveStore.restore(before, at: recordURL) }
+    }
+
+    /// Both data areas are registered. What waits for another account stays where it is.
+    private func moveOnQueue(
+        from local: any DataArea, to icloud: any DataArea, token: Data?, directories: LocalDirectories, secretStore: SecretStore,
+        isStillCurrent: () -> Bool,
+    ) throws -> DataAreaMergeReport {
+        let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+        let record = try ICloudMoveStore.read(from: recordURL)
+        let waitingBefore = waitingMove.withLock { $0?.areaIdentity == icloud.identity ? $0?.waiting ?? [] : [] }
+        let downloadedBefore = ICloudMoveStore.downloaded(waitingBefore, in: icloud)
+        let report = try DataAreaMerger.mergeLocalIntoICloud(
+            local: local, icloud: icloud,
+            excluding: record?.itemsOfOthers(than: icloud.identity, token: token) ?? [],
+            mergesMarkers: record?.account(of: icloud.identity, token: token)?.hasMergedMarkers != true,
+            isStillCurrent: isStillCurrent,
+        )
+        if isStillCurrent() {
+            SharedSecretRecord.deleteSecretsOfDeletedItems(in: icloud, localFolder: directories.local, secretStore: secretStore)
+        }
+        var left = record?.account(of: icloud.identity, token: token)
+        do {
+            left = try ICloudMoveStore.finish(report, from: local, to: icloud.identity, token: token, at: recordURL)
+        } catch {
+            // The chats are moved. The record names more than is left, until the next time.
+            Logger.app.errorFile("[DataAreaSwitch] cannot record what is left to move into iCloud: \(error)")
+        }
+        noteWaitingMove(left, for: icloud, waiting: report.waitingForDownload, downloadedBefore: downloadedBefore)
+        return report
+    }
+
+    /// A download that arrived during the move, after its item had its turn, is not in `downloadedBefore`: it is tried again.
+    private func noteWaitingMove(
+        _ account: ICloudMoveRecord.Account?, for area: any DataArea, waiting: [String]? = nil, downloadedBefore: Set<String> = [],
+    ) {
+        let move: WaitingMove? = account.map { account in
+            WaitingMove(
+                areaIdentity: area.identity, count: max(account.items.count, 1), waiting: waiting ?? account.items.sorted(),
+                tried: waiting.map { ICloudMoveStore.downloaded($0, in: area).intersection(downloadedBefore) } ?? [],
+            )
+        }
+        waitingMove.withLock { $0 = move }
+    }
+
+    private func withLocalArea<T>(in directories: LocalDirectories, _ body: (any DataArea) throws -> T) throws -> T {
+        let local = LocalDataArea(rootURL: directories.localData, versions: FDConvDataArea.versionProviderFactory())
+        if FileManager.default.fileExists(atPath: local.rootURL.path) { _ = DataAreaFormat.prepare(local, downloadWait: 0) }
+        DataAreaRegistry.register(local)
+        defer { DataAreaRegistry.unregister(local) }
+        return try body(local)
+    }
+
+    /// The data on this device is in use again, or iCloud was emptied.
+    func forgetMove(to identity: String, token: Data?, directories: LocalDirectories) async {
+        waitingMove.withLock { $0 = nil }
+        do {
+            try await DataAreaQueue.shared.perform {
+                try ICloudMoveStore.forget(identity, token: token, at: ICloudMoveStore.fileURL(in: directories.local))
+            }
+        } catch {
+            Logger.app.errorFile("[DataAreaSwitch] cannot remove what had to be moved into iCloud: \(error)")
+        }
+    }
+
+    /// For `DataMaintenance.eraseAllData()`, on `DataAreaQueue`: what waits to go into the erased iCloud would come back there.
+    /// When the data on this device was erased, nothing is left that could wait.
+    func eraseWaitingMoveOnQueue(for area: any DataArea) throws {
+        let directories = try FDConvDataArea.directoriesProvider()
+        let recordURL = ICloudMoveStore.fileURL(in: directories.local)
+        if area.kind == .iCloud {
+            let token = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
+            try withLocalArea(in: directories) { try ICloudMoveStore.erase(area.identity, token: token, from: $0, at: recordURL) }
+        } else {
+            try ICloudMoveStore.restore(nil, at: recordURL)
+        }
+        waitingMove.withLock { $0 = nil }
     }
 
     /// Cancels active streaming replies, clears active chat selection so empty transitions never spuriously auto-create

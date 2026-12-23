@@ -167,7 +167,7 @@ final class MigrationIntroPage: UIViewController, UITableViewDelegate {
 
     func tableView(_: UITableView, viewForFooterInSection _: Int) -> UIView? {
         var config = UIListContentConfiguration.groupedFooter()
-        config.text = String(localized: "Syncing on devices running earlier versions is not affected.")
+        config.text = String(localized: "Update FlowDown on your other devices too. New content on devices running earlier versions appears here only after they're updated.")
         config.textProperties.font = .preferredFont(forTextStyle: .footnote)
         config.textProperties.color = .secondaryLabel
         return UITableViewHeaderFooterView().with { $0.contentConfiguration = config }

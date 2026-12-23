@@ -58,6 +58,9 @@ enum FDConvDataArea {
         return DataAreaAccountIdentity.tokensEqual(token, state.withLock { $0.identityTokenProvider }())
     }
 
+    /// The archived identity token of the iCloud account signed in now; nil when there is none.
+    static var accountToken: Data? { state.withLock { $0.identityTokenProvider }() }
+
     private static let state = OSAllocatedUnfairLock(initialState: State())
     /// One opening/reopening at a time; never asked for on the main thread (`DataAreaQueue.offMain` asserts in DEBUG).
     private static let setupQueue = DispatchQueue(label: "wiki.qaq.flowdown.data-area.setup", qos: .userInitiated)
@@ -140,23 +143,27 @@ enum FDConvDataArea {
                     ($0.environmentProvider, $0.directoriesProvider, $0.versionProviderFactory)
                 }
                 let environment = envProvider(SyncSettings.isSyncEnabled)
-                let directories = try dirProvider()
+                let directories: LocalDirectories
                 let result: DataAreaSetup.Result
                 do {
+                    directories = try dirProvider()
                     result = try DataAreaSetup.run(
                         environment: environment,
                         directories: directories,
                         versions: versionsFactory(),
+                        recordsMove: true,
                     )
                 } catch {
                     state.withLock { if $0.opened == nil { $0.failed = true } }
                     publishFileProviderLanguage()
                     throw error
                 }
+                DataAreaMigrationCoordinator.shared.willOpen(result.area)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
                 }
+                DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: directories)
                 publishFileProviderActiveAreaState(for: result, environment: environment, directories: directories)
                 observeAccountChanges()
                 Task { @MainActor in DataAreaSyncStatusMonitor.shared.refresh() }
@@ -202,10 +209,12 @@ enum FDConvDataArea {
                     DataAreaRegistry.unregisterLocalState(forConversationsRoot: previousArea.conversationsURL)
                     DataAreaRegistry.unregisterIndexDirectory(forConversationsRoot: previousArea.conversationsURL)
                 }
+                DataAreaMigrationCoordinator.shared.willOpen(result.area)
                 state.withLock { s in
                     s.opened = result
                     s.failed = false
                 }
+                DataAreaSwitchCoordinator.shared.loadWaitingMove(for: result, directories: resolvedDirectories)
                 publishFileProviderActiveAreaState(for: result, environment: resolvedEnvironment, directories: resolvedDirectories)
                 observeAccountChanges()
                 return result

@@ -51,6 +51,8 @@ enum DataMaintenance {
     }
 
     private static let hooks = OSAllocatedUnfairLock(initialState: Hooks())
+    /// The iCloud data area `deleteICloudData(willReset: true)` deleted, for the `reset()` that follows.
+    private static let deletedICloudArea = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     static var secretStore: SecretStore {
         get { hooks.withLock { $0.secretStore } }
@@ -181,6 +183,9 @@ enum DataMaintenance {
                 if let area = activeArea {
                     try await DataAreaQueue.shared.perform {
                         try DataAreaMigrationCoordinator.shared.endLegacyPullBeforeEraseOnQueue(for: area)
+                        // What waits to go into iCloud goes first: when the app is closed halfway, the next launch would put it
+                        // there. On this device it goes with the rest, and what is left is known to wait until then.
+                        if area.kind == .iCloud { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
                         try eraseDataAreaOnQueue(
                             area,
                             knownConversationIds: erased + legacyConversationIds,
@@ -188,6 +193,8 @@ enum DataMaintenance {
                             knownMCPIds: legacyMCPServerIds,
                             knownTemplateIds: legacyTemplateIds,
                         )
+                        if area.kind == .local { try DataAreaSwitchCoordinator.shared.eraseWaitingMoveOnQueue(for: area) }
+                        try DataAreaMigrationCoordinator.shared.markOldDatabaseErasedOnQueue(for: area)
                         DataAreaMigrationCoordinator.shared.markMigrationCompletedAfterEraseOnQueue(for: area)
                     }
                 }
@@ -306,6 +313,10 @@ enum DataMaintenance {
                 nil
             }
 
+            let iCloudIdentity = wasUsingICloud
+                ? activeArea?.identity
+                : FDConvDataArea.accountToken.map(DataAreaChooser.identity(token:))
+            let iCloudToken = FDConvDataArea.activeResult?.state.ubiquityIdentityToken
             if wasUsingICloud {
                 FDConvDataArea.clearActiveArea()
             }
@@ -340,11 +351,16 @@ enum DataMaintenance {
                 throw error
             }
 
+            if willReset { deletedICloudArea.withLock { $0 = iCloudIdentity } }
             if wasUsingICloud, !willReset {
                 // Keep the iCloud folder deleted: disable sync and switch cleanly to LocalDataArea so the app stays
                 // operational without immediately recreating `<container>/FlowDown/`.
                 SyncSettings.setSyncEnabled(false)
                 BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "iCloud data deleted")
+                // What had not gone into iCloud yet is not deleted with it, but used on this device again.
+                if let iCloudIdentity, let directories = try? await DataAreaQueue.shared.perform({ try FDConvDataArea.directoriesProvider() }) {
+                    await DataAreaSwitchCoordinator.shared.forgetMove(to: iCloudIdentity, token: iCloudToken, directories: directories)
+                }
                 if let next = try? await DataAreaQueue.shared.perform({
                     let directories = try FDConvDataArea.directoriesProvider()
                     let environment = FDConvDataArea.currentEnvironment(syncEnabled: false)
@@ -396,6 +412,19 @@ enum DataMaintenance {
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
             try? secretStore.clearLocalFallbackSecrets()
             MCPService.shared.forgetServers { _ in true }
+            let local = try? FDConvDataArea.directoriesProvider().local
+            let pulledHistories = pulledHistoriesToKeep(local: local)
+            // Right after the files are gone: the app may be closed at any time.
+            let keepPulledHistories = {
+                guard let local, let pulledHistories else { return }
+                do {
+                    try OldDatabaseRecordStore.update(at: local.appendingPathComponent(OldDatabaseRecordStore.fileName)) {
+                        $0.pulledHistories = pulledHistories
+                    }
+                } catch {
+                    Logger.app.errorFile("[DataMaintenance] cannot keep that the old iCloud history was read: \(error)")
+                }
+            }
             let targets = resetTargetsProvider?()
             if let targets {
                 targets.cleanCaches()
@@ -409,7 +438,7 @@ enum DataMaintenance {
                 removeContents(of: appGroupModelsURL)
             }
             if let targets {
-                legacyDB.close()
+                AppEnvironment.current.legacyDatabase.close()
                 resetSettings(defaults: targets.defaults, domain: targets.domain)
                 removeAppFiles(
                     documents: targets.documents,
@@ -417,12 +446,14 @@ enum DataMaintenance {
                     temporary: targets.temporary,
                     keeping: [targets.databaseDir],
                 )
+                keepPulledHistories()
                 targets.legacyDatabaseReset()
             } else {
-                let legacyDatabaseDir = legacyDB.databaseDir
-                legacyDB.close()
+                let legacyDatabaseDir = AppEnvironment.current.legacyDatabase.databaseDir
+                AppEnvironment.current.legacyDatabase.close()
                 resetSettings(defaults: .standard, domain: Bundle.main.bundleIdentifier!)
                 removeAppFiles(keeping: [legacyDatabaseDir])
+                keepPulledHistories()
                 try? FileManager.default.removeItem(at: legacyDatabaseDir)
                 #if !targetEnvironment(macCatalyst)
                     if let containerURL = FileProviderBridgeContract.appGroupContainerURL() {
@@ -435,6 +466,18 @@ enum DataMaintenance {
             }
         }
         terminateOrInvokeHook()
+    }
+
+    /// After "Reset and Delete iCloud Data", turning sync on must not read the 5.x history, which stays in iCloud for the
+    /// devices that still use it, back into what was deleted. Nil for a plain reset, which starts like a new install.
+    private static func pulledHistoriesToKeep(local: URL?) -> [String: Int64]? {
+        let deleted = deletedICloudArea.withLock { identity in
+            defer { identity = nil }
+            return identity
+        }
+        guard let deleted, let local else { return nil }
+        return MigrationStateStore.read(from: local.appendingPathComponent(MigrationStateStore.fileName))
+            .legacyPullCompletions(afterDeleting: deleted, atMs: ConversationTimestamp.milliseconds(of: Date()))
     }
 
     static func resetSettings(defaults: UserDefaults, domain: String) {
@@ -476,6 +519,10 @@ enum DataMaintenance {
     ) throws {
         let nowMs = ConversationTimestamp.milliseconds(of: Date())
 
+        // A marker written here deletes the item in iCloud as soon as sync is on, on every device. With sync off, only what is
+        // on this device is erased. The markers of what was deleted by itself stay in either case.
+        let writesMarkers = area.kind == .iCloud
+
         // 1. Conversations: collect real IDs from downloaded packages, in-memory list, and read-only DB overlay,
         //    write deletion markers, and remove downloaded packages (never removing `.icloud` placeholders).
         var conversationIds = Set<String>()
@@ -493,7 +540,7 @@ enum DataMaintenance {
                 conversationIds.insert(headerId)
             }
         }
-        for id in conversationIds.sorted() {
+        for id in conversationIds.sorted() where writesMarkers {
             let markerURL = ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id)
             try ConversationDeletion.writeMarker(at: markerURL, deletedAt: nowMs)
         }
@@ -566,7 +613,7 @@ enum DataMaintenance {
                 if idsByLower[lower] == nil { idsByLower[lower] = parsed }
             }
         }
-        for lower in idsByLower.keys.sorted() {
+        for lower in idsByLower.keys.sorted() where area.kind == .iCloud {
             if let id = idsByLower[lower] {
                 try DataAreaFiles.writeSmallFile(Data(), to: kind.markerURL(in: area, id: id))
             }

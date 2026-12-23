@@ -78,6 +78,8 @@ class ChatView: UIView {
     let migrationReadOnlyBanner = MigrationReadOnlyBannerView().with {
         $0.isHidden = true
     }
+    /// While the launch is finding out which chats there are.
+    private let listingIndicator = UIActivityIndicatorView(style: .medium)
     var onCreateNewChat: (() -> Void)?
     var onSuggestNewChat: ((Conversation.ID) -> Void)?
 
@@ -93,6 +95,8 @@ class ChatView: UIView {
             let editorBounds: ConstraintRelatableTarget = self
         #endif
 
+        addSubview(listingIndicator)
+        listingIndicator.snp.makeConstraints { $0.center.equalToSuperview() }
         editor.handlerColor = handlerColor
         editor.delegate = self
         addInteraction(UIDropInteraction(delegate: self))
@@ -205,7 +209,15 @@ class ChatView: UIView {
         let readOnly = isReadOnlyMigrationFallback
         let wasHidden = migrationReadOnlyBanner.isHidden
         migrationReadOnlyBanner.isHidden = !readOnly
-        editor.isUserInteractionEnabled = !readOnly
+        // What is written while no chat is there yet would belong to none.
+        let isListing = conversationIdentifier == nil && ConversationManager.shared.isListingConversationFiles
+        if isListing, !listingIndicator.isAnimating {
+            listingIndicator.startAnimating()
+            ConversationManager.shared.whenConversationFilesListed { [weak self] in self?.updateReadOnlyMigrationState() }
+        } else if !isListing {
+            listingIndicator.stopAnimating()
+        }
+        editor.isUserInteractionEnabled = !readOnly && !isListing
         editor.alpha = readOnly ? 0.45 : 1.0
         if readOnly {
             editor.endEditing(true)

@@ -663,6 +663,11 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// Whether the conversation was made in this process and its file was not found yet.
+    func isMadeHere(_ id: String) -> Bool {
+        lock.withLock { inUse && optimisticCreatedIds.contains(id.lowercased()) }
+    }
+
     /// Cached index entry metadata for `id`, if present (zero disk I/O).
     func entry(for id: String) -> Described? {
         lock.withLock {
@@ -2039,7 +2044,9 @@ extension ConversationManager {
                                 legacyReader: legacyDB,
                                 localModels: localModels,
                             )
-                            if outcome == .deleted || outcome == .readOnly {
+                            if outcome == .deleted || outcome == .readOnly
+                                || outcome == .notFoundInLegacyDB && DataAreaMigrationCoordinator.shared.isLeftInOldDatabase(conversationId, for: area)
+                            {
                                 fileList.clearLocalInfoPending(conversationId, ifAtMost: writeGeneration)
                                 fileList.removeOptimistic(conversationId)
                                 DispatchQueue.main.async { ConversationManager.shared.scanAll() }

@@ -26,7 +26,6 @@ struct OldAppUsedAgainTests {
             await app.quit()
             try app.write5xLater()
             try await app.launch()
-            // Today: only "Old chat", without the message added to it.
             #expect(app.listedTitles() == [Self.newTitle, Self.oldTitle])
             let (moved, old) = try (app.textsInNewData(), app.textsInOldData())
             #expect(moved == Self.everything, "in the 5.x database: \(old)")
@@ -42,9 +41,48 @@ struct OldAppUsedAgainTests {
             try await app.launch()
             let result = await app.deleteOldData()
             print("Delete Old Data: \(result)")
-            // Today: the delete is offered and succeeds, and what was written in 5.x later exists nowhere any more.
             let left = try Set(app.textsInNewData() + app.textsInOldData()).sorted()
             #expect(left == Self.everything, "Delete Old Data: \(result)")
+        }
+    }
+
+    @Test @MainActor
+    func `Delete Old Data keeps everything while the old iCloud history cannot be read, and can be tried again`() async throws {
+        try await Self.withUpgrade("old-offline") { app in
+            try await app.launch()
+            DataAreaMigrationCoordinator.shared.cloudPullerFactory = { Offline() }
+            let offline = await app.deleteOldData()
+            #expect(offline == Deletion(isOffered: true, error: .localDeleteFailed, isDatabaseGone: false, zoneDeletions: 0))
+
+            DataAreaMigrationCoordinator.shared.cloudPullerFactory = { NothingNewInOldCloud() }
+            let online = await app.deleteOldData()
+            #expect(online == Deletion(isOffered: true, error: nil, isDatabaseGone: true, zoneDeletions: 1))
+            #expect(try app.textsInNewData() == [Self.oldText])
+        }
+    }
+
+    @Test @MainActor
+    func `what another device still wrote in 5.x is moved before Delete Old Data deletes it`() async throws {
+        try await Self.withUpgrade("old-elsewhere") { app in
+            try await app.launch()
+            DataAreaMigrationCoordinator.shared.cloudPullerFactory = { WrittenElsewhere() }
+            let result = await app.deleteOldData()
+            #expect(result == Deletion(isOffered: true, error: nil, isDatabaseGone: true, zoneDeletions: 1))
+            #expect(try app.textsInNewData() == [Self.oldText, Self.newText].sorted())
+        }
+    }
+
+    @Test @MainActor
+    func `after Erase All Data, Delete Old Data brings nothing back`() async throws {
+        try await Self.withUpgrade("old-erased") { app in
+            try await app.launch()
+            try await DataMaintenance.eraseAllData()
+            await app.settle()
+            DataAreaMigrationCoordinator.shared.cloudPullerFactory = { WrittenElsewhere() }
+            let result = await app.deleteOldData()
+            #expect(result.error == nil && result.isDatabaseGone, "Delete Old Data: \(result)")
+            #expect(try app.textsInNewData().isEmpty)
+            #expect(app.listedTitles().isEmpty)
         }
     }
 
@@ -77,6 +115,65 @@ struct OldAppUsedAgainTests {
         }
     }
 
+    // MARK: Other Devices That Still Use 5.x
+
+    private static let updateOtherDevices = "Update FlowDown on your other devices too. New content on devices running earlier versions appears here only after they're updated."
+
+    @Test @MainActor
+    func `Settings asks to update the other devices as long as the old data can be deleted`() async throws {
+        try await Self.withUpgrade("old-notice") { app in
+            let deleted = UserDefaults.standard.object(forKey: LegacyDataCleanup.deletedDefaultsKey)
+            defer { UserDefaults.standard.set(deleted, forKey: LegacyDataCleanup.deletedDefaultsKey) }
+            UserDefaults.standard.removeObject(forKey: LegacyDataCleanup.deletedDefaultsKey)
+            let notice = String(localized: String.LocalizationValue(Self.updateOtherDevices))
+            try await app.launch()
+            let page = SettingController.SettingContent.DataControlController()
+            page.loadViewIfNeeded()
+            let texts = Self.shownTexts(in: page.view)
+            let index = try #require(texts.firstIndex(of: notice), "shown in Settings: \(texts)")
+            #expect(try index > #require(texts.firstIndex(of: String(localized: "Enable iCloud Sync"))))
+            #expect(try index < #require(texts.firstIndex(of: String(localized: "Maintenance"))))
+
+            // Deleted on the next page, then back.
+            UserDefaults.standard.set(true, forKey: LegacyDataCleanup.deletedDefaultsKey)
+            page.beginAppearanceTransition(true, animated: false)
+            page.endAppearanceTransition()
+            #expect(!Self.shownTexts(in: page.view).contains(notice))
+        }
+    }
+
+    @Test @MainActor
+    func `control, while the old data is not moved completely Settings does not ask to update the other devices`() async throws {
+        try await Self.withUpgrade("old-notice-early") { app in
+            try await app.launch()
+            var moving = DataAreaMigrationCoordinator.shared.uiSnapshot.value
+            moving.conversationsCompleted = false
+            DataAreaMigrationCoordinator.shared.uiSnapshot.send(moving)
+            let page = SettingController.SettingContent.DataControlController()
+            page.loadViewIfNeeded()
+            await app.settle()
+            let texts = Self.shownTexts(in: page.view)
+            #expect(texts.contains(String(localized: "Enable iCloud Sync")))
+            #expect(!texts.contains(String(localized: String.LocalizationValue(Self.updateOtherDevices))))
+        }
+    }
+
+    @Test @MainActor
+    func `the page before the update asks to update the other devices`() throws {
+        let page = MigrationIntroPage(flow: MigrationFlow(entry: .intro))
+        page.loadViewIfNeeded()
+        let footer = try #require(page.tableView(page.tableView, viewForFooterInSection: 0) as? UITableViewHeaderFooterView)
+        let text = (footer.contentConfiguration as? UIListContentConfiguration)?.text
+        #expect(text == String(localized: String.LocalizationValue(Self.updateOtherDevices)))
+    }
+
+    @MainActor
+    private static func shownTexts(in view: UIView) -> [String] {
+        if view.isHidden { return [] }
+        if let label = view as? UILabel { return [label.text ?? ""] }
+        return view.subviews.flatMap(shownTexts(in:))
+    }
+
     // MARK: The App
 
     private struct Deletion: Equatable {
@@ -90,6 +187,23 @@ struct OldAppUsedAgainTests {
     /// The old iCloud history was read to its end and held nothing more than this device has.
     private struct NothingNewInOldCloud: LegacyCloudKitPulling {
         func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult { .completed(LegacyPullDelta()) }
+    }
+
+    private struct Offline: LegacyCloudKitPulling {
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult { .deferred("offline") }
+    }
+
+    /// One conversation of a device that still uses 5.x.
+    private struct WrittenElsewhere: LegacyCloudKitPulling {
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            let (id, date) = (UUID().uuidString, Date().addingTimeInterval(-600))
+            var delta = LegacyPullDelta()
+            delta.conversations = [LegacyConversationRow(objectId: id, title: newTitle, creation: date, shouldAutoRename: false, modified: date)]
+            delta.messages = [LegacyPulledMessage(conversationId: id, row: LegacyMessageRow(
+                objectId: UUID().uuidString, creation: date, modified: date, role: Message.Role.user.rawValue, document: newText,
+            ))]
+            return .completed(delta)
+        }
     }
 
     @MainActor
