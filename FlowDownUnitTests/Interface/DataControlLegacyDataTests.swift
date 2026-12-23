@@ -578,6 +578,37 @@ struct DataControlLegacyDataTests {
         #expect(controller.deleteLegacyDataContainer?.isHidden == false)
     }
 
+    /// The migration page over Settings was closed while it deleted.
+    @Test(arguments: [true, false])
+    func theRowsFollowADeletionOfTheMigrationPage(succeeds: Bool) async throws {
+        try await prepareMonitor()
+        defer { DataAreaSyncStatusMonitor.shared.resetForTesting() }
+        let fixture = try Fixture.make()
+        defer { fixture.tearDown() }
+        let coordinator = DataAreaMigrationCoordinator.shared
+        let previousSnapshot = coordinator.uiSnapshot.value
+        defer {
+            coordinator.uiSnapshot.send(previousSnapshot)
+            OldDataDeletionRun.shared.phase.send(.none)
+        }
+        coordinator.uiSnapshot.send(Self.completedSnapshot)
+        let controller = makeController(fixture: fixture)
+        #expect(controller.deleteLegacyDataContainer?.isHidden == false)
+
+        fixture.cloud.failuresRemaining = succeeds ? 0 : 1
+        let dependencies = fixture.dependencies()
+        let deletion = try #require(OldDataDeletionRun.shared.start { try await LegacyDataCleanup.deleteLegacyData(using: dependencies) })
+        // Shown on the page that "Migrate Data" opens.
+        #expect(controller.deleteLegacyDataContainer?.isHidden == true)
+        #expect(controller.reimportICloudContainer?.isHidden == false)
+        await deletion.value
+        #expect(controller.deleteLegacyDataContainer?.isHidden == succeeds)
+        #expect(controller.reimportICloudContainer?.isHidden == succeeds)
+        if !succeeds {
+            #expect(controller.deleteLegacyDataRow?.descriptionLabel.text == String(localized: "Some old data could not be deleted. Tap to try again."))
+        }
+    }
+
     @Test
     func confirmedDeletionHidesBothRowsAndFailureKeepsRetry() async throws {
         try await prepareMonitor()

@@ -142,6 +142,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         #if DEBUG
             if let previewSnapshot {
                 apply(snapshot: previewSnapshot)
+                followDeletion()
                 previewDidLoad()
                 return
             }
@@ -154,6 +155,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
                 self?.apply(snapshot: snapshot)
             }
             .store(in: &cancellables)
+        followDeletion()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -166,6 +168,7 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         navigationController?.interactivePopGestureRecognizer?.isEnabled = false
+        noteDeletionShown()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -179,10 +182,11 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     }
 
     func apply(snapshot: MigrationFlowSnapshot) {
+        let isDeletion = deletion == .running || deletion == .done
         // Before the old data is deleted everything in it is moved once more. The page stays on what is finished meanwhile.
-        guard deletion != .running, deletion != .done else { return }
+        guard !isDeletion || shownSnapshot.progress.phase != .completed else { return }
         shownSnapshot = snapshot
-        deletion = canDeleteOldData(snapshot) ? .offered : .unavailable
+        if !isDeletion { deletion = canDeleteOldData(snapshot) ? .offered : .unavailable }
         showState()
     }
 
@@ -351,18 +355,39 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
     @discardableResult
     func performDeletion() -> Task<Void, Never>? {
         guard deletion == .offered else { return nil }
-        deletion = .running
-        showState()
-        return Task {
-            do {
-                try await deleteOldData()
-                deletion = .done
-                showState()
-            } catch {
-                deletion = .unavailable
-                apply(snapshot: liveSnapshot)
-                Indicator.present(error, on: self)
-            }
+        return OldDataDeletionRun.shared.start(deleteOldData)
+    }
+
+    /// Also one that began on a page closed by now.
+    private func followDeletion() {
+        OldDataDeletionRun.shared.phase
+            .sink { [weak self] phase in self?.show(phase) }
+            .store(in: &cancellables)
+    }
+
+    private func show(_ phase: OldDataDeletionRun.Phase) {
+        switch phase {
+        case .none: return
+        case .running, .done:
+            deletion = if case .running = phase { .running } else { .done }
+            showState()
+        case .failed:
+            deletion = .unavailable
+            apply(snapshot: liveSnapshot)
+        }
+        DispatchQueue.main.async { [weak self] in self?.noteDeletionShown() }
+    }
+
+    /// What came of it is there once, for a page the person sees.
+    private func noteDeletionShown() {
+        guard viewIfLoaded?.window != nil else { return }
+        let phase = OldDataDeletionRun.shared.phase
+        switch phase.value {
+        case .none, .running: break
+        case .done: phase.send(.none)
+        case let .failed(error):
+            phase.send(.none)
+            Indicator.present(error, on: self)
         }
     }
 

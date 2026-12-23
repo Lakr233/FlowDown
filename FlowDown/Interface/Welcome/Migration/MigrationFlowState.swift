@@ -290,10 +290,11 @@ struct MigrationProgressViewState: Equatable, Sendable {
                     secondaryAction: .getStarted,
                 )
             }
+            // It goes on without the page, like a migration.
             return MigrationActionBarState(
-                primaryTitle: finish,
-                isPrimaryEnabled: !isDeleting,
-                primaryAction: .getStarted,
+                primaryTitle: isDeleting ? String(localized: "Continue in Background") : finish,
+                isPrimaryEnabled: true,
+                primaryAction: isDeleting ? .continueInBackground : .getStarted,
                 secondaryTitle: nil,
                 secondaryAction: .none,
             )

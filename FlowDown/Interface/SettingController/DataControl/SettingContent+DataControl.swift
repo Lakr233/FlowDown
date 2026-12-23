@@ -427,6 +427,11 @@ extension SettingController.SettingContent {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] snapshot in self?.applyLegacyDataRows(snapshot) }
                 .store(in: &cancellables)
+            // The migration page may have been closed while it deletes.
+            OldDataDeletionRun.shared.phase
+                .dropFirst()
+                .sink { [weak self] _ in self?.applyLegacyDataRows(migration.uiSnapshot.value) }
+                .store(in: &cancellables)
         }
 
         private func performPreviousICloudReimport(from controller: UIViewController) {
@@ -434,7 +439,7 @@ extension SettingController.SettingContent {
         }
 
         /// Shows "Migrate Data" until old data has been deleted, and "Delete Old Data" only once the upgrade has
-        /// fully finished with nothing failed.
+        /// fully finished with nothing failed. While the migration page deletes, that page is behind "Migrate Data".
         func applyLegacyDataRows(_ snapshot: MigrationFlowSnapshot) {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
             var showMigrate = !deleted
@@ -443,6 +448,7 @@ extension SettingController.SettingContent {
                 snapshot, persisted: persisted, hasLegacyDatabase: hasLegacyDatabaseProvider(),
                 defaults: currentCleanupDependencies.defaults,
             )
+            if OldDataDeletionRun.shared.isRunning { showDelete = false }
             #if DEBUG
                 if legacyCleanupDependencies == nil, let preview = DataControlPreview.legacyRows {
                     showMigrate = preview.showMigrate
@@ -455,7 +461,7 @@ extension SettingController.SettingContent {
             deleteLegacyDataSeparator?.isHidden = !showDelete
             legacyDataHeaderContainer?.isHidden = !(showMigrate || showDelete)
             legacyDataHeaderSeparator?.isHidden = !(showMigrate || showDelete)
-            deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed
+            deleteLegacyDataRow?.descriptionLabel.text = legacyDeletionFailed || OldDataDeletionRun.shared.hasFailed
                 ? String(localized: "Some old data could not be deleted. Tap to try again.")
                 : String(localized: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.")
         }
@@ -487,6 +493,7 @@ extension SettingController.SettingContent {
         /// "Delete Old Data" row stays and asks to try again.
         @MainActor
         func performLegacyDataDeletion() async throws {
+            OldDataDeletionRun.shared.forgetResult()
             let dependencies = currentCleanupDependencies
             var skipsEligibilityCheck = false
             #if DEBUG

@@ -37,7 +37,8 @@ final class MigrationFlow {
     static func present(from presenter: UIViewController, entry: Entry) -> MigrationFlow? {
         guard activeFlow?.container?.presentingViewController == nil else { return activeFlow }
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return nil }
-        if entry == .reimport {
+        // The old data is being deleted: the page only shows that.
+        if entry == .reimport, !OldDataDeletionRun.shared.isRunning {
             DataAreaMigrationCoordinator.shared.openSession()
         }
         let flow = MigrationFlow(entry: entry)

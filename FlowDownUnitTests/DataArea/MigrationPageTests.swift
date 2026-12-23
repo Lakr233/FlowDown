@@ -160,9 +160,11 @@ struct MigrationPageTests {
         // An earlier migration did everything, "Migrate Data" has not yet.
         #expect(MigrationProgressViewState.make(from: Self.finished { $0.isUnfinished = true }, deletion: .offered).deletion == .unavailable)
 
-        // The page cannot be left while it is being deleted: what goes wrong is said there.
-        #expect(!MigrationProgressViewState.make(from: Self.finished(), deletion: .running).actionBar.isPrimaryEnabled)
-        #expect(MigrationProgressViewState.make(from: Self.finished(), deletion: .done).actionBar.isPrimaryEnabled)
+        // While it is being deleted the page can be left, but its finishing button is not there yet.
+        let running = MigrationProgressViewState.make(from: Self.finished(), deletion: .running).actionBar
+        #expect(running.primaryTitle == String(localized: "Continue in Background"))
+        #expect(running.isPrimaryEnabled && running.primaryAction == .continueInBackground)
+        #expect(MigrationProgressViewState.make(from: Self.finished(), deletion: .done).actionBar.primaryAction == .getStarted)
     }
 
     @Test
@@ -204,6 +206,7 @@ struct MigrationPageTests {
 
     @Test @MainActor
     func `while old data is deleted the page stays on what is finished`() async throws {
+        defer { OldDataDeletionRun.shared.phase.send(.none) }
         let page = Self.makePage()
         #expect(Self.texts(in: page.tableView).contains(String(localized: "Delete Old Data…")))
 
@@ -218,7 +221,8 @@ struct MigrationPageTests {
             #expect(Self.texts(in: page.tableView).contains(String(localized: "Deleting…")))
             #expect(page.performDeletion() == nil)
         }
-        #expect(!page.actionBar.primaryButton.isEnabled)
+        #expect(page.actionBar.primaryButton.isEnabled)
+        #expect(page.currentViewState.actionBar.primaryAction == .continueInBackground)
 
         goOn.finish()
         await deletion.value
@@ -226,6 +230,52 @@ struct MigrationPageTests {
         #expect(page.titleLabel.text == String(localized: "All Moved"))
         #expect(Self.texts(in: page.tableView).contains(String(localized: "Deleted")))
         #expect(page.actionBar.primaryButton.isEnabled)
+        #expect(page.currentViewState.actionBar.primaryAction == .getStarted)
+    }
+
+    enum Reopened: CaseIterable, Sendable { case whileItRuns, afterwards }
+
+    @Test(arguments: [true, false], Reopened.allCases) @MainActor
+    func `the page can be closed while old data is deleted, and the next one shows what came of it`(succeeds: Bool, reopened: Reopened) async throws {
+        let coordinator = DataAreaMigrationCoordinator.shared
+        let before = coordinator.uiSnapshot.value
+        defer {
+            coordinator.uiSnapshot.send(before)
+            OldDataDeletionRun.shared.phase.send(.none)
+        }
+        coordinator.uiSnapshot.send(Self.finished())
+        let (goesOn, goOn) = AsyncStream.makeStream(of: Void.self)
+        let deletion = try {
+            let closed = Self.makePage()
+            closed.deleteOldData = {
+                for await _ in goesOn {}
+                if !succeeds { throw LegacyDataCleanupError.cloudDeleteFailed }
+            }
+            return try #require(closed.performDeletion())
+        }()
+
+        var page: MigrationProgressPage?
+        if reopened == .whileItRuns {
+            let opened = Self.makePage()
+            #expect(opened.currentViewState.deletion == .running)
+            #expect(Self.texts(in: opened.tableView).contains(String(localized: "Deleting…")))
+            #expect(opened.performDeletion() == nil)
+            page = opened
+        }
+        goOn.finish()
+        await deletion.value
+        let opened = page ?? Self.makePage()
+        opened.view.layoutIfNeeded()
+        #expect(opened.currentViewState.deletion == (succeeds ? .done : .offered))
+        #expect(Self.texts(in: opened.tableView).contains(succeeds ? String(localized: "Deleted") : String(localized: "Delete Old Data…")))
+
+        // What went wrong is said once, on a page that is on the screen.
+        #expect(OldDataDeletionRun.shared.hasFailed == !succeeds)
+        try await withAsyncWindow(size: CGSize(width: 390, height: 844), root: opened) { _, _ in
+            try await ConvTest.waitUntil(timeout: .seconds(5)) {
+                if case .none = OldDataDeletionRun.shared.phase.value { true } else { false }
+            }
+        }
     }
 
     @Test @MainActor
@@ -236,6 +286,7 @@ struct MigrationPageTests {
         let page = Self.makePage()
         page.deleteOldData = { throw LegacyDataCleanupError.cloudDeleteFailed }
 
+        defer { OldDataDeletionRun.shared.phase.send(.none) }
         coordinator.uiSnapshot.send(Self.finished { $0.addedConversationCount = 47 })
         await page.performDeletion()?.value
         #expect(page.currentViewState.deletion == .offered)
