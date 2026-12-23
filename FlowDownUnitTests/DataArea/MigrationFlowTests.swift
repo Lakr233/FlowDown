@@ -340,9 +340,7 @@ struct MigrationFlowTests {
             conversationsCompleted: false,
             showsLegacyCloudStep: false,
         ))
-        #expect(phase1.title == String(localized: "Updating Data"))
-        #expect(phase1.subtitle == String(localized: "Updating models, templates, and tools."))
-        #expect(phase1.indicator == .determinate(fraction: 0.4, countText: "2 / 5"))
+        #expect(phase1.title == String(localized: "Moving Your Data"))
         #expect(phase1.steps.map(\.kind) == [.smallFiles, .conversations])
         #expect(phase1.steps[0].status == .running(detail: nil))
         #expect(phase1.steps[1].status == .pending)
@@ -350,11 +348,12 @@ struct MigrationFlowTests {
         #expect(!phase1.actionBar.isPrimaryEnabled)
         #expect(phase1.actionBar.secondaryTitle == nil)
 
-        // Phase 1 with 0 total uses indeterminate spinner (never fabricates fake percentage)
-        let phase1Zero = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
-            progress: MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: 0),
+        // Phase 2 with 0 total uses a spinner (never fabricates fake percentage)
+        let phase2Zero = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: .conversations, completed: 0, total: 0, failedCount: 0),
         ))
-        #expect(phase1Zero.indicator == .indeterminate)
+        #expect(phase2Zero.steps[1].status == .running(detail: nil))
+        #expect(phase2Zero.steps[1].fraction == nil)
 
         // Legacy Cloud Pull (.pullingLegacyCloud): indeterminate, shows 3 rows, enables Continue in Background
         let pulling = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
@@ -362,18 +361,18 @@ struct MigrationFlowTests {
             smallFilesCompleted: true,
             showsLegacyCloudStep: true,
         ))
-        #expect(pulling.subtitle == String(localized: "Reading history from previous iCloud sync."))
-        #expect(pulling.indicator == .indeterminate)
-        #expect(pulling.steps.map(\.kind) == [.smallFiles, .legacyCloud, .conversations])
+        #expect(pulling.steps.map(\.kind) == [.smallFiles, .conversations, .legacyCloud])
         #expect(pulling.steps[0].status == .completed)
-        #expect(pulling.steps[1].status == .running(detail: nil))
-        #expect(pulling.steps[2].status == .pending)
-        #expect(!pulling.actionBar.isPrimaryEnabled)
-        #expect(pulling.actionBar.secondaryTitle == String(localized: "Continue in Background"))
-        #expect(pulling.actionBar.secondaryAction == .continueInBackground)
+        #expect(pulling.steps[1].status == .pending)
+        #expect(pulling.steps[2].status == .running(detail: nil))
+        #expect(pulling.steps[2].fraction == nil)
+        #expect(pulling.actionBar.isPrimaryEnabled)
+        #expect(pulling.actionBar.primaryTitle == String(localized: "Continue in Background"))
+        #expect(pulling.actionBar.primaryAction == .continueInBackground)
+        #expect(pulling.actionBar.secondaryTitle == nil)
 
-        // Conversations already migrated by an earlier run (pull deferred, 6.0.0 691/692) stay pending while the
-        // previous iCloud history is read again: steps finish in order, never conversations before the pull.
+        // Conversations already migrated by an earlier run (pull deferred, 6.0.0 691/692) stay done while the previous
+        // iCloud history is read again: they are ready to use.
         let catchUpPulling = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .pullingLegacyCloud, completed: 0, total: 0, failedCount: 0),
             smallFilesCompleted: true,
@@ -381,16 +380,17 @@ struct MigrationFlowTests {
             showsLegacyCloudStep: true,
             legacyCloudPullDeferred: true,
         ))
-        #expect(catchUpPulling.steps.map(\.status) == [.completed, .running(detail: nil), .pending])
-        // Pulled small-file changes re-run after the pull: the pull row is done, conversations still wait.
+        #expect(catchUpPulling.steps.map(\.status) == [.completed, .completed, .running(detail: nil)])
+        // What the pull brought belongs to the previous iCloud, not to this device: first models and the like.
         let catchUpSmallFiles = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .smallFiles, completed: 1, total: 2, failedCount: 0),
             smallFilesCompleted: true,
             conversationsCompleted: true,
             showsLegacyCloudStep: true,
             legacyCloudPullCompleted: true,
+            isMovingPulledHistory: true,
         ))
-        #expect(catchUpSmallFiles.steps.map(\.status) == [.running(detail: nil), .completed, .pending])
+        #expect(catchUpSmallFiles.steps.map(\.status) == [.completed, .completed, .running(detail: nil)])
         // Then the pulled conversations migrate with a count.
         let catchUpConversations = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .conversations, completed: 3, total: 9, failedCount: 0),
@@ -398,6 +398,7 @@ struct MigrationFlowTests {
             conversationsCompleted: true,
             showsLegacyCloudStep: true,
             legacyCloudPullCompleted: true,
+            isMovingPulledHistory: true,
         ))
         #expect(catchUpConversations.steps.map(\.status) == [.completed, .completed, .running(detail: "3 / 9")])
 
@@ -408,40 +409,40 @@ struct MigrationFlowTests {
             showsLegacyCloudStep: true,
             legacyCloudPullDeferred: true,
         ))
-        #expect(phase2.subtitle == String(localized: "Updating your conversations. You can wait here or continue in the background."))
-        #expect(phase2.indicator == .determinate(fraction: 128.0 / 300.0, countText: "128 / 300"))
-        #expect(phase2.steps[1].status == .skippedOffline)
-        #expect(phase2.steps[2].status == .running(detail: "128 / 300"))
-        #expect(!phase2.actionBar.isPrimaryEnabled)
-        #expect(phase2.actionBar.secondaryTitle == String(localized: "Continue in Background"))
+        #expect(phase2.steps[1].status == .running(detail: "128 / 300"))
+        #expect(phase2.steps[1].fraction == 128.0 / 300.0)
+        #expect(phase2.steps[2].status == .skippedOffline)
+        #expect(phase2.actionBar.isPrimaryEnabled)
+        #expect(phase2.actionBar.primaryTitle == String(localized: "Continue in Background"))
 
-        // All Set (0 conversations)
+        // All Moved (0 conversations)
         let completeZero = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .completed, completed: 0, total: 0, failedCount: 0),
             smallFilesCompleted: true,
             conversationsCompleted: true,
             showsLegacyCloudStep: false,
             updatedConversationCount: 0,
+            isFirstUpgrade: true,
         ))
-        #expect(completeZero.title == String(localized: "All Set"))
-        #expect(completeZero.subtitle == String(localized: "All your data is ready."))
-        #expect(completeZero.indicator == .determinate(fraction: 1.0, countText: nil))
+        #expect(completeZero.title == String(localized: "All Moved"))
+        #expect(completeZero.subtitle == String(localized: "Everything from the earlier version is now in this version."))
         #expect(completeZero.actionBar.primaryTitle == String(localized: "Get Started"))
         #expect(completeZero.actionBar.isPrimaryEnabled)
         #expect(completeZero.actionBar.secondaryTitle == nil)
 
-        // All Set (1 conversation -> singular phrasing)
+        // All Set (1 conversation -> singular phrasing), the previous iCloud history not read
         let completeOne = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .completed, completed: 1, total: 1, failedCount: 0),
             smallFilesCompleted: true,
             conversationsCompleted: true,
-            showsLegacyCloudStep: false,
+            showsLegacyCloudStep: true,
+            legacyCloudPullDeferred: true,
             updatedConversationCount: 1,
         ))
         #expect(completeOne.title == String(localized: "All Set"))
         #expect(completeOne.subtitle == String(localized: "Updated 1 conversation. All your data is ready."))
 
-        // All Set (42 conversations)
+        // All Moved (42 conversations)
         let completeMany = MigrationProgressViewState.make(from: MigrationFlowSnapshot(
             progress: MigrationProgress(phase: .completed, completed: 42, total: 42, failedCount: 0),
             smallFilesCompleted: true,
@@ -449,9 +450,10 @@ struct MigrationFlowTests {
             showsLegacyCloudStep: true,
             legacyCloudPullCompleted: true,
             updatedConversationCount: 42,
+            isFirstUpgrade: true,
         ))
-        #expect(completeMany.title == String(localized: "All Set"))
-        #expect(completeMany.subtitle == String(localized: "Updated \(42) conversations. All your data is ready."))
+        #expect(completeMany.title == String(localized: "All Moved"))
+        #expect(completeMany.subtitle == String(localized: "Everything from the earlier version is now in this version."))
         #expect(completeMany.steps.allSatisfy { $0.status == .completed })
         #expect(completeMany.actionBar.primaryTitle == String(localized: "Get Started"))
         #expect(completeMany.actionBar.secondaryTitle == nil)
@@ -481,10 +483,11 @@ struct MigrationFlowTests {
             smallFileFailedCount: 0,
             conversationFailedCount: 2,
             totalFailedCount: 2,
+            isFirstUpgrade: true,
         ))
         #expect(partial.title == String(localized: "All Set"))
         #expect(partial.subtitle == String(localized: "Your original data is untouched. \(2) items could not be updated and remain readable."))
-        #expect(partial.steps[2].status == .warning(count: 2))
+        #expect(partial.steps[1].status == .warning(count: 2))
         #expect(partial.actionBar.primaryTitle == String(localized: "Retry Unupdated Items"))
         #expect(partial.actionBar.isPrimaryEnabled)
         #expect(partial.actionBar.primaryAction == .retryFailedItems)
@@ -527,9 +530,9 @@ struct MigrationFlowTests {
         ))
         #expect(offlineReimport.title == String(localized: "Update Paused"))
         #expect(offlineReimport.subtitle == String(localized: "Check your internet connection and iCloud settings, then try again."))
-        #expect(offlineReimport.indicator == .hidden)
-        #expect(offlineReimport.steps.map(\.kind) == [.smallFiles, .legacyCloud, .conversations])
-        #expect(offlineReimport.steps[1].status == .skippedOffline)
+        #expect(offlineReimport.steps.map(\.kind) == [.smallFiles, .conversations, .legacyCloud])
+        #expect(offlineReimport.steps[1].status == .completed)
+        #expect(offlineReimport.steps[2].status == .skippedOffline)
         #expect(offlineReimport.actionBar.primaryTitle == String(localized: "Try Again"))
         #expect(offlineReimport.actionBar.isPrimaryEnabled)
         #expect(offlineReimport.actionBar.primaryAction == .tryAgain)
@@ -546,9 +549,10 @@ struct MigrationFlowTests {
             legacyCloudPullCompleted: false,
             updatedConversationCount: 3,
             isReimportMode: false,
+            isFirstUpgrade: true,
         ))
         #expect(offlineUpgrade.title == String(localized: "All Set"))
-        #expect(offlineUpgrade.steps[1].status == .skippedOffline)
+        #expect(offlineUpgrade.steps[2].status == .skippedOffline)
         #expect(offlineUpgrade.actionBar.primaryTitle == String(localized: "Get Started"))
         #expect(offlineUpgrade.actionBar.secondaryTitle == nil)
     }
@@ -731,18 +735,14 @@ struct MigrationFlowTests {
         ))
         progressPage.view.layoutIfNeeded()
 
-        #expect(progressPage.tableView.numberOfRows(inSection: 0) == 3)
-        #expect(!progressPage.progressView.isHidden)
-        #expect(progressPage.countLabel.text == "15 / 50")
-        #expect(!progressPage.actionBar.primaryButton.isEnabled)
-        #expect(!progressPage.actionBar.secondaryButton.isHidden)
-        #expect(progressPage.actionBar.secondaryButton.configuration?.title == String(localized: "Continue in Background"))
-
-        for row in 0 ..< 3 {
-            let cell = try #require(progressPage.tableView.cellForRow(at: IndexPath(row: row, section: 0)))
-            let config = cell.contentConfiguration as? UIListContentConfiguration
-            #expect(config?.image == nil, "MigrationProgressPage rows must have zero decorative leading icons")
-        }
+        #expect((0 ..< progressPage.tableView.numberOfSections).map(progressPage.tableView.numberOfRows(inSection:)) == [2, 1])
+        let conversations = try #require(progressPage.tableView.cellForRow(at: IndexPath(row: 1, section: 0)) as? MigrationStepCell)
+        #expect(!conversations.bar.isHidden)
+        #expect(conversations.bar.progress == 0.3)
+        #expect(conversations.detailLabel.text == "15 / 50")
+        #expect(progressPage.actionBar.primaryButton.isEnabled)
+        #expect(progressPage.actionBar.primaryButton.configuration?.title == String(localized: "Continue in Background"))
+        #expect(progressPage.actionBar.secondaryButton.isHidden)
         for text in Self.allLabels(in: progressPage.view).compactMap(\.text) {
             #expect(!text.contains("\u{00B7}"))
             #expect(!text.contains("\u{2022}"))

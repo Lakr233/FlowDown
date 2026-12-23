@@ -66,7 +66,9 @@ final class MigrationFlow {
             return MigrationIntroPage(flow: self)
         case .progress, .reimport:
             #if DEBUG
-                return MigrationProgressPage(flow: self, isReimport: entry == .reimport, previewSnapshot: previewSnapshot)
+                let page = MigrationProgressPage(flow: self, isReimport: entry == .reimport, previewSnapshot: previewSnapshot)
+                if previewSnapshot != nil, let scenario = MigrationFlowPreviewScenario.current { page.preview(scenario) }
+                return page
             #else
                 return MigrationProgressPage(flow: self, isReimport: entry == .reimport)
             #endif
@@ -96,7 +98,8 @@ final class MigrationFlow {
             let container: UIViewController = nav
             nav.modalTransitionStyle = .coverVertical
             nav.modalPresentationStyle = .formSheet
-            nav.pinnedPreferredContentSize = WelcomeFlow.preferredSize
+            // Taller than the welcome pages: everything of the finished page is in view.
+            nav.pinnedPreferredContentSize = CGSize(width: WelcomeFlow.preferredSize.width, height: 720)
         #endif
         self.container = container
         Self.activeFlow = self

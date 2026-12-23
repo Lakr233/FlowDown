@@ -405,7 +405,16 @@ extension SettingController.SettingContent {
                 title: "Delete Old Data",
                 description: "Remove the data an earlier version of FlowDown kept on this device and in iCloud.",
             ) { [weak self] _ in
-                self?.presentDeleteLegacyDataConfirmation()
+                guard let self else { return }
+                Self.presentDeleteLegacyDataConfirmation(from: self) { [weak self] in
+                    guard let self else { return }
+                    Indicator.progress(title: "Deleting...", controller: self) { completion in
+                        try await self.performLegacyDataDeletion()
+                        await completion { [weak self] in
+                            Indicator.present(title: "Deleted", referencingView: self?.view)
+                        }
+                    }
+                }
             }
             deleteLegacyDataRow = deleteRow
             deleteLegacyDataContainer = deleteRow.superview
@@ -458,23 +467,16 @@ extension SettingController.SettingContent {
             return .live
         }
 
-        private func presentDeleteLegacyDataConfirmation() {
+        /// Also for the finished migration page.
+        static func presentDeleteLegacyDataConfirmation(from presenter: UIViewController, onConfirm: @escaping @MainActor () -> Void) {
             let alert = UIAlertController(
                 title: String(localized: "Delete Old Data?"),
                 message: String(localized: "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."),
                 preferredStyle: .alert,
             )
             alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
-            alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { [weak self] _ in
-                guard let self else { return }
-                Indicator.progress(title: "Deleting...", controller: self) { completion in
-                    try await self.performLegacyDataDeletion()
-                    await completion { [weak self] in
-                        Indicator.present(title: "Deleted", referencingView: self?.view)
-                    }
-                }
-            })
-            presentOnTop(alert)
+            alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { _ in onConfirm() })
+            presenter.presentOnTop(alert)
         }
 
         /// Runs after the person confirms. Re-checks eligibility, deletes, and refreshes the rows; on failure the
@@ -486,31 +488,40 @@ extension SettingController.SettingContent {
             #if DEBUG
                 skipsEligibilityCheck = legacyCleanupDependencies == nil && DataControlPreview.legacyRows != nil
             #endif
-            let skipCheck = skipsEligibilityCheck
-            let persistedProvider = persistedMigrationProvider
             do {
-                try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
-                    // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
-                    // A pending previous-iCloud-history catch-up also blocks it.
-                    let (snapshot, persisted) = await MainActor.run {
-                        (DataAreaMigrationCoordinator.shared.uiSnapshot.value, persistedProvider())
-                    }
-                    guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
-                        throw LegacyDataCleanupError.migrationNotFinished
-                    }
-                    // Deletes the only copy of what 5.x wrote since, unless that is moved first.
-                    if !skipCheck, await (try? DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()) != true {
-                        Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
-                        throw LegacyDataCleanupError.localDeleteFailed
-                    }
-                    try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
-                }
+                try await Self.deleteLegacyData(
+                    using: dependencies, persisted: persistedMigrationProvider, skipsEligibilityCheck: skipsEligibilityCheck,
+                )
                 legacyDeletionFailed = false
                 applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
             } catch {
                 legacyDeletionFailed = true
                 applyLegacyDataRows(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
                 throw error
+            }
+        }
+
+        /// Deletes the old data after the person confirmed, once everything in it is moved. Also for the finished migration page.
+        static func deleteLegacyData(
+            using dependencies: LegacyDataCleanup.Dependencies = .live,
+            persisted persistedProvider: @escaping @Sendable () -> LegacyDataCleanup.PersistedMigration = { .live },
+            skipsEligibilityCheck skipCheck: Bool = false,
+        ) async throws {
+            try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
+                // Re-check under the data-area gate so a migration or re-import started meanwhile blocks deletion.
+                // A pending previous-iCloud-history catch-up also blocks it.
+                let (snapshot, persisted) = await MainActor.run {
+                    (DataAreaMigrationCoordinator.shared.uiSnapshot.value, persistedProvider())
+                }
+                guard skipCheck || LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted) else {
+                    throw LegacyDataCleanupError.migrationNotFinished
+                }
+                // Deletes the only copy of what 5.x wrote since, unless that is moved first.
+                if !skipCheck, await (try? DataAreaMigrationCoordinator.shared.moveOldDataBeforeDeletion()) != true {
+                    Logger.app.errorFile("[LegacyDataCleanup] not everything was moved, the old data stays")
+                    throw LegacyDataCleanupError.localDeleteFailed
+                }
+                try await LegacyDataCleanup.deleteLegacyData(using: dependencies)
             }
         }
     }

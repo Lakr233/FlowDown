@@ -120,6 +120,7 @@ final class WelcomeNavigationController: UINavigationController {
 final class WelcomeActionBar: UIView {
     let primaryButton: UIButton
     let secondaryButton: UIButton
+    let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
 
     private var primaryAction: () -> Void
     private var secondaryAction: () -> Void
@@ -141,7 +142,6 @@ final class WelcomeActionBar: UIView {
         secondaryButton = UIButton(type: .system)
         super.init(frame: .zero)
 
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
         let rule = UIView().with { $0.backgroundColor = .separator }
         primaryButton.with {
             $0.layer.cornerRadius = 12

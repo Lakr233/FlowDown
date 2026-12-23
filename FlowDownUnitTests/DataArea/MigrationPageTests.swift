@@ -1,0 +1,328 @@
+import Combine
+@preconcurrency @testable import FlowDown
+import Foundation
+import os
+@testable import Storage
+import Testing
+import UIKit
+
+/// The migration page: this device first, then the previous iCloud history, then what can be deleted.
+@Suite(.serialized, .globalAppState)
+struct MigrationPageTests {
+    private static let moving = String(localized: "Moving Your Data")
+    private static let explanation = String(localized: "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here.")
+
+    private static func count(_ number: Int) -> String {
+        String(format: String(localized: "Conversation Count (Migration Page)", defaultValue: "%lld"), number)
+    }
+
+    private static func added(_ number: Int) -> String {
+        String(format: String(localized: "%lld conversations added"), number)
+    }
+
+    private static func snapshot(
+        _ phase: MigrationProgress.Phase, _ completed: Int = 0, of total: Int = 0,
+        _ change: (inout MigrationFlowSnapshot) -> Void = { _ in },
+    ) -> MigrationFlowSnapshot {
+        var snapshot = MigrationFlowSnapshot(
+            progress: MigrationProgress(phase: phase, completed: completed, total: total),
+            smallFilesCompleted: true, conversationsCompleted: true, showsLegacyCloudStep: true,
+        )
+        change(&snapshot)
+        return snapshot
+    }
+
+    private static func finished(_ change: (inout MigrationFlowSnapshot) -> Void = { _ in }) -> MigrationFlowSnapshot {
+        snapshot(.completed) {
+            $0.legacyCloudPullCompleted = true
+            $0.deviceConversationCount = 312
+            $0.addedConversationCount = 46
+            change(&$0)
+        }
+    }
+
+    // MARK: What It Says
+
+    @Test
+    func `this device comes first, with a bar, while the previous iCloud waits`() {
+        let state = MigrationProgressViewState.make(from: Self.snapshot(.conversations, 128, of: 312) { $0.conversationsCompleted = false })
+        #expect(state.title == Self.moving)
+        #expect(state.groups == [
+            MigrationStepGroup(place: .device, items: [
+                MigrationStepItem(kind: .smallFiles, status: .completed),
+                MigrationStepItem(kind: .conversations, status: .running(detail: "128 / 312"), fraction: 128.0 / 312),
+            ]),
+            MigrationStepGroup(place: .previousCloud, items: [MigrationStepItem(kind: .legacyCloud, status: .pending)]),
+        ])
+        #expect(state.actionBar.primaryAction == .continueInBackground)
+        #expect(state.actionBar.isPrimaryEnabled)
+    }
+
+    @Test
+    func `reading says how many, without a bar, and that this device is ready`() {
+        func reading(_ count: Int) -> MigrationProgressViewState {
+            MigrationProgressViewState.make(from: Self.snapshot(.pullingLegacyCloud, count) { $0.deviceConversationCount = 312 })
+        }
+        let state = reading(3335)
+        #expect(state.title == Self.moving)
+        #expect(state.steps[1] == MigrationStepItem(
+            kind: .conversations, status: .completed, result: Self.count(312),
+        ))
+        // As in "128 / 312", nothing separates the thousands.
+        #expect(state.steps[2] == MigrationStepItem(
+            kind: .legacyCloud, status: .running(detail: String(localized: "%lld items read").replacingOccurrences(of: "%lld", with: "3335")),
+        ))
+        #expect(state.groups.map(\.footer) == [nil, Self.explanation])
+        #expect(reading(1).steps[2].status == .running(detail: String(localized: "1 item read")))
+        #expect(reading(0).steps[2].status == .running(detail: nil))
+        #expect(state.actionBar.primaryAction == .continueInBackground)
+
+        // Not before they are.
+        let early = MigrationProgressViewState.make(from: Self.snapshot(.pullingLegacyCloud, 7) { $0.conversationsCompleted = false })
+        #expect(early.groups.map(\.footer) == [nil, nil])
+    }
+
+    @Test
+    func `what the previous iCloud brought is counted there`() {
+        let state = MigrationProgressViewState.make(from: Self.snapshot(.conversations, 12, of: 46) {
+            $0.legacyCloudPullCompleted = true
+            $0.isMovingPulledHistory = true
+        })
+        #expect(state.steps.map(\.status) == [.completed, .completed, .running(detail: "12 / 46")])
+        #expect(state.steps.map(\.fraction) == [nil, nil, 12.0 / 46])
+        #expect(state.groups[1].footer == Self.explanation)
+    }
+
+    @Test
+    func `finished says what came of both`() {
+        func results(device: Int?, added: Int?) -> [String?] {
+            let state = MigrationProgressViewState.make(from: Self.finished {
+                $0.deviceConversationCount = device
+                $0.addedConversationCount = added
+            })
+            #expect(state.title == String(localized: "All Moved"))
+            #expect(state.subtitle == String(localized: "Everything from the earlier version is now in this version."))
+            #expect(state.steps.map(\.status) == [.completed, .completed, .completed])
+            return state.steps.map(\.result)
+        }
+        #expect(results(device: 312, added: 46) == [
+            nil, Self.count(312), Self.added(46),
+        ])
+        #expect(results(device: 1, added: 1)[2] == String(localized: "1 conversation added"))
+        #expect(results(device: 0, added: 0) == [nil, String(localized: "Nothing to move"), String(localized: "Nothing new")])
+        // A number nobody counted is not made up.
+        #expect(results(device: nil, added: nil) == [nil, nil, nil])
+    }
+
+    @Test
+    func `conversations deleted in this version are named under this device, on the finished page only`() {
+        func footers(_ count: Int, in snapshot: MigrationFlowSnapshot = Self.finished()) -> [String?] {
+            var snapshot = snapshot
+            snapshot.deletedConversationCount = count
+            return MigrationProgressViewState.make(from: snapshot).groups.map(\.footer)
+        }
+        #expect(footers(0) == [nil, nil])
+        #expect(footers(1) == [String(localized: "1 more was deleted by you and was not moved again."), nil])
+        #expect(footers(3) == [String(format: String(localized: "%lld more were deleted by you and were not moved again."), 3), nil])
+        #expect(footers(3, in: Self.snapshot(.conversations, 1, of: 2)) == [nil, nil])
+    }
+
+    @Test
+    func `the first launch ends with Get Started, every other time with Done`() {
+        func button(_ isFirstUpgrade: Bool) -> MigrationActionBarState {
+            MigrationProgressViewState.make(from: Self.finished { $0.isFirstUpgrade = isFirstUpgrade }).actionBar
+        }
+        #expect(button(true).primaryTitle == String(localized: "Get Started"))
+        #expect(button(false).primaryTitle == String(localized: "Done"))
+        #expect(button(false).primaryAction == .getStarted)
+    }
+
+    @Test
+    func `without sync only this device is shown, and offline nothing claims to be all`() {
+        let off = MigrationProgressViewState.make(from: Self.finished { $0.showsLegacyCloudStep = false })
+        #expect(off.groups.map(\.place) == [.device])
+
+        let offline = MigrationProgressViewState.make(from: Self.finished {
+            $0.legacyCloudPullDeferred = true
+            $0.legacyCloudPullCompleted = false
+        })
+        #expect(offline.title == String(localized: "All Set"))
+        #expect(offline.steps.map(\.status) == [.completed, .completed, .skippedOffline])
+    }
+
+    @Test
+    func `old data is only offered for deletion when everything was moved`() {
+        #expect(MigrationProgressViewState.make(from: Self.finished(), deletion: .offered).deletion == .offered)
+        #expect(MigrationProgressViewState.make(from: Self.finished()).deletion == .unavailable)
+        #expect(MigrationProgressViewState.make(from: Self.finished { $0.totalFailedCount = 1 }, deletion: .offered).deletion == .unavailable)
+        #expect(MigrationProgressViewState.make(from: Self.snapshot(.pullingLegacyCloud), deletion: .offered).deletion == .unavailable)
+
+        // The page cannot be left while it is being deleted: what goes wrong is said there.
+        #expect(!MigrationProgressViewState.make(from: Self.finished(), deletion: .running).actionBar.isPrimaryEnabled)
+        #expect(MigrationProgressViewState.make(from: Self.finished(), deletion: .done).actionBar.isPrimaryEnabled)
+    }
+
+    // MARK: The Page
+
+    @MainActor
+    private static func texts(in view: UIView) -> [String] {
+        guard !view.isHidden else { return [] }
+        return ((view as? UILabel)?.text.map { [$0] } ?? []) + view.subviews.flatMap(texts)
+    }
+
+    @MainActor
+    private static func makePage() -> MigrationProgressPage {
+        let page = MigrationProgressPage(flow: MigrationFlow(entry: .progress))
+        page.canDeleteOldData = { $0.progress.phase == .completed }
+        page.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        page.apply(snapshot: finished())
+        page.view.layoutIfNeeded()
+        return page
+    }
+
+    @Test @MainActor
+    func `while old data is deleted the page stays on what is finished`() async throws {
+        let page = Self.makePage()
+        #expect(Self.texts(in: page.tableView).contains(String(localized: "Delete Old Data…")))
+
+        let (goesOn, goOn) = AsyncStream.makeStream(of: Void.self)
+        page.deleteOldData = { for await _ in goesOn {} }
+        let deletion = try #require(page.performDeletion())
+        // What moving everything once more reports.
+        for snapshot in [Self.snapshot(.idle), Self.snapshot(.pullingLegacyCloud, 40), Self.snapshot(.conversations, 1, of: 2), Self.finished()] {
+            page.apply(snapshot: snapshot)
+            page.view.layoutIfNeeded()
+            #expect(page.titleLabel.text == String(localized: "All Moved"))
+            #expect(Self.texts(in: page.tableView).contains(String(localized: "Deleting…")))
+            #expect(page.performDeletion() == nil)
+        }
+        #expect(!page.actionBar.primaryButton.isEnabled)
+
+        goOn.finish()
+        await deletion.value
+        page.view.layoutIfNeeded()
+        #expect(page.titleLabel.text == String(localized: "All Moved"))
+        #expect(Self.texts(in: page.tableView).contains(String(localized: "Deleted")))
+        #expect(page.actionBar.primaryButton.isEnabled)
+    }
+
+    @Test @MainActor
+    func `when it cannot be deleted the page says what is true again`() async throws {
+        let coordinator = DataAreaMigrationCoordinator.shared
+        let before = coordinator.uiSnapshot.value
+        defer { coordinator.uiSnapshot.send(before) }
+        let page = Self.makePage()
+        page.deleteOldData = { throw LegacyDataCleanupError.cloudDeleteFailed }
+
+        coordinator.uiSnapshot.send(Self.finished { $0.addedConversationCount = 47 })
+        await page.performDeletion()?.value
+        #expect(page.currentViewState.deletion == .offered)
+        #expect(page.currentViewState.steps[2].result == Self.added(47))
+
+        // Something is left: no deletion until it is moved.
+        coordinator.uiSnapshot.send(Self.finished {
+            $0.legacyCloudPullDeferred = true
+            $0.isReimportMode = true
+        })
+        page.canDeleteOldData = { !$0.legacyCloudPullDeferred }
+        await page.performDeletion()?.value
+        #expect(page.currentViewState.deletion == .unavailable)
+        #expect(page.titleLabel.text == String(localized: "Update Paused"))
+    }
+
+    @Test @MainActor
+    func `the spinner is kept while the number moves`() throws {
+        let page = Self.makePage()
+        try withWindow(size: CGSize(width: 390, height: 844), root: page) { _, _ in
+            let row = IndexPath(row: 0, section: 1)
+            page.apply(snapshot: Self.snapshot(.pullingLegacyCloud, 40))
+            page.view.layoutIfNeeded()
+            let cell = try #require(page.tableView.cellForRow(at: row) as? MigrationStepCell)
+            #expect(cell.spinner.isAnimating)
+            for count in 41 ... 45 {
+                page.apply(snapshot: Self.snapshot(.pullingLegacyCloud, count))
+                page.view.layoutIfNeeded()
+                #expect(page.tableView.cellForRow(at: row) === cell)
+                #expect(cell.detailLabel.text == String(format: String(localized: "%lld items read"), count))
+                #expect(cell.bar.isHidden)
+            }
+        }
+    }
+
+    // MARK: A Real Run
+
+    /// Offline until told otherwise, then with two conversations of another device.
+    private final class TwoMore: LegacyCloudKitPulling, @unchecked Sendable {
+        private let isOnline: OSAllocatedUnfairLock<Bool>
+
+        init(isOnline: Bool) { self.isOnline = OSAllocatedUnfairLock(initialState: isOnline) }
+
+        func goOnline() { isOnline.withLock { $0 = true } }
+
+        func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult {
+            guard isOnline.withLock({ $0 }) else { return .deferred("offline") }
+            var delta = LegacyPullDelta()
+            for number in 1 ... 2 {
+                let id = "e0e0e0e0-0000-4000-8000-00000000000\(number)"
+                let date = MigrationPageTests.baseDate.addingTimeInterval(Double(number) * 1000)
+                delta.conversations.append(LegacyConversationRow(
+                    objectId: id, title: "Elsewhere \(number)", creation: date, shouldAutoRename: false, modified: date,
+                ))
+                delta.messages.append(LegacyPulledMessage(conversationId: id, row: LegacyMessageRow(
+                    objectId: "e0e0e0e0-0000-4000-8000-0000000000a\(number)", creation: date, modified: date,
+                    role: Message.Role.user.rawValue, document: "Hello",
+                )))
+            }
+            delta.nextChangeToken = Data("two-more".utf8)
+            return .completed(delta)
+        }
+    }
+
+    private static let baseDate = Date(timeIntervalSince1970: 1_766_000_000)
+
+    private static func seed(_ seeder: SQLiteTestSeeder) throws {
+        let id = try seeder.conversationMake { $0.update(\.title, to: "Here") }.id
+        try seeder.makeMessage(with: id) {
+            $0.update(\.role, to: .user)
+            $0.update(\.document, to: "Hello")
+        }
+    }
+
+    /// Every state the page would go through, from here on.
+    @MainActor
+    private static func recordedStates(during run: () async throws -> Void) async throws -> [MigrationProgressViewState] {
+        var states: [MigrationProgressViewState] = []
+        let subscription = DataAreaMigrationCoordinator.shared.uiSnapshot.dropFirst().sink { states.append(.make(from: $0)) }
+        defer { subscription.cancel() }
+        try await run()
+        try await ConvTest.waitUntil(timeout: .seconds(5)) {
+            DataAreaMigrationCoordinator.shared.uiSnapshot.value.progress.phase == .completed
+        }
+        return states
+    }
+
+    @Test @MainActor
+    func `conversations of this device stay done while those of iCloud are written`() async throws {
+        let puller = TwoMore(isOnline: false)
+        try await SyncedDevice.with("page-catch-up", puller: puller, oldDatabase: Self.seed) { device in
+            _ = try await device.launch()
+            puller.goOnline()
+            let states = try await Self.recordedStates { _ = try await device.launch() }
+            let written = states.filter { $0.steps.last?.fraction != nil }
+            #expect(!written.isEmpty)
+            #expect(written.allSatisfy { $0.steps.map(\.kind) == [.smallFiles, .conversations, .legacyCloud] && $0.steps[1].status == .completed })
+            #expect(states.allSatisfy { $0.steps[1].fraction == nil })
+            #expect(states.last?.steps.map(\.status) == [.completed, .completed, .completed])
+        }
+    }
+
+    /// Both at once at the first launch: the bar is where the conversations of this device are, and does not jump at the end.
+    @Test @MainActor
+    func `the bar does not move to iCloud when the conversations of this device are done`() async throws {
+        try await SyncedDevice.with("page-at-once", puller: TwoMore(isOnline: true), oldDatabase: Self.seed) { device in
+            let states = try await Self.recordedStates { _ = try await device.launch() }
+            #expect(states.contains { $0.steps[1].fraction != nil })
+            #expect(states.allSatisfy { $0.steps.last?.fraction == nil || $0.steps.last?.kind == .conversations })
+        }
+    }
+}

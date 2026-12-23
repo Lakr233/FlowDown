@@ -49,6 +49,16 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var conversationFailedCount: Int
     var totalFailedCount: Int
     var isReimportMode: Bool
+    /// Conversations of this device's old data that are in this version now. Nil when that is not known.
+    var deviceConversationCount: Int?
+    /// Conversations this device did not have, from the previous iCloud history. Nil when that is not known.
+    var addedConversationCount: Int?
+    /// Conversations of the old data that were deleted in this version, and stay deleted.
+    var deletedConversationCount: Int
+    /// What is being moved came with the previous iCloud history; everything of this device was moved before.
+    var isMovingPulledHistory: Bool
+    /// The person was asked to continue in this launch, and never used this version before.
+    var isFirstUpgrade: Bool
 
     init(
         progress: MigrationProgress = MigrationProgress(),
@@ -62,6 +72,11 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         conversationFailedCount: Int = 0,
         totalFailedCount: Int = 0,
         isReimportMode: Bool = false,
+        deviceConversationCount: Int? = nil,
+        addedConversationCount: Int? = nil,
+        deletedConversationCount: Int = 0,
+        isMovingPulledHistory: Bool = false,
+        isFirstUpgrade: Bool = false,
     ) {
         self.progress = progress
         self.smallFilesCompleted = smallFilesCompleted
@@ -74,6 +89,11 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.conversationFailedCount = conversationFailedCount
         self.totalFailedCount = totalFailedCount
         self.isReimportMode = isReimportMode
+        self.deviceConversationCount = deviceConversationCount
+        self.addedConversationCount = addedConversationCount
+        self.deletedConversationCount = deletedConversationCount
+        self.isMovingPulledHistory = isMovingPulledHistory
+        self.isFirstUpgrade = isFirstUpgrade
     }
 }
 
@@ -141,6 +161,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// True once the current run's legacy CloudKit pull finished successfully; its conversations and deletions are
         /// being (or have been) migrated by the same run.
         var legacyPullSucceededThisRun = false
+        /// Whether everything of this device was moved when that pull finished, so that only what it brought is left.
+        var hadMovedDeviceAtPull = false
         var updatedConversationCount = 0
         /// Records of the previous iCloud history read so far, until all of it was read.
         var legacyRecordsRead = 0
@@ -1556,6 +1578,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             case .completed:
                 s.legacyRecordsRead = 0
                 s.legacyPullSucceededThisRun = true
+                s.hadMovedDeviceAtPull = s.activeMigrationState.map { $0.smallFilesCompleted && $0.conversationsCompleted } ?? false
                 s.legacyCloudPullDeferred = false
             case .deferred:
                 s.legacyPullSucceededThisRun = false
@@ -1616,6 +1639,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             conversationFailedCount: convFailed,
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
+            isMovingPulledHistory: s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull,
+            isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,
         )
     }
 

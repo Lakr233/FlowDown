@@ -1,25 +1,25 @@
 import Foundation
 import Storage
 
-/// Step identifiers shown in the `.insetGrouped` checklist on `MigrationProgressPage`.
+/// The rows of `MigrationProgressPage`: the first two are about this device, the last one about the previous iCloud data.
 enum MigrationStepKind: Hashable, Sendable {
     case smallFiles
-    case legacyCloud
     case conversations
+    case legacyCloud
 
     var localizedTitle: String {
         switch self {
         case .smallFiles:
             String(localized: "Models, Templates, and Tools")
-        case .legacyCloud:
-            String(localized: "Previous iCloud History")
         case .conversations:
-            String(localized: "Conversations")
+            String(localized: "Conversations (Migration Page)", defaultValue: "Conversations")
+        case .legacyCloud:
+            String(localized: "History")
         }
     }
 }
 
-/// Real trailing status indicator for a single step row (zero decorative leading icons, zero middle dots).
+/// How far a single row is.
 enum MigrationStepStatus: Equatable, Sendable {
     case pending
     case running(detail: String?)
@@ -28,18 +28,40 @@ enum MigrationStepStatus: Equatable, Sendable {
     case warning(count: Int)
 }
 
-/// One row in `MigrationProgressPage`'s `.insetGrouped` checklist.
 struct MigrationStepItem: Equatable, Sendable {
     let kind: MigrationStepKind
-    let title: String
     let status: MigrationStepStatus
+    /// Draws a bar below the row while it is running. Only when the total is known.
+    var fraction: Double?
+    /// What came of it, beside the checkmark.
+    var result: String?
 }
 
-/// Progress indicator display mode for the top header of `MigrationProgressPage`.
-enum MigrationProgressIndicator: Equatable, Sendable {
-    case hidden
-    case indeterminate
-    case determinate(fraction: Double, countText: String?)
+/// The rows about one place, under its name.
+struct MigrationStepGroup: Equatable, Sendable {
+    enum Place: Hashable, Sendable {
+        case device
+        case previousCloud
+
+        var localizedTitle: String {
+            switch self {
+            case .device: String(localized: "This Device")
+            case .previousCloud: String(localized: "Previous iCloud")
+            }
+        }
+    }
+
+    let place: Place
+    var items: [MigrationStepItem]
+    var footer: String?
+}
+
+/// "Delete Old Data" on the finished page.
+enum OldDataDeletion: Equatable, Sendable {
+    case unavailable
+    case offered
+    case running
+    case done
 }
 
 /// Actions offered in the bottom `WelcomeActionBar` of `MigrationProgressPage`.
@@ -65,139 +87,190 @@ struct MigrationActionBarState: Equatable, Sendable {
 struct MigrationProgressViewState: Equatable, Sendable {
     let title: String
     let subtitle: String
-    let indicator: MigrationProgressIndicator
-    let steps: [MigrationStepItem]
+    let groups: [MigrationStepGroup]
+    let deletion: OldDataDeletion
     let actionBar: MigrationActionBarState
 
-    static func make(from snapshot: MigrationFlowSnapshot) -> MigrationProgressViewState {
+    var steps: [MigrationStepItem] { groups.flatMap(\.items) }
+
+    static func make(from snapshot: MigrationFlowSnapshot, deletion: OldDataDeletion = .unavailable) -> MigrationProgressViewState {
         let phase = snapshot.progress.phase
-        let total = max(0, snapshot.progress.total)
-        let completed = min(max(0, snapshot.progress.completed), total)
         let totalFailed = max(snapshot.totalFailedCount, snapshot.progress.failedCount)
 
         let title: String
         let subtitle: String
-        let indicator: MigrationProgressIndicator
-
         switch phase {
-        case .idle, .smallFiles:
-            title = String(localized: "Updating Data")
-            subtitle = String(localized: "Updating models, templates, and tools.")
-            if phase == .smallFiles, total > 0 {
-                indicator = .determinate(fraction: snapshot.progress.fractionCompleted, countText: "\(completed) / \(total)")
-            } else {
-                indicator = .indeterminate
-            }
-        case .pullingLegacyCloud:
-            title = String(localized: "Updating Data")
-            subtitle = String(localized: "Reading history from previous iCloud sync.")
-            indicator = .indeterminate
-        case .conversations:
-            title = String(localized: "Updating Data")
-            subtitle = String(localized: "Updating your conversations. You can wait here or continue in the background.")
-            if total > 0 {
-                indicator = .determinate(fraction: snapshot.progress.fractionCompleted, countText: "\(completed) / \(total)")
-            } else {
-                indicator = .indeterminate
-            }
+        case .idle, .smallFiles, .pullingLegacyCloud, .conversations:
+            title = String(localized: "Moving Your Data")
+            subtitle = String(localized: "Data from the earlier version of FlowDown is being converted to the new format. The original data is not changed.")
         case .completed:
             if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
                 title = String(localized: "Update Paused")
                 subtitle = String(localized: "Check your internet connection and iCloud settings, then try again.")
-                indicator = .hidden
-            } else {
+            } else if totalFailed == 1 {
                 title = String(localized: "All Set")
-                if totalFailed == 1 {
-                    subtitle = String(localized: "Your original data is untouched. 1 item could not be updated and remains readable.")
-                } else if totalFailed > 1 {
-                    subtitle = String(localized: "Your original data is untouched. \(totalFailed) items could not be updated and remain readable.")
-                } else if snapshot.updatedConversationCount == 1 {
-                    subtitle = String(localized: "Updated 1 conversation. All your data is ready.")
+                subtitle = String(localized: "Your original data is untouched. 1 item could not be updated and remains readable.")
+            } else if totalFailed > 1 {
+                title = String(localized: "All Set")
+                subtitle = String(localized: "Your original data is untouched. \(totalFailed) items could not be updated and remain readable.")
+            } else if snapshot.showsLegacyCloudStep, snapshot.legacyCloudPullDeferred {
+                // Not "Everything": the previous iCloud history was not read.
+                title = String(localized: "All Set")
+                subtitle = if snapshot.updatedConversationCount == 1 {
+                    String(localized: "Updated 1 conversation. All your data is ready.")
                 } else if snapshot.updatedConversationCount > 1 {
-                    subtitle = String(localized: "Updated \(snapshot.updatedConversationCount) conversations. All your data is ready.")
+                    String(localized: "Updated \(snapshot.updatedConversationCount) conversations. All your data is ready.")
                 } else {
-                    subtitle = String(localized: "All your data is ready.")
+                    String(localized: "All your data is ready.")
                 }
-                indicator = .determinate(fraction: 1.0, countText: nil)
+            } else {
+                title = String(localized: "All Moved")
+                subtitle = String(localized: "Everything from the earlier version is now in this version.")
             }
         case .stopped:
             title = String(localized: "Update Paused")
             subtitle = String(localized: "The update paused before finishing. You can try again now.")
-            if total > 0 {
-                indicator = .determinate(fraction: snapshot.progress.fractionCompleted, countText: "\(completed) / \(total)")
-            } else {
-                indicator = .hidden
-            }
         }
 
-        var steps: [MigrationStepItem] = []
+        var groups = [deviceGroup(snapshot)]
+        if snapshot.showsLegacyCloudStep { groups.append(previousCloudGroup(snapshot)) }
+        return MigrationProgressViewState(
+            title: title,
+            subtitle: subtitle,
+            groups: groups,
+            deletion: phase == .completed && totalFailed == 0 ? deletion : .unavailable,
+            actionBar: actionBar(snapshot, totalFailed: totalFailed, isDeleting: deletion == .running),
+        )
+    }
 
-        // Step 1: Models, Templates, and Tools
-        let smallFilesStatus: MigrationStepStatus = if phase == .smallFiles {
+    // The numbers go up all the time: without grouping separators, like the counts with a bar.
+
+    private static func deviceGroup(_ snapshot: MigrationFlowSnapshot) -> MigrationStepGroup {
+        let phase = snapshot.progress.phase
+        let smallFilesStatus: MigrationStepStatus = if phase == .smallFiles, !snapshot.isMovingPulledHistory {
             .running(detail: nil)
-        } else if snapshot.smallFilesCompleted || phase == .pullingLegacyCloud || phase == .conversations || phase == .completed {
+        } else if snapshot.smallFilesCompleted || [.pullingLegacyCloud, .conversations, .completed].contains(phase) {
             snapshot.smallFileFailedCount > 0 ? .warning(count: snapshot.smallFileFailedCount) : .completed
         } else if phase == .stopped, snapshot.smallFileFailedCount > 0 {
             .warning(count: snapshot.smallFileFailedCount)
         } else {
             .pending
         }
-        steps.append(MigrationStepItem(kind: .smallFiles, title: MigrationStepKind.smallFiles.localizedTitle, status: smallFilesStatus))
 
-        // Step 2: Previous iCloud History (shown only when legacy cloud pull is relevant)
-        if snapshot.showsLegacyCloudStep {
-            let cloudStatus: MigrationStepStatus = if phase == .pullingLegacyCloud {
-                .running(detail: nil)
-            } else if snapshot.legacyCloudPullDeferred {
-                .skippedOffline
-            } else if snapshot.legacyCloudPullCompleted || phase == .completed {
-                .completed
-            } else if phase == .conversations {
-                .completed
-            } else {
-                .pending
-            }
-            steps.append(MigrationStepItem(kind: .legacyCloud, title: MigrationStepKind.legacyCloud.localizedTitle, status: cloudStatus))
-        }
-
-        // Step 3: Conversations. Steps run in order (models, templates, and tools -> previous iCloud history ->
-        // conversations): while the earlier steps are still running, conversations stay pending even when an earlier
-        // run already migrated the local ones, because the pull may bring more conversations and deletions to migrate.
-        let conversationsStatus: MigrationStepStatus = if phase == .conversations {
-            .running(detail: total > 0 ? "\(completed) / \(total)" : nil)
-        } else if phase == .pullingLegacyCloud || phase == .smallFiles {
-            .pending
+        var conversations: MigrationStepItem
+        if phase == .conversations, !snapshot.isMovingPulledHistory {
+            conversations = counted(.conversations, snapshot.progress)
         } else if snapshot.conversationsCompleted || phase == .completed {
-            snapshot.conversationFailedCount > 0 ? .warning(count: snapshot.conversationFailedCount) : .completed
+            conversations = MigrationStepItem(
+                kind: .conversations,
+                status: snapshot.conversationFailedCount > 0 ? .warning(count: snapshot.conversationFailedCount) : .completed,
+            )
+            conversations.result = snapshot.deviceConversationCount.map { count in
+                count <= 0
+                    ? String(localized: "Nothing to move")
+                    : String(format: String(localized: "Conversation Count (Migration Page)", defaultValue: "%lld"), count)
+            }
         } else if phase == .stopped, snapshot.conversationFailedCount > 0 {
-            .warning(count: snapshot.conversationFailedCount)
+            conversations = MigrationStepItem(kind: .conversations, status: .warning(count: snapshot.conversationFailedCount))
         } else {
-            .pending
+            conversations = MigrationStepItem(kind: .conversations, status: .pending)
         }
-        steps.append(MigrationStepItem(kind: .conversations, title: MigrationStepKind.conversations.localizedTitle, status: conversationsStatus))
 
-        // Action bar state
-        let actionBar: MigrationActionBarState
-        switch phase {
+        let deleted = phase == .completed ? snapshot.deletedConversationCount : 0
+        let footer: String? = if deleted <= 0 {
+            nil
+        } else if deleted == 1 {
+            String(localized: "1 more was deleted by you and was not moved again.")
+        } else {
+            String(format: String(localized: "%lld more were deleted by you and were not moved again."), deleted)
+        }
+        return MigrationStepGroup(
+            place: .device,
+            items: [MigrationStepItem(kind: .smallFiles, status: smallFilesStatus), conversations],
+            footer: footer,
+        )
+    }
+
+    private static func previousCloudGroup(_ snapshot: MigrationFlowSnapshot) -> MigrationStepGroup {
+        let phase = snapshot.progress.phase
+        let isMoving = snapshot.isMovingPulledHistory && (phase == .smallFiles || phase == .conversations)
+        var item: MigrationStepItem
+        if phase == .pullingLegacyCloud {
+            let read = snapshot.progress.completed
+            let detail: String? = if read <= 0 {
+                nil
+            } else if read == 1 {
+                String(localized: "1 item read")
+            } else {
+                String(format: String(localized: "%lld items read"), read)
+            }
+            item = MigrationStepItem(kind: .legacyCloud, status: .running(detail: detail))
+        } else if isMoving {
+            item = phase == .conversations
+                ? counted(.legacyCloud, snapshot.progress)
+                : MigrationStepItem(kind: .legacyCloud, status: .running(detail: nil))
+        } else if phase == .idle {
+            item = MigrationStepItem(kind: .legacyCloud, status: .pending)
+        } else if snapshot.legacyCloudPullDeferred {
+            item = MigrationStepItem(kind: .legacyCloud, status: .skippedOffline)
+        } else if snapshot.legacyCloudPullCompleted || phase == .completed {
+            item = MigrationStepItem(kind: .legacyCloud, status: .completed)
+            item.result = snapshot.addedConversationCount.map { count in
+                if count <= 0 { return String(localized: "Nothing new") }
+                return count == 1
+                    ? String(localized: "1 conversation added")
+                    : String(format: String(localized: "%lld conversations added"), count)
+            }
+        } else {
+            item = MigrationStepItem(kind: .legacyCloud, status: .pending)
+        }
+        // It says that the conversations of this device are ready.
+        let explains = snapshot.conversationsCompleted && (phase == .pullingLegacyCloud || isMoving)
+        return MigrationStepGroup(
+            place: .previousCloud,
+            items: [item],
+            footer: explains
+                ? String(localized: "Older conversations from your other devices are being added. How long this takes depends on your connection and how much history there is. Conversations on this device are ready, so you don't have to wait here.")
+                : nil,
+        )
+    }
+
+    private static func counted(_ kind: MigrationStepKind, _ progress: MigrationProgress) -> MigrationStepItem {
+        guard progress.total > 0 else { return MigrationStepItem(kind: kind, status: .running(detail: nil)) }
+        let completed = min(max(0, progress.completed), progress.total)
+        return MigrationStepItem(
+            kind: kind,
+            status: .running(detail: "\(completed) / \(progress.total)"),
+            fraction: progress.fractionCompleted,
+        )
+    }
+
+    private static func actionBar(_ snapshot: MigrationFlowSnapshot, totalFailed: Int, isDeleting: Bool) -> MigrationActionBarState {
+        let finish = snapshot.isFirstUpgrade ? String(localized: "Get Started") : String(localized: "Done")
+        switch snapshot.progress.phase {
         case .idle, .smallFiles:
-            actionBar = MigrationActionBarState(
-                primaryTitle: String(localized: "Updating…"),
-                isPrimaryEnabled: false,
-                primaryAction: .none,
+            // Before that the conversation list is not there yet.
+            guard snapshot.smallFilesCompleted else {
+                return MigrationActionBarState(
+                    primaryTitle: String(localized: "Updating…"),
+                    isPrimaryEnabled: false,
+                    primaryAction: .none,
+                    secondaryTitle: nil,
+                    secondaryAction: .none,
+                )
+            }
+            fallthrough
+        case .pullingLegacyCloud, .conversations:
+            return MigrationActionBarState(
+                primaryTitle: String(localized: "Continue in Background"),
+                isPrimaryEnabled: true,
+                primaryAction: .continueInBackground,
                 secondaryTitle: nil,
                 secondaryAction: .none,
             )
-        case .pullingLegacyCloud, .conversations:
-            actionBar = MigrationActionBarState(
-                primaryTitle: String(localized: "Updating…"),
-                isPrimaryEnabled: false,
-                primaryAction: .none,
-                secondaryTitle: String(localized: "Continue in Background"),
-                secondaryAction: .continueInBackground,
-            )
         case .completed:
             if snapshot.isReimportMode, snapshot.legacyCloudPullDeferred, totalFailed == 0 {
-                actionBar = MigrationActionBarState(
+                return MigrationActionBarState(
                     primaryTitle: String(localized: "Try Again"),
                     isPrimaryEnabled: true,
                     primaryAction: .tryAgain,
@@ -205,24 +278,23 @@ struct MigrationProgressViewState: Equatable, Sendable {
                     secondaryAction: .dismissLater,
                 )
             } else if totalFailed > 0 {
-                actionBar = MigrationActionBarState(
+                return MigrationActionBarState(
                     primaryTitle: String(localized: "Retry Unupdated Items"),
                     isPrimaryEnabled: true,
                     primaryAction: .retryFailedItems,
-                    secondaryTitle: String(localized: "Get Started"),
+                    secondaryTitle: finish,
                     secondaryAction: .getStarted,
                 )
-            } else {
-                actionBar = MigrationActionBarState(
-                    primaryTitle: String(localized: "Get Started"),
-                    isPrimaryEnabled: true,
-                    primaryAction: .getStarted,
-                    secondaryTitle: nil,
-                    secondaryAction: .none,
-                )
             }
+            return MigrationActionBarState(
+                primaryTitle: finish,
+                isPrimaryEnabled: !isDeleting,
+                primaryAction: .getStarted,
+                secondaryTitle: nil,
+                secondaryAction: .none,
+            )
         case .stopped:
-            actionBar = MigrationActionBarState(
+            return MigrationActionBarState(
                 primaryTitle: String(localized: "Try Again"),
                 isPrimaryEnabled: true,
                 primaryAction: .tryAgain,
@@ -230,14 +302,6 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 secondaryAction: snapshot.smallFilesCompleted ? .dismissLater : .none,
             )
         }
-
-        return MigrationProgressViewState(
-            title: title,
-            subtitle: subtitle,
-            indicator: indicator,
-            steps: steps,
-            actionBar: actionBar,
-        )
     }
 }
 
@@ -248,10 +312,17 @@ struct MigrationProgressViewState: Equatable, Sendable {
 
         case intro
         case progress
+        /// Reads the previous iCloud history; `counting` with the number going up.
+        case reading, counting
+        case writing
         case complete
+        case nothingNew = "nothing-new"
+        case deletedByYou = "deleted-by-you"
+        case deleting
         case partialFailure = "partial-failure"
         case paused
         case offlineComplete = "offline-complete"
+        case offlineReimport = "offline-reimport"
         case backgroundBanner = "background-banner"
 
         static var current: MigrationFlowPreviewScenario? {
@@ -268,24 +339,28 @@ struct MigrationProgressViewState: Equatable, Sendable {
                 )
             case .progress, .backgroundBanner:
                 MigrationFlowSnapshot(
-                    progress: MigrationProgress(phase: .conversations, completed: 128, total: 300, failedCount: 0),
+                    progress: MigrationProgress(phase: .conversations, completed: 128, total: 312),
                     smallFilesCompleted: true,
-                    conversationsCompleted: false,
                     showsLegacyCloudStep: true,
-                    legacyCloudPullDeferred: false,
-                    legacyCloudPullCompleted: true,
-                    updatedConversationCount: 128,
                 )
-            case .complete:
+            case .reading, .counting:
+                Self.reading(self == .reading ? 3335 : 0)
+            case .writing:
                 MigrationFlowSnapshot(
-                    progress: MigrationProgress(phase: .completed, completed: 42, total: 42, failedCount: 0),
+                    progress: MigrationProgress(phase: .conversations, completed: 12, total: 46),
                     smallFilesCompleted: true,
                     conversationsCompleted: true,
                     showsLegacyCloudStep: true,
-                    legacyCloudPullDeferred: false,
                     legacyCloudPullCompleted: true,
-                    updatedConversationCount: 42,
+                    deviceConversationCount: 312,
+                    isMovingPulledHistory: true,
                 )
+            case .complete, .deleting:
+                Self.finished(device: 312, added: 46)
+            case .nothingNew:
+                Self.finished(device: 0, added: 0)
+            case .deletedByYou:
+                Self.finished(device: 309, added: 46, deleted: 3)
             case .partialFailure:
                 MigrationFlowSnapshot(
                     progress: MigrationProgress(phase: .completed, completed: 40, total: 42, failedCount: 2),
@@ -316,7 +391,51 @@ struct MigrationProgressViewState: Equatable, Sendable {
                     legacyCloudPullDeferred: true,
                     legacyCloudPullCompleted: false,
                     updatedConversationCount: 15,
+                    deviceConversationCount: 15,
+                    isFirstUpgrade: true,
                 )
+            case .offlineReimport:
+                MigrationFlowSnapshot(
+                    progress: MigrationProgress(phase: .completed),
+                    smallFilesCompleted: true,
+                    conversationsCompleted: true,
+                    showsLegacyCloudStep: true,
+                    legacyCloudPullDeferred: true,
+                    isReimportMode: true,
+                    deviceConversationCount: 312,
+                )
+            }
+        }
+
+        static func reading(_ count: Int) -> MigrationFlowSnapshot {
+            MigrationFlowSnapshot(
+                progress: MigrationProgress(phase: .pullingLegacyCloud, completed: count),
+                smallFilesCompleted: true,
+                conversationsCompleted: true,
+                showsLegacyCloudStep: true,
+                deviceConversationCount: 312,
+            )
+        }
+
+        private static func finished(device: Int, added: Int, deleted: Int = 0) -> MigrationFlowSnapshot {
+            MigrationFlowSnapshot(
+                progress: MigrationProgress(phase: .completed, completed: device, total: device),
+                smallFilesCompleted: true,
+                conversationsCompleted: true,
+                showsLegacyCloudStep: true,
+                legacyCloudPullCompleted: true,
+                deviceConversationCount: device,
+                addedConversationCount: added,
+                deletedConversationCount: deleted,
+            )
+        }
+
+        /// "Delete Old Data" in this state, which never touches anything.
+        var deletion: OldDataDeletion {
+            switch self {
+            case .complete, .nothingNew, .deletedByYou: .offered
+            case .deleting: .running
+            default: .unavailable
             }
         }
     }
