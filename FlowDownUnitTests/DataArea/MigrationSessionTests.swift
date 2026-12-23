@@ -654,6 +654,57 @@ struct MigrationSessionTests {
         #expect(contents.count == 2 && contents.contains { $0.contains("Another title") })
     }
 
+    // MARK: Conversations Opened Before Their Turn
+
+    @Test(arguments: [false, true]) @MainActor
+    func `what was opened before the migration begins is counted, also when that was all and the app was closed`(isAll: Bool) async throws {
+        try await SyncedDevice.with("opened-before-\(isAll)", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let chats = isAll ? 0 : Self.chats
+            _ = try History.reset(chats: chats)
+            Self.coordinator.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: true)
+            try await ConvTest.waitUntil(timeout: .seconds(20)) { Self.coordinator.isAwaitingFirstUpgradeConfirmation }
+            for id in isAll ? OldAppData.chatIds : [OldAppData.chatIds[0]] { try await Self.open(id) }
+            if isAll { await device.startAgain() } else { Self.coordinator.confirmFirstUpgradeMigration() }
+            try await Self.waitUntilOver(device)
+            // With nothing left to move after the app was closed, there is no session to show.
+            if !isAll { #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: false)) }
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == chats + OldAppData.chatIds.count)
+        }
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func `one opened while the migration runs is counted once, also when the old history has it, too`(isInHistory: Bool) async throws {
+        try await SyncedDevice.with("opened-during-\(isInHistory)", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            if isInHistory { try history.add(title: "From the other device", id: OldAppData.chatIds[0]) }
+            history.hold("t1")
+            Self.coordinator.startAtLaunch()
+            try await history.waitUntilHeld("t1")
+            try await Self.open(OldAppData.chatIds[0])
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == 1)
+            history.answer("t1")
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == Self.chats + OldAppData.chatIds.count)
+        }
+    }
+
+    @Test @MainActor
+    func `closed before the old history could be read, what that has, too, is not counted again`() async throws {
+        try await SyncedDevice.with("counted-before", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            try history.add(title: "From the other device", id: OldAppData.chatIds[0])
+            history.setOffline(true)
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == OldAppData.chatIds.count)
+
+            history.setOffline(false)
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == Self.chats + OldAppData.chatIds.count)
+        }
+    }
+
     // MARK: Conversations Deleted Outside The App
 
     @Test @MainActor
@@ -957,6 +1008,15 @@ struct MigrationSessionTests {
     @MainActor
     private static func old(in area: any DataArea, _ device: SyncedDevice) -> [String] {
         device.conversationIds(in: area).filter { (OldAppData.chatIds + History.ids(9)).contains($0) }
+    }
+
+    /// As a chat does that is opened before it was moved.
+    @MainActor
+    private static func open(_ id: String) async throws {
+        let outcome = try await coordinator.ensureConversationMigrated(id: id)
+        if case .migrated = outcome {} else { Issue.record("\(outcome)") }
+        // The page hears of it on the main thread.
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
     }
 
     /// Until nothing runs any more and the page says so.

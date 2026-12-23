@@ -11,13 +11,16 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     /// The person started it with "Migrate Data". Otherwise the app did, at a launch or for another data area.
     public var isRequested: Bool
     public var isFinished: Bool
-    /// How many conversations it updated, for the completed page after the app was closed.
-    public var updatedConversations: Int?
+    /// The lowercased ids of the conversations it updated, each once however often it was written.
+    public var updatedIds: Set<String>?
     /// `MigrationState.legacyPullCompletedAtMs` when it began, 0 for none. Nil when that is not known.
     public var legacyPullBefore: Int64?
     /// Every conversation was looked at. What was gone was made again, or counts as not moved until the old iCloud history is
     /// read. What is gone after that was deleted since.
     public var lookedForLostConversations: Bool?
+
+    /// How many conversations it updated, for the completed page after the app was closed.
+    public var updatedConversations: Int? { updatedIds?.count }
 
     public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {
         self.areaIdentity = areaIdentity

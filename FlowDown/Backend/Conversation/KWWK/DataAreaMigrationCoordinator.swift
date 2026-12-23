@@ -163,6 +163,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         /// Where `session` is kept; nil until a data area is known.
         var sessionURL: URL?
         var sessionSavedAt = Date.distantPast
+        /// The conversations opened, and moved with that, before the session of the launch began: it counts them, too.
+        var movedBeforeSession: (area: String, ids: Set<String>)?
         /// "Migrate Data" was tapped while something ran without a session.
         var wantsSession = false
         /// Of a launch only one run counts towards going on without what iCloud cannot deliver.
@@ -863,17 +865,27 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     }
 
     /// One more conversation is there. Saved now and then, so that the app may be closed.
-    private func noteWrittenConversation() {
+    private func noteWrittenConversation(_ id: String) {
         let savesNow = state.withLock { s -> Bool in
-            guard var session = s.session else { return false }
-            session.updatedConversations = (session.updatedConversations ?? 0) + 1
-            s.session = session
+            if s.session?.updatedIds == nil { s.session?.updatedIds = [] }
+            guard s.session?.updatedIds?.insert(id.lowercased()).inserted == true else { return false }
             guard Date().timeIntervalSince(s.sessionSavedAt) >= 2 else { return false }
             s.sessionSavedAt = Date()
             return true
         }
         guard savesNow else { return }
         DataAreaQueue.shared.enqueue { [weak self] in try? self?.saveSessionOnQueue() }
+    }
+
+    /// One that was opened before its turn.
+    private func noteMovedConversation(_ id: String, into area: any DataArea) {
+        let hasSession = state.withLock { s -> Bool in
+            guard s.session == nil else { return true }
+            let earlier = s.movedBeforeSession.flatMap { $0.area == area.identity ? $0.ids : nil } ?? []
+            s.movedBeforeSession = (area.identity, earlier.union([id.lowercased()]))
+            return false
+        }
+        if hasSession { noteWrittenConversation(id) }
     }
 
     private func noteLookedForLostConversations() async {
@@ -974,6 +986,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.legacyCloudPullDeferred = false
             s.legacyPullSucceededThisRun = false
             s.updatedConversationCount = 0
+            s.movedBeforeSession = nil
             s.waitingForFirstUpgradeConfirmation = false
             s.firstUpgradeConfirmed = false
             let oldBg = s.backgroundTask
@@ -1241,7 +1254,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         if session == nil {
             var new = MigrationSessionRecord(areaIdentity: area.identity, accountToken: token, isRequested: false)
             new.legacyPullBefore = pullBefore
-            state.withLock { [new] in $0.session = new }
+            state.withLock { [new] s in
+                s.session = new
+                if let moved = s.movedBeforeSession, moved.area == area.identity { s.session?.updatedIds = moved.ids }
+                s.movedBeforeSession = nil
+            }
         }
         let countsIncompletePull = byPerson || !isResumed && state.withLock { s -> Bool in
             defer { s.countsIncompletePull = false }
@@ -1534,6 +1551,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 reconciler: reconciler,
                 itemFailureHook: failureHook,
             )
+            if case .migrated = outcome { noteMovedConversation(id, into: area) }
             let updated = MigrationStateStore.read(from: stateURL)
             if state.withLock({ $0.isStarted || $0.activeMigrationState != nil }) {
                 applyStateSnapshot(updated, for: area)
@@ -1868,7 +1886,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func endLegacyPullBeforeEraseOnQueue(for area: any DataArea) throws {
         let stateURL = MigrationStateStore.fileURL(for: area)
         // First: one that goes on at the next launch would read everything back.
-        state.withLock { $0.session = nil }
+        state.withLock {
+            $0.session = nil
+            $0.movedBeforeSession = nil
+        }
         try MigrationSessionStore.save(nil, to: MigrationSessionStore.fileURL(for: area))
         let account = LegacyPullStage.account(besideStateFile: stateURL)
         try MigrationStateStore.update(at: stateURL) { state in
@@ -1973,7 +1994,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         // before may still be on its way to the main thread with the conversation in it.
         let onConversationMigrated: @Sendable (String, URL?) -> Void = { [weak self] id, packageURL in
             guard packageURL == nil else {
-                if !isQuiet { self?.noteWrittenConversation() }
+                if !isQuiet { self?.noteWrittenConversation(id) }
                 return
             }
             ConversationManager.shared.files.deleted(id)
