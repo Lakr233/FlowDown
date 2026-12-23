@@ -1224,7 +1224,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 {
                     packageURL = existing
                 }
-                try writeAndVerifyRemovedConversation(
+                let isRemoved = try writeAndVerifyRemovedConversation(
                     lowerId: lower,
                     deletedAt: deletedAt,
                     markerURL: markerURL,
@@ -1237,6 +1237,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                         state.failedItems.removeValue(forKey: failKey)
                     }
                 }
+                guard isRemoved else { return .migrated(packageURL: packageURL) }
                 reconciler?.removeOptimistic(id: lower, recordDeletedMarker: true)
                 onConversationMigrated?(snapshot.conversation.objectId, nil)
                 return .deleted
@@ -1815,12 +1816,13 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                     {
                         packageURL = existing
                     }
-                    try Self.writeAndVerifyRemovedConversation(
+                    let isRemoved = try Self.writeAndVerifyRemovedConversation(
                         lowerId: lower,
                         deletedAt: deletedAt,
                         markerURL: markerURL,
                         packageURL: packageURL,
                     )
+                    guard isRemoved else { return .migrated }
                     reconciler?.removeOptimistic(id: lower, recordDeletedMarker: true)
                     onMigrated?(originalId, nil)
                     return .migrated
@@ -2099,19 +2101,27 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         try requireField(actual.modifiedMs == expected.modifiedMs, "modifiedMs")
     }
 
+    /// False when the conversation stays: it went on in 6.0 after it was deleted.
     private static func writeAndVerifyRemovedConversation(
         lowerId: String,
         deletedAt: Int64,
         markerURL: URL,
         packageURL: URL,
-    ) throws {
+    ) throws -> Bool {
+        var deletedAt = deletedAt
         // If an earlier offline migration created a package and a later CloudKit pull brought a deletion for it,
         // remove the package unless a device already wrote newer post-delete 6.0 records into it (table 2.13).
         if FDConvStore.packageStatus(of: packageURL) == .downloaded {
             if let data = try? DataAreaFiles.read(ConversationPackage.jsonlURL(package: packageURL)) {
                 let contents = ConversationFileContents.parse(data)
+                // The conversion dates its own records right after the last message: later than the delete, although nobody
+                // went on. The marker covers them too, for the devices that still have the package.
+                let made = Set([".select", ".title", ".meta"].map { lowerId + $0 })
+                for line in contents.lines where line.id.map(made.contains) ?? false {
+                    deletedAt = max(deletedAt, line.timestampMilliseconds ?? deletedAt)
+                }
                 if ConversationDeletion.hasRecords(after: deletedAt, in: contents) {
-                    return
+                    return false
                 }
             }
             try ConversationDeletion.writeMarker(at: markerURL, deletedAt: deletedAt)
@@ -2122,6 +2132,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         guard case .deletedAt? = ConversationDeletion.marker(at: markerURL) else {
             throw MigrationVerificationError.deletionMarkerMissing(markerURL.lastPathComponent)
         }
+        return true
     }
 
     private static func writeAndVerifyConversation(
