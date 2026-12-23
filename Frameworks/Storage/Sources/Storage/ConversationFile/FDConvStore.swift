@@ -1116,7 +1116,12 @@ public final class FDConvStore {
         var written: ConversationEntry?
         if tree.entry(id: draft.id) == nil, Self.hasReceived(draft.reply) {
             if let interrupted = interrupted(draft.interruptedId) ?? interrupted(draft.previousInterruptedId) {
-                do { written = try replaceInterruptedReply(interrupted.id, with: draft.reply, id: draft.id) } catch StoreError.interruptedReplyContinued(_) {}
+                do { written = try replaceInterruptedReply(interrupted.id, with: draft.reply, id: draft.id) } catch StoreError.interruptedReplyContinued(_) {
+                    // Kept because it is in no file: it goes beside its half another device went on from.
+                    if draft.launchId == Self.orphanedLaunchId, draft.parentId == nil || live(draft.parentId) != nil {
+                        written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
+                    }
+                }
             } else if draft.parentId == nil || live(draft.parentId) != nil {
                 written = try appendInterruptedReply(draft.reply, parentId: draft.parentId, id: draft.id)
             }

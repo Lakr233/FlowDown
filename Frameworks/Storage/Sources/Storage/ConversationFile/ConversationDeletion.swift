@@ -232,7 +232,7 @@ public enum ConversationDeletion {
         if let target, FDConvStore.packageStatus(of: target) == .downloaded {
             try DataAreaFiles.remove(target)
         }
-        // A reply kept because the package had gone (`FDConvStore.keepUnwrittenReply`) goes with the conversation.
+        // A reply kept because the package had gone (`UnwrittenRecords`) goes with the conversation.
         try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root)
             .appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true)
             .appendingPathComponent("\(id).json", isDirectory: false))

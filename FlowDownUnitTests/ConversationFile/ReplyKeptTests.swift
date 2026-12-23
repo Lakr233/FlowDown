@@ -395,6 +395,110 @@ struct ReplyKeptTests {
         try await Self.breakOff("control, stop", .stop, faulty: false)
     }
 
+    // MARK: The Reply Kept Beside the File While Nothing Can Be Written
+
+    /// What the draft on disk holds, once every write has been tried.
+    @MainActor
+    private static func keptReply(_ h: S.Harness) async throws -> String? {
+        try await quiet(h.store)
+        return h.store.readReplyDraft().map { FDConvDisplayRows.texts($0.reply.content) }
+    }
+
+    @Test @MainActor
+    func `the half of a reply that broke off is kept, not the error, while nothing can be written`() async throws {
+        let broken = Script.Reply.lost([Script.chunk(["role": "assistant", "content": "Hello"])])
+        try await S.run(script: Script([.stream(Script.text("Hi.")), broken, broken, broken])) { h in
+            try await h.sendAndWait("Hello.")
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Say hello.")
+                let kept = try await Self.keptReply(h)
+                #expect(h.rows.contains("assistant Hello") && !h.records.contains("assistant stop Hello"), "it broke off: \(h.rows)")
+                #expect(kept == "Hello", "kept beside the file: \(kept ?? "nothing")")
+
+                faults.stop()
+                await h.reopen()
+                #expect(h.rows == ["user Hello.", "assistant Hi.", "user Say hello.", "assistant Hello"], "opened again: \(h.rows)")
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `a finished reply is kept, not the half of a stopped retry, and the newest finished one of two`() async throws {
+        let half = Script.Reply.held([Script.chunk(["role": "assistant", "content": "Half"])], then: [Script.chunk([:], finish: "stop"), Script.done])
+        try await S.run(script: Script([.stream(Script.text("First answer.")), half, .stream(Script.text("Second answer."))])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                faults.fail(next: .max)
+                try await h.sendAndWait("Tell me.")
+                let first = try await Self.keptReply(h)
+                #expect(first == "First answer.", "kept beside the file: \(first ?? "nothing")")
+
+                h.session.retry(byClearAfter: try #require(h.session.messages.last).objectId)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "assistant Half" }
+                h.session.cancelCurrentTask {}
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil }
+                h.script.release()
+                let afterStop = try await Self.keptReply(h)
+                #expect(afterStop == "First answer.", "kept after the stopped retry: \(afterStop ?? "nothing")")
+
+                h.session.retry(byClearAfter: try #require(h.session.messages.last).objectId)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.currentTask == nil && h.rows.contains("assistant Second answer.") }
+                let afterRetry = try await Self.keptReply(h)
+                #expect(afterRetry == "Second answer.", "kept after the retry that finished: \(afterRetry ?? "nothing")")
+
+                faults.stop()
+                await h.reopen()
+                #expect(h.rows == ["user Tell me.", "assistant Second answer."], "opened again: \(h.rows)")
+            }
+        }
+    }
+
+    /// The app went to the background mid-reply, so its half is in the file; then nothing can be written any more.
+    @Test @MainActor
+    func `a finished reply kept beside the file replaces its half that is in the file`() async throws {
+        try await S.run(script: Script([.held(Streaming.partial, then: Streaming.rest)])) { h in
+            try await Self.withWriteFaults(h.conversation.id) { faults in
+                let finished = h.send("Tell me.")
+                try await Streaming.waitForPartial(h)
+                S.goToBackgroundAndBack()
+                try await Self.quiet(h.store)
+                #expect(h.records == ["user Tell me.", "assistant aborted thinking[Let me think.] Partial"], "\(h.records)")
+                faults.fail(next: .max)
+                h.script.release()
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                let kept = try await Self.keptReply(h)
+                #expect(kept == "Partial answer.", "kept beside the file: \(kept ?? "nothing")")
+
+                faults.stop()
+                await h.reopen()
+                #expect(h.rows == ["user Tell me.", "assistant Partial answer."], "opened again: \(h.rows)")
+                #expect(h.session.messages.allSatisfy { h.session.previousVersions(of: $0).isEmpty }, "its half is there as another version")
+            }
+        }
+    }
+
+    /// Another device went on from the half before the finished reply got into the file: both stay.
+    @Test @MainActor
+    func `a finished reply kept beside the file is not dropped when its half was gone on from`() async throws {
+        try await DataAreaSandbox.withAsync("half-continued") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            try ConversationIndexTests.writeConversation(id: id, messages: [("u1", "user", "Question")], creationMs: F.creationMs, root: root)
+            func reply(_ text: String, _ stopReason: String) -> PIAssistantMessage {
+                PIAssistantMessage(content: [.text(PITextContent(text: text))], api: "", provider: "", model: "", stopReason: stopReason, timestamp: F.creationMs)
+            }
+            let recovered = try await DataAreaQueue.conversation(id).perform { () throws -> [String] in
+                let store = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root)
+                try store.appendInterruptedReply(reply("Half", "aborted"), parentId: "u1", id: "half")
+                try store.append(.init(id: "u2", parentId: "half", body: ConvArea.user("u2", parent: nil, ms: 0, text: "Go on").body))
+                try store.writeReplyDraft(.init(parentId: "u1", id: "whole", interruptedId: "half", reply: reply("Half and whole", "stop"), launchId: FDConvStore.orphanedLaunchId))
+                try store.recoverReplyDraft()
+                return store.tree.entries.filter { !$0.isErased }.map(\.id)
+            }
+            #expect(Set(recovered).isSuperset(of: ["u1", "half", "u2", "whole"]), "\(recovered)")
+        }
+    }
+
     // MARK: Stop While an Attachment Is Being Stored
 
     /// Runs `action` on the main thread while the first file of the next message is being stored.

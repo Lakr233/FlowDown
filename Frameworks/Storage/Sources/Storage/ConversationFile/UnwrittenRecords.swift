@@ -5,7 +5,7 @@ import Foundation
 ///
 /// The reply draft stays while there are any: it may be all the disk has of a reply. The last finished reply among them is
 /// kept in it (`keepReply`), for the next open to write (`FDConvStore.recoverReplyDraft`). There is one draft file per
-/// conversation, so a reply still being received does not replace a finished one there.
+/// conversation, so a reply still being received, or stopped, does not replace a finished one there.
 ///
 /// Changed on the conversation's queue only, read on any thread.
 final class UnwrittenRecords: @unchecked Sendable {
@@ -15,10 +15,11 @@ final class UnwrittenRecords: @unchecked Sendable {
     private var pending: [ConversationLine] = []
     private var lastError: Error?
     private var toldOfError = false
-    /// The draft on disk: its reply, and the interrupted record it stands in for.
+    /// The draft on disk: its reply, and the interrupted record it stands in for, or the one before that.
     private var draftReply: String?
     private var draftInterrupted: String?
-    /// The finished reply of `pending` the draft on disk holds.
+    private var draftPreviousInterrupted: String?
+    /// The reply of `pending` the draft on disk holds.
     private var keptReply: String?
     /// The draft was to be removed while records were missing in the file.
     private var owesDraftRemoval = false
@@ -102,25 +103,34 @@ final class UnwrittenRecords: @unchecked Sendable {
 
     // MARK: The Reply Draft
 
-    /// Keeps the last reply here in the draft, under the closest record that is in the file. The draft there stays when it
-    /// holds that reply already (written as the app went to the background, still being received), unless `always`, and
-    /// when this one cannot be written.
+    /// Keeps the last finished reply here in the draft, or the last stopped one when none finished, under the closest
+    /// record that is in the file. An error is no reply. The draft there stays when it holds that reply already (written as
+    /// the app went to the background, still being received), unless `always`, and when this one cannot be written.
     func keepReply(always: Bool = false) {
-        let (lines, kept, interrupted) = lock.withLock { (pending, keptReply, draftInterrupted) }
-        for line in lines.reversed() where !line.isErased {
-            guard let entry = try? line.entry(), case let .message(.assistant(reply)) = entry.body, FDConvStore.hasReceived(reply) else { continue }
-            guard entry.id != kept, always || entry.id != interrupted else { return }
-            let draft = FDConvStore.ReplyDraft(
-                parentId: parentInFile(entry.parentId), id: entry.id, interruptedId: nil, reply: reply, launchId: FDConvStore.orphanedLaunchId,
-            )
-            do {
-                try write(draft)
-                lock.withLock { keptReply = entry.id }
-                Logger.database.infoFile("[KWWK] kept reply \(entry.id) of conversation \(conversationId) on this device, it is not in its file")
-            } catch {
-                Logger.database.errorFile("[KWWK] cannot keep reply \(entry.id) of conversation \(conversationId), which is not in its file: \(error)")
-            }
-            return
+        let (lines, kept, drafted, interrupted, previousInterrupted) = lock.withLock {
+            (pending, keptReply, draftReply, draftInterrupted, draftPreviousInterrupted)
+        }
+        let replies = lines.reversed().compactMap { line -> (entry: ConversationEntry, reply: PIAssistantMessage)? in
+            guard !line.isErased, let entry = try? line.entry(), case let .message(.assistant(reply)) = entry.body,
+                  reply.stopReason != "error", FDConvStore.hasReceived(reply)
+            else { return nil }
+            return (entry, reply)
+        }
+        guard let (entry, reply) = replies.first(where: { $0.reply.stopReason != FDConvStore.interruptedStopReason }) ?? replies.first,
+              entry.id != kept, always || entry.id != interrupted
+        else { return }
+        // The draft of this same reply names its half that is in the file.
+        let isDrafted = entry.id == drafted
+        let draft = FDConvStore.ReplyDraft(
+            parentId: parentInFile(entry.parentId), id: entry.id, interruptedId: isDrafted ? interrupted : nil,
+            previousInterruptedId: isDrafted ? previousInterrupted : nil, reply: reply, launchId: FDConvStore.orphanedLaunchId,
+        )
+        do {
+            try write(draft)
+            lock.withLock { keptReply = entry.id }
+            Logger.database.infoFile("[KWWK] kept reply \(entry.id) of conversation \(conversationId) on this device, it is not in its file")
+        } catch {
+            Logger.database.errorFile("[KWWK] cannot keep reply \(entry.id) of conversation \(conversationId), which is not in its file: \(error)")
         }
     }
 
@@ -149,13 +159,14 @@ final class UnwrittenRecords: @unchecked Sendable {
         lock.withLock {
             draftReply = draft.id
             draftInterrupted = draft.interruptedId
+            draftPreviousInterrupted = draft.previousInterruptedId
             owesDraftRemoval = false
         }
     }
 
     private func removeDraft() throws {
         lock.withLock {
-            (draftReply, draftInterrupted, keptReply) = (nil, nil, nil)
+            (draftReply, draftInterrupted, draftPreviousInterrupted, keptReply) = (nil, nil, nil, nil)
             owesDraftRemoval = false
         }
         guard FileManager.default.fileExists(atPath: draftURL.path) else { return }
