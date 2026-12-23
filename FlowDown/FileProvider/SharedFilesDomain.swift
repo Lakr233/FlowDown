@@ -21,7 +21,10 @@
         /// The shared folder, created when missing. Nil when the App Group container is unavailable.
         static var folderURL: URL? {
             guard let url = SharedFiles.folderURL() else { return nil }
-            return try? SharedFiles.prepareFolder(at: url)
+            do { return try SharedFiles.prepareFolder(at: url) } catch {
+                logger.errorFile("Cannot make the shared files folder: \(error)")
+                return nil
+            }
         }
 
         private static var backgroundObserver: NSObjectProtocol?

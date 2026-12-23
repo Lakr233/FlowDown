@@ -3,8 +3,8 @@ import Foundation
 @testable import Storage
 import Testing
 
-/// The public iCloud Drive folder (`PublicFolder`): only `<container>/Documents`, holding Exports and Generated Images;
-/// the data area (`<container>/FlowDown/`) stays outside it.
+/// Where exports and generated images go (`PublicFolder`): the FlowDown location of the Files app on iPhone and iPad, and
+/// `<container>/Documents` in iCloud Drive on a Mac, never into the data area (`<container>/FlowDown/`).
 struct PublicFolderTests {
     static func temporaryFolder() throws -> URL {
         let url = FileManager.default.temporaryDirectory

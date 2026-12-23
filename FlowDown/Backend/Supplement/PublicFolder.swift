@@ -360,7 +360,10 @@ enum PublicFolder {
         }
         queue.async {
             defer { try? fileManager.removeItem(at: staging) }
-            guard !staged.isEmpty, let root = currentRoot() else { return }
+            guard !staged.isEmpty else { return }
+            guard let root = currentRoot() else {
+                return Logger.app.errorFile("[PublicFolder] an export is not kept: its folder cannot be reached")
+            }
             let written = saveExport(staged, into: root)
             signalFiles(root: root, folders: written.map { $0.deletingLastPathComponent() })
         }
@@ -370,7 +373,10 @@ enum PublicFolder {
     static func saveGeneratedImage(_ data: Data, date: Date = Date()) {
         guard savesAnything, !data.isEmpty else { return }
         queue.async {
-            guard let root = currentRoot(), let written = saveGeneratedImage(data, date: date, into: root) else { return }
+            guard let root = currentRoot() else {
+                return Logger.app.errorFile("[PublicFolder] a generated image is not kept: its folder cannot be reached")
+            }
+            guard let written = saveGeneratedImage(data, date: date, into: root) else { return }
             signalFiles(root: root, folders: [written.deletingLastPathComponent()])
         }
     }
