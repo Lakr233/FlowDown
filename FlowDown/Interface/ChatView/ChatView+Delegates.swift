@@ -198,10 +198,8 @@ extension ChatView: RichEditorView.Delegate {
     }
 
     func offloadModelsToSession(modelIdentifier: ModelManager.ModelIdentifier?) {
-        guard let id = conversationIdentifier else {
-            assertionFailure()
-            return
-        }
+        // None is open until the list of conversations is there; the one opened then takes the model itself.
+        guard let id = conversationIdentifier else { return }
         // A closed chat is not opened again for this: a new session takes the model itself.
         ConversationSessionManager.shared.cachedSession(for: id)?.models.chat = modelIdentifier ?? .availableDefaultModel
         NSObject.cancelPreviousPerformRequests(withTarget: self)
