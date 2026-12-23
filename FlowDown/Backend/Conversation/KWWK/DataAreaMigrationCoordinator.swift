@@ -49,6 +49,8 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
     var conversationFailedCount: Int
     var totalFailedCount: Int
     var isReimportMode: Bool
+    /// The migration goes on later: something of it is still to come, however this run ended.
+    var isUnfinished: Bool
 
     init(
         progress: MigrationProgress = MigrationProgress(),
@@ -62,6 +64,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         conversationFailedCount: Int = 0,
         totalFailedCount: Int = 0,
         isReimportMode: Bool = false,
+        isUnfinished: Bool = false,
     ) {
         self.progress = progress
         self.smallFilesCompleted = smallFilesCompleted
@@ -74,6 +77,7 @@ struct MigrationFlowSnapshot: Equatable, Sendable {
         self.conversationFailedCount = conversationFailedCount
         self.totalFailedCount = totalFailedCount
         self.isReimportMode = isReimportMode
+        self.isUnfinished = isUnfinished
     }
 }
 
@@ -612,9 +616,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     /// Immediately transitions the UI snapshot into active updating state when the user taps retry in `MigrationFlow`.
     /// A session goes on as what it is, and one that runs is left as it is.
     func prepareForRetry(isReimport: Bool) {
-        let (isRunning, session) = state.withLock { ($0.isRunning, $0.session) }
+        let (isRunning, session, isPutOff) = state.withLock { ($0.isRunning, $0.session, $0.legacyCloudPullDeferred) }
         guard !isRunning else { return }
-        publishStart(isReimport: session?.isRequested ?? isReimport, readsHistory: isReimport)
+        publishStart(isReimport: session?.isRequested ?? isReimport, readsHistory: isReimport || isPutOff && session?.isFinished == false)
     }
 
     private func publishStart(isReimport: Bool, readsHistory: Bool) {
@@ -665,9 +669,21 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
-    /// "Migrate Data": opens the session there is, as it is. Only without one a new one starts.
+    /// "Migrate Data": opens the session there is, as it is. Only without one a new one starts. One the app stopped halfway is
+    /// the person's from now on: "Try Again" then brings back what is gone, too.
     @MainActor
     func openSession() {
+        let taken = state.withLock { s -> MigrationFlowSnapshot? in
+            guard s.session?.isFinished == false, s.session?.isRequested == false, !s.isRunning else { return nil }
+            s.session?.isRequested = true
+            s.isReimportMode = true
+            return buildFlowSnapshotLocked(s)
+        }
+        if let taken {
+            publishFlowSnapshot(taken)
+            DataAreaQueue.shared.enqueue { [weak self] in try? self?.saveSessionOnQueue() }
+            return
+        }
         let isNew = state.withLock { s -> Bool in
             guard s.session == nil else { return false }
             guard !s.isRunning else {
@@ -703,7 +719,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         return Task { await waitForBackgroundMigration() }
     }
 
-    /// The finishing button of the completed page. "Migrate Data" starts a new session after it.
+    /// The finishing button of the page. A session that is not finished goes on.
+    func endFinishedSession() {
+        guard state.withLock({ $0.session?.isFinished != false }) else { return }
+        endSession()
+    }
+
+    /// "Migrate Data" starts a new session after it.
     func endSession() {
         state.withLock { s in
             s.session = nil
@@ -2033,6 +2055,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             conversationFailedCount: convFailed,
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
+            isUnfinished: s.session?.isFinished == false,
         )
     }
 

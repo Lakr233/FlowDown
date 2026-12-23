@@ -297,6 +297,56 @@ struct MigrationSessionTests {
 
     // MARK: What Is Still To Come
 
+    @Test(arguments: [false, true]) @MainActor
+    func `a first upgrade that could not read the old history is paused, and goes on after its page was closed`(fails: Bool) async throws {
+        struct Broken: Error {}
+        try await SyncedDevice.with("session-first-\(fails)", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            history.setOffline(true)
+            if fails { Self.coordinator.itemFailureHook = { if $0.id == OldAppData.chatIds[0] { throw Broken() } } }
+            _ = try await device.launch()
+            try await Self.waitUntilOver(device)
+            let paused = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(paused.title == String(localized: "Update Paused"))
+            #expect(paused.actionBar.primaryAction == .tryAgain && paused.actionBar.secondaryAction == .dismissLater)
+
+            MigrationFlow(entry: .progress).finish()
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: false))
+            Self.coordinator.itemFailureHook = nil
+            history.setOffline(false)
+            Self.coordinator.resumeSession()
+            try await Self.waitUntilOver(device)
+            #expect(history.takeRequests() == Self.wholeRead)
+            let finished = MigrationProgressViewState.make(from: Self.coordinator.uiSnapshot.value)
+            #expect(finished.title == String(localized: "All Set") && finished.actionBar.primaryAction == .getStarted)
+
+            MigrationFlow(entry: .progress).finish()
+            #expect(Self.coordinator.currentSession == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `Migrate Data takes over what the app could not finish, and Try Again brings back what is gone`() async throws {
+        try await SyncedDevice.with("session-taken-over", puller: History.first, oldDatabase: OldAppData.seed) { device in
+            let history = try History.reset(chats: Self.chats)
+            history.setOffline(true)
+            let area = try await device.launch()
+            try await Self.waitUntilOver(device)
+            let id = OldAppData.chatIds[0]
+            try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+
+            Self.coordinator.openSession()
+            await device.settle()
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+            #expect(!Self.old(in: area, device).contains(id), "opening it starts nothing")
+
+            await Self.coordinator.retryFromFlow(isReimport: true)
+            try await Self.waitUntilOver(device)
+            #expect(Self.old(in: area, device).contains(id))
+            #expect(Self.coordinator.currentSession == .init(phase: .stopped, isRequested: true))
+        }
+    }
+
     @Test @MainActor
     func `tapped in a first upgrade before Continue was shown, it is the Continue`() async throws {
         try await SyncedDevice.with("session-before-continue", puller: History.first, oldDatabase: OldAppData.seed) { device in

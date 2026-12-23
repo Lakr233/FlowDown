@@ -125,12 +125,13 @@ final class MigrationFlow {
         container?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
     }
 
-    /// The finishing button of the completed page. Every other way out only closes the page.
+    /// The finishing button of the completed page. Every other way out only closes the page, and so does this one while
+    /// something is still to come.
     func finish() {
         #if DEBUG
             if previewSnapshot != nil { return dismiss() }
         #endif
-        DataAreaMigrationCoordinator.shared.endSession()
+        DataAreaMigrationCoordinator.shared.endFinishedSession()
         dismiss()
     }
 
