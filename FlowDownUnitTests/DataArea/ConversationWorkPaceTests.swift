@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import KWWKAI
 import OrderedCollections
+import os
 @testable import Storage
 import Testing
 import UIKit
@@ -163,7 +164,6 @@ struct ConversationWorkPaceTests {
         return result
     }
 
-    // Today: searched for after about 1, 2, 4, 8 and then every 10 seconds, until the end of the minute.
     @Test @MainActor
     func `a conversation deleted on another device is not searched for any more`() async throws {
         let searches = try await Self.searches()
@@ -172,7 +172,6 @@ struct ConversationWorkPaceTests {
         #expect(late.isEmpty, "\(searches.marked.count) searches through the whole folder in \(Int(searches.seconds)) s, \(late.count) of them later than 20 s, at \(Self.rounded(searches.marked))")
     }
 
-    // Today: the same times; a wait that keeps doubling would leave one search after 20 s at most.
     @Test @MainActor
     func `a conversation whose file is gone is searched for less and less often`() async throws {
         let searches = try await Self.searches()
@@ -185,6 +184,70 @@ struct ConversationWorkPaceTests {
     func `control: an open conversation whose file is there is never searched for`() async throws {
         let searches = try await Self.searches()
         #expect(searches.kept.isEmpty, "searched for at \(Self.rounded(searches.kept))")
+    }
+
+    @Test @MainActor
+    func `an open conversation deleted on another device opens again when it comes back`() async throws {
+        try await Self.withAppArea("comeback") { area, scanner in
+            let root = area.conversationsURL
+            let id = F.newId()
+            let package = try IncrementalConversationListTests.write(id, title: "Open", ms: F.creationMs, root: root)
+            try await Self.launch(area, scanner, listing: 1)
+            let session = ConversationSessionManager.shared.session(for: id)
+            await session.waitUntilOpen()
+            try await Sessions.settle(id)
+            let engine = try #require(session.engine)
+            let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
+            try await ConvTest.runOffMain { _ = try ConversationDeletion.writeMarker(at: marker, deletedAt: F.creationMs + 5000) }
+            try await Safety.deleteCoordinated(package)
+            scanner.push(Self.disk(area))
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { engine.openError as? FDConvStore.StoreError == .conversationDeleted(id.lowercased()) }
+
+            try await ConvTest.runOffMain { try DataAreaFiles.remove(marker) }
+            _ = try IncrementalConversationListTests.write(id, title: "Open", ms: F.creationMs, root: root)
+            scanner.push(Self.disk(area))
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { session.engine.map { $0 !== engine && $0.openError == nil } ?? false }
+            #expect(!session.messages.isEmpty)
+            Sessions.close(id)
+        }
+    }
+
+    // MARK: Writes Taken Together
+
+    enum End: CaseIterable, Sendable { case drain, stop }
+
+    @Test(arguments: End.allCases) @MainActor
+    func `each write taken together with others is reported exactly once`(end: End) async throws {
+        let sandbox = try DataAreaSandbox("joined-writes")
+        defer { sandbox.finish() }
+        let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+        let package = try Conv.writeConversation(id: F.newId(), title: "Here", messages: [("u", "user", "question")], creationMs: F.creationMs, root: area.conversationsURL)
+        let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: area), rootIdentity: area.identity)
+        defer { index.close() }
+        let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: Conv.FakeScanner(Self.disk(area)))
+        let reported = OSAllocatedUnfairLock<[Int: Int]>(initialState: [:])
+        func write(_ number: Int) {
+            reconciler.refreshAfterOwnWrite(at: package) { reported.withLock { $0[number, default: 0] += 1 } }
+        }
+        func times(_ count: Int) -> [Int: Int] { Dictionary(uniqueKeysWithValues: (0 ..< count).map { ($0, 1) }) }
+
+        for number in 0 ..< 5 { write(number) }
+        switch end {
+        case .drain:
+            await reconciler.drain()
+            #expect(reported.withLock { $0 } == times(5))
+            // Taken by the timer the writes before it started: that has run too then.
+            write(5)
+            try await ConvTest.waitUntil(timeout: .seconds(60)) { reported.withLock { $0[5] != nil } }
+            await reconciler.drain()
+        case .stop:
+            reconciler.stop()
+            write(5)
+            await reconciler.stopAndWaitAsync()
+        }
+        #expect(reported.withLock { $0 } == times(6))
+        await reconciler.stopAndWaitAsync()
+        #expect(reported.withLock { $0 } == times(6))
     }
 
     // MARK: A Download Longer Than 30 Seconds
@@ -236,7 +299,6 @@ struct ConversationWorkPaceTests {
         return count
     }
 
-    // Today: the next wakeup is 1 second in the past.
     @Test(arguments: Asked.allCases)
     func `a download that runs for more than half a minute is looked at again in a few seconds, not at once`(asked: Asked) throws {
         let (downloads, clock) = (LongDownload(), Requests.Clock())
@@ -258,7 +320,6 @@ struct ConversationWorkPaceTests {
         #expect(late >= requester.configuration.tickInterval, "after 31 s of downloading the next wakeup is \(late) s away (negative: in the past)")
     }
 
-    // Today: 5 looks in the first 29.9 seconds, 1799 in the 90 seconds after.
     @Test(arguments: Asked.allCases)
     func `a two minute download is looked at every few seconds, not twenty times a second`(asked: Asked) {
         let (downloads, clock) = (LongDownload(), Requests.Clock())
@@ -273,8 +334,34 @@ struct ConversationWorkPaceTests {
         #expect(rest <= 20, "in the next 90 s: \(rest) ticks, \(downloads.looks) looks at iCloud's state in all")
     }
 
+    /// Every package asked for is downloading from then on, and none arrives.
+    final class StuckDownloads: UbiquitousDownloading, @unchecked Sendable {
+        private let lock = NSLock()
+        private var asked: [URL] = []
+        func startDownloading(_ url: URL) throws { lock.withLock { asked.append(url) } }
+        func downloadStatus(of url: URL) -> UbiquitousDownloadStatus {
+            UbiquitousDownloadStatus(item: .notDownloaded, isDownloading: all.contains(url))
+        }
+
+        var all: [URL] { lock.withLock { asked } }
+    }
+
+    @Test
+    func `downloads that never end do not keep the other conversations waiting for ever`() throws {
+        let (downloads, clock) = (StuckDownloads(), Requests.Clock())
+        let requester = ConversationDownloadRequester(downloads: downloads, now: { clock.now }, autoTick: false, label: "stuck.\(UUID().uuidString)")
+        let places = requester.configuration.maxBackground
+        let packages = Requests.packages(places + 1)
+        requester.enqueueBackground(packages)
+        requester.waitUntilIdle()
+        #expect(Set(downloads.all) == Set(packages.prefix(places)), "control: every place is taken")
+        _ = Self.ticks(requester, clock, packages[0], .background, seconds: 300)
+        #expect(downloads.all.count == places, "control: a slow download keeps its place for five minutes")
+        _ = Self.ticks(requester, clock, packages[0], .background, seconds: 400)
+        #expect(downloads.all.contains(packages[places]), "after eleven minutes the last one was never asked for")
+    }
+
     /// The requester's own timer, in real time. Its clock runs as the real one does and is put 31 s forward once.
-    // Today: 57 looks in 3 seconds, after none in 3 seconds at the start of the download.
     @Test
     func `the requester's own timer stays quiet between two looks at a long download`() async throws {
         let downloads = LongDownload()
@@ -382,7 +469,6 @@ struct ConversationWorkPaceTests {
         }
     }
 
-    // Today: 84 whole reads for 43 saved records, 42 by the index and 42 by the conversation's own watcher.
     @Test @MainActor
     func `twenty tool steps in a long conversation do not read the whole conversation again at every step`() async throws {
         let steps = 20

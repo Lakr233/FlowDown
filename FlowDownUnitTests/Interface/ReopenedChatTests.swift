@@ -39,7 +39,6 @@ struct ReopenedChatTests {
 
     // MARK: Sessions Closed and Made Again
 
-    // Today: false; the list still holds the closed session.
     @Test @MainActor
     func `an opened chat shows the new session after all sessions were closed`() async throws {
         let conversation = FlowDownTestContext.makeConversation(title: "Audit \(UUID().uuidString.prefix(8))")
@@ -107,7 +106,6 @@ struct ReopenedChatTests {
         }
     }
 
-    // Today: on screen are only "Hello." and "Hi."; the new message and its reply are saved but not shown.
     @Test @MainActor
     func `a message sent in an opened chat after all sessions were closed is shown with its reply`() async throws {
         try await Self.sendAfterReopening("send after closing all sessions", closesSessions: true)

@@ -5,6 +5,9 @@ import Foundation
 /// thing from Files that ever changes the archive.
 public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
     public static let currentVersion = 1
+    /// Of a request for one file (`limitToOneFile()`). An app that knows version 1 only would delete the whole conversation,
+    /// so it has to pass over it.
+    private static let oneFileVersion = 2
 
     public enum Action: String, Codable, Sendable {
         case editConversation, renameConversation, deleteConversation, importConversation
@@ -40,6 +43,10 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
     public var conversationId: String?
     /// The new title or model name.
     public var name: String?
+    /// The delete is only for the file at `path`: another one has the conversation too, and that one stays. Missing in what
+    /// an earlier version wrote, and then what is there when it is carried out decides.
+    private var onlyThisFile: Bool?
+    public var isForOneFile: Bool { onlyThisFile == true }
 
     public init(id: String = UUID().uuidString.lowercased(), areaId: String, createdMs: Int64, action: Action, path: String, conversationId: String? = nil, name: String? = nil) {
         self.id = id
@@ -51,6 +58,13 @@ public struct FilesRequest: Codable, Equatable, Sendable, Identifiable {
         self.conversationId = conversationId
         self.name = name
     }
+
+    public mutating func limitToOneFile() {
+        onlyThisFile = true
+        version = Self.oneFileVersion
+    }
+
+    fileprivate var isKnown: Bool { version == Self.currentVersion || version == Self.oneFileVersion }
 
     /// What names the item, so that later requests for it wait for this one.
     public var itemKeys: Set<String> {
@@ -82,7 +96,7 @@ public struct FilesRequestStore: Sendable {
     public func all() -> [FilesRequest] {
         names().compactMap { name in
             guard let data = try? Data(contentsOf: folderURL.appendingPathComponent(name).appendingPathComponent(Self.requestFileName)),
-                  let request = try? JSONDecoder().decode(FilesRequest.self, from: data), request.version == FilesRequest.currentVersion,
+                  let request = try? JSONDecoder().decode(FilesRequest.self, from: data), request.isKnown,
                   name == Self.folderName(of: request)
             else { return nil }
             return request

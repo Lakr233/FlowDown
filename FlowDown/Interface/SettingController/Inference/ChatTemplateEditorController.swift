@@ -4,7 +4,10 @@ import UIKit
 
 class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     let templateIdentifier: ChatTemplate.ID
-    var template: ChatTemplate
+    /// The template as this page opened it: what differs from it was edited here.
+    private let original: ChatTemplate
+    var template: ChatTemplate { didSet { updateSheetDismissal() } }
+    var hasUnsavedChanges: Bool { template != original }
     var cancellables: Set<AnyCancellable> = []
     weak var applicationPromptBehaviorRow: ConfigurableInfoView?
     lazy var actionsBarItem: UIBarButtonItem = MenuHost.barButtonItem(
@@ -32,6 +35,7 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
     init(templateIdentifier: ChatTemplate.ID) {
         self.templateIdentifier = templateIdentifier
         guard let template = ChatTemplateManager.shared.template(for: templateIdentifier) else { fatalError("template not found") }
+        original = template
         self.template = template
         super.init(title: "Edit Template")
     }
@@ -78,13 +82,68 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
         observePopWhenRemoved(ChatTemplateManager.shared.$templates, contains: { [templateIdentifier] in $0[templateIdentifier] != nil }, storeIn: &cancellables)
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateSheetDismissal()
+        #if !targetEnvironment(macCatalyst)
+            if let navigationController, navigationController.presentingViewController != nil {
+                navigationController.presentationController?.delegate = self
+            }
+        #endif
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        updateSheetDismissal(isLeaving: isMovingFromParent)
+    }
+
+    /// Unsaved edits keep the sheet from being swiped away, also under a copy opened on top of them.
+    private func updateSheetDismissal(isLeaving: Bool = false) {
+        guard let navigationController else { return }
+        navigationController.isModalInPresentation = navigationController.viewControllers.contains {
+            guard let editor = $0 as? ChatTemplateEditorController, !isLeaving || editor !== self else { return false }
+            return editor.hasUnsavedChanges
+        }
+    }
+
+    /// Asks before unsaved edits are given up.
+    func confirmDiscardingChanges(onDiscard: @escaping @MainActor () -> Void) {
+        guard presentedViewController == nil else { return }
+        menuHost.presentConfirmation(
+            MenuConfirmation(
+                title: String(localized: "Discard Changes?"),
+                message: String(localized: "Your changes to this template haven't been saved."),
+                confirmTitle: String(localized: "Discard Changes"),
+                cancelTitle: String(localized: "Keep Editing"),
+            ),
+            onConfirm: onDiscard,
+        )
+    }
+
     @objc func checkTapped() {
-        ChatTemplateManager.shared.update(template)
+        saveChanges()
         navigationController?.popViewController(animated: true)
     }
 
+    /// Writes only what was edited here: the template may have changed elsewhere since this page opened.
+    private func saveChanges() {
+        guard hasUnsavedChanges else { return }
+        guard let current = ChatTemplateManager.shared.template(for: templateIdentifier) else {
+            return ChatTemplateManager.shared.update(template)
+        }
+        let merged = current.with {
+            if template.name != original.name { $0.name = template.name }
+            if template.avatar != original.avatar { $0.avatar = template.avatar }
+            if template.prompt != original.prompt { $0.prompt = template.prompt }
+            if template.inheritApplicationPrompt != original.inheritApplicationPrompt {
+                $0.inheritApplicationPrompt = template.inheritApplicationPrompt
+            }
+        }
+        if merged != current { ChatTemplateManager.shared.update(merged) }
+    }
+
     @objc func sparklesTapped() {
-        let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
+        let defaultModel = ModelManager.ModelIdentifier.availableDefaultModel
         guard !defaultModel.isEmpty else {
             presentSettingAlert(title: "No Model Selected", message: "Please select a model in the input bar first.", confirmAttribute: .normal, allowSimpleDispose: true)
             return
@@ -206,3 +265,12 @@ class ChatTemplateEditorController: SettingPageController, UITextViewDelegate {
         view.parentViewController?.present(picker, animated: true)
     }
 }
+
+#if !targetEnvironment(macCatalyst)
+    extension ChatTemplateEditorController: UIAdaptivePresentationControllerDelegate {
+        /// The sheet was swiped, or Escape pressed on a hardware keyboard, with unsaved edits in it.
+        func presentationControllerDidAttemptToDismiss(_: UIPresentationController) {
+            confirmDiscardingChanges { [weak self] in self?.navigationController?.presentingViewController?.dismiss(animated: true) }
+        }
+    }
+#endif

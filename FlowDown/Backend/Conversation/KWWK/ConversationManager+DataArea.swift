@@ -245,6 +245,9 @@ final class ConversationFileList: @unchecked Sendable {
     private var generation = 0
     private var reconciler: ConversationIndexReconciler?
     private var index: ConversationIndex?
+    /// The launch started `reconciler`: what it changes is published.
+    private var isReconcilerStarted = false
+    private var startWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     private func isDeletedLocked(_ key: String) -> Bool {
         remoteDeletedIds.contains(key) || localPendingDeletes[key] != nil
@@ -300,6 +303,20 @@ final class ConversationFileList: @unchecked Sendable {
         lock.withLock {
             guard inUse else { return 0 }
             return entries.values.filter { !$0.isDownloaded }.count
+        }
+    }
+
+    /// The short ids (`ConversationPackage.shortId`) of the packages only iCloud has: there may be nothing of them on the disk.
+    /// Until one was downloaded, only its name says whose it is.
+    var shortIdsNotDownloaded: Set<String> {
+        lock.withLock {
+            guard inUse else { return [] }
+            return Set(entries.values.filter { !$0.isDownloaded }.map { described in
+                guard ConversationIndex.packagePath(fromPlaceholderId: described.id) != nil, let path = described.packagePath else {
+                    return ConversationPackage.shortId(described.id)
+                }
+                return String((path as NSString).deletingPathExtension.suffix(8))
+            })
         }
     }
 
@@ -457,6 +474,7 @@ final class ConversationFileList: @unchecked Sendable {
         } else if !preserveExistingTitleWhenUnset {
             conversation.update(\.shouldAutoRename, to: true)
         }
+        if let modelId = described.info.modelId { conversation.update(\.modelId, to: modelId) }
     }
 
     private static func applyPendingEditFields(_ pending: PendingConversationEdit, to conversation: Conversation) {
@@ -466,6 +484,7 @@ final class ConversationFileList: @unchecked Sendable {
         }
         if let isFavorite = pending.isFavorite { conversation.update(\.isFavorite, to: isFavorite) }
         if let autoRename = pending.autoRename { conversation.update(\.shouldAutoRename, to: autoRename) }
+        if let modelId = pending.modelId { conversation.update(\.modelId, to: modelId) }
     }
 
     /// A conversation made locally, with no DB row, and what its file will say.
@@ -744,6 +763,19 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// The conversation a temporary id stood for, once its package has arrived; nil while it has not, and for other ids.
+    func arrivedConversationId(for id: String) -> String? {
+        let key = id.lowercased()
+        guard let path = ConversationIndex.packagePath(fromPlaceholderId: key) else { return nil }
+        return lock.withLock {
+            guard inUse, entries[key] == nil else { return nil }
+            return entries.first { entry in
+                entry.value.problem == nil && !entry.key.hasPrefix(ConversationIndex.placeholderIdPrefix)
+                    && entry.value.packagePath?.lowercased() == path && !isDeletedLocked(entry.key)
+            }?.value.id
+        }
+    }
+
     /// Last-message preview from the index for `id`. `found == false` means the conversation is not in the index (caller
     /// falls back to pre-6.0 database rows).
     func lastMessagePreview(for id: String) -> (found: Bool, preview: String?) {
@@ -861,6 +893,41 @@ final class ConversationFileList: @unchecked Sendable {
     /// Whether `generation` is still the current launch generation.
     func isCurrentGeneration(_ token: Int) -> Bool { lock.withLock { generation == token } }
 
+    /// The reconciler attached was started: whoever waits for it goes on.
+    func reconcilerStarted(_ started: ConversationIndexReconciler) {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard reconciler === started else { return [] }
+            isReconcilerStarted = true
+            defer { startWaiters.removeAll() }
+            return Array(startWaiters.values)
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func stopWaitingForStart(_ id: UUID) {
+        lock.withLock { startWaiters.removeValue(forKey: id) }?.resume()
+    }
+
+    /// The reconciler of `area` once the launch has started it; nil when there is none after `timeout`, or the task is
+    /// cancelled.
+    func startedReconciler(for area: any DataArea, within timeout: TimeInterval) async -> ConversationIndexReconciler? {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let waits: Bool = lock.withLock {
+                    guard reconciler == nil || !isReconcilerStarted || reconciler?.area !== area, !Task.isCancelled else { return false }
+                    startWaiters[id] = continuation
+                    return true
+                }
+                guard waits else { return continuation.resume() }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { self.stopWaitingForStart(id) }
+            }
+        } onCancel: {
+            stopWaitingForStart(id)
+        }
+        return lock.withLock { isReconcilerStarted && reconciler?.area === area ? reconciler : nil }
+    }
+
     /// Attaches the data area's reconciler and index if `token` is still current. Returns false when superseded.
     @discardableResult
     func attach(reconciler newReconciler: ConversationIndexReconciler, index newIndex: ConversationIndex, generation token: Int) -> Bool {
@@ -869,6 +936,7 @@ final class ConversationFileList: @unchecked Sendable {
             let oldR = reconciler
             let oldI = index
             reconciler = newReconciler
+            isReconcilerStarted = false
             index = newIndex
             // Made while there was no reconciler (the data area was being opened).
             for key in optimisticCreatedIds {
@@ -1248,7 +1316,8 @@ extension ConversationManager {
         }
         let normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) {
-            return legacyDB.conversationList().map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+            return withoutDeletedSinceMoved(legacyDB.conversationList(), in: area)
+                .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
         }
         let failedIds = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
         guard !failedIds.isEmpty else { return [] }
@@ -1257,23 +1326,37 @@ extension ConversationManager {
             .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
     }
 
+    /// Leaves out the old rows that were moved into `area` before it was opened and have no package any more: they cannot be
+    /// opened and are not made again. While the launch has not listed the packages, none of the moved ones shows, as while
+    /// `area` was being opened. All stay when that list has to be made again.
+    private func withoutDeletedSinceMoved(_ rows: [Conversation], in area: any DataArea) -> [Conversation] {
+        let moved = DataAreaMigrationCoordinator.shared.conversationsMovedBeforeOpening(area)
+        guard !moved.isEmpty, files.activeIndex.map({ !$0.needsFullRebuild }) ?? files.isListing else { return rows }
+        let notDownloaded = files.shortIdsNotDownloaded
+        return rows.filter { row in
+            guard let movedMs = moved[row.id.lowercased()], movedMs >= ConversationTimestamp.milliseconds(of: row.modified),
+                  files.known(row.id) == .unknown
+            else { return true }
+            return notDownloaded.contains(ConversationPackage.shortId(row.id))
+        }
+    }
+
     /// Read-only fallback lookup of one legacy conversation row (respecting Phase 2 overlay retirement).
     func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
         var normalizeId = false
-        if let area = activeDataAreaForConversations() {
+        let area = activeDataAreaForConversations()
+        if let area {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
             normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         }
-        if let exact = legacyDB.conversationWith(identifier: identifier) {
-            return normalizedLegacyOverlayRow(exact, normalizeId: normalizeId)
-        }
         let lower = identifier.lowercased()
-        if let matched = legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) {
-            return normalizedLegacyOverlayRow(matched, normalizeId: normalizeId)
+        guard let row = legacyDB.conversationWith(identifier: identifier) ?? legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) else {
+            return nil
         }
-        return nil
+        if let area, withoutDeletedSinceMoved([row], in: area).isEmpty { return nil }
+        return normalizedLegacyOverlayRow(row, normalizeId: normalizeId)
     }
 
     /// Resolves the exact conversation ID stored in the legacy database when `identifier` is allowed to read legacy rows
@@ -1445,7 +1528,7 @@ extension ConversationManager {
         }
 
         if !index.needsFullRebuild {
-            let cached = (try? index.allEntries()) ?? []
+            let cached = reconciler.entriesWithPackage()
             let deleted = (try? index.allDeletedIds()) ?? []
             let pending = PendingConversationEdits.all(in: pendingFile)
             let pendingDel = readPendingDeletionState()
@@ -1463,6 +1546,7 @@ extension ConversationManager {
                     unreadablePackages: reconciler.unreadablePackagePaths,
                     generation: token,
                 ) { shared.scanAll() }
+                shared.moveDraftsOfArrivedConversations()
                 shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                 Self.filesListed()
                 Logger.app.infoFile("[Index] warm launch listed \(cached.count) conversations from index without reading packages")
@@ -1473,6 +1557,7 @@ extension ConversationManager {
                     onChange: onChange,
                     onReload: onReload,
                 )
+                shared.files.reconcilerStarted(reconciler)
                 finish.invokeOnce()
             }
         } else {
@@ -1493,6 +1578,7 @@ extension ConversationManager {
                             unreadablePackages: unreadable,
                             generation: token,
                         ) { shared.scanAll() }
+                        shared.moveDraftsOfArrivedConversations()
                         shared.scheduleFileProviderTitleSnapshot(forceSignal: true)
                         Self.filesListed()
                         Logger.app.infoFile("[Index] cold launch listed \(entries.count) conversations (newest month first)")
@@ -1514,6 +1600,7 @@ extension ConversationManager {
                     }
                 },
             )
+            shared.files.reconcilerStarted(reconciler)
         }
     }
 
@@ -1534,6 +1621,7 @@ extension ConversationManager {
             unreadablePackages: unreadablePackages,
             generation: token,
         ) else { return }
+        moveDraftsOfArrivedConversations()
         scanAll()
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         Self.filesListed()
@@ -1559,6 +1647,7 @@ extension ConversationManager {
         // The selection moves to the real id before the list without the placeholder is published, so the open
         // conversation is never one the list does not have.
         let replaced = changes.replacedPlaceholders.filter { $0.key != $0.value }
+        moveDraftsOfArrivedConversations(replaced)
         var replacedSelectedIds: [String] = []
         for (oldId, newId) in replaced where ChatSelection.shared.latestSelection.identifier?.lowercased() == oldId.lowercased() {
             if let currentSelected = ChatSelection.shared.latestSelection.identifier {
@@ -1579,11 +1668,32 @@ extension ConversationManager {
             let displayId = entry.problem == nil ? entry.originalId : entry.id
             let session = ConversationSessionManager.shared.cachedSession(for: displayId)
                 ?? ConversationSessionManager.shared.cachedSession(for: entry.id)
-            session?.engine?.watcher?.check()
+            session?.engine?.rowDidChange(isOwnWrite: changes.isOwnWrite)
+            session?.engine?.lookForMissingPackageNow()
         }
         scheduleFileProviderTitleSnapshot(forceSignal: true)
         FilesCopyKeeper.shared.changed(conversations: Set(changes.upserted.map(\.packagePath)))
         FilesRequestRunner.shared.wake()
+    }
+
+    /// What was typed under the temporary id of a conversation that has arrived since goes to the conversation, unless
+    /// something else is typed there already: a key typed just as it arrived is only in the later of the two, which has all
+    /// of the earlier one. `replaced` names those whose package arrived at another place, `opening` the
+    /// conversation whose draft the composer is about to take. The one on screen is left out: its composer would not show the
+    /// draft, and writes over it at the next key.
+    func moveDraftsOfArrivedConversations(_ replaced: [String: String] = [:], opening: Conversation.ID? = nil) {
+        for (oldId, draft) in temporaryEditorObjects where oldId.lowercased().hasPrefix(ConversationIndex.placeholderIdPrefix) {
+            let arrived = replaced.first { $0.key.lowercased() == oldId.lowercased() }.map { files.entry(for: $0.value)?.id ?? $0.value }
+            guard let newId = arrived ?? files.arrivedConversationId(for: oldId), ConversationIndex.packageProblem(ofRowId: newId) == nil,
+                  newId == opening || newId.lowercased() != ChatSelection.shared.latestSelection.identifier?.lowercased()
+            else { continue }
+            if !draft.text.isEmpty || !draft.attachments.isEmpty {
+                if let own = getRichEditorObject(identifier: newId),
+                   !draft.text.hasPrefix(own.text) || !own.attachments.allSatisfy(draft.attachments.contains) { continue }
+                setRichEditorObject(identifier: newId, draft)
+            }
+            setRichEditorObject(identifier: oldId, nil)
+        }
     }
 
     /// Publishes the list with only the rows of `keys` looked at again.
@@ -1712,7 +1822,6 @@ extension ConversationManager {
         let conversation = Conversation.inMemory(id: FDConvStore.newId(), creation: initialCreation)
         let defaultTitle = String(localized: "Conversation")
         conversation.update(\.title, to: defaultTitle)
-        if conversation.modelId?.isEmpty ?? true { conversation.update(\.modelId, to: ModelManager.ModelIdentifier.defaultModelForConversation) }
         block?(conversation)
         let createdMs = ConversationTimestamp.milliseconds(of: conversation.creation)
         let creation = Date(timeIntervalSince1970: TimeInterval(createdMs) / 1000)
@@ -1771,7 +1880,7 @@ extension ConversationManager {
     /// queue (`FDConvStore.describe`). If the package is not downloaded yet (Ato 5738 item 1), the edit is recorded in
     /// `Local/pending-info-edits.json` immediately, download is requested off main, and the list shows the new value
     /// across relaunches until the package arrives and the records are written.
-    func editConversationInDataArea(identifier: Conversation.ID, root: URL?, block: (inout Conversation) -> Void) {
+    func editConversationInDataArea(identifier: Conversation.ID, root: URL?, chosenModelId: String? = nil, block: (inout Conversation) -> Void) {
         guard ConversationIndex.packageProblem(ofRowId: identifier) == nil else { return }
         if DataAreaMigrationCoordinator.shared.isFailedConversation(identifier) {
             Logger.app.infoFile("[Migration] refusing metadata edit on read-only failed conversation \(identifier)")
@@ -1780,8 +1889,10 @@ extension ConversationManager {
         guard let current = conversation(identifier: identifier) else { return }
         var edited = current.copy()
         block(&edited)
+        if let chosenModelId { edited.update(\.modelId, to: chosenModelId) }
         var change = ConversationInfo()
         var picture: Data?
+        change.modelId = chosenModelId
         if edited.title != current.title { change.title = edited.title }
         if edited.icon != current.icon {
             let icon = ConversationIcon.icon(of: edited.icon)
@@ -2013,7 +2124,7 @@ extension ConversationManager {
         }
         let fileList = files
         let path = FDConvStore.relativePath(ofPackage: packageURL, root: reconciler.area.conversationsURL)
-        reconciler.reconcilePackage(at: packageURL) {
+        reconciler.refreshAfterOwnWrite(at: packageURL) {
             if let gen { fileList.clearLocalInfoPending(identifier, ifAtMost: gen) }
             if let path { FilesCopyKeeper.shared.changed(conversations: [path]) }
         }
@@ -2254,21 +2365,14 @@ extension ConversationManager {
         )
     }
 
-    /// Handles a Darwin notification from `FlowDownFileProvider` by triggering an incremental delta reconciliation
-    /// pass (stat-only scan on local areas; metadata refresh + off-main disk check on iCloud) without a full rebuild.
+    /// Handles a Darwin notification from `FlowDownFileProvider`. In iCloud the extension changes nothing itself: it leaves
+    /// requests, and `FilesRequestRunner` tells of each it carries out. On local data it writes the files, so an incremental,
+    /// stat-only pass looks for what changed.
     func handleFileProviderExternalChange() {
-        Logger.app.infoFile("[FileProvider] external change notification received; triggering incremental conversation delta")
+        Logger.app.infoFile("[FileProvider] external change notification received")
         FilesRequestRunner.shared.wake()
+        guard files.activeReconciler?.area.kind != .iCloud else { return }
         checkForMissedConversationChanges()
-        if let reconciler = files.activeReconciler,
-           reconciler.area.kind == .iCloud,
-           !reconciler.index.needsFullRebuild
-        {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self, files.activeReconciler === reconciler else { return }
-                reconciler.reconcileDisk()
-            }
-        }
     }
 }
 

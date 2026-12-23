@@ -136,7 +136,7 @@ extension ConversationSession {
     func generateConversationMetadata() async -> ConversationMetadata? {
         let context: (userMessage: String, assistantMessage: String, model: ModelManager.ModelIdentifier)? = await MainActor.run {
             guard let userMessage = messages.last(where: { $0.role == .user })?.document,
-                  let assistantMessage = messages.last(where: { $0.role == .assistant })?.document,
+                  let assistantMessage = conversationMessages.last(where: { $0.role == .assistant })?.document,
                   let model = models.auxiliary
             else { return nil }
             return (userMessage, assistantMessage, model)

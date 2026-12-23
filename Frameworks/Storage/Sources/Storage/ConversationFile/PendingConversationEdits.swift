@@ -22,7 +22,14 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     public var iconPicture: Data?
     public var isFavorite: Bool?
     public var autoRename: Bool?
+    public var modelId: String?
     public var updatedAtMs: Int64
+    /// When a field was changed, for those changed before `updatedAtMs` (by `Field`). An app that does not know it takes
+    /// `updatedAtMs` for all.
+    public var earlierMs: [String: Int64]?
+
+    /// What an edit can change, as `earlierMs` names it.
+    enum Field: String, CaseIterable { case title, icon, isFavorite, autoRename }
 
     public init(
         conversationId: String?,
@@ -56,6 +63,7 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
         }
         isFavorite = info.isFavorite
         autoRename = info.autoRename
+        modelId = info.modelId
         self.updatedAtMs = updatedAtMs
     }
 
@@ -69,10 +77,29 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     }
 
     public var info: ConversationInfo {
-        ConversationInfo(title: title, icon: icon, isFavorite: isFavorite, autoRename: autoRename)
+        ConversationInfo(title: title, icon: icon, isFavorite: isFavorite, autoRename: autoRename, modelId: modelId)
     }
 
     public var isEmpty: Bool { info.isEmpty }
+
+    /// Whether this edit changes `field`.
+    private func changes(_ field: Field) -> Bool { info.has(field) }
+
+    /// This edit without what `lines` changed later: the last change wins, whichever device wrote it.
+    func withoutFields(changedLaterIn lines: [ConversationLine]) -> PendingConversationEdit {
+        var kept = self
+        for field in Field.allCases where changes(field) {
+            let time = earlierMs?[field.rawValue] ?? updatedAtMs
+            guard ConversationInfo(lines: lines.filter { ($0.timestampMilliseconds ?? .min) > time }).has(field) else { continue }
+            switch field {
+            case .title: kept.title = nil
+            case .icon: (kept.iconKind, kept.iconValue, kept.iconPicture) = (nil, nil, nil)
+            case .isFavorite: kept.isFavorite = nil
+            case .autoRename: kept.autoRename = nil
+            }
+        }
+        return kept
+    }
 
     /// Whether this edit is for the conversation `id`, or for the package at `path`. Two known ids decide alone: a path can
     /// hold another conversation than the one the edit was made to. The path counts only when an id is not known.
@@ -91,6 +118,15 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
     /// Merges a later edit over this one, keeping earlier fields that the later edit leaves unset.
     public func merging(_ newer: PendingConversationEdit) -> PendingConversationEdit {
         var merged = self
+        var earlier = earlierMs ?? [:]
+        for field in Field.allCases {
+            if newer.changes(field) {
+                earlier[field.rawValue] = newer.earlierMs?[field.rawValue]
+            } else if changes(field), earlier[field.rawValue] == nil {
+                earlier[field.rawValue] = updatedAtMs
+            }
+        }
+        merged.earlierMs = earlier.isEmpty ? nil : earlier
         if let id = Self.known(newer.conversationId) { merged.conversationId = id }
         if let path = newer.packagePath, !path.isEmpty { merged.packagePath = path }
         if let title = newer.title { merged.title = title }
@@ -101,8 +137,20 @@ public struct PendingConversationEdit: Codable, Equatable, Sendable {
         }
         if let isFavorite = newer.isFavorite { merged.isFavorite = isFavorite }
         if let autoRename = newer.autoRename { merged.autoRename = autoRename }
+        if let modelId = newer.modelId { merged.modelId = modelId }
         merged.updatedAtMs = max(updatedAtMs + 1, newer.updatedAtMs)
         return merged
+    }
+}
+
+private extension ConversationInfo {
+    func has(_ field: PendingConversationEdit.Field) -> Bool {
+        switch field {
+        case .title: title != nil
+        case .icon: icon != nil
+        case .isFavorite: isFavorite != nil
+        case .autoRename: autoRename != nil
+        }
     }
 }
 
@@ -288,7 +336,8 @@ public enum PendingConversationEdits {
             try removeWritten(pending, conversationId: store.conversationId, in: file)
             return
         }
-        try store.describe(pending.info, iconPicture: pending.iconPicture)
+        let edit = pending.withoutFields(changedLaterIn: store.contents.lines)
+        if !edit.isEmpty { try store.describe(edit.info, iconPicture: edit.iconPicture) }
         try store.synchronize()
         try removeWritten(pending, conversationId: store.conversationId, in: file)
         Logger.database.infoFile("[KWWK] flushed pending local edits into downloaded conversation \(store.conversationId)")

@@ -220,7 +220,9 @@ extension InputEditor: UITextViewDelegate {
         syncTextState(textView.text)
     }
 
+    /// Only for the person's own edits: a text that is still being written is not sent for a Shortcut.
     public func textViewDidChange(_ textView: UITextView) {
+        if let editor { ShortcutPendingSendCoordinator.shared.consumePendingSend(for: editor.storage.id) }
         placeholderLabel.alpha = textView.text.isEmpty ? 1 : 0
         syncTextState(textView.text)
     }

@@ -135,6 +135,19 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
         }
     }
 
+    /// Whether adopting `result` would change nothing.
+    func holds(_ result: SmallFileLoadResult<CloudModelFile>, areaRootPath: String) -> Bool {
+        let files = Dictionary(
+            result.items.filter { !result.deletedIds.contains($0.objectId.lowercased()) }.map { ($0.objectId.lowercased(), $0) },
+            uniquingKeysWith: { $1 },
+        )
+        return state.withLock { s in
+            guard s.areaRootPath == areaRootPath, s.hasCompletedInitialLoad, s.pendingWriteGeneration.isEmpty, s.localDeletedIds.isEmpty else { return false }
+            return s.files == files && s.remoteDeletedIds == result.deletedIds && s.unreadableFiles == result.unreadableFiles
+                && s.downloadingFiles == result.downloadingFiles
+        }
+    }
+
     func adoptLoad(_ result: SmallFileLoadResult<CloudModelFile>, areaRootPath: String) {
         state.withLock { s in
             if s.areaRootPath != areaRootPath {
@@ -173,16 +186,11 @@ final class CloudModelDataAreaBox: @unchecked Sendable {
     func shouldDeferDefaultModelReset(for id: String, areaRootPath: String?) -> Bool {
         let key = id.lowercased()
         return state.withLock { s in
+            // Only a deletion marker says it is gone: files can be away for a while (sync off, another account).
             guard let areaRootPath, s.areaRootPath == areaRootPath else {
                 return true
             }
-            if !s.hasCompletedInitialLoad {
-                return true
-            }
-            if !s.downloadingFiles.isEmpty {
-                return !s.remoteDeletedIds.contains(key)
-            }
-            return false
+            return !s.remoteDeletedIds.contains(key)
         }
     }
 
@@ -400,7 +408,7 @@ extension ModelManager {
         LaunchLoadCoordinator.shared.finish(.models)
     }
 
-    /// Prevents cold-launch or in-flight iCloud `.fdmodel` downloads from clearing the user's 6.0 default model.
+    /// Keeps the user's default model until its deletion marker was seen.
     func shouldDeferDefaultModelReset(for identifier: ModelIdentifier) -> Bool {
         let area = dataAreaForCloudModels
         cloudDataArea.syncAreaIfNeeded(area)
@@ -408,6 +416,19 @@ extension ModelManager {
             for: identifier,
             areaRootPath: area?.rootURL.standardizedFileURL.path,
         )
+    }
+
+    /// Whether the models published are what `result` and the Keychain say now: each key is read once, off the main thread.
+    func shows(_ result: SmallFileLoadResult<CloudModelFile>, for area: any DataArea) -> Bool {
+        guard cloudDataArea.holds(result, areaRootPath: area.rootURL.standardizedFileURL.path) else { return false }
+        let store = secretStore
+        let shown = Dictionary(cloudModels.value.map { ($0.objectId.lowercased(), $0) }, uniquingKeysWith: { $1 })
+        return result.items.allSatisfy { item in
+            let key = item.objectId.lowercased()
+            guard !result.deletedIds.contains(key) else { return true }
+            guard !CloudModelSecretSanitizer.hasPlaintextSecrets(in: item), let model = shown[key] else { return false }
+            return CloudModelSecretSanitizer.restore(file: item, secret: store.readModelSecret(for: item.objectId), allowUnboundOrigin: false).model == model
+        }
     }
 
     /// Re-reads Keychain live on app foreground so newly synced secrets clear missing-key notices immediately.
@@ -674,7 +695,8 @@ extension ModelManager {
                 file = merged.file
                 secretPayload = mergedSecret
                 expectsSecret = merged.file.hasSecret == true || preservedHasSecret
-                shouldUpdateKeychain = true
+                // An unchanged secret is not written again: that could replace a newer one another device just saved.
+                shouldUpdateKeychain = mergedSecret != existingSecret
                 hasUnsanitizableContent = merged.hasUnsanitizableContent
             } else {
                 var preservedFile = sanitized.file
@@ -924,6 +946,9 @@ extension ModelManager {
             }
             do {
                 try SmallFileStore.delete(id: identifier, kind: .model, in: targetArea, secretStore: store)
+                DispatchQueue.main.async {
+                    weakManager.value?.clearDefaultModel(ifDeleted: identifier)
+                }
             } catch {
                 Logger.model.errorFile("[SmallFiles] cannot delete \(identifier).fdmodel: \(error)")
                 box.clearOptimisticDelete(id: identifier)

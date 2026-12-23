@@ -97,6 +97,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var createdHere: [String: String] = [:]
         /// Whether a listing was already completed with what is on disk (the first one after the start is).
         var didListDisk = false
+        var hasListed = false
         var onInitialBatch: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
         var onChange: (@Sendable (ConversationIndexChangeSet) -> Void)?
         var onReload: (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)?
@@ -107,13 +108,33 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var scheduledRechecks: Set<String> = []
         var pendingQueueOperations = 0
         var onStoppedBeforeInitialBatch: (@Sendable () -> Void)?
+        /// Packages this app wrote less than `ownWriteInterval` ago, and what came since.
+        var ownWrites: [String: OwnWrites] = [:]
+        /// The listing the index was last wholly brought in line with; nil once anything was looked at or changed since.
+        var settledListing: DataAreaDiscovery?
+        var fullPasses = 0
     }
+
+    /// What waits for the next joined refresh of a package.
+    private struct OwnWrites {
+        var isWritten = false
+        /// A listing names it too: another device may have written.
+        var isListed = false
+        var completions: [@Sendable () -> Void] = []
+        var isWaiting: Bool { isWritten || isListed }
+    }
+
+    /// How long the writes of one conversation are taken together after the first: each refresh reads the whole file.
+    static let ownWriteInterval: TimeInterval = 2
 
     /// Whether explicit reconciliation, index update, or marker-download work is currently queued or executing
     /// (excludes delayed future unlisted-check timers).
     public var hasPendingWork: Bool {
-        state.withLock { $0.pendingQueueOperations > 0 }
+        state.withLock { $0.pendingQueueOperations > 0 || $0.ownWrites.contains { $0.value.isWaiting } }
     }
+
+    /// How many times every row was compared with the disk (tests).
+    var fullPassCount: Int { state.withLock { $0.fullPasses } }
 
     private func enqueueOnQueue(_ work: @escaping @Sendable () -> Void) {
         state.withLock { $0.pendingQueueOperations += 1 }
@@ -134,6 +155,10 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// The deletion markers the list was told about (reconciler queue only). Not what the index has: a delete here is
     /// recorded there before its marker is written.
     private nonisolated(unsafe) var publishedDeletedIds: Set<String> = []
+
+    /// Whether a whole listing of the scanner's is in the index, and what it changed was given to `onChange`. Until then a
+    /// package that is not on the disk may be one iCloud has not told of yet.
+    public var hasListed: Bool { state.withLock { $0.hasListed } }
 
     /// Relative package paths under `Conversations/` whose `conversation.jsonl` could not be parsed.
     public var unreadablePackagePaths: [String] {
@@ -213,7 +238,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     /// Stops live watching and drops callbacks so no further work touches the index or UI.
     /// If an initial cold-rebuild batch was never delivered, invokes `onStoppedBeforeInitialBatch` once outside the lock.
     public func stop() {
-        let (stoppedBeforeInitial, wasRunning) = state.withLock { s -> ((@Sendable () -> Void)?, Bool) in
+        let (stoppedBeforeInitial, wasRunning, unfinished) = state.withLock { s -> ((@Sendable () -> Void)?, Bool, [@Sendable () -> Void]) in
             let wasRunning = s.started && !s.stopped
             s.stopped = true
             s.onInitialBatch = nil
@@ -221,8 +246,11 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             s.onReload = nil
             let fallback = s.initialDelivered ? nil : s.onStoppedBeforeInitialBatch
             s.onStoppedBeforeInitialBatch = nil
-            return (fallback, wasRunning)
+            let unfinished = s.ownWrites.values.flatMap(\.completions)
+            s.ownWrites.removeAll()
+            return (fallback, wasRunning, unfinished)
         }
+        if !unfinished.isEmpty { queue.async { for completion in unfinished { completion() } } }
         scanner.stop()
         // Only the stop of a running index: a later `deinit` of a stopped one must not stop the next one's downloads.
         if wasRunning { downloadRequester.cancelBackground() }
@@ -251,6 +279,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     /// Waits for all work already queued on the reconciler queue (such as `reconcilePackage` calls) to complete.
     public func drain() async {
+        refreshWaitingOwnWrites()
         await withCheckedContinuation { continuation in
             queue.async { continuation.resume() }
         }
@@ -280,6 +309,40 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 discovery: disk, progressive: index.needsFullRebuild, allowCorruptionRetry: true, isScannerListing: false,
                 dropsAbsent: area.kind == .local,
             )
+        }
+    }
+
+    /// The rows of the index for the list of a launch, without those whose package was deleted while the app was closed: they
+    /// leave the index, and get no deletion marker. Off the main thread, one look per row; nothing is read while every
+    /// package is there. A row that is not downloaded stays: only iCloud may have its package.
+    public func entriesWithPackage() -> [ConversationIndexEntry] {
+        queue.sync {
+            let rows = (try? index.allEntries()) ?? []
+            let gone = DataAreaItems.withoutMaterializing {
+                rows.filter { row in
+                    guard row.isDownloaded else { return false }
+                    let package = area.conversationsURL.appendingPathComponent(row.packagePath, isDirectory: true)
+                    return (try? ConversationListingCheck.isPresent(package)) == false && presence(of: row.packagePath) == .absent
+                }
+            }
+            guard !gone.isEmpty else { return rows }
+            Logger.database.infoFile("[Index] \(gone.count) of \(rows.count) conversations have no package any more")
+            _ = performDelta(DataAreaDelta(packages: movedPackages(of: gone, known: rows), removedPaths: Set(gone.map(\.packagePath))))
+            return (try? index.allEntries()) ?? []
+        }
+    }
+
+    /// Where the packages of `gone` are now when they were only moved or renamed.
+    private func movedPackages(of gone: [ConversationIndexEntry], known rows: [ConversationIndexEntry]) -> [DataAreaPackageSnapshot] {
+        let paths = Set(rows.map(\.packagePath))
+        let ids = Set(gone.map(\.id))
+        let shortIds = Set(ids.map(ConversationPackage.shortId))
+        let disk = LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL)
+        return disk.packages.filter { package in
+            guard package.isDownloaded, !paths.contains(package.relativePath) else { return false }
+            let name = package.packageURL.deletingPathExtension().lastPathComponent
+            guard !ConversationPackage.isAppGivenName(name) || shortIds.contains(String(name.suffix(8))) else { return false }
+            return FDConvStore.conversationId(ofPackage: package.packageURL).map(ids.contains) ?? false
         }
     }
 
@@ -354,14 +417,76 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
-    private func reconcileSinglePackage(path: String, replacing: String?) throws -> PackageReconcileResult {
+    /// `reconcilePackage` after this app wrote the package: the first write is taken at once, those that follow within
+    /// `ownWriteInterval` together. `completion` runs once the write is in the index.
+    public func refreshAfterOwnWrite(at packageURL: URL, completion: @escaping @Sendable () -> Void) {
+        guard let path = FDConvStore.relativePath(ofPackage: packageURL, root: area.conversationsURL) else {
+            return reconcilePackage(at: packageURL, completion: completion)
+        }
+        let waits = state.withLock { s -> Bool in
+            guard !s.stopped, s.ownWrites[path] != nil else {
+                if !s.stopped { s.ownWrites[path] = OwnWrites() }
+                return false
+            }
+            s.ownWrites[path]?.isWritten = true
+            s.ownWrites[path]?.completions.append(completion)
+            return true
+        }
+        if !waits { refresh(path, after: OwnWrites(isWritten: true, completions: [completion])) }
+    }
+
+    /// Takes what waits for a joined refresh now.
+    public func refreshWaitingOwnWrites() {
+        let waiting = state.withLock { s -> [String: OwnWrites] in
+            let waiting = s.ownWrites.filter(\.value.isWaiting)
+            for path in waiting.keys { s.ownWrites[path] = OwnWrites() }
+            return waiting
+        }
+        for (path, writes) in waiting { refresh(path, after: writes) }
+    }
+
+    private func refresh(_ path: String, after writes: OwnWrites) {
+        enqueueOnQueue { [weak self] in
+            defer { for completion in writes.completions { completion() } }
+            guard let self, !isStopped else { return }
+            do { _ = try reconcileSinglePackage(path: path, replacing: nil, isWritten: writes.isWritten, isOwnWrite: !writes.isListed) } catch {
+                Logger.database.errorFile("[Index] cannot refresh single package \(path): \(error)")
+            }
+            queue.asyncAfter(deadline: .now() + Self.ownWriteInterval) { [weak self] in self?.ownWriteIntervalEnded(path) }
+        }
+    }
+
+    private func ownWriteIntervalEnded(_ path: String) {
+        let waiting = state.withLock { s -> OwnWrites? in
+            guard let writes = s.ownWrites[path], writes.isWaiting else {
+                s.ownWrites[path] = nil
+                return nil
+            }
+            s.ownWrites[path] = OwnWrites()
+            return writes
+        }
+        if let waiting { refresh(path, after: waiting) }
+    }
+
+    /// Whether a package iCloud listed waits for the joined refresh after this app's own writes: what it lists is mostly them.
+    private func joinsOwnWrites(_ listed: DataAreaPackageSnapshot) -> Bool {
+        guard listed.isDownloaded, !listed.hasUnresolvedConflicts else { return false }
+        return state.withLock { s in
+            guard s.ownWrites[listed.relativePath] != nil else { return false }
+            s.ownWrites[listed.relativePath]?.isListed = true
+            return true
+        }
+    }
+
+    private func reconcileSinglePackage(path: String, replacing: String?, isWritten: Bool = true, isOwnWrite: Bool = false) throws -> PackageReconcileResult {
         let pass = try makePass()
+        pass.isOwnWrite = isOwnWrite
         let outcome: PackageOutcome
         let diskPresence = presence(of: path)
         switch diskPresence {
         case let .present(package):
             guard package.isDownloaded else { return .notDownloaded }
-            pass.forced.insert(path)
+            if isWritten { pass.forced.insert(path) }
             outcome = try process(package, in: pass)
         case .incomplete, .absent:
             // Made here and not written yet: the row stays, and the write reports the package again.
@@ -405,6 +530,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     public func upsertOptimistic(_ entry: ConversationIndexEntry) {
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
+            state.withLock { $0.settledListing = nil }
             do {
                 try index.upsert(entry, messages: nil, replaceFTS: false)
             } catch {
@@ -419,6 +545,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         forgetCreatedHere(id: id)
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
+            state.withLock { $0.settledListing = nil }
             do {
                 try index.delete(ids: [id.lowercased()])
                 if recordDeletedMarker {
@@ -468,6 +595,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
     /// Waits for all work currently enqueued on the reconciler queue to finish (tests / async callers).
     public func waitUntilIdle() async {
+        refreshWaitingOwnWrites()
         await withCheckedContinuation { continuation in
             queue.async { continuation.resume() }
         }
@@ -598,6 +726,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var dropsAbsent = true
         /// False during bounded background passes so no delayed `scheduleRecheck` timers outlive the pass.
         var schedulesRechecks = true
+        /// A look at one package because this app wrote it (`refreshAfterOwnWrite`).
+        var isOwnWrite = false
         /// Upper bound on package parses in a bounded background pass (`nil` = unbounded foreground pass).
         var maxPackagesToParse: Int?
         var parseAttempts = 0
@@ -658,6 +788,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
     }
 
     private func makePass(discovery: DataAreaDiscovery? = nil) throws -> Pass {
+        state.withLock { $0.settledListing = nil }
         let pendingDeletions = FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: area.conversationsURL))
         var deletedIds = try index.allDeletedIds()
         if let discovery {
@@ -750,6 +881,22 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             state.withLock { _ = $0.scheduledRechecks.remove(path) }
             guard let row = try? index.entry(packagePath: path), !row.packagePath.isEmpty else { return }
             _ = performDelta(DataAreaDelta(removedPaths: [path]))
+        }
+    }
+
+    /// What another device wrote may be only in a conflict version, and a conversation that is not open has nobody else to
+    /// merge it: before its file is read.
+    private func mergeConflictVersions(of listed: DataAreaPackageSnapshot, in pass: Pass) {
+        guard listed.hasUnresolvedConflicts, !area.access.isReadOnly, FDConvStore.packageStatus(of: listed.packageURL) == .downloaded,
+              let id = FDConvStore.conversationId(ofPackage: listed.packageURL)
+        else { return }
+        do {
+            let merged = try DataAreaQueue.conversation(id).run("merge conflict versions of \(id)") {
+                try ConversationConflicts.resolve(package: listed.packageURL, versions: area.versions)
+            }
+            if merged { pass.forced.insert(listed.relativePath) }
+        } catch {
+            Logger.database.errorFile("[Index] cannot merge the conflict versions of \(listed.relativePath), they stay: \(error)")
         }
     }
 
@@ -1183,6 +1330,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         var changes = pass.editor.takeChanges()
         pass.stats.replacedPlaceholders.merge(pass.replaced) { _, new in new }
         changes.replacedPlaceholders = pass.replaced
+        changes.isOwnWrite = pass.isOwnWrite
         changes.unreadableAdded = pass.unreadableAdded
         changes.unreadableCleared = pass.unreadableCleared
         pass.replaced.removeAll()
@@ -1216,15 +1364,48 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
             let progressive = state.withLock { $0.isFullBuildPending }
+            if !progressive, isSettled(discovery) {
+                noteICloudState(hasStorageQuotaError: discovery.reportsStorageQuotaStatus ? discovery.hasStorageQuotaError : nil, downloadFailures: discovery.downloadFailures)
+                requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
+                requestDownloadsNewestFirst(from: discovery.packages)
+                takeArrivedIconPictures()
+                return
+            }
             _ = performReconcile(discovery: discovery, progressive: progressive, allowCorruptionRetry: true)
             state.withLock { $0.isFullBuildPending = false }
+        }
+    }
+
+    /// Whether iCloud lists what it listed before and nothing waits for another look: the app came to the front, and
+    /// every row would be compared with the disk again. A local listing is the disk and is always taken.
+    private func isSettled(_ discovery: DataAreaDiscovery) -> Bool {
+        guard area.kind == .iCloud, state.withLock({ $0.settledListing == discovery && $0.unreadablePackages.isEmpty && $0.scheduledRechecks.isEmpty }) else { return false }
+        return PendingConversationEdits.all(in: PendingConversationEdits.fileURL(root: area.conversationsURL)).isEmpty
+            && FDConvStore.pendingDeletions(in: FDConvStore.pendingDeletionsURL(root: area.conversationsURL)).isEmpty
+    }
+
+    /// A listing does not tell of an icon picture that arrived after its conversation: only the rows without theirs are
+    /// looked at, and a package is read only once the picture is here.
+    private func takeArrivedIconPictures() {
+        do {
+            for (path, name) in try index.missingIconPictures() {
+                guard !isStopped else { return }
+                let picture = ConversationPackage.attachmentURL(package: area.conversationsURL.appendingPathComponent(path, isDirectory: true), fileName: name)
+                switch DataAreaItems.status(of: picture) {
+                case .downloaded: _ = try reconcileSinglePackage(path: path, replacing: nil, isWritten: false)
+                case .notDownloaded: try? area.startDownloading(picture)
+                case .missing: break
+                }
+            }
+        } catch {
+            Logger.database.errorFile("[Index] cannot look for icon pictures that arrived: \(error)")
         }
     }
 
     private func enqueueDelta(_ delta: DataAreaDelta) {
         enqueueOnQueue { [weak self] in
             guard let self, !isStopped else { return }
-            _ = performDelta(delta)
+            _ = performDelta(delta, joinsOwnWrites: true)
         }
     }
 
@@ -1411,7 +1592,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         queue.sync { performDelta(delta) }
     }
 
-    private func performDelta(_ delta: DataAreaDelta) -> ReconcileStats {
+    private func performDelta(_ delta: DataAreaDelta, joinsOwnWrites: Bool = false) -> ReconcileStats {
         guard !isStopped else { return ReconcileStats() }
         noteICloudState(hasStorageQuotaError: delta.hasStorageQuotaError, downloadFailures: delta.downloadFailures)
         requestMarkerDownloads(for: delta.undownloadedDeletedIds)
@@ -1422,6 +1603,8 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             noteListed(delta.packages)
             for pkg in delta.packages.sorted(by: LocalDirectoryPackageScanner.isNewerPackage) {
                 guard !isStopped else { return pass.stats }
+                if joinsOwnWrites, !delta.replacedPaths.contains(pkg.relativePath), self.joinsOwnWrites(pkg) { continue }
+                mergeConflictVersions(of: pkg, in: pass)
                 if let pkg = try current(pkg, in: pass) { _ = try process(pkg, in: pass) }
             }
             for path in delta.removedPaths.sorted() {
@@ -1499,6 +1682,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         discovery listed: DataAreaDiscovery, progressive: Bool, allowCorruptionRetry: Bool, isScannerListing: Bool = true, dropsAbsent: Bool = true,
     ) -> ReconcileStats {
         guard !isStopped else { return ReconcileStats() }
+        state.withLock { $0.fullPasses += 1 }
         // A rebuild while the list is already shown is published once whole.
         let publishesMonths = progressive && !state.withLock { $0.initialDelivered }
         if isScannerListing { noteListed(listed.packages) }
@@ -1539,6 +1723,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 pass.stats.monthOrder.append(month)
                 for pkg in (grouped[month] ?? []).sorted(by: LocalDirectoryPackageScanner.isNewerPackage) {
                     guard !isStopped else { return pass.stats }
+                    mergeConflictVersions(of: pkg, in: pass)
                     if let pkg = try current(pkg, in: pass) { _ = try process(pkg, in: pass) }
                 }
                 try commit(pass, isLast: false, publish: publishesMonths)
@@ -1554,12 +1739,18 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
 
             try commit(pass, isLast: true)
             index.markRebuildCompleted()
+            if isScannerListing, dropsAbsent, discovery == listed, pass.keptOnDisk + pass.keptMadeHere + pass.keptUnchecked == 0,
+               !listed.packages.contains(where: \.hasUnresolvedConflicts)
+            {
+                state.withLock { $0.settledListing = listed }
+            }
 
             Logger.database.infoFile("[Index] reconcile pass completed (\(discovery.packages.count) packages, \(discovery.packages.count { !$0.isDownloaded }) not downloaded)")
 
             // Request downloads of undownloaded deletion markers and all not-downloaded packages newest-to-oldest.
             requestMarkerDownloads(for: discovery.undownloadedDeletedIds)
             requestDownloadsNewestFirst(from: discovery.packages)
+            if isScannerListing { state.withLock { $0.hasListed = true } }
             return pass.stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption && allowCorruptionRetry {
             return rebuildAfterCorruption(error, discovery: listed, isScannerListing: isScannerListing, dropsAbsent: dropsAbsent)

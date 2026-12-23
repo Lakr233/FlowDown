@@ -43,6 +43,7 @@ enum DataMaintenance {
         var secretStore: SecretStore = .shared
         var appGroupCloudModelsURL: @Sendable () -> URL? = { AppGroup.sharedCloudModelsURL }
         var localModelDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDir }
+        var localModelDownloadTempDirProvider: @Sendable () -> URL = { ModelManager.shared.localModelDownloadTempDir }
         var evaluationDeleteHandler: @Sendable () throws -> Void = { try EvaluationSessionManager.shared.deleteAll() }
         var iCloudAreaRootProvider: (@Sendable () -> URL?)?
         var resetTargetsProvider: (@Sendable () -> ResetTargets)?
@@ -66,6 +67,11 @@ enum DataMaintenance {
     static var localModelDirProvider: @Sendable () -> URL {
         get { hooks.withLock { $0.localModelDirProvider } }
         set { hooks.withLock { $0.localModelDirProvider = newValue } }
+    }
+
+    static var localModelDownloadTempDirProvider: @Sendable () -> URL {
+        get { hooks.withLock { $0.localModelDownloadTempDirProvider } }
+        set { hooks.withLock { $0.localModelDownloadTempDirProvider = newValue } }
     }
 
     static var evaluationDeleteHandler: @Sendable () throws -> Void {
@@ -96,6 +102,7 @@ enum DataMaintenance {
     static func cleanUp() {
         cleanCaches()
         removeTemporaryContents(in: FileManager.default.temporaryDirectory)
+        HubModelDownloader.removeUnfinishedDownloads(in: localModelDownloadTempDirProvider())
         ConversationManager.shared.removeAllEditorObjects()
     }
 
@@ -168,6 +175,7 @@ enum DataMaintenance {
 
             let store = secretStore
             let localModelsURL = localModelDirProvider()
+            let localModelDownloadsURL = localModelDownloadTempDirProvider()
             let appGroupModelsURL = appGroupCloudModelsURL()
             let deleteEvaluations = evaluationDeleteHandler
 
@@ -200,6 +208,7 @@ enum DataMaintenance {
                     try store.clearLocalFallbackSecrets()
                 }
                 removeContents(of: localModelsURL)
+                HubModelDownloader.removeUnfinishedDownloads(in: localModelDownloadsURL)
                 if let appGroupModelsURL {
                     removeContents(of: appGroupModelsURL)
                 }
@@ -221,6 +230,7 @@ enum DataMaintenance {
                 await SmallFilesCoordinator.shared.activate(area: area)
             }
             await reloadAfterErase(erasedConversations: erased)
+            await forgetModelsAndServers(models: { _ in true }, servers: { _ in true })
             #if !targetEnvironment(macCatalyst)
                 SharedFilesDomain.signalChanges()
             #endif
@@ -237,6 +247,29 @@ enum DataMaintenance {
         MCPService.shared.purgeOrphanedAuthorization()
         MCPService.shared.purgeOrphanedEnabledStates()
         ChatTemplateManager.shared.reloadFromStorage()
+    }
+
+    /// The default model, which servers are on and their sign-ins belong to this device: nothing else forgets them when the
+    /// files are deleted without deletion markers. `models` and `servers` get lowercased ids.
+    private static func forgetModelsAndServers(
+        models: @escaping @Sendable (String) -> Bool,
+        servers: @Sendable (String) -> Bool,
+    ) async {
+        MCPService.shared.forgetServers(where: servers)
+        await MainActor.run {
+            MCPService.shared.syncEnabledStateFromStore()
+            let defaultModel = ModelManager.ModelIdentifier.defaultModelForConversation
+            if ModelManager.shared.isFileModel(defaultModel), models(defaultModel.lowercased()) {
+                ModelManager.shared.clearDefaultModel(ifDeleted: defaultModel)
+            }
+        }
+    }
+
+    /// Lowercased ids of the models or servers under `root`, also those that are not downloaded.
+    private static func smallFileIds(_ kind: SmallFileKind, inAreaAt root: URL) throws -> Set<String> {
+        let folder = kind.folderURL(in: LocalDataArea(rootURL: root, versions: FDConvDataArea.versionProviderFactory()))
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try Set(DataAreaItems.contents(of: folder).compactMap { kind.parseFileName($0.name)?.lowercased() })
     }
 
     static func deleteICloudData(willReset: Bool = false) async throws {
@@ -288,6 +321,10 @@ enum DataMaintenance {
                 FDConvDataArea.clearActiveArea()
             }
 
+            let deleted: (models: Set<String>, servers: Set<String>) = await (try? DataAreaQueue.shared.perform {
+                try (models: smallFileIds(.model, inAreaAt: iCloudRoot), servers: smallFileIds(.mcp, inAreaAt: iCloudRoot))
+            }) ?? (models: [], servers: [])
+
             do {
                 try await DataAreaQueue.shared.perform {
                     guard FileManager.default.fileExists(atPath: iCloudRoot.path) else { return }
@@ -299,7 +336,7 @@ enum DataMaintenance {
                 DataAreaStorageQuotaTracker.shared.clear(forAreaRoot: iCloudRoot)
 
                 // Wipe both FlowDown Keychain services across synchronizable and local fallback (Ato Q1 item 4),
-                // leaving `LocalData/` and `MCPOAuthStore` untouched.
+                // leaving `LocalData/` untouched.
                 // Never delete the legacy 5.x CloudKit zone (`FlowDownSync`) from 6.0 so devices still running 5.x
                 // keep their sync history 100% intact.
                 try secretStore.clearAllFlowDownSecrets()
@@ -341,6 +378,26 @@ enum DataMaintenance {
                 }
                 _ = await DataAreaSyncStatusMonitor.shared.refreshNow()
             }
+
+            // What is also in `LocalData/`, or in the 5.x data that is shown until it is moved, is still there.
+            // When that cannot be told, nothing is forgotten.
+            let kept: (models: Set<String>, servers: Set<String>)? = try? await DataAreaQueue.shared.perform {
+                let root = try FDConvDataArea.directoriesProvider().localData
+                return try (models: smallFileIds(.model, inAreaAt: root), servers: smallFileIds(.mcp, inAreaAt: root))
+            }
+            guard let kept else { return }
+            var shownModels: Set<String> = []
+            var shownServers: Set<String> = []
+            if !willReset {
+                shownModels = await MainActor.run { Set(ModelManager.shared.cloudModels.value.map { $0.id.lowercased() }) }
+                shownServers = await MainActor.run { Set(MCPService.shared.servers.value.map { $0.id.lowercased() }) }
+            }
+            let goneModels = deleted.models.subtracting(kept.models).subtracting(shownModels)
+            let goneServers = deleted.servers.subtracting(kept.servers).subtracting(shownServers)
+            await forgetModelsAndServers(
+                models: { goneModels.contains($0) },
+                servers: { goneServers.contains($0) },
+            )
         }
     }
 
@@ -348,12 +405,14 @@ enum DataMaintenance {
     static func reset() async {
         await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
+            DataAreaMigrationCoordinator.shared.endSession()
             await FilesRequestRunner.shared.wipe()
             BackgroundSyncCoordinator.shared.cancelAllPendingTasks(reason: "app reset")
             FDConvDataArea.clearActiveArea()
             // Clear ONLY local fallback secrets: NEVER delete synchronizable iCloud Keychain on a local-only reset
             // ("Reset and Delete iCloud Data" clears synchronizable Keychain via `deleteICloudData()` first).
             try? secretStore.clearLocalFallbackSecrets()
+            MCPService.shared.forgetServers { _ in true }
             let local = try? FDConvDataArea.directoriesProvider().local
             let pulledHistories = pulledHistoriesToKeep(local: local)
             // Right after the files are gone: the app may be closed at any time.

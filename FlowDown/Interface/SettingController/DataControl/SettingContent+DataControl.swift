@@ -311,6 +311,7 @@ extension SettingController.SettingContent {
         private var cancellables: Set<AnyCancellable> = []
         /// Set when the last "Delete Old Data" attempt failed; the row then asks to try again.
         private(set) var legacyDeletionFailed = false
+        private static var isPreparingLegacyDeletion = false
         /// Injected by tests (and the DEBUG preview) to delete old data without touching real files or CloudKit.
         var legacyCleanupDependencies: LegacyDataCleanup.Dependencies?
         var hasLegacyDatabaseProvider: () -> Bool = { AppEnvironment.current.legacyDatabase.hasLegacyDatabase }
@@ -469,14 +470,17 @@ extension SettingController.SettingContent {
 
         /// Also for the finished migration page.
         static func presentDeleteLegacyDataConfirmation(from presenter: UIViewController, onConfirm: @escaping @MainActor () -> Void) {
-            let alert = UIAlertController(
-                title: String(localized: "Delete Old Data?"),
-                message: String(localized: "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."),
-                preferredStyle: .alert,
-            )
-            alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
-            alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { _ in onConfirm() })
-            presenter.presentOnTop(alert)
+            guard !isPreparingLegacyDeletion else { return }
+            isPreparingLegacyDeletion = true
+            Task { [weak presenter] in
+                let message = await LegacyDataCleanup.confirmationMessage()
+                isPreparingLegacyDeletion = false
+                guard let presenter else { return }
+                let alert = UIAlertController(title: String(localized: "Delete Old Data?"), message: message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
+                alert.addAction(UIAlertAction(title: String(localized: "Delete"), style: .destructive) { _ in onConfirm() })
+                presenter.presentOnTop(alert)
+            }
         }
 
         /// Runs after the person confirms. Re-checks eligibility, deletes, and refreshes the rows; on failure the

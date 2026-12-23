@@ -232,7 +232,7 @@ public enum ConversationDeletion {
         if let target, FDConvStore.packageStatus(of: target) == .downloaded {
             try DataAreaFiles.remove(target)
         }
-        // A reply kept because the package had gone (`FDConvStore.keepUnwrittenReply`) goes with the conversation.
+        // A reply kept because the package had gone (`UnwrittenRecords`) goes with the conversation.
         try? FileManager.default.removeItem(at: FDConvStore.localStateFolder(forRoot: root)
             .appendingPathComponent(FDConvStore.replyDraftsFolderName, isDirectory: true)
             .appendingPathComponent("\(id).json", isDirectory: false))
@@ -298,10 +298,13 @@ public enum ConversationDeletion {
                     case nil:
                         effectiveDeletedAt = deletedAt
                     }
+                    // What another device wrote may still be only in a conflict version.
+                    let latest = try ConversationConflicts.resolve(package: package)
+                        ? ConversationFileContents.parse(DataAreaFiles.read(jsonlURL)) : contents
                     // Ato 5778 edge case 1: if another device wrote a non-erased record after the offline delete
                     // timestamp (and no newer marker supersedes it), keep the package and clear the local pending
                     // deletion instead of writing a marker and destroying the reply.
-                    if hasRecords(after: effectiveDeletedAt, in: contents) {
+                    if hasRecords(after: effectiveDeletedAt, in: latest) {
                         if existingMarker != nil {
                             try? DataAreaFiles.remove(markerPath)
                         }
@@ -443,7 +446,11 @@ public enum ConversationDeletion {
                           case let .deletedAt(deletedAt)? = marker(at: markerURL(root: root, conversationId: id))
                     else { return (nil, nil) }
                     let contents: ConversationFileContents
-                    do { contents = ConversationFileContents.parse(try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package))) } catch {
+                    do {
+                        // What another device wrote may still be only in a conflict version.
+                        try ConversationConflicts.resolve(package: package)
+                        contents = ConversationFileContents.parse(try DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
+                    } catch {
                         Logger.database.errorFile("[KWWK] cannot read the file of deleted conversation \(id), it stays: \(error)")
                         return (nil, nil)
                     }

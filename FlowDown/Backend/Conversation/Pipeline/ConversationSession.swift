@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import os
 import Storage
+import UIKit
 
 final class ConversationSessionManager {
     typealias Session = ConversationSession
@@ -13,13 +14,14 @@ final class ConversationSessionManager {
     private let logger = Logger(subsystem: "wiki.qaq.flowdown", category: "ConversationSessionManager")
     let executingSessionsPublisher = CurrentValueSubject<Set<Conversation.ID>, Never>([])
     private(set) var streamingSessionTextCount = 0
+    private var runningModelDownloads = 0
     private var cancellables: Set<AnyCancellable> = []
 
     private init() {
         ModelManager.shared.modelChangedPublisher
             .ensureMainThread()
-            .map { ModelManager.ModelIdentifier.defaultModelForConversation }
-            .prepend(ModelManager.ModelIdentifier.defaultModelForConversation)
+            .map { ModelManager.ModelIdentifier.availableDefaultModel }
+            .prepend(ModelManager.ModelIdentifier.availableDefaultModel)
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] _ in self?.sessions.values.forEach { $0.updateModels() } }
@@ -97,15 +99,36 @@ final class ConversationSessionManager {
 
     func markSessionExecuting(_ sessionID: Conversation.ID) {
         executingSessionsPublisher.value.insert(sessionID)
+        updateIdleTimer()
         Task { @MainActor in refreshLiveActivity() }
     }
 
     func markSessionCompleted(_ sessionID: Conversation.ID) {
         executingSessionsPublisher.value.remove(sessionID)
+        updateIdleTimer()
         Task { @MainActor in
             if executingSessionsPublisher.value.isEmpty { streamingSessionTextCount = 0 }
             refreshLiveActivity()
         }
+    }
+
+    @MainActor
+    func modelDownloadDidStart() {
+        runningModelDownloads += 1
+        updateIdleTimer()
+    }
+
+    @MainActor
+    func modelDownloadDidEnd() {
+        runningModelDownloads -= 1
+        updateIdleTimer()
+    }
+
+    /// The screen stays on while anything runs. The only place that sets it, so one reply that ends does not let the
+    /// screen lock on another.
+    private func updateIdleTimer() {
+        guard Thread.isMainThread else { return DispatchQueue.main.async { self.updateIdleTimer() } }
+        UIApplication.shared.isIdleTimerDisabled = hasExecutingSessions || runningModelDownloads > 0
     }
 
     @MainActor
@@ -191,6 +214,13 @@ final class ConversationSession: Identifiable {
     var isReadOnlyMigrationFallback: Bool { readOnlyMigrationFallback.value }
 
     private(set) var messages: [Message] = []
+    /// `messages` for whoever reads them as what was said: without the notice that something is not in the file yet
+    /// (`FDConvSession.unwrittenNoticeId`), which would pass for the newest reply.
+    var conversationMessages: [Message] {
+        guard let noticeId = engine?.unwrittenNoticeId else { return messages }
+        return messages.filter { $0.objectId != noticeId }
+    }
+
     /// Read off the main thread too: the message list builds its rows on a queue of its own (`MessageListView`), while
     /// the rows are replaced on the main thread. The lock keeps each read and each change whole; a change of part of it
     /// is made in place under the lock (`changeAttachments`), so two at once both stay (review of commit 8, L5).
@@ -444,7 +474,7 @@ final class ConversationSession: Identifiable {
         engine?.versionAttachments(for: messageID, onLoaded: onLoaded) ?? [:]
     }
     func stopThinking(for id: Message.ID) { thinkingDurationTimer.removeValue(forKey: id)?.invalidate() }
-    func updateModels() { models.chat = .defaultModelForConversation }
+    func updateModels() { models.chat = .availableDefaultModel }
 
     func stopThinkingForAll() {
         thinkingDurationTimer.values.forEach { $0.invalidate() }

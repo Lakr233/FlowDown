@@ -67,6 +67,8 @@ class MCPService {
 
     // Connection bookkeeping is MainActor-owned to serialize sync, prepare, tests, and edits; network I/O runs off-actor.
     @MainActor private(set) var connections: [ModelContextServer.ID: any MCPConnectionControlling] = [:]
+    /// The configuration each of `connections` was made with.
+    @MainActor private var connectionFingerprints: [ModelContextServer.ID: String] = [:]
     @MainActor private var connectionFlights: [ModelContextServer.ID: ConnectionFlight] = [:]
     @MainActor private var connectionGeneration: [ModelContextServer.ID: Int] = [:]
     @MainActor private var toolInfoCache: [ModelContextServer.ID: [MCPToolInfo]] = [:]
@@ -108,15 +110,14 @@ class MCPService {
         let area = dataAreaForMCP
         mcpDataArea.syncAreaIfNeeded(area)
         let readiness = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path)
-        guard readiness.canFullPurge else {
-            enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
-            syncEnabledStateFromStore()
-            return
-        }
-        let keepLower = Set(allServersInDataArea().map { $0.id.lowercased() })
-            .union(readiness.inFlightLocalDeleteLowerIds)
-        enabledStore.purge(keepingLowercasedIDs: keepLower)
+        // Only a deletion marker says a server is gone: its file can be away for a while (sync off, another account).
+        enabledStore.removeMatching(lowercasedIDs: readiness.deletedLowerIds)
         syncEnabledStateFromStore()
+    }
+    /// Forgets which servers are on and their sign-ins; `isIncluded` gets lowercased ids.
+    func forgetServers(where isIncluded: (String) -> Bool) {
+        for id in Set(enabledStore.storedServerIDs()) where isIncluded(id.lowercased()) { enabledStore.remove(serverID: id) }
+        for id in oauth.store.storedServerIDs() where isIncluded(id.lowercased()) { oauth.removeAll(for: id) }
     }
     func syncEnabledStateFromStore() {
         let current = enabledStore.enabledServerIDs()
@@ -140,7 +141,7 @@ class MCPService {
                         }
                         let freshServer = self.server(with: server.id) ?? server
                         let flight: Task<(any MCPConnectionControlling)?, Never>? = await MainActor.run {
-                            if self.connections[server.id]?.isConnected == true { return nil }
+                            if self.hasUsableConnection(to: freshServer) { return nil }
                             return self.connectionTask(for: freshServer)
                         }
                         guard let flight else { return (name, nil) }
@@ -208,7 +209,7 @@ class MCPService {
 
     func ensureOrReconnect(_ serverID: ModelContextServer.ID) {
         Task { @MainActor in
-            guard isEnabled(for: serverID), connections[serverID]?.isConnected != true, let server = server(with: serverID) else { return }
+            guard isEnabled(for: serverID), let server = server(with: serverID), !hasUsableConnection(to: server) else { return }
             updateServerStatus(serverID, status: .disconnected)
             _ = connectionTask(for: server)
         }
@@ -259,6 +260,16 @@ class MCPService {
         for serverID in Set(connections.keys).union(connectionFlights.keys) where !eligibleIDs.contains(serverID) {
             disconnectAndReset(serverID)
         }
+    }
+
+    /// Whether `server` is connected with its configuration as it is now. Drops a connection made with an older one, unless
+    /// the new headers are not on this device yet.
+    @MainActor
+    private func hasUsableConnection(to server: ModelContextServer) -> Bool {
+        guard connections[server.id]?.isConnected == true else { return false }
+        if connectionFingerprints[server.id] == Self.configFingerprint(server) || isMissingSecret(forServer: server.id) { return true }
+        dropConnection(for: server.id)
+        return false
     }
 
     /// Single-flight connection attempt; reuses compatible in-flight work and drops late commits if config or state changed.
@@ -320,6 +331,7 @@ class MCPService {
         }
         if let existing = connections[serverID], existing !== connection { existing.disconnect() }
         connections[serverID] = connection
+        connectionFingerprints[serverID] = fingerprint
         return true
     }
 
@@ -332,6 +344,7 @@ class MCPService {
     func dropConnection(for serverID: ModelContextServer.ID) {
         invalidateFlight(for: serverID)
         connections.removeValue(forKey: serverID)?.disconnect()
+        connectionFingerprints[serverID] = nil
         toolInfoCache[serverID] = nil
     }
     @MainActor
@@ -469,26 +482,10 @@ class MCPService {
         let oauth = oauth
         let area = dataAreaForMCP
         mcpDataArea.syncAreaIfNeeded(area)
-        let areaPath = area?.rootURL.standardizedFileURL.path
-        let readiness = mcpDataArea.purgeReadiness(forAreaPath: areaPath)
-        guard readiness.canFullPurge, let areaPath else {
-            let deletedLowerIds = readiness.deletedLowerIds
-            guard !deletedLowerIds.isEmpty else { return }
-            Task.detached(priority: .utility) {
-                for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
-                    oauth.removeAll(for: storedID)
-                }
-            }
-            return
-        }
-        let knownLower = Set(allServersInDataArea().map { $0.id.lowercased() })
-        let box = mcpDataArea
+        let deletedLowerIds = mcpDataArea.purgeReadiness(forAreaPath: area?.rootURL.standardizedFileURL.path).deletedLowerIds
+        guard !deletedLowerIds.isEmpty else { return }
         Task.detached(priority: .utility) {
-            guard let liveProtected = box.liveProtectedLowerIdsIfReadyForFullPurge(forAreaPath: areaPath) else {
-                return
-            }
-            let keepLower = knownLower.union(liveProtected)
-            for storedID in oauth.store.storedServerIDs() where !keepLower.contains(storedID.lowercased()) {
+            for storedID in oauth.store.storedServerIDs() where deletedLowerIds.contains(storedID.lowercased()) {
                 oauth.removeAll(for: storedID)
             }
         }

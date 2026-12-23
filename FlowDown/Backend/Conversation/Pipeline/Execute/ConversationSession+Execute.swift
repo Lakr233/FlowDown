@@ -111,7 +111,6 @@ extension ConversationSession {
     private func doInfereExecute(modelID: ModelManager.ModelIdentifier, inputObject: RichEditorView.Object, carriedPreviousVersions: [AssistantReplyVersion] = [], resending: Bool) async {
         let modelCapabilities = ModelManager.shared.modelCapabilities(identifier: modelID)
         assert(models.chat != nil)
-        await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
         save()
 
         var requestMessages: [ChatRequestBody.Message] = []
@@ -137,7 +136,6 @@ extension ConversationSession {
         stopThinkingForAll()
         await requestUpdate()
         save()
-        await MainActor.run { UIApplication.shared.isIdleTimerDisabled = false }
         endActivity()
     }
 

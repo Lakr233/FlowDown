@@ -8,9 +8,13 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
     static let maxAcceptableHorizontalAccuracy: CLLocationAccuracy = 500
     static let locationTimeout: Duration = .seconds(15)
 
+    var makeLocationManager: @MainActor () -> CLLocationManager = { CLLocationManager() }
     private var locationManager: CLLocationManager?
     private let geocoder = CLGeocoder()
-    private var locationCompletion: ((Result<String, Error>) -> Void)?
+    /// Everybody waiting for the lookup that runs, the one who started it first.
+    private var waiting: [(Result<String, Error>) -> Void] = []
+    /// Tells an answer of a lookup that timed out from one of the lookup that runs.
+    private var lookupID = 0
     private var timeoutTask: Task<Void, Never>?
     private var currentLocale: Locale = .current
     private var isGeocoding = false
@@ -43,18 +47,18 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
     }
 
     @MainActor
-    private func requestLocation(locale: Locale) async throws -> String {
+    func requestLocation(locale: Locale) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            locationCompletion = { continuation.resume(with: $0) }
+            waiting.append { continuation.resume(with: $0) }
+            guard waiting.count == 1 else { return }
+            lookupID += 1
             currentLocale = locale
-            isGeocoding = false
-            timeoutTask?.cancel()
             timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: Self.locationTimeout)
                 guard !Task.isCancelled else { return }
                 self?.finish(with: .failure(ModelToolError.failure(String(localized: "Timed out waiting for current location."))))
             }
-            let manager = CLLocationManager()
+            let manager = makeLocationManager()
             manager.delegate = self
             manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
             locationManager = manager
@@ -78,21 +82,23 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
     }
 
     @MainActor
-    private func finish(with result: Result<String, Error>) {
-        guard let completion = locationCompletion else { return }
-        locationCompletion = nil
+    func finish(with result: Result<String, Error>) {
+        guard !waiting.isEmpty else { return }
+        let completions = waiting
+        waiting = []
         timeoutTask?.cancel()
         timeoutTask = nil
         locationManager?.delegate = nil
         locationManager = nil
+        if isGeocoding { geocoder.cancelGeocode() }
         isGeocoding = false
-        completion(result)
+        for completion in completions { completion(result) }
     }
 
     @MainActor
     private func performLocationLookup(deliveredLocation: CLLocation? = nil) {
         // Guard against duplicate triggers cancelling an active geocode.
-        guard locationCompletion != nil, !isGeocoding else { return }
+        guard !waiting.isEmpty, !isGeocoding else { return }
         let target = deliveredLocation.flatMap { $0.horizontalAccuracy >= 0 ? $0 : nil }
             ?? locationManager?.location.flatMap { Self.isFreshEnough($0) ? $0 : nil }
         guard let location = target else {
@@ -100,9 +106,10 @@ final class MTLocationTool: NSObject, ConfigurableModelTool, @unchecked Sendable
             return
         }
         isGeocoding = true
+        let startedID = lookupID
         geocoder.reverseGeocodeLocation(location, preferredLocale: currentLocale) { [weak self] placemarks, error in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, startedID == lookupID else { return }
                 if let error {
                     finish(with: .failure(ModelToolError.failure(String(localized: "Error getting location details: \(error.localizedDescription)"))))
                 } else if let placemark = placemarks?.first {

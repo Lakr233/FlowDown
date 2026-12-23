@@ -24,7 +24,6 @@ struct SharedKeysTests {
 
             #expect(F.exists(shared.modelFileInICloud), "the model itself is still there for the other devices")
             let key = device.modelKeyInICloudKeychain(shared.modelId)
-            // Today: nil, the key is gone from the iCloud Keychain.
             #expect(key == "shared-key", "key the other devices have: \(key ?? "nil")")
         }
     }
@@ -38,7 +37,6 @@ struct SharedKeysTests {
 
             #expect(F.exists(shared.serverFileInICloud), "the server itself is still there for the other devices")
             let header = device.headerInICloudKeychain(shared.serverId)
-            // Today: nil, the header is gone from the iCloud Keychain.
             #expect(header == Self.sharedHeader, "header the other devices have: \(header ?? "nil")")
         }
     }
@@ -48,6 +46,58 @@ struct SharedKeysTests {
         try await SyncedDevice.with("delete-control") { device in
             let shared = try await Self.shareThenTurnSyncOff(device)
             await SmallFilesCoordinator.shared.waitForPendingWrites()
+            #expect(device.modelKeyInICloudKeychain(shared.modelId) == "shared-key")
+            #expect(device.headerInICloudKeychain(shared.serverId) == Self.sharedHeader)
+        }
+    }
+
+    @Test @MainActor
+    func `turning iCloud sync on again deletes the key and header of what was deleted meanwhile`() async throws {
+        try await SyncedDevice.with("delete-then-sync") { device in
+            let shared = try await Self.shareThenTurnSyncOff(device)
+            ModelManager.shared.removeCloudModel(identifier: shared.modelId)
+            MCPService.shared.remove(shared.serverId)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            try #require(device.modelKeyInICloudKeychain(shared.modelId) == "shared-key")
+            try #require(device.headerInICloudKeychain(shared.serverId) == Self.sharedHeader)
+
+            let iCloud = try await device.setSync(true)
+            try #require(iCloud.kind == .iCloud)
+            #expect(SmallFileStore.hasDeletionMarker(id: shared.modelId, kind: .model, in: iCloud))
+            #expect(SmallFileStore.hasDeletionMarker(id: shared.serverId, kind: .mcp, in: iCloud))
+            #expect(device.modelKeyInICloudKeychain(shared.modelId) == nil)
+            #expect(device.headerInICloudKeychain(shared.serverId) == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `deleting a model that was never in iCloud deletes its key everywhere`() async throws {
+        try await SyncedDevice.with("delete-local") { device in
+            _ = try await Self.shareThenTurnSyncOff(device)
+            let model = CloudModel(
+                deviceId: "device-b", model_identifier: "local/only", endpoint: "https://api.example.invalid/v1/chat/completions",
+                token: "local-key",
+            )
+            ModelManager.shared.insertCloudModel(model)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            try #require(device.secretStore.readModelSecret(for: model.id)?.token == "local-key")
+            ModelManager.shared.removeCloudModel(identifier: model.id)
+            await SmallFilesCoordinator.shared.waitForPendingWrites()
+            #expect(device.secretStore.readModelSecret(for: model.id) == nil)
+        }
+    }
+
+    @Test @MainActor
+    func `deleting in Files with iCloud sync off keeps key and header for the other devices`() async throws {
+        try await SyncedDevice.with("delete-files") { device in
+            let shared = try await Self.shareThenTurnSyncOff(device)
+            let area = try #require(SmallFilesCoordinator.shared.activeArea)
+            let store = device.secretStore
+            try await DataAreaQueue.shared.perform {
+                // What a request from the File Provider ends up in; its ids are lowercase.
+                try SmallFileStore.delete(id: shared.modelId.lowercased(), kind: .model, in: area, secretStore: store)
+                try SmallFileStore.delete(id: shared.serverId.lowercased(), kind: .mcp, in: area, secretStore: store)
+            }
             #expect(device.modelKeyInICloudKeychain(shared.modelId) == "shared-key")
             #expect(device.headerInICloudKeychain(shared.serverId) == Self.sharedHeader)
         }
@@ -98,10 +148,8 @@ struct SharedKeysTests {
     @Test
     func `updating a second device from 5.x keeps the API key and header changed on the first one`() async throws {
         let result = try await Self.upgradeSecondDevice("upgrade", newerFilesAreListed: false)
-        // Today: "old-key" and the old header, for all devices.
         #expect(result.key == "new-key", "API key on all devices: \(result.key ?? "nil")")
         #expect(result.header == Self.newHeader, "header on all devices: \(result.header ?? "nil")")
-        // Today: still the old ones once iCloud delivered the first device's files and the app started again.
         #expect(result.keyLater == "new-key", "API key after the newer model file arrived: \(result.keyLater ?? "nil")")
         #expect(result.headerLater == Self.newHeader, "header after the newer server file arrived: \(result.headerLater ?? "nil")")
     }
@@ -118,7 +166,6 @@ struct SharedKeysTests {
     @Test @MainActor
     func `starting the updated app on a second device keeps the API key changed on the first one`() async throws {
         let result = try await Self.startUpdatedApp("upgrade-launch", newerFilesAreListed: false)
-        // Today: "old-key" and the old header.
         #expect(result.key == "new-key", "API key the app uses: \(result.key ?? "nil")")
         #expect(result.keyLater == "new-key", "API key in the iCloud Keychain: \(result.keyLater ?? "nil")")
         #expect(result.header == Self.newHeader, "header the app uses: \(result.header ?? "nil")")
@@ -225,6 +272,45 @@ struct SharedKeysTests {
         try DataAreaFiles.writeSmallFile(serverFile.encode(), to: SmallFileKind.mcp.fileURL(in: area, id: OldAppData.serverId))
     }
 
+    @Test(arguments: [false, true])
+    func `updating from 5.x deletes the key and header of deleted items everywhere only with iCloud sync on`(syncEnabled: Bool) async throws {
+        let sandbox = try Sandbox("upgrade-removed")
+        defer { sandbox.finish() }
+        let databaseDir = sandbox.folder.appendingPathComponent("Objects.db", isDirectory: true)
+        let seeder = try SQLiteTestSeeder(databaseDir: databaseDir)
+        let model = OldAppData.model()
+        model.update(\.removed, to: true)
+        try seeder.insert(model)
+        let server = OldAppData.server()
+        server.update(\.removed, to: true)
+        try seeder.insert(server)
+        try seeder.checkpointAndClose()
+        let reader = LegacySQLiteReader(databaseDir: databaseDir)
+        defer { reader.close() }
+        let area = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: syncEnabled)).area
+        try #require(area.kind == (syncEnabled ? .iCloud : .local))
+        let keychain = FakeKeychainBackend()
+        let secretStore = SecretStore(backend: keychain)
+        try secretStore.writeModelSecret(ModelSecret(token: "shared-key", headers: [:]), for: OldAppData.modelId)
+        try secretStore.writeMCPHeader(Self.sharedHeader, for: OldAppData.serverId)
+        let entries = [(SecretStore.modelSecretService, OldAppData.modelId), (SecretStore.mcpHeaderService, OldAppData.serverId)]
+        for (service, account) in entries {
+            keychain.setRaw(Data("{}".utf8), service: service, account: account, synchronizable: false)
+        }
+
+        let run = try await DataAreaMigrationOrchestrator(
+            legacyReader: reader, area: area, migrationStateURL: MigrationStateStore.fileURL(for: area), secretStore: secretStore,
+            cloudPuller: NoHistory(),
+        ).runPhase1SmallFilesOnly()
+        try #require(run.state.smallFilesCompleted && run.state.failedItems.isEmpty)
+        #expect(SmallFileStore.hasDeletionMarker(id: OldAppData.modelId, kind: .model, in: area))
+        #expect(SmallFileStore.hasDeletionMarker(id: OldAppData.serverId, kind: .mcp, in: area))
+        for (service, account) in entries {
+            #expect((keychain.storedItem(service: service, account: account, synchronizable: true) == nil) == syncEnabled, "\(service)")
+            #expect(keychain.storedItem(service: service, account: account, synchronizable: false) == nil, "\(service)")
+        }
+    }
+
     private struct NoHistory: LegacyCloudKitPulling {
         func pull(sinceChangeToken _: Data?, force _: Bool, timeout _: TimeInterval) async -> LegacyCloudKitPullResult { .skipped }
     }
@@ -240,7 +326,6 @@ struct SharedKeysTests {
             try #require(before > 0)
             await Self.rename(modelId)
             let writes = device.keychain.writeCount - before
-            // Today: 1.
             #expect(writes == 0, "Keychain writes for a rename: \(writes)")
             #expect(device.modelKeyInICloudKeychain(modelId) == "my-key")
         }
@@ -269,7 +354,6 @@ struct SharedKeysTests {
     @Test @MainActor
     func `renaming a model while a new key from another device is on its way keeps the new key`() async throws {
         let key = try await Self.renameWhileNewKeyIsOnItsWay("rename-late", arrivesBeforeRename: false)
-        // Today: "old-key".
         #expect(key == "new-key", "key on all devices after the rename: \(key ?? "nil")")
     }
 
@@ -319,7 +403,11 @@ struct SharedKeysTests {
     /// The iCloud Keychain on a device that has not got the latest change yet: reads see what has arrived, a write is the
     /// latest one everywhere.
     private final class LateKeychain: KeychainBackend, @unchecked Sendable {
-        private struct Key: Hashable { var service, account: String; var synchronizable: Bool }
+        private struct Key: Hashable {
+            var service, account: String
+            var synchronizable: Bool
+        }
+
         private let state = OSAllocatedUnfairLock(initialState: (here: [Key: Data](), everywhere: [Key: Data]()))
 
         func deliver() { state.withLock { $0.here = $0.everywhere } }

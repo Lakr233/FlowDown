@@ -131,7 +131,7 @@ class MCPEditorController: SettingPageController {
         }
 
         let state = MCPService.shared.authorizationState(for: serverId)
-        let signedIn = MCPService.shared.oauth.hasTokens(for: server)
+        let signedIn = MCPService.shared.oauth.isSignedIn(server)
         let statusText: String = switch state {
         case _ where signedIn: String(localized: "Signed In")
         case .signInRequired: String(localized: "Sign-In Required")

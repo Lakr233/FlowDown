@@ -150,10 +150,28 @@ final class HubModelDownloader {
         return total > 0 ? total : nil
     }
 
+    private static let runningLock = NSLock()
+    private nonisolated(unsafe) static var runningStagingPaths: [String] = []
+
+    /// Removes what stopped downloads left in `directory`. A download that is running keeps its files, and none can start
+    /// meanwhile.
+    static func removeUnfinishedDownloads(in directory: URL) {
+        runningLock.withLock {
+            DataMaintenance.removeContents(of: directory, keeping: runningStagingPaths.map { URL(fileURLWithPath: $0, isDirectory: true) })
+        }
+    }
+
     // MARK: Run
 
     @discardableResult
     func run() async throws -> LocalModel {
+        let stagingPath = stagingDir.standardizedFileURL.path
+        Self.runningLock.withLock { Self.runningStagingPaths.append(stagingPath) }
+        defer {
+            Self.runningLock.withLock {
+                if let index = Self.runningStagingPaths.firstIndex(of: stagingPath) { Self.runningStagingPaths.remove(at: index) }
+            }
+        }
         do {
             let model = try await perform()
             update(force: true) {

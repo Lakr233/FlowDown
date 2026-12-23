@@ -71,7 +71,8 @@ public enum FilesRequestArchive {
         request.conversationId.map { $0.lowercased() }.flatMap { ConversationDeletion.isValidMarkerConversationId($0) ? $0 : nil }
     }
 
-    /// Where the request's conversation is now: at its path, or wherever its id is. Throws when that cannot be told now.
+    /// Where the request's conversation is now: at its path, or wherever its id is. A delete is for the file at its path only:
+    /// another one with the conversation may be the one that is to stay. Throws when that cannot be told now.
     public static func place(of request: FilesRequest, in area: any DataArea) throws -> Place {
         try DataAreaItems.withoutMaterializing {
             let root = area.conversationsURL
@@ -87,8 +88,8 @@ public enum FilesRequestArchive {
                 }
             }
             if let place = place(root.appendingPathComponent(request.path, isDirectory: true)) { return place }
-            guard let id else { return .missing(deletedAt: nil) }
-            if let package = FDConvStore.existingPackage(conversationId: id, root: root), let place = place(package) { return place }
+            guard let id, !request.isForOneFile else { return .missing(deletedAt: nil) }
+            if request.action != .deleteConversation, let package = FDConvStore.existingPackage(conversationId: id, root: root), let place = place(package) { return place }
             let marker = ConversationDeletion.markerURL(root: root, conversationId: id)
             switch ConversationDeletion.readMarker(at: marker) {
             case let .deletedAt(ms): return .missing(deletedAt: ms)

@@ -24,6 +24,12 @@ class ConversationManager: NSObject {
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
     /// The conversations of a data area as their files describe them (`ConversationFileList`).
     let files = ConversationFileList()
+    /// The shortest time between two looks for missed changes of an app that stays in front.
+    private static let missedChangesInterval: Duration = .seconds(60)
+    /// Goes on while the device sleeps, and does not follow a clock that is set back. Tests move it.
+    static var missedChangesClock: () -> ContinuousClock.Instant = { ContinuousClock.now }
+    private var lastMissedChangesCheck: ContinuousClock.Instant?
+    private var wasInBackground = false
 
     override private init() {
         super.init()
@@ -33,10 +39,22 @@ class ConversationManager: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(applicationDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil,
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil,
+        )
     }
 
-    /// Nothing tells of files changed while the app was suspended.
-    @objc private func applicationDidBecomeActive() { checkForMissedConversationChanges() }
+    /// Nothing tells of files changed while the app was suspended. Every look goes through all conversations, and a window
+    /// becomes active far more often than the app was away.
+    @objc private func applicationDidBecomeActive() {
+        let now = Self.missedChangesClock()
+        if !wasInBackground, let last = lastMissedChangesCheck, last.duration(to: now) < Self.missedChangesInterval { return }
+        wasInBackground = false
+        lastMissedChangesCheck = now
+        checkForMissedConversationChanges()
+    }
+
+    @objc private func applicationDidEnterBackground() { wasInBackground = true }
 
     func getRichEditorObject(identifier: Conversation.ID) -> RichEditorView.Object? { temporaryEditorObjects[identifier] }
     func setRichEditorObject(identifier: Conversation.ID, _ object: RichEditorView.Object?) { temporaryEditorObjects[identifier] = object }
@@ -77,6 +95,17 @@ class ConversationManager: NSObject {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
         let snapshot = temporaryEditorObjects
         await Task.detached { [weak self] in self?.persistTemporaryEditorObjects(snapshot, message: "flushed immediately") }.value
+    }
+
+    /// Saves the drafts as they are now, also for a process that ends right after. Runs off the main thread.
+    @MainActor
+    func makeRichEditorObjectsSave() -> @Sendable () -> Void {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveObjects), object: nil)
+        let snapshot = temporaryEditorObjects
+        return { [weak self] in
+            self?.persistTemporaryEditorObjects(snapshot, message: "saved before quitting")
+            UserDefaults.standard.synchronize()
+        }
     }
 
     private func persistTemporaryEditorObjects(_ snapshot: [Conversation.ID: RichEditorView.Object], message: String) {
@@ -185,9 +214,19 @@ class ConversationManager: NSObject {
     }
 
     func editConversation(identifier: Conversation.ID, block: @escaping (inout Conversation) -> Void) {
+        // A dialog may have been opened on the temporary id of a conversation that arrived since.
+        let identifier = files.arrivedConversationId(for: identifier) ?? identifier
         if let root = dataAreaConversationsRoot() { return editConversationInDataArea(identifier: identifier, root: root, block: block) }
         if isOpeningDataArea { return editConversationInDataArea(identifier: identifier, root: nil, block: block) }
         Logger.database.errorFile("[KWWK] data area unavailable; refusing conversation edit for \(identifier)")
+    }
+
+    /// Keeps `modelId` in the conversation's file as the model chosen for it. A conversation without one follows the default
+    /// model.
+    func chooseModel(_ modelId: ModelManager.ModelIdentifier, for identifier: Conversation.ID) {
+        let root = dataAreaConversationsRoot()
+        guard !modelId.isEmpty, root != nil || isOpeningDataArea else { return }
+        editConversationInDataArea(identifier: identifier, root: root, chosenModelId: modelId) { _ in }
     }
 
     func duplicateConversation(identifier: Conversation.ID) -> Conversation.ID? {
@@ -239,7 +278,7 @@ class ConversationManager: NSObject {
            engine.openError == nil,
            !engine.isWaitingForDownload
         {
-            return Self.latestNonSystemMessagePreview(in: cached.messages)
+            return Self.latestNonSystemMessagePreview(in: cached.conversationMessages)
         }
         if !Thread.isMainThread,
            files.known(id) == .described,
@@ -331,7 +370,7 @@ class ConversationManager: NSObject {
            engine.openError == nil,
            !engine.isWaitingForDownload
         {
-            return Self.latestMatchingMessageText(in: cached.messages, query: trimmedQuery)
+            return Self.latestMatchingMessageText(in: cached.conversationMessages, query: trimmedQuery)
         }
 
         switch files.known(id) {

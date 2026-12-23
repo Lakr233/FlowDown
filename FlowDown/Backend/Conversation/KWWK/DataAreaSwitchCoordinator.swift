@@ -199,7 +199,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             guard let current = FDConvDataArea.activeResult else { return }
             // Before anything else: what waits from Files is for the account that is left.
             FilesRequestRunner.shared.stop()
-            DataAreaMigrationCoordinator.shared.accountMayHaveChanged()
+            await DataAreaMigrationCoordinator.shared.accountMayHaveChanged()
             let directories: LocalDirectories
             let environment: DataAreaEnvironment
             do {
@@ -394,9 +394,18 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // What was changed in Files belongs into the data that is copied now. What still waits for a download is kept for
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
+        let files = ConversationManager.shared.files
+        let hasListed = files.activeReconciler?.hasListed == true
+        // What that listing changed is on its way to the main thread.
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let notDownloaded = files.shortIdsNotDownloaded
         let previousSelection = await stopActiveSessionsAndWatchers()
 
         do {
+            // Before iCloud has listed its packages, nothing that is not here counts as deleted.
+            let deleted = !hasListed ? [:] : try await DataAreaQueue.shared.perform {
+                DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
+            }
             let report = try await DataAreaQueue.shared.perform {
                 try directories.prepare()
                 let versions = FDConvDataArea.versionProviderFactory()
@@ -408,6 +417,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                     DataAreaRegistry.unregister(localArea)
                     if let previouslyRegistered { DataAreaRegistry.register(previouslyRegistered) }
                 }
+                // Before anything can be deleted from the copy.
+                try SharedSecretRecord.addItems(of: iCloudArea, to: directories.local)
                 return try DataAreaMerger.copyICloudToLocal(icloud: iCloudArea, local: localArea)
             }
 
@@ -416,6 +427,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             let next = try await DataAreaQueue.shared.perform {
                 try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
+            DataAreaMigrationCoordinator.shared.leaveOut(deleted, of: next.area)
             // What was waiting for iCloud is shown on this device again, and moved with everything else the next time.
             await forgetMove(to: iCloudArea.identity, token: iCloudToken, directories: directories)
             await activateArea(next.area, preferredSelection: previousSelection)
@@ -431,7 +443,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         directories: LocalDirectories,
         environment: DataAreaEnvironment,
     ) async throws -> DataAreaMergeReport {
-        try await DataAreaQueue.shared.perform {
+        let secretStore = ModelManager.shared.secretStore
+        return try await DataAreaQueue.shared.perform {
             try directories.prepare()
             let versions = FDConvDataArea.versionProviderFactory()
             let localArea = LocalDataArea(rootURL: directories.localData, versions: versions)
@@ -455,7 +468,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
                 if let prevICloud { DataAreaRegistry.register(prevICloud) }
             }
             let token = environment.ubiquityIdentityToken
-            return try self.moveOnQueue(from: localArea, to: icloudArea, token: token, directories: directories) {
+            return try self.moveOnQueue(from: localArea, to: icloudArea, token: token, directories: directories, secretStore: secretStore) {
                 DataAreaAccountIdentity.tokensEqual(token, FDConvDataArea.accountToken)
             }
         }
@@ -513,12 +526,15 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
               !opened.area.access.isReadOnly, waitingMoveCount(for: opened.area) > 0
         else { return }
         let area = opened.area
+        let secretStore = ModelManager.shared.secretStore
         do {
             let report = try await DataAreaQueue.shared.perform { () -> DataAreaMergeReport? in
                 guard !onlyWithDownloads || self.hasNewDownloads(), FDConvDataArea.isStillCurrent(area) else { return nil }
                 let directories = try FDConvDataArea.directoriesProvider()
                 return try self.withLocalArea(in: directories) { local in
-                    try self.moveOnQueue(from: local, to: area, token: opened.state.ubiquityIdentityToken, directories: directories) {
+                    try self.moveOnQueue(
+                        from: local, to: area, token: opened.state.ubiquityIdentityToken, directories: directories, secretStore: secretStore,
+                    ) {
                         FDConvDataArea.isStillCurrent(area)
                     }
                 }
@@ -554,7 +570,8 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
 
     /// Both data areas are registered. What waits for another account stays where it is.
     private func moveOnQueue(
-        from local: any DataArea, to icloud: any DataArea, token: Data?, directories: LocalDirectories, isStillCurrent: () -> Bool,
+        from local: any DataArea, to icloud: any DataArea, token: Data?, directories: LocalDirectories, secretStore: SecretStore,
+        isStillCurrent: () -> Bool,
     ) throws -> DataAreaMergeReport {
         let recordURL = ICloudMoveStore.fileURL(in: directories.local)
         let record = try ICloudMoveStore.read(from: recordURL)
@@ -566,6 +583,9 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             mergesMarkers: record?.account(of: icloud.identity, token: token)?.hasMergedMarkers != true,
             isStillCurrent: isStillCurrent,
         )
+        if isStillCurrent() {
+            SharedSecretRecord.deleteSecretsOfDeletedItems(in: icloud, localFolder: directories.local, secretStore: secretStore)
+        }
         var left = record?.account(of: icloud.identity, token: token)
         do {
             left = try ICloudMoveStore.finish(report, from: local, to: icloud.identity, token: token, at: recordURL)

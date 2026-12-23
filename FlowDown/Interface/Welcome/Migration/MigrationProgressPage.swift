@@ -228,8 +228,10 @@ final class MigrationProgressPage: UIViewController, UITableViewDelegate {
         switch action {
         case .none:
             break
-        case .continueInBackground, .getStarted, .dismissLater:
+        case .continueInBackground, .dismissLater:
             flow.dismiss()
+        case .getStarted:
+            flow.finish()
         case .retryFailedItems:
             flow.performRetryFailedItems()
         case .tryAgain:

@@ -176,7 +176,7 @@ class ChatTemplateManager {
                 return ([], [], error)
             }
             let users = session.messages.filter { $0.role == .user }.prefix(3).map(\.document)
-            let assistants = session.messages.filter { $0.role == .assistant }.prefix(3).map(\.document)
+            let assistants = session.conversationMessages.filter { $0.role == .assistant }.prefix(3).map(\.document)
             return (Array(users), Array(assistants), nil)
         }
         if let openFailure { throw openFailure }

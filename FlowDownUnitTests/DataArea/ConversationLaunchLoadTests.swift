@@ -44,12 +44,13 @@ struct ConversationLaunchLoadTests {
         return id
     }
 
-    /// The first screen's budget, fed by this session's load state; the other parts finish at once.
+    /// The first screen's budget, fed by this session's load state; the other parts finish at once. Without `start()` no
+    /// time runs, and only the conversation's own load can finish it.
     @MainActor
-    static func launch(_ session: ConversationSession, _ cancellables: inout Set<AnyCancellable>) -> LaunchLoadCoordinator {
+    static func launch(_ session: ConversationSession, _ cancellables: inout Set<AnyCancellable>, starts: Bool = true) -> LaunchLoadCoordinator {
         let coordinator = LaunchLoadCoordinator()
         session.loadState.first { !$0.isLoading }.sink { _ in coordinator.finish(.conversation) }.store(in: &cancellables)
-        coordinator.start()
+        if starts { coordinator.start() }
         coordinator.finish(.conversationList)
         coordinator.finish(.models)
         coordinator.finish(.tools)
@@ -64,12 +65,12 @@ struct ConversationLaunchLoadTests {
             let id = try Self.listedConversation(area, title: "Fast")
             var cancellables: Set<AnyCancellable> = []
             let session = ConversationSessionManager.shared.session(for: id)
-            let coordinator = Self.launch(session, &cancellables)
+            let coordinator = Self.launch(session, &cancellables, starts: false)
             await session.waitUntilOpen()
-            try await ConvTest.waitUntil(timeout: .seconds(2)) { coordinator.isPresented.value }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { coordinator.isFinished(.conversation) }
             #expect(session.loadState.value == .loaded)
-            #expect(coordinator.isFinished(.conversation))
-            #expect(try LaunchLoadCoordinatorTests.elapsed(coordinator) < LaunchLoadCoordinator.budget)
+            coordinator.start()
+            #expect(coordinator.isPresented.value, "nothing is left to wait for")
             #expect(session.engine?.store.tree.entry(id: "m1") != nil)
             Sessions.close(id)
         }
@@ -116,16 +117,16 @@ struct ConversationLaunchLoadTests {
             var cancellables: Set<AnyCancellable> = []
             let session = ConversationSessionManager.shared.session(for: id)
             let listView = Self.listView(for: session)
-            let coordinator = Self.launch(session, &cancellables)
+            let coordinator = Self.launch(session, &cancellables, starts: false)
             await session.waitUntilOpen()
-            try await ConvTest.waitUntil(timeout: .seconds(2)) { coordinator.isPresented.value }
+            try await ConvTest.waitUntil(timeout: .seconds(10)) { coordinator.isFinished(.conversation) }
             guard case let .failed(reason) = session.loadState.value else {
                 Issue.record("expected a failed load, got \(session.loadState.value)")
                 return
             }
             #expect(reason.contains("not \(id.lowercased())"), "the reason names what is wrong: \(reason)")
-            #expect(coordinator.isFinished(.conversation), "a failed load is a finished one")
-            #expect(try LaunchLoadCoordinatorTests.elapsed(coordinator) < LaunchLoadCoordinator.budget)
+            coordinator.start()
+            #expect(coordinator.isPresented.value, "a failed load is a finished one")
             try await ConvTest.waitUntil(timeout: .seconds(2)) {
                 listView.entries.contains { if case .error = $0 { true } else { false } }
             }

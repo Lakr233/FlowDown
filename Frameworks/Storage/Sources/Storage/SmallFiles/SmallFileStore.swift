@@ -202,13 +202,23 @@ public enum SmallFileStore {
             if let secretStore {
                 switch kind {
                 case .model:
+                    let isShared = SharedSecretRecord.isShared(kind: .model, id: id, in: area)
                     for account in secretAccountIds {
-                        try? secretStore.deleteModelSecret(for: account)
+                        if isShared {
+                            try? secretStore.deleteLocalFallbackModelSecret(for: account)
+                        } else {
+                            try? secretStore.deleteModelSecret(for: account)
+                        }
                     }
                     try? LocalSecretFailures.clearFailure(kind: .model, id: id, in: LocalSecretFailures.fileURL(for: area))
                 case .mcp:
+                    let isShared = SharedSecretRecord.isShared(kind: .mcp, id: id, in: area)
                     for account in secretAccountIds {
-                        try? secretStore.deleteMCPHeader(for: account)
+                        if isShared {
+                            try? secretStore.deleteLocalFallbackMCPHeader(for: account)
+                        } else {
+                            try? secretStore.deleteMCPHeader(for: account)
+                        }
                     }
                     try? LocalSecretFailures.clearFailure(kind: .mcp, id: id, in: LocalSecretFailures.fileURL(for: area))
                 case .template:

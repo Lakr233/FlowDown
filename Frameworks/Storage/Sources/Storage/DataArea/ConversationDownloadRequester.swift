@@ -305,6 +305,9 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
         public var globalBackoffMaxInterval: TimeInterval = 600
         public var rotateAfter: TimeInterval = 120
         public var rotateAfterWhileOpening: TimeInterval = 45
+        /// How long a package iCloud says it is downloading keeps its place while others wait: nothing tells a slow
+        /// download from a stuck one.
+        public var rotateActiveAfter: TimeInterval = 600
         /// This many looks in a row that could not read a package's state count as a failure of its download.
         public var readFailuresBeforeReport = 3
         /// Active-download check interval while at least one non-failing item is freshly in flight (never used when idle or backed off).
@@ -976,6 +979,12 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                     s.itemBackoff.removeValue(forKey: key)
                     s.globalBackoff = GlobalBackoff()
                     s.inFlight[key]?.isActivelyDownloading = true
+                    guard at.timeIntervalSince(request.firstRequestedAt) >= configuration.rotateActiveAfter, !s.waitingKeys.isEmpty,
+                          s.inFlight.removeValue(forKey: key) != nil
+                    else { return }
+                    if s.waitingKeys.insert(key).inserted {
+                        s.rotated.append(Waiting(key: key, url: request.url, attempts: request.attempts))
+                    }
                 }
                 return
             }
@@ -1270,7 +1279,10 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
                     retryAt = max(retryAt, paused)
                 }
                 consider(min(retryAt, expiry))
-            } else if request.isActivelyDownloading || request.attempts <= 1 {
+            } else if request.isActivelyDownloading {
+                // Its retry is not due while iCloud downloads it, and may have passed long ago.
+                consider(min(at.addingTimeInterval(configuration.tickInterval), expiry))
+            } else if request.attempts <= 1 {
                 consider(min(min(at.addingTimeInterval(configuration.tickInterval), request.nextRetryAt), expiry))
             } else {
                 consider(min(min(at.addingTimeInterval(configuration.stalledPollInterval), request.nextRetryAt), expiry))
@@ -1279,9 +1291,11 @@ public final class ConversationDownloadRequester: @unchecked Sendable {
 
         let rotateAfter = s.opened.isEmpty ? configuration.rotateAfter : configuration.rotateAfterWhileOpening
         for request in s.inFlight.values {
-            let pollInterval = (request.isActivelyDownloading || request.attempts <= 1)
-                ? configuration.tickInterval
-                : configuration.stalledPollInterval
+            guard !request.isActivelyDownloading else {
+                consider(at.addingTimeInterval(configuration.tickInterval))
+                continue
+            }
+            let pollInterval = request.attempts <= 1 ? configuration.tickInterval : configuration.stalledPollInterval
             var candidate = min(at.addingTimeInterval(pollInterval), request.nextRetryAt)
             if hasWaiting {
                 candidate = min(candidate, request.firstRequestedAt.addingTimeInterval(rotateAfter))

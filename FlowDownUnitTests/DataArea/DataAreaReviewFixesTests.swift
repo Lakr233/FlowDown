@@ -492,10 +492,10 @@ struct DataAreaReviewFixesTests {
         }
     }
 
-    // MARK: 5a. M1 + M5 — Cancellation During Slow Open & Multi-Attachment Write, Plus Post-Await Store Close
+    // MARK: 5a. M1 + M5 — Cancellation During Slow Open Stops at Once, During Multi-Attachment Write Keeps the Message, Plus Post-Await Store Close
 
     @Test @MainActor
-    func `cancellation during slow open or multi-attachment write stops immediately and closed store throws post-await`() async throws {
+    func `cancellation during slow open stops immediately, during multi-attachment write keeps the message, and closed store throws post-await`() async throws {
         let sandbox = try DataAreaSandbox("c36-m1-m5-cancel")
         defer { sandbox.finish() }
         let area = try ConvArea.area(sandbox)
@@ -511,7 +511,7 @@ struct DataAreaReviewFixesTests {
 
         let originalSource = FDConvSession.packageRootSource
         let originalForbids = DataAreaQueue.forbidsMainThreadWaits
-        let originalDelay = DataAreaFiles.coordinationDelay
+        let originalProbe = DataAreaFiles.accessProbe
         let originalObserver = Indicator.presentObserver
 
         FDConvSession.packageRootSource = .init(resolve: { root }, state: { .ready(root) })
@@ -523,7 +523,7 @@ struct DataAreaReviewFixesTests {
 
         defer {
             Indicator.presentObserver = originalObserver
-            DataAreaFiles.coordinationDelay = originalDelay
+            DataAreaFiles.accessProbe = originalProbe
             DataAreaQueue.forbidsMainThreadWaits = originalForbids
             for id in createdIds {
                 ConversationDataAreaSessionTests.close(id)
@@ -594,7 +594,7 @@ struct DataAreaReviewFixesTests {
         #expect(!presentedIndicators.all.contains(String(localized: "Unable to Send")), "cancelled send must not present Unable to Send on openError")
         try await ConvTest.runOffMain { try? DataAreaFiles.remove(badPkg) }
 
-        // M5a: cancel during slow multi-attachment write skips remaining attachments and user message append.
+        // M5a: cancel during multi-attachment write stores the remaining attachments and the user message, then stops.
         let attConv = manager.createNewConversation {
             $0.update(\.title, to: "Multi Attachment Cancel")
             $0.update(\.modelId, to: model.id)
@@ -614,23 +614,25 @@ struct DataAreaReviewFixesTests {
         let att2 = try #require(await RichEditorView.Object.Attachment.makeImageAttachment(data: FDConvGeneratedImageTests.png(2), storage: editorStorage))
         let att3 = try #require(await RichEditorView.Object.Attachment.makeImageAttachment(data: FDConvGeneratedImageTests.png(3), storage: editorStorage))
 
-        DataAreaFiles.coordinationDelay = 0.25
+        let cancelled = ReplyKeptTests.whileStoring { attSession.cancelCurrentTask {} }
         let attSendDone = ConvTest.Flag()
         attSession.doInfere(
             modelID: model.id,
             inputObject: .init(text: "Three attachments cancelled", attachments: [att1, att2, att3], options: [.tools: .bool(false)]),
         ) { attSendDone.value = true }
-        try await Task.sleep(for: .milliseconds(80))
-        attSession.cancelCurrentTask {}
-        try await ConvTest.waitUntil(timeout: .seconds(5)) { attSendDone.value }
-        DataAreaFiles.coordinationDelay = nil
+        try await ConvTest.waitUntil(timeout: .seconds(30)) { attSendDone.value }
         try await DataAreaQueue.conversation(attConv.id).perform {}
 
-        #expect(!attSession.messages.contains { $0.role == .user && $0.document == "Three attachments cancelled" })
+        #expect(cancelled.value, "cancelled while the first attachment was being stored")
+        #expect(attSession.messages.filter { $0.role == .user }.map(\.document) == ["Three attachments cancelled"])
         #expect(attScript.bodies.isEmpty)
+        let inFile = ConversationTree(contents: try ConvArea.contents(attEngine.store.packageURL))
+        for records in [attEngine.store.tree, inFile].map(FDConvSessionTests.records) {
+            #expect(records.filter { $0.hasPrefix("user ") } == ["user Three attachments cancelled +3 image"], "\(records)")
+        }
         let attachmentsDir = attEngine.store.packageURL.appendingPathComponent(ConversationFileFormat.attachmentsDirectoryName, isDirectory: true)
         let writtenFiles = (try? FileManager.default.contentsOfDirectory(atPath: attachmentsDir.path)) ?? []
-        #expect(writtenFiles.count < 6, "remaining attachments were skipped after cancel (wrote \(writtenFiles.count))")
+        #expect(writtenFiles.count == 6, "the preview and the image of all three attachments (wrote \(writtenFiles.count))")
 
         // M5b: FDConvStore.storeAttachmentWaitingForFile and appendWaitingForFile throw StoreError.closed if closed mid-await.
         let storeId = F.newId()
