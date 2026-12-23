@@ -108,6 +108,16 @@ enum LegacyDataCleanup {
         return !state.completedSmallFiles.isEmpty || !state.completedConversations.isEmpty
     }
 
+    /// Whether "Delete Old Data" is offered. Until it was used, devices with an earlier version can still be in use.
+    static func canDelete(
+        _ snapshot: MigrationFlowSnapshot, persisted: PersistedMigration,
+        hasLegacyDatabase: @autoclosure () -> Bool, defaults: UserDefaults = .standard,
+    ) -> Bool {
+        !isDeleted(defaults: defaults)
+            && isMigrationFullyCompleted(snapshot, persisted: persisted)
+            && hasLegacyData(hasLegacyDatabase: hasLegacyDatabase(), state: persisted.state)
+    }
+
     static func isDeleted(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: deletedDefaultsKey)
     }

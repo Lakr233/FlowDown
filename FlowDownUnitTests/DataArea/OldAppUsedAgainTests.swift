@@ -115,6 +115,65 @@ struct OldAppUsedAgainTests {
         }
     }
 
+    // MARK: Other Devices That Still Use 5.x
+
+    private static let updateOtherDevices = "Update FlowDown on your other devices too. New content on devices running earlier versions appears here only after they're updated."
+
+    @Test @MainActor
+    func `Settings asks to update the other devices as long as the old data can be deleted`() async throws {
+        try await Self.withUpgrade("old-notice") { app in
+            let deleted = UserDefaults.standard.object(forKey: LegacyDataCleanup.deletedDefaultsKey)
+            defer { UserDefaults.standard.set(deleted, forKey: LegacyDataCleanup.deletedDefaultsKey) }
+            UserDefaults.standard.removeObject(forKey: LegacyDataCleanup.deletedDefaultsKey)
+            let notice = String(localized: String.LocalizationValue(Self.updateOtherDevices))
+            try await app.launch()
+            let page = SettingController.SettingContent.DataControlController()
+            page.loadViewIfNeeded()
+            let texts = Self.shownTexts(in: page.view)
+            let index = try #require(texts.firstIndex(of: notice), "shown in Settings: \(texts)")
+            #expect(try index > #require(texts.firstIndex(of: String(localized: "Enable iCloud Sync"))))
+            #expect(try index < #require(texts.firstIndex(of: String(localized: "Maintenance"))))
+
+            // Deleted on the next page, then back.
+            UserDefaults.standard.set(true, forKey: LegacyDataCleanup.deletedDefaultsKey)
+            page.beginAppearanceTransition(true, animated: false)
+            page.endAppearanceTransition()
+            #expect(!Self.shownTexts(in: page.view).contains(notice))
+        }
+    }
+
+    @Test @MainActor
+    func `control, while the old data is not moved completely Settings does not ask to update the other devices`() async throws {
+        try await Self.withUpgrade("old-notice-early") { app in
+            try await app.launch()
+            var moving = DataAreaMigrationCoordinator.shared.uiSnapshot.value
+            moving.conversationsCompleted = false
+            DataAreaMigrationCoordinator.shared.uiSnapshot.send(moving)
+            let page = SettingController.SettingContent.DataControlController()
+            page.loadViewIfNeeded()
+            await app.settle()
+            let texts = Self.shownTexts(in: page.view)
+            #expect(texts.contains(String(localized: "Enable iCloud Sync")))
+            #expect(!texts.contains(String(localized: String.LocalizationValue(Self.updateOtherDevices))))
+        }
+    }
+
+    @Test @MainActor
+    func `the page before the update asks to update the other devices`() throws {
+        let page = MigrationIntroPage(flow: MigrationFlow(entry: .intro))
+        page.loadViewIfNeeded()
+        let footer = try #require(page.tableView(page.tableView, viewForFooterInSection: 0) as? UITableViewHeaderFooterView)
+        let text = (footer.contentConfiguration as? UIListContentConfiguration)?.text
+        #expect(text == String(localized: String.LocalizationValue(Self.updateOtherDevices)))
+    }
+
+    @MainActor
+    private static func shownTexts(in view: UIView) -> [String] {
+        if view.isHidden { return [] }
+        if let label = view as? UILabel { return [label.text ?? ""] }
+        return view.subviews.flatMap(shownTexts(in:))
+    }
+
     // MARK: The App
 
     private struct Deletion: Equatable {

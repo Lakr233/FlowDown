@@ -14,6 +14,7 @@ extension SettingController.SettingContent {
         weak var upgradeIssuesContainer: UIView?
         weak var upgradeIssuesSeparator: UIView?
         weak var syncFooterView: ConfigurableSectionFooterView?
+        weak var updateOtherDevicesContainer: UIView?
 
         private var cancellables: Set<AnyCancellable> = []
         private var footerOpensSystemSettings = false
@@ -23,6 +24,8 @@ extension SettingController.SettingContent {
             super.viewWillAppear(animated)
             syncToggleRow?.boolValue = SyncSettings.isSyncEnabled
             DataAreaSyncStatusMonitor.shared.refresh()
+            // The old data may have been deleted in Maintenance.
+            applyUpdateOtherDevices(DataAreaMigrationCoordinator.shared.uiSnapshot.value)
         }
 
         override func setupContentViews() {
@@ -123,6 +126,10 @@ extension SettingController.SettingContent {
             footer.isUserInteractionEnabled = true
             footer.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleSyncFooterTap)))
             stackView.addArrangedSubviewWithMargin(footer) { $0.top /= 2 }
+            let updateOtherDevices = ConfigurableSectionFooterView().with(
+                rawFooter: String(localized: "Update FlowDown on your other devices too. New content on devices running earlier versions appears here only after they're updated."),
+            )
+            updateOtherDevicesContainer = stackView.addArrangedSubviewWithMargin(updateOtherDevices) { $0.top /= 2 }
             addSeparator()
             syncFooterView = footer
 
@@ -131,6 +138,7 @@ extension SettingController.SettingContent {
             applySyncStatus(monitor.status.value, transfer: monitor.transfer.value, migration: migration.progress.value)
             applyUnreadableSummary(monitor.unreadableSummary.value)
             applyUpgradeIssues(migration.failedItems.value)
+            applyUpdateOtherDevices(migration.uiSnapshot.value)
 
             Publishers.CombineLatest3(monitor.status, monitor.transfer, migration.progress)
                 .receive(on: DispatchQueue.main)
@@ -147,6 +155,11 @@ extension SettingController.SettingContent {
             DataAreaMigrationCoordinator.shared.failedItems
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] items in self?.applyUpgradeIssues(items) }
+                .store(in: &cancellables)
+
+            migration.uiSnapshot
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] snapshot in self?.applyUpdateOtherDevices(snapshot) }
                 .store(in: &cancellables)
         }
 
@@ -186,6 +199,17 @@ extension SettingController.SettingContent {
             guard !isEmpty, let row = upgradeIssuesRow else { return }
             row.iconView.tintColor = .systemOrange
             row.configure(value: "\(items.count)", isDestructive: true)
+        }
+
+        /// Shown as long as "Delete Old Data" is offered in Maintenance.
+        private func applyUpdateOtherDevices(_ snapshot: MigrationFlowSnapshot) {
+            var isShown = LegacyDataCleanup.canDelete(
+                snapshot, persisted: .live, hasLegacyDatabase: AppEnvironment.current.legacyDatabase.hasLegacyDatabase,
+            )
+            #if DEBUG
+                if let preview = DataControlPreview.legacyRows { isShown = preview.showDelete }
+            #endif
+            updateOtherDevicesContainer?.isHidden = !isShown
         }
 
         @objc private func handleSyncFooterTap() {
@@ -405,12 +429,10 @@ extension SettingController.SettingContent {
             let deleted = LegacyDataCleanup.isDeleted(defaults: currentCleanupDependencies.defaults)
             var showMigrate = !deleted
             let persisted = persistedMigrationProvider()
-            var showDelete = !deleted
-                && LegacyDataCleanup.isMigrationFullyCompleted(snapshot, persisted: persisted)
-                && LegacyDataCleanup.hasLegacyData(
-                    hasLegacyDatabase: hasLegacyDatabaseProvider(),
-                    state: persisted.state,
-                )
+            var showDelete = LegacyDataCleanup.canDelete(
+                snapshot, persisted: persisted, hasLegacyDatabase: hasLegacyDatabaseProvider(),
+                defaults: currentCleanupDependencies.defaults,
+            )
             #if DEBUG
                 if legacyCleanupDependencies == nil, let preview = DataControlPreview.legacyRows {
                     showMigrate = preview.showMigrate
