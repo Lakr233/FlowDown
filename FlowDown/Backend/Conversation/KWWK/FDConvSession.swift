@@ -271,6 +271,8 @@ final class FDConvSession: @unchecked Sendable {
     private(set) var isDeleted = false
     /// The file was closed, and the conversation goes on in another session, which the draft is then for.
     private var leavesDraft = false
+    /// The messages whose turn has not come: a reply before them has not stopped, or the file is not open yet.
+    private var waitingMessages: [UUID] = []
     /// The user message Redo (Edit) took back to the composer: the next send writes the message beside it.
     private var resending: String?
     /// The rows are shown up to this one only (including it or not), until the send that replaces what follows it ends:
@@ -1895,11 +1897,14 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     /// Closes the conversation's file (the conversation is being deleted): a send still ending writes nothing more, and
-    /// puts nothing back in the composer. `keepingDraft`: the data area is switched, and the conversation stays.
+    /// puts nothing back in the composer. `keepingDraft`: the data area is switched, and the conversation stays. What waits
+    /// for a reply to stop goes back to the composer at once then: that reply may run on for long.
     func close(keepingDraft: Bool = false) {
         closedState.withLock { $0 = true }
         isDeleted = true
         leavesDraft = keepingDraft
+        if keepingDraft { waitingMessages.forEach(ConversationManager.shared.putBackUnwrittenMessage) }
+        waitingMessages = []
         stopWaitingForDownload()
         if isOpening {
             isOpening = false
@@ -2232,8 +2237,12 @@ final class FDConvSession: @unchecked Sendable {
         let sendId = UUID()
         latestSendId = sendId
         let message = keepUntilWritten(object, retrying: retrying)
+        if let message { waitingMessages.append(message) }
         session.currentTask = Task { @MainActor [weak self, weak session] in
-            defer { ConversationManager.shared.forgetUnwrittenMessage(message) }
+            defer {
+                if self?.leavesDraft == true { ConversationManager.shared.putBackUnwrittenMessage(message) }
+                ConversationManager.shared.forgetUnwrittenMessage(message)
+            }
             if let previous {
                 Logger.app.infoFile("[KWWK] a send in \(String(describing: session?.id)) waits for the one before it to stop")
                 await previous.value
@@ -2243,12 +2252,13 @@ final class FDConvSession: @unchecked Sendable {
                 Logger.app.infoFile("[KWWK] a send in \(conversationId) waits for its file to open")
                 await waitUntilOpen()
             }
+            waitingMessages.removeAll { $0 == message }
             var backgroundTask: UIBackgroundTaskIdentifier = .invalid
             if Task.isCancelled || isDeleted {
                 // Stopped (or followed by another send, or conversation deleted) before it started: nothing was written
                 // or sent; the message goes back to the composer, as one that could not be written does.
                 Logger.app.infoFile("[KWWK] a send in \(conversationId) was stopped before it started; nothing was written")
-                if retrying == nil, !isDeleted { restoreComposer(with: object) }
+                if retrying == nil, !isDeleted { restoreComposer(with: object, message: message) }
             } else if session.engine !== self {
                 // No file could be made: the session went on today's path, and so does the send.
                 if latestSendId == sendId {
@@ -2494,8 +2504,11 @@ final class FDConvSession: @unchecked Sendable {
     /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went) or
     /// still holds this message, through the composer's own restore (`RefreshRichEditor`, as Shortcuts fill it). A new
     /// message there stays, also one of attachments alone.
-    private func restoreComposer(with object: RichEditorView.Object) {
-        let id = conversationId
+    ///
+    /// One that was not sent because the data area was switched goes in front of a new message.
+    private func restoreComposer(with object: RichEditorView.Object, message: UUID? = nil) {
+        let id = conversationId, manager = ConversationManager.shared
+        if manager.metDataAreaSwitch(message) { return manager.putBackUnwrittenMessage(message) }
         DispatchQueue.main.async { [weak self] in
             // A deleted conversation (its file closed, its row gone) gets nothing back (review item 10 of commit 7).
             // One whose file is gone may be off the list too, and was not deleted here: its message is not lost.

@@ -740,6 +740,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
     @MainActor
     private func holdChatsAndEndReplies() async {
         chatsLock.withLock { holdsChats = true }
+        ConversationManager.shared.dataAreaSwitchBegins()
         _ = await ConversationManager.shared.endAllRepliesBeforeErase()
     }
 

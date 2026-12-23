@@ -115,6 +115,46 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    /// Neither was in the conversation yet. `inTime`: the reply ends while the switch waits for it.
+    @Test(arguments: [(Switch.off, false), (.signIn, false), (.off, true)]) @MainActor
+    func `messages that wait for a reply to stop are in the composer after the switch, before what is typed since`(_ change: Switch, inTime: Bool) async throws {
+        try await Self.withUnstoppableReply("waits-behind-\(inTime)", before: change) { device, session, reply in
+            let id = session.id
+            let finished = try Self.sendBehind(reply, in: session)
+            defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+            let all = "First behind it\n\nSecond behind it\n\nTyped since"
+            #expect(await Self.stored(id) == [all])
+            let switching = Task { try await change.make(on: device) }
+            if inTime {
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { DataAreaSwitchCoordinator.shared.isHoldingChats }
+                reply.door.open()
+            }
+            let area = try await switching.value
+            #expect(reply.finished.value == inTime)
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == all)
+
+            reply.door.open()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { reply.finished.value && finished.allSatisfy(\.value) }
+            await device.settle()
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == all)
+            #expect(await Self.stored(id) == [all])
+            #expect(Self.messages(of: id, in: area) == ["Question", "Answer", "Tell me.", "Partial"])
+        }
+    }
+
+    @Test @MainActor
+    func `control, a message that waits for a reply to stop is not kept when its conversation is deleted`() async throws {
+        try await Self.withUnstoppableReply("waits-deleted", before: .off) { device, session, reply in
+            let finished = try Self.sendBehind(reply, in: session)
+            ConversationManager.shared.deleteConversation(identifier: session.id)
+            reply.door.open()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { reply.finished.value && finished.allSatisfy(\.value) }
+            await device.settle()
+            #expect(ConversationManager.shared.getRichEditorObject(identifier: session.id) == nil)
+            #expect(await Self.stored(session.id) == [])
+        }
+    }
+
     @Test @MainActor
     func `control, nothing is kept of a reply that does not stop when its conversation is deleted`() async throws {
         try await Self.withUnstoppableReply("deleted", before: .off) { device, session, reply in
@@ -129,6 +169,17 @@ struct SwitchedWhileInUseTests {
             let area = try #require(FDConvDataArea.activeArea)
             #expect(device.conversationIds(in: area) == [])
         }
+    }
+
+    /// Two messages while the reply still runs, and one that is typed and not sent.
+    @MainActor
+    private static func sendBehind(_: RunningReply, in session: ConversationSession) throws -> [ConvTest.Flag] {
+        let modelID = try #require(ModelManager.shared.cloudModels.value.first?.id)
+        let finished = [ConvTest.Flag(), ConvTest.Flag()]
+        send("First behind it", in: session, modelID: modelID, finished: finished[0])
+        send("Second behind it", in: session, modelID: modelID, finished: finished[1])
+        ConversationManager.shared.setRichEditorObject(identifier: session.id, .init(text: "Typed since"))
+        return finished
     }
 
     private struct RunningReply {

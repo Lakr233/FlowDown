@@ -21,8 +21,17 @@ class ConversationManager: NSObject {
     /// Messages that left the composer and are not in the file of their conversation yet: they may wait for a switch of the
     /// data area, for that file to open, or for a reply to stop. Saved with the drafts, so they are in the composer again
     /// when the app is closed before.
-    private var unwrittenMessages: [(id: UUID, conversation: Conversation.ID, object: RichEditorView.Object)] = [] {
+    private var unwrittenMessages: [UnwrittenMessage] = [] {
         didSet { saveObjectsSoon() }
+    }
+    private struct UnwrittenMessage {
+        let id = UUID()
+        let conversation: Conversation.ID
+        let object: RichEditorView.Object
+        /// Was on its way when the data area was switched, which is why it may not have been sent.
+        var metSwitch = false
+        /// Is not sent any more (`putBackUnwrittenMessage`).
+        var goesBack = false
     }
     let conversations: CurrentValueSubject<OrderedDictionary<Conversation.ID, Conversation>, Never> = .init([:])
     /// The conversations of a data area as their files describe them (`ConversationFileList`).
@@ -68,28 +77,57 @@ class ConversationManager: NSObject {
 
     /// Until `forgetUnwrittenMessage` is called with what this returns. On the main thread.
     func keepUntilWritten(_ object: RichEditorView.Object, to conversation: Conversation.ID) -> UUID {
-        let id = UUID()
-        unwrittenMessages.append((id, conversation, object))
-        return id
+        let message = UnwrittenMessage(conversation: conversation, object: object)
+        unwrittenMessages.append(message)
+        return message.id
     }
 
+    /// One that goes back to the composer still does.
     func forgetUnwrittenMessage(_ id: UUID?) {
+        guard let index = unwrittenMessages.firstIndex(where: { $0.id == id && !$0.goesBack }) else { return }
+        putBackMessages(of: unwrittenMessages.remove(at: index).conversation)
+    }
+
+    func dataAreaSwitchBegins() {
+        for index in unwrittenMessages.indices { unwrittenMessages[index].metSwitch = true }
+    }
+
+    func metDataAreaSwitch(_ id: UUID?) -> Bool { unwrittenMessages.contains { $0.id == id && $0.metSwitch } }
+
+    /// Puts a message that is not sent in front of what the composer of its conversation holds, unless it was written.
+    /// Several go back together, in the order they were sent, once no other message to the conversation is on its way.
+    func putBackUnwrittenMessage(_ id: UUID?) {
         guard let index = unwrittenMessages.firstIndex(where: { $0.id == id }) else { return }
-        unwrittenMessages.remove(at: index)
+        unwrittenMessages[index].goesBack = true
+        putBackMessages(of: unwrittenMessages[index].conversation)
+    }
+
+    private func putBackMessages(of conversation: Conversation.ID) {
+        let messages = unwrittenMessages.filter { $0.conversation == conversation }
+        guard !messages.isEmpty, messages.allSatisfy(\.goesBack) else { return }
+        unwrittenMessages.removeAll { $0.conversation == conversation }
+        // A conversation that was deleted meanwhile gets nothing back.
+        guard files.known(conversation) != .deleted else { return }
+        let draft = messages.reversed().reduce(getRichEditorObject(identifier: conversation)) { Self.object($1.object, before: $0) }
+        setRichEditorObject(identifier: conversation, draft)
+        NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: conversation)
     }
 
     /// The drafts, each after the messages of its conversation that are not written yet.
     private var objectsToSave: [Conversation.ID: RichEditorView.Object] {
         unwrittenMessages.reversed().reduce(into: temporaryEditorObjects) { objects, message in
-            var object = message.object
-            // One that was put back in the composer is there already.
-            if let draft = objects[message.conversation] {
-                let known = Set(object.attachments.map(\.id))
-                object.attachments += draft.attachments.filter { !known.contains($0.id) }
-                if draft.text != object.text { object.text = [object.text, draft.text].filter { !$0.isEmpty }.joined(separator: "\n\n") }
-            }
-            objects[message.conversation] = object
+            objects[message.conversation] = Self.object(message.object, before: objects[message.conversation])
         }
+    }
+
+    private static func object(_ message: RichEditorView.Object, before draft: RichEditorView.Object?) -> RichEditorView.Object {
+        guard let draft else { return message }
+        var object = message
+        // One that was put back in the composer is there already.
+        let known = Set(object.attachments.map(\.id))
+        object.attachments += draft.attachments.filter { !known.contains($0.id) }
+        if draft.text != object.text { object.text = [object.text, draft.text].filter { !$0.isEmpty }.joined(separator: "\n\n") }
+        return object
     }
 
     func message(within conv: Conversation.ID) -> [Message] {
