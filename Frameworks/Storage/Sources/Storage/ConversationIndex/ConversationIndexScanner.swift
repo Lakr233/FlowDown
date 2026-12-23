@@ -599,7 +599,8 @@ public final class UbiquitousMetadataPackageScanner: DataAreaPackageScanner, @un
     /// Every item of the query: once it finished gathering, and when asked for.
     private func processQueryResults() {
         let (queryBox, callback) = state.withLock { s -> (MetadataQueryBox?, (@Sendable (DataAreaDiscovery) -> Void)?) in
-            guard !s.stopped else { return (nil, nil) }
+            // Asked for earlier, it would be what iCloud told of so far. The whole listing comes by itself.
+            guard s.gathered, !s.stopped else { return (nil, nil) }
             return (s.query, s.onUpdate)
         }
         guard let query = queryBox?.query, let callback else { return }

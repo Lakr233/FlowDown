@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import OrderedCollections
 import os
+import SQLite3
 @testable import Storage
 import Testing
 
@@ -187,6 +188,39 @@ struct HandDeletedConversationTests {
     }
 
     @Test @MainActor
+    func `what is moved into iCloud before iCloud has listed takes nothing away that only iCloud has`() async throws {
+        let originalScanner = ConversationManager.makePackageScanner
+        defer { ConversationManager.makePackageScanner = originalScanner }
+        try await SyncedDevice.with("gone-rest-of-move", oldDatabase: OldAppData.seed) { device in
+            let area = try await Self.launch(device)
+            let package = try Self.package(Self.newest, in: area)
+            _ = await Self.start(device) { try Self.evict(package) }
+            try #require(ConversationManager.shared.isConversationDownloading(Self.newest))
+
+            let moved = F.newId()
+            let record = ICloudMoveStore.fileURL(in: device.sandbox.directories.local)
+            let iCloud = LateListing()
+            _ = await Self.start(device) {
+                ConversationManager.makePackageScanner = { $0.kind == .iCloud ? iCloud : DataAreaPackageScanners.make(for: $0) }
+                try FileManager.default.removeItem(at: F.placeholder(for: package))
+                let local = LocalDataArea(rootURL: device.sandbox.directories.localData, versions: FakeVersionProvider())
+                try F.package(id: moved, entries: ["left"], root: local.conversationsURL, creationMs: F.creationMs)
+                _ = try ICloudMoveStore.begin(from: local, to: area.identity, token: device.account.withLock { $0.token }, at: record)
+            }
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { !FileManager.default.fileExists(atPath: record.path) }
+            await DataAreaSwitchCoordinator.shared.runSerializedOperation {}
+            await device.settle()
+            try #require(iCloud.isStarted)
+            #expect(ConversationManager.shared.conversations.value[moved] != nil, "moved")
+            #expect(ConversationManager.shared.conversations.value[Self.newest] != nil, "only in iCloud")
+            #expect(ConversationManager.shared.files.activeReconciler?.hasListed == false)
+
+            let local = try await device.setSync(false)
+            Self.expectNothingBack(device, in: local, left: OldAppData.chatIds)
+        }
+    }
+
+    @Test @MainActor
     func `control, with sync turned off a conversation that was not downloaded is on this device`() async throws {
         try await SyncedDevice.with("gone-switch-evicted", oldDatabase: OldAppData.seed) { device in
             let area = try await Self.launch(device)
@@ -245,7 +279,47 @@ struct HandDeletedConversationTests {
         }
     }
 
+    /// The damage is found by what is looked at first after the start.
+    @Test
+    func `an index made again from the disk does not count as listed by iCloud`() throws {
+        try DataAreaSandbox.with("gone-damaged-index") { sandbox in
+            let area = try sandbox.setup(sandbox.environment(iCloud: true, syncEnabled: true)).area
+            let id = F.newId()
+            let package = try F.package(id: id, entries: ["e"], root: area.conversationsURL, creationMs: F.creationMs)
+            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: area.conversationsURL))
+            let file = ConversationIndex.defaultFileURL(for: area)
+            let index = try ConversationIndex(fileURL: file, rootIdentity: area.identity)
+            let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: LateListing())
+            defer { reconciler.stop() }
+            reconciler.reconcileDisk()
+            try #require(try index.entry(id: id) != nil && !reconciler.hasListed)
+
+            for wasListed in [false, true] {
+                if wasListed { reconciler.reconcile(discovery: DataAreaDiscovery()) }
+                try #require(reconciler.hasListed == wasListed)
+                let rebuilds = index.rebuildCount
+                try Self.damage(file)
+                reconciler.reconcile(delta: DataAreaDelta(removedPaths: [path]))
+                try #require(index.rebuildCount == rebuilds + 1)
+                #expect(!reconciler.hasListed, "listed before the damage: \(wasListed)")
+            }
+        }
+    }
+
     // MARK: Helpers
+
+    /// Another connection empties the log into the file, so that what is open reads the file again: it is no database any more.
+    private static func damage(_ file: URL) throws {
+        var other: OpaquePointer?
+        let isOpen = sqlite3_open(file.path, &other) == SQLITE_OK
+        let isWritten = isOpen && sqlite3_exec(other, "PRAGMA user_version = 99; PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK
+        sqlite3_close(other)
+        try #require(isWritten)
+        let size = try #require(FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: Data(repeating: 0x5A, count: size))
+    }
 
     /// iCloud's listing, which comes when the test says so.
     private final class LateListing: DataAreaPackageScanner {

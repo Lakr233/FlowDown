@@ -1661,10 +1661,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             }
             return pass.stats
         } catch let error as ConversationIndex.IndexError where error.isCorruption {
-            let stats = rebuildAfterCorruption(error, discovery: scanner.scan())
-            // The disk alone does not have what only iCloud lists.
-            if area.kind == .iCloud { scanner.triggerScan() }
-            return stats
+            return rebuildAfterCorruption(error, discovery: scanner.scan(), isScannerListing: area.kind == .local)
         } catch {
             Logger.database.errorFile("[Index] reconcile failed: \(error)")
             return ReconcileStats()
@@ -1805,6 +1802,9 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             deliverInitialBatchIfNeeded()
             return ReconcileStats()
         }
+        // The disk alone does not have what only iCloud lists.
+        let needsListing = area.kind == .iCloud && !isScannerListing
+        if needsListing { state.withLock { $0.hasListed = false } }
         let onReload = state.withLock { s -> (@Sendable ([ConversationIndexEntry], Set<String>) -> Void)? in
             guard !s.stopped, s.initialDelivered else { return nil }
             s.isReloading = true
@@ -1818,6 +1818,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             publishedDeletedIds = (try? index.allDeletedIds()) ?? []
             onReload((try? index.allEntries()) ?? [], publishedDeletedIds)
         }
+        if needsListing { scanner.triggerScan() }
         return stats
     }
 
