@@ -1106,21 +1106,19 @@
                 try await d.launch()
                 await d.quit()
                 _ = try d.files().deleteItem(withIdentifier: item.fileId)
+                let isWriting = OSAllocatedUnfairLock(initialState: false)
+                // Opening the data wakes the delete at once. It is held until the app's write is on the queue.
+                FilesRequestRunner.shared.setStepHookForTesting { step, _ in
+                    while step == .begun, !isWriting.withLock({ $0 }) { Thread.sleep(forTimeInterval: 0.01) }
+                }
                 try await d.openData()
                 let (jsonl, ms) = (ConversationPackage.jsonlURL(package: item.url), Self.nowMs + 60000)
                 let entry = Self.message("later", after: "a", ms: ms)
-                let isWriting = DispatchSemaphore(value: 0)
                 // The app writes on the conversation's queue, and the delete is behind it.
                 DataAreaQueue.conversation(item.id).enqueue {
-                    isWriting.signal()
+                    isWriting.withLock { $0 = true }
                     Thread.sleep(forTimeInterval: 1)
                     try? ConversationFileWriter.appending(entry, to: Data(contentsOf: jsonl)).write(to: jsonl)
-                }
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.global().async {
-                        isWriting.wait()
-                        continuation.resume()
-                    }
                 }
                 await d.settle()
                 #expect(d.requests.all().isEmpty)
