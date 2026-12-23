@@ -414,6 +414,57 @@ struct MigrationSessionTests {
         }
     }
 
+    enum Closed: CaseIterable, Sendable {
+        case beforeTheLastConversation, beforeTheBatchesAreGone, beforeTheSessionIsFinished
+        /// Merged by a run that did not look for what is gone.
+        case beforeAnyoneLooked
+    }
+
+    @Test(arguments: Closed.allCases) @MainActor
+    func `closed at the very end it reads nothing again, and what was deleted since stays deleted`(closed: Closed) async throws {
+        try await Self.with("end-\(closed)") { device, history in
+            let area = try #require(FDConvDataArea.activeArea)
+            let stateURL = MigrationStateStore.fileURL(for: area)
+            let sessionURL = MigrationSessionStore.fileURL(for: area)
+            let batches = LegacyPullStage.folder(besideStateFile: stateURL)
+            let files = [stateURL, sessionURL, batches]
+            let kept = device.sandbox.folder.appendingPathComponent("BeforeTheLast", isDirectory: true)
+            Self.coordinator.beforeItemHook = { _, _ in
+                try? FileManager.default.removeItem(at: kept)
+                try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+                for file in files { try FileManager.default.copyItem(at: file, to: kept.appendingPathComponent(file.lastPathComponent)) }
+            }
+            Self.coordinator.openSession()
+            try await Self.waitUntilOver(device)
+            try #require(Self.coordinator.currentSession?.phase == .finished)
+            try #require(history.takeRequests() == Self.wholeRead)
+            try #require(!F.exists(batches))
+
+            let deleted = [OldAppData.chatIds[0], History.ids(1)[0]]
+            for file in files where closed == .beforeTheLastConversation || (closed == .beforeTheBatchesAreGone && file == batches) {
+                try? FileManager.default.removeItem(at: file)
+                try FileManager.default.copyItem(at: kept.appendingPathComponent(file.lastPathComponent), to: file)
+            }
+            if closed != .beforeTheLastConversation {
+                var session = try #require(MigrationSessionStore.read(from: sessionURL))
+                session.isFinished = false
+                if closed == .beforeAnyoneLooked { session.lookedForLostConversations = nil }
+                try MigrationSessionStore.save(session, to: sessionURL)
+                for id in deleted {
+                    try FileManager.default.removeItem(at: #require(FDConvStore.existingPackage(conversationId: id, root: area.conversationsURL)))
+                }
+            }
+
+            await device.startAgain()
+            try await Self.waitUntilOver(device)
+            let reads: [Closed: [String]] = [.beforeTheLastConversation: ["t3"], .beforeAnyoneLooked: Self.wholeRead]
+            #expect(history.takeRequests() == reads[closed] ?? [], "of a kept read only what is new since its last batch")
+            #expect(Self.coordinator.currentSession == .init(phase: .finished, isRequested: true))
+            #expect(!F.exists(batches))
+            #expect(Self.old(in: area, device).filter(deleted.contains) == (reads[closed] == nil ? [] : deleted.sorted()))
+        }
+    }
+
     // MARK: In The Background
 
     @Test @MainActor

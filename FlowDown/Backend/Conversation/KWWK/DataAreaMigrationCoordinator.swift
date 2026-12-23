@@ -858,6 +858,22 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         await saveSession()
     }
 
+    /// The session for a run that begins with `diskState`. One that is over is only finished, and its saved batches go.
+    private func sessionToGoOn(with diskState: MigrationState, stateURL: URL) -> MigrationSessionRecord? {
+        let (session, isOver) = state.withLock { s -> (MigrationSessionRecord?, Bool) in
+            guard s.session?.isFinished == false, s.session?.isOver(with: diskState) == true else { return (s.session, false) }
+            s.session?.isFinished = true
+            return (s.session, true)
+        }
+        if isOver {
+            DataAreaQueue.shared.enqueue { [weak self] in
+                LegacyPullStage.discard(besideStateFile: stateURL)
+                try? self?.saveSessionOnQueue()
+            }
+        }
+        return session
+    }
+
     /// Until iCloud has listed its packages, nobody knows which are gone.
     private func waitForFirstListing(by reconciler: ConversationIndexReconciler?) async {
         guard let reconciler, !reconciler.hasListed else { return }
@@ -1137,14 +1153,18 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         applyStateSnapshot(diskState, for: area)
 
         let token = sessionToken(in: area)
-        let session = state.withLock { s -> MigrationSessionRecord? in
+        var stateHere = diskState
+        stateHere.prepareForAreaIdentity(area.identity)
+        let pullBefore = stateHere.legacyPullCompletedAtMs ?? 0
+        state.withLock { s in
             s.sessionURL = MigrationSessionStore.fileURL(for: area)
             if s.session?.areaIdentity.isEmpty == true {
                 s.session?.areaIdentity = area.identity
                 s.session?.accountToken = token
+                s.session?.legacyPullBefore = pullBefore
             }
-            return s.session
         }
+        let session = sessionToGoOn(with: diskState, stateURL: stateURL)
         let isRequested = session?.isRequested == true && session?.isFinished == false
         let config = state.withLock { $0.configurationProvider() }
         let hasRetriableConversations = diskState.failedItems.values.contains {
@@ -1196,7 +1216,9 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
 
         if session == nil {
-            state.withLock { $0.session = MigrationSessionRecord(areaIdentity: area.identity, accountToken: token, isRequested: false) }
+            var new = MigrationSessionRecord(areaIdentity: area.identity, accountToken: token, isRequested: false)
+            new.legacyPullBefore = pullBefore
+            state.withLock { [new] in $0.session = new }
         }
         let countsIncompletePull = byPerson || !isResumed && state.withLock { s -> Bool in
             defer { s.countsIncompletePull = false }
@@ -1332,7 +1354,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let configuredMaxAutoRetryAttempts = state.withLock { $0.configurationProvider().maxAutoRetryAttempts }
         let session = state.withLock { $0.session }
         let hasLooked = session?.lookedForLostConversations == true
-        let isRequested = session?.isRequested == true && session?.isFinished == false
+        let isRequested = session?.isRequested == true && session?.isFinished == false && session?.isOver(with: diskState) != true
             && session?.belongs(toArea: area.identity, accountToken: sessionToken(in: area)) == true
         let changes = oldDatabaseChanges(for: area)
         guard isRequested || Self.needsLegacyHistoryCatchUp(
