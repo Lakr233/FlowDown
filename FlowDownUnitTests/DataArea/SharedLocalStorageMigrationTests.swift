@@ -501,6 +501,30 @@ struct SharedLocalStorageMigrationTests {
         #expect(closed, "watcher file descriptor must close cleanly on ModelManager deinit")
     }
 
+    @Test @MainActor
+    func `a local model watcher stopped right after it starts leaves nothing open and does not crash`() async throws {
+        let root = try makeTempDir("local-model-watcher-stop")
+        defer { try? fm.removeItem(at: root) }
+        let openBefore = LocalModelDirectoryWatcher.openDescriptorCount
+
+        for round in 0 ..< 500 {
+            let watcher = LocalModelDirectoryWatcher(
+                directory: root,
+                darwinNotificationName: "wiki.qaq.flowdown.test.watcher-stop",
+                onChange: {},
+            )
+            watcher.start()
+            // Different delays, so some of the stops land while the folder is being opened on the watcher's queue.
+            for _ in 0 ..< round { sched_yield() }
+            watcher.stop()
+        }
+
+        let closed = await ModelTest.eventually(deadline: .seconds(5)) {
+            LocalModelDirectoryWatcher.openDescriptorCount == openBefore
+        }
+        #expect(closed, "every stopped watcher must close its descriptor")
+    }
+
     // MARK: 6. Active Area & Title Snapshot Cross-Process Bridge
 
     @Test @MainActor
