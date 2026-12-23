@@ -13,6 +13,9 @@ public struct MigrationSessionRecord: Codable, Equatable, Sendable {
     public var isFinished: Bool
     /// How many conversations it updated, for the completed page after the app was closed.
     public var updatedConversations: Int?
+    /// Of one the person asked for: everything of this device was gone through, and what was gone is back. What is deleted
+    /// after that stays deleted, and only the old iCloud history is left.
+    public var hasMovedDevice: Bool?
 
     public init(areaIdentity: String, accountToken: Data?, isRequested: Bool) {
         self.areaIdentity = areaIdentity

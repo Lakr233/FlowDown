@@ -493,8 +493,11 @@ struct MigrationSessionTests {
                 Self.coordinator.openSession()
                 try await Self.waitUntilOver(device)
                 #expect(Self.old(in: area, device) == all)
-                let written = seen.all.filter { $0.phase == .conversations }.map(\.completed)
-                if isGone { #expect(written.first == 0 && written.last == all.count, "shown: \(written)") }
+                let written = Self.counted(seen.all)
+                if isGone {
+                    #expect(written.map(\.first?.completed) == [0, 0], "shown: \(written)")
+                    #expect(written.map(\.last?.completed) == [OldAppData.chatIds.count, Self.chats], "shown: \(written)")
+                }
                 #expect(area.deletionMarkers().isEmpty)
                 Self.coordinator.endSession()
             }
@@ -535,9 +538,11 @@ struct MigrationSessionTests {
             try await Self.waitUntilOver(device)
             let left = (OldAppData.chatIds + History.ids(Self.chats)).filter { !deleted.contains($0) }.sorted()
             #expect(Self.old(in: area, device) == left)
-            let written = seen.all.filter { $0.phase == .conversations }
-            #expect(!written.isEmpty && written.allSatisfy { $0.total == left.count && $0.completed <= left.count }, "shown: \(written)")
-            #expect(written.last?.completed == left.count)
+            let written = Self.counted(seen.all)
+            for (updates, count) in zip(written, [OldAppData.chatIds.count - 1, Self.chats - 1]) {
+                #expect(!updates.isEmpty && updates.allSatisfy { $0.total == count && $0.completed <= count }, "shown: \(updates)")
+                #expect(updates.last?.completed == count)
+            }
             #expect(Self.coordinator.uiSnapshot.value.updatedConversationCount == Self.chats - 1, "without the deleted one")
         }
     }
@@ -653,11 +658,20 @@ struct MigrationSessionTests {
     }
 
     private static func expectNeverBack(_ updates: [MigrationProgress], sourceLocation: SourceLocation = #_sourceLocation) {
-        let order: [MigrationProgress.Phase] = [.idle, .pullingLegacyCloud, .smallFiles, .conversations, .completed]
-        for (before, after) in zip(updates, updates.dropFirst()) {
-            let (old, new) = (order.firstIndex(of: before.phase) ?? -1, order.firstIndex(of: after.phase) ?? -1)
-            #expect(new > old || (new == old && after.completed >= before.completed), "\(before) then \(after)", sourceLocation: sourceLocation)
+        // This device first, then the old iCloud history and what it adds.
+        let order: [MigrationProgress.Phase] = [.idle, .smallFiles, .conversations, .pullingLegacyCloud, .smallFiles, .conversations, .completed]
+        var (place, before) = (0, MigrationProgress())
+        for after in updates {
+            let next = order[place...].firstIndex(of: after.phase) ?? -1
+            #expect(next > place || (next == place && after.completed >= before.completed), "\(before) then \(after)", sourceLocation: sourceLocation)
+            (place, before) = (max(next, place), after)
         }
+    }
+
+    /// The numbers of the conversations of this device, and those of the old iCloud history.
+    private static func counted(_ updates: [MigrationProgress]) -> [[MigrationProgress]] {
+        let reading = updates.firstIndex { $0.phase == .pullingLegacyCloud } ?? updates.endIndex
+        return [updates[..<reading], updates[reading...]].map { $0.filter { $0.phase == .conversations && $0.total > 0 } }
     }
 
     /// The 5.x CloudKit zone of one person, one chat per batch; the token after batch `n` is `"t<n>"`. Never the real CloudKit.

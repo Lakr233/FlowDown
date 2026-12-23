@@ -317,13 +317,14 @@ struct MigrationPageTests {
         }
     }
 
-    /// Both at once at the first launch: the bar is where the conversations of this device are, and does not jump at the end.
+    /// At the first launch, too: the bar moves on once, when the conversations of this device are done.
     @Test @MainActor
-    func `the bar does not move to iCloud when the conversations of this device are done`() async throws {
+    func `at the first launch the bar is on this device first, then in iCloud`() async throws {
         try await SyncedDevice.with("page-at-once", puller: TwoMore(isOnline: true), oldDatabase: Self.seed) { device in
             let states = try await Self.recordedStates { _ = try await device.launch() }
-            #expect(states.contains { $0.steps[1].fraction != nil })
-            #expect(states.allSatisfy { $0.steps.last?.fraction == nil || $0.steps.last?.kind == .conversations })
+            let onDevice = try #require(states.lastIndex { $0.steps[1].fraction != nil })
+            let inICloud = try #require(states.firstIndex { $0.steps.last?.kind == .legacyCloud && $0.steps.last?.fraction != nil })
+            #expect(onDevice < inICloud)
         }
     }
 }

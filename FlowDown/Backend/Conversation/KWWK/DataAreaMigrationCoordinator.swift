@@ -176,6 +176,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         var legacyPullSucceededThisRun = false
         /// Whether everything of this device was moved when that pull finished, so that only what it brought is left.
         var hadMovedDeviceAtPull = false
+        /// The same, from before the pull until the run is over.
+        var movesOnlyHistory = false
         var updatedConversationCount = 0
         /// Records of the previous iCloud history read so far, until all of it was read.
         var legacyRecordsRead = 0
@@ -619,7 +621,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         cont?.resume()
     }
 
-    /// Immediately updates the UI snapshot into pulling state before Settings opens `MigrationFlow(.reimport)`
+    /// Immediately updates the UI snapshot into updating state before Settings opens `MigrationFlow(.reimport)`
     /// so Page 2 never flashes a stale `.completed` state while awaiting the serialized coordinator gate.
     func prepareForReimport() {
         let snapshot = state.withLock { s -> MigrationFlowSnapshot in
@@ -629,7 +631,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             s.legacyCloudPullDeferred = false
             s.legacyPullSucceededThisRun = false
             s.updatedConversationCount = 0
-            s.latestProgress = MigrationProgress(phase: .pullingLegacyCloud, completed: s.savedRecords, total: 0, failedCount: currentFailed)
+            s.latestProgress = MigrationProgress(phase: .smallFiles, completed: 0, total: 0, failedCount: currentFailed)
             return buildFlowSnapshotLocked(s)
         }
         publishFlowSnapshot(snapshot)
@@ -640,20 +642,22 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     func prepareForRetry(isReimport: Bool) {
         let (isRunning, session) = state.withLock { ($0.isRunning, $0.session) }
         guard !isRunning else { return }
-        publishStart(isReimport: session?.isRequested ?? isReimport, readsHistory: isReimport)
+        let movesDevice = session?.isRequested == true && session?.hasMovedDevice != true
+        publishStart(isReimport: session?.isRequested ?? isReimport, readsHistory: isReimport, movesDeviceFirst: movesDevice)
     }
 
-    private func publishStart(isReimport: Bool, readsHistory: Bool) {
+    private func publishStart(isReimport: Bool, readsHistory: Bool, movesDeviceFirst: Bool) {
         let snapshot = state.withLock { s -> MigrationFlowSnapshot in
             let currentFailed = s.activeMigrationState?.failedItems.count ?? 0
-            let phase: MigrationProgress.Phase = readsHistory ? .pullingLegacyCloud : .smallFiles
+            let startsWithHistory = readsHistory && !movesDeviceFirst
+            let phase: MigrationProgress.Phase = startsWithHistory ? .pullingLegacyCloud : .smallFiles
             s.isReimportMode = isReimport
             if readsHistory {
                 s.showsLegacyCloudStep = true
                 s.legacyCloudPullDeferred = false
             }
             s.legacyPullSucceededThisRun = false
-            s.latestProgress = MigrationProgress(phase: phase, completed: readsHistory ? s.savedRecords : 0, total: 0, failedCount: currentFailed)
+            s.latestProgress = MigrationProgress(phase: phase, completed: startsWithHistory ? s.savedRecords : 0, total: 0, failedCount: currentFailed)
             return buildFlowSnapshotLocked(s)
         }
         publishFlowSnapshot(snapshot)
@@ -808,6 +812,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let (isNew, goesOn) = state.withLock { s -> (Bool, Bool) in
             change(&s)
             guard !s.isRunning else { return (false, false) }
+            s.movesOnlyHistory = false
             let isNew = s.wantsSession && s.session == nil
             let goesOn = s.resumesAfterRun && s.session?.isFinished == false && !s.isInBackground
             if isNew { s.session = MigrationSessionRecord(areaIdentity: "", accountToken: nil, isRequested: true) }
@@ -1140,13 +1145,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             syncEnabled: SyncSettings.isSyncEnabled,
         )
         let changes = oldDatabaseChanges(for: area)
-        let needsWork = !diskState.matchesAreaIdentity(area.identity)
+        let isDeviceUnfinished = !diskState.matchesAreaIdentity(area.identity)
             || changes.smallFiles || changes.conversations
             || !diskState.smallFilesCompleted
             || !diskState.conversationsCompleted
             || hasRetriableConversations
             || hasRetriableSmallFiles
-            || needsCatchUp
+        let needsWork = isDeviceUnfinished || needsCatchUp
         if needsCatchUp {
             // Conversations were migrated earlier (for example on 6.0.0 builds 691/692) but the previous iCloud history
             // never finished pulling: pull it now and migrate what it brings, once per launch, automatically.
@@ -1180,11 +1185,13 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         if session == nil {
             state.withLock { $0.session = MigrationSessionRecord(areaIdentity: area.identity, accountToken: token, isRequested: false) }
         }
+        let movesDevice = isDeviceUnfinished || isRequested && session?.hasMovedDevice != true
+            || byPerson && !diskState.failedItems.isEmpty
         let run = beginRun()
         let task = Task.detached(priority: .utility) { [weak self] () -> MigrationRunResult? in
             guard let self else { return nil }
             defer { endRun(run) }
-            if isRequested { publishStart(isReimport: true, readsHistory: true) }
+            if isRequested { publishStart(isReimport: true, readsHistory: true, movesDeviceFirst: movesDevice) }
             await saveSession()
             // Optionally pause before Phase 2 starts so unit tests can exercise mid-migration actions deterministically
             // after `waitForLaunchReady()` returns.
@@ -1204,6 +1211,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             if state.withLock({ $0.holdsLegacyPull }) { runConfig.skipLegacyCloudPull = true }
             if byPerson { runConfig.includeExhaustedRetries = true }
             if isRequested { runConfig.goThroughEverything() }
+            runConfig.onlyPulledConversations = !movesDevice
             runConfig.endsWhenPullIsDeferred = isResumed && diskState.smallFilesCompleted && diskState.conversationsCompleted
                 && !changes.smallFiles && !changes.conversations
             state.withLock { s in
@@ -1219,7 +1227,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 publishProgress: true,
             )
             do {
-                let result = try await orchestrator.run(configuration: runConfig)
+                let result = try await runDeviceFirst(orchestrator, configuration: runConfig, for: area, generation: generation)
                 noteSavedRecords(for: area)
                 guard isCurrentGeneration(generation) else { return result }
                 // Drain the index reconciler and flush its main-queue adoption BEFORE retiring the read-only legacy
@@ -1280,6 +1288,63 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
+    // MARK: This Device First
+
+    /// One migration in two runs: what is on this device can be used from the first one on, and the second one reads the old
+    /// iCloud history and moves what that adds. With `onlyPulledConversations` an earlier start did the first.
+    private func runDeviceFirst(
+        _ orchestrator: DataAreaMigrationOrchestrator,
+        configuration: DataAreaMigrationOrchestrator.Configuration,
+        for area: any DataArea,
+        generation: Int,
+    ) async throws -> MigrationRunResult {
+        guard !configuration.skipLegacyCloudPull else { return try await orchestrator.run(configuration: configuration) }
+        guard !configuration.onlyPulledConversations else { return try await runHistory(orchestrator, configuration: configuration) }
+        var ofDevice = configuration
+        ofDevice.skipLegacyCloudPull = true
+        ofDevice.forceLegacyCloudPull = false
+        // Once per migration: what was deleted since then stays deleted.
+        if state.withLock({ $0.session?.hasMovedDevice == true }) { ofDevice.restoresLostConversations = false }
+        let failedBefore = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).failedItems
+        let moved = try await orchestrator.run(configuration: ofDevice)
+        guard !moved.stoppedEarly, isCurrentGeneration(generation) else { return moved }
+        await showMovedDevice(moved, in: area)
+
+        var ofHistory = configuration
+        ofHistory.onlyPulledConversations = true
+        ofHistory.skipSmallFilesWhenNoPullChanges = true
+        ofHistory.failuresBefore = Set(moved.state.failedItems.filter { failedBefore[$0.key] != $0.value }.keys)
+        var result = try await runHistory(orchestrator, configuration: ofHistory)
+        result.smallFilesMigrated += moved.smallFilesMigrated
+        result.conversationsMigrated += moved.conversationsMigrated
+        return result
+    }
+
+    private func runHistory(
+        _ orchestrator: DataAreaMigrationOrchestrator, configuration: DataAreaMigrationOrchestrator.Configuration,
+    ) async throws -> MigrationRunResult {
+        state.withLock { s in
+            s.movesOnlyHistory = s.activeMigrationState.map { $0.smallFilesCompleted && $0.conversationsCompleted } ?? false
+        }
+        return try await orchestrator.run(configuration: configuration)
+    }
+
+    /// The list has everything of this device before the old database is left out of it, as at the end of a migration.
+    private func showMovedDevice(_ moved: MigrationRunResult, in area: any DataArea) async {
+        if let reconciler = ConversationManager.shared.files.activeReconciler {
+            await reconciler.drain()
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        }
+        state.withLock { if $0.session?.isRequested == true { $0.session?.hasMovedDevice = true } }
+        await saveSession()
+        applyStateSnapshot(moved.state, for: area)
+        if moved.smallFilesMigrated > 0 { await SmallFilesCoordinator.shared.reloadNow() }
+        await MainActor.run {
+            ConversationManager.shared.scanAll()
+            DataAreaSyncStatusMonitor.shared.refreshCountsOnly()
+        }
+    }
+
     // MARK: On-Demand Mid-Migration Single-Conversation Conversion (Ato Q4 item 3)
 
     /// Advances an unfinished legacy 5.x CloudKit catch-up pull cleanly during a `BGProcessingTask` wake.
@@ -1311,6 +1376,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             return .notNeeded
         }
         guard !Task.isCancelled else { return .stoppedEarly }
+        let changes = oldDatabaseChanges(for: area)
+        let movesDevice = isRequested && session?.hasMovedDevice != true
+            || !diskState.matchesAreaIdentity(area.identity) || !diskState.smallFilesCompleted || !diskState.conversationsCompleted
+            || changes.smallFiles || changes.conversations
+            || diskState.failedItems.values.contains { $0.attempts < configuredMaxAutoRetryAttempts }
 
         let (acquired, generation) = state.withLock { s -> (Bool, Int) in
             guard !s.isRunning else { return (false, s.generation) }
@@ -1340,9 +1410,10 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             runConfig.legacyPullTimeout = max(1, min(runConfig.legacyPullTimeout, timeout))
             runConfig.skipSmallFilesWhenNoPullChanges = true
             runConfig.skipLegacyCloudPull = false
+            runConfig.onlyPulledConversations = !movesDevice
             if isRequested {
                 runConfig.goThroughEverything()
-                publishStart(isReimport: true, readsHistory: true)
+                publishStart(isReimport: true, readsHistory: true, movesDeviceFirst: movesDevice)
             }
 
             let orchestrator = makeOrchestrator(
@@ -1353,7 +1424,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
                 publishProgress: isRequested,
             )
             do {
-                let result = try await orchestrator.run(configuration: runConfig)
+                let result = try await runDeviceFirst(orchestrator, configuration: runConfig, for: area, generation: generation)
                 noteSavedRecords(for: area)
                 guard isCurrentGeneration(generation) else { return .stoppedEarly }
                 if let reconciler {
@@ -2035,8 +2106,11 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
     private func buildFlowSnapshotLocked(_ s: State) -> MigrationFlowSnapshot {
         let activeState = s.activeMigrationState
         let matchesActiveArea = s.activeAreaIdentity.map { activeState?.matchesAreaIdentity($0) ?? false } ?? false
+        // "Migrate Data" goes through it again, whatever an earlier migration did.
+        let goesOn = s.session.map { $0.isRequested && !$0.isFinished } ?? false
         let smallFilesDone = matchesActiveArea && (activeState?.smallFilesCompleted ?? false)
         let conversationsDone = matchesActiveArea && (activeState?.conversationsCompleted ?? false)
+            && !(goesOn && s.session?.hasMovedDevice != true)
         let failures = matchesActiveArea ? Array(activeState?.failedItems.values ?? [:].values) : []
         let smallFailed = failures.filter { $0.kind != .conversation }.count
         let convFailed = failures.filter { $0.kind == .conversation }.count
@@ -2044,7 +2118,7 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         let deferred = s.legacyCloudPullDeferred
             || ((activeState?.pendingLegacyCloudPull ?? false) && !s.legacyPullSucceededThisRun)
         let pullCompleted = s.legacyPullSucceededThisRun
-            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred)
+            || ((activeState?.legacyPullCompletedOnce ?? false) && !deferred && !goesOn)
         return MigrationFlowSnapshot(
             progress: s.latestProgress,
             smallFilesCompleted: smallFilesDone,
@@ -2059,7 +2133,8 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
             totalFailedCount: totalFailed,
             isReimportMode: s.isReimportMode,
             isUnfinished: s.session?.isFinished == false,
-            isMovingPulledHistory: s.latestProgress.isMigrating && s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull,
+            isMovingPulledHistory: s.latestProgress.isMigrating
+                && (s.movesOnlyHistory || s.legacyPullSucceededThisRun && s.hadMovedDeviceAtPull),
             isFirstUpgrade: s.firstUpgradeConfirmed && !s.isReimportMode,
         )
     }
