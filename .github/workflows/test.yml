@@ -111,6 +111,7 @@ jobs:
           name: test-results
           path: |
             ~/Library/Developer/Xcode/DerivedData/*/Logs/Test/*.xcresult
+            /tmp/flowdown-deriveddata/Logs/Test/*.xcresult
           if-no-files-found: warn
           retention-days: 7
 
