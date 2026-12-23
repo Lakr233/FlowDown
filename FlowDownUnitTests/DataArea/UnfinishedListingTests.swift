@@ -1,0 +1,358 @@
+import AppIntents
+@testable import ChatClientKit
+import Combine
+@preconcurrency @testable import FlowDown
+import Foundation
+import KWWKAgent
+import KWWKAI
+import OrderedCollections
+import SQLite3
+@testable import Storage
+import class Storage.Attachment
+import Testing
+import UIKit
+import UniformTypeIdentifiers
+
+/// The list after an index that was not finished or is outdated, and an older offline rename.
+@Suite(.serialized, .globalAppState)
+struct UnfinishedListingTests {
+    init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
+
+    typealias S = FDConvSessionTests
+    typealias Script = FDConvSessionTests.Script
+    typealias F = DataAreaFixtures
+
+    // MARK: The List After an Unfinished or Outdated Index
+
+    static func entry(_ id: String) -> ConversationIndexEntry {
+        ConversationIndexEntry(id: id, packagePath: ConversationPackage.relativePath(conversationId: id, creationMilliseconds: F.creationMs), createdMs: F.creationMs, title: "Here", isDownloaded: true)
+    }
+
+    // Today: false; the half-made index counts as whole.
+    @Test(arguments: [false, true])
+    func `an index whose first build was interrupted is built again`(isFinished: Bool) throws {
+        try DataAreaSandbox.with("index-interrupted") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let url = ConversationIndex.defaultFileURL(for: area)
+            let index = try ConversationIndex(fileURL: url, rootIdentity: area.identity)
+            #expect(index.needsFullRebuild)
+            try index.upsert(Self.entry(F.newId()))
+            if isFinished { index.markRebuildCompleted() }
+            index.close()
+            let reopened = try ConversationIndex(fileURL: url, rootIdentity: area.identity)
+            defer { reopened.close() }
+            FDConv.report("index, first build finished: \(isFinished); opened again it needs a full build: \(reopened.needsFullRebuild)")
+            // The case isFinished == true is the control.
+            #expect(reopened.needsFullRebuild == !isFinished, "needs a full build: \(reopened.needsFullRebuild)")
+        }
+    }
+
+    // Today: false; the index emptied by the first opening counts as whole at the second.
+    @Test
+    func `an outdated index that was emptied and not built again is built at the next opening`() throws {
+        try DataAreaSandbox.with("index-outdated") { sandbox in
+            let area = try ConvArea.area(sandbox)
+            let url = ConversationIndex.defaultFileURL(for: area)
+            let old = try ConversationIndex(fileURL: url, rootIdentity: area.identity, schemaVersion: ConversationIndex.currentSchemaVersion - 1)
+            try old.upsert(Self.entry(F.newId()))
+            old.markRebuildCompleted()
+            old.close()
+            let first = try ConversationIndex(fileURL: url, rootIdentity: area.identity)
+            #expect(first.needsFullRebuild && first.rebuildCount == 1, "emptied, as its version is another")
+            first.close()
+            let second = try ConversationIndex(fileURL: url, rootIdentity: area.identity)
+            defer { second.close() }
+            let rows = try second.allEntries().count
+            FDConv.report("outdated index, second opening: needs a full build \(second.needsFullRebuild), rows \(rows)")
+            #expect(second.needsFullRebuild, "needs a full build: \(second.needsFullRebuild); rows: \(rows)")
+        }
+    }
+
+    #if !targetEnvironment(macCatalyst)
+        typealias Device = FilesRequestTests.Device
+
+        /// iCloud's listing, which comes when the test says so.
+        final class LateListing: DataAreaPackageScanner, @unchecked Sendable {
+            private let lock = NSLock()
+            private var onUpdate: (@Sendable (DataAreaDiscovery) -> Void)?
+            private var started = false
+
+            var isStarted: Bool { lock.withLock { started } }
+            func scan() -> DataAreaDiscovery { DataAreaDiscovery() }
+            func start(onUpdate: @escaping @Sendable (DataAreaDiscovery) -> Void, onDelta _: @escaping @Sendable (DataAreaDelta) -> Void) {
+                lock.withLock {
+                    self.onUpdate = onUpdate
+                    started = true
+                }
+            }
+
+            func triggerScan() {}
+            func stop() { lock.withLock { onUpdate = nil } }
+            func arrive(_ discovery: DataAreaDiscovery) { lock.withLock { onUpdate }?(discovery) }
+        }
+
+        /// A device with its data in iCloud (a folder of the test), the app not running.
+        @MainActor
+        static func withDevice(_ label: String, _ body: @MainActor (Device) async throws -> Void) async throws {
+            let originalPrepare = ConversationManager.prepareDataAreaAtLaunch
+            let originalScanner = ConversationManager.makePackageScanner
+            let device = try Device(label)
+            await device.quit()
+            @MainActor func end() async {
+                ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+                ChatSelection.shared.select(.none)
+                await mainTurns()
+                await device.finish()
+                ConversationManager.prepareDataAreaAtLaunch = originalPrepare
+                ConversationManager.makePackageScanner = originalScanner
+            }
+            do { try await body(device) } catch {
+                await end()
+                throw error
+            }
+            await end()
+        }
+
+        /// The process starts, in front or behind: it opens the data and lists nothing yet.
+        @MainActor
+        static func startProcess(_ d: Device) async throws {
+            let (sandbox, group) = (d.sandbox, d.group)
+            FDConvDataArea.directoriesProvider = { sandbox.directories }
+            FDConvDataArea.versionProviderFactory = { FakeVersionProvider() }
+            FDConvDataArea.fileProviderContainerURLProvider = { group }
+            ConversationManager.fileProviderContainerURLProvider = { group }
+            FDConvDataArea.environmentProvider = { sandbox.environment(iCloud: true, syncEnabled: $0) }
+            FDConvSession.packageRootSource = .init(resolve: { try FDConvDataArea.conversationsRoot() }, state: { FDConvDataArea.rootState() })
+            let opened = try await DataAreaQueue.shared.perform { try FDConvDataArea.reopen(post: false) }
+            sandbox.track(opened.area)
+            d.area = opened.area
+            #expect(opened.area.kind == .iCloud)
+        }
+
+        /// The app's launch lists its conversations, up to where it waits for iCloud's listing.
+        @MainActor
+        static func listConversations() async throws -> LateListing {
+            let listing = LateListing()
+            ConversationManager.makePackageScanner = { _ in listing }
+            ConversationManager.listConversationFilesAtLaunch()
+            try await ConvTest.waitUntil(timeout: .seconds(15)) { listing.isStarted }
+            await mainTurns()
+            return listing
+        }
+
+        static func disk(_ area: any DataArea) -> DataAreaDiscovery {
+            LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL)
+        }
+
+        /// iCloud's listing arrives with what is on disk, and the list takes it.
+        @MainActor
+        static func arrive(_ listing: LateListing, _ d: Device) async {
+            listing.arrive(disk(d.area))
+            await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
+            await ConversationManager.shared.conversationFilesListed()
+            await mainTurns()
+        }
+
+        @MainActor
+        static func write(_ title: String, ms: Int64 = F.creationMs, _ d: Device) throws -> String {
+            let id = F.newId()
+            try ConversationIndexTests.writeConversation(id: id, title: title, messages: [("u1", "user", "question"), ("a1", "assistant", "answer")], creationMs: ms, root: d.area.conversationsURL)
+            return id
+        }
+
+        enum Before: String, Sendable { case interruptedBuild, emptiedInBackground, finishedBuild }
+
+        /// The app is opened, one conversation on disk, before iCloud has listed anything; what the person sees then.
+        @MainActor
+        static func openBeforeICloudListed(after before: Before) async throws {
+            try await withDevice("list-\(before.rawValue)") { d in
+                let manager = ConversationManager.shared
+                try await startProcess(d)
+                let id = try write("Here", d)
+                let first = try await listConversations()
+                #expect(manager.isListingConversationFiles, "the very first launch says it is loading")
+                if before != .interruptedBuild {
+                    await arrive(first, d)
+                    #expect(manager.conversations.value[id] != nil && !manager.isListingConversationFiles)
+                }
+                await d.quit()
+                await mainTurns()
+
+                if before == .emptiedInBackground {
+                    // The app was updated, and iOS starts it behind for a refresh before the person opens it.
+                    try await startProcess(d)
+                    var database: OpaquePointer?
+                    #expect(sqlite3_open_v2(ConversationIndex.defaultFileURL(for: d.area).path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+                    #expect(sqlite3_exec(database, "PRAGMA user_version = \(ConversationIndex.currentSchemaVersion - 1);", nil, nil, nil) == SQLITE_OK)
+                    sqlite3_close_v2(database)
+                    let performer = LiveBackgroundSyncPerformer(carryOutChangesFromFiles: { _ in })
+                    let result = await performer.performRefreshPass(configuration: .init(), isCancelled: { false })
+                    #expect(result.skippedNeedsFullRebuild, "\(result)")
+                    await d.quit()
+                    await mainTurns()
+                }
+
+                try await startProcess(d)
+                manager.scanAll()
+                let sidebar = ConversationSelectionView()
+                ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = true
+                let listing = try await listConversations()
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { !manager.isListingConversationFiles }
+                try await Task.sleep(for: .milliseconds(500))
+                await DataAreaQueue.drainAllQueues()
+                await mainTurns()
+                ConversationSelectionView.autoCreatesInitialConversationWhenEmpty = false
+                let isLoading = manager.isListingConversationFiles
+                let titles = manager.conversations.value.values.map(\.title)
+                let packages = disk(d.area).packages.count
+                FDConv.report("opened before iCloud listed, after \(before.rawValue): says it is loading \(isLoading); list \(titles); conversations on disk \(packages)")
+                if before == .finishedBuild {
+                    #expect(titles == ["Here"] && !isLoading, "\(titles), loading: \(isLoading)")
+                } else {
+                    #expect(isLoading, "the list is given as whole: \(titles)")
+                }
+                #expect(packages == 1, "conversations on disk: \(packages), one was there; list: \(titles)")
+                withExtendedLifetime(sidebar) {}
+
+                await arrive(listing, d)
+                let after = manager.conversations.value.values.map(\.title)
+                FDConv.report("and once iCloud listed: \(after)")
+                #expect(manager.conversations.value[id] != nil, "control: there once iCloud has listed: \(after)")
+            }
+        }
+
+        // Today: it does not say it is loading, the list is given as whole without "Here", and an empty conversation is made on disk.
+        @Test @MainActor
+        func `after a first listing that was interrupted the app says it is loading and makes no empty conversation`() async throws {
+            try await Self.openBeforeICloudListed(after: .interruptedBuild)
+        }
+
+        // Today: the same, after a background refresh emptied the outdated index.
+        @Test @MainActor
+        func `after an update and a background refresh the app says it is loading and makes no empty conversation`() async throws {
+            try await Self.openBeforeICloudListed(after: .emptiedInBackground)
+        }
+
+        @Test @MainActor
+        func `control: after a finished first listing the app shows its conversations at once`() async throws {
+            try await Self.openBeforeICloudListed(after: .finishedBuild)
+        }
+
+        /// A conversation from another device is on disk when iOS starts the app behind for a refresh, and the person opens
+        /// the app while the refresh begins (or there is no refresh, for the control).
+        @MainActor
+        static func openDuringRefresh(_ name: String, refreshes: Bool) async throws {
+            try await withDevice("refresh") { d in
+                let manager = ConversationManager.shared
+                try await startProcess(d)
+                let here = try write("Here", d)
+                let first = try await listConversations()
+                await arrive(first, d)
+                #expect(manager.conversations.value[here] != nil)
+                await d.quit()
+                await mainTurns()
+
+                try await startProcess(d)
+                manager.scanAll()
+                let new = try write("From the other device", ms: F.creationMs + 60000, d)
+                let listing: LateListing
+                if refreshes {
+                    let late = LateListing()
+                    ConversationManager.makePackageScanner = { _ in late }
+                    let opened = DataAreaNotes<String>()
+                    // The pass found no list to use and has opened the index itself: now the launch reads the index.
+                    let performer = LiveBackgroundSyncPerformer(carryOutChangesFromFiles: { _ in })
+                    let result = await performer.performRefreshPass(configuration: .init()) {
+                        let queue = String(cString: __dispatch_queue_get_label(nil))
+                        guard queue.hasPrefix("wiki.qaq.flowdown.index."), opened.all.isEmpty, ConversationManager.shared.files.activeReconciler == nil else { return false }
+                        opened.add(queue)
+                        DispatchQueue.main.async { ConversationManager.listConversationFilesAtLaunch() }
+                        let deadline = Date().addingTimeInterval(10)
+                        while !late.isStarted, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+                        return false
+                    }
+                    FDConv.report("\(name): the app opened during the refresh: \(!opened.all.isEmpty); conversations the refresh read: \(result.parsedCount)")
+                    // With a refresh that uses no index of its own the launch comes after it.
+                    if opened.all.isEmpty { ConversationManager.listConversationFilesAtLaunch() }
+                    try await ConvTest.waitUntil(timeout: .seconds(15)) { late.isStarted }
+                    listing = late
+                } else {
+                    listing = try await listConversations()
+                }
+                await mainTurns()
+                await arrive(listing, d)
+                try? await ConvTest.waitUntil(timeout: .seconds(3)) { manager.conversations.value[new] != nil }
+                let titles = manager.conversations.value.values.map(\.title)
+                let isIndexed = (try? manager.files.activeIndex?.entry(id: new)) != nil
+                FDConv.report("\(name): once iCloud listed, the list is \(titles); the new one is in the index: \(isIndexed)")
+                #expect(manager.conversations.value[here] != nil)
+                #expect(manager.conversations.value[new] != nil, "the list is \(titles); the new one is in the index: \(isIndexed)")
+
+                await d.quit()
+                await mainTurns()
+                try await startProcess(d)
+                _ = try await listConversations()
+                let later = manager.conversations.value.values.map(\.title)
+                FDConv.report("\(name): after another start the list is \(later)")
+                #expect(manager.conversations.value[new] != nil, "control: there after another start: \(later)")
+            }
+        }
+
+        // Today: the list is only ["Here"]; the new conversation is in the index and appears after the next start.
+        @Test @MainActor
+        func `a conversation a background refresh found while the app was being opened is in the list`() async throws {
+            try await Self.openDuringRefresh("opened during a refresh", refreshes: true)
+        }
+
+        @Test @MainActor
+        func `control: a conversation from another device is in the list when there was no refresh`() async throws {
+            try await Self.openDuringRefresh("control, no refresh", refreshes: false)
+        }
+    #endif
+
+    // MARK: An Older Offline Rename
+
+    /// Renamed here offline at 10:00 and made a favourite, renamed on another device at `otherAt`; then its package arrives.
+    static func applyOfflineRename(_ name: String, otherAt offset: Int64) throws -> ConversationInfo {
+        var info = ConversationInfo()
+        try DataAreaSandbox.with("rename") { sandbox in
+            let area = try ConvArea.iCloudArea(sandbox, downloads: DataAreaNotes<String>())
+            let root = area.conversationsURL
+            let id = F.newId()
+            let here = F.creationMs + 7_200_000
+            let package = try ConversationIndexTests.writeConversation(id: id, title: "First name", messages: [("u1", "user", "question")], creationMs: F.creationMs, root: root)
+            let clock = ConvArea.Clock(here + offset)
+            let other = try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root, now: { clock.date })
+            try other.describe(ConversationInfo(title: "Name from the other device"))
+            try other.synchronize()
+            other.close()
+
+            let path = try #require(FDConvStore.relativePath(ofPackage: package, root: root))
+            let file = PendingConversationEdits.fileURL(root: root)
+            try PendingConversationEdits.record(
+                PendingConversationEdit(conversationId: id, packagePath: path, creationMs: F.creationMs, info: ConversationInfo(title: "Name from here", isFavorite: true), updatedAtMs: here),
+                in: file,
+            )
+            try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: path, root: root)
+            info = ConversationInfo(contents: try ConvArea.contents(package))
+            let waiting = PendingConversationEdits.all(in: file).count
+            FDConv.report("\(name): the title is \"\(info.title ?? "nil")\", favourite \(info.isFavorite ?? false), edits still waiting \(waiting)")
+            #expect(waiting == 0, "the offline edit is done with")
+            #expect(info.isFavorite == true, "control: what only this device changed is applied")
+        }
+        return info
+    }
+
+    // Today: "Name from here", the older of the two.
+    @Test
+    func `a newer name from another device stays when an older offline rename is applied`() throws {
+        let info = try Self.applyOfflineRename("offline rename, an hour older", otherAt: 3_600_000)
+        #expect(info.title == "Name from the other device", "the title is \"\(info.title ?? "nil")\"")
+    }
+
+    @Test
+    func `control: an offline rename newer than the other device's is applied`() throws {
+        let info = try Self.applyOfflineRename("control, an hour newer", otherAt: -3_600_000)
+        #expect(info.title == "Name from here", "the title is \"\(info.title ?? "nil")\"")
+    }
+}

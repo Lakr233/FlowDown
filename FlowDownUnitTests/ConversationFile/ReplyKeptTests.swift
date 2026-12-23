@@ -1,0 +1,489 @@
+@testable import ChatClientKit
+import Combine
+@preconcurrency @testable import FlowDown
+import Foundation
+import KWWKAgent
+import KWWKAI
+import OrderedCollections
+@testable import Storage
+import class Storage.Attachment
+import Testing
+import UIKit
+
+/// Messages and replies that must not get lost: tools that share an id, a full disk, a stop while an attachment is stored.
+@Suite(.serialized, .globalAppState)
+struct ReplyKeptTests {
+    init() async throws { try await FlowDownTestContext.shared.ensureBootstrappedEnvironment() }
+
+    typealias S = FDConvSessionTests
+    typealias Script = FDConvSessionTests.Script
+    typealias Call = FDConvSessionTests.Call
+    typealias Streaming = FDConvStreamingTests
+    typealias F = DataAreaFixtures
+
+    @MainActor
+    static func nextMainTurn() async {
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    }
+
+    /// Waits until the store has written, or given up on, what it was handed, and has read its file again if it had to.
+    @MainActor
+    static func quiet(_ store: FDConvStore) async throws {
+        try await ConvTest.waitUntil(timeout: .seconds(15)) { !store.hasAsyncWritesInFlight }
+        for _ in 0 ..< 3 {
+            try await DataAreaQueue.conversation(store.conversationId).perform {}
+            await nextMainTurn()
+        }
+        try await Task.sleep(for: .milliseconds(300))
+    }
+
+    // MARK: Tool Calls That Share an Id
+
+    static let tea = #"{"query":"tea"}"#
+    static let milk = #"{"query":"milk"}"#
+
+    /// A send answered with `rounds` of tool calls and then "Both found.", which is on screen before it ends.
+    @MainActor
+    static func lookUpBoth(_ name: String, rounds: [[Call]], greets: Bool) async throws {
+        let answer = Script.Reply.held([Script.chunk(["role": "assistant", "content": "Both found."])], then: [Script.chunk([:], finish: "stop"), Script.done])
+        let greeting: [Script.Reply] = greets ? [.stream(Script.text("Hi."))] : []
+        let script = Script(greeting + rounds.map { .stream(Script.calls($0)) } + [answer, .stream(Script.text("Welcome."))])
+        try await S.run(tools: [PromptCacheTools.lookup], script: script) { h in
+            if greets { try await h.sendAndWait("Hello.", tools: true) }
+            let finished = h.send("Look up both.", tools: true)
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { h.rows.last == "assistant Both found." }
+            let streaming = h.rows
+            h.script.release()
+            try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+
+            let expected = (greets ? ["user Hello.", "assistant Hi."] : []) + ["user Look up both.", "toolHint ", "toolHint ", "assistant Both found."]
+            let ended = h.rows
+            FDConv.report("\(name): while it streams \(streaming); once it ended \(ended)")
+            #expect(ended == expected, "while it streamed: \(streaming); once it ended: \(ended)")
+            let counts = Dictionary(grouping: h.store.tree.entries.map(\.id)) { $0 }.mapValues(\.count).filter { $0.value > 1 }
+            #expect(counts.isEmpty, "record ids written more than once: \(counts)")
+            if rounds.count > 1 {
+                let results = h.session.messages.filter { $0.role == .toolHint }.map(\.toolStatus.message)
+                #expect(results == ["Result for tea.", "Result for milk."], "\(results)")
+            }
+            await h.reopen()
+            #expect(h.rows == expected, "opened again: \(h.rows)")
+
+            try await h.sendAndWait("Thanks.", tools: true)
+            let body = String(decoding: h.script.bodies.last ?? Data(), as: UTF8.self)
+            let sent = ["Look up both.", "Both found.", "Thanks."].filter(body.contains)
+            FDConv.report("\(name): of the three texts, the next request holds \(sent)")
+            #expect(sent == ["Look up both.", "Both found.", "Thanks."], "the next request holds only \(sent)")
+        }
+    }
+
+    // Today: only "user Look up both." is left; the tool rows and the answer are gone.
+    @Test @MainActor
+    func `the answer stays after two rounds of tools whose calls share an id`() async throws {
+        try await Self.lookUpBoth("two rounds, one id", rounds: [[Call("call_0", "lookup", Self.tea)], [Call("call_0", "lookup", Self.milk)]], greets: false)
+    }
+
+    @Test @MainActor
+    func `control: the answer stays after two rounds of tools with ids of their own`() async throws {
+        try await Self.lookUpBoth("control, two rounds", rounds: [[Call("call_0", "lookup", Self.tea)], [Call("call_1", "lookup", Self.milk)]], greets: false)
+    }
+
+    // Today: only "assistant Both found." is left; the question and everything before it are gone.
+    @Test @MainActor
+    func `the conversation stays after one reply that calls two tools with the same id`() async throws {
+        try await Self.lookUpBoth("one reply, one id twice", rounds: [[Call("call_0", "lookup", Self.tea), Call("call_0", "lookup", Self.milk)]], greets: true)
+    }
+
+    @Test @MainActor
+    func `control: the conversation stays after one reply that calls two tools with ids of their own`() async throws {
+        try await Self.lookUpBoth("control, one reply", rounds: [[Call("call_0", "lookup", Self.tea), Call("call_1", "lookup", Self.milk)]], greets: true)
+    }
+
+    // MARK: A Write That Fails
+
+    /// Makes the next file writes of one conversation fail as on a full disk (`FDConvStore.beforeAsyncFileWrite`).
+    final class WriteFaults: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining = 0
+        private var attempts: [String] = []
+
+        func fail(next count: Int) { lock.withLock { remaining = count } }
+        func stop() { fail(next: 0) }
+        var log: [String] { lock.withLock { attempts } }
+
+        fileprivate func check(_ attempt: Int) throws {
+            let fails = lock.withLock { () -> Bool in
+                let fails = remaining > 0
+                if fails { remaining -= 1 }
+                attempts.append("attempt \(attempt) \(fails ? "failed" : "written")")
+                return fails
+            }
+            if fails { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+    }
+
+    @MainActor
+    static func withWriteFaults(_ conversationId: String, _ body: @MainActor (WriteFaults) async throws -> Void) async throws {
+        let faults = WriteFaults()
+        let id = conversationId.lowercased()
+        let original = FDConvStore.beforeAsyncFileWrite
+        FDConvStore.beforeAsyncFileWrite = { conversation, attempt in
+            if conversation.lowercased() == id { try faults.check(attempt) }
+        }
+        defer { FDConvStore.beforeAsyncFileWrite = original }
+        try await body(faults)
+    }
+
+    /// The second reply of a conversation is written while every write fails (or none does, for the control).
+    @MainActor
+    static func finishReply(_ name: String, onFullDisk: Bool) async throws {
+        try await Streaming.withDraftOnEveryUpdate {
+            try await S.run(script: Script([.stream(Script.text("Hi.")), .held(Streaming.partial, then: Streaming.rest)])) { h in
+                try await h.sendAndWait("Hello.")
+                try await withWriteFaults(h.conversation.id) { faults in
+                    let finished = h.send("Tell me.")
+                    try await Streaming.waitForPartial(h)
+                    try await h.settle()
+                    let earlierDraft = h.store.readReplyDraft().map { FDConvDisplayRows.texts($0.reply.content) }
+                    #expect(earlierDraft == "Partial", "the draft is there while the reply streams")
+                    let shown = DataAreaNotes<String>()
+                    let watching = h.session.messagesDidChange.sink { rows, _ in shown.add(rows.last?.document ?? "") }
+                    defer { watching.cancel() }
+
+                    if onFullDisk { faults.fail(next: .max) }
+                    h.script.release()
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                    try await quiet(h.store)
+
+                    let rows = h.rows
+                    let draft = h.store.readReplyDraft().map { FDConvDisplayRows.texts($0.reply.content) }
+                    let wasShown = shown.all.contains("Partial answer.")
+                    FDConv.report("\(name): \(faults.log); the whole reply was on screen: \(wasShown); then rows \(rows), draft \(draft ?? "none")")
+                    #expect(wasShown, "the whole reply was on screen at its end")
+                    #expect(rows.contains("assistant Partial answer.") || draft == "Partial answer.", "rows: \(rows); draft: \(draft ?? "none"); writes: \(faults.log)")
+                    if onFullDisk {
+                        let notices = h.session.messages.compactMap { ReplyErrorDocument.description(in: $0.document) }
+                        #expect(!notices.isEmpty, "nothing in the conversation says the reply was not saved: \(rows)")
+                    }
+
+                    faults.stop()
+                    await h.reopen()
+                    #expect(h.rows == ["user Hello.", "assistant Hi.", "user Tell me.", "assistant Partial answer."], "opened again: \(h.rows)")
+                }
+            }
+        }
+    }
+
+    // Today: the rows end at "user Tell me.", there is no draft and no error row, and it is the same opened again.
+    @Test @MainActor
+    func `a finished reply that cannot be written is not lost, and the conversation says so`() async throws {
+        try await Self.finishReply("reply on a full disk", onFullDisk: true)
+    }
+
+    @Test @MainActor
+    func `control: a finished reply that can be written stays`() async throws {
+        try await Self.finishReply("control, reply", onFullDisk: false)
+    }
+
+    /// A send with tools whose first record (the system record) cannot be written twice, or can; the disk is fine again
+    /// before the reply ends.
+    @MainActor
+    static func finishReplyAfterFault(_ name: String, faulty: Bool) async throws {
+        try await Streaming.withDraftOnEveryUpdate {
+            let script = Script([.held(Streaming.partial, then: Streaming.rest), .stream(Script.text("Yes."))])
+            try await S.run(tools: [PromptCacheTools.lookup], script: script) { h in
+                try await h.settle()
+                try await withWriteFaults(h.conversation.id) { faults in
+                    if faulty { faults.fail(next: 2) }
+                    let finished = h.send("Tell me.", tools: true)
+                    try await Streaming.waitForPartial(h)
+                    try await quiet(h.store)
+                    let midway = h.records
+                    let log = faults.log
+                    #expect(log == (faulty ? ["attempt 1 failed", "attempt 2 failed"] : ["attempt 1 written"]), "one record was written before the reply, the system record: \(log)")
+
+                    h.script.release()
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                    try await quiet(h.store)
+                    let records = h.records
+                    let reply = "assistant stop thinking[Let me think.] Partial answer."
+                    let draft = h.store.readReplyDraft().map { FDConvDisplayRows.texts($0.reply.content) }
+                    FDConv.report("\(name): records mid-reply \(midway); at its end \(records), draft \(draft ?? "none"); writes \(faults.log)")
+                    #expect(records.contains(reply), "records: \(records); draft: \(draft ?? "none"); writes: \(faults.log)")
+                    if !faulty { #expect(records == ["user Tell me.", "system", reply], "\(records)") }
+
+                    // The disk is fine: the next message and its reply are written.
+                    try await h.sendAndWait("Still there?", tools: true)
+                    try await quiet(h.store)
+                    await h.reopen()
+                    #expect(h.rows.suffix(2) == ["user Still there?", "assistant Yes."], "\(h.rows)")
+                    #expect(h.rows.contains("assistant Partial answer."), "opened again: \(h.rows)")
+                }
+            }
+        }
+    }
+
+    // Today: records are only "user Tell me."; the reply is in neither the file nor the draft, though the disk works again.
+    @Test @MainActor
+    func `a reply is not lost when only an earlier record of its turn could not be written`() async throws {
+        try await Self.finishReplyAfterFault("fault at the start of the turn", faulty: true)
+    }
+
+    @Test @MainActor
+    func `control: a reply stays when every record of its turn is written`() async throws {
+        try await Self.finishReplyAfterFault("control, start of the turn", faulty: false)
+    }
+
+    /// Two records appended one under the other below a conversation's history, the first of which cannot be written.
+    @MainActor
+    static func appendTwo(_ name: String, faulty: Bool) async throws {
+        try await DataAreaSandbox.withAsync("history") { sandbox in
+            let root = try ConvArea.area(sandbox).conversationsURL
+            let id = F.newId()
+            try ConversationIndexTests.writeConversation(id: id, messages: [("u1", "user", "Old question"), ("a1", "assistant", "Old answer")], creationMs: F.creationMs, root: root)
+            let store = try await DataAreaQueue.conversation(id).perform { try FDConvStore.open(conversationId: id, creation: ConvArea.creation(), root: root) }
+            #expect(store.tree.activePath.map(\.id) == ["u1", "a1"])
+            try await withWriteFaults(id) { faults in
+                if faulty { faults.fail(next: 2) }
+                try store.append(.init(id: "first", parentId: "a1", body: ConvArea.user("first", parent: nil, ms: 0, text: "First").body), keepingLastLineOnActiveBranch: false)
+                try store.append(.init(id: "second", parentId: "first", body: ConvArea.user("second", parent: nil, ms: 0, text: "Second").body), keepingLastLineOnActiveBranch: false)
+                try await quiet(store)
+                let path = store.tree.activePath.map(\.id)
+                FDConv.report("\(name): active path \(path), writes \(faults.log)")
+                #expect(path.starts(with: ["u1", "a1"]), "the conversation is now \(path); writes: \(faults.log)")
+            }
+        }
+    }
+
+    // Today: the active path is ["second"]; the old question and answer are not in the conversation any more.
+    @Test @MainActor
+    func `the history stays when a record is written whose parent could not be`() async throws {
+        try await Self.appendTwo("parent not written", faulty: true)
+    }
+
+    @Test @MainActor
+    func `control: the history stays when both records are written`() async throws {
+        try await Self.appendTwo("control, both written", faulty: false)
+    }
+
+    enum Ending { case error, stop }
+
+    /// A reply that breaks off (an error, or Stop) after an earlier exchange; its half cannot be written, what follows can.
+    @MainActor
+    static func breakOff(_ name: String, _ ending: Ending, faulty: Bool) async throws {
+        struct Broken: LocalizedError { var errorDescription: String? { "The run broke." } }
+        final class Running: @unchecked Sendable {
+            var agent: Agent?
+            var task: Task<Void, Error>?
+        }
+        let half = Script.Reply.held([Script.chunk(["role": "assistant", "content": "Hello"])], then: [Script.chunk([:], finish: "stop"), Script.done])
+        try await S.run(script: Script([.stream(Script.text("Hi.")), half])) { h in
+            try await h.sendAndWait("Hello.")
+            try await h.settle()
+            try await withWriteFaults(h.conversation.id) { faults in
+                @MainActor func waitForHalf() async throws {
+                    try await ConvTest.waitUntil(timeout: .seconds(30)) { h.session.messages.contains { $0.role == .assistant && $0.document == "Hello" } }
+                }
+                let running = Running()
+                let original = FDConvSession.runAgent
+                defer { FDConvSession.runAgent = original }
+                if ending == .error {
+                    FDConvSession.runAgent = { agent in
+                        running.agent = agent
+                        running.task = Task { try await agent.continue() }
+                        try await waitForHalf()
+                        if faulty { faults.fail(next: 2) }
+                        throw Broken()
+                    }
+                }
+                let finished = h.send("Say hello.")
+                if ending == .stop {
+                    try await waitForHalf()
+                    if faulty { faults.fail(next: 2) }
+                    h.session.cancelCurrentTask {}
+                }
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { finished.value }
+                running.agent?.abort()
+                h.script.release()
+                _ = await running.task?.result
+                try await quiet(h.store)
+
+                let rows = h.rows
+                FDConv.report("\(name): rows \(rows), writes \(faults.log)")
+                #expect(rows.starts(with: ["user Hello.", "assistant Hi.", "user Say hello."]), "rows: \(rows); writes: \(faults.log)")
+                await h.reopen()
+                #expect(h.rows.starts(with: ["user Hello.", "assistant Hi.", "user Say hello."]), "opened again: \(h.rows)")
+            }
+        }
+    }
+
+    // Today: only the error row is left.
+    @Test @MainActor
+    func `the conversation stays when a reply breaks off with an error and its half cannot be written`() async throws {
+        try await Self.breakOff("error, half not written", .error, faulty: true)
+    }
+
+    @Test @MainActor
+    func `control: the conversation stays when a reply breaks off with an error`() async throws {
+        try await Self.breakOff("control, error", .error, faulty: false)
+    }
+
+    // Today: only "User cancelled the operation." is left.
+    @Test @MainActor
+    func `the conversation stays when a reply is stopped and its half cannot be written`() async throws {
+        try await Self.breakOff("stop, half not written", .stop, faulty: true)
+    }
+
+    @Test @MainActor
+    func `control: the conversation stays when a reply is stopped`() async throws {
+        try await Self.breakOff("control, stop", .stop, faulty: false)
+    }
+
+    // MARK: Stop While an Attachment Is Being Stored
+
+    /// Runs `action` on the main thread while the first file of the next message is being stored.
+    @MainActor
+    static func whileStoring(_ action: @escaping @MainActor @Sendable () -> Void) -> ConvTest.Flag {
+        let ran = ConvTest.Flag()
+        DataAreaFiles.accessProbe = { url in
+            guard url.pathComponents.contains(ConversationFileFormat.attachmentsDirectoryName) else { return }
+            DataAreaFiles.accessProbe = nil
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    ran.value = true
+                    action()
+                }
+            }
+        }
+        return ran
+    }
+
+    /// The composer of a conversation, emptied as a send empties it, and the file probe put back after.
+    @MainActor
+    static func withEmptyComposer(_ h: S.Harness, _ body: @MainActor () async throws -> Void) async throws {
+        let id = h.conversation.id
+        let probe = DataAreaFiles.accessProbe
+        ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+        defer {
+            DataAreaFiles.accessProbe = probe
+            ConversationManager.shared.setRichEditorObject(identifier: id, nil)
+        }
+        try await body()
+    }
+
+    /// Where a message with one image is: in the conversation, or back in the composer.
+    @MainActor
+    static func whereabouts(_ h: S.Harness, _ text: String) async -> (inConversation: Bool, inComposer: Bool, description: String) {
+        func look() -> (Bool, Bool) {
+            let object = ConversationManager.shared.getRichEditorObject(identifier: h.conversation.id)
+            return (h.records.contains("user \(text) +1 image"), object?.text == text && object?.attachments.count == 1)
+        }
+        // The composer is filled again a main turn later.
+        try? await ConvTest.waitUntil(timeout: .seconds(2)) { look() != (false, false) }
+        let (inConversation, inComposer) = look()
+        let object = ConversationManager.shared.getRichEditorObject(identifier: h.conversation.id)
+        let composer = object.map { "\"\($0.text)\" with \($0.attachments.count) attachments" } ?? "nothing"
+        return (inConversation, inComposer, "rows: \(h.rows); records: \(h.records); composer: \(composer)")
+    }
+
+    // Today: rows and records are only "User cancelled the operation."; the composer holds nothing.
+    @Test @MainActor
+    func `a message stopped while its picture is being stored is not lost`() async throws {
+        try await S.run(script: Script([])) { h in
+            try await Self.withEmptyComposer(h) {
+                let stopped = Self.whileStoring { h.session.cancelCurrentTask {} }
+                try await h.sendAndWait("Look.", attachments: [ConvTest.imageAttachment()])
+                #expect(stopped.value, "stopped while the picture was being stored")
+                let found = await Self.whereabouts(h, "Look.")
+                FDConv.report("stop while storing: \(found.description)")
+                #expect(found.inConversation || found.inComposer, "\(found.description)")
+            }
+        }
+    }
+
+    @Test @MainActor
+    func `control: a message whose picture is stored without a stop is in the conversation`() async throws {
+        try await S.run(script: Script([.stream(Script.text("Nice."))])) { h in
+            try await Self.withEmptyComposer(h) {
+                let seen = Self.whileStoring {}
+                try await h.sendAndWait("Look.", attachments: [ConvTest.imageAttachment()])
+                #expect(seen.value)
+                #expect(h.records == ["user Look. +1 image", "assistant stop Nice."], "\(h.records)")
+            }
+        }
+    }
+
+    // Today: "Look." is in neither place; only the hint, "Second." and its reply are there.
+    @Test @MainActor
+    func `a message is not lost when another is sent while its picture is being stored`() async throws {
+        try await S.run(script: Script([.stream(Script.text("Second reply."))])) { h in
+            try await Self.withEmptyComposer(h) {
+                final class Second: @unchecked Sendable { var finished: ConvTest.Flag? }
+                let second = Second()
+                let sent = Self.whileStoring { second.finished = h.send("Second.") }
+                let first = h.send("Look.", attachments: [ConvTest.imageAttachment()])
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { first.value && second.finished?.value == true }
+                #expect(sent.value)
+                #expect(h.records.suffix(2) == ["user Second.", "assistant stop Second reply."], "\(h.records)")
+                let found = await Self.whereabouts(h, "Look.")
+                FDConv.report("second send while storing: \(found.description)")
+                #expect(found.inConversation || found.inComposer, "\(found.description)")
+            }
+        }
+    }
+
+    /// Redo (Edit) of the first of two questions, sent with a picture, stopped while the picture is stored or not.
+    @MainActor
+    static func redo(_ name: String, stops: Bool) async throws {
+        let script = Script([.stream(Script.text("First.")), .stream(Script.text("Second.")), .stream(Script.text("Third.")), .stream(Script.text("Fourth."))])
+        try await S.run(script: script) { h in
+            try await withEmptyComposer(h) {
+                try await h.sendAndWait("Hello.")
+                try await h.sendAndWait("Question.")
+                let old = h.rows
+                #expect(old == ["user Hello.", "assistant First.", "user Question.", "assistant Second."], "\(old)")
+                let hello = try #require(h.session.messages.first { S.describe($0) == "user Hello." })
+                h.session.noteResending(hello.objectId)
+                h.session.deleteCurrentAndAfter(messageIdentifier: hello.objectId)
+                try await ConvTest.waitUntil { h.rows.isEmpty }
+
+                let reached = whileStoring { if stops { h.session.cancelCurrentTask {} } }
+                try await h.sendAndWait("Edited.", attachments: [ConvTest.imageAttachment()])
+                #expect(reached.value)
+                let found = await whereabouts(h, "Edited.")
+                let kept = h.store.tree.entries.filter { !$0.isErased }.map(S.describe)
+                FDConv.report("\(name): \(found.description); in the file: \(kept)")
+                #expect(found.inConversation || found.inComposer, "the edited message is gone. \(found.description)")
+                #expect(found.inConversation || h.rows.starts(with: old), "the old messages are hidden. rows: \(h.rows); still in the file: \(kept)")
+
+                ConversationManager.shared.setRichEditorObject(identifier: h.conversation.id, nil)
+                try await h.sendAndWait("Next.")
+                let versions = h.session.messages.flatMap { h.session.previousVersions(of: $0).map(\.document) }
+                FDConv.report("\(name), after the next message: rows \(h.rows), previous versions offered \(versions)")
+                #expect(found.inConversation || h.rows.starts(with: old) || !versions.isEmpty, "no way back to the old messages. rows: \(h.rows); previous versions offered: \(versions)")
+            }
+        }
+    }
+
+    // Today: only "User cancelled the operation." is shown; the edited message is gone, the four old rows are hidden, and no version switcher brings them back.
+    @Test @MainActor
+    func `an edited message stopped while its picture is being stored is not lost and does not hide the old messages`() async throws {
+        try await Self.redo("redo stopped while storing", stops: true)
+    }
+
+    @Test @MainActor
+    func `control: an edited message with a picture is sent beside the old one`() async throws {
+        try await Self.redo("control, redo", stops: false)
+    }
+
+    // MARK: The Longest Reply
+
+    // Today: 300 s for both, against 900 s.
+    @Test
+    func `a reply may stream as long as the app allows elsewhere`() {
+        let configuration = KWWKPerRequestHTTPClient.configuration()
+        let limits = [configuration.timeoutIntervalForRequest, configuration.timeoutIntervalForResource]
+        FDConv.report("timeouts: request \(limits[0]), resource \(limits[1]), ModelManager.streamingTimeout \(ModelManager.streamingTimeout)")
+        #expect(limits == [ModelManager.streamingTimeout, ModelManager.streamingTimeout], "request and resource: \(limits)")
+    }
+}
