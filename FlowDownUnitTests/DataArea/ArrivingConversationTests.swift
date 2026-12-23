@@ -280,6 +280,47 @@ struct ArrivingConversationTests {
         try await Self.typeWhileArriving("control, typing", inPending: false)
     }
 
+    /// The photo's data comes only after the conversation it was dropped in has arrived and has its own id.
+    @Test(arguments: [true, false]) @MainActor
+    func `a photo dropped while a conversation downloads is in its composer when both have arrived`(staysOpen: Bool) async throws {
+        try await Self.withPending("photo") { pending in
+            let manager = ConversationManager.shared
+            let main = MainController()
+            main.hasScheduledWelcome = true
+            try await withAsyncWindow(root: main) { _, _ in
+                @MainActor func open(_ id: Conversation.ID) async throws {
+                    ChatSelection.shared.select(id)
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { main.chatView.conversationIdentifier == id }
+                    await Self.nextMainTurn()
+                }
+                try await open(pending.id)
+                let editor = main.chatView.editor
+                let photo = UnsentContentTests.LateItem()
+                try await UnsentContentTests.drop([photo], in: editor)
+                if !staysOpen { try await open(pending.hereId) }
+
+                try await pending.arrive()
+                if staysOpen {
+                    try await ConvTest.waitUntil(timeout: .seconds(10)) { main.chatView.conversationIdentifier == pending.realId }
+                    await Self.nextMainTurn()
+                    #expect(editor.attachmentsBar.loadingIDs.count == 1, "the photo still loads in the conversation that arrived")
+                }
+                try photo.arrive(#require(ModelManager.testImage.pngData()))
+                try? await ConvTest.waitUntil(timeout: .seconds(10)) {
+                    !editor.attachmentsBar.attachments.isEmpty || manager.getRichEditorObject(identifier: pending.realId)?.attachments.isEmpty == false
+                }
+                await editor.importQueue.waitUntilIdle()
+                await Self.nextMainTurn()
+                if !staysOpen {
+                    #expect(editor.attachmentsBar.attachments.isEmpty, "the photo is in the other conversation")
+                    try await open(pending.realId)
+                }
+                #expect(editor.attachmentsBar.attachments.count == 1)
+                #expect(editor.attachmentsBar.loadingIDs.isEmpty)
+            }
+        }
+    }
+
     @Test @MainActor
     func `a rename confirmed just after a conversation arrived is applied`() async throws {
         try await Self.withPending("rename") { pending in

@@ -115,7 +115,7 @@ struct UnsentContentTests {
     }
 
     @MainActor
-    private static func drop(_ items: [LateItem], in editor: RichEditorView) async throws {
+    static func drop(_ items: [LateItem], in editor: RichEditorView) async throws {
         editor.dropInteraction(UIDropInteraction(delegate: editor), performDrop: DropSession(items: items.map { UIDragItem(itemProvider: $0.provider) }))
         try await ConvTest.waitUntil(timeout: .seconds(10)) { items.allSatisfy(\.isAskedFor) }
     }

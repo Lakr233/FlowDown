@@ -223,16 +223,24 @@ extension RichEditorView {
     }
 
     /// Compares ids: each opening of a conversation makes a new `storage`.
-    private func isOpen(_ target: TemporaryStorage) -> Bool { target.id == storage.id }
+    private func isOpen(_ target: TemporaryStorage) -> Bool {
+        target.id == storage.id || currentId(of: target) == currentId(of: storage)
+    }
+
+    /// A conversation chosen while it downloaded has another id once it arrived.
+    private func currentId(of target: TemporaryStorage) -> Conversation.ID {
+        ConversationManager.shared.files.arrivedConversationId(for: target.id) ?? target.id
+    }
 
     /// Changes the stored draft of a conversation that is not open. False if the conversation is gone.
     @discardableResult
     private func changeDraft(of target: TemporaryStorage, _ change: (inout Object) -> Void) -> Bool {
         let manager = ConversationManager.shared
-        guard manager.conversation(identifier: target.id) != nil else { return false }
-        var draft = manager.getRichEditorObject(identifier: target.id) ?? Object()
+        let id = currentId(of: target)
+        guard manager.conversation(identifier: id) != nil else { return false }
+        var draft = manager.getRichEditorObject(identifier: id) ?? Object()
         change(&draft)
-        manager.setRichEditorObject(identifier: target.id, draft)
+        manager.setRichEditorObject(identifier: id, draft)
         return true
     }
 
