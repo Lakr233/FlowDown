@@ -28,7 +28,6 @@ struct UnfinishedListingTests {
         ConversationIndexEntry(id: id, packagePath: ConversationPackage.relativePath(conversationId: id, creationMilliseconds: F.creationMs), createdMs: F.creationMs, title: "Here", isDownloaded: true)
     }
 
-    // Today: false; the half-made index counts as whole.
     @Test(arguments: [false, true])
     func `an index whose first build was interrupted is built again`(isFinished: Bool) throws {
         try DataAreaSandbox.with("index-interrupted") { sandbox in
@@ -47,7 +46,6 @@ struct UnfinishedListingTests {
         }
     }
 
-    // Today: false; the index emptied by the first opening counts as whole at the second.
     @Test
     func `an outdated index that was emptied and not built again is built at the next opening`() throws {
         try DataAreaSandbox.with("index-outdated") { sandbox in
@@ -221,13 +219,11 @@ struct UnfinishedListingTests {
             }
         }
 
-        // Today: it does not say it is loading, the list is given as whole without "Here", and an empty conversation is made on disk.
         @Test @MainActor
         func `after a first listing that was interrupted the app says it is loading and makes no empty conversation`() async throws {
             try await Self.openBeforeICloudListed(after: .interruptedBuild)
         }
 
-        // Today: the same, after a background refresh emptied the outdated index.
         @Test @MainActor
         func `after an update and a background refresh the app says it is loading and makes no empty conversation`() async throws {
             try await Self.openBeforeICloudListed(after: .emptiedInBackground)

@@ -257,7 +257,13 @@ public final class ConversationIndex: @unchecked Sendable {
     }
 
     public func markRebuildCompleted() {
-        lock.withLock { _needsFullRebuild = false }
+        lock.withLock {
+            _needsFullRebuild = false
+            guard let db = handle else { return }
+            do { try execLocked(db, "DELETE FROM index_meta WHERE key = 'building'") } catch {
+                Logger.database.errorFile("[Index] cannot note that the index is whole, it is built again at the next launch: \(error)")
+            }
+        }
     }
 
     /// Deletes `index.sqlite` (and its `-wal` / `-shm` sidecars) without touching any other file, then recreates an
@@ -777,7 +783,7 @@ public final class ConversationIndex: @unchecked Sendable {
                 _needsFullRebuild = true
                 return
             }
-            _needsFullRebuild = false
+            _needsFullRebuild = try scalarIntLocked(handle!, "SELECT count(*) FROM index_meta WHERE key = 'building'") > 0
         } catch {
             Logger.database.errorFile("[Index] index at \(fileURL.lastPathComponent) cannot be opened (\(error)); deleting and rebuilding")
             closeLocked()
@@ -860,6 +866,8 @@ public final class ConversationIndex: @unchecked Sendable {
             bindText(metaStmt, 1, "root_id")
             bindText(metaStmt, 2, rootIdentity)
             try stepDoneLocked(db, metaStmt)
+            // Until `markRebuildCompleted`: an index whose first build was cut short is not taken for the whole list.
+            try execLocked(db, "INSERT INTO index_meta (key, value) VALUES ('building', '1')")
             try execLocked(db, "PRAGMA user_version = \(schemaVersion)")
         }
         var values = URLResourceValues()
