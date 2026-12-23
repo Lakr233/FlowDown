@@ -15,14 +15,12 @@ struct ConflictVersionLossTests {
 
     @Test
     func `messages of a second device that arrive while the first conflict is merged are kept`() throws {
-        // Today: "theirs2" is neither in the conversation nor in a version that still waits.
         let left = try Self.mergeTwoVersions(of: .package, secondArrivesMidway: true)
         #expect(left.everywhere == Self.everyMessage, "in the conversation: \(left.merged), in versions still waiting: \(left.waiting)")
     }
 
     @Test
     func `messages of a second device that arrive while the first conflict of the message file is merged are kept`() throws {
-        // Today: the same loss when iCloud keeps the versions of conversation.jsonl instead of the package.
         let left = try Self.mergeTwoVersions(of: .messageFile, secondArrivesMidway: true)
         #expect(left.everywhere == Self.everyMessage, "in the conversation: \(left.merged), in versions still waiting: \(left.waiting)")
     }
@@ -91,11 +89,120 @@ struct ConflictVersionLossTests {
         return records
     }
 
+    // MARK: A Conversation Nobody Has Open
+
+    /// A conversation with the message "ours" here and "theirs" only in a conflict version; what `body` does with it.
+    private static func withConflict(
+        _ label: String, theirsMs: Int64, _ body: (_ area: any DataArea, _ versions: FakeVersionProvider, _ id: String, _ package: URL) async throws -> Void,
+    ) async throws {
+        let sandbox = try Sandbox(label)
+        defer { sandbox.finish() }
+        let versions = FakeVersionProvider()
+        let area = try ConvArea.iCloudArea(sandbox, versions: versions, downloads: DataAreaNotes<String>())
+        let id = F.newId()
+        let base = try F.jsonl(id: id, entries: ["m1"])
+        let ours = try ConversationFileWriter.appending(ConvArea.user("ours", parent: "m1", ms: F.creationMs + 10, text: "written here"), to: base)
+        let theirs = try ConversationFileWriter.appending(ConvArea.user("theirs", parent: "m1", ms: theirsMs, text: "written elsewhere"), to: base)
+        let package = ConversationPackage.packageURL(root: area.conversationsURL, conversationId: id, creationMilliseconds: F.creationMs)
+        try ConversationPackage.write(jsonl: ours, attachments: [:], to: package)
+        try versions.add(ConversationConflictTests.version(sandbox, "theirs", jsonl: theirs, attachments: [:]), of: package)
+        try await body(area, versions, id, package)
+    }
+
+    @Test
+    func `a conversation deleted here stays when another device's later message is only in a conflict version`() async throws {
+        let deletedAt = F.creationMs + 1_000_000
+        try await Self.withConflict("conflict-delete", theirsMs: deletedAt + 5) { area, _, id, package in
+            let root = area.conversationsURL
+            _ = try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: root, conversationId: id), deletedAt: deletedAt)
+            let result = ConversationDeletion.cleanUp(root: root)
+            #expect(result.cameBack == [id] && result.removed.isEmpty, "removed: \(result.removed.map(\.lastPathComponent))")
+            #expect(try ConvArea.contents(package).lines.compactMap(\.id).sorted() == ["m1", "ours", "theirs"])
+        }
+    }
+
+    @Test
+    func `a message that is only in a conflict version of a conversation nobody has open is found by the search`() async throws {
+        try await Self.withConflict("conflict-closed", theirsMs: F.creationMs + 20) { area, versions, id, package in
+            let index = try ConversationIndex(fileURL: ConversationIndex.defaultFileURL(for: area), rootIdentity: area.identity)
+            defer { index.close() }
+            let scanner = ConversationIndexTests.FakeScanner(LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL))
+            let reconciler = ConversationIndexReconciler(area: area, index: index, scanner: scanner)
+            reconciler.start(initialFullBuild: true)
+            // The start, then the first pass, which the start puts on the queue.
+            await reconciler.drain()
+            await reconciler.drain()
+            #expect(try index.searchMessages(matching: "here").map(\.conversationId) == [id], "control: what is here is found")
+            #expect(try index.searchMessages(matching: "elsewhere").isEmpty && versions.conflictVersions(of: package).count == 1, "control: nothing is merged before iCloud says so")
+
+            var listing = scanner.scan()
+            listing.packages[0].hasUnresolvedConflicts = true
+            scanner.push(listing)
+            await reconciler.drain()
+            #expect(try index.searchMessages(matching: "elsewhere").map(\.conversationId) == [id])
+            #expect(versions.conflictVersions(of: package).isEmpty)
+            await reconciler.stopAndWaitAsync()
+        }
+    }
+
+    @Test
+    func `iCloud's word that an item has conflict versions reaches the listing of its package`() throws {
+        let root = URL(fileURLWithPath: "/fake/FlowDown/Conversations", isDirectory: true)
+        let names = ["08-00-00-aaaaaaaa.fdconv", "09-00-00-bbbbbbbb.fdconv"]
+        let items = names.flatMap { name -> [UbiquitousMetadataPackageScanner.MetadataItemSnapshot] in
+            let package = root.appendingPathComponent("2026-12/2026-12-01/\(name)", isDirectory: true)
+            return [
+                .init(url: package, downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent),
+                .init(
+                    url: ConversationPackage.jsonlURL(package: package), downloadingStatus: NSMetadataUbiquitousItemDownloadingStatusCurrent, fileSize: 10,
+                    hasUnresolvedConflicts: name == names[0],
+                ),
+            ]
+        }
+        let listed = UbiquitousMetadataPackageScanner.discovery(
+            from: items, conversationsURL: root, deletedURL: URL(fileURLWithPath: "/fake/FlowDown/Deleted", isDirectory: true),
+        )
+        #expect(listed.packages.filter(\.hasUnresolvedConflicts).map(\.packageURL.lastPathComponent) == [names[0]] && listed.packages.count == 2)
+    }
+
+    #if !targetEnvironment(macCatalyst)
+        @Test @MainActor
+        func `a delete in Files spares a conversation whose later message is only in a conflict version`() async throws {
+            try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+            let device = try FilesRequestTests.Device("files-conflict")
+            do { try await Self.deleteInFiles(device) } catch {
+                await device.finish()
+                throw error
+            }
+            await device.finish()
+        }
+
+        @MainActor
+        private static func deleteInFiles(_ device: FilesRequestTests.Device) async throws {
+            try await device.launch()
+            let item = try device.add(["a"])
+            await device.quit()
+            try await device.launch()
+            await device.quit()
+            _ = try device.files().deleteItem(withIdentifier: item.fileId)
+
+            let ms = ConversationTimestamp.milliseconds(of: Date()) + 5000
+            let theirs = try ConversationFileWriter.appending(
+                ConvArea.user("later", parent: "a", ms: ms, text: "written elsewhere"), to: Data(contentsOf: ConversationPackage.jsonlURL(package: item.url)),
+            )
+            try await device.openData()
+            let versions = try #require(device.area.versions as? FakeVersionProvider)
+            try versions.add(ConversationConflictTests.version(device.sandbox, "theirs", jsonl: theirs, attachments: [:]), of: item.url)
+            await device.settle()
+            #expect(F.exists(item.url), "the conversation was deleted with the message")
+            #expect(try device.contents(item).lines.contains { $0.id == "later" })
+        }
+    #endif
+
     // MARK: A Version That Is Not Wholly There
 
     @Test
     func `messages of a conflict version whose message file is not here yet are not thrown away`() throws {
-        // Today: resolve returns true and removes the version, unread.
         let after = try Self.resolve { version, _ in
             try FileManager.default.removeItem(at: ConversationPackage.jsonlURL(package: version))
         }
@@ -106,7 +213,6 @@ struct ConflictVersionLossTests {
 
     @Test
     func `a picture of a conflict version that is not downloaded yet is not thrown away`() throws {
-        // Today: the other device's message is merged without its picture, and the version that had it is removed.
         let after = try Self.resolve { version, _ in
             let picture = ConversationPackage.attachmentURL(package: version, fileName: "theirs.png")
             try FileManager.default.removeItem(at: picture)
@@ -119,7 +225,6 @@ struct ConflictVersionLossTests {
 
     @Test
     func `a conversation whose own message file is not downloaded yet is not replaced by the conflict version`() throws {
-        // Today: a message file with only the other device's messages is written beside the placeholder, and the version is removed.
         let after = try Self.resolve { _, package in
             let jsonl = ConversationPackage.jsonlURL(package: package)
             try FileManager.default.removeItem(at: jsonl)

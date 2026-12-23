@@ -753,6 +753,22 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
+    /// What another device wrote may be only in a conflict version, and a conversation that is not open has nobody else to
+    /// merge it: before its file is read.
+    private func mergeConflictVersions(of listed: DataAreaPackageSnapshot, in pass: Pass) {
+        guard listed.hasUnresolvedConflicts, !area.access.isReadOnly, FDConvStore.packageStatus(of: listed.packageURL) == .downloaded,
+              let id = FDConvStore.conversationId(ofPackage: listed.packageURL)
+        else { return }
+        do {
+            let merged = try DataAreaQueue.conversation(id).run("merge conflict versions of \(id)") {
+                try ConversationConflicts.resolve(package: listed.packageURL, versions: area.versions)
+            }
+            if merged { pass.forced.insert(listed.relativePath) }
+        } catch {
+            Logger.database.errorFile("[Index] cannot merge the conflict versions of \(listed.relativePath), they stay: \(error)")
+        }
+    }
+
     /// What a listing says of a package, corrected by the disk: a listing behind the disk must not turn a package that
     /// is here into one that is not, or bring back an older size and date. Nil when the row is to stay as it is.
     private func current(_ listed: DataAreaPackageSnapshot, in pass: Pass) throws -> DataAreaPackageSnapshot? {
@@ -1422,6 +1438,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
             noteListed(delta.packages)
             for pkg in delta.packages.sorted(by: LocalDirectoryPackageScanner.isNewerPackage) {
                 guard !isStopped else { return pass.stats }
+                mergeConflictVersions(of: pkg, in: pass)
                 if let pkg = try current(pkg, in: pass) { _ = try process(pkg, in: pass) }
             }
             for path in delta.removedPaths.sorted() {
@@ -1539,6 +1556,7 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
                 pass.stats.monthOrder.append(month)
                 for pkg in (grouped[month] ?? []).sorted(by: LocalDirectoryPackageScanner.isNewerPackage) {
                     guard !isStopped else { return pass.stats }
+                    mergeConflictVersions(of: pkg, in: pass)
                     if let pkg = try current(pkg, in: pass) { _ = try process(pkg, in: pass) }
                 }
                 try commit(pass, isLast: false, publish: publishesMonths)
