@@ -394,9 +394,13 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
         // What was changed in Files belongs into the data that is copied now. What still waits for a download is kept for
         // when sync is on again.
         await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 10)
+        let notDownloaded = ConversationManager.shared.files.shortIdsNotDownloaded
         let previousSelection = await stopActiveSessionsAndWatchers()
 
         do {
+            let deleted = try await DataAreaQueue.shared.perform {
+                DataAreaMigrationCoordinator.shared.conversationsDeletedSinceMoved(in: iCloudArea, notDownloaded: notDownloaded)
+            }
             let report = try await DataAreaQueue.shared.perform {
                 try directories.prepare()
                 let versions = FDConvDataArea.versionProviderFactory()
@@ -416,6 +420,7 @@ final class DataAreaSwitchCoordinator: @unchecked Sendable {
             let next = try await DataAreaQueue.shared.perform {
                 try FDConvDataArea.reopen(environment: environment, directories: directories, post: true)
             }
+            DataAreaMigrationCoordinator.shared.leaveOut(deleted, of: next.area)
             // What was waiting for iCloud is shown on this device again, and moved with everything else the next time.
             await forgetMove(to: iCloudArea.identity, token: iCloudToken, directories: directories)
             await activateArea(next.area, preferredSelection: previousSelection)

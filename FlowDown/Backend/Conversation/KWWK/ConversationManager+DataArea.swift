@@ -303,6 +303,20 @@ final class ConversationFileList: @unchecked Sendable {
         }
     }
 
+    /// The short ids (`ConversationPackage.shortId`) of the packages only iCloud has: there may be nothing of them on the disk.
+    /// Until one was downloaded, only its name says whose it is.
+    var shortIdsNotDownloaded: Set<String> {
+        lock.withLock {
+            guard inUse else { return [] }
+            return Set(entries.values.filter { !$0.isDownloaded }.map { described in
+                guard ConversationIndex.packagePath(fromPlaceholderId: described.id) != nil, let path = described.packagePath else {
+                    return ConversationPackage.shortId(described.id)
+                }
+                return String((path as NSString).deletingPathExtension.suffix(8))
+            })
+        }
+    }
+
     /// The rows with what the index/files say over them (title, icon, favourite, auto-rename), the row-less indexed
     /// conversations added, and those with a deletion marker left out, newest first. Passes rows through unchanged when
     /// no data area is in use.
@@ -1248,7 +1262,8 @@ extension ConversationManager {
         }
         let normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         if DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area) {
-            return legacyDB.conversationList().map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
+            return withoutDeletedSinceMoved(legacyDB.conversationList(), in: area)
+                .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
         }
         let failedIds = DataAreaMigrationCoordinator.shared.failedConversationIds(for: area)
         guard !failedIds.isEmpty else { return [] }
@@ -1257,23 +1272,37 @@ extension ConversationManager {
             .map { normalizedLegacyOverlayRow($0, normalizeId: normalizeId) }
     }
 
+    /// Leaves out the old rows that were moved into `area` before it was opened and have no package any more: they cannot be
+    /// opened and are not made again. While the launch has not listed the packages, none of the moved ones shows, as while
+    /// `area` was being opened. All stay when that list has to be made again.
+    private func withoutDeletedSinceMoved(_ rows: [Conversation], in area: any DataArea) -> [Conversation] {
+        let moved = DataAreaMigrationCoordinator.shared.conversationsMovedBeforeOpening(area)
+        guard !moved.isEmpty, files.activeIndex.map({ !$0.needsFullRebuild }) ?? files.isListing else { return rows }
+        let notDownloaded = files.shortIdsNotDownloaded
+        return rows.filter { row in
+            guard let movedMs = moved[row.id.lowercased()], movedMs >= ConversationTimestamp.milliseconds(of: row.modified),
+                  files.known(row.id) == .unknown
+            else { return true }
+            return notDownloaded.contains(ConversationPackage.shortId(row.id))
+        }
+    }
+
     /// Read-only fallback lookup of one legacy conversation row (respecting Phase 2 overlay retirement).
     func legacyConversationOverlayRow(identifier: Conversation.ID) -> Conversation? {
         var normalizeId = false
-        if let area = activeDataAreaForConversations() {
+        let area = activeDataAreaForConversations()
+        if let area {
             let allowsOverlay = DataAreaMigrationCoordinator.shared.shouldOverlayLegacyConversations(for: area)
                 || DataAreaMigrationCoordinator.shared.isFailedConversation(identifier, for: area)
             guard allowsOverlay else { return nil }
             normalizeId = DataAreaMigrationCoordinator.shared.hasStarted
         }
-        if let exact = legacyDB.conversationWith(identifier: identifier) {
-            return normalizedLegacyOverlayRow(exact, normalizeId: normalizeId)
-        }
         let lower = identifier.lowercased()
-        if let matched = legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) {
-            return normalizedLegacyOverlayRow(matched, normalizeId: normalizeId)
+        guard let row = legacyDB.conversationWith(identifier: identifier) ?? legacyDB.conversationList().first(where: { $0.id.lowercased() == lower }) else {
+            return nil
         }
-        return nil
+        if let area, withoutDeletedSinceMoved([row], in: area).isEmpty { return nil }
+        return normalizedLegacyOverlayRow(row, normalizeId: normalizeId)
     }
 
     /// Resolves the exact conversation ID stored in the legacy database when `identifier` is allowed to read legacy rows
@@ -1445,7 +1474,7 @@ extension ConversationManager {
         }
 
         if !index.needsFullRebuild {
-            let cached = (try? index.allEntries()) ?? []
+            let cached = reconciler.entriesWithPackage()
             let deleted = (try? index.allDeletedIds()) ?? []
             let pending = PendingConversationEdits.all(in: pendingFile)
             let pendingDel = readPendingDeletionState()

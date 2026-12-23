@@ -411,6 +411,37 @@ final class DataAreaMigrationCoordinator: @unchecked Sendable {
         }
     }
 
+    /// The old conversations that had been moved into `area` when it was opened, with the date of what was moved, by lowercased
+    /// id. Not those moved since: their packages may not be listed yet. Nor those that failed since.
+    func conversationsMovedBeforeOpening(_ area: any DataArea) -> [String: Int64] {
+        let moved = state.withLock { $0.openedMigrationState?.completedConversations(inArea: area.identity) ?? [:] }
+        guard !moved.isEmpty else { return [:] }
+        let failed = failedConversationIds(for: area)
+        return failed.isEmpty ? moved : moved.filter { !failed.contains($0.key) }
+    }
+
+    /// Before `area` is left because sync is switched: the old conversations that were moved into it and deleted there since,
+    /// with no marker that says so. `notDownloaded` are the short ids of the packages only iCloud has.
+    func conversationsDeletedSinceMoved(in area: any DataArea, notDownloaded: Set<String>) -> [String: Int64] {
+        let moved = MigrationStateStore.read(from: MigrationStateStore.fileURL(for: area)).completedConversations(inArea: area.identity)
+        guard let deleted = FDConvStore.idsWithoutPackage(Set(moved.keys), root: area.conversationsURL) else { return [:] }
+        return moved.filter { deleted.contains($0.key) && !notDownloaded.contains(ConversationPackage.shortId($0.key)) }
+    }
+
+    /// They count as moved into `area`, too, where the migration would make them again.
+    func leaveOut(_ deleted: [String: Int64], of area: any DataArea) {
+        guard !deleted.isEmpty else { return }
+        do {
+            let updated = try MigrationStateStore.update(at: MigrationStateStore.fileURL(for: area)) { state in
+                state.prepareForAreaIdentity(area.identity)
+                state.completedConversations.merge(deleted, uniquingKeysWith: max)
+            }
+            state.withLock { $0.openedMigrationState = updated }
+        } catch {
+            Logger.app.errorFile("[Migration] \(deleted.count) deleted conversations may be made again: \(error)")
+        }
+    }
+
     /// Lowercased ids of conversations currently listed in `failedItems` for `area`.
     func failedConversationIds(for area: (any DataArea)?) -> Set<String> {
         guard let area else { return [] }
