@@ -307,6 +307,40 @@ public final class ConversationIndexReconciler: @unchecked Sendable {
         }
     }
 
+    /// The rows of the index for the list of a launch, without those whose package was deleted while the app was closed: they
+    /// leave the index, and get no deletion marker. Off the main thread, one look per row; nothing is read while every
+    /// package is there. A row that is not downloaded stays: only iCloud may have its package.
+    public func entriesWithPackage() -> [ConversationIndexEntry] {
+        queue.sync {
+            let rows = (try? index.allEntries()) ?? []
+            let gone = DataAreaItems.withoutMaterializing {
+                rows.filter { row in
+                    guard row.isDownloaded else { return false }
+                    let package = area.conversationsURL.appendingPathComponent(row.packagePath, isDirectory: true)
+                    return (try? ConversationListingCheck.isPresent(package)) == false && presence(of: row.packagePath) == .absent
+                }
+            }
+            guard !gone.isEmpty else { return rows }
+            Logger.database.infoFile("[Index] \(gone.count) of \(rows.count) conversations have no package any more")
+            _ = performDelta(DataAreaDelta(packages: movedPackages(of: gone, known: rows), removedPaths: Set(gone.map(\.packagePath))))
+            return (try? index.allEntries()) ?? []
+        }
+    }
+
+    /// Where the packages of `gone` are now when they were only moved or renamed.
+    private func movedPackages(of gone: [ConversationIndexEntry], known rows: [ConversationIndexEntry]) -> [DataAreaPackageSnapshot] {
+        let paths = Set(rows.map(\.packagePath))
+        let ids = Set(gone.map(\.id))
+        let shortIds = Set(ids.map(ConversationPackage.shortId))
+        let disk = LocalDirectoryPackageScanner.scanDirectories(conversationsURL: area.conversationsURL, deletedURL: area.deletedURL)
+        return disk.packages.filter { package in
+            guard package.isDownloaded, !paths.contains(package.relativePath) else { return false }
+            let name = package.packageURL.deletingPathExtension().lastPathComponent
+            guard !ConversationPackage.isAppGivenName(name) || shortIds.contains(String(name.suffix(8))) else { return false }
+            return FDConvStore.conversationId(ofPackage: package.packageURL).map(ids.contains) ?? false
+        }
+    }
+
     // MARK: Conversations Made Here
 
     /// A conversation made on this device: its row stays until a listing has had its package (or it is deleted), even

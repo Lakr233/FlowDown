@@ -311,6 +311,7 @@ extension SettingController.SettingContent {
         private var cancellables: Set<AnyCancellable> = []
         /// Set when the last "Delete Old Data" attempt failed; the row then asks to try again.
         private(set) var legacyDeletionFailed = false
+        private var isPreparingLegacyDeletion = false
         /// Injected by tests (and the DEBUG preview) to delete old data without touching real files or CloudKit.
         var legacyCleanupDependencies: LegacyDataCleanup.Dependencies?
         var hasLegacyDatabaseProvider: () -> Bool = { AppEnvironment.current.legacyDatabase.hasLegacyDatabase }
@@ -459,9 +460,19 @@ extension SettingController.SettingContent {
         }
 
         private func presentDeleteLegacyDataConfirmation() {
+            guard !isPreparingLegacyDeletion else { return }
+            isPreparingLegacyDeletion = true
+            Task { [weak self] in
+                let message = await LegacyDataCleanup.confirmationMessage()
+                self?.isPreparingLegacyDeletion = false
+                self?.presentDeleteLegacyDataConfirmation(message: message)
+            }
+        }
+
+        private func presentDeleteLegacyDataConfirmation(message: String) {
             let alert = UIAlertController(
                 title: String(localized: "Delete Old Data?"),
-                message: String(localized: "This deletes the data an earlier version of FlowDown kept on this device and in iCloud. It can't be undone. Devices still using an earlier version of FlowDown will no longer see this data. Your data in this version is not affected."),
+                message: message,
                 preferredStyle: .alert,
             )
             alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))

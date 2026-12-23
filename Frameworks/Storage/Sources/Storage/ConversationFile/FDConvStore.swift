@@ -1501,6 +1501,37 @@ public final class FDConvStore {
         PackageListing(root: root).package(of: conversationId)
     }
 
+    /// Those of `ids` without a package under `root`. One the app named counts by its name, downloaded or not. Nil when that
+    /// cannot be told: a folder cannot be looked into, or a package that is not downloaded has a name the user gave it. For
+    /// callers off the main thread.
+    public static func idsWithoutPackage(_ ids: Set<String>, root: URL) -> Set<String>? {
+        func folders(in parents: [URL]) -> [URL]? {
+            guard let items = try? parents.flatMap(DataAreaItems.contents(of:)), items.allSatisfy({ $0.status == .downloaded }) else { return nil }
+            return items.filter(\.isDirectory).map(\.url)
+        }
+        guard !ids.isEmpty else { return [] }
+        // Deleted with everything in it, unless its container is not there either.
+        let container = root.deletingLastPathComponent().deletingLastPathComponent()
+        if DataAreaItems.status(of: root) == .missing, (try? ConversationListingCheck.isPresent(root)) == false,
+           (try? ConversationListingCheck.isPresent(container)) == true
+        {
+            return ids
+        }
+        guard let days = folders(in: [root]).flatMap(folders(in:)), let items = try? days.flatMap(DataAreaItems.contents(of:)) else { return nil }
+        var shortIds: Set<String> = []
+        var renamedIds: Set<String> = []
+        for item in items where item.url.pathExtension == ConversationFileFormat.packageExtension {
+            let name = item.url.deletingPathExtension().lastPathComponent
+            if ConversationPackage.isAppGivenName(name) {
+                shortIds.insert(String(name.suffix(8)))
+            } else {
+                guard item.status == .downloaded, let id = conversationId(ofPackage: item.url) else { return nil }
+                renamedIds.insert(id)
+            }
+        }
+        return ids.filter { !renamedIds.contains($0) && !shortIds.contains(ConversationPackage.shortId($0)) }
+    }
+
     /// The packages of a folder of conversations, listed once and asked for many conversations (`existingPackage` for one,
     /// a migration run for all of its own). Listed when first asked.
     final class PackageListing: @unchecked Sendable {
