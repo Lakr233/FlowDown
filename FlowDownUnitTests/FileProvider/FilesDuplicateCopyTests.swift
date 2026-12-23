@@ -440,6 +440,34 @@
         }
 
         @Test @MainActor
+        func `a delete that waited for a download for too long ends and later changes go on`() async throws {
+            try await Self.withTwoFiles("duplicate-never") { d, original, extra in
+                let attachment = ConversationPackage.attachmentURL(package: extra.url, fileName: Self.picture)
+                try FileManager.default.removeItem(at: attachment)
+                _ = try F.placeholder(for: attachment)
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                _ = try d.files().renameItem(withIdentifier: original.fileId, toName: "Later.fdconv")
+                try await d.launch()
+                #expect(d.requests.all().map(\.path) == [extra.path, original.path])
+
+                var old = try #require(d.requests.all().first)
+                old.createdMs -= 8 * 86_400_000
+                try d.requests.update(old)
+                await d.quit()
+                // FlowDown did not run all the time: the download is only asked for now.
+                try await d.launch()
+                #expect(d.requests.all().map(\.path) == [extra.path, original.path])
+
+                FilesRequestRunner.shared.setTriedForTesting(old.id)
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(F.exists(extra.url) && d.deletedAt(original) == nil)
+                #expect(try ConversationInfo(contents: d.contents(original)).title == "Later")
+                #expect(try Self.names(in: d.files(), besides: original).contains(extra.fileId.rawValue))
+            }
+        }
+
+        @Test @MainActor
         func `an open conversation goes on in the file that stays`() async throws {
             try await Self.withTwoFiles("duplicate-open") { d, original, extra in
                 try await d.launch()

@@ -40,6 +40,8 @@ final class FilesRequestRunner: @unchecked Sendable {
     private struct State {
         var isWoken = false
         var retries: [String: Retry] = [:]
+        /// Since when a delete of one file of several waits for a download.
+        var waitingSince: [String: Date] = [:]
         var logged: Set<String> = []
         /// Of the run that is under way.
         var permit: Permit?
@@ -174,12 +176,17 @@ final class FilesRequestRunner: @unchecked Sendable {
                     }
                     if case let .waiting(url) = result {
                         await onQueue { _ = try? target.area.startDownloading(url) }
-                        note("waits for a download", request)
-                        blocked.formUnion(request.itemKeys)
-                        // Its arrival wakes this too.
-                        let later = Date().addingTimeInterval(60)
-                        nextLook = min(nextLook ?? later, later)
-                        continue
+                        if hasWaitedTooLong(request) {
+                            // Changes to the file that stays would wait for ever too. Files shows this one again.
+                            result = .superseded("what it waits for is not downloaded")
+                        } else {
+                            note("waits for a download", request)
+                            blocked.formUnion(request.itemKeys)
+                            // Its arrival wakes this too.
+                            let later = Date().addingTimeInterval(60)
+                            nextLook = min(nextLook ?? later, later)
+                            continue
+                        }
                     }
                     if case .missing = result {
                         let tries = retry?.delay ?? 0
@@ -234,8 +241,21 @@ final class FilesRequestRunner: @unchecked Sendable {
         }
     }
 
-    /// How long a change to an item that is not there is kept.
+    /// How long a change to an item that is not there is kept, and a delete of one file of several that waits for a download.
     private static let missingLifetime: TimeInterval = 7 * 86400
+
+    /// Only for a delete of one file of several. FlowDown may not have run since it was made, so the download gets some
+    /// time from now too.
+    private func hasWaitedTooLong(_ request: FilesRequest) -> Bool {
+        guard request.isForOneFile else { return false }
+        let now = Date()
+        let since = state.withLockUnchecked { s in
+            let first = s.waitingSince[request.id] ?? now
+            s.waitingSince[request.id] = first
+            return first
+        }
+        return now.timeIntervalSince(since) >= 80 && now.timeIntervalSince1970 - Double(request.createdMs) / 1000 > Self.missingLifetime
+    }
 
     private func putOff(_ request: FilesRequest, after retry: Retry?, isBlocking: Bool = true, isMissing: Bool = false) -> Date {
         let delay = min((retry?.delay ?? 2.5) * 2, 3600)
@@ -292,7 +312,10 @@ final class FilesRequestRunner: @unchecked Sendable {
         if await !Self.wait(atMost: limit, for: { [gate] in await gate.withLock {} }) {
             Logger.app.errorFile("[FilesRequests] the data is wiped while a change from Files still waits for iCloud")
         }
-        state.withLockUnchecked { $0.retries = [:] }
+        state.withLockUnchecked { s in
+            s.retries = [:]
+            s.waitingSince = [:]
+        }
     }
 
     // MARK: One Request
@@ -451,7 +474,10 @@ final class FilesRequestRunner: @unchecked Sendable {
         try passOn()
         try step(.refreshed, request)
         try target.requests.remove(request)
-        state.withLockUnchecked { $0.retries[request.id] = nil }
+        state.withLockUnchecked { s in
+            s.retries[request.id] = nil
+            s.waitingSince[request.id] = nil
+        }
         try step(.removed, request)
     }
 
@@ -503,6 +529,9 @@ final class FilesRequestRunner: @unchecked Sendable {
 
     /// As if it had failed for some minutes.
     func setTriedForTesting(_ id: String) {
-        state.withLockUnchecked { $0.retries[id] = Retry(delay: 80, date: .distantPast, isBlocking: false) }
+        state.withLockUnchecked { s in
+            s.retries[id] = Retry(delay: 80, date: .distantPast, isBlocking: false)
+            s.waitingSince[id] = .distantPast
+        }
     }
 }
