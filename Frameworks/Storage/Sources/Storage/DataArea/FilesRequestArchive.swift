@@ -9,21 +9,51 @@ public enum FilesRequestArchive {
         case done(path: String?, conversationId: String?)
         /// The archive has something newer, or the item was deleted meanwhile: nothing changed, and nothing will.
         case superseded(String)
+        /// Its item is not there and no marker says it was deleted. It may still come.
+        case missing
         /// Its item, or a marker about it, has to be downloaded first.
         case waiting(URL)
     }
 
-    public static func carryOut(_ request: FilesRequest, payload: URL, in area: any DataArea, secretStore: SecretStore) throws -> Outcome {
+    /// `mayWrite` throws when the change may not be made any more. It is asked right before each write.
+    public static func carryOut(
+        _ request: FilesRequest, payload: URL, in area: any DataArea, secretStore: SecretStore, mayWrite: () throws -> Void = {},
+    ) throws -> Outcome {
         if area.access.isReadOnly { throw DataAreaError.readOnly(path: area.rootURL.path, formatVersion: nil) }
         switch request.action {
-        case .editConversation: return try edit(request, payload: payload, in: area)
-        case .renameConversation: return try rename(request, in: area)
-        case .importConversation: return try importConversation(request, payload: payload, in: area)
+        case .editConversation: return try edit(request, payload: payload, in: area, mayWrite)
+        case .renameConversation: return try rename(request, in: area, mayWrite)
+        case .importConversation: return try importConversation(request, payload: payload, in: area, mayWrite)
         case .editModel, .renameModel, .importModel, .deleteModel:
             return try DataAreaQueue.smallFiles(.model).run("carry out a change from Files") {
-                try changeModel(request, payload: payload, in: area, secretStore: secretStore)
+                try changeModel(request, payload: payload, in: area, secretStore: secretStore, mayWrite)
             }
         case .deleteConversation: throw FilesChangeError.invalidDocument("a conversation is deleted by the app")
+        }
+    }
+
+    /// Whether what the request itself says is wrong, so it can never be carried out whatever the archive holds. The
+    /// extension checks before it writes one down.
+    public static func isHopeless(_ request: FilesRequest, payload: URL) -> Bool {
+        if request.action.isModel, SmallFileKind.model.parseFileName(request.path) == nil { return true }
+        do {
+            switch request.action {
+            case .renameConversation, .renameModel:
+                return request.name == nil
+            case .deleteConversation, .deleteModel:
+                return false
+            case .editConversation, .importConversation:
+                let (data, contents, _) = try FilesConversationChange.contents(ofPackage: payload)
+                _ = try ConversationMerge.merge([data])
+                guard request.action == .importConversation else { return false }
+                return contents.headerValue().map { !ConversationDeletion.isValidMarkerConversationId($0.id) } ?? true
+            case .editModel, .importModel:
+                let data = try Data(contentsOf: payload)
+                return CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) || (try? FilesModelPayload(data: data)) == nil
+            }
+        } catch {
+            // One that cannot be read now may be readable later.
+            return error is FilesChangeError || error is ConversationMerge.MergeError || (error as? CocoaError)?.code == .fileReadNoSuchFile
         }
     }
 
@@ -64,8 +94,10 @@ public enum FilesRequestArchive {
         }
     }
 
-    private static func edit(_ request: FilesRequest, payload: URL, in area: any DataArea) throws -> Outcome {
-        let (_, contents, id) = try FilesConversationChange.contents(ofPackage: payload)
+    private static func edit(_ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void) throws -> Outcome {
+        let (_, contents, editedId) = try FilesConversationChange.contents(ofPackage: payload)
+        // Another one than in the edit after an import before it came back under a new id.
+        let id = request.conversationId?.lowercased() ?? editedId
         return try DataAreaQueue.conversation(id).run("carry out an edit from Files") {
             var request = request
             request.conversationId = id
@@ -77,22 +109,26 @@ public enum FilesRequestArchive {
                 if let deletedAt {
                     // Deleted on another device. As for any device that had not seen the delete, newer records keep it.
                     guard ConversationDeletion.hasRecords(after: deletedAt, in: contents) else { return .superseded("the conversation was deleted") }
+                    try mayWrite()
                     try DataAreaFiles.remove(ConversationDeletion.markerURL(root: area.conversationsURL, conversationId: id))
                 }
                 target = area.conversationsURL.appendingPathComponent(request.path, isDirectory: true)
             }
-            try DataAreaFiles.writing(target, options: .forMerging) { try FilesConversationChange.merge(payload, into: $0) }
+            try DataAreaFiles.writing(target, options: .forMerging) {
+                try mayWrite()
+                try FilesConversationChange.merge(payload, as: id, into: $0)
+            }
             return done(target, id: id, request, in: area)
         }
     }
 
-    private static func rename(_ request: FilesRequest, in area: any DataArea) throws -> Outcome {
+    private static func rename(_ request: FilesRequest, in area: any DataArea, _ mayWrite: () throws -> Void) throws -> Outcome {
         guard let title = request.name else { throw FilesChangeError.invalidDocument("a rename without a name") }
         let package: URL
         switch place(of: request, in: area) {
         case let .notDownloaded(url): return .waiting(url)
         case .missing(deletedAt: _?): return .superseded("the conversation was deleted")
-        case .missing(deletedAt: nil): throw CocoaError(.fileNoSuchFile)
+        case .missing(deletedAt: nil): return .missing
         case let .here(url): package = url
         }
         guard let id = request.conversationId?.lowercased() ?? FDConvStore.conversationId(ofPackage: package) else {
@@ -100,17 +136,23 @@ public enum FilesRequestArchive {
         }
         return try DataAreaQueue.conversation(id).run("carry out a rename from Files") {
             _ = try DataAreaFiles.writing(ConversationPackage.jsonlURL(package: package)) {
-                try FilesConversationChange.rename($0, to: title, atMs: request.createdMs, entryId: request.entryId)
+                try mayWrite()
+                return try FilesConversationChange.rename($0, to: title, atMs: request.createdMs, entryId: request.entryId)
             }
             return done(package, id: id, request, in: area)
         }
     }
 
-    private static func importConversation(_ request: FilesRequest, payload: URL, in area: any DataArea) throws -> Outcome {
+    private static func importConversation(
+        _ request: FilesRequest, payload: URL, in area: any DataArea, _ mayWrite: () throws -> Void,
+    ) throws -> Outcome {
         let id = try FilesConversationChange.contents(ofPackage: payload).id
         return try DataAreaQueue.conversation(id).run("carry out an import from Files") {
             let step = try FilesConversationChange.importPackage(payload, root: area.conversationsURL, nowMs: request.createdMs) { target, write in
-                try DataAreaFiles.writing(target, options: .forMerging, write)
+                try DataAreaFiles.writing(target, options: .forMerging) {
+                    try mayWrite()
+                    try write($0)
+                }
             }
             switch step {
             case let .notDownloaded(url): return .waiting(url)
@@ -126,23 +168,37 @@ public enum FilesRequestArchive {
 
     // MARK: Models
 
-    private static func changeModel(_ request: FilesRequest, payload: URL, in area: any DataArea, secretStore: SecretStore) throws -> Outcome {
+    private static func changeModel(
+        _ request: FilesRequest, payload: URL, in area: any DataArea, secretStore: SecretStore, _ mayWrite: () throws -> Void,
+    ) throws -> Outcome {
         guard let id = SmallFileKind.model.parseFileName(request.path) else { throw FilesChangeError.invalidDocument("not a model's file name") }
         let url = SmallFileKind.model.fileURL(in: area, id: id)
         let isDeleted = SmallFileStore.hasDeletionMarker(id: id, kind: .model, in: area)
 
         if request.action == .importModel, isDeleted {
             // A deleted model's file is removed for good, so this one gets an id of its own.
-            let newId = request.entryId
+            let newId = request.entryId, newURL = SmallFileKind.model.fileURL(in: area, id: newId)
+            if SmallFileStore.hasDeletionMarker(id: newId, kind: .model, in: area) { return .superseded("the model was deleted again") }
+            if area.status(of: newURL) == .notDownloaded { return .waiting(newURL) }
+            let path = SmallFileKind.model.fileName(for: newId)
+            // Imported before, by an app that was stopped then. It may have been changed since.
+            if let here = try existingModel(at: newURL), here.effectiveModifiedMs >= request.createdMs { return .done(path: path, conversationId: nil) }
             let model = try FilesModelPayload(data: Data(contentsOf: payload)).updating(objectId: newId, modifiedMs: request.createdMs)
+            try mayWrite()
             try write(model, id: newId, in: area)
-            return .done(path: SmallFileKind.model.fileName(for: newId), conversationId: nil)
+            return .done(path: path, conversationId: nil)
         }
         if request.action == .deleteModel {
-            // Its modified time cannot be read before it is downloaded, and the marker decides anyway.
-            if !isDeleted, area.status(of: url) == .downloaded, let modified = try? existingModel(at: url)?.effectiveModifiedMs, modified > request.createdMs {
-                return .superseded("the model was changed after it was deleted in Files")
+            if !isDeleted {
+                // It may have been changed since, on another device.
+                if area.status(of: url) == .notDownloaded { return .waiting(url) }
+                do {
+                    if let modified = try existingModel(at: url)?.effectiveModifiedMs, modified > request.createdMs {
+                        return .superseded("the model was changed after it was deleted in Files")
+                    }
+                } catch FilesChangeError.modelDamaged {}
             }
+            try mayWrite()
             try SmallFileStore.delete(id: id, kind: .model, in: area, secretStore: secretStore)
             return .done(path: nil, conversationId: nil)
         }
@@ -153,10 +209,12 @@ public enum FilesRequestArchive {
         if let existing {
             // Also when this very change is what is there.
             guard existing.effectiveModifiedMs < request.createdMs else { return .superseded("the model here is as new, or newer") }
+            try mayWrite()
             try keepKey(of: existing, id: id, in: secretStore)
         } else if request.action == .renameModel {
-            throw CocoaError(.fileNoSuchFile)
+            return .missing
         }
+        try mayWrite()
         if request.action == .renameModel, let existing, let name = request.name {
             var model = existing
             if CloudModelSecretSanitizer.hasPlaintextSecrets(in: existing) {

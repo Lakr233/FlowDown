@@ -472,5 +472,137 @@
                 #expect(!FileManager.default.fileExists(atPath: mirror.path))
             }
         }
+
+        // MARK: When It Looks
+
+        /// Through the keeper's own timer, which `drainForTesting` goes past.
+        private func waitFor(_ url: URL, atMost seconds: TimeInterval = 8) async throws -> Bool {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                if FileManager.default.fileExists(atPath: url.path) { return true }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            return false
+        }
+
+        @Test
+        func `a change is copied soon while an item that failed waits for its next try`() async throws {
+            try await with("copy-timer") { f in
+                let bad = try f.add()
+                let file = ConversationPackage.jsonlURL(package: bad.url).path
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file) }
+                f.open()
+                f.keeper.changed(everything: true)
+                #expect(try await waitFor(FilesCopy.placeholderURL(for: f.inCopy(bad.path))))
+                try await Task.sleep(for: .milliseconds(300))
+                // The next try is in ten minutes.
+                for _ in 0 ..< 2 {
+                    let new = try f.add()
+                    f.keeper.changed(conversations: [new.path])
+                    #expect(try await waitFor(f.inCopy(new.path)))
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+                #expect(FilesCopyState.read(root: f.copy)?.unreadableConversations[bad.path] != nil)
+                // Another account does not wait for it either.
+                f.open("area-2")
+                f.keeper.changed(everything: true)
+                #expect(try await waitFor(FilesCopy.placeholderURL(for: f.inCopy(bad.path))))
+            }
+        }
+
+        @Test
+        func `a list that is being made is not looked at again and again`() async throws {
+            try await with("copy-partial-list") { f in
+                let item = try f.add()
+                f.isWhole.withLock { $0 = false }
+                f.open()
+                f.keeper.changed(everything: true)
+                #expect(try await waitFor(f.inCopy(item.path)))
+                try await Task.sleep(for: .milliseconds(300))
+                let later = try f.add()
+                try await Task.sleep(for: .seconds(5))
+                #expect(!FileManager.default.fileExists(atPath: f.inCopy(later.path).path))
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == false)
+                // The whole list asks for everything.
+                f.isWhole.withLock { $0 = true }
+                f.keeper.changed(everything: true)
+                #expect(try await waitFor(f.inCopy(later.path)))
+                await f.keeper.drainForTesting()
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == true)
+            }
+        }
+
+        // MARK: Made Anew
+
+        @Test
+        func `an item with a change waiting comes back when the copy is made anew`() async throws {
+            try await with("copy-anew") { f in
+                let renamed = try f.add(["r"]), deleted = try f.add(["d"])
+                let model = try f.addModel("m1").lastPathComponent
+                f.open()
+                await f.makeWhole()
+                for (path, action) in [(renamed.path, FilesRequest.Action.renameConversation), (deleted.path, .deleteConversation), (model, .renameModel)] {
+                    try f.requests.add(FilesRequest(areaId: "area-1", createdMs: 1, action: action, path: path, name: "n"))
+                }
+                f.open(nil)
+                #expect(!FileManager.default.fileExists(atPath: f.copy.path))
+                f.open()
+                await f.makeWhole()
+                #expect(FileManager.default.fileExists(atPath: f.inCopy(renamed.path).path))
+                #expect(FileManager.default.fileExists(atPath: FilesCopy.modelsURL(root: f.copy).appendingPathComponent(model).path))
+                #expect(!FileManager.default.fileExists(atPath: f.inCopy(deleted.path).path))
+            }
+        }
+
+        @Test
+        func `signing out in the middle of the first copy leaves nothing of it`() async throws {
+            try await with("copy-left") { f in
+                try f.add()
+                let left = OSAllocatedUnfairLock(initialState: false)
+                f.keeper.setBeforeSwapForTesting { _ in
+                    left.withLock { $0 = true }
+                    f.open(nil)
+                }
+                f.open()
+                await f.makeWhole()
+                #expect(left.withLock { $0 })
+                #expect(!FileManager.default.fileExists(atPath: f.copy.path))
+            }
+        }
+
+        @Test
+        func `what a stopped copy left behind goes when the data is opened`() async throws {
+            try await with("copy-staging") { f in
+                try f.add()
+                f.open()
+                await f.makeWhole()
+                let left = FilesCopy.stagingURL(root: f.copy).appendingPathComponent("left", isDirectory: true)
+                try FileManager.default.createDirectory(at: left, withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: left.appendingPathComponent("conversation.jsonl"))
+                f.open()
+                await f.keeper.drainForTesting()
+                #expect(!FileManager.default.fileExists(atPath: left.path))
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == true)
+            }
+        }
+
+        @Test
+        func `nothing is copied while the data is wiped`() async throws {
+            try await with("copy-wiping") { f in
+                let item = try f.add()
+                f.open()
+                await f.makeWhole()
+                f.keeper.empty(containerURL: f.group)
+                await f.makeWhole()
+                #expect(!FileManager.default.fileExists(atPath: f.copy.path))
+                try FileManager.default.removeItem(at: item.url)
+                f.packages.withLock { $0 = [:] }
+                f.keeper.resume()
+                await f.keeper.drainForTesting()
+                #expect(FilesCopyState.read(root: f.copy)?.isComplete == true)
+                #expect(!FileManager.default.fileExists(atPath: f.inCopy(item.path).path))
+            }
+        }
     }
 #endif

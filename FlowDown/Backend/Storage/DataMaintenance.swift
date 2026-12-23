@@ -132,6 +132,7 @@ enum DataMaintenance {
         try await DataAreaSwitchCoordinator.shared.runSerializedOperation {
             await DataAreaMigrationCoordinator.shared.stopAndWait()
             await FilesRequestRunner.shared.wipe()
+            defer { FilesCopyKeeper.shared.resume() }
             let erased = await ConversationManager.shared.endAllRepliesBeforeErase()
             let legacyConversationIds = legacyDB.conversationList().map(\.id)
             let legacyCloudModelIds = legacyDB.cloudModelList().map(\.objectId)
@@ -254,6 +255,7 @@ enum DataMaintenance {
             }
 
             await FilesRequestRunner.shared.wipe()
+            defer { FilesCopyKeeper.shared.resume() }
             let previousSelection: Conversation.ID? = if wasUsingICloud {
                 await DataAreaSwitchCoordinator.shared.stopActiveSessionsAndWatchers()
             } else {

@@ -30,10 +30,15 @@ public enum FilesConversationChange {
     }
 
     /// Merges an edited package into `package`: all records of both, and the attachments `package` does not have. One that
-    /// the edited package lacks stays: it may only not have been downloaded when Files got its copy.
+    /// the edited package lacks stays: it may only not have been downloaded when Files got its copy. `newId`: the id the
+    /// conversation came back under (`importPackage`) after this was edited.
     @discardableResult
-    public static func merge(_ edited: URL, into package: URL) throws -> ConversationMerge.Result {
-        let (editedData, _, editedId) = try contents(ofPackage: edited)
+    public static func merge(_ edited: URL, as newId: String? = nil, into package: URL) throws -> ConversationMerge.Result {
+        var (editedData, editedContents, editedId) = try contents(ofPackage: edited)
+        if let newId = newId?.lowercased(), newId != editedId {
+            editedContents = rewriteConversationContents(editedContents, newConversationId: newId)
+            (editedData, editedId) = (editedContents.serialized(), newId)
+        }
         let manager = FileManager.default
         let url = ConversationPackage.jsonlURL(package: package)
         let current = manager.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil

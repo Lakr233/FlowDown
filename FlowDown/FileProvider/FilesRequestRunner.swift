@@ -16,12 +16,24 @@ final class FilesRequestRunner: @unchecked Sendable {
     private struct Retry {
         var delay: TimeInterval
         var date: Date
+        /// Whether what was changed later about the same item waits for it.
+        var isBlocking = true
+    }
+
+    /// Taken back when what a run changes could come too late: a switch goes on without it, or the data is wiped.
+    private final class Permit: Sendable {
+        private let taken = OSAllocatedUnfairLock(initialState: false)
+        var isTakenBack: Bool { taken.withLock { $0 } }
+        func takeBack() { taken.withLock { $0 = true } }
+        func check() throws { if isTakenBack { throw CancellationError() } }
     }
 
     private struct State {
         var isWoken = false
         var retries: [String: Retry] = [:]
         var logged: Set<String> = []
+        /// Of the run that is under way.
+        var permit: Permit?
         var stepHook: (@Sendable (Step, FilesRequest) throws -> Void)?
     }
 
@@ -30,6 +42,7 @@ final class FilesRequestRunner: @unchecked Sendable {
         case done(path: String?, conversationId: String?)
         case superseded(String)
         case waiting(URL)
+        case missing
     }
 
     private struct StoppedForTesting: Error {}
@@ -57,29 +70,45 @@ final class FilesRequestRunner: @unchecked Sendable {
     }
 
     /// `run(whileSwitching:)` for those who have something more important to do: iCloud can hold up a file for long. After
-    /// `limit` it goes on by itself.
+    /// `limit` it goes on by itself, but not past a switch: what was not carried out by then waits, also when the archive
+    /// that is left just got it. Doing it twice changes nothing.
     func run(whileSwitching: Bool = false, waitingAtMost limit: TimeInterval) async {
-        let waiting = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(uncheckedState: nil)
-        await withCheckedContinuation { continuation in
+        let permit = Permit()
+        let isDone = await Self.wait(atMost: limit) { [self] in await run(whileSwitching: whileSwitching, permit) }
+        guard !isDone, whileSwitching else { return }
+        permit.takeBack()
+        state.withLockUnchecked { $0.permit }?.takeBack()
+    }
+
+    /// Whether `work` was done after `limit`.
+    private static func wait(atMost limit: TimeInterval, for work: @escaping @Sendable () async -> Void) async -> Bool {
+        let waiting = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(uncheckedState: nil)
+        return await withCheckedContinuation { continuation in
             waiting.withLockUnchecked { $0 = continuation }
-            let resume: @Sendable () -> Void = {
+            let resume: @Sendable (Bool) -> Void = { isDone in
                 waiting.withLockUnchecked { value in
                     defer { value = nil }
                     return value
-                }?.resume()
+                }?.resume(returning: isDone)
             }
-            Task.detached(priority: .utility) { [self] in
-                await run(whileSwitching: whileSwitching)
-                resume()
+            Task.detached(priority: .utility) {
+                await work()
+                resume(true)
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit, execute: resume)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit) { resume(false) }
         }
     }
 
     /// Carries out what can be now. `whileSwitching`: called by the switch itself, before it touches the data.
-    func run(whileSwitching: Bool = false) async {
+    func run(whileSwitching: Bool = false) async { await run(whileSwitching: whileSwitching, Permit()) }
+
+    private func run(whileSwitching: Bool, _ permit: Permit) async {
         await gate.withLock {
-            state.withLockUnchecked { $0.isWoken = false }
+            state.withLockUnchecked { s in
+                s.isWoken = false
+                s.permit = permit
+            }
+            defer { state.withLockUnchecked { $0.permit = nil } }
             guard let target = FilesCopyKeeper.shared.target else { return }
             // Read before the look at the switch: a switch closes the target, and a request says whose it is.
             let requests = target.requests.all().filter { $0.areaId == target.areaId }
@@ -95,16 +124,19 @@ final class FilesRequestRunner: @unchecked Sendable {
             while index < waiting.count {
                 let request = waiting[index]
                 index += 1
-                guard FilesCopyKeeper.shared.target?.areaId == target.areaId else { break }
+                guard !permit.isTakenBack, FilesCopyKeeper.shared.target?.areaId == target.areaId else { break }
                 let retry = state.withLockUnchecked { $0.retries[request.id] }
-                guard blocked.isDisjoint(with: request.itemKeys), retry.map({ $0.date <= Date() }) ?? true else {
-                    blocked.formUnion(request.itemKeys)
+                let isBlocked = !blocked.isDisjoint(with: request.itemKeys)
+                guard !isBlocked, retry.map({ $0.date <= Date() }) ?? true else {
+                    if isBlocked || retry?.isBlocking ?? true { blocked.formUnion(request.itemKeys) }
                     if let retry { nextLook = min(nextLook ?? retry.date, retry.date) }
                     continue
                 }
                 do {
                     try step(.begun, request)
-                    let result = try await carryOut(request, in: target)
+                    var result = try await carryOut(request, in: target, permit)
+                    // Carried out or not, it is not known whether what comes after a switch has it.
+                    try permit.check()
                     if case let .waiting(url) = result {
                         await onQueue { _ = try? target.area.startDownloading(url) }
                         note("waits for a download", request)
@@ -114,25 +146,39 @@ final class FilesRequestRunner: @unchecked Sendable {
                         nextLook = min(nextLook ?? later, later)
                         continue
                     }
+                    if case .missing = result {
+                        let tries = retry?.delay ?? 0
+                        guard tries >= 80, Date().timeIntervalSince1970 - Double(request.createdMs) / 1000 > Self.missingLifetime else {
+                            // It may be on its way. A later change to the same item does not wait: an edit has all of it.
+                            let date = putOff(request, after: retry, isBlocking: false)
+                            nextLook = min(nextLook ?? date, date)
+                            note("waits: its item is not there", request)
+                            continue
+                        }
+                        result = .superseded("its item is gone")
+                    }
                     try step(.archived, request)
                     try await finish(request, result, in: target, later: &waiting, from: index)
                     changed = true
                 } catch is StoppedForTesting {
                     return
+                } catch is CancellationError {
+                    note("stopped, carried out later", request)
+                    break
                 } catch {
-                    if Self.isHopeless(error) {
+                    let payload = target.requests.payloadURL(of: request)
+                    if (try? await onQueue({ FilesRequestArchive.isHopeless(request, payload: payload) })) == true {
                         // It would never work, and everything after it for the same item would wait for ever.
                         Logger.app.errorFile("[FilesRequests] \(request.action.rawValue) dropped: \(error)")
+                        if request.action.hasPayload { await onQueue { Self.keepAside(payload, of: request) } }
                         await onQueue { FilesCopyKeeper.shared.refresh(request.path, isModel: request.action.isModel, done: request.id) }
                         try? target.requests.remove(request)
                         changed = true
                         continue
                     }
-                    let delay = min((retry?.delay ?? 2.5) * 2, 3600)
-                    let date = Date().addingTimeInterval(delay)
-                    state.withLockUnchecked { $0.retries[request.id] = Retry(delay: delay, date: date) }
+                    let date = putOff(request, after: retry)
                     nextLook = min(nextLook ?? date, date)
-                    note("failed, tried again in \(Int(delay)) s or later: \(error)", request)
+                    note("failed, tried again later: \(error)", request)
                     blocked.formUnion(request.itemKeys)
                 }
             }
@@ -144,31 +190,67 @@ final class FilesRequestRunner: @unchecked Sendable {
         }
     }
 
-    /// The person wiped the data: every change waiting goes too, and the copy.
-    func wipe() async {
-        await gate.withLock {
-            guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return }
-            await onQueue {
+    /// How long a change to an item that is not there is kept.
+    private static let missingLifetime: TimeInterval = 7 * 86400
+
+    private func putOff(_ request: FilesRequest, after retry: Retry?, isBlocking: Bool = true) -> Date {
+        let delay = min((retry?.delay ?? 2.5) * 2, 3600)
+        let next = Retry(delay: delay, date: Date().addingTimeInterval(delay), isBlocking: isBlocking)
+        state.withLockUnchecked { $0.retries[request.id] = next }
+        return next.date
+    }
+
+    /// What can never be carried out is not thrown away: it is what the person wrote.
+    private static func keepAside(_ payload: URL, of request: FilesRequest) {
+        guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return }
+        do {
+            let containsKey = try request.action.isModel && CloudModelSecretSanitizer.hasPlaintextSecrets(in: Data(contentsOf: payload))
+            try FilesUnsavedFolder.keep(
+                payload, as: (request.path as NSString).lastPathComponent, containsKey: containsKey, atMs: request.createdMs,
+                stateFolder: FileProviderBridgeContract.stateDirectoryURL(containerURL: containerURL),
+            )
+        } catch {
+            let error = error as NSError
+            Logger.app.errorFile("[FilesRequests] what was dropped cannot be kept: \(error.domain) \(error.code)")
+        }
+    }
+
+    /// The person wipes the data: every change waiting goes too, and the copy. The one being carried out writes nothing any
+    /// more; iCloud can hold it up for long, so after `limit` the wipe goes on. The copy is not made again before
+    /// `FilesCopyKeeper.resume()`, or before a data area is opened.
+    func wipe(waitingAtMost limit: TimeInterval = 10) async {
+        guard let containerURL = FDConvDataArea.fileProviderContainerURLProvider() else { return }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                // First: no run starts after this.
+                FilesCopyKeeper.shared.empty(containerURL: containerURL)
+                state.withLockUnchecked { $0.permit }?.takeBack()
                 let count = FilesRequestStore(containerURL: containerURL).removeAll()
                 if count > 0 { Logger.app.infoFile("[FilesRequests] data wiped: \(count) changes from Files dropped") }
-                FilesCopyKeeper.shared.empty(containerURL: containerURL)
+                continuation.resume()
             }
-            state.withLockUnchecked { $0.retries = [:] }
         }
+        if await !Self.wait(atMost: limit, for: { [gate] in await gate.withLock {} }) {
+            Logger.app.errorFile("[FilesRequests] the data is wiped while a change from Files still waits for iCloud")
+        }
+        state.withLockUnchecked { $0.retries = [:] }
     }
 
     // MARK: One Request
 
-    private func carryOut(_ request: FilesRequest, in target: FilesCopyKeeper.Target) async throws -> Result {
-        if request.action == .deleteConversation { return try await delete(request, in: target.area) }
+    private func carryOut(_ request: FilesRequest, in target: FilesCopyKeeper.Target, _ permit: Permit) async throws -> Result {
+        if request.action == .deleteConversation { return try await delete(request, in: target.area, permit) }
         let outcome = try await onQueue {
             try FilesRequestArchive.carryOut(
                 request, payload: target.requests.payloadURL(of: request), in: target.area, secretStore: ModelManager.shared.secretStore,
+                mayWrite: permit.check,
             )
         }
         switch outcome {
         case let .waiting(url):
             return .waiting(url)
+        case .missing:
+            return .missing
         case let .superseded(reason):
             if request.action.isModel { await SmallFilesCoordinator.shared.reloadNow(kinds: [.model]) }
             return .superseded(reason)
@@ -187,50 +269,47 @@ final class FilesRequestRunner: @unchecked Sendable {
         }
     }
 
-    /// A delete is FlowDown's own, with the time it was made in Files. A conversation that went on after that stays, as when
-    /// any device deletes one that another still writes to.
-    private func delete(_ request: FilesRequest, in area: any DataArea) async throws -> Result {
+    /// A delete has the time it was made at in Files. A conversation that went on after that stays, as when any device
+    /// deletes one that another still writes to.
+    private func delete(_ request: FilesRequest, in area: any DataArea, _ permit: Permit) async throws -> Result {
         let root = area.conversationsURL
-        enum Look { case result(Result), package(URL, id: String) }
-        let look = try await onQueue { () throws -> Look in
+        let (result, deleted) = try await onQueue { () throws -> (Result, (package: URL, id: String)?) in
+            let package: URL
             switch FilesRequestArchive.place(of: request, in: area) {
-            case let .notDownloaded(url): return .result(.waiting(url))
-            case .missing(deletedAt: _?): return .result(.done(path: nil, conversationId: nil))
-            case .missing(deletedAt: nil): return .result(.superseded("the conversation is gone"))
-            case let .here(package):
+            case let .notDownloaded(url): return (.waiting(url), nil)
+            // Also gone without a marker: there is nothing to delete.
+            case .missing: return (.done(path: nil, conversationId: nil), nil)
+            case let .here(url): package = url
+            }
+            guard let id = request.conversationId?.lowercased() ?? FDConvStore.conversationId(ofPackage: package)?.lowercased(),
+                  ConversationDeletion.isValidMarkerConversationId(id)
+            else { throw FilesChangeError.invalidDocument("the conversation has no valid id") }
+            // The look and the delete are one step on the conversation's queue, where the app writes too.
+            return try DataAreaQueue.conversation(id).run("carry out a delete from Files") {
                 let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
-                guard !ConversationDeletion.hasRecords(after: request.createdMs, in: contents) else {
-                    return .result(.superseded("the conversation went on after it was deleted in Files"))
+                let edit = PendingConversationEdits.matching(
+                    conversationId: id, packagePath: FDConvStore.relativePath(ofPackage: package, root: root),
+                    in: PendingConversationEdits.fileURL(root: root),
+                )
+                guard !ConversationDeletion.hasRecords(after: request.createdMs, in: contents), (edit?.updatedAtMs ?? .min) <= request.createdMs else {
+                    return (.superseded("the conversation went on after it was deleted in Files"), nil)
                 }
-                guard let id = contents.header?.id?.lowercased() ?? request.conversationId, ConversationDeletion.isValidMarkerConversationId(id) else {
-                    throw FilesChangeError.invalidDocument("the conversation has no valid id")
-                }
-                return .package(package, id: id)
+                try permit.check()
+                try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: request.createdMs)
+                return (.done(path: nil, conversationId: nil), (package, id))
             }
         }
-        guard case let .package(package, id) = look else {
-            if case let .result(result) = look { return result }
-            return .superseded("")
-        }
-        let isListed = await MainActor.run { () -> Bool in
+        guard let deleted else { return result }
+        // Without a list yet (woken in the background) there is nothing to take it from.
+        await MainActor.run {
             let manager = ConversationManager.shared
-            guard manager.files.activeReconciler?.area === area, let listed = manager.files.entry(for: id) else { return false }
+            guard manager.files.activeReconciler?.area === area, let listed = manager.files.entry(for: deleted.id) else { return }
             manager.deleteConversationInDataArea(
                 identifier: listed.id, session: ConversationSessionManager.shared.cachedSession(for: listed.id),
-                package: package, root: root, deletedInFilesAt: request.createdMs,
+                package: deleted.package, root: root, deletedInFilesAt: request.createdMs,
             )
-            return true
         }
-        try await onQueue {
-            try DataAreaQueue.conversation(id).run("carry out a delete from Files") {
-                // Without a list yet (woken in the background), or when the app's delete was stopped half-way.
-                let marker = ConversationDeletion.marker(at: ConversationDeletion.markerURL(root: root, conversationId: id))
-                if !isListed || marker == nil || FDConvStore.packageStatus(of: package) == .downloaded {
-                    try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: request.createdMs)
-                }
-            }
-        }
-        return .done(path: nil, conversationId: nil)
+        return result
     }
 
     private func finish(
@@ -239,35 +318,44 @@ final class FilesRequestRunner: @unchecked Sendable {
         var newPath: String?
         switch result {
         case let .superseded(reason): Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) not needed: \(reason)")
-        case let .done(path, conversationId):
+        case let .done(path, _):
             Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out")
             newPath = path
-            if let path {
-                // The item came back under another name. What the person did to it afterwards is meant for that one.
-                for position in later[index...].indices where later[position].action.isModel == request.action.isModel && later[position].path == request.path {
-                    later[position].path = path
-                    later[position].conversationId = conversationId
-                    try target.requests.update(later[position])
-                }
-            }
-        case .waiting: return
+            if request.action.isDelete { dropRenames(of: request, in: target) }
+        case .waiting, .missing: return
         }
+        /// The item came back under another name. What the person did to it afterwards is meant for that one, also what they
+        /// did while this was carried out.
+        func passOn() throws {
+            guard case let .done(path?, conversationId) = result else { return }
+            for var next in target.requests.all()
+                where next.areaId == request.areaId && next.id != request.id && next.order > request.order
+                && next.action.isModel == request.action.isModel && next.path == request.path
+            {
+                next.path = path
+                next.conversationId = conversationId
+                try target.requests.update(next)
+                if let position = later[index...].firstIndex(where: { $0.id == next.id }) { later[position] = next }
+            }
+        }
+        try passOn()
         let paths = [request.path] + [newPath].compactMap(\.self)
         await onQueue {
             for path in paths { FilesCopyKeeper.shared.refresh(path, isModel: request.action.isModel, done: request.id) }
         }
+        // Files does not have it at the old place from here on.
+        try passOn()
         try step(.refreshed, request)
         try target.requests.remove(request)
         state.withLockUnchecked { $0.retries[request.id] = nil }
         try step(.removed, request)
     }
 
-    /// The change itself is wrong, whatever the archive holds. The extension checks before it writes one down.
-    private static func isHopeless(_ error: Error) -> Bool {
-        switch error {
-        case FilesChangeError.invalidDocument, FilesChangeError.plaintextSecrets, is ConversationMerge.MergeError: true
-        default: false
-        }
+    /// Renames that wait for an item to come, which the person deleted after them.
+    private func dropRenames(of request: FilesRequest, in target: FilesCopyKeeper.Target) {
+        for earlier in target.requests.all() where earlier.areaId == request.areaId && earlier.order < request.order
+            && [.renameConversation, .renameModel].contains(earlier.action) && !earlier.itemKeys.isDisjoint(with: request.itemKeys)
+        { try? target.requests.remove(earlier) }
     }
 
     /// Once for each request and reason, without what it is about.
@@ -304,5 +392,10 @@ final class FilesRequestRunner: @unchecked Sendable {
             s.stepHook = hook
             s.retries = [:]
         }
+    }
+
+    /// As if it had failed for some minutes.
+    func setTriedForTesting(_ id: String) {
+        state.withLockUnchecked { $0.retries[id] = Retry(delay: 80, date: .distantPast, isBlocking: false) }
     }
 }

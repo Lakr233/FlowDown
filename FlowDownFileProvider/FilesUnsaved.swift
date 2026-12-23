@@ -31,14 +31,13 @@
     final class FilesUnsavedStore: Sendable {
         /// The person may never save the item again, and an old mark tells nothing any more.
         static let lifetimeMs: Int64 = 7 * 86_400_000
-        static let keptCount = 20
 
-        private let folderURL: URL
+        private let stateFolder: URL
         private let stateURL: URL
         private let lock = OSAllocatedUnfairLock()
 
         init(stateFolder: URL) {
-            folderURL = stateFolder.appendingPathComponent(FileProviderBridgeContract.unsavedFolderName, isDirectory: true)
+            self.stateFolder = stateFolder
             stateURL = stateFolder.appendingPathComponent(FileProviderBridgeContract.unsavedStateFileName, isDirectory: false)
         }
 
@@ -56,19 +55,9 @@
             }
         }
 
-        /// Keeps a copy of what was written. A model with a key is kept without it, or not at all when it cannot be taken out.
+        /// Keeps a copy of what was written (`FilesUnsavedFolder`).
         func keep(_ url: URL, containsKey: Bool, atMs: Int64) throws {
-            try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-            let kept = folderURL.appendingPathComponent("\(atMs)-\(UUID().uuidString.prefix(8))-\(url.lastPathComponent)")
-            if containsKey {
-                guard case let .usable(_, data, _) = try FilesModelFile(data: Data(contentsOf: url)),
-                      !CloudModelSecretSanitizer.hasPlaintextSecrets(in: data) else { return }
-                try data.write(to: kept, options: .atomic)
-            } else {
-                try FileManager.default.copyItem(at: url, to: kept)
-            }
-            let names = try FileManager.default.contentsOfDirectory(atPath: folderURL.path).sorted()
-            for name in names.dropLast(Self.keptCount) { try? FileManager.default.removeItem(at: folderURL.appendingPathComponent(name)) }
+            try FilesUnsavedFolder.keep(url, as: url.lastPathComponent, containsKey: containsKey, atMs: atMs, stateFolder: stateFolder)
         }
 
         private func read() -> [String: FilesUnsavedReason] {

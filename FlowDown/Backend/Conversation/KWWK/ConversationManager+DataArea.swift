@@ -2120,7 +2120,8 @@ extension ConversationManager {
     /// off the list (`ConversationDeletion.delete`); the launch finishes a delete that stopped half-way. No row is marked:
     /// the marker says it is deleted, here and on every device. A send still running is stopped with the file closed
     /// first, as on step 2's path.
-    /// `deletedInFilesAt`: when it was deleted in Files, which can be long before this.
+    /// `deletedInFilesAt`: when it was deleted in Files. `FilesRequestRunner` has carried that out in the data area, and only
+    /// the app's own list and what it has open are left.
     func deleteConversationInDataArea(
         identifier: Conversation.ID, session: ConversationSession?, package: URL?, root: URL, deletedInFilesAt: Int64? = nil,
     ) {
@@ -2137,13 +2138,15 @@ extension ConversationManager {
         // area nor coordinated, so iCloud never holds it), written first so an app killed right after the tap still
         // finishes the delete at the next launch, even while the conversation's queue is busy with a slow file. Timed: a
         // write that takes longer than 100 ms is logged.
-        do {
-            try DataAreaQueue.timingMainThreadWait("list conversation \(id) for deletion") {
-                // The edits waiting for its package stay until the marker is written (`ConversationDeletion.delete`).
-                try FDConvStore.addPendingDeletion(pendingEntry, in: list)
+        if deletedInFilesAt == nil {
+            do {
+                try DataAreaQueue.timingMainThreadWait("list conversation \(id) for deletion") {
+                    // The edits waiting for its package stay until the marker is written (`ConversationDeletion.delete`).
+                    try FDConvStore.addPendingDeletion(pendingEntry, in: list)
+                }
+            } catch {
+                Logger.app.errorFile("[KWWK] cannot list conversation \(identifier) for deletion, its marker decides: \(error)")
             }
-        } catch {
-            Logger.app.errorFile("[KWWK] cannot list conversation \(identifier) for deletion, its marker decides: \(error)")
         }
         session?.engine?.close()
         session?.cancelCurrentTask {}
@@ -2161,13 +2164,15 @@ extension ConversationManager {
                 }
             }
         } else {
-            DataAreaQueue.conversation(id).enqueue {
-                do {
-                    let effectiveDeletedAt = deletedInFilesAt ?? max(deletedAt, ConversationTimestamp.milliseconds(of: Date()))
-                    try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: effectiveDeletedAt)
-                    Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
-                } catch {
-                    Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error)")
+            if deletedInFilesAt == nil {
+                DataAreaQueue.conversation(id).enqueue {
+                    do {
+                        let effectiveDeletedAt = max(deletedAt, ConversationTimestamp.milliseconds(of: Date()))
+                        try ConversationDeletion.delete(conversationId: id, package: package, root: root, deletedAt: effectiveDeletedAt)
+                        Logger.app.infoFile("[KWWK] deleted conversation \(id): marker written, file removed")
+                    } catch {
+                        Logger.app.errorFile("[KWWK] cannot finish the delete of conversation \(id), the next launch does: \(error)")
+                    }
                 }
             }
             files.deleted(id, packagePath: path.isEmpty ? nil : path, deletedAt: deletedAt)

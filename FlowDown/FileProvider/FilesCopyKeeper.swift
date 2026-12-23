@@ -33,7 +33,14 @@ final class FilesCopyKeeper: @unchecked Sendable {
         var paths: Set<String> = []
         var looksAtModels = false
         var looksAtEverything = false
-        var isScheduled = false
+        /// Items to look at again, and when. "" for the models.
+        var later: [String: Date] = [:]
+        var everythingAt: Date?
+        /// When the next look is. Only the look with the last number is made: an earlier one takes the place of a later one.
+        var due: DispatchTime?
+        var lookNumber = 0
+        /// The data is being wiped: nothing of it gets into the copy again.
+        var isPaused = false
         var batchDelay: TimeInterval = 0.5
         var itemInterval: TimeInterval = 3
         var beforeSwap: (@Sendable (String) -> Void)?
@@ -54,11 +61,14 @@ final class FilesCopyKeeper: @unchecked Sendable {
     private var catalogSavedAt = Date.distantPast
     /// When an item may be copied again: a conversation being written to changes many times a second.
     private var nextCopy: [String: Date] = [:]
+    /// The looks at a list that was not whole, one after the other.
+    private var unfinishedLooks = 0
     private var loggedErrors: Set<String> = []
 
     init() {}
 
-    var target: Target? { state.withLockUnchecked { $0.target } }
+    /// Nil also while the data is wiped.
+    var target: Target? { state.withLockUnchecked { $0.isPaused ? nil : $0.target } }
 
     // MARK: The Data Area
 
@@ -69,18 +79,17 @@ final class FilesCopyKeeper: @unchecked Sendable {
     func open(area: any DataArea, areaId: String?, isOtherAccount: Bool = false, containerURL: URL) {
         let root = FilesCopy.rootURL(containerURL: containerURL)
         let published = FileProviderActiveAreaState.read(from: FileProviderBridgeContract.activeAreaStateURL(containerURL: containerURL))
-        let hasCopy = FileManager.default.fileExists(atPath: root.path)
         swapLock.withLock {
             state.withLockUnchecked { s in
                 s.generation += 1
                 s.target = areaId.map {
                     Target(area: area, areaId: $0, root: root, requests: FilesRequestStore(containerURL: containerURL), generation: s.generation)
                 }
-                s.paths = []
-                s.looksAtModels = false
-                s.looksAtEverything = false
+                Self.forgetLooks(&s)
+                s.isPaused = false
             }
-            if hasCopy, areaId == nil || FilesCopyState.read(root: root)?.areaId != areaId { Self.removeCopy(root) }
+            // Asked for in here: a pass over the data that was open before may just have made it.
+            if FileManager.default.fileExists(atPath: root.path), areaId == nil || FilesCopyState.read(root: root)?.areaId != areaId { Self.removeCopy(root) }
             if isOtherAccount { Self.removeOpenedFiles(containerURL) }
             if let published, published.areaId != areaId {
                 try? FileManager.default.removeItem(at: FileProviderBridgeContract.conversationTitlesURL(containerURL: containerURL))
@@ -88,20 +97,39 @@ final class FilesCopyKeeper: @unchecked Sendable {
         }
         Self.removeLeftovers(beside: root)
         target?.requests.removeLeftovers()
+        // After an app that was stopped in the middle of a copy. In order with the looks, which use it.
+        queue.async { try? FileManager.default.removeItem(at: FilesCopy.stagingURL(root: root)) }
     }
 
-    /// The data was wiped, or is about to be: the copy starts again from nothing.
+    /// The data is about to be wiped: the copy goes, and is not made again before `resume()`.
     func empty(containerURL: URL) {
         swapLock.withLock {
             state.withLockUnchecked { s in
                 s.generation += 1
+                s.isPaused = true
+                Self.forgetLooks(&s)
                 guard let target = s.target else { return }
                 s.target = Target(area: target.area, areaId: target.areaId, root: target.root, requests: target.requests, generation: s.generation)
             }
             Self.removeCopy(FilesCopy.rootURL(containerURL: containerURL))
             Self.removeOpenedFiles(containerURL)
         }
+    }
+
+    /// The data was wiped, or could not be: the copy is made from what there is now.
+    func resume() {
+        state.withLockUnchecked { $0.isPaused = false }
         changed(everything: true)
+    }
+
+    private static func forgetLooks(_ s: inout State) {
+        s.paths = []
+        s.looksAtModels = false
+        s.looksAtEverything = false
+        s.later = [:]
+        s.everythingAt = nil
+        s.due = nil
+        s.lookNumber += 1
     }
 
     /// What Files gave to other apps to open, and what they wrote that could not be saved.
@@ -152,24 +180,36 @@ final class FilesCopyKeeper: @unchecked Sendable {
         schedule { $0.looksAtEverything = $0.looksAtEverything || everything }
     }
 
-    private func schedule(after delay: TimeInterval? = nil, _ note: (inout State) -> Void) {
-        let wait = state.withLockUnchecked { s -> TimeInterval? in
-            guard s.target != nil else { return nil }
+    /// The next look is at `date`, or soon. One that is to come later does not hold it up.
+    private func schedule(at date: Date? = nil, _ note: (inout State) -> Void) {
+        let next = state.withLockUnchecked { s -> (due: DispatchTime, number: Int)? in
+            guard s.target != nil, !s.isPaused else { return nil }
             note(&s)
-            guard !s.isScheduled else { return nil }
-            s.isScheduled = true
-            return delay ?? s.batchDelay
+            let due = DispatchTime.now() + (date.map { max($0.timeIntervalSinceNow, 0.1) } ?? s.batchDelay)
+            if let earlier = s.due, earlier <= due { return nil }
+            s.due = due
+            s.lookNumber += 1
+            return (due, s.lookNumber)
         }
-        guard let wait else { return }
-        queue.asyncAfter(deadline: .now() + wait) { [weak self] in self?.look() }
+        guard let next else { return }
+        queue.asyncAfter(deadline: next.due) { [weak self] in self?.look(number: next.number) }
     }
 
     // MARK: Looking
 
-    private func look() {
-        let (target, paths, models, everything, listProvider) = state.withLockUnchecked { s in
+    /// `number` nil: now, whatever is scheduled.
+    private func look(number: Int? = nil) {
+        let (target, paths, models, everything, listProvider) = state.withLockUnchecked { s -> (Target?, Set<String>, Bool, Bool, @Sendable (any DataArea) -> List?) in
+            guard number == nil || number == s.lookNumber, !s.isPaused else { return (nil, [], false, false, s.list) }
+            s.due = nil
+            let now = Date()
+            if let date = s.everythingAt, date <= now { s.looksAtEverything = true }
+            for (path, date) in s.later where date <= now || s.looksAtEverything {
+                s.later[path] = nil
+                if path.isEmpty { s.looksAtModels = true } else { s.paths.insert(path) }
+            }
+            if s.looksAtEverything { s.everythingAt = nil }
             defer {
-                s.isScheduled = false
                 s.paths = []
                 s.looksAtModels = false
                 s.looksAtEverything = false
@@ -186,20 +226,30 @@ final class FilesCopyKeeper: @unchecked Sendable {
             if models || everything { lookAtModels(&pass) }
             guard isCurrent(target) else { return }
             if everything, !pass.isCutShort {
-                if list.isWhole { copyState?.isComplete = true } else { pass.again = true }
-            }
-            finish(&pass, saves: everything)
-            let retry = pass.later.values.min().map { max($0.timeIntervalSinceNow, 0.1) }
-            if pass.again || pass.isCutShort {
-                schedule(after: pass.isCutShort ? 60 : 2) { $0.looksAtEverything = true }
-            } else if let retry {
-                let later = pass.later
-                schedule(after: retry) { s in
-                    s.paths.formUnion(later.keys.filter { !$0.isEmpty })
-                    if later[""] != nil { s.looksAtModels = true }
+                if list.isWhole {
+                    copyState?.isComplete = true
+                    unfinishedLooks = 0
+                } else {
+                    // The whole list asks for everything itself when it is adopted. This is only for when that is missed.
+                    pass.again = [10, 60, 300][min(unfinishedLooks, 2)]
+                    unfinishedLooks += 1
                 }
             }
+            finish(&pass, saves: everything)
+            putOff(pass)
         }
+    }
+
+    /// What the pass could not do is looked at again later, and so is what was put off before.
+    private func putOff(_ pass: Pass) {
+        let again = pass.isCutShort ? 60 : pass.again
+        let next = state.withLockUnchecked { s -> Date? in
+            guard s.generation == pass.target.generation else { return nil }
+            s.later.merge(pass.later) { min($0, $1) }
+            if let date = again.map({ Date().addingTimeInterval($0) }) { s.everythingAt = min(s.everythingAt ?? date, date) }
+            return (Array(s.later.values) + [s.everythingAt].compactMap(\.self)).min()
+        }
+        if let next { schedule(at: next) { _ in } }
     }
 
     private struct Pass {
@@ -209,7 +259,8 @@ final class FilesCopyKeeper: @unchecked Sendable {
         var changed = false
         /// Something in the copy itself could not be written, so it does not say all there is.
         var isCutShort = false
-        var again = false
+        /// After how long to look at everything again.
+        var again: TimeInterval?
         var copied = 0
         /// Items to look at again, and when. "" for the models.
         var later: [String: Date] = [:]
@@ -231,6 +282,10 @@ final class FilesCopyKeeper: @unchecked Sendable {
         return (conversations, models)
     }
 
+    /// Whether the item in the copy stays as the person sees it: they changed it in Files, maybe since the pass began. One
+    /// that is not there, after the copy was made anew, is put in.
+    private func isKept(_ destination: URL, isDeleted: Bool?) -> Bool { isDeleted.map { $0 || !Self.isMissing(destination) } ?? false }
+
     private func isCurrent(_ target: Target) -> Bool { state.withLockUnchecked { $0.generation == target.generation } }
 
     private func begin(_ pass: inout Pass) {
@@ -241,6 +296,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             writtenState = FilesCopyState.read(root: target.root).flatMap { $0.areaId == target.areaId ? $0 : nil }
             copyState = writtenState
             nextCopy = [:]
+            unfinishedLooks = 0
         } else if !FileManager.default.fileExists(atPath: target.root.path) {
             // Wiped while the app runs.
             catalog = nil
@@ -384,8 +440,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
             state.withLockUnchecked { $0.beforeSwap }?(path)
             var isWaiting = false
             let isIn = try inCopy(target) {
-                // Changed in Files since this pass began: what the person sees there stays.
-                isWaiting = waiting(in: target, done: pass.done).conversations[path] != nil
+                isWaiting = isKept(destination, isDeleted: waiting(in: target, done: pass.done).conversations[path])
                 guard !isWaiting else { return }
                 try FilesCopy.swap(staging, into: destination)
                 unlink(FilesCopy.placeholderURL(for: destination).path)
@@ -430,7 +485,12 @@ final class FilesCopyKeeper: @unchecked Sendable {
     private func putPlaceholder(_ path: String, _ itemState: FilesCopyCatalog.Item.State, _ pass: inout Pass) {
         let destination = FilesCopy.conversationsURL(root: pass.target.root).appendingPathComponent(path, isDirectory: true)
         do {
-            guard try inCopy(pass.target, { try Self.replaceByPlaceholder(destination) }) else { return }
+            var isWaiting = false
+            let isIn = try inCopy(pass.target) {
+                isWaiting = isKept(destination, isDeleted: waiting(in: pass.target, done: pass.done).conversations[path])
+                if !isWaiting { try Self.replaceByPlaceholder(destination) }
+            }
+            guard isIn, !isWaiting else { return }
             catalog?.conversations[path] = .init(stamp: "", state: itemState)
             if itemState != .refused { copyState?.unreadableConversations[path] = nil }
             pass.changed = true
@@ -572,7 +632,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
         do {
             var isWaiting = false
             let isIn = try inCopy(pass.target) {
-                isWaiting = waiting(in: pass.target, done: pass.done).models[name] != nil
+                isWaiting = isKept(destination, isDeleted: waiting(in: pass.target, done: pass.done).models[name])
                 guard !isWaiting else { return }
                 if let data {
                     let staging = FilesCopy.stagingURL(root: pass.target.root)
@@ -622,6 +682,7 @@ final class FilesCopyKeeper: @unchecked Sendable {
                     lookAt(path, isHeld: false, isForced: true, &pass)
                 }
                 finish(&pass, saves: false)
+                putOff(pass)
             }
         }
     }

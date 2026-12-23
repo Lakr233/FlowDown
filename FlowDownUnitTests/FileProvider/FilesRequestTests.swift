@@ -431,6 +431,7 @@
                 await FilesRequestRunner.shared.wipe()
                 #expect(d.requests.all().isEmpty)
                 FilesRequestRunner.shared.setStepHookForTesting(nil)
+                FilesCopyKeeper.shared.resume()
                 await d.settle()
                 #expect(try Self.title(d.contents(item)) != "Never")
                 // Made again from what the archive has.
@@ -492,6 +493,324 @@
                 for case let file as URL in FileManager.default.enumerator(at: d.group, includingPropertiesForKeys: nil)! where !file.hasDirectoryPath {
                     #expect(try Data(contentsOf: file).range(of: Data("canary".utf8)) == nil, "\(file.lastPathComponent)")
                 }
+            }
+        }
+
+        // MARK: Older And Newer
+
+        private static func modelId(_ id: String) -> NSFileProviderItemIdentifier { NSFileProviderItemIdentifier("cmodel:\(id).fdmodel") }
+
+        private static func change(_ url: URL, name: String, ms: Int64) throws {
+            var model = try CloudModelFile.decode(from: Data(contentsOf: url))
+            model.name = name
+            model.modifiedMs = ms
+            model.modified = Date(timeIntervalSince1970: Double(ms) / 1000)
+            try model.encode().write(to: url)
+        }
+
+        @Test @MainActor
+        func `a delete of a model that is not downloaded waits and spares one changed later`() async throws {
+            try await with("files-model-away") { d in
+                try await d.launch()
+                let changed = try d.addModel("m1"), quiet = try d.addModel("m2")
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                for id in ["m1", "m2"] { _ = try d.files().deleteItem(withIdentifier: Self.modelId(id)) }
+                try Self.change(changed, name: "Changed later", ms: Self.nowMs + 60000)
+                var kept: [(URL, URL, URL)] = []
+                for url in [changed, quiet] {
+                    let aside = d.sandbox.folder.appendingPathComponent(url.lastPathComponent)
+                    try FileManager.default.moveItem(at: url, to: aside)
+                    try kept.append((url, aside, DataAreaFixtures.placeholder(for: url)))
+                }
+                try await d.launch()
+                #expect(d.requests.all().count == 2)
+                for id in ["m1", "m2"] { #expect(!SmallFileStore.hasDeletionMarker(id: id, kind: .model, in: d.area)) }
+                // Files goes on showing neither.
+                #expect(try d.files().children(of: MappedRootKind.cloudModels.itemIdentifier).isEmpty)
+
+                for (url, aside, placeholder) in kept {
+                    try FileManager.default.removeItem(at: placeholder)
+                    try FileManager.default.moveItem(at: aside, to: url)
+                }
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(try d.model(changed).name == "Changed later")
+                #expect(!DataAreaFixtures.exists(quiet) && SmallFileStore.hasDeletionMarker(id: "m2", kind: .model, in: d.area))
+                #expect(try d.files().children(of: MappedRootKind.cloudModels.itemIdentifier).count == 1)
+            }
+        }
+
+        /// A model deleted for good, in the archive too, and its file.
+        @MainActor
+        private func deletedModel(_ d: Device) async throws -> URL {
+            try await d.launch()
+            let model = try d.addModel("m1")
+            let source = d.sandbox.folder.appendingPathComponent("m1.fdmodel")
+            try FileManager.default.copyItem(at: model, to: source)
+            await d.quit()
+            try await d.launch()
+            await d.quit()
+            _ = try d.files().deleteItem(withIdentifier: Self.modelId("m1"))
+            try await d.launch()
+            #expect(d.requests.all().isEmpty && !DataAreaFixtures.exists(model))
+            await d.quit()
+            return source
+        }
+
+        @Test @MainActor
+        func `an import of a model carried out twice keeps what was changed in between`() async throws {
+            try await with("files-model-twice") { d in
+                let source = try await deletedModel(d)
+                _ = try d.files().importDocument(at: source, toParentItemIdentifier: MappedRootKind.cloudModels.itemIdentifier)
+                let request = try #require(d.requests.all().first)
+                FilesRequestRunner.shared.setStepHookForTesting { step, _ in if step == .archived { throw CancellationError() } }
+                try await d.launch()
+                await d.quit()
+                #expect(d.requests.all().count == 1)
+                let url = SmallFileKind.model.fileURL(in: d.area, id: request.entryId)
+                try Self.change(url, name: "Changed meanwhile", ms: Self.nowMs + 60000)
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(try d.model(url).name == "Changed meanwhile")
+            }
+        }
+
+        @Test @MainActor
+        func `a change made while an import comes back under a new name is for the new one`() async throws {
+            try await with("files-pass-on") { d in
+                let source = try await deletedModel(d)
+                _ = try d.files().importDocument(at: source, toParentItemIdentifier: MappedRootKind.cloudModels.itemIdentifier)
+                let request = try #require(d.requests.all().first)
+                let requests = d.requests
+                FilesRequestRunner.shared.setStepHookForTesting { step, done in
+                    guard step == .archived, done.id == request.id else { return }
+                    try requests.add(FilesRequest(areaId: done.areaId, createdMs: done.createdMs + 1, action: .renameModel, path: done.path, name: "Renamed meanwhile"))
+                }
+                try await d.launch()
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(try d.model(SmallFileKind.model.fileURL(in: d.area, id: request.entryId)).name == "Renamed meanwhile")
+            }
+        }
+
+        @Test @MainActor
+        func `an edit after putting back a deleted conversation is in the one that came back`() async throws {
+            try await with("files-back-edited") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                let source = d.sandbox.folder.appendingPathComponent("elsewhere.fdconv")
+                try FileManager.default.copyItem(at: item.url, to: source)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().deleteItem(withIdentifier: item.fileId)
+                try await d.launch()
+                await d.quit()
+                let deletedAt = try #require(d.deletedAt(item))
+                guard case let .deletedAt(ms) = deletedAt else { return #expect(Bool(false)) }
+
+                _ = try d.files().importDocument(at: source, toParentItemIdentifier: MappedRootKind.conversations.itemIdentifier)
+                let path = try #require(d.requests.all().first?.path)
+                try write("in-files", after: "a", to: Item(id: item.id, path: path, url: item.url), in: d.files())
+                #expect(d.requests.all().count == 2)
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                let back = try #require(d.package(ofId: FilesConversationChange.restoredConversationId(oldId: item.id, deletedAtMs: ms)))
+                let texts = try ConversationFileContents.parse(Data(contentsOf: ConversationPackage.jsonlURL(package: back))).lines
+                #expect(texts.count == 2)
+                #expect(try String(decoding: Data(contentsOf: ConversationPackage.jsonlURL(package: back)), as: UTF8.self).contains("in-files"))
+                #expect(d.package(ofId: item.id) == nil)
+            }
+        }
+
+        // MARK: Damaged And Missing
+
+        @Test @MainActor
+        func `a damaged archive never costs a change and a damaged change is kept aside`() async throws {
+            try await with("files-damaged") { d in
+                try await d.launch()
+                let edited = try d.add(["a"]), renamed = try d.add(["b"]), other = try d.add(["c"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                try write("in-files", after: "a", to: edited, in: d.files())
+                let areaId = try #require(d.requests.all().first?.areaId)
+                try d.requests.add(FilesRequest(areaId: areaId, createdMs: Self.nowMs, action: .renameConversation, path: renamed.path, name: "New"))
+                let sound = try Data(contentsOf: ConversationPackage.jsonlURL(package: renamed.url))
+                for item in [edited, renamed] { try Data("{\"type\":\"ses".utf8).write(to: ConversationPackage.jsonlURL(package: item.url)) }
+                try d.requests.add(FilesRequest(areaId: areaId, createdMs: Self.nowMs, action: .editConversation, path: other.path, conversationId: other.id)) { payload in
+                    try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+                    try Data("not a line".utf8).write(to: ConversationPackage.jsonlURL(package: payload))
+                }
+                try await d.launch()
+                #expect(try d.contents(edited).lines.contains { $0.id == "in-files" })
+                // Not to be done now, and not dropped.
+                #expect(d.requests.all().map(\.path) == [renamed.path])
+                let unsaved = FileProviderBridgeContract.stateDirectoryURL(containerURL: d.group).appendingPathComponent(FileProviderBridgeContract.unsavedFolderName)
+                let kept = try #require(FileManager.default.contentsOfDirectory(at: unsaved, includingPropertiesForKeys: nil).first)
+                #expect(try Data(contentsOf: ConversationPackage.jsonlURL(package: kept)) == Data("not a line".utf8))
+                #expect(try d.contents(other).lines.contains { $0.id == "c" })
+
+                try sound.write(to: ConversationPackage.jsonlURL(package: renamed.url))
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(try Self.title(d.contents(renamed)) == "New")
+            }
+        }
+
+        @Test @MainActor
+        func `a rename of what is not there holds up no later change and ends`() async throws {
+            try await with("files-missing") { d in
+                try await d.launch()
+                let edited = try d.add(["a"]), deleted = try d.add(["b"]), gone = try d.add(["c"]), away = try d.add(["d"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                for item in [edited, deleted, gone, away] { _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "New.fdconv") }
+                try write("in-files", after: "a", to: edited, in: d.files())
+                _ = try d.files().deleteItem(withIdentifier: deleted.fileId)
+                let aside = d.sandbox.folder.appendingPathComponent("aside.fdconv")
+                try FileManager.default.moveItem(at: away.url, to: aside)
+                for item in [edited, deleted, gone] { try FileManager.default.removeItem(at: item.url) }
+                try await d.launch()
+                #expect(try d.contents(edited).lines.contains { $0.id == "in-files" })
+                #expect(!d.requests.all().contains { $0.path == deleted.path || $0.action != .renameConversation })
+
+                // It was only on its way.
+                try FileManager.default.moveItem(at: aside, to: away.url)
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                await d.settle()
+                #expect(try Self.title(d.contents(edited)) == "New")
+                #expect(try Self.title(d.contents(away)) == "New")
+                #expect(d.requests.all().map(\.path) == [gone.path])
+
+                // A week later.
+                var old = try #require(d.requests.all().first)
+                old.createdMs -= 8 * 86_400_000
+                try d.requests.update(old)
+                FilesRequestRunner.shared.setTriedForTesting(old.id)
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(throws: (any Error).self) { try d.files().entry(for: gone.fileId) }
+            }
+        }
+
+        // MARK: At The Same Time
+
+        @Test @MainActor
+        func `what is written while a delete from Files is on its way keeps the conversation`() async throws {
+            try await with("files-delete-race") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().deleteItem(withIdentifier: item.fileId)
+                try await d.openData()
+                let (jsonl, ms) = (ConversationPackage.jsonlURL(package: item.url), Self.nowMs + 60000)
+                let entry = Self.message("later", after: "a", ms: ms)
+                let isWriting = DispatchSemaphore(value: 0)
+                // The app writes on the conversation's queue, and the delete is behind it.
+                DataAreaQueue.conversation(item.id).enqueue {
+                    isWriting.signal()
+                    Thread.sleep(forTimeInterval: 1)
+                    try? ConversationFileWriter.appending(entry, to: Data(contentsOf: jsonl)).write(to: jsonl)
+                }
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global().async {
+                        isWriting.wait()
+                        continuation.resume()
+                    }
+                }
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(try d.contents(item).lines.contains { $0.id == "later" })
+                #expect(d.deletedAt(item) == nil)
+            }
+        }
+
+        @Test @MainActor
+        func `an old delete from Files spares the conversation put back after a delete in the app`() async throws {
+            try await with("files-delete-restored") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                let source = d.sandbox.folder.appendingPathComponent("elsewhere.fdconv")
+                try FileManager.default.copyItem(at: item.url, to: source)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().deleteItem(withIdentifier: item.fileId)
+                try ConversationDeletion.delete(conversationId: item.id, package: item.url, root: d.area.conversationsURL, deletedAt: Self.nowMs + 1000)
+                let step = try FilesConversationChange.importPackage(source, root: d.area.conversationsURL, nowMs: Self.nowMs) { try $1($0) }
+                guard case let .imported(back) = step else { return #expect(Bool(false)) }
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(DataAreaFixtures.exists(back.package) && ConversationManager.shared.conversations.value[back.conversationId] != nil)
+            }
+        }
+
+        @Test @MainActor
+        func `a switch that goes on without a slow change leaves it whole and waiting`() async throws {
+            try await with("files-slow-switch") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "New.fdconv")
+                FilesRequestRunner.shared.setStepHookForTesting { _, _ in throw CancellationError() }
+                try await d.openData()
+                await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
+                await FilesRequestRunner.shared.run()
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                let isHeld = DispatchSemaphore(value: 0)
+                DataAreaQueue.conversation(item.id).enqueue { isHeld.wait() }
+                await FilesRequestRunner.shared.run(whileSwitching: true, waitingAtMost: 0.5)
+                isHeld.signal()
+                await DataAreaQueue.drainAllQueues()
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(d.requests.all().count == 1)
+                #expect(try Self.title(d.contents(item)) != "New")
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(try Self.title(d.contents(item)) == "New")
+            }
+        }
+
+        @Test @MainActor
+        func `a wipe does not wait for ever and what was held up changes nothing after it`() async throws {
+            try await with("files-slow-wipe") { d in
+                try await d.launch()
+                let item = try d.add(["a"])
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                _ = try d.files().renameItem(withIdentifier: item.fileId, toName: "Never.fdconv")
+                FilesRequestRunner.shared.setStepHookForTesting { _, _ in throw CancellationError() }
+                try await d.openData()
+                await ConversationManager.shared.files.activeReconciler?.waitUntilIdle()
+                await FilesRequestRunner.shared.run()
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                let isHeld = DispatchSemaphore(value: 0)
+                DataAreaQueue.conversation(item.id).enqueue { isHeld.wait() }
+                let run = Task.detached { await FilesRequestRunner.shared.run() }
+                try await Task.sleep(for: .milliseconds(300))
+                let start = Date()
+                await FilesRequestRunner.shared.wipe(waitingAtMost: 0.5)
+                #expect(Date().timeIntervalSince(start) < 5)
+                #expect(d.requests.all().isEmpty && !FileManager.default.fileExists(atPath: d.copy.path))
+                isHeld.signal()
+                await run.value
+                await DataAreaQueue.drainAllQueues()
+                #expect(try Self.title(d.contents(item)) != "Never")
+                #expect(!FileManager.default.fileExists(atPath: d.copy.path))
+                FilesCopyKeeper.shared.resume()
+                await d.settle()
+                #expect(FilesCopyState.read(root: d.copy)?.isComplete == true)
             }
         }
     }
