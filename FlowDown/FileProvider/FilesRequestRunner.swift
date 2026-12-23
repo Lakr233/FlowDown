@@ -50,6 +50,8 @@ final class FilesRequestRunner: @unchecked Sendable {
     /// What a carried out request needs once the archive has it.
     private enum Result {
         case done(path: String?, conversationId: String?)
+        /// One of several files with the conversation is gone, and what it had is in the one at this path.
+        case merged(into: String, conversationId: String)
         case superseded(String)
         case waiting(URL)
         case missing
@@ -135,6 +137,11 @@ final class FilesRequestRunner: @unchecked Sendable {
             var blocked: Set<String> = []
             /// Items with a change that failed. A delete made after it does not wait for it: the marker ends the change.
             var failing: Set<String> = []
+            /// A delete that failed holds up a later one too: with two files of one conversation, the first goes into the second.
+            func hold(_ request: FilesRequest) {
+                failing.formUnion(request.itemKeys)
+                if request.action == .deleteConversation { blocked.formUnion(request.itemKeys) }
+            }
             var nextLook: Date?
             var changed = false
             var index = 0
@@ -149,7 +156,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                 // `!(a < b)`, not `<=`: see Date+BackDeployedComparison.swift.
                 guard !isBlocked, !isBehindFailed, retry.map({ !(Date() < $0.date) || $0.isMissing && hasCome(request, in: target.area) }) ?? true else {
                     if isBlocked { blocked.formUnion(request.itemKeys) }
-                    if isBehindFailed || retry?.isBlocking ?? false { failing.formUnion(request.itemKeys) }
+                    if isBehindFailed || retry?.isBlocking ?? false { hold(request) }
                     if let retry { nextLook = min(nextLook ?? retry.date, retry.date) }
                     continue
                 }
@@ -161,7 +168,10 @@ final class FilesRequestRunner: @unchecked Sendable {
                     try step(.begun, request)
                     var result = try await carryOut(request, in: target, permit)
                     // One that is in the archive is finished also then: a switch copies the archive after the last write.
-                    if case .done = result {} else if permit.isTakenBack { throw CancellationError() }
+                    switch result {
+                    case .done, .merged: break
+                    default: if permit.isTakenBack { throw CancellationError() }
+                    }
                     if case let .waiting(url) = result {
                         await onQueue { _ = try? target.area.startDownloading(url) }
                         note("waits for a download", request)
@@ -213,7 +223,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                     let date = putOff(request, after: retry)
                     nextLook = min(nextLook ?? date, date)
                     note("failed, tried again later: \(error)", request)
-                    failing.formUnion(request.itemKeys)
+                    hold(request)
                 }
             }
             if let nextLook { wake(after: max(nextLook.timeIntervalSinceNow, 0.5)) }
@@ -288,7 +298,7 @@ final class FilesRequestRunner: @unchecked Sendable {
     // MARK: One Request
 
     private func carryOut(_ request: FilesRequest, in target: FilesCopyKeeper.Target, _ permit: Permit) async throws -> Result {
-        if request.action == .deleteConversation { return try await delete(request, in: target.area, permit) }
+        if request.action == .deleteConversation { return try await delete(request, in: target, permit) }
         let outcome = try await onQueue { [self] in
             defer { state.withLockUnchecked { $0.afterWrite }?() }
             return try permit.run(in: target.area) {
@@ -322,14 +332,16 @@ final class FilesRequestRunner: @unchecked Sendable {
     }
 
     /// A delete has the time it was made at in Files. A conversation that went on after that stays, as when any device
-    /// deletes one that another still writes to.
-    private func delete(_ request: FilesRequest, in area: any DataArea, _ permit: Permit) async throws -> Result {
+    /// deletes one that another still writes to. While another file has the conversation too, only the one that was deleted
+    /// goes, and the conversation stays.
+    private func delete(_ request: FilesRequest, in target: FilesCopyKeeper.Target, _ permit: Permit) async throws -> Result {
+        let area = target.area
         let root = area.conversationsURL
         let (result, deleted) = try await onQueue { try permit.run(in: area) { () throws -> (Result, (package: URL, id: String)?) in
             let package: URL
             switch try FilesRequestArchive.place(of: request, in: area) {
             case let .notDownloaded(url): return (.waiting(url), nil)
-            case .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
+            case .missing where request.isForOneFile, .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
             // Nothing says it is deleted: after signing in again, say, conversations come one by one.
             case .missing(deletedAt: nil): return (.missing, nil)
             case let .here(url): package = url
@@ -339,6 +351,10 @@ final class FilesRequestRunner: @unchecked Sendable {
             else { return (.superseded("the conversation has no id to delete it by"), nil) }
             // The look and the delete are one step on the conversation's queue, where the app writes too.
             return try DataAreaQueue.conversation(id).run("carry out a delete from Files") {
+                let others = try FilesExtraCopy.others(of: id, besides: request.path, root: root)
+                guard others.isEmpty else { return try (Self.removeExtra(package, of: id, others: others, request, in: target), nil) }
+                // The other one went meanwhile.
+                guard !request.isForOneFile else { return (.superseded("no other file has the conversation any more"), nil) }
                 let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
                 let edit = PendingConversationEdits.matching(
                     conversationId: id, packagePath: FDConvStore.relativePath(ofPackage: package, root: root),
@@ -352,6 +368,16 @@ final class FilesRequestRunner: @unchecked Sendable {
                 return (.done(path: nil, conversationId: nil), (package, id))
             }
         } }
+        if case let .merged(path, id) = result {
+            await MainActor.run {
+                let manager = ConversationManager.shared
+                guard manager.files.activeReconciler?.area === area else { return }
+                for path in [path, request.path] {
+                    manager.conversationFileWritten(id, packageURL: root.appendingPathComponent(path, isDirectory: true))
+                }
+                ConversationSessionManager.shared.cachedSession(for: id)?.engine?.watcher?.check()
+            }
+        }
         guard let deleted else { return result }
         // Without a list yet (woken in the background) there is nothing to take it from.
         await MainActor.run {
@@ -365,6 +391,28 @@ final class FilesRequestRunner: @unchecked Sendable {
         return result
     }
 
+    private static func removeExtra(
+        _ package: URL, of id: String, others: FilesExtraCopy.Others, _ request: FilesRequest, in target: FilesCopyKeeper.Target,
+    ) throws -> Result {
+        if !request.isForOneFile {
+            // Before the file goes: when this is carried out again, the other one is all there is.
+            var request = request
+            request.limitToOneFile()
+            try target.requests.update(request)
+        }
+        do {
+            switch try FilesExtraCopy.remove(package, others: others, versions: target.area.versions) {
+            case let .notDownloaded(url): return .waiting(url)
+            case let .merged(other):
+                let path = FDConvStore.relativePath(ofPackage: other, root: target.area.conversationsURL)
+                return .merged(into: path ?? request.path, conversationId: id)
+            }
+        } catch let error where error is FilesChangeError || error is ConversationMerge.MergeError {
+            // It would fail each time. Both stay, and Files shows the file again.
+            return .superseded("it cannot be merged into the other file of its conversation: \(error)")
+        }
+    }
+
     private func finish(
         _ request: FilesRequest, _ result: Result, in target: FilesCopyKeeper.Target, later: inout [FilesRequest], from index: Int,
     ) async throws {
@@ -374,7 +422,10 @@ final class FilesRequestRunner: @unchecked Sendable {
         case let .done(path, _):
             Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out")
             newPath = path
-            if request.action.isDelete { dropRenames(of: request, in: target) }
+            if request.action.isDelete, !request.isForOneFile { dropRenames(of: request, in: target) }
+        case let .merged(path, _):
+            Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out: another file has the conversation")
+            newPath = path
         case .waiting, .missing: return
         }
         /// The item came back under another name. What the person did to it afterwards is meant for that one, also what they

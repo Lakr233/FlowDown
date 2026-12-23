@@ -4,6 +4,7 @@
     @preconcurrency @testable import FlowDown
     import Foundation
     import OrderedCollections
+    import os
     @testable import Storage
     import Testing
 
@@ -30,7 +31,6 @@
         func `with sync on, deleting the extra copy of a conversation in Files keeps the conversation`() async throws {
             let after = try await Self.withSyncOn(.deletesExtraInFiles)
             let whole = Kept(entries: ["a", "newest"], isMarkedDeleted: false, isListed: true)
-            // Today: the conversation is marked as deleted and leaves the list; the next launch removes its file.
             #expect(after.request == whole, "once FlowDown carried the delete out")
             #expect(after.relaunch == whole, "after the next launch")
         }
@@ -100,13 +100,299 @@
             return (request, look())
         }
 
+        // MARK: Sync On, Step By Step
+
+        typealias Device = FilesRequestTests.Device
+        typealias Item = FilesRequestTests.Item
+
+        private static let picture = "picture.png"
+
+        /// A conversation in two files, both shown in Files, and FlowDown not running. Each has a message of its own, and the
+        /// extra one a picture.
+        @MainActor
+        private static func withTwoFiles(_ label: String, _ body: @MainActor (Device, _ original: Item, _ extra: Item) async throws -> Void) async throws {
+            try await FlowDownTestContext.shared.ensureBootstrappedEnvironment()
+            let d = try Device(label)
+            do {
+                try await d.launch()
+                let original = try d.add(["a"]), extra = try duplicate(original)
+                try append("extra", ms: FilesRequestTests.base + 30000, to: extra)
+                let attachment = ConversationPackage.attachmentURL(package: extra.url, fileName: picture)
+                try FileManager.default.createDirectory(at: attachment.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("picture".utf8).write(to: attachment)
+                await d.quit()
+                try await d.launch()
+                await d.quit()
+                try await body(d, original, extra)
+            } catch {
+                await d.finish()
+                throw error
+            }
+            await d.finish()
+        }
+
+        private static func append(_ entry: String, ms: Int64, to item: Item) throws {
+            let jsonl = ConversationPackage.jsonlURL(package: item.url)
+            try ConversationFileWriter.appending(ConvArea.user(entry, parent: "a", ms: ms, text: entry), to: Data(contentsOf: jsonl)).write(to: jsonl)
+        }
+
+        @MainActor
+        private static func expectOnly(
+            _ kept: Item, entries: [String] = ["a", "extra", "newest"], not removed: Item, _ d: Device, _ when: Comment, sourceLocation: SourceLocation = #_sourceLocation,
+        ) throws {
+            #expect(!F.exists(removed.url), when, sourceLocation: sourceLocation)
+            try #require(F.exists(kept.url), when, sourceLocation: sourceLocation)
+            #expect(try d.contents(kept).lines.compactMap(\.id) == entries, when, sourceLocation: sourceLocation)
+            #expect(F.exists(ConversationPackage.attachmentURL(package: kept.url, fileName: picture)), when, sourceLocation: sourceLocation)
+            #expect(d.deletedAt(kept) == nil, when, sourceLocation: sourceLocation)
+            #expect(d.requests.all().isEmpty, when, sourceLocation: sourceLocation)
+            #expect(ConversationManager.shared.conversations.value[kept.id] != nil, when, sourceLocation: sourceLocation)
+        }
+
+        /// The request as it is on the disk.
+        @MainActor
+        private static func stored(_ d: Device) throws -> (url: URL, json: [String: Any]) {
+            let request = try #require(d.requests.all().first)
+            let url = d.requests.folderURL.appendingPathComponent("\(request.order)-\(request.id)/request.json")
+            return try (url, #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]))
+        }
+
+        /// The app is stopped once, right after `step`.
+        @MainActor
+        private static func stopApp(after step: FilesRequestRunner.Step, _ d: Device) async throws {
+            let isDead = OSAllocatedUnfairLock(initialState: false)
+            FilesRequestRunner.shared.setStepHookForTesting { at, _ in
+                try isDead.withLock {
+                    if at == step { $0 = true }
+                    if $0 { throw CancellationError() }
+                }
+            }
+            try await d.openData()
+            await FilesRequestRunner.shared.run()
+            #expect(isDead.withLock { $0 })
+            // `quit()` takes the hook away first, and a run that was woken meanwhile would go on without it.
+            FilesCopyKeeper.shared.closeForTesting()
+            await FilesRequestRunner.shared.run()
+            await d.quit()
+        }
+
+        @Test(arguments: [false, true]) @MainActor
+        func `what only the deleted file has goes into the one that stays`(deletesOriginal: Bool) async throws {
+            try await Self.withTwoFiles("duplicate-merged") { d, original, extra in
+                let (gone, kept) = deletesOriginal ? (original, extra) : (extra, original)
+                _ = try d.files().deleteItem(withIdentifier: gone.fileId)
+                #expect(F.exists(gone.url))
+                try await d.launch()
+                try Self.expectOnly(kept, not: gone, d, "carried out")
+                let shown = try Self.names(in: d.files(), besides: original)
+                #expect(shown.contains(kept.fileId.rawValue) && !shown.contains(gone.fileId.rawValue))
+                await d.quit()
+                try await d.launch()
+                try Self.expectOnly(kept, not: gone, d, "after the next launch")
+            }
+        }
+
+        @Test(arguments: FilesRequestRunner.Step.allCases) @MainActor
+        func `an app stopped after any step removes only the file that was deleted`(step: FilesRequestRunner.Step) async throws {
+            try await Self.withTwoFiles("duplicate-stopped") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                try await Self.stopApp(after: step, d)
+                try await d.launch()
+                try Self.expectOnly(original, not: extra, d, "after \(step)")
+            }
+        }
+
+        @Test @MainActor
+        func `an app stopped between the merge and the delete merges once and deletes one file`() async throws {
+            try await Self.withTwoFiles("duplicate-between") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                let isStopped = OSAllocatedUnfairLock(initialState: false)
+                let jsonl = ConversationPackage.jsonlURL(package: original.url)
+                DataAreaFiles.accessProbe = { url in
+                    guard url.lastPathComponent == extra.url.lastPathComponent, let data = try? Data(contentsOf: jsonl),
+                          ConversationFileContents.parse(data).lines.contains(where: { $0.id == "extra" })
+                    else { return }
+                    // The next thing asked is whether the delete may be made.
+                    if isStopped.withLock({ isStopped in defer { isStopped = true }; return !isStopped }) { FilesRequestRunner.shared.stop() }
+                }
+                defer { DataAreaFiles.accessProbe = nil }
+                try await d.launch()
+                #expect(isStopped.withLock { $0 }, "the merge comes before the delete")
+                await d.settle()
+                try Self.expectOnly(original, not: extra, d, "carried out again")
+            }
+        }
+
+        @Test(arguments: [false, true]) @MainActor
+        func `a request of the version before removes only the file it names`(isStopped: Bool) async throws {
+            try await Self.withTwoFiles("duplicate-before") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                let (url, written) = try Self.stored(d)
+                let known: Set<String> = ["version", "id", "order", "areaId", "createdMs", "action", "path", "conversationId", "name"]
+                var json = written.filter { known.contains($0.key) }
+                json["version"] = 1
+                try JSONSerialization.data(withJSONObject: json).write(to: url)
+                try #require(d.requests.all().count == 1)
+                if isStopped { try await Self.stopApp(after: .archived, d) }
+                try await d.launch()
+                try Self.expectOnly(original, not: extra, d, "carried out")
+            }
+        }
+
+        /// It reads version 1 only, and would delete the whole conversation.
+        @Test @MainActor
+        func `the version before passes over a request for one file of two`() async throws {
+            try await Self.withTwoFiles("duplicate-version") { d, _, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                #expect(try Self.stored(d).json["version"] as? Int != 1)
+            }
+            try await Self.withTwoFiles("duplicate-version-one") { d, original, extra in
+                try FileManager.default.removeItem(at: extra.url)
+                try await d.launch()
+                let shown = FilesCopy.conversationsURL(root: d.copy).appendingPathComponent(extra.path, isDirectory: true)
+                try await ConvTest.waitUntil(timeout: .seconds(30)) { !F.exists(shown) }
+                await d.quit()
+                _ = try d.files().deleteItem(withIdentifier: original.fileId)
+                #expect(try Self.stored(d).json["version"] as? Int == 1)
+            }
+        }
+
+        @Test @MainActor
+        func `a file that cannot be merged is not deleted and Files shows it again`() async throws {
+            try await Self.withTwoFiles("duplicate-damaged") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                let extraJSONL = ConversationPackage.jsonlURL(package: extra.url)
+                try (Data(contentsOf: extraJSONL) + Data("not a record\n".utf8)).write(to: extraJSONL)
+                let files = [original, extra].map { ConversationPackage.jsonlURL(package: $0.url) }
+                let before = try files.map { try Data(contentsOf: $0) }
+                for _ in 0 ..< 2 {
+                    try await d.launch()
+                    #expect(try files.map { try Data(contentsOf: $0) } == before)
+                    #expect(d.requests.all().isEmpty && d.deletedAt(original) == nil)
+                    #expect(ConversationManager.shared.conversations.value[original.id] != nil)
+                    #expect(try Self.names(in: d.files(), besides: original).contains(extra.fileId.rawValue))
+                    await d.quit()
+                }
+            }
+        }
+
+        @Test @MainActor
+        func `both files stay while the merge cannot be written and a delete of the other waits for it`() async throws {
+            try await Self.withTwoFiles("duplicate-unwritable") { d, original, extra in
+                for item in [extra, original] { _ = try d.files().deleteItem(withIdentifier: item.fileId) }
+                func set(_ permissions: Int) throws {
+                    try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: original.url.path)
+                }
+                try set(0o555)
+                defer { try? set(0o755) }
+                try await d.launch()
+                #expect(d.requests.all().map(\.path) == [extra.path, original.path])
+                #expect(try d.contents(original).lines.compactMap(\.id) == ["a", "newest"] && d.contents(extra).lines.compactMap(\.id) == ["a", "extra"])
+                #expect(d.deletedAt(original) == nil)
+
+                try set(0o755)
+                // As if enough time had passed.
+                FilesRequestRunner.shared.setStepHookForTesting(nil)
+                await d.settle()
+                #expect(d.requests.all().isEmpty)
+                #expect(!F.exists(original.url) && !F.exists(extra.url) && d.deletedAt(original) != nil)
+            }
+        }
+
+        @Test(arguments: [false, true]) @MainActor
+        func `deleting both files deletes the conversation`(originalFirst: Bool) async throws {
+            try await Self.withTwoFiles("duplicate-both") { d, original, extra in
+                // Written on a device whose clock is ahead.
+                try Self.append("ahead", ms: ConversationTimestamp.milliseconds(of: Date()) + 3_600_000, to: originalFirst ? original : extra)
+                try await d.launch()
+                await d.quit()
+                for item in originalFirst ? [original, extra] : [extra, original] { _ = try d.files().deleteItem(withIdentifier: item.fileId) }
+                try await d.launch()
+                #expect(d.requests.all().isEmpty)
+                #expect(!F.exists(original.url) && !F.exists(extra.url) && d.deletedAt(original) != nil)
+                #expect(ConversationManager.shared.conversations.value[original.id] == nil)
+            }
+        }
+
+        @Test @MainActor
+        func `a file that has become the only one stays`() async throws {
+            try await Self.withTwoFiles("duplicate-last") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                // On another device.
+                try FileManager.default.removeItem(at: original.url)
+                for _ in 0 ..< 2 {
+                    try await d.launch()
+                    try Self.expectOnly(extra, entries: ["a", "extra"], not: original, d, "with one file left")
+                    await d.quit()
+                }
+            }
+        }
+
+        @Test @MainActor
+        func `an extra file that comes back is merged again or left alone`() async throws {
+            try await Self.withTwoFiles("duplicate-again") { d, original, extra in
+                let aside = d.sandbox.folder.appendingPathComponent("aside.fdconv")
+                try FileManager.default.copyItem(at: extra.url, to: aside)
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                try await Self.stopApp(after: .archived, d)
+                // Before the request is done, with one message more.
+                try FileManager.default.copyItem(at: aside, to: extra.url)
+                try Self.append("later", ms: FilesRequestTests.base + 90000, to: extra)
+                try await d.launch()
+                try Self.expectOnly(original, entries: ["a", "extra", "newest", "later"], not: extra, d, "came back before it was done")
+                await d.quit()
+                // After it: nobody deleted this one.
+                try FileManager.default.copyItem(at: aside, to: extra.url)
+                for _ in 0 ..< 2 {
+                    try await d.launch()
+                    #expect(F.exists(original.url) && F.exists(extra.url) && d.deletedAt(original) == nil)
+                    #expect(ConversationManager.shared.conversations.value[original.id] != nil)
+                    await d.quit()
+                }
+            }
+        }
+
+        @Test @MainActor
+        func `the delete waits until the file that stays is downloaded`() async throws {
+            try await Self.withTwoFiles("duplicate-away") { d, original, extra in
+                _ = try d.files().deleteItem(withIdentifier: extra.fileId)
+                let aside = d.sandbox.folder.appendingPathComponent("aside.fdconv")
+                try FileManager.default.moveItem(at: original.url, to: aside)
+                let placeholder = try F.placeholder(for: original.url)
+                try await d.launch()
+                #expect(F.exists(extra.url) && d.requests.all().count == 1 && d.deletedAt(original) == nil)
+                await d.quit()
+                try FileManager.default.removeItem(at: placeholder)
+                try FileManager.default.moveItem(at: aside, to: original.url)
+                try await d.launch()
+                try Self.expectOnly(original, not: extra, d, "downloaded")
+            }
+        }
+
+        @Test @MainActor
+        func `an open conversation goes on in the file that stays`() async throws {
+            try await Self.withTwoFiles("duplicate-open") { d, original, extra in
+                try await d.launch()
+                let session = ConversationSessionManager.shared.session(for: original.id)
+                await session.waitUntilOpen()
+                // The one the app has open: it has the newest message.
+                _ = try d.files().deleteItem(withIdentifier: original.fileId)
+                await d.settle()
+                try Self.expectOnly(extra, not: original, d, "carried out")
+                ConversationManager.shared.editConversation(identifier: original.id) { $0.update(\.title, to: "Goes On") }
+                await d.settle()
+                #expect(!F.exists(original.url))
+                #expect(try ConversationInfo(contents: d.contents(extra)).title == "Goes On")
+                #expect(ConversationManager.shared.conversations.value[original.id]?.title == "Goes On")
+            }
+        }
+
         // MARK: Sync Off
 
         @Test
         func `with sync off, deleting the extra copy of a conversation in Files keeps the conversation`() throws {
             let after = try Self.withSyncOff(.deletesExtraInFiles)
             let whole = Kept(entries: ["a", "newest"], isMarkedDeleted: false)
-            // Today: Files marks the conversation as deleted at once, and the clean-up of the next launch removes its file.
             #expect(after.delete == whole, "right after the delete")
             #expect(after.cleanUp == whole, "after the clean-up at the next launch")
         }
@@ -120,31 +406,8 @@
         }
 
         private static func withSyncOff(_ step: Step) throws -> (delete: Kept, cleanUp: Kept) {
-            let group = FileManager.default.temporaryDirectory.appendingPathComponent("duplicate-\(UUID().uuidString)", isDirectory: true)
+            let (group, root, files) = try localFiles()
             defer { try? FileManager.default.removeItem(at: group) }
-            let folder = SharedFiles.folderURL(containerURL: group)
-            _ = try SharedFiles.prepareFolder(at: folder)
-            let localData = FileProviderBridgeContract.sharedLocalDataURL(containerURL: group)
-            let state = FileProviderBridgeContract.stateDirectoryURL(containerURL: group)
-            let root = localData.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true)
-            for url in [root, state] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
-            let record = ActiveAreaBridgeRecord(
-                kind: "local", isDebug: false, iCloudFolderName: "FlowDown", updatedAtMs: ConversationTimestamp.milliseconds(of: Date()),
-            )
-            try JSONEncoder().encode(record).write(to: state.appendingPathComponent(MappedFileProviderContract.activeAreaFileName))
-            let files = MappedFileProviderStore(config: MappedFileProviderConfig(
-                sharedFolderURL: folder,
-                mirrorRootURL: SharedFiles.mirrorURL(folderURL: folder),
-                localDataURL: localData,
-                localModelsURL: FileProviderBridgeContract.sharedLocalModelsURL(containerURL: group),
-                bridgeStateURL: state,
-                copyURL: FilesCopy.rootURL(containerURL: group),
-                requests: FilesRequestStore(containerURL: group),
-                darwinNotificationName: MappedFileProviderContract.darwinDidChangeNotification,
-                onDarwinNotify: {},
-                now: { Date() },
-                localizationProvider: { "en" },
-            ))
             defer { files.unregisterLocalStateRegistrations() }
 
             func add(_ entry: String) throws -> FilesRequestTests.Item {
@@ -169,6 +432,79 @@
             let cleanUp = ConversationDeletion.cleanUp(root: root)
             print("sync off, \(step): the clean-up removed \(cleanUp.removed.map(\.lastPathComponent)), the conversation is \(original.path)")
             return try (delete, look())
+        }
+
+        /// Files with the data on this device only: its container, the folder of conversations and the extension's store.
+        private static func localFiles() throws -> (group: URL, root: URL, files: MappedFileProviderStore) {
+            let group = FileManager.default.temporaryDirectory.appendingPathComponent("duplicate-\(UUID().uuidString)", isDirectory: true)
+            let folder = SharedFiles.folderURL(containerURL: group)
+            _ = try SharedFiles.prepareFolder(at: folder)
+            let localData = FileProviderBridgeContract.sharedLocalDataURL(containerURL: group)
+            let state = FileProviderBridgeContract.stateDirectoryURL(containerURL: group)
+            let root = localData.appendingPathComponent(DataAreaLayout.conversations, isDirectory: true)
+            for url in [root, state] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+            let record = ActiveAreaBridgeRecord(
+                kind: "local", isDebug: false, iCloudFolderName: "FlowDown", updatedAtMs: ConversationTimestamp.milliseconds(of: Date()),
+            )
+            try JSONEncoder().encode(record).write(to: state.appendingPathComponent(MappedFileProviderContract.activeAreaFileName))
+            let files = MappedFileProviderStore(config: MappedFileProviderConfig(
+                sharedFolderURL: folder,
+                mirrorRootURL: SharedFiles.mirrorURL(folderURL: folder),
+                localDataURL: localData,
+                localModelsURL: FileProviderBridgeContract.sharedLocalModelsURL(containerURL: group),
+                bridgeStateURL: state,
+                copyURL: FilesCopy.rootURL(containerURL: group),
+                requests: FilesRequestStore(containerURL: group),
+                darwinNotificationName: MappedFileProviderContract.darwinDidChangeNotification,
+                onDarwinNotify: {},
+                now: { Date() },
+                localizationProvider: { "en" },
+            ))
+            return (group, root, files)
+        }
+
+        @Test(arguments: [false, true])
+        func `with sync off, what only the deleted file has goes into the one that stays`(deletesOriginal: Bool) throws {
+            let (group, root, files) = try Self.localFiles()
+            defer { try? FileManager.default.removeItem(at: group) }
+            defer { files.unregisterLocalStateRegistrations() }
+            let (original, extra) = try Self.twoFiles(root)
+            let (gone, kept) = deletesOriginal ? (original, extra) : (extra, original)
+            _ = try files.deleteItem(withIdentifier: gone.fileId)
+            for _ in 0 ..< 2 {
+                #expect(!F.exists(gone.url))
+                #expect(try ConvArea.contents(kept.url).lines.compactMap(\.id) == ["a", "extra", "newest"])
+                #expect(!F.exists(ConversationDeletion.markerURL(root: root, conversationId: original.id)))
+                ConversationDeletion.cleanUp(root: root)
+            }
+            _ = try files.deleteItem(withIdentifier: kept.fileId)
+            #expect(!F.exists(kept.url) && F.exists(ConversationDeletion.markerURL(root: root, conversationId: original.id)))
+        }
+
+        @Test
+        func `with sync off, a file that cannot be merged is not deleted`() throws {
+            let (group, root, files) = try Self.localFiles()
+            defer { try? FileManager.default.removeItem(at: group) }
+            defer { files.unregisterLocalStateRegistrations() }
+            let (original, extra) = try Self.twoFiles(root)
+            let extraJSONL = ConversationPackage.jsonlURL(package: extra.url)
+            try (Data(contentsOf: extraJSONL) + Data("not a record\n".utf8)).write(to: extraJSONL)
+            let jsonls = [original, extra].map { ConversationPackage.jsonlURL(package: $0.url) }
+            let before = try jsonls.map { try Data(contentsOf: $0) }
+            for item in [extra, original] {
+                #expect(throws: (any Error).self) { try files.deleteItem(withIdentifier: item.fileId) }
+                #expect(try jsonls.map { try Data(contentsOf: $0) } == before)
+                #expect(!F.exists(ConversationDeletion.markerURL(root: root, conversationId: original.id)))
+            }
+        }
+
+        private static func twoFiles(_ root: URL) throws -> (original: Item, extra: Item) {
+            let id = F.newId()
+            let url = try F.package(id: id, entries: ["a"], root: root, creationMs: FilesRequestTests.base)
+            let original = try Item(id: id, path: #require(FDConvStore.relativePath(ofPackage: url, root: root)), url: url)
+            let extra = try duplicate(original)
+            try append("extra", ms: FilesRequestTests.base + 30000, to: extra)
+            return (original, extra)
         }
 
         // MARK: Both
