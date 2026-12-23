@@ -85,6 +85,9 @@ public final class LegacyPullStage: @unchecked Sendable {
     static let checkpointFileName = "checkpoint.json"
     /// Payloads being received from iCloud; nothing refers to them until their batch is saved.
     static let incomingFolderName = "incoming"
+    /// Conversations already written from exactly the batches that are saved: they are not written again when the app was
+    /// closed before all of them were.
+    private static let writtenFileName = "written.json"
     /// Larger payloads (attachments, mostly) get a file of their own.
     static let inlinePayloadLimit = 16 * 1024
 
@@ -154,6 +157,37 @@ public final class LegacyPullStage: @unchecked Sendable {
         readCheckpoint(at: folder.appendingPathComponent(checkpointFileName, isDirectory: false)).requested
     }
 
+    /// How many records the pull saved beside `stateURL` has read so far.
+    public static func savedRecords(besideStateFile stateURL: URL) -> Int {
+        savedRecords(at: folder(besideStateFile: stateURL))
+    }
+
+    static func savedRecords(at folder: URL) -> Int {
+        readCheckpoint(at: folder.appendingPathComponent(checkpointFileName, isDirectory: false)).zones.values.reduce(0) { $0 + $1.records }
+    }
+
+    static func writtenConversations(at folder: URL) -> Set<String> {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(writtenFileName, isDirectory: false)) else { return [] }
+        return (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
+    }
+
+    /// Only for a pull with saved batches: what another one brings says nothing about the next.
+    static func saveWrittenConversations(_ ids: Set<String>, at folder: URL) {
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(checkpointFileName, isDirectory: false).path) else { return }
+        do {
+            try LocalStateFiles.encoded(ids.sorted()).write(to: folder.appendingPathComponent(writtenFileName, isDirectory: false), options: .atomic)
+        } catch {
+            // They are written once more, which changes nothing.
+            Logger.syncEngine.errorFile("[MigrationPull] cannot save which conversations were written: \(error)")
+        }
+    }
+
+    /// Before anything new is saved, which may change any of them.
+    private func forgetWrittenConversations() throws {
+        let url = folder.appendingPathComponent(Self.writtenFileName, isDirectory: false)
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
+
     static func incomingFolder(in folder: URL) -> URL {
         folder.appendingPathComponent(incomingFolderName, isDirectory: true)
     }
@@ -177,6 +211,7 @@ public final class LegacyPullStage: @unchecked Sendable {
     func append(_ batch: LegacyFetchedBatch, zone name: String, token: Data?, finished: Bool, skipped: Int = 0) throws {
         var zone = zone(name)
         if !batch.records.isEmpty || !batch.deletedRecordNames.isEmpty {
+            try forgetWrittenConversations()
             var batch = batch
             for index in batch.records.indices {
                 let payloadName = "\(name)-\(zone.batches + 1)-\(index).payload"
@@ -215,6 +250,7 @@ public final class LegacyPullStage: @unchecked Sendable {
 
     /// Reads the zone from its beginning again. Its files are left for the new batches to overwrite.
     func restart(zone name: String) throws {
+        try forgetWrittenConversations()
         try update { $0.zones[name] = .init() }
     }
 

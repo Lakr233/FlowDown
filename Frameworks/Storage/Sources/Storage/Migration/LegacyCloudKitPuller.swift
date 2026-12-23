@@ -670,7 +670,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
         struct Collected {
             var batch = LegacyFetchedBatch()
             var undelivered: [String] = []
-            var lastActivity = Date()
+            var lastActivity = LegacyPullClock.shared.now
             var end: (token: Data, moreComing: Bool)?
             var zoneError: Error?
             var localError: Error?
@@ -703,7 +703,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
                 }
             }
             collected.withLockUnchecked { s in
-                s.lastActivity = Date()
+                s.lastActivity = LegacyPullClock.shared.now
                 if let fetched {
                     s.batch.records.append(fetched)
                 } else {
@@ -713,14 +713,14 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
         }
         operation.recordWithIDWasDeletedBlock = { recordID, _ in
             collected.withLockUnchecked { s in
-                s.lastActivity = Date()
+                s.lastActivity = LegacyPullClock.shared.now
                 s.batch.deletedRecordNames.append(recordID.recordName)
             }
         }
         operation.recordZoneFetchResultBlock = { fetchedZoneID, result in
             guard fetchedZoneID == zoneID else { return }
             collected.withLockUnchecked { s in
-                s.lastActivity = Date()
+                s.lastActivity = LegacyPullClock.shared.now
                 switch result {
                 case let .success((serverChangeToken, _, moreComing)):
                     if let data = try? NSKeyedArchiver.archivedData(withRootObject: serverChangeToken, requiringSecureCoding: true) {
@@ -751,7 +751,7 @@ private struct LegacyCloudKitZoneFetcher: LegacyZoneFetching {
             while !Task.isCancelled {
                 let (lastActivity, done) = collected.withLockUnchecked { ($0.lastActivity, $0.resumed) }
                 if done { return }
-                let now = Date()
+                let now = LegacyPullClock.shared.now
                 if policy.shouldGiveUp(startedAt: startedAt, lastActivity: lastActivity, now: now) {
                     Logger.syncEngine.infoFile(
                         "[MigrationPull] giving up after \(Int(now.timeIntervalSince(startedAt))) s (idle \(Int(now.timeIntervalSince(lastActivity))) s)",

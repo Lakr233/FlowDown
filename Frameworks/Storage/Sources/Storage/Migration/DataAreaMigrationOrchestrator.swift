@@ -37,6 +37,36 @@ public struct MigrationProgress: Equatable, Sendable {
     }
 }
 
+/// The conversations written from the saved batches of a pull (`LegacyPullStage`), saved now and then while the rest is.
+struct LegacyWrittenConversations {
+    /// Nil without a finished pull.
+    private let stageFolder: URL?
+    private var ids: Set<String>
+    private var unsaved = 0
+    private var savedAt = Date()
+
+    init(stageFolder: URL?) {
+        self.stageFolder = stageFolder
+        ids = stageFolder.map(LegacyPullStage.writtenConversations(at:)) ?? []
+    }
+
+    var count: Int { ids.count }
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    mutating func insert(_ id: String) {
+        guard stageFolder != nil, ids.insert(id).inserted else { return }
+        unsaved += 1
+        if unsaved >= 20 || Date().timeIntervalSince(savedAt) >= 2 { save() }
+    }
+
+    mutating func save() {
+        guard let stageFolder, unsaved > 0 else { return }
+        LegacyPullStage.saveWrittenConversations(ids, at: stageFolder)
+        unsaved = 0
+        savedAt = Date()
+    }
+}
+
 /// Reason a migration run stopped before finishing all items.
 public enum MigrationStopReason: String, Equatable, Sendable {
     case cancelled
@@ -65,6 +95,8 @@ public struct MigrationRunResult: Equatable, Sendable {
     public var smallFilesFailed = 0
     public var smallFilesDeferredNotDownloaded = 0
     public var conversationsMigrated = 0
+    /// Those an interrupted run had written from the same saved batches of the pull.
+    public var conversationsWrittenBefore = 0
     public var conversationsSkipped = 0
     public var conversationsFailed = 0
     public var conversationsDeferredNotDownloaded = 0
@@ -618,6 +650,8 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         /// Skip re-running Phase 1 small files when Phase 1 already ran in the same launch and the CloudKit pull
         /// brought no small-file changes (prevents burning 2 automatic retry attempts in a single launch; Ato 5824 M1).
         public var skipSmallFilesWhenNoPullChanges: Bool
+        /// Ends the run when the pull is deferred: an earlier one did everything else.
+        public var endsWhenPullIsDeferred: Bool
 
         public init(
             legacyPullTimeout: TimeInterval = 60,
@@ -628,6 +662,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             forceLegacyCloudPull: Bool = false,
             skipLegacyCloudPull: Bool = false,
             skipSmallFilesWhenNoPullChanges: Bool = false,
+            endsWhenPullIsDeferred: Bool = false,
         ) {
             self.legacyPullTimeout = legacyPullTimeout
             self.flushItemThreshold = flushItemThreshold
@@ -637,6 +672,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             self.forceLegacyCloudPull = forceLegacyCloudPull
             self.skipLegacyCloudPull = skipLegacyCloudPull
             self.skipSmallFilesWhenNoPullChanges = skipSmallFilesWhenNoPullChanges
+            self.endsWhenPullIsDeferred = endsWhenPullIsDeferred
         }
     }
 
@@ -759,7 +795,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 let failedCount = state.failedItems.count
                 let onProgress = self.onProgress
                 let onFetching: @Sendable (Bool) -> Void = { fetching in
-                    onProgress?(MigrationProgress(phase: fetching ? .pullingLegacyCloud : nextPhase, failedCount: failedCount))
+                    onProgress?(MigrationProgress(
+                        phase: fetching ? .pullingLegacyCloud : nextPhase,
+                        completed: fetching ? LegacyPullStage.savedRecords(at: stageFolder) : 0,
+                        failedCount: failedCount,
+                    ))
                 }
                 // Recorded before reading so that a pull killed half-way is due on the next launch.
                 if !state.legacyPullCompletedOnce {
@@ -821,6 +861,10 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             onLegacyPullEnded?(.deferred)
         } else if !configuration.skipLegacyCloudPull, cloudPuller != nil {
             onLegacyPullEnded?(.skipped)
+        }
+        if result.legacyPullDeferred, configuration.endsWhenPullIsDeferred {
+            result.state = state
+            return result
         }
 
         // Step 2 (Phase 1): Small files FIRST (`Models/`, `MCP/`, `Templates/` + `SecretStore` + `LocalSecretFailures`).
@@ -992,11 +1036,20 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         let packages = FDConvStore.PackageListing(root: area.conversationsURL)
         let totalConversations = summaries.count
         var processedConversations = 0
+        var written = LegacyWrittenConversations(stageFolder: cloudPullCompletedThisRun ? stageFolder : nil)
+        defer { written.save() }
+        result.conversationsWrittenBefore = written.count
+        // An interrupted run goes on where it was.
+        let alreadyWritten = summaries.filter { summary in
+            let lower = summary.objectId.lowercased()
+            return state.completedConversations[lower] != nil
+                && (!source.isConversationTouchedByPull(summary.objectId) || written.contains(lower))
+        }.count
 
         if totalConversations > 0 {
             onProgress?(MigrationProgress(
                 phase: .conversations,
-                completed: 0,
+                completed: alreadyWritten,
                 total: totalConversations,
                 failedCount: state.failedItems.count,
             ))
@@ -1009,7 +1062,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 result.state = (try? writer.flushNow(state: state)) ?? state
                 onProgress?(MigrationProgress(
                     phase: .stopped,
-                    completed: processedConversations,
+                    completed: max(processedConversations, alreadyWritten),
                     total: totalConversations,
                     failedCount: state.failedItems.count,
                 ))
@@ -1034,9 +1087,11 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 configuration: configuration,
                 startedAreaIdentity: startedAreaIdentity,
                 packages: packages,
+                wasWrittenFromPull: written.contains(summary.objectId.lowercased()),
             )
             switch outcome {
             case .migrated:
+                written.insert(summary.objectId.lowercased())
                 result.conversationsMigrated += 1
             case .skipped:
                 result.conversationsSkipped += 1
@@ -1050,7 +1105,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
                 result.state = (try? writer.flushNow(state: state)) ?? state
                 onProgress?(MigrationProgress(
                     phase: .stopped,
-                    completed: processedConversations,
+                    completed: max(processedConversations, alreadyWritten),
                     total: totalConversations,
                     failedCount: state.failedItems.count,
                 ))
@@ -1060,7 +1115,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             processedConversations += 1
             onProgress?(MigrationProgress(
                 phase: .conversations,
-                completed: processedConversations,
+                completed: max(processedConversations, alreadyWritten),
                 total: totalConversations,
                 failedCount: state.failedItems.count,
             ))
@@ -1710,6 +1765,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
         configuration: Configuration,
         startedAreaIdentity: String,
         packages: FDConvStore.PackageListing,
+        wasWrittenFromPull: Bool,
     ) async throws -> ItemOutcome {
         let lower = summary.objectId.lowercased()
         let failKey = MigrationState.failureKey(kind: .conversation, id: summary.objectId)
@@ -1740,7 +1796,7 @@ public final class DataAreaMigrationOrchestrator: @unchecked Sendable {
             return .failed
         }
 
-        let touchedByPull = source.isConversationTouchedByPull(summary.objectId)
+        let touchedByPull = source.isConversationTouchedByPull(summary.objectId) && !wasWrittenFromPull
         let maxModifiedMs = LegacyMigrationSource.maxModifiedMs(of: snapshot)
         if !touchedByPull, let doneMs = state.completedConversations[lower], doneMs >= maxModifiedMs {
             return .skipped
