@@ -2219,24 +2219,27 @@ final class FDConvSession: @unchecked Sendable {
     ///
     /// While the package is being opened (step 3, commit 3.5) the send waits for it in its task, without the main thread
     /// waiting; when the session went on today's path meanwhile (no file could be made), the send goes there.
-    func send(modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String? = nil, completion: @escaping () -> Void) {
+    ///
+    /// `message`: kept already (`keepUntilWritten`), by a send that waited for a switch of the data area.
+    func send(
+        modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID? = nil, retrying: String? = nil, completion: @escaping () -> Void,
+    ) {
         assert(Thread.isMainThread)
         guard let session else { return }
         if DataAreaSwitchCoordinator.shared.isHoldingChats, !waitsForSwitch {
             // This session is closed by the switch: the send goes to the one after it.
-            let resending = resending, message = keepUntilWritten(object, retrying: retrying)
+            let resending = resending, message = message ?? keepUntilWritten(object, retrying: retrying)
             return DataAreaSwitchCoordinator.shared.whenChatsGoOn { [self] in
-                sendAfterSwitch(modelID: modelID, object: object, retrying: retrying, resending: resending, completion: completion)
-                ConversationManager.shared.forgetUnwrittenMessage(message)
+                sendAfterSwitch(modelID: modelID, object: object, message: message, retrying: retrying, resending: resending, completion: completion)
             }
         }
-        if let openError { return refuseSend(openError, object: object, retrying: retrying, completion: completion) }
+        if let openError { return refuseSend(openError, object: object, message: message, retrying: retrying, completion: completion) }
         session.resendsLastMessageOnNextSend = false
         let previous = session.currentTask
         previous?.cancel()
         let sendId = UUID()
         latestSendId = sendId
-        let message = keepUntilWritten(object, retrying: retrying)
+        let message = message ?? keepUntilWritten(object, retrying: retrying)
         if let message { waitingMessages.append(message) }
         session.currentTask = Task { @MainActor [weak self, weak session] in
             defer {
@@ -2268,7 +2271,7 @@ final class FDConvSession: @unchecked Sendable {
                 return session.doInfere(modelID: modelID, inputObject: object, completion: completion)
             } else if let openError {
                 if latestSendId == sendId { endQueue(session) }
-                return refuseSend(openError, object: object, retrying: retrying, completion: completion)
+                return refuseSend(openError, object: object, message: message, retrying: retrying, completion: completion)
             } else {
                 Logger.app.infoFile("[KWWK] send in \(conversationId) to \(ModelManager.shared.modelName(identifier: modelID))")
                 backgroundTask = UIApplication.shared.beginBackgroundTask { [weak session] in
@@ -2299,25 +2302,25 @@ final class FDConvSession: @unchecked Sendable {
     }
 
     private func sendAfterSwitch(
-        modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, retrying: String?, resending: String?, completion: @escaping () -> Void,
+        modelID: ModelManager.ModelIdentifier, object: RichEditorView.Object, message: UUID?, retrying: String?, resending: String?,
+        completion: @escaping () -> Void,
     ) {
         let manager = ConversationManager.shared
         guard manager.conversationExists(conversationId), let engine = ConversationSessionManager.shared.session(for: conversationId).engine else {
             Logger.app.infoFile("[KWWK] conversation \(conversationId) is not in the data area switched to; the message is not sent")
-            // A conversation that was deleted meanwhile gets nothing back.
-            if retrying == nil, manager.files.known(conversationId) != .deleted { Self.restoreComposer(of: conversationId, with: object) }
+            manager.putBackUnwrittenMessage(message)
             return completion()
         }
         engine.resending = resending
-        engine.send(modelID: modelID, object: object, retrying: retrying, completion: completion)
+        engine.send(modelID: modelID, object: object, message: message, retrying: retrying, completion: completion)
     }
 
     /// A send the conversation's file cannot take (it cannot be opened, or is not downloaded yet): refused, the message
     /// back in the composer.
-    private func refuseSend(_ openError: Error, object: RichEditorView.Object, retrying: String?, completion: @escaping () -> Void) {
+    private func refuseSend(_ openError: Error, object: RichEditorView.Object, message: UUID?, retrying: String?, completion: @escaping () -> Void) {
         Logger.app.errorFile("[KWWK] refused a send in \(conversationId), its file cannot be opened")
         Indicator.present(title: "Unable to Send", message: "This conversation's file cannot be opened: \(String(describing: openError))", preset: .error)
-        if retrying == nil { restoreComposer(with: object) }
+        if retrying == nil { restoreComposer(with: object, message: message) }
         completion()
     }
 
@@ -2436,9 +2439,9 @@ final class FDConvSession: @unchecked Sendable {
         session.stopThinkingForAll()
         rebuild()
         if !isDeleted, let unsaved {
-            showUnsaved(unsaved, object: object)
+            showUnsaved(unsaved, object: object, message: message)
         } else if !isDeleted, isPackageMissing, turn.written.isEmpty, retrying == nil {
-            restoreComposer(with: object)
+            restoreComposer(with: object, message: message)
         }
         Logger.app.infoFile("[KWWK] send done in \(conversationId)\(turn.cancelled ? " (stopped)" : "")\(turn.failed ? " (failed)" : "")")
         if ran, !turn.cancelled, !turn.failed, !Task.isCancelled, session.shouldAutoRename { await session.updateTitleAndIcon() }
@@ -2491,14 +2494,14 @@ final class FDConvSession: @unchecked Sendable {
 
     /// A message that could not be written, as today shows a send that failed: a red error row (in memory only: the file
     /// cannot take it), and the message back in the composer (`restoreComposer`).
-    private func showUnsaved(_ error: UnsavedMessage, object: RichEditorView.Object) {
+    private func showUnsaved(_ error: UnsavedMessage, object: RichEditorView.Object, message: UUID?) {
         // The whole conversation says why already.
-        guard openError == nil else { return restoreComposer(with: object) }
+        guard openError == nil else { return restoreComposer(with: object, message: message) }
         let row = newRow(.assistant)
         row.update(\.document, to: ReplyErrorDocument.document(for: error.localizedDescription))
         tail.append(row)
         show()
-        restoreComposer(with: object)
+        restoreComposer(with: object, message: message)
     }
 
     /// Puts a message that was not sent back in the composer when it is empty (it was cleared as the message went) or
@@ -2506,29 +2509,25 @@ final class FDConvSession: @unchecked Sendable {
     /// message there stays, also one of attachments alone.
     ///
     /// One that was not sent because the data area was switched goes in front of a new message.
-    private func restoreComposer(with object: RichEditorView.Object, message: UUID? = nil) {
-        let id = conversationId, manager = ConversationManager.shared
-        if manager.metDataAreaSwitch(message) { return manager.putBackUnwrittenMessage(message) }
+    private func restoreComposer(with object: RichEditorView.Object, message: UUID?) {
+        if ConversationManager.shared.metDataAreaSwitch(message) { return ConversationManager.shared.putBackUnwrittenMessage(message) }
+        let id = conversationId
         DispatchQueue.main.async { [weak self] in
             // A deleted conversation (its file closed, its row gone) gets nothing back (review item 10 of commit 7).
             // One whose file is gone may be off the list too, and was not deleted here: its message is not lost.
             guard let self, !isDeleted, ConversationManager.shared.conversation(identifier: id) != nil || isPackageMissing else {
                 return Logger.app.infoFile("[KWWK] the conversation was deleted; the message not sent is not put back")
             }
-            Self.restoreComposer(of: id, with: object)
+            let current = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
+            let sentAttachments = Set(object.attachments.map(\.id))
+            guard current.text.isEmpty || current.text == object.text,
+                  current.attachments.allSatisfy({ sentAttachments.contains($0.id) })
+            else {
+                return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
+            }
+            ConversationManager.shared.setRichEditorObject(identifier: id, object)
+            NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: id)
         }
-    }
-
-    private static func restoreComposer(of id: Conversation.ID, with object: RichEditorView.Object) {
-        let current = ConversationManager.shared.getRichEditorObject(identifier: id) ?? .init()
-        let sentAttachments = Set(object.attachments.map(\.id))
-        guard current.text.isEmpty || current.text == object.text,
-              current.attachments.allSatisfy({ sentAttachments.contains($0.id) })
-        else {
-            return Logger.app.infoFile("[KWWK] the composer holds a new message; the one not sent stays out of it")
-        }
-        ConversationManager.shared.setRichEditorObject(identifier: id, object)
-        NotificationCenter.default.post(name: NSNotification.Name("RefreshRichEditor"), object: id)
     }
 
     private func checkCancelled() throws {

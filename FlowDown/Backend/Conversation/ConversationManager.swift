@@ -28,8 +28,8 @@ class ConversationManager: NSObject {
         let id = UUID()
         let conversation: Conversation.ID
         let object: RichEditorView.Object
-        /// Was on its way when the data area was switched, which is why it may not have been sent.
-        var metSwitch = false
+        /// Was on its way while the data area was switched, which is why it may not have been sent.
+        var metSwitch: Bool
         /// Is not sent any more (`putBackUnwrittenMessage`).
         var goesBack = false
     }
@@ -77,7 +77,7 @@ class ConversationManager: NSObject {
 
     /// Until `forgetUnwrittenMessage` is called with what this returns. On the main thread.
     func keepUntilWritten(_ object: RichEditorView.Object, to conversation: Conversation.ID) -> UUID {
-        let message = UnwrittenMessage(conversation: conversation, object: object)
+        let message = UnwrittenMessage(conversation: conversation, object: object, metSwitch: DataAreaSwitchCoordinator.shared.isHoldingChats)
         unwrittenMessages.append(message)
         return message.id
     }

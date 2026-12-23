@@ -412,6 +412,79 @@ struct SwitchedWhileInUseTests {
         }
     }
 
+    /// Only the last of them is sent. `wasOpen`: in the conversation as it was open before the switch, not opened during it.
+    @Test(arguments: [false, true]) @MainActor
+    func `messages that another one followed during a switch are in the composer, before what is typed since`(wasOpen: Bool) async throws {
+        try await Self.withDevice("followed-\(wasOpen)", before: .signIn) { device in
+            let modelID = await Self.makeModel(on: device)
+            let before = await Self.makeChat("Bread", on: device)
+            let id = before.id
+            try await Self.withoutRequests { runs in
+                try await Self.withComposer(of: id, modelID: modelID) { editor in
+                    let hold = Hold(at: device.placeAfterConversations)
+                    defer { hold.end() }
+                    let switching = Task { try await Switch.signIn.make(on: device) }
+                    try await hold.reached()
+
+                    let session = wasOpen ? before : ConversationSessionManager.shared.session(for: id)
+                    let list = ConvTest.textAttachment(), finished = [ConvTest.Flag(), ConvTest.Flag(), ConvTest.Flag()]
+                    Self.send("One", attachments: [list], in: session, modelID: modelID, finished: finished[0])
+                    Self.send("Two", in: session, modelID: modelID, finished: finished[1])
+                    Self.send("Three", in: session, modelID: modelID, finished: finished[2])
+                    editor.refill(withText: "Four", attachments: [])
+                    editor.publishNewEditorStatus()
+                    try? await ConvTest.waitUntil(timeout: .seconds(2)) { finished[2].value }
+                    #expect(await Self.stored(id) == ["One\n\nTwo\n\nThree\n\nFour", list.name])
+
+                    hold.end()
+                    let area = try await switching.value
+                    try? await ConvTest.waitUntil(timeout: .seconds(30)) { finished.allSatisfy(\.value) }
+                    await device.settle()
+                    #expect(Self.messages(of: id, in: area) == ["Question", "Answer", "Three"])
+                    #expect(runs.all.count == 1)
+                    #expect(await Self.stored(id) == ["One\n\nTwo\n\nFour", list.name])
+                    let shown = editor.collectObject()
+                    #expect(shown.text == "One\n\nTwo\n\nFour")
+                    #expect(shown.attachments.map(\.id) == [list.id])
+                }
+            }
+        }
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func `messages for a conversation of the account that was left are in its composer, before what is typed since`(wasOpen: Bool) async throws {
+        try await Self.withDevice("other-account-typed-\(wasOpen)", before: .off) { device in
+            let modelID = await Self.makeModel(on: device)
+            let before = await Self.makeChat("Bread", on: device)
+            let id = before.id
+            let left = try #require(FDConvDataArea.activeArea)
+            try await Self.withoutRequests { runs in
+                let other = device.containerB
+                let hold = Hold { $0.path.contains("/containerB/") }
+                defer { hold.end() }
+                let switching = Task { try await device.changeAccount(container: other, token: DataAreaSandbox.tokenB) }
+                try await hold.reached()
+
+                let session = wasOpen ? before : ConversationSessionManager.shared.session(for: id)
+                let finished = [ConvTest.Flag(), ConvTest.Flag()]
+                Self.send("One", in: session, modelID: modelID, finished: finished[0])
+                Self.send("Two", in: session, modelID: modelID, finished: finished[1])
+                ConversationManager.shared.setRichEditorObject(identifier: id, .init(text: "Three"))
+                defer { ConversationManager.shared.setRichEditorObject(identifier: id, nil) }
+                try? await ConvTest.waitUntil(timeout: .seconds(2)) { finished[1].value }
+                hold.end()
+                let area = try await switching.value
+                try? await ConvTest.waitUntil(timeout: .seconds(30)) { finished.allSatisfy(\.value) }
+                await device.settle()
+                #expect(finished.allSatisfy(\.value) && runs.all.isEmpty)
+                #expect(Self.messages(of: id, in: left) == ["Question", "Answer"])
+                #expect(device.conversationIds(in: area) == [])
+                #expect(ConversationManager.shared.getRichEditorObject(identifier: id)?.text == "One\n\nTwo\n\nThree")
+                #expect(await Self.stored(id) == ["One\n\nTwo\n\nThree"])
+            }
+        }
+    }
+
     @Test @MainActor
     func `a message sent into an open conversation while signing in waits for a reply to stop is answered after the switch`() async throws {
         try await Self.withUnstoppableReply("open-meanwhile", before: .signIn) { device, busy, _ in
@@ -572,8 +645,11 @@ struct SwitchedWhileInUseTests {
     }
 
     @MainActor
-    private static func send(_ text: String, in session: ConversationSession, modelID: ModelManager.ModelIdentifier, finished: ConvTest.Flag) {
-        session.doInfere(modelID: modelID, inputObject: .init(text: text, options: [.tools: .bool(false)])) { finished.value = true }
+    private static func send(
+        _ text: String, attachments: [RichEditorView.Object.Attachment] = [], in session: ConversationSession, modelID: ModelManager.ModelIdentifier,
+        finished: ConvTest.Flag,
+    ) {
+        session.doInfere(modelID: modelID, inputObject: .init(text: text, attachments: attachments, options: [.tools: .bool(false)])) { finished.value = true }
     }
 
     /// Every reply is empty, without a request.
