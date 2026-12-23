@@ -2329,21 +2329,14 @@ extension ConversationManager {
         )
     }
 
-    /// Handles a Darwin notification from `FlowDownFileProvider` by triggering an incremental delta reconciliation
-    /// pass (stat-only scan on local areas; metadata refresh + off-main disk check on iCloud) without a full rebuild.
+    /// Handles a Darwin notification from `FlowDownFileProvider`. In iCloud the extension changes nothing itself: it leaves
+    /// requests, and `FilesRequestRunner` tells of each it carries out. On local data it writes the files, so an incremental,
+    /// stat-only pass looks for what changed.
     func handleFileProviderExternalChange() {
-        Logger.app.infoFile("[FileProvider] external change notification received; triggering incremental conversation delta")
+        Logger.app.infoFile("[FileProvider] external change notification received")
         FilesRequestRunner.shared.wake()
+        guard files.activeReconciler?.area.kind != .iCloud else { return }
         checkForMissedConversationChanges()
-        if let reconciler = files.activeReconciler,
-           reconciler.area.kind == .iCloud,
-           !reconciler.index.needsFullRebuild
-        {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self, files.activeReconciler === reconciler else { return }
-                reconciler.reconcileDisk()
-            }
-        }
     }
 }
 

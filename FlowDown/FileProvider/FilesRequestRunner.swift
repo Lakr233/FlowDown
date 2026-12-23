@@ -40,6 +40,8 @@ final class FilesRequestRunner: @unchecked Sendable {
     private struct State {
         var isWoken = false
         var retries: [String: Retry] = [:]
+        /// Since when a delete of one file of several waits for a download or fails.
+        var waitingSince: [String: Date] = [:]
         var logged: Set<String> = []
         /// Of the run that is under way.
         var permit: Permit?
@@ -50,6 +52,8 @@ final class FilesRequestRunner: @unchecked Sendable {
     /// What a carried out request needs once the archive has it.
     private enum Result {
         case done(path: String?, conversationId: String?)
+        /// One of several files with the conversation is gone, and what it had is in the one at this path.
+        case merged(into: String, conversationId: String)
         case superseded(String)
         case waiting(URL)
         case missing
@@ -135,6 +139,11 @@ final class FilesRequestRunner: @unchecked Sendable {
             var blocked: Set<String> = []
             /// Items with a change that failed. A delete made after it does not wait for it: the marker ends the change.
             var failing: Set<String> = []
+            /// A delete that failed holds up a later one too: with two files of one conversation, the first goes into the second.
+            func hold(_ request: FilesRequest) {
+                failing.formUnion(request.itemKeys)
+                if request.action == .deleteConversation { blocked.formUnion(request.itemKeys) }
+            }
             var nextLook: Date?
             var changed = false
             var index = 0
@@ -149,7 +158,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                 // `!(a < b)`, not `<=`: see Date+BackDeployedComparison.swift.
                 guard !isBlocked, !isBehindFailed, retry.map({ !(Date() < $0.date) || $0.isMissing && hasCome(request, in: target.area) }) ?? true else {
                     if isBlocked { blocked.formUnion(request.itemKeys) }
-                    if isBehindFailed || retry?.isBlocking ?? false { failing.formUnion(request.itemKeys) }
+                    if isBehindFailed || retry?.isBlocking ?? false { hold(request) }
                     if let retry { nextLook = min(nextLook ?? retry.date, retry.date) }
                     continue
                 }
@@ -159,17 +168,29 @@ final class FilesRequestRunner: @unchecked Sendable {
                 }
                 do {
                     try step(.begun, request)
-                    var result = try await carryOut(request, in: target, permit)
+                    var result: Result
+                    do { result = try await carryOut(request, in: target, permit) } catch where !(error is CancellationError) && !permit.isTakenBack && hasWaitedTooLong(request) {
+                        // As when it waits for a download: Files shows the file again, and later changes go on.
+                        result = .superseded("it failed for too long: \(error)")
+                    }
                     // One that is in the archive is finished also then: a switch copies the archive after the last write.
-                    if case .done = result {} else if permit.isTakenBack { throw CancellationError() }
+                    switch result {
+                    case .done, .merged: break
+                    default: if permit.isTakenBack { throw CancellationError() }
+                    }
                     if case let .waiting(url) = result {
                         await onQueue { _ = try? target.area.startDownloading(url) }
-                        note("waits for a download", request)
-                        blocked.formUnion(request.itemKeys)
-                        // Its arrival wakes this too.
-                        let later = Date().addingTimeInterval(60)
-                        nextLook = min(nextLook ?? later, later)
-                        continue
+                        if hasWaitedTooLong(request) {
+                            // Changes to the file that stays would wait for ever too. Files shows this one again.
+                            result = .superseded("what it waits for is not downloaded")
+                        } else {
+                            note("waits for a download", request)
+                            blocked.formUnion(request.itemKeys)
+                            // Its arrival wakes this too.
+                            let later = Date().addingTimeInterval(60)
+                            nextLook = min(nextLook ?? later, later)
+                            continue
+                        }
                     }
                     if case .missing = result {
                         let tries = retry?.delay ?? 0
@@ -213,7 +234,7 @@ final class FilesRequestRunner: @unchecked Sendable {
                     let date = putOff(request, after: retry)
                     nextLook = min(nextLook ?? date, date)
                     note("failed, tried again later: \(error)", request)
-                    failing.formUnion(request.itemKeys)
+                    hold(request)
                 }
             }
             if let nextLook { wake(after: max(nextLook.timeIntervalSinceNow, 0.5)) }
@@ -224,8 +245,21 @@ final class FilesRequestRunner: @unchecked Sendable {
         }
     }
 
-    /// How long a change to an item that is not there is kept.
+    /// How long a change to an item that is not there is kept, and a delete of one file of several that cannot be made.
     private static let missingLifetime: TimeInterval = 7 * 86400
+
+    /// Only for a delete of one file of several that waits for a download or fails. FlowDown may not have run since it was
+    /// made, so it gets some time from now too.
+    private func hasWaitedTooLong(_ request: FilesRequest) -> Bool {
+        guard request.isForOneFile else { return false }
+        let now = Date()
+        let since = state.withLockUnchecked { s in
+            let first = s.waitingSince[request.id] ?? now
+            s.waitingSince[request.id] = first
+            return first
+        }
+        return now.timeIntervalSince(since) >= 80 && now.timeIntervalSince1970 - Double(request.createdMs) / 1000 > Self.missingLifetime
+    }
 
     private func putOff(_ request: FilesRequest, after retry: Retry?, isBlocking: Bool = true, isMissing: Bool = false) -> Date {
         let delay = min((retry?.delay ?? 2.5) * 2, 3600)
@@ -282,13 +316,16 @@ final class FilesRequestRunner: @unchecked Sendable {
         if await !Self.wait(atMost: limit, for: { [gate] in await gate.withLock {} }) {
             Logger.app.errorFile("[FilesRequests] the data is wiped while a change from Files still waits for iCloud")
         }
-        state.withLockUnchecked { $0.retries = [:] }
+        state.withLockUnchecked { s in
+            s.retries = [:]
+            s.waitingSince = [:]
+        }
     }
 
     // MARK: One Request
 
     private func carryOut(_ request: FilesRequest, in target: FilesCopyKeeper.Target, _ permit: Permit) async throws -> Result {
-        if request.action == .deleteConversation { return try await delete(request, in: target.area, permit) }
+        if request.action == .deleteConversation { return try await delete(request, in: target, permit) }
         let outcome = try await onQueue { [self] in
             defer { state.withLockUnchecked { $0.afterWrite }?() }
             return try permit.run(in: target.area) {
@@ -322,13 +359,22 @@ final class FilesRequestRunner: @unchecked Sendable {
     }
 
     /// A delete has the time it was made at in Files. A conversation that went on after that stays, as when any device
-    /// deletes one that another still writes to.
-    private func delete(_ request: FilesRequest, in area: any DataArea, _ permit: Permit) async throws -> Result {
+    /// deletes one that another still writes to. While another file has the conversation too, only the one that was deleted
+    /// goes, and the conversation stays.
+    private func delete(_ request: FilesRequest, in target: FilesCopyKeeper.Target, _ permit: Permit) async throws -> Result {
+        let area = target.area
         let root = area.conversationsURL
         let (result, deleted) = try await onQueue { try permit.run(in: area) { () throws -> (Result, (package: URL, id: String)?) in
             let package: URL
             switch try FilesRequestArchive.place(of: request, in: area) {
             case let .notDownloaded(url): return (.waiting(url), nil)
+            case .missing where request.isForOneFile:
+                if let id = FilesRequestArchive.conversationId(of: request), try Self.passOnName(of: request, id, root: root),
+                   let other = FDConvStore.existingPackage(conversationId: id, root: root), let path = FDConvStore.relativePath(ofPackage: other, root: root)
+                {
+                    return (.merged(into: path, conversationId: id), nil)
+                }
+                return (.done(path: nil, conversationId: nil), nil)
             case .missing(deletedAt: _?): return (.done(path: nil, conversationId: nil), nil)
             // Nothing says it is deleted: after signing in again, say, conversations come one by one.
             case .missing(deletedAt: nil): return (.missing, nil)
@@ -341,6 +387,10 @@ final class FilesRequestRunner: @unchecked Sendable {
             return try DataAreaQueue.conversation(id).run("carry out a delete from Files") {
                 // What another device wrote may still be only in a conflict version.
                 try ConversationConflicts.resolve(package: package)
+                let others = try FilesExtraCopy.others(of: id, besides: request.path, root: root)
+                guard others.isEmpty else { return try (Self.removeExtra(package, of: id, others: others, request, in: target), nil) }
+                // The other one went meanwhile.
+                guard !request.isForOneFile else { return (.superseded("no other file has the conversation any more"), nil) }
                 let contents = try ConversationFileContents.parse(DataAreaFiles.read(ConversationPackage.jsonlURL(package: package)))
                 let edit = PendingConversationEdits.matching(
                     conversationId: id, packagePath: FDConvStore.relativePath(ofPackage: package, root: root),
@@ -354,6 +404,16 @@ final class FilesRequestRunner: @unchecked Sendable {
                 return (.done(path: nil, conversationId: nil), (package, id))
             }
         } }
+        if case let .merged(path, id) = result {
+            await MainActor.run {
+                let manager = ConversationManager.shared
+                guard manager.files.activeReconciler?.area === area else { return }
+                for path in [path, request.path] {
+                    manager.conversationFileWritten(id, packageURL: root.appendingPathComponent(path, isDirectory: true))
+                }
+                ConversationSessionManager.shared.cachedSession(for: id)?.engine?.watcher?.check()
+            }
+        }
         guard let deleted else { return result }
         // Without a list yet (woken in the background) there is nothing to take it from.
         await MainActor.run {
@@ -367,6 +427,40 @@ final class FilesRequestRunner: @unchecked Sendable {
         return result
     }
 
+    private static func removeExtra(
+        _ package: URL, of id: String, others: FilesExtraCopy.Others, _ request: FilesRequest, in target: FilesCopyKeeper.Target,
+    ) throws -> Result {
+        if !request.isForOneFile {
+            // Before the file goes: when this is carried out again, the other one is all there is.
+            var request = request
+            request.limitToOneFile()
+            try target.requests.update(request)
+        }
+        do {
+            switch try FilesExtraCopy.remove(package, others: others, versions: target.area.versions) {
+            case let .notDownloaded(url): return .waiting(url)
+            case let .merged(other):
+                try passOnName(of: request, id, root: target.area.conversationsURL)
+                let path = FDConvStore.relativePath(ofPackage: other, root: target.area.conversationsURL)
+                return .merged(into: path ?? request.path, conversationId: id)
+            }
+        } catch let error where error is FilesChangeError || error is ConversationMerge.MergeError {
+            // It would fail each time. Both stay, and Files shows the file again.
+            return .superseded("it cannot be merged into the other file of its conversation: \(error)")
+        }
+    }
+
+    /// A name given in FlowDown while the file was not downloaded, and kept for its path only, goes to the file that stays.
+    /// After the merge: only that file knows all the names given. When it fails, the name stays where it is kept. Returns
+    /// whether there was one.
+    @discardableResult
+    private static func passOnName(of request: FilesRequest, _ id: String, root: URL) throws -> Bool {
+        do { return try PendingConversationEdits.flushIfDownloaded(conversationId: id, packagePath: request.path, root: root) } catch where !(error is CancellationError) {
+            Logger.app.errorFile("[FilesRequests] a name given to a deleted file cannot be passed on: \(error)")
+            return false
+        }
+    }
+
     private func finish(
         _ request: FilesRequest, _ result: Result, in target: FilesCopyKeeper.Target, later: inout [FilesRequest], from index: Int,
     ) async throws {
@@ -376,7 +470,10 @@ final class FilesRequestRunner: @unchecked Sendable {
         case let .done(path, _):
             Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out")
             newPath = path
-            if request.action.isDelete { dropRenames(of: request, in: target) }
+            if request.action.isDelete, !request.isForOneFile { dropRenames(of: request, in: target) }
+        case let .merged(path, _):
+            Logger.app.infoFile("[FilesRequests] \(request.action.rawValue) carried out: another file has the conversation")
+            newPath = path
         case .waiting, .missing: return
         }
         /// The item came back under another name. What the person did to it afterwards is meant for that one, also what they
@@ -402,7 +499,10 @@ final class FilesRequestRunner: @unchecked Sendable {
         try passOn()
         try step(.refreshed, request)
         try target.requests.remove(request)
-        state.withLockUnchecked { $0.retries[request.id] = nil }
+        state.withLockUnchecked { s in
+            s.retries[request.id] = nil
+            s.waitingSince[request.id] = nil
+        }
         try step(.removed, request)
     }
 
@@ -454,6 +554,9 @@ final class FilesRequestRunner: @unchecked Sendable {
 
     /// As if it had failed for some minutes.
     func setTriedForTesting(_ id: String) {
-        state.withLockUnchecked { $0.retries[id] = Retry(delay: 80, date: .distantPast, isBlocking: false) }
+        state.withLockUnchecked { s in
+            s.retries[id] = Retry(delay: 80, date: .distantPast, isBlocking: false)
+            s.waitingSince[id] = .distantPast
+        }
     }
 }

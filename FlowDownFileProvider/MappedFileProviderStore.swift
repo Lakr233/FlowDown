@@ -2012,7 +2012,8 @@
             return packageURL
         }
 
-        /// FlowDown looks for what is new when it gets the notification. This extension cannot ask iCloud for anything.
+        /// FlowDown goes on with what waits for a download when it gets the notification. This extension cannot ask iCloud for
+        /// anything.
         private func notDownloaded(_ url: URL) -> MappedFileProviderError {
             postDarwinDidChangeNotification()
             return .serverUnreachable("\(url.lastPathComponent) is not downloaded")
@@ -2218,18 +2219,30 @@
 
             if let areaId = area.copy?.areaId {
                 // Later than all the person saw: only what came after the delete can keep the conversation.
-                let atMs = contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs
-                try change(FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteConversation, path: rel, conversationId: conversationId)) { _ in
-                    try Self.removeFromCopy(realPackageURL)
+                var atMs = contents.map { FilesConversationChange.time(ofChangeTo: $0, nowMs: nowMs) } ?? nowMs
+                // Also what comes into this file from another one of the conversation, deleted before it.
+                for earlier in config.requests.all() where earlier.isForOneFile && earlier.areaId == areaId && earlier.conversationId == conversationId {
+                    atMs = max(atMs, earlier.createdMs + 1)
                 }
+                var request = FilesRequest(areaId: areaId, createdMs: atMs, action: .deleteConversation, path: rel, conversationId: conversationId)
+                // When it cannot be told here, FlowDown looks for others itself.
+                if let conversationId, (try? FilesExtraCopy.others(of: conversationId, besides: rel, root: convRoot))?.isEmpty == false {
+                    request.limitToOneFile()
+                }
+                try change(request) { _ in try Self.removeFromCopy(realPackageURL) }
             } else {
                 guard let conversationId else {
                     throw MappedFileProviderError.invalidDocument("Cannot determine valid conversation ID for deletion")
                 }
                 registerLocalStateIfNeeded(forConversationsRoot: convRoot)
-                // The marker first, so a delete that stops half-way is finished, not undone.
-                try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: convRoot, conversationId: conversationId), deletedAt: nowMs)
-                try DataAreaFiles.remove(realPackageURL)
+                let others = try FilesExtraCopy.others(of: conversationId, besides: rel, root: convRoot)
+                if others.isEmpty {
+                    // The marker first, so a delete that stops half-way is finished, not undone.
+                    try ConversationDeletion.writeMarker(at: ConversationDeletion.markerURL(root: convRoot, conversationId: conversationId), deletedAt: nowMs)
+                    try DataAreaFiles.remove(realPackageURL)
+                } else if case let .notDownloaded(url) = try Self.checked({ try FilesExtraCopy.remove(realPackageURL, others: others) }) {
+                    throw notDownloaded(url)
+                }
             }
 
             removeMirrorSlot(category: "conv", key: rel)
